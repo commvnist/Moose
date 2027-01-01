@@ -25,16 +25,16 @@ impl Engine {
         self.renewing_disconnected();
         self.binding_disconnected();
         self.out.requests.clear_request_connection();
-        self.clear_relay_dates();
+        self.session.clear_relay_dates();
         // The next connection takes nothing before it signed in.
         self.out.drop_frames();
-        self.clear_before_switch();
+        self.session.clear_before_switch();
         self.clear_submitted();
         // An announcement may have been missed while away.
         self.unclaimable.clear();
-        self.set_signed_in(false);
+        self.session.set_signed_in(false);
         self.names_disconnected();
-        self.clear_door();
+        self.session.clear_door();
         self.calls.voice_disconnected();
         self.moderation.disconnected();
         self.sealing_disconnected();
@@ -43,7 +43,7 @@ impl Engine {
         // Heads are heard again from the next messages.
         self.history.disconnected();
         self.clear_published();
-        self.set_packages_dated(None);
+        self.session.set_packages_dated(None);
         self.presence.disconnected();
         self.calls_disconnected();
         self.divergence_disconnected();
@@ -95,7 +95,7 @@ impl Engine {
         match frame.frame {
             // The hub's, passed on by the home: taken as if from the hub.
             Some(Frame::FromHub(bytes)) => {
-                let hub_space = match (self.reading(), self.relaying()) {
+                let hub_space = match (self.session.reading(), self.relaying()) {
                     (Some((_, space)), true) => *space,
                     _ => return Ok(()),
                 };
@@ -128,7 +128,7 @@ impl Engine {
         match frame {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
-                let dated = self.take_relay_date(r.request_id);
+                let dated = self.session.take_relay_date(r.request_id);
                 let Some((pending, request)) = self.take_inflight_request(r.request_id) else {
                     return Ok(());
                 };
@@ -152,13 +152,13 @@ impl Engine {
                 if let (Some(dated), Some(reply)) = (dated, &r.result)
                     && !matches!(reply, Reply::Error(_))
                 {
-                    self.relay_date_taken(dated);
+                    self.session.relay_date_taken(dated);
                 }
                 let clock_ms = self.clock_ms();
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
-                            && (!matches!(pending, Pending::Auth) || self.opens_own_space())
+                            && (!matches!(pending, Pending::Auth) || self.session.opens_own_space())
                             && !self.refusal_stands(&request)
                             // A change of a group: the group may move on
                             // meanwhile, and this one says for how long.
@@ -186,9 +186,10 @@ impl Engine {
                     // Nothing was done: this device's clock was set anew.
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::Clock as i32
-                            && self.reading().is_some()
-                            && dated
-                                .is_some_and(|dated| self.relay_date_refused(dated, clock_ms)) =>
+                            && self.session.reading().is_some()
+                            && dated.is_some_and(|dated| {
+                                self.session.relay_date_refused(dated, clock_ms)
+                            }) =>
                     {
                         let tries = dated.map_or(0, |dated| dated.tries + 1);
                         self.send_relayed(pending, request, tries);
@@ -214,7 +215,7 @@ impl Engine {
                 }
             }
             // Nothing of the community is followed here.
-            Some(Frame::Event(_)) if self.only_signs_in() => Ok(()),
+            Some(Frame::Event(_)) if self.session.only_signs_in() => Ok(()),
             Some(Frame::Event(e)) => {
                 // A server the log no longer names as the hub is followed
                 // only for log entries: messages, commits and the rest
@@ -239,11 +240,12 @@ impl Engine {
     /// parts when it passes the frame limit; answered once, whole. `tries`:
     /// how often it was refused for its date.
     pub(crate) fn send_relayed(&mut self, pending: Pending, request: Request, tries: u8) {
-        let Some((hub, hub_space)) = self.relayed_hub() else {
+        let Some((hub, hub_space)) = self.session.reading().cloned() else {
             return;
         };
         let id = self.allocate_request_id();
-        let dated = self.dated_relayed_request(id, tries);
+        let clock_ms = self.clock_ms();
+        let dated = self.session.dated_relayed_request(id, clock_ms, tries);
         let signed = self.keys.device.sign(
             Purpose::HubRequest,
             pb::HubRequest {
@@ -341,9 +343,9 @@ impl Engine {
 
     fn challenged(&mut self, c: pb::Challenge) -> Result<(), ClientError> {
         // A signature names the server, so it can't be replayed to another.
-        if c.server_name.as_str() != self.server_name() {
+        if c.server_name.as_str() != self.session.server_name() {
             return Err(ClientError::WrongServer {
-                expected: self.server_name().to_owned(),
+                expected: self.session.server_name().to_owned(),
                 got: c.server_name,
             });
         }

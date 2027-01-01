@@ -22,7 +22,7 @@ impl Engine {
             .chain(self.calls.calls_wakeup(self.out.clock.now_ms))
             .chain(self.group_names.retry_at())
             .chain(self.messages.posts_at)
-            .chain(self.session.unlisted_at.filter(|&at| at != 0))
+            .chain(self.session.unlisted_due_at())
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
             .chain(self.renewing_wakeup())
@@ -66,13 +66,12 @@ impl Engine {
         self.divergence_tick(self.out.clock.now_ms);
         if self
             .session
-            .unlisted_at
-            .is_some_and(|at| at != 0 && at <= self.out.clock.now_ms)
+            .unlisted_due_at()
+            .is_some_and(|at| at <= self.out.clock.now_ms)
         {
-            self.session.unlisted_at = None;
+            self.session.forget_unlisted();
             self.look_unlisted();
-            if self.signed_in() && self.session.unlisted_at.is_some() {
-                self.session.unlisted_at = Some(0);
+            if self.signed_in() && self.session.tell_unlisted().is_some() {
                 self.fail(None, UNLISTED);
             }
         }
@@ -81,7 +80,7 @@ impl Engine {
         self.binding_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
-        let (clock, now) = (self.session.server_clock, self.out.clock.now);
+        let (clock, now) = (*self.session.server_clock(), self.out.clock.now);
         self.messages
             .sent
             .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));

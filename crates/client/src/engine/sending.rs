@@ -1167,7 +1167,7 @@ impl Engine {
                 if !taken_back
                     && text
                         .lasting
-                        .is_over(self.session.server_clock.at(self.out.clock.now)) =>
+                        .is_over(self.session.server_clock().at(self.out.clock.now)) =>
             {
                 Some(DISAPPEARED.into())
             }
@@ -1310,7 +1310,7 @@ impl Engine {
                 // The profile key goes on as each try is sealed, so a text
                 // queued before a new key carries the new one.
                 if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
-                    t.profile_key = self.session.profile_key.clone();
+                    t.profile_key = self.session.profile_key().clone();
                 }
                 (
                     content,
@@ -1372,7 +1372,8 @@ impl Engine {
             _ => None,
         };
         let lasting = again.map_or(lasting, Lasting::text);
-        let disappears_after = Some(lasting.told(self.session.server_clock.at(self.out.clock.now)));
+        let disappears_after =
+            Some(lasting.told(self.session.server_clock().at(self.out.clock.now)));
         self.device.disappear_after(lasting.after);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.

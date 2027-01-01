@@ -101,7 +101,7 @@ impl Engine {
                 | Change::UpdateIdentity(_)
                 | Change::RotateIdentity(_),
             ) => {
-                self.set_published(true);
+                self.session.set_published(true);
                 let offered = self.key_packages();
                 self.out.requests.set_offered(offered);
                 self.out.requests.offered().cloned()
@@ -394,7 +394,7 @@ impl Engine {
             self.changes_mut().retain(|asked| asked.made.is_none());
             return self.all_outside_ended();
         }
-        self.set_removed(false);
+        self.session.set_removed(false);
         self.groups.start_openings(head);
         self.carry_lost_branch();
         self.looks_for_given();
@@ -402,9 +402,12 @@ impl Engine {
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
         // the whole log, so waits for a fetch under way.
-        let founding = matches!(self.intent(), Intent::Found { .. } | Intent::Start { .. });
+        let founding = matches!(
+            self.session.intent(),
+            Intent::Found { .. } | Intent::Start { .. }
+        );
         if !(founding && self.fetching_entries()) {
-            let intent = self.replace_intent(Intent::SignIn);
+            let intent = self.session.replace_intent(Intent::SignIn);
             let missing = self.setup_missing(&intent);
             self.changes_mut()
                 .extend(missing.into_iter().map(Asked::from));
@@ -493,7 +496,7 @@ impl Engine {
         let passed_over = self.passed_over(&decoded);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
-                Ok((c, _)) if self.wrong_root(&c.root_hash) => {
+                Ok((c, _)) if self.session.wrong_root(&c.root_hash) => {
                     self.mark_wrong_community();
                     self.out.tell(Event::AdmissionRefused {
                         message: WRONG_COMMUNITY.into(),
@@ -701,12 +704,12 @@ impl Engine {
         };
         let first = self.outbox.queues.iter().filter_map(waiting).min();
         match first.filter(|_| self.member() && !self.log_lists_this_device()) {
-            None => self.session.unlisted_at = None,
+            None => self.session.forget_unlisted(),
             // Its own document may be on its way.
             Some(first) => {
                 let at = first.saturating_add(UNLISTED_MS);
                 let soonest = self.out.clock.now_ms + NAMES_RETRY_MAX_MS;
-                self.session.unlisted_at.get_or_insert(at.max(soonest));
+                self.session.unlisted_told_at(at.max(soonest));
             }
         }
     }
@@ -742,7 +745,7 @@ impl Engine {
     pub(crate) fn no_longer_member(&mut self) {
         // Kicked, banned or left: nothing more is sent here.
         self.set_member(false);
-        self.set_removed(true);
+        self.session.set_removed(true);
         self.restores_no_more();
         self.clear_changes();
         self.clear_unanswered();

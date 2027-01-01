@@ -661,7 +661,7 @@ impl Engine {
         };
         let community = self.community.as_ref();
         let own = self.keys.identity.public();
-        let clock = self.session.server_clock.at(self.out.clock.now);
+        let clock = self.session.server_clock().at(self.out.clock.now);
         let now_epoch = group.channel_epoch(channel);
         let reads = community.is_some_and(|c| {
             c.channel_permissions(&own, channel, self.out.clock.now)
@@ -1021,7 +1021,9 @@ impl Engine {
         // A bot is no other person: whoever runs it may be one already.
         let of_bot = |c: &Community| c.is_bot(&o.identity);
         if o.identity != self.identity() && !self.community.as_ref().is_some_and(of_bot) {
-            self.session.server_clock.signed(o.identity, o.sent_at);
+            self.session
+                .server_clock_mut()
+                .signed(o.identity, o.sent_at);
         }
         let at = Sent {
             channel: m.channel,

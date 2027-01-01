@@ -92,7 +92,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn server_clock(&self) -> &ServerClock {
-        &self.0.session.server_clock
+        self.0.session.server_clock()
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
@@ -325,7 +325,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn server_clock(&self) -> &ServerClock {
-        &self.0.session.server_clock
+        self.0.session.server_clock()
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {

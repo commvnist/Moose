@@ -171,7 +171,7 @@ impl Engine {
 
     /// Goes on signing in, once nothing of the groups held is needed.
     fn ready_on(&mut self, mut ready: pb::Ready) {
-        self.set_signed_in(true);
+        self.session.set_signed_in(true);
         self.names_keys_may_come();
         self.session.takes(&mut ready, self.out.clock.now);
         self.sealing_reached();
@@ -200,7 +200,7 @@ impl Engine {
         // member, with no join under way, means it was removed meanwhile.
         if !ready.member
             && self.community.is_some()
-            && matches!(self.intent(), Intent::SignIn)
+            && matches!(self.session.intent(), Intent::SignIn)
             && !self.join_lost()
         {
             let me = self.identity();
@@ -208,7 +208,7 @@ impl Engine {
                 self.no_longer_member();
             }
             // The log told of it already.
-            self.set_removed(true);
+            self.session.set_removed(true);
             self.restores_no_more();
         }
         self.set_member(ready.member);
@@ -226,7 +226,7 @@ impl Engine {
             self.messages.posts_wait_for_log = true;
             return;
         }
-        match self.intent().clone() {
+        match self.session.intent().clone() {
             // Its channels and invite follow once the founding lands
             // (caught_up).
             Intent::Found {

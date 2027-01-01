@@ -6,6 +6,52 @@ use crate::*;
 /// these instead of reaching into fields; when a field moves into a module,
 /// its accessor delegates to that module's interface so tests stay put.
 impl Engine {
+    pub(crate) fn server_name(&self) -> &str {
+        self.session.server_name()
+    }
+
+    pub(crate) fn published(&self) -> bool {
+        self.session.published()
+    }
+
+    pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
+        self.session.set_signed_in(signed_in);
+    }
+
+    pub(crate) fn set_removed(&mut self, removed: bool) {
+        self.session.set_removed(removed);
+    }
+
+    pub(crate) fn set_intent(&mut self, intent: Intent) {
+        self.session.replace_intent(intent);
+    }
+
+    pub(crate) fn set_space(&mut self, space: u64) {
+        self.session.set_space(space);
+    }
+
+    pub(crate) fn set_reading(&mut self, reading: Option<(String, u64)>) {
+        self.session.seem_reading(reading);
+        self.out.requests.set_reads_only(self.session.is_reading());
+    }
+
+    pub(crate) fn set_relaying_state(&mut self, relaying: bool) {
+        self.session.seem_relaying(relaying);
+        self.out.requests.set_reads_only(self.session.is_reading());
+    }
+
+    pub(crate) fn set_published(&mut self, published: bool) {
+        self.session.set_published(published);
+    }
+
+    pub(crate) fn set_packages_dated(&mut self, dated: Option<(u64, u64)>) {
+        self.session.set_packages_dated(dated);
+    }
+
+    pub(crate) fn set_packages_held(&mut self, held: (Vec<u8>, u32)) {
+        self.session.seem_holding_packages(held);
+    }
+
     pub(crate) fn now(&self) -> u64 {
         self.out.clock.now
     }
@@ -95,11 +141,11 @@ impl Engine {
     }
 
     pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {
-        &mut self.session.server_clock
+        self.session.server_clock_mut()
     }
 
     pub(crate) fn hear_server_clock(&mut self, server_time: u64, now: u64) {
-        self.session.server_clock.heard(server_time, now);
+        self.session.server_clock_mut().heard(server_time, now);
     }
 
     pub(crate) fn assignment(&self) -> &Assignment {
@@ -212,7 +258,7 @@ impl Engine {
     }
 
     pub(crate) fn profile_key(&self) -> &Vec<u8> {
-        &self.session.profile_key
+        self.session.profile_key()
     }
 
     pub(crate) fn set_own_profile(&mut self, profile: Vec<u8>) {
@@ -224,7 +270,7 @@ impl Engine {
     }
 
     pub(crate) fn unlisted_at(&self) -> Option<u64> {
-        self.session.unlisted_at
+        self.session.unlisted_at()
     }
 
     pub(crate) fn set_presence_known(&mut self, known: bool) {

@@ -247,7 +247,7 @@ impl Engine {
         if self.out.requests.joins_late() {
             let latest = self
                 .session
-                .server_clock
+                .server_clock()
                 .at(self.out.clock.now)
                 .saturating_add(LATEST_SECONDS);
             latest.clamp(self.out.clock.now, self.out.clock.now + 2 * LATEST_SECONDS)
@@ -259,10 +259,13 @@ impl Engine {
     /// Signs the Join, or the RotateIdentity, on top of the head the
     /// server gave.
     pub(crate) fn admit_at(&mut self, head: pb::Head) {
-        if !matches!(self.intent(), Intent::Join { .. } | Intent::Rotate { .. }) {
+        if !matches!(
+            self.session.intent(),
+            Intent::Join { .. } | Intent::Rotate { .. }
+        ) {
             return;
         }
-        if self.wrong_root(&head.root_hash) {
+        if self.session.wrong_root(&head.root_hash) {
             self.mark_wrong_community();
             return self.out.tell(Event::AdmissionRefused {
                 message: WRONG_COMMUNITY.into(),
@@ -274,7 +277,7 @@ impl Engine {
         ) else {
             return self.fail(None, "The server sent an invalid log head.");
         };
-        let change = match self.intent().clone() {
+        let change = match self.session.intent().clone() {
             // The code of an invite with a code key, as the server's head
             // says, is proven, so the log never holds it; any other is
             // shown, as apps before 0.3.0 need (they read no proof).
@@ -445,9 +448,9 @@ impl Engine {
         if !self.log_lists_this_device() {
             return;
         }
-        if !self.published() {
-            self.set_published(true);
-            let (reference, left) = self.packages_held();
+        if !self.session.published() {
+            self.session.set_published(true);
+            let (reference, left) = self.session.packages_held();
             let since = self.out.clock.now.saturating_sub(KEY_PACKAGES_RENEW);
             let newest = (self.device)
                 .newest_set_is(reference, since, self.out.clock.now)
@@ -466,8 +469,9 @@ impl Engine {
     /// packages and so make it publish more: [`SETS_KEPT_WAITING`] and
     /// [`SETS_KEPT_FOR`] bound what it keeps even then.
     pub(crate) fn newest_set_held(&mut self) {
-        self.set_packages_dated(self.device.newest_set_dates(self.out.clock.now));
-        self.set_old_packages(true);
+        self.session
+            .set_packages_dated(self.device.newest_set_dates(self.out.clock.now));
+        self.session.set_old_packages(true);
         self.forget_packages(SETS_KEPT_WAITING);
         self.forget_old_packages();
     }
@@ -482,8 +486,8 @@ impl Engine {
     /// newest set and this device is in step in every channel it reads.
     pub(super) fn forget_old_packages(&mut self) {
         let in_step = |id| self.messages.channels.get(id).is_some_and(|ch| ch.ready);
-        if self.old_packages() && self.text_channel_ids().iter().all(in_step) {
-            self.set_old_packages(false);
+        if self.session.old_packages() && self.text_channel_ids().iter().all(in_step) {
+            self.session.set_old_packages(false);
             self.forget_packages(SETS_KEPT);
         }
     }
@@ -537,7 +541,7 @@ impl Engine {
     /// empty to send none.
     pub fn set_profile_key(&mut self, key: Vec<u8>) {
         if key.is_empty() || key.len() == 32 {
-            self.session.profile_key = key;
+            self.session.set_profile_key(key);
         }
     }
 
@@ -564,7 +568,7 @@ impl Engine {
             let _ = self.device.set_certificate(certificate.clone());
             // The key packages the server holds show the one before.
             self.clear_published();
-            self.set_packages_dated(None);
+            self.session.set_packages_dated(None);
             self.clear_offered();
         }
         // A queued entry carries the newest document, not the one it was
@@ -618,14 +622,14 @@ impl Engine {
             return;
         }
         let own = self.document_version();
-        if d.version > own && d.version > self.offered_version() {
-            self.set_offered_version(d.version);
+        if d.version > own && d.version > self.session.offered_version() {
+            self.session.set_offered_version(d.version);
             self.out.tell(Event::OwnDocument { document });
         } else if d.version == own
             && document != self.keys.document
-            && self.offered_fork() != Some(d.digest)
+            && self.session.offered_fork() != Some(d.digest)
         {
-            self.set_offered_fork(Some(d.digest));
+            self.session.set_offered_fork(Some(d.digest));
             self.out.tell(Event::OwnDocument { document });
         }
     }

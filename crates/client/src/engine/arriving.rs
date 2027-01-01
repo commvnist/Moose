@@ -84,7 +84,7 @@ impl Engine {
             }
             Some(E::Message(m)) => {
                 self.session
-                    .server_clock
+                    .server_clock_mut()
                     .heard(m.server_time, self.out.clock.now);
                 let channel = m.channel;
                 self.arrived(m, true);

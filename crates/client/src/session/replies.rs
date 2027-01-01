@@ -92,8 +92,7 @@ impl Engine {
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
                 let at = self.out.clock.now_ms + MOVING_RETRY_MS;
-                let tries = self.moving_tries().saturating_add(1);
-                self.set_moving_tries(tries);
+                let tries = self.session.count_moving_try();
                 if tries == LEFT_TRIES {
                     self.fail(None, STILL_MOVING);
                 }
@@ -132,7 +131,7 @@ impl Engine {
                     // Nobody can let this device in without them: they go
                     // again once it is in step the next time.
                     self.clear_published();
-                    self.set_packages_dated(None);
+                    self.session.set_packages_dated(None);
                 }
                 self.set_fetching_entries(false);
                 self.fail(None, e.message);

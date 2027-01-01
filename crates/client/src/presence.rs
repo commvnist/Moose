@@ -116,7 +116,7 @@ pub(crate) struct Around<'a> {
 
 impl Around<'_> {
     fn server_now(&self) -> u64 {
-        self.session.server_clock.at(self.clock.now)
+        self.session.server_clock().at(self.clock.now)
     }
 }
 

@@ -94,11 +94,11 @@ pub(crate) struct Session {
     relay_dated: BTreeMap<u64, dates::Dated>,
     request_dates: dates::RequestDates,
     /// This account's profile key, sent with each text; empty for none.
-    pub(crate) profile_key: Vec<u8>,
+    profile_key: Vec<u8>,
     /// When the person is told that what they wrote waits for the log to list
     /// this device; 0 once they were.
-    pub(crate) unlisted_at: Option<u64>,
-    pub(crate) server_clock: ServerClock,
+    unlisted_at: Option<u64>,
+    server_clock: ServerClock,
 }
 
 /// What signing in waits for where the server forms its groups the other way
@@ -207,7 +207,7 @@ impl Session {
         }
     }
 
-    fn set_space(&mut self, space: u64) {
+    pub(crate) fn set_space(&mut self, space: u64) {
         self.space = space;
     }
 
@@ -219,7 +219,7 @@ impl Session {
         self.only_signs_in = true;
     }
 
-    fn opens_own_space(&self) -> bool {
+    pub(crate) fn opens_own_space(&self) -> bool {
         self.space != 0 && !self.relaying
     }
 
@@ -739,7 +739,7 @@ impl Session {
         self.pinned_root = Some(root);
     }
 
-    fn wrong_root(&self, root: &[u8]) -> bool {
+    pub(crate) fn wrong_root(&self, root: &[u8]) -> bool {
         self.pinned_root
             .is_some_and(|pinned| pinned.as_slice() != root)
     }
@@ -753,15 +753,241 @@ impl Session {
         }
     }
 
-    fn clear_before_switch(&mut self) {
+    pub(crate) fn clear_before_switch(&mut self) {
         self.before_switch = None;
     }
 
-    fn clear_published(&mut self) {
+    pub(crate) fn clear_published(&mut self) {
         self.published = false;
         self.packages_dated = None;
     }
+
+    pub(crate) fn intent(&self) -> &Intent {
+        &self.intent
+    }
+
+    pub(crate) fn replace_intent(&mut self, intent: Intent) -> Intent {
+        std::mem::replace(&mut self.intent, intent)
+    }
+
+    /// Was a member and no longer is.
+    pub(crate) fn removed(&self) -> bool {
+        self.removed
+    }
+
+    pub(crate) fn only_signs_in(&self) -> bool {
+        self.only_signs_in
+    }
+
+    /// Whether the hub is reached through this device's home.
+    pub(crate) fn relaying(&self) -> bool {
+        self.relaying
+    }
+
+    /// While reading a replica or relaying: the server and space this
+    /// conversation was followed at before.
+    pub(crate) fn reading(&self) -> Option<&(String, u64)> {
+        self.reading.as_ref()
+    }
+
+    pub(crate) fn relays_posts(&self) -> bool {
+        self.relays
+    }
+
+    pub(crate) fn published(&self) -> bool {
+        self.published
+    }
+
+    pub(crate) fn packages_dated(&self) -> Option<(u64, u64)> {
+        self.packages_dated
+    }
+
+    pub(crate) fn packages_held(&self) -> &(Vec<u8>, u32) {
+        &self.packages_held
+    }
+
+    pub(crate) fn old_packages(&self) -> bool {
+        self.old_packages
+    }
+
+    pub(crate) fn offered_version(&self) -> u64 {
+        self.offered_version
+    }
+
+    pub(crate) fn offered_fork(&self) -> Option<[u8; 32]> {
+        self.offered_fork
+    }
+
+    pub(crate) fn pinned_root(&self) -> Option<moose_core::community::Hash> {
+        self.pinned_root
+    }
+
+    /// One more refusal of a conversation still on its way: how many came in a
+    /// row.
+    pub(crate) fn count_moving_try(&mut self) -> u8 {
+        self.moving_tries = self.moving_tries.saturating_add(1);
+        self.moving_tries
+    }
+
+    pub(crate) fn hub_clears(&self) -> bool {
+        self.hub_clears
+    }
+
+    pub(crate) fn max_file(&self) -> u64 {
+        self.max_file
+    }
+
+    pub(crate) fn door(&self) -> Option<&str> {
+        Some(self.door.as_str()).filter(|door| !door.is_empty())
+    }
+
+    pub(crate) fn clear_door(&mut self) {
+        self.door.clear();
+    }
+
+    pub(crate) fn set_old_packages(&mut self, old: bool) {
+        self.old_packages = old;
+    }
+
+    pub(crate) fn set_offered_version(&mut self, version: u64) {
+        self.offered_version = version;
+    }
+
+    pub(crate) fn set_offered_fork(&mut self, fork: Option<[u8; 32]>) {
+        self.offered_fork = fork;
+    }
+
+    pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
+        self.signed_in = signed_in;
+    }
+
+    pub(crate) fn set_member(&mut self, member: bool) {
+        self.member = member;
+    }
+
+    pub(crate) fn set_removed(&mut self, removed: bool) {
+        self.removed = removed;
+    }
+
+    pub(crate) fn set_relays(&mut self, relays: bool) {
+        self.relays = relays;
+    }
+
+    pub(crate) fn set_published(&mut self, published: bool) {
+        self.published = published;
+    }
+
+    pub(crate) fn set_packages_dated(&mut self, dated: Option<(u64, u64)>) {
+        self.packages_dated = dated;
+    }
+
+    /// The date of the relayed request `id`, signed at `clock_ms`, which is
+    /// remembered until its answer.
+    pub(crate) fn dated_relayed_request(
+        &mut self,
+        id: u64,
+        clock_ms: u64,
+        tries: u8,
+    ) -> dates::Dated {
+        let dated = self.request_dates.next(clock_ms, tries);
+        self.relay_dated.insert(id, dated);
+        dated
+    }
+
+    pub(crate) fn take_relay_date(&mut self, id: u64) -> Option<dates::Dated> {
+        self.relay_dated.remove(&id)
+    }
+
+    pub(crate) fn relay_date_taken(&mut self, dated: dates::Dated) {
+        self.request_dates.was_taken(dated);
+    }
+
+    pub(crate) fn relay_date_refused(&mut self, dated: dates::Dated, clock_ms: u64) -> bool {
+        self.request_dates.was_refused(dated, clock_ms)
+    }
+
+    pub(crate) fn clear_relay_dates(&mut self) {
+        self.relay_dated.clear();
+    }
+
+    /// What the clock nobody sets says now.
+    pub(crate) fn clocks_run(&mut self, now_ms: u64, steady_ms: u64) {
+        self.server_clock.runs(now_ms, steady_ms);
+        self.request_dates.runs(now_ms, steady_ms);
+    }
+
+    pub(crate) fn server_clock(&self) -> &ServerClock {
+        &self.server_clock
+    }
+
+    pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {
+        &mut self.server_clock
+    }
+
+    pub(crate) fn profile_key(&self) -> &Vec<u8> {
+        &self.profile_key
+    }
+
+    pub(crate) fn set_profile_key(&mut self, key: Vec<u8>) {
+        self.profile_key = key;
+    }
+
+    /// The profile key, which the session then no longer holds.
+    pub(crate) fn take_profile_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.profile_key)
+    }
+
+    /// When the person is to be told that what they wrote waits for the log to
+    /// list this device.
+    pub(crate) fn unlisted_due_at(&self) -> Option<u64> {
+        self.unlisted_at.filter(|&at| at != 0)
+    }
+
+    /// Nothing waits for the log to list this device, as far as is known.
+    pub(crate) fn forget_unlisted(&mut self) {
+        self.unlisted_at = None;
+    }
+
+    /// Something waits: the person is told at `at`, unless a time is set
+    /// already.
+    pub(crate) fn unlisted_told_at(&mut self, at: u64) {
+        self.unlisted_at.get_or_insert(at);
+    }
+
+    /// Where something still waits, notes that the person is told now.
+    #[must_use]
+    pub(crate) fn tell_unlisted(&mut self) -> Option<ToTell> {
+        self.unlisted_at.as_mut().map(|at| {
+            *at = 0;
+            ToTell
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlisted_at(&self) -> Option<u64> {
+        self.unlisted_at
+    }
+
+    /// For tests of what reading a replica changes.
+    #[cfg(test)]
+    pub(crate) fn seem_reading(&mut self, reading: Option<(String, u64)>) {
+        self.reading = reading;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seem_relaying(&mut self, relaying: bool) {
+        self.relaying = relaying;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seem_holding_packages(&mut self, held: (Vec<u8>, u32)) {
+        self.packages_held = held;
+    }
 }
+
+/// The person is to be told that what they wrote waits.
+#[must_use = "the person is to be told"]
+pub(crate) struct ToTell;
 
 impl Engine {
     // Session methods can enqueue requests, events and changes, switch
@@ -804,10 +1030,6 @@ impl Engine {
     /// log names another hub raises [`Event::Moved`] instead.
     pub fn open_space(&mut self, now_ms: u64) {
         self.with_session(|session, host| session.open_space(host, now_ms));
-    }
-
-    pub(crate) fn opens_own_space(&self) -> bool {
-        self.session.opens_own_space()
     }
 
     pub(crate) fn hub_name(&self) -> &str {
@@ -853,7 +1075,7 @@ impl Engine {
     /// Whether this engine reaches its hub through its home
     /// ([`Engine::relay_through`]).
     pub fn is_relayed(&self) -> bool {
-        self.session.relaying
+        self.session.relaying()
     }
 
     /// Stops reading a replica ([`Engine::read_at`]) or relaying through
@@ -1011,10 +1233,6 @@ impl Engine {
         self.session.pin_root(root);
     }
 
-    pub(crate) fn wrong_root(&self, root: &[u8]) -> bool {
-        self.session.wrong_root(root)
-    }
-
     pub(crate) fn head_request(&self) -> pb::GetHead {
         self.session.head_request()
     }
@@ -1022,206 +1240,65 @@ impl Engine {
     /// Whether this server deletes messages by their timer, as it said when
     /// this device signed in.
     pub fn hub_clears(&self) -> bool {
-        self.session.hub_clears
+        self.session.hub_clears()
     }
 
     /// The largest file this server takes, in bytes before padding, as it said
     /// when this device signed in; 0 where it hasn't said.
     pub fn max_file(&self) -> u64 {
-        self.session.max_file
+        self.session.max_file()
     }
 
     /// The secret path a private server's addresses start with, as it said
     /// when this device signed in; none anywhere else. Kept out of logs and
     /// of this engine's saved state.
     pub fn door(&self) -> Option<&str> {
-        Some(self.session.door.as_str()).filter(|door| !door.is_empty())
+        self.session.door()
     }
 
     /// Before a frame or a tick at `now_ms`: what a clock nobody sets, from
     /// whatever start, says then (ms). By it the engine notices that this
     /// device's was set anew, and doesn't go by what it knew of the server's.
     pub fn steady(&mut self, now_ms: u64, steady_ms: u64) {
-        self.session.server_clock.runs(now_ms, steady_ms);
-        self.session.request_dates.runs(now_ms, steady_ms);
+        self.session.clocks_run(now_ms, steady_ms);
     }
 
     // -- Crate-internal access to the session state ---------------------------
 
     pub(crate) fn signed_in(&self) -> bool {
-        self.session.signed_in
+        self.session.signed_in()
     }
 
     pub(crate) fn member(&self) -> bool {
-        self.session.member
+        self.session.member()
     }
 
     pub(crate) fn removed(&self) -> bool {
-        self.session.removed
-    }
-
-    pub(crate) fn only_signs_in(&self) -> bool {
-        self.session.only_signs_in
-    }
-
-    pub(crate) fn server_name(&self) -> &str {
-        &self.session.server_name
-    }
-
-    pub(crate) fn intent(&self) -> &Intent {
-        &self.session.intent
+        self.session.removed()
     }
 
     pub(crate) fn relaying(&self) -> bool {
-        self.session.relaying
-    }
-
-    pub(crate) fn reading(&self) -> Option<&(String, u64)> {
-        self.session.reading.as_ref()
-    }
-
-    pub(crate) fn relayed_hub(&self) -> Option<(String, u64)> {
-        self.session.reading.clone()
+        self.session.relaying()
     }
 
     pub(crate) fn relays_posts(&self) -> bool {
-        self.session.relays
-    }
-
-    pub(crate) fn published(&self) -> bool {
-        self.session.published
+        self.session.relays_posts()
     }
 
     pub(crate) fn packages_dated(&self) -> Option<(u64, u64)> {
-        self.session.packages_dated
-    }
-
-    pub(crate) fn packages_held(&self) -> &(Vec<u8>, u32) {
-        &self.session.packages_held
-    }
-
-    pub(crate) fn old_packages(&self) -> bool {
-        self.session.old_packages
-    }
-
-    pub(crate) fn offered_version(&self) -> u64 {
-        self.session.offered_version
-    }
-
-    pub(crate) fn offered_fork(&self) -> Option<[u8; 32]> {
-        self.session.offered_fork
-    }
-
-    pub(crate) fn pinned_root(&self) -> Option<moose_core::community::Hash> {
-        self.session.pinned_root
-    }
-
-    pub(crate) fn moving_tries(&self) -> u8 {
-        self.session.moving_tries
-    }
-
-    pub(crate) fn replace_intent(&mut self, intent: Intent) -> Intent {
-        std::mem::replace(&mut self.session.intent, intent)
-    }
-
-    pub(crate) fn set_old_packages(&mut self, old: bool) {
-        self.session.old_packages = old;
-    }
-
-    pub(crate) fn set_offered_version(&mut self, version: u64) {
-        self.session.offered_version = version;
-    }
-
-    pub(crate) fn set_offered_fork(&mut self, fork: Option<[u8; 32]>) {
-        self.session.offered_fork = fork;
-    }
-
-    pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
-        self.session.signed_in = signed_in;
+        self.session.packages_dated()
     }
 
     pub(crate) fn set_member(&mut self, member: bool) {
-        self.session.member = member;
-    }
-
-    pub(crate) fn set_removed(&mut self, removed: bool) {
-        self.session.removed = removed;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_intent(&mut self, intent: Intent) {
-        self.session.intent = intent;
-    }
-
-    pub(crate) fn set_space(&mut self, space: u64) {
-        self.session.space = space;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_reading(&mut self, reading: Option<(String, u64)>) {
-        self.session.reading = reading;
-        self.out.requests.set_reads_only(self.session.is_reading());
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_relaying_state(&mut self, relaying: bool) {
-        self.session.relaying = relaying;
-        self.out.requests.set_reads_only(self.session.is_reading());
+        self.session.set_member(member);
     }
 
     pub(crate) fn set_relays(&mut self, relays: bool) {
-        self.session.relays = relays;
-    }
-
-    pub(crate) fn set_published(&mut self, published: bool) {
-        self.session.published = published;
-    }
-
-    pub(crate) fn set_packages_dated(&mut self, dated: Option<(u64, u64)>) {
-        self.session.packages_dated = dated;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_packages_held(&mut self, held: (Vec<u8>, u32)) {
-        self.session.packages_held = held;
-    }
-
-    pub(crate) fn set_moving_tries(&mut self, tries: u8) {
-        self.session.moving_tries = tries;
-    }
-
-    pub(crate) fn clear_door(&mut self) {
-        self.session.door.clear();
-    }
-
-    pub(crate) fn clear_before_switch(&mut self) {
-        self.session.clear_before_switch();
+        self.session.set_relays(relays);
     }
 
     pub(crate) fn clear_published(&mut self) {
         self.session.clear_published();
-    }
-
-    pub(crate) fn dated_relayed_request(&mut self, id: u64, tries: u8) -> dates::Dated {
-        let dated = self.session.request_dates.next(self.clock_ms(), tries);
-        self.session.relay_dated.insert(id, dated);
-        dated
-    }
-
-    pub(crate) fn take_relay_date(&mut self, id: u64) -> Option<dates::Dated> {
-        self.session.relay_dated.remove(&id)
-    }
-
-    pub(crate) fn relay_date_taken(&mut self, dated: dates::Dated) {
-        self.session.request_dates.was_taken(dated);
-    }
-
-    pub(crate) fn relay_date_refused(&mut self, dated: dates::Dated, clock_ms: u64) -> bool {
-        self.session.request_dates.was_refused(dated, clock_ms)
-    }
-
-    pub(crate) fn clear_relay_dates(&mut self) {
-        self.session.relay_dated.clear();
     }
 }
 

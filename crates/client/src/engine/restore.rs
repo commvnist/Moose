@@ -80,11 +80,18 @@ impl Engine {
                 .map(|(key, value)| pb::StoreEntry { key, value })
                 .collect(),
             groups,
-            pinned_root: self.pinned_root().map(|r| r.to_vec()).unwrap_or_default(),
+            pinned_root: self
+                .session
+                .pinned_root()
+                .map(|r| r.to_vec())
+                .unwrap_or_default(),
             member_profiles,
             behind_keys,
             // Never a replica's: a reload follows the hub again.
-            space: self.reading().map_or(self.space(), |(_, space)| *space),
+            space: self
+                .session
+                .reading()
+                .map_or(self.space(), |(_, space)| *space),
             replay_from,
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
@@ -126,8 +133,10 @@ impl Engine {
         self.history.save(&mut state);
         self.save_unsettled(&mut state);
         self.messages.save(&mut state);
-        self.outbox
-            .save(&mut state, self.session.server_clock.at(self.out.clock.now));
+        self.outbox.save(
+            &mut state,
+            self.session.server_clock().at(self.out.clock.now),
+        );
         state.encode_to_vec()
     }
 
@@ -202,7 +211,7 @@ impl Engine {
             engine.device.device_key(),
             plan.replay_from,
         );
-        engine.set_space(state.space);
+        engine.session.set_space(state.space);
         if let Some(group_names) = plan.naming.shared() {
             engine.assignment = Assignment::new(GroupMode::Shared);
             engine.group_names = group_names;

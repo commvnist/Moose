@@ -40,7 +40,7 @@ impl<'a> OutboxHost<'a> {
     }
 
     pub(super) fn server_now(&self) -> u64 {
-        self.0.session.server_clock.at(self.0.out.clock.now)
+        self.0.session.server_clock().at(self.0.out.clock.now)
     }
 
     pub(super) fn waits_until(&self, at: u64) -> u64 {
@@ -210,7 +210,7 @@ impl<'a> OutboxView<'a> {
     }
 
     pub(super) fn server_clock_at(&self, now: u64) -> u64 {
-        self.0.session.server_clock.at(now)
+        self.0.session.server_clock().at(now)
     }
 
     pub(super) fn waits_until(&self, at: u64) -> u64 {

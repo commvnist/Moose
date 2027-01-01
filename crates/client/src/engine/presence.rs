@@ -82,7 +82,7 @@ impl Engine {
     /// What `member` says of themselves now; `None` where they said
     /// nothing, or nothing that counts.
     pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
-        let server_now = self.session.server_clock.at(self.out.clock.now);
+        let server_now = self.session.server_clock().at(self.out.clock.now);
         self.presence.statuses.status_of(server_now, member)
     }
 

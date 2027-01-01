@@ -236,7 +236,7 @@ impl Engine {
 
     /// What is known here of the server's clock.
     pub fn server_clock(&self) -> ServerClock {
-        self.session.server_clock
+        *self.session.server_clock()
     }
 
     /// Whether `channel` is a forum channel, by the log as replayed so far.

@@ -33,7 +33,7 @@ impl Engine {
                 self.news();
                 self.moved_on(slot);
                 self.session
-                    .server_clock
+                    .server_clock_mut()
                     .heard(a.server_time, self.out.clock.now);
                 if sealed
                     && let Some(Outgoing::Text(text)) =
@@ -138,7 +138,7 @@ impl Engine {
                         let mut message = Message::new(at, shown, false);
                         message.server_knows = !sealed;
                         if matches!(message.kind, rich::Kind::Text) {
-                            message.profile_key = self.session.profile_key.clone();
+                            message.profile_key = self.session.profile_key().clone();
                             message.thread = queued.thread();
                             message.title = queued.title().to_owned();
                             if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
