@@ -32,6 +32,14 @@ impl Engine {
         self.outbox.last_sent_in(channel)
     }
 
+    pub(crate) fn inflight_requests(&self) -> &BTreeMap<u64, (Pending, Request)> {
+        self.out.requests.inflight_requests()
+    }
+
+    pub(crate) fn queued_requests(&self) -> &VecDeque<(u64, Pending, Request)> {
+        self.out.requests.queued_requests()
+    }
+
     pub(crate) fn server_name(&self) -> &str {
         self.session.server_name()
     }

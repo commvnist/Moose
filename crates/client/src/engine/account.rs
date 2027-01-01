@@ -592,12 +592,6 @@ impl Engine {
         self.pump();
     }
 
-    pub(super) fn queued_identity_update(&self) -> bool {
-        self.changes()
-            .iter()
-            .any(|a| matches!(a.change, Change::UpdateIdentity(_)))
-    }
-
     /// Raises [`Event::OwnDocument`] for an applied entry carrying a newer
     /// document of this identity than this device's, which another of its
     /// devices put in the log (a device added, say), once per version; and

@@ -83,7 +83,7 @@ impl Engine {
 
     /// How many changes the server hasn't answered for yet.
     pub fn changes_waiting(&self) -> usize {
-        self.changes().len() + usize::from(self.submitting() || self.has_unanswered())
+        self.out.requests.changes_waiting()
     }
 
     /// When the next change to `c` is dated ([`Clock::next_time`]).
@@ -424,7 +424,7 @@ impl Engine {
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }
         let listed = self.log_lists_this_device();
-        if self.log_needs_document() && !self.queued_identity_update() {
+        if self.log_needs_document() && !self.out.requests.queued_identity_update() {
             // Only devices the log lists can read channels, and a change
             // another device made (a new or removed device) reaches this
             // log from whichever of the identity's devices connects.

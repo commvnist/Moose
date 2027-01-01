@@ -469,6 +469,30 @@ impl Asked {
 }
 
 impl Requests {
+    /// As [`crate::Engine::changes_waiting`].
+    pub(crate) fn changes_waiting(&self) -> usize {
+        self.changes().len() + usize::from(self.submitting() || self.has_unanswered())
+    }
+
+    /// Whether a change that brings this identity's document to the log waits.
+    pub(crate) fn queued_identity_update(&self) -> bool {
+        self.changes()
+            .iter()
+            .any(|a| matches!(a.change, Change::UpdateIdentity(_)))
+    }
+
+    /// Whether the person removed somebody and the server hasn't taken that
+    /// yet: what they write after it isn't for whoever goes.
+    pub(crate) fn is_removing(&self) -> bool {
+        let sent = self.submitted().into_iter().filter(|_| self.submitting());
+        self.changes().iter().chain(sent).any(|asked| {
+            matches!(
+                asked.change,
+                Change::Kick(_) | Change::Ban(_) | Change::RemoveBot(_)
+            )
+        })
+    }
+
     /// The person's change sent and not answered.
     pub(super) fn unanswered(&self, member: bool) -> Option<Unanswered> {
         if let Some(waiting) = &self.unanswered {

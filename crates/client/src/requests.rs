@@ -327,6 +327,37 @@ pub(crate) fn in_parts(request: &Request) -> bool {
 
 /// What the engine reads and changes of the requests.
 impl Requests {
+    /// As [`crate::Engine::awaits_much`].
+    #[must_use]
+    pub(crate) fn awaits_much(&self) -> bool {
+        self.requests.values().any(|(pending, _)| {
+            matches!(
+                pending,
+                Pending::MoveSpace { .. }
+                    | Pending::KeepReplica { .. }
+                    | Pending::GatherReports { .. }
+                    | Pending::Entries
+                    | Pending::LogAhead
+                    | Pending::Attestations
+                    | Pending::Statuses { .. }
+                    | Pending::Commits { .. }
+                    | Pending::Welcome { .. }
+                    | Pending::Segments { .. }
+                    | Pending::LeftSegments { .. }
+                    | Pending::Groups
+                    | Pending::ControlRows { .. }
+                    | Pending::Posts { .. }
+                    | Pending::Thread { .. }
+                    | Pending::History { .. }
+                    | Pending::PinLists { .. }
+                    | Pending::Reports
+                    | Pending::ReportMessage(_)
+                    | Pending::WebhookPosts
+                    | Pending::Deletions { .. }
+            )
+        })
+    }
+
     pub(crate) fn allocate_request_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -385,6 +416,7 @@ impl Requests {
         sent.chain(queued)
     }
 
+    #[cfg(test)]
     pub(crate) fn inflight_requests(&self) -> &BTreeMap<u64, (Pending, Request)> {
         &self.requests
     }

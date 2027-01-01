@@ -36,15 +36,6 @@ impl Engine {
         self.out.requests.pending_requests()
     }
 
-    pub(crate) fn inflight_requests(&self) -> &BTreeMap<u64, (Pending, Request)> {
-        self.out.requests.inflight_requests()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queued_requests(&self) -> &VecDeque<(u64, Pending, Request)> {
-        self.out.requests.queued_requests()
-    }
-
     pub(crate) fn clear_pending_requests(&mut self) {
         self.out.requests.clear_pending_requests();
     }
@@ -54,32 +45,7 @@ impl Engine {
     /// and one is always due where a call is just back.
     #[must_use]
     pub fn awaits_much(&self) -> bool {
-        self.inflight_requests().values().any(|(pending, _)| {
-            matches!(
-                pending,
-                Pending::MoveSpace { .. }
-                    | Pending::KeepReplica { .. }
-                    | Pending::GatherReports { .. }
-                    | Pending::Entries
-                    | Pending::LogAhead
-                    | Pending::Attestations
-                    | Pending::Statuses { .. }
-                    | Pending::Commits { .. }
-                    | Pending::Welcome { .. }
-                    | Pending::Segments { .. }
-                    | Pending::LeftSegments { .. }
-                    | Pending::Groups
-                    | Pending::ControlRows { .. }
-                    | Pending::Posts { .. }
-                    | Pending::Thread { .. }
-                    | Pending::History { .. }
-                    | Pending::PinLists { .. }
-                    | Pending::Reports
-                    | Pending::ReportMessage(_)
-                    | Pending::WebhookPosts
-                    | Pending::Deletions { .. }
-            )
-        })
+        self.out.requests.awaits_much()
     }
 
     pub(crate) fn has_unanswered(&self) -> bool {

@@ -665,18 +665,6 @@ impl Engine {
         })
     }
 
-    /// Whether the person removed somebody and the server hasn't taken that
-    /// yet: what they write after it isn't for whoever goes.
-    fn is_removing(&self) -> bool {
-        let sent = self.submitted().into_iter().filter(|_| self.submitting());
-        self.changes().iter().chain(sent).any(|asked| {
-            matches!(
-                asked.change,
-                Change::Kick(_) | Change::Ban(_) | Change::RemoveBot(_)
-            )
-        })
-    }
-
     /// Seals and sends the oldest item queued in a channel the slot's
     /// group carries (the first such channel by id), if the group is
     /// ready.
@@ -690,7 +678,7 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
-        if self.is_removing() {
+        if self.out.requests.is_removing() {
             // Whoever is on their way out is still in the group.
             let look = self.out.clock.now_ms + catch_up::RETRY_MS;
             let s = self.groups.slots.entry(slot).or_default();
