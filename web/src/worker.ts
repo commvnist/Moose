@@ -259,9 +259,7 @@ import {
   knownHost,
   memberConnKey,
   memberConns,
-  noteReadCopy,
   saved,
-  serves,
   setHistory,
   setSaved,
   setStore,
@@ -273,6 +271,7 @@ import { hubOf, onItsOwn, readOnly } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
+import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy, seekCopy } from "./worker/copies";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -307,7 +306,7 @@ import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 
 // Before anything else runs: what features call upwards.
-join({ persist, push, after, afterSpace, flush, moveConversation, callHolds });
+join({ persist, push, after, afterSpace, flush, moveConversation, callHolds, connAt, connFor, close, returnCommunity, readFrom });
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -718,12 +717,6 @@ function giveUpUnstoredOne(key: string, kept: KeptUnsent | KeptEdit) {
   row.failed = true;
   keepUnsent(where, row, sent.request);
 }
-
-/// Conversations whose copy is being looked for on the servers their log
-/// names to keep copies, by key: the server asked now, and those left.
-const seeking = new Map<string, { at: string; left: string[] }>();
-/// Connections opened only to look for or read such copies, by host.
-const copyConns = new Set<string>();
 
 /// Another tab set this device's lock or changed the account's keys: this
 /// one's are gone, so the page reloads rather than writing what the new key
@@ -2081,7 +2074,7 @@ async function copyStates(page?: string): Promise<Record<string, CopyState>> {
   const states = (communityCopies(c)?.named ?? []).map(async (to): Promise<[string, CopyState]> => {
     const host = hostFor(to);
     if (!host || !root) return [to, "unknown"];
-    if (!c.member && !conns.has(host)) copyConns.add(host);
+    if (!c.member && !conns.has(host)) openedForCopy(host);
     const target = c.member ? memberConnFor(c.host, host) : connFor(host);
     const until = Date.now() + COPY_STATE_MS;
     target.movesHere++;
@@ -2116,7 +2109,7 @@ async function moveCommunity(to: string, page?: string) {
   if (!root || !host) throw new Problem("Open the community first.");
   const hub = c.community ? { host: c.community.host, space: c.community.space } : { host: c.host, space: "0" };
   // Known by a member key, it asks there with that key.
-  if (!c.member && !conns.has(host)) copyConns.add(host);
+  if (!c.member && !conns.has(host)) openedForCopy(host);
   const target = c.member ? memberConnFor(c.host, host) : connFor(host);
   const deadline = Date.now() + MOVE_TIMEOUT_MS;
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -10725,164 +10718,6 @@ function readFrom(hub: Conn, s: Space, copy: { host: string; space: string }) {
   if (at.signedIn) {
     s.session.open_space(Date.now());
     afterSpace(at, s);
-  }
-  push();
-}
-
-// -- Copies kept for the hub's network ----------------------------------------------
-
-/// Looks for a copy of conversation `s` on the servers its log names to
-/// keep copies, in the log's order (past the hub, and the home where it
-/// can't be reached): asks each in turn, by a connection that only signs
-/// in, to keep one (`KeepReplica`), which a server keeping one for the
-/// network answers with where it is.
-function seekCopy(s: Space) {
-  if (!saved || seeking.has(s.key)) return;
-  const hub = serverName(s.host);
-  const left = (s.screen.view?.community?.replicaServers ?? [])
-    .filter((d) => d !== hub)
-    .map(hostFor)
-    .filter((h): h is string => h !== null && !(h === saved!.home && saved!.unreachable?.[h] !== undefined));
-  nextCopy(s.key, left);
-}
-
-/// Asks the next of `left` for conversation `key`'s copy; stops looking
-/// once none is left.
-function nextCopy(key: string, left: string[]) {
-  const [at, ...rest] = left;
-  if (at === undefined) {
-    seeking.delete(key);
-    return;
-  }
-  seeking.set(key, { at, left: rest });
-  const s = findSpace(key);
-  // A community known by a member key asks with that key.
-  if (s && keyedOf(s) !== null) {
-    const c = connAt(s, at);
-    if (c.signedIn) askForCopies(c);
-    return;
-  }
-  if (!conns.has(at)) copyConns.add(at);
-  const c = connFor(at);
-  if (c.signedIn) askForCopies(c);
-}
-
-/// `c`'s connection closed before it signed in: each conversation whose
-/// copy was looked for there, while its hub still can't be reached, is
-/// looked for on the next server instead. Once none is left the search
-/// ends, and the hub's next failed reconnect starts it again from the
-/// first (`readReplicasLater`). `c` closes if it was opened only for that.
-function copyUnreached(c: Conn) {
-  for (const [key, sought] of [...seeking]) {
-    if (sought.at !== c.host) continue;
-    const s = findSpace(key);
-    if (s && !serves(c, s)) continue;
-    const hub = s && connOf(s);
-    if (s && hub && !hub.signedIn && !s.reading) {
-      nextCopy(key, sought.left);
-    } else {
-      seeking.delete(key);
-    }
-  }
-  closeIfIdle(c);
-}
-
-/// Asks `c`, signed in, for the copy of each conversation looked for
-/// there.
-function askForCopies(c: Conn) {
-  for (const [key, sought] of seeking) {
-    const s = sought.at === c.host ? findSpace(key) : null;
-    const root = s?.screen.view?.community?.root;
-    if (!s || !root || !c.session || s.reading || !serves(c, s)) continue;
-    c.session.ask_replica(serverName(s.host), s.space, root, Date.now());
-  }
-  // Sent once the events being shown, the sign-in among them, are done.
-  queueMicrotask(() => after(c));
-}
-
-/// Closes `c` once nothing uses it, if it was opened only to look for,
-/// read or move to a copy.
-function closeIfIdle(c: Conn) {
-  if (neededFor(c)) return;
-  if (c.via === null) {
-    if (!copyConns.has(c.host) || c.host === saved?.home || saved?.servers[c.host]) return;
-    copyConns.delete(c.host);
-  }
-  close(c);
-}
-
-/// Whether `c` carries something, or something waits on it, besides the
-/// community of `c`'s own: a conversation on it, a move there, a copy
-/// looked for there, or a conversation read from a copy until `c`, its
-/// hub, is reached again. Asked before `c` closes as unused.
-function neededFor(c: Conn): boolean {
-  return (
-    c.spaces.size > 0 ||
-    c.movesHere > 0 ||
-    [...seeking].some(([key, x]) => x.at === c.host && (c.via === null || key === c.via)) ||
-    allConns().some((at) => [...at.spaces.values()].some((s) => readOnly(s) && s.reading!.host === c.host && serves(c, s)))
-  );
-}
-
-/// A server asked for a copy answered: the conversation is read there
-/// when it keeps a complete one, and the next server is asked otherwise.
-/// False when the answer is to no question of this kind.
-function copyAnswered(c: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>): boolean {
-  const entry = [...seeking].find(([key]) => {
-    const s = findSpace(key);
-    return (
-      s &&
-      !s.reading &&
-      seeking.get(key)!.at === c.host &&
-      serves(c, s) &&
-      serverName(s.host) === event.from &&
-      s.space === event.space
-    );
-  });
-  if (!entry) return false;
-  const [key, sought] = entry;
-  const s = findSpace(key)!;
-  const hub = connOf(s);
-  if (event.type === "replicaProgress" && event.stage === "ready" && hub && !hub.signedIn) {
-    seeking.delete(key);
-    noteReadCopy(key, { host: c.host, space: event.to });
-    readFrom(hub, s, { host: c.host, space: event.to });
-  } else if (hub && !hub.signedIn) {
-    nextCopy(key, sought.left);
-  } else {
-    seeking.delete(key);
-  }
-  closeIfIdle(c);
-  return true;
-}
-
-/// `hub` signed in again: the conversations read from replicas meanwhile
-/// return to it, as does its own community if no copy was found yet.
-function backToHub(hub: Conn) {
-  const own = hub.community;
-  if (own && onItsOwn(hub, own)) {
-    seeking.delete(own.key);
-    queueMicrotask(() => returnCommunity(hub, own));
-  }
-  for (const c of allConns()) {
-    for (const s of [...c.spaces.values()]) {
-      if (s.reading?.host !== hub.host || s.relayed || !serves(hub, s) || !s.session?.back_to_hub()) continue;
-      c.spaces.delete(s.key);
-      forgetReadCopy(s.key);
-      s.host = s.reading.host;
-      s.space = s.reading.space;
-      s.reading = null;
-      hub.spaces.set(s.key, s);
-      if (s.of === hub.host && s.space === "0") {
-        // Its own community, signed in on `hub`'s connection itself, once
-        // the sign-in being shown is done.
-        queueMicrotask(() => returnCommunity(hub, s));
-        continue;
-      }
-      s.session.open_space(Date.now());
-      afterSpace(hub, s);
-    }
-    if (c !== hub) closeIfIdle(c);
   }
   push();
 }

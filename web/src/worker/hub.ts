@@ -13,6 +13,11 @@ export interface Hub {
   flush: (c: Conn) => void;
   moveConversation: (key: string, to: string, placement?: boolean) => Promise<void>;
   callHolds: (view: View | null) => boolean;
+  connAt: (s: Space, host: string) => Conn;
+  connFor: (host: string) => Conn;
+  close: (c: Conn) => void;
+  returnCommunity: (c: Conn, s: Space) => void;
+  readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
 }
 
 const early = (name: keyof Hub) => (): never => {
@@ -27,6 +32,11 @@ export const hub: Hub = {
   flush: early("flush"),
   moveConversation: early("moveConversation"),
   callHolds: early("callHolds"),
+  connAt: early("connAt"),
+  connFor: early("connFor"),
+  close: early("close"),
+  returnCommunity: early("returnCommunity"),
+  readFrom: early("readFrom"),
 };
 
 let joined = false;

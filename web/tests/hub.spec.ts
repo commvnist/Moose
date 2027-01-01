@@ -15,6 +15,15 @@ test("a call through the hub names what was called too early, and reaches the wo
     flush: () => void called.push("flush"),
     moveConversation: async () => void called.push("moveConversation"),
     callHolds: () => false,
+    connAt: () => {
+      throw new Error("not called");
+    },
+    connFor: () => {
+      throw new Error("not called");
+    },
+    close: () => void called.push("close"),
+    returnCommunity: () => void called.push("returnCommunity"),
+    readFrom: () => void called.push("readFrom"),
   };
   join(parts);
   void hub.persist();
