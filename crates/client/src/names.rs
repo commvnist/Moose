@@ -231,6 +231,12 @@ impl Names {
         self.names_keys.opens_most(view.community()?)
     }
 
+    /// Until when the log's newest names key is waited for (ms), where it
+    /// isn't here.
+    pub(crate) fn newest_missing_until(&self) -> Option<u64> {
+        self.newest_missing.as_ref().map(|m| m.until())
+    }
+
     fn newest_names_key_held(&self, view: &NamesView<'_>) -> Option<NamesKey> {
         self.names_keys.newest(view.community()?)
     }
@@ -877,10 +883,6 @@ impl Engine {
             .map(|a| a.change.clone())
             .collect();
         self.keep_anew(&keep);
-    }
-
-    pub(crate) fn newest_missing(&self) -> Option<&lost::Missing> {
-        self.names.newest_missing.as_ref()
     }
 
     pub(crate) fn remember_anew(&mut self, change: &Change) {

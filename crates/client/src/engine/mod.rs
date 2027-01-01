@@ -9,6 +9,7 @@ mod commits;
 mod frames;
 mod joining;
 mod log;
+mod presence;
 mod pump;
 mod queue;
 mod reading;
@@ -39,7 +40,7 @@ pub struct Engine {
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     pub(crate) queued: Vec<pb::QueuedSince>,
     /// Who is online, their statuses, and the round trips they shared.
-    pub(crate) presence: presence::Presence,
+    presence: crate::presence::Presence,
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     pub(crate) outbox: outbox::Outbox,
@@ -191,7 +192,7 @@ impl Engine {
 
     /// Members with a device connected now.
     pub fn online(&self) -> &BTreeSet<PublicKey> {
-        &self.presence.online.members
+        self.presence.online()
     }
 
     /// The text channels this identity may view, by position then id, with

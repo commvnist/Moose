@@ -25,6 +25,11 @@ impl Clock {
     pub(crate) fn next_time(self, c: &Community) -> u64 {
         self.now.max(c.head_time)
     }
+
+    /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
+    pub(crate) fn waits_until(self, at: u64) -> u64 {
+        at.saturating_add(self.set_back_ms)
+    }
 }
 
 /// The engine's way out.

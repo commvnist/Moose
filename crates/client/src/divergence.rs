@@ -366,7 +366,7 @@ impl Engine {
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
         self.history.goes_on_as(&before.history);
-        self.presence.statuses.goes_on_as(&before.presence.statuses);
+        self.presence_goes_on_as(before);
     }
 
     /// Whether `entry` is a failover that moved this conversation to the

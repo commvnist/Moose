@@ -119,6 +119,6 @@ impl Engine {
 
     /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
     pub(crate) fn waits_until(&self, at: u64) -> u64 {
-        at.saturating_add(self.out.clock.set_back_ms)
+        self.out.clock.waits_until(at)
     }
 }

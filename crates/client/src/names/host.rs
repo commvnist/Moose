@@ -147,7 +147,7 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn reopen_statuses(&mut self) {
-        self.engine.presence.statuses.reopen();
+        self.engine.reopen_statuses();
     }
 
     pub(super) fn carry_names_key(&mut self, key: moose_core::names::NamesKey) {

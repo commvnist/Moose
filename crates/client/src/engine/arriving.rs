@@ -68,11 +68,7 @@ impl Engine {
             }
             Some(E::Presence(p)) => {
                 if let Ok(who) = PublicKey::from_bytes(&p.identity) {
-                    let changed = if p.online {
-                        self.presence.online.members.insert(who)
-                    } else {
-                        self.presence.online.members.remove(&who)
-                    };
+                    let changed = self.presence.online_changes(who, p.online);
                     if changed {
                         if p.online {
                             self.somebody_may_add_anew();
@@ -397,9 +393,12 @@ impl Engine {
             }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
             Some(pb::content::Kind::Measurements(m)) => {
-                self.presence
-                    .measured
-                    .take(opened.device, &m, server_time, self.out.clock.now);
+                self.presence.measured_mut().take(
+                    opened.device,
+                    &m,
+                    server_time,
+                    self.out.clock.now,
+                );
             }
             Some(kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_))) => {
                 let by = (opened.device, opened.identity, opened.epoch);

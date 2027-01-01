@@ -111,11 +111,11 @@ impl Engine {
     }
 
     pub(crate) fn online_mut(&mut self) -> &mut BTreeSet<PublicKey> {
-        &mut self.presence.online.members
+        self.presence.online_mut()
     }
 
     pub(crate) fn set_online(&mut self, online: BTreeSet<PublicKey>) {
-        self.presence.online.members = online;
+        *self.presence.online_mut() = online;
     }
 
     pub(crate) fn group_names(&self) -> &GroupNames {
@@ -203,7 +203,30 @@ impl Engine {
     }
 
     pub(crate) fn set_presence_known(&mut self, known: bool) {
-        self.presence.online.known = known;
+        self.presence.set_online_known(known);
+    }
+
+    pub(crate) fn presence(&self) -> &crate::presence::Presence {
+        &self.presence
+    }
+
+    pub(crate) fn presence_mut(&mut self) -> &mut crate::presence::Presence {
+        &mut self.presence
+    }
+
+    pub(crate) fn seem_offline(&mut self) {
+        self.presence.statuses_mut().seem_offline();
+    }
+
+    /// As right after signing in, before the app said whether they do.
+    pub(crate) fn seem_undecided(&mut self) {
+        let now_ms = self.out.clock.now_ms;
+        self.presence.statuses_mut().seem_undecided(now_ms);
+    }
+
+    /// See [`crate::presence::Statuses::set_hidden`].
+    pub(crate) fn set_statuses_hidden(&mut self, hidden: Option<bool>) {
+        self.presence.statuses_mut().set_hidden(hidden);
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {

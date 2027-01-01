@@ -327,7 +327,15 @@ impl Session {
         true
     }
 
-    fn is_reading(&self) -> bool {
+    pub(crate) fn signed_in(&self) -> bool {
+        self.signed_in
+    }
+
+    pub(crate) fn member(&self) -> bool {
+        self.member
+    }
+
+    pub(crate) fn is_reading(&self) -> bool {
         self.reading.is_some() && !self.relaying
     }
 
