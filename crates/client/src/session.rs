@@ -335,6 +335,12 @@ impl Session {
         &self.server_name
     }
 
+    /// For tests of a module that only looks at whether it is signed in.
+    #[cfg(test)]
+    pub(crate) fn seem_signed_in(&mut self) {
+        self.signed_in = true;
+    }
+
     pub(crate) fn member(&self) -> bool {
         self.member
     }

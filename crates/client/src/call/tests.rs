@@ -1,6 +1,9 @@
 use super::*;
 use crate::engine::tests::engine;
+use crate::groups::Groups;
 use crate::groups::opened::tests::{member, private, sight};
+use crate::out::{Clock, Out};
+use crate::session::Session;
 use crate::*;
 use moose_core::call_keys::{self, Party, Place};
 use moose_core::community::invite_code_hash;
@@ -621,4 +624,78 @@ fn a_call_is_due_only_while_something_can_be_done_for_it() {
         turns += 1;
         assert!(turns < 50, "{turns} times in {} ms", now + 600_000 - end);
     }
+}
+
+/// The requests asked and not yet sent, which are then gone.
+fn asked(out: &mut Out) -> Vec<Request> {
+    let queued = out.requests.take_queued_requests();
+    queued.into_iter().map(|(_, _, request)| request).collect()
+}
+
+#[test]
+fn calls_ask_and_tell_by_what_they_are_lent_alone() {
+    let (me, device) = (SigningKey::generate(), SigningKey::generate());
+    let mut session = Session::new("here.example", Intent::SignIn);
+    session.seem_signed_in();
+    let (document, groups) = (Signed::default(), Groups::default());
+    let now_ms = 1_000_000;
+    let around = Around {
+        me: me.public(),
+        device: &device,
+        document: &document,
+        session: &session,
+        community: None,
+        log: &[],
+        groups: &groups,
+        current: true,
+        listed: true,
+        clock: Clock {
+            now: now_ms / 1000,
+            now_ms,
+            set_back_ms: 0,
+        },
+    };
+    let (mut calls, mut out) = (Calls::default(), Out::default());
+    let join = |channel, via: &str| {
+        let via = via.into();
+        Request::JoinVoice(pb::JoinVoice { channel, via })
+    };
+    let presence = |here| Request::CallPresence(pb::CallPresence { channel: 7, here });
+    let ticket = |channel, via: &str| CallReply::Ticket {
+        channel,
+        via: via.into(),
+        ticket: Signed::default(),
+    };
+
+    // The way in is asked for once, however often the call goes on.
+    calls.join_call(&around, &mut out, 7, "here.example");
+    calls.sync_call(&around, &mut out, 7);
+    assert_eq!(asked(&mut out), [join(7, "here.example")]);
+    // A ticket to a server that nobody here calls home is not used.
+    calls.join_call(&around, &mut out, 8, "else.example");
+    assert_eq!(
+        calls.answered(&around, &mut out, ticket(8, "else.example")),
+        None
+    );
+    assert!(matches!(
+        out.events().last(),
+        Some(Event::CallLeft { channel: 8, .. })
+    ));
+    assert_eq!(calls.channels(), [7]);
+    let _ = asked(&mut out);
+
+    // One held elsewhere hears from this device who is in its room.
+    calls.answered(&around, &mut out, ticket(7, "here.example"));
+    assert!(matches!(
+        out.events().last(),
+        Some(Event::CallTicket { channel: 7, .. })
+    ));
+    assert!(calls.call_room(&around, &mut out, 7, &[device.public()]));
+    assert_eq!(asked(&mut out), [presence(true)]);
+    assert_eq!(calls.calls_wakeup(now_ms), Some(now_ms + PRESENCE_EVERY_MS));
+    // Without a log there is nothing to step.
+    assert!(calls.step_call(&around, &mut out, 7).is_none());
+    calls.forget_call(&around, &mut out, 7);
+    assert_eq!(asked(&mut out), [presence(false)]);
+    assert!(calls.channels().is_empty());
 }
