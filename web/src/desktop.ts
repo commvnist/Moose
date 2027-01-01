@@ -3,6 +3,7 @@
 // page along, so each has what the other knows.
 
 import type { AppServers } from "./appServers";
+import { desktopBridge } from "./platform/electron";
 import type { KeyStoreError } from "./shared/keyStore";
 
 export interface DesktopBridge {
@@ -58,4 +59,4 @@ export interface LinkPage {
   image: { type: string; bytes: Uint8Array } | null;
 }
 
-export const desktop: DesktopBridge | undefined = (globalThis as { mooseDesktop?: DesktopBridge }).mooseDesktop;
+export const desktop: DesktopBridge | undefined = desktopBridge();

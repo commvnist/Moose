@@ -4,8 +4,9 @@
 // Null on the website, in the desktop app and with an older WebView.
 
 import { NoFinger } from "./fingerError";
+import { fingerBridge } from "./platform/androidBridges";
 
-interface MooseFinger {
+export interface MooseFinger {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
 }
@@ -28,7 +29,7 @@ export interface FingerBridge {
   off(): Promise<void>;
 }
 
-const phone = (globalThis as { mooseFinger?: MooseFinger }).mooseFinger;
+const phone = fingerBridge();
 const asked = new Map<string, (answer: Answer) => void>();
 
 /// No time ends it: the person may take long, and Android ends its question

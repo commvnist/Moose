@@ -522,15 +522,7 @@ const PINS = {
     "Set": 23,
     "asUnknownAs": 2
   },
-  "platformGlobals": {
-    "desktop.ts": 2,
-    "finger.ts": 2,
-    "log/opened.ts": 2,
-    "phoneCall.ts": 2,
-    "phoneMove.ts": 6,
-    "phonePasskey.ts": 2,
-    "phonePush.ts": 2
-  },
+  "platformGlobals": {},
   "vitePackaged": {
     "offline.ts": 3,
     "shared/disk.ts": 1,

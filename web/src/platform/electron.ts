@@ -13,6 +13,11 @@ const WAIT_MS = 30_000;
 const inTime = (answer: Promise<KeyStoreAnswer>) =>
   Promise.race([answer, new Promise<KeyStoreAnswer>((resolve) => setTimeout(resolve, WAIT_MS, { error: "later" }))]);
 
+/// The preload script's bridge: absent outside the desktop app.
+export function desktopBridge(): DesktopBridge | undefined {
+  return (globalThis as { mooseDesktop?: DesktopBridge }).mooseDesktop;
+}
+
 export function electron(desktop: DesktopBridge, env: PlatformEnvironment): Platform {
   return {
     ...env,

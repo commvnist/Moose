@@ -5,9 +5,10 @@
 // page doesn't run. So it is told what the
 // places are called that a push can name.
 
+import { pushBridge } from "./platform/androidBridges";
 import { mayOpen } from "./shared/disk";
 
-interface MoosePush {
+export interface MoosePush {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
 }
@@ -54,7 +55,7 @@ interface NamedPlace {
   until?: number | null;
 }
 
-const bridge = (globalThis as { moosePush?: MoosePush }).moosePush;
+const bridge = pushBridge();
 
 const asked = new Map<string, (answer: Record<string, unknown>) => void>();
 
