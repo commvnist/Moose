@@ -21,6 +21,7 @@ use moose_proto::v1::{self as pb, Signed};
 
 use super::Names;
 use super::host::{NamesHost, NamesView};
+use crate::layout::Seen;
 use crate::random_below;
 use crate::{Id, Keep, Outgoing};
 
@@ -383,13 +384,13 @@ impl Names {
 
     /// Whether this device could tell anyone a new key: it reads a text
     /// channel with someone else, or `c` has nobody else.
-    pub(crate) fn names_key_reaches(&self, view: &NamesView<'_>, c: &Community) -> bool {
-        let me = view.identity();
+    pub(crate) fn names_key_reaches(&self, seen: &Seen<'_>, c: &Community) -> bool {
+        let me = seen.me;
         let sees = |who: &PublicKey, channel| {
-            let may = c.channel_permissions(who, channel, view.now());
+            let may = c.channel_permissions(who, channel, seen.now);
             may.contains(Permissions::VIEW_CHANNEL)
         };
-        let mut texts = view.text_channel_ids().into_iter();
+        let mut texts = seen.text_channel_ids().into_iter();
         c.members.len() < 2 || texts.any(|ch| c.members.keys().any(|m| *m != me && sees(m, ch)))
     }
 

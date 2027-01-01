@@ -288,7 +288,7 @@ impl Engine {
             self.set_races(0);
             return self.submit_next();
         }
-        if renews && !self.names_key_stands(c, &entry) {
+        if renews && !self.names.names_key_stands(c, &entry) {
             return self.submit_next();
         }
         self.submit(entry, String::new());

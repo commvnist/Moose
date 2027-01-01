@@ -82,10 +82,6 @@ impl<'a> NamesHost<'a> {
         self.engine.is_reading()
     }
 
-    pub(super) fn submitting(&self) -> bool {
-        self.engine.submitting()
-    }
-
     pub(super) fn appears_offline(&self) -> Option<bool> {
         self.engine.appears_offline()
     }
@@ -100,10 +96,6 @@ impl<'a> NamesHost<'a> {
 
     pub(super) fn reads_texts(&self, channel: Id) -> bool {
         self.engine.reads_texts(channel)
-    }
-
-    pub(super) fn changes(&self) -> &VecDeque<Asked> {
-        self.engine.changes()
     }
 
     pub(super) fn changes_mut(&mut self) -> &mut VecDeque<Asked> {
@@ -124,6 +116,10 @@ impl<'a> NamesHost<'a> {
 
     pub(super) fn submit_next(&mut self, state: &mut Names) {
         self.with_state(state, |engine| engine.submit_next());
+    }
+
+    pub(super) fn plan_names_key(&mut self, state: &mut Names) {
+        self.with_state(state, |engine| engine.plan_names_key());
     }
 
     pub(super) fn sync_slot(&mut self, state: &mut Names, slot: Id) {

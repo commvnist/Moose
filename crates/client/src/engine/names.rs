@@ -239,6 +239,34 @@ impl Engine {
         }
     }
 
+    /// Draws when to name a new key, if one is due that this app may name.
+    pub(crate) fn plan_names_key(&mut self) {
+        let offline = self.appears_offline();
+        let (names, around, _) = self.names_parts();
+        names.plan_names_key(&around, offline);
+    }
+
+    pub(crate) fn names_key_due_wakeup(&self) -> Option<u64> {
+        self.names.names_key_due_wakeup(&self.names_around())
+    }
+
+    pub(crate) fn names_key_due_tick(&mut self) {
+        let offline = self.appears_offline();
+        let (names, around, out) = self.names_parts();
+        match names.names_key_due_tick(&around, out, offline) {
+            ToSubmit::Nothing => {}
+            ToSubmit::Change => self.submit_next(),
+        }
+    }
+
+    pub(crate) fn renews_names_key(&self, change: &Change) -> bool {
+        self.names.renews_names_key(self.identity(), change)
+    }
+
+    pub(crate) fn nickname_again(&self, c: &Community) -> Option<Change> {
+        self.names.nickname_again(&self.names_around(), c)
+    }
+
     /// The change that names a key on top of `c` and shows nobody another name.
     pub(crate) fn nickname_anew(&self, c: &Community) -> Option<Change> {
         self.names

@@ -325,7 +325,7 @@ impl Names {
         // Whoever leaves names no key, nor whoever could tell it to nobody.
         let due = (c.names_key_due || removes || held > 1)
             && !matches!(change, Change::Leave(_))
-            && self.names_key_reaches(view, c);
+            && self.names_key_reaches(&view.around().seen, c);
         let community = c.kind == pb::SpaceKind::Community;
         let lacks = key.is_none() && moose_core::names::writes_name(change, community);
         if (held > 0 && (due || lacks))
@@ -416,7 +416,7 @@ impl Names {
         }
         self.carry_names_key(host);
         host.reopen_statuses();
-        self.plan_names_key(host);
+        host.plan_names_key(self);
         true
     }
 
@@ -471,7 +471,7 @@ impl Names {
             self.plan_telling(host, telling::PAGES_COME_MS);
         }
         self.names_key_due_at = None;
-        self.plan_names_key(host);
+        host.plan_names_key(self);
         self.plan_binding(host);
     }
 
@@ -632,31 +632,6 @@ impl Engine {
     pub(crate) fn names_keys_may_come(&mut self) {
         let now_ms = self.out.clock.now_ms;
         self.names.names_keys_may_come(now_ms);
-    }
-
-    /// Draws when to name a new key, if one is due that this app may name.
-    pub(crate) fn plan_names_key(&mut self) {
-        self.with_names(|names, host| names.plan_names_key(host));
-    }
-
-    pub(crate) fn names_key_due_wakeup(&self) -> Option<u64> {
-        self.names.names_key_due_wakeup(&NamesView::new(self))
-    }
-
-    pub(crate) fn names_key_due_tick(&mut self) {
-        self.with_names(|names, host| names.names_key_due_tick(host));
-    }
-
-    pub(crate) fn renews_names_key(&self, change: &Change) -> bool {
-        self.names.renews_names_key(self.identity(), change)
-    }
-
-    pub(crate) fn nickname_again(&self, c: &Community) -> Option<Change> {
-        self.names.nickname_again(&NamesView::new(self), c)
-    }
-
-    pub(crate) fn names_key_stands(&self, c: &Community, entry: &Signed) -> bool {
-        self.names.names_key_stands(c, entry)
     }
 
     #[cfg(test)]
