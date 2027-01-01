@@ -13326,12 +13326,20 @@ async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
     alice_peer.send(general, "before").await;
     owner_peer.text(general, "before").await;
 
-    // Turned on for an hour. She may hear of it before or after her text
-    // leaves: it goes signed in either way, once.
+    // Turned on for an hour, which she hasn't heard of as she writes. She
+    // may read it before or after her text leaves: it asks either way.
     let next = owner_peer.engine.community().unwrap().head_sequence + 1;
     assert!(owner_peer.engine.signed_sending(general, 1, now_ms()));
     owner_peer.at_head(next).await;
     alice_peer.engine.send_text(general, "meanwhile", now_ms());
+    let from = tokio::time::Instant::now();
+    while alice_peer.engine.held_for_signed(general).is_empty() {
+        assert!(from.elapsed() < Duration::from_secs(60), "it didn't ask");
+        alice_peer.run_for(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sealed_texts(&server).await, 1);
+    assert_eq!(signed_texts(&server).await, 0);
+    alice_peer.engine.send_signed(general, now_ms());
     alongside(&mut owner_peer, alice_peer.text(general, "meanwhile")).await;
     owner_peer.text(general, "meanwhile").await;
     assert_eq!(sealed_texts(&server).await, 1);

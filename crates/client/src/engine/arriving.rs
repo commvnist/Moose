@@ -173,6 +173,9 @@ impl Engine {
         if let Some(text) = &mut unopened {
             text.key = self.groups.told_key(channel, text);
         }
+        // A text of a step this device has no key of and no history to ask
+        // for may well be somebody's: it isn't counted as unopened.
+        let mut of_no_key = false;
         let opened = match group.open_live(&m.envelope, newest) {
             Ok(opened) => Ok(opened),
             // Sealed at an epoch this device's group hasn't reached, or
@@ -237,6 +240,10 @@ impl Engine {
                 }
                 _ => Err(false),
             },
+            Err(EncryptionError::NoEpochKey(_)) => {
+                of_no_key = true;
+                Err(false)
+            }
             Err(_) => Err(false),
         }
         // Sealed in another channel of the same group: the server moved it.
@@ -305,10 +312,11 @@ impl Engine {
             }
             // It came while the commits fetched last were on their way.
             Err(true) if again => ch.wait_early(m),
-            Err(_) => {
+            Err(waits) => {
                 if m.deletion {
                     ch.missed_as_it_came();
                 }
+                let text = !m.control && !m.deletion && !m.pins;
                 // Somebody may tell the key it is marked with, and the history has
                 // it where there is no more room for it.
                 let keeps = match unopened {
@@ -325,6 +333,9 @@ impl Engine {
                     self.open_with_told(channel);
                 } else {
                     ch.see(m.id);
+                    if text && !waits && !of_no_key {
+                        self.out.tell(told_unopened(channel, &m));
+                    }
                 }
                 self.fail(Some(channel), UNOPENED);
             }
@@ -432,5 +443,15 @@ impl Engine {
         // too.
         pins::ask_pins(&mut self.out, channel, 0, 1);
         self.ask_deletions(channel);
+    }
+}
+
+/// [`Event::Unopened`] of `m`, for whose key nothing is awaited.
+pub(super) fn told_unopened(channel: Id, m: &pb::StoredMessage) -> Event {
+    Event::Unopened {
+        channel,
+        message: m.id,
+        server_time: m.server_time,
+        device: PublicKey::from_bytes(&m.sender_device).ok(),
     }
 }

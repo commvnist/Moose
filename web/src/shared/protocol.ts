@@ -3,6 +3,7 @@
 // system's key store keeps for this device, which only the page can obtain
 // and which it hands straight to the worker.
 
+import type { Unopened } from "./unopened";
 import type { Range } from "./ranges";
 import type { Change } from "./changes";
 import type { CleanCall } from "./cleaning";
@@ -223,6 +224,9 @@ export type Request =
       previews?: LinkPreview[];
       /// The key of the draft it was written as, which ends with it.
       draft?: string;
+      /// Set by the worker: whether signed sending was on as it was written.
+      /// One written before asks before it goes signed in.
+      sawSigned?: boolean;
       /// Set by the worker as it first goes: 16 random bytes (base64url)
       /// that make every try of it one message to its server.
       sendId?: string;
@@ -305,6 +309,7 @@ export type Request =
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
+  | SignedRequest
   /// The person leaves what `leftOpen` or `stillThere` of the community on
   /// `host` names `id` as it is: this device shows it no more.
   | { op: "letBe"; host: string; id: string }
@@ -897,6 +902,15 @@ export interface Report {
   closedByName: string | null;
 }
 
+/// What is asked where signed sending is, or may be, required.
+export type SignedRequest =
+  /// The person's answer where a channel's view says `signedAsks`: what waits
+  /// goes signed in, or nothing of it does, which answers `{ keys }`, those of
+  /// the messages to take back (`takeBack`).
+  | { op: "answerSigned"; channel: number; send: boolean }
+  /// A moderator removes messages that can't be opened.
+  | { op: "removeUnopened"; channel: number; messages: number[] };
+
 export interface ChannelGrant {
   channel: number;
   permissions: number;
@@ -995,6 +1009,9 @@ export interface Channel {
   tags?: { id: number; name: string }[];
   /// Until when texts here go signed in, Unix seconds; 0: off.
   signedUntil?: number;
+  /// Something written here before that came on waits for the person's answer
+  /// (`answerSigned`).
+  signedAsks?: boolean;
   category: number | null;
   position: number;
   canView: boolean;
@@ -1563,6 +1580,8 @@ export interface Screen {
   /// list of a member who may manage messages has them.
   pins: Record<number, ThreadRef[]>;
   pending: PendingMessage[];
+  /// Messages that couldn't be opened, by channel, for whoever moderates.
+  unopened?: Record<number, Unopened[]>;
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   ready: number[];

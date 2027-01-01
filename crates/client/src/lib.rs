@@ -632,6 +632,17 @@ pub enum Event {
     Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
     MessageDeleted { channel: Id, id: u64 },
+    /// Message `message` opens with nothing and no key for it is awaited:
+    /// whoever moderates is told when there are many. Told again where it is
+    /// read again.
+    Unopened {
+        channel: Id,
+        message: u64,
+        server_time: u64,
+        /// The server's word for which device sent it; none for one that
+        /// went sealed.
+        device: Option<PublicKey>,
+    },
     /// The message that roots a thread was deleted by its sender, and its
     /// replies remain: what the server keeps of it, in history. Its word
     /// alone, so a device holding the message goes on showing it until
@@ -904,6 +915,9 @@ pub struct Sending {
     /// for a text sent again, what its first try said. `None`: a text stays
     /// as the community's timer says now, anything else for good.
     pub lasting: Option<Lasting>,
+    /// Whether it was written knowing that signed sending is on, so that it
+    /// goes signed in without asking. `None`: as it is when queued.
+    pub saw_signed: Option<bool>,
 }
 
 impl Sending {
@@ -914,6 +928,7 @@ impl Sending {
             send_id: None,
             again: false,
             lasting: None,
+            saw_signed: None,
         }
     }
 }
@@ -1390,6 +1405,10 @@ struct Queued {
     quiet: bool,
     /// How long it stays, fixed as it was queued.
     lasting: Lasting,
+    /// Whether it may go signed in where signed sending asks for that: the
+    /// person wrote it knowing it is on, or agreed since. `None` until it is
+    /// queued.
+    saw_signed: Option<bool>,
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
@@ -1417,6 +1436,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            saw_signed: None,
             secrets: Vec::new(),
         }
     }
@@ -1456,6 +1476,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            saw_signed: None,
             secrets: Vec::new(),
         }
     }
@@ -1561,6 +1582,7 @@ impl Queued {
             edit: self.edit.as_deref().cloned(),
             edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
+            saw_signed: self.saw_signed == Some(true),
         }
     }
 
@@ -1594,6 +1616,7 @@ impl Queued {
                 after: timer::counted(q.disappears_after),
                 since: q.target_time,
             },
+            saw_signed: Some(q.saw_signed),
             secrets: q.attach_secrets,
         }
     }

@@ -1561,6 +1561,20 @@ impl Session {
         self.changed = true;
         &mut self.engine
     }
+
+    /// [`event_json`], saying whose device the log holds an unopened
+    /// message's to be, where it knows one.
+    fn with_member(&self, event: &Event) -> Value {
+        let mut json = event_json(event);
+        if let Event::Unopened { device, .. } = event {
+            let member = device.as_ref().and_then(|device| {
+                let mut members = self.engine.community()?.members.iter();
+                members.find(|(_, m)| m.identity.document().device(device).is_ok())
+            });
+            json["member"] = json!(member.map(|(id, _)| hex(id)));
+        }
+        json
+    }
 }
 
 #[wasm_bindgen]
@@ -2344,6 +2358,7 @@ impl Session {
             send_id,
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
+            saw_signed: m["sawSigned"].as_bool(),
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -2418,6 +2433,22 @@ impl Session {
     pub fn answer_away(&mut self, channel: f64, since: f64, send: bool, now_ms: f64) {
         self.changing()
             .answer_away(channel as Id, since as u64, send, now_ms as u64);
+    }
+
+    /// The person's answer where [`Session::view`] showed the channel's
+    /// `signedAsks`: what waits there goes, signed in.
+    pub fn send_signed(&mut self, channel: f64, now_ms: f64) {
+        self.changing().send_signed(channel as Id, now_ms as u64);
+    }
+
+    /// The other answer to it: nothing that waits there goes. Gives the send
+    /// ids of the messages among it as a JSON array of base64, for the app to
+    /// take into a field ([`Session::take_back`]); edits and reactions are
+    /// given up.
+    pub fn keep_for_signed(&mut self, channel: f64, now_ms: f64) -> String {
+        let (channel, now_ms) = (channel as Id, now_ms as u64);
+        let held = self.changing().keep_for_signed(channel, now_ms);
+        Value::from(held.iter().map(|id| b64(id)).collect::<Vec<_>>()).to_string()
     }
 
     /// Whether nothing goes out, and nobody is asked, while nobody in charge
@@ -2969,7 +3000,8 @@ impl Session {
                 JsValue::from(item)
             })
             .collect();
-        let events = Value::Array(events.iter().map(event_json).collect()).to_string();
+        let events = events.iter().map(|event| self.with_member(event));
+        let events = Value::Array(events.collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
             .map_err(|_| JsError::new("frames"))?;
@@ -3115,6 +3147,8 @@ impl Session {
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
                         "signedUntil": ch.signed_until,
+                        // Something written before waits to be asked about.
+                        "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
                         "category": ch.category,
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
@@ -3942,6 +3976,17 @@ fn event_json(event: &Event) -> Value {
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
+        Event::Unopened {
+            channel,
+            message,
+            server_time,
+            ..
+        } => json!({
+            "type": "unopened",
+            "channel": channel,
+            "id": message,
+            "serverTime": server_time,
+        }),
         Event::Failed {
             channel,
             message,

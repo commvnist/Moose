@@ -22,6 +22,13 @@ doesn't exist.
 - **Forum posts can have tags,** up to five of the twenty a forum may have,
   made in its settings. The list shows them and can be filtered by one. Like
   other names, the server can't read them.
+- **Signed sending for a while,** for when a channel is misused. Somebody with
+  Manage Messages can require it in one channel for 1, 8 or 24 hours. Until
+  then the server sees who writes there. Everybody who reads the channel sees
+  that it is on, and what was written before asks before it goes. Moderators
+  are also told when many messages there can't be opened, and can then remove
+  them and time out whom the server says sent them. Servers need the update for
+  this.
 
 ### Changed
 

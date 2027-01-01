@@ -596,6 +596,9 @@ message QueuedText {
   uint64 edited_in = 63;
   // The log's newest entry as it was tried first; 0 where that isn't known.
   uint64 tried_at = 64;
+  // It may go signed in where signed sending asks for that: its writer knew
+  // it was on, or agreed since.
+  bool saw_signed = 65;
 }
 
 message QueuedDeletion {

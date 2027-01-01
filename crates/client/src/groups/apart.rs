@@ -69,6 +69,23 @@ pub(crate) struct Unopened {
     /// was put back to a backup, that may be long after.
     ahead: bool,
     pub(crate) key: TextKey,
+    /// As the server says them, for [`GivenUp`].
+    server_time: u64,
+    device: Option<PublicKey>,
+}
+
+/// So often the key of a text is asked for before it counts as one that nobody
+/// brings.
+const ASKS_BEFORE_GIVING_UP: u32 = 2;
+
+/// A text that opens with no key held, and for whose key nothing more is
+/// expected: the app is told of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GivenUp {
+    pub(crate) id: u64,
+    pub(crate) server_time: u64,
+    /// The server's word for who sent it; none for one sent sealed.
+    pub(crate) device: Option<PublicKey>,
 }
 
 impl Unopened {
@@ -88,6 +105,23 @@ impl Unopened {
             lacking: !group.holds_confirmed_key(m.channel, m.epoch),
             ahead,
             key: TextKey::Unknown,
+            server_time: m.server_time,
+            device: PublicKey::from_bytes(&m.sender_device).ok(),
+        })
+    }
+
+    /// This text, stored as `id` and asked for `times`, if nothing more is
+    /// expected of it.
+    fn given_up(&self, id: u64, times: u32) -> Option<GivenUp> {
+        let no_more = match self.key {
+            TextKey::Useless => true,
+            TextKey::Unknown => times >= ASKS_BEFORE_GIVING_UP,
+            TextKey::Told(..) => false,
+        };
+        (no_more && !self.lacking && !self.ahead).then_some(GivenUp {
+            id,
+            server_time: self.server_time,
+            device: self.device,
         })
     }
 
@@ -212,6 +246,8 @@ pub(crate) struct Stays {
     unopened: BTreeMap<u64, Unopened>,
     /// What came of asking for the keys of those.
     asked: BTreeMap<u64, Asked>,
+    /// Those the app is yet to be told of.
+    given_up: Vec<GivenUp>,
     /// When to look for what is due (ms), and when that is (seconds).
     ask: Option<(u64, u64)>,
     /// The newest control message read, and whether all until then were on this
@@ -283,6 +319,8 @@ impl Stays {
             if text.key == TextKey::Unknown {
                 text.key = self.key_of(id);
             }
+            let times = self.asked(id).times;
+            self.given_up.extend(text.given_up(id, times));
             self.unopened.insert(id, text);
             if self.unopened.len() > UNOPENED_KEPT {
                 self.make_room();
@@ -335,6 +373,10 @@ impl Stays {
         };
         let all = self.unopened.iter().filter(|(_, t)| may(t));
         all.map(|(id, _)| *id).collect()
+    }
+
+    pub(crate) fn take_given_up(&mut self) -> Vec<GivenUp> {
+        std::mem::take(&mut self.given_up)
     }
 
     /// `key` is told for `epoch`, by `from`. What it is the key of keeps it, or
@@ -425,14 +467,18 @@ impl Stays {
             .map(|t| (t.epoch, t.nonce.as_slice(), t.key_mark.as_slice()))
             .collect();
         let is_named = |t: &Unopened| named.contains(&(t.epoch, &t.nonce[..], &t.mark[..MARK]));
-        for (id, _) in self.unopened.iter().filter(|(_, t)| is_named(t)) {
+        for (id, text) in self.unopened.iter().filter(|(_, t)| is_named(t)) {
             let asked = self.asked.entry(*id).or_default();
+            let before = asked.times;
             match by {
                 None => asked.done(at),
                 Some(by) => {
                     let believed = self.coin.of(asked.times, &by);
                     asked.by_another(by, at, believed);
                 }
+            }
+            if before < ASKS_BEFORE_GIVING_UP {
+                self.given_up.extend(text.given_up(*id, asked.times));
             }
         }
         while self.asked.len() > UNOPENED_KEPT {
@@ -609,6 +655,15 @@ impl Groups {
         }
     }
 
+    /// The texts given up since the last call, by their channel.
+    pub(crate) fn take_given_up(&mut self) -> Vec<(Id, GivenUp)> {
+        let all = self.channels.iter_mut().flat_map(|(channel, ch)| {
+            let given = ch.groups.stays.take_given_up();
+            given.into_iter().map(|g| (*channel, g))
+        });
+        all.collect()
+    }
+
     pub(crate) fn stays_saved(&self) -> Vec<pb::ChannelStay> {
         let all = self.channels.iter();
         all.filter_map(|(channel, ch)| ch.groups.stays.saved(*channel, &ch.groups.telling.untold()))
@@ -680,7 +735,42 @@ mod tests {
             lacking: false,
             ahead: false,
             key: TextKey::Unknown,
+            server_time: 1_000,
+            device: None,
         }
+    }
+
+    #[test]
+    fn a_text_is_given_up_once_its_key_was_asked_for_twice() {
+        let mut stays = Stays::default();
+        stays.unopened(1, unopened(5, 1), true);
+        let lacking = Unopened {
+            lacking: true,
+            ..unopened(5, 2)
+        };
+        stays.unopened(2, lacking, true);
+        let asks: Vec<pb::MarkedText> = [1, 2]
+            .map(|key| unopened(5, key))
+            .map(|t| pb::MarkedText {
+                epoch: t.epoch,
+                nonce: t.nonce,
+                key_mark: t.mark[..MARK].to_vec(),
+            })
+            .into();
+        let given = |stays: &mut Stays| {
+            let all = stays.take_given_up().into_iter();
+            all.map(|g| g.id).collect::<Vec<_>>()
+        };
+        stays.asked_for(&asks, None, 1_000, at(1_000));
+        assert!(given(&mut stays).is_empty(), "somebody may still answer");
+        stays.asked_for(&asks, None, 1_031, at(1_031));
+        // Not the one whose epoch's keys are lacking.
+        assert_eq!(given(&mut stays), [1]);
+        stays.asked_for(&asks, None, 1_700, at(1_700));
+        assert!(given(&mut stays).is_empty(), "told once");
+        // Read again, it is told again.
+        stays.unopened(1, unopened(5, 1), true);
+        assert_eq!(given(&mut stays), [1]);
     }
 
     fn reopened(stays: &Stays) -> Stays {

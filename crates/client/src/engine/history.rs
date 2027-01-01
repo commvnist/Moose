@@ -237,11 +237,14 @@ impl Engine {
         self.history.awaits_server(&self.history_around(), channel)
     }
 
-    /// Drops the text of `send_id` where [`Engine::awaits_server`] has it
-    /// wait, as the person took it back: answers as
-    /// [`Engine::forget_queued`].
+    /// Drops the text of `send_id` where [`Engine::awaits_server`] or
+    /// [`Engine::held_for_signed`] has it wait, as the person took it back:
+    /// answers as [`Engine::forget_queued`].
     pub fn take_back(&mut self, send_id: &[u8; 16]) -> Option<Vec<u8>> {
-        if !self.history.may_take_back(&self.history_around(), send_id) {
+        let mut waiting = self.outbox.waiting_channels();
+        let held = waiting.any(|channel| self.held_for_signed(channel).contains(send_id));
+        drop(waiting);
+        if !held && !self.history.may_take_back(&self.history_around(), send_id) {
             return None;
         }
         self.forget_queued(send_id)

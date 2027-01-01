@@ -166,7 +166,7 @@ Who writes in a community is hidden from its server (record 0006). That stays th
 - The same 7 days holds for every other text an app sends signed in to a channel with neither slow mode nor a library: one over the limit, or one the server gave no token for. Before, the server kept that sender for good. Slow mode, libraries, pins, bots and webhook posts keep it as before.
 - While it is on the server takes sealed only deletions of one's own, and gives out no tokens for texts there. A text sent sealed and refused goes signed in, and is stored once.
 - A takeover, or a server that goes onward, doesn't turn it on again: it is off until somebody asks.
-- Everybody in the channel sees that it is on, until when, and who turned it on. A message already waiting asks before it goes.
+- Everybody in the channel sees that it is on, until when, and who turned it on. A message already waiting asks before it goes: **Send**, or **Keep as draft**. An edit or reaction kept back so is given up.
 - Only a member's signed entry turns it on. A server can't, and an app that is asked for it without one says so.
 - What the server says about a sender is its word alone, and the app puts it that way.
 

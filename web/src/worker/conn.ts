@@ -396,6 +396,9 @@ export type EngineEvent =
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
+  /// A message that can't be opened; `member`, whose device the server says
+  /// sent it, by the log.
+  | { type: "unopened"; channel: number; id: number; serverTime: number; member: string | null }
   /// Another server took over from a copy that may have lagged: the numbers
   /// of what was kept here count for nothing until `copiedThrough` says up to
   /// which its copy went. Null where that isn't known.

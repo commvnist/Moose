@@ -352,7 +352,99 @@ impl Engine {
             && !matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text));
         (names_others && self.unsettled().holds(channel))
             || self.waits_for_person(channel, next)
+            || self.waits_before_signing(channel, next)
             || over
+    }
+
+    /// Whether `next` would tell the server who wrote it only because signed
+    /// sending came on since, and so waits for [`Engine::send_signed`]. Not
+    /// what has left already: its answer decides.
+    fn waits_before_signing(&self, channel: Id, next: &Outgoing) -> bool {
+        let Outgoing::Text(text) = next else {
+            return false;
+        };
+        let left = || {
+            let front = self.outbox.front(channel);
+            front.is_some_and(|front| std::ptr::eq(front, next))
+                && self.outbox.with_server(&self.out, channel)
+        };
+        let around = self.outbox_around();
+        (self.outbox.asks_before_signing(&around, channel, text)
+            || (self.fetching_entries()
+                && (self.outbox).asks_the_log_before_signing(&around, channel, text)))
+            && !self.says_nothing(channel, text)
+            && !left()
+    }
+
+    /// The `send_id`s of the texts in `channel` that wait for the person to
+    /// send them signed in, or to keep them.
+    pub fn held_for_signed(&self, channel: Id) -> Vec<[u8; 16]> {
+        let around = self.outbox_around();
+        let held = self
+            .outbox
+            .in_channel(channel)
+            .filter_map(|next| match next {
+                Outgoing::Text(text)
+                    if self.waits_before_signing(channel, next)
+                        && self.outbox.asks_before_signing(&around, channel, text) =>
+                {
+                    Some(text.send_id)
+                }
+                _ => None,
+            });
+        held.collect()
+    }
+
+    /// The other answer: nothing that waits in `channel` goes. The `send_id`s
+    /// of the new messages among it are given, for the app to take back into
+    /// a field; the rest, edits and reactions, is given up and said so.
+    pub fn keep_for_signed(&mut self, channel: Id, now_ms: u64) -> Vec<[u8; 16]> {
+        self.set_time(now_ms);
+        self.news();
+        let held = self.held_for_signed(channel);
+        let mut messages = Vec::new();
+        let mut rest = Vec::new();
+        for next in self.outbox.in_channel(channel) {
+            if let Outgoing::Text(text) = next
+                && held.contains(&text.send_id)
+            {
+                match &text.content.kind {
+                    Some(pb::content::Kind::Text(_)) => messages.push(text.send_id),
+                    _ => rest.push(text.clone()),
+                }
+            }
+        }
+        let gone: BTreeSet<[u8; 16]> = rest.iter().map(|text| text.send_id).collect();
+        self.drop_queued(channel, |text| gone.contains(&text.send_id));
+        for text in rest {
+            self.unsent(channel, &text, "Not sent: signed sending is on here.");
+        }
+        self.out.tell(Event::CommunityChanged);
+        messages
+    }
+
+    /// In how long signed sending ends for what waits in `channel` for it.
+    pub(crate) fn signed_ends_in(&self, channel: Id) -> Option<u64> {
+        if self.held_for_signed(channel).is_empty() {
+            return None;
+        }
+        self.outbox.signed_ms_left(&self.outbox_around(), channel)
+    }
+
+    /// The person's answer to [`Engine::held_for_signed`]: what waits in
+    /// `channel` goes, signed in. To keep one instead,
+    /// [`Engine::forget_queued`].
+    pub fn send_signed(&mut self, channel: Id, now_ms: u64) {
+        self.set_time(now_ms);
+        self.news();
+        let held = self.held_for_signed(channel);
+        if held.is_empty() {
+            return;
+        }
+        (self.outbox).agreed_to_sign(&mut self.out, channel, &held);
+        self.out.tell(Event::CommunityChanged);
+        self.sync_channel(channel);
+        self.pump();
     }
 
     /// Puts what doesn't wait before what does in `channel`'s queue, each in

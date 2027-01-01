@@ -22,6 +22,7 @@ import { Part, Row } from "../ErrorBoundary";
 import { ask } from "../ui/ask";
 import { Dialog } from "../ui/Dialog";
 import { Notice, Told, orSay, quietly, say } from "../ui/Notice";
+import { SignedSending } from "./SignedSending";
 import { NoticeWhileWriting } from "../NoticeBar";
 import { act } from "../community";
 import { ChevronLeftIcon, ForumIcon, HashIcon, EllipsisIcon, LockIcon, PinIcon, SearchIcon, ShieldCheckIcon, ThreadIcon, UsersIcon } from "../icons/index";
@@ -140,7 +141,7 @@ export function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "notice" | "connection" | "unopened">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -318,7 +319,7 @@ export function Conversation({
     };
   }, [inThread, messages, inSpan?.given, root?.id]);
   // Written, and not going out until a notice below is answered.
-  const waitsHere = !!channel.opened || !!channel.ownerAway;
+  const waitsHere = !!channel.opened || !!channel.ownerAway || !!channel.signedAsks;
   const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
     const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(shownAll, id, shownId));
@@ -635,9 +636,11 @@ export function Conversation({
       ...(to ? { replyTo: answered(to) } : {}),
       ...(back.files.length < p.files.length ? { files: p.files.length } : {}),
     };
-    if (composer.current) return composer.current.write(words, back);
-    // The person went to another channel meanwhile.
-    const at = draftKey(where, channel.id, rootId);
+    // One written in a thread goes back to that thread's field.
+    const thread = p.thread ?? null;
+    if (composer.current && thread === rootId) return composer.current.write(words, back);
+    // The person went to another channel meanwhile, or it is another field's.
+    const at = draftKey(where, channel.id, thread);
     const { draft, lost } = backTo(keptDraft(at), words);
     keepDraft(at, draft);
     if (lost) say(ANSWERS_ANOTHER);
@@ -1037,6 +1040,9 @@ export function Conversation({
       <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} onRemove={onRemove} />
       {!channel.opened && !readOnly && (
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
+      )}
+      {community && !conversation && (
+        <SignedSending client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
       )}
       <Told notice={screen.notice} />
       {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
