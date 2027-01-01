@@ -20,7 +20,6 @@ import init, {
   change_keys,
   document_info,
   hide_details,
-  compare_keys,
   identity_of,
   inbox_item,
   link_code,
@@ -171,7 +170,7 @@ import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wh
 import { blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
-import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./shared/keyChecks";
+import { type HeldKey } from "./shared/keyChecks";
 import {
   AuthMissing,
   History,
@@ -277,7 +276,8 @@ import { hexOf } from "./shared/bytes";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
-import { blocked, shownFriends, title } from "./worker/people";
+import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
+import { blocked, shownFriends, title, type Found } from "./worker/people";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -9141,8 +9141,6 @@ async function published(domain: string, what: "id" | "profile" | "rotation", na
 /// A home's answer to a lookup that names nobody, as against none.
 class Unknown extends Problem {}
 
-type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
-
 /// The identity an address names, read from its home server.
 async function lookUp(address: string): Promise<Found> {
   const text = address.trim().toLowerCase();
@@ -9616,7 +9614,7 @@ function withKeysTold(view: View): View {
 /// behind which another identity stands: a log tells only of the keys made for it, not of the identity a
 /// friend or a verified person is known by.
 function learnChanged(view: View) {
-  checkKeysSoon();
+  checkKeysSoon(movedTo);
   for (const m of view.community?.members ?? []) {
     if (!saved || !m.was?.length) continue;
     const next = b64OfHex(m.identity);
@@ -9695,138 +9693,9 @@ function settleDoubts(session: Session, view: View) {
   for (const m of view.community?.members ?? []) if (m.doubt && isQuiet(m.id)) m.keysChanged = "checking";
 }
 
-// -- Keys that differ (keyChecks.ts, decision record 0016) ----------------------
+// -- Friends whose keys or homes change ------------------------------------------
 
-const keyChecks = new KeyChecks({
-  now: () => Date.now(),
-  compare: (held, seen, statements, none) =>
-    JSON.parse(compare_keys(JSON.stringify(held), JSON.stringify(seen), JSON.stringify(statements), JSON.stringify(none))) as Compared,
-  async statement(domain, key) {
-    const response = await published(domain, "rotation", key);
-    if (response && (response.status === 204 || response.status === 404)) return null;
-    if (!response?.ok) throw new Error(`${domain} doesn't say what replaced a key`);
-    return b64(new Uint8Array(await response.arrayBuffer()));
-  },
-  answer: (address) => answerOf(address, true),
-  pins: () => {
-    const friends = shownFriends().map(({ identity, address, name, held, homes }): Pin => ({ identity, address, name, homes, ...(held?.key === identity && { held }) }));
-    // A friend counts before anyone else.
-    return [...friends, ...otherPins.filter((p) => !friends.some((f) => f.address === p.address || f.identity === p.identity))];
-  },
-  learnt: (identity, held) => noteFriend(identity, { held }),
-  doubts: () => saved?.keyDoubts ?? [],
-  keep(doubts) {
-    if (!saved) return;
-    saved.keyDoubts = doubts;
-    void keepChoice();
-    push();
-  },
-});
-
-/// What the members of every place open here who are in `who`, addresses or
-/// hex keys, say of themselves; those of the place `only`, where given.
-function claimsOf(who: string[], only?: string): Claim[] {
-  if (who.length === 0) return [];
-  const claims: Claim[] = [];
-  for (const { key, place } of sharedPlaces()) {
-    const community = place.screen.view?.community;
-    if (!community || !place.session || (only && key !== only)) continue;
-    const entry = present(saved!.conversations).find((e) => e.conversation === key);
-    const placeName = entry ? title(entry, findSpace(key)) : community.name;
-    const said = JSON.parse(place.session.claims(JSON.stringify(who))) as Omit<Claim, "place" | "root" | "placeName">[];
-    for (const c of said) {
-      if (c.held.key !== me?.identity) claims.push({ ...c, name: personName(c.name), place: key, root: community.root, placeName });
-    }
-  }
-  return claims;
-}
-
-/// Those this account goes by a key of who are no friends: the other person in
-/// each direct chat, and the one being verified.
-let otherPins: Pin[] = [];
-let verifying: Pin | null = null;
-
-function findOtherPins() {
-  const pinOf = ({ held, address, name }: Claim): Pin => ({ identity: held.key, address, name, held, notFriend: true });
-  otherPins = verifying ? [verifying] : [];
-  for (const { key, place } of sharedPlaces()) {
-    if (!present(saved!.conversations).some((e) => e.conversation === key && e.kind === "direct")) continue;
-    const them = place.screen.view!.community!.members.map((m) => m.id);
-    otherPins.push(...claimsOf(them, key).map(pinOf).filter((p) => !blocked().has(hexOf(p.identity))));
-  }
-}
-
-/// Holds whoever is about to be verified, known by `identity`, against what
-/// the places here show for their address.
-async function checkVerifying(identity: string) {
-  const hex = hexOf(identity);
-  let address = shownFriends().find((f) => f.identity === identity)?.address;
-  if (!address) {
-    const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
-    address = members.find((m) => m.identity === hex)?.address;
-    const own = address && claimsOf([address]).find((c) => c.held.key === identity);
-    if (!address || !own) return;
-    verifying = { identity, address, name: own.name, held: own.held, notFriend: true };
-    findOtherPins();
-  }
-  await keyChecks.claims(claimsOf([address]));
-}
-
-/// The communities and conversations open here that this account is in now.
-function sharedPlaces(): { key: string; place: { screen: { view: View | null }; session: Session | null } }[] {
-  const own = allConns().map((c) => ({ key: c.host, place: { screen: c.screen, session: c.session } }));
-  const spaces = allSpaces().map((s) => ({ key: s.key, place: { screen: s.screen, session: s.session } }));
-  return [...own, ...spaces].filter(({ place }) => place.screen.view?.community && !place.screen.view.removed);
-}
-
-let checkingKeys: ReturnType<typeof setTimeout> | null = null;
-let keysCheckedAt = 0;
-/// Views change with every message, and people's keys hardly ever.
-const CHECK_KEYS_EVERY_MS = 10_000;
-
-/// Holds the keys people are known by against what the places open here show,
-/// soon.
-function checkKeysSoon() {
-  if (checkingKeys || !saved || movedTo()) return;
-  checkingKeys = setTimeout(
-    () => {
-      keysCheckedAt = Date.now();
-      checkKeys()
-        .catch((error: unknown) => console.warn("moose: the keys friends are known by weren't compared:", error))
-        .finally(() => (checkingKeys = null));
-    },
-    Math.max(500, keysCheckedAt + CHECK_KEYS_EVERY_MS - Date.now()),
-  );
-}
-
-async function checkKeys() {
-  if (!saved) return;
-  findOtherPins();
-  await keyChecks.claims(claimsOf([...new Set([...shownFriends(), ...otherPins].map((p) => p.address))]));
-  await keyChecks.again();
-}
-
-/// Stops an adding whose answer names another key than this account's friend
-/// or a member somewhere shows for that address, unless the person goes on
-/// `anyway`. Nothing is sent before.
-async function nobodyElse(who: Found, anyway: boolean) {
-  let against = await keyChecks.against(who.address, who.held, claimsOf([who.address]));
-  if (!against) return;
-  if (anyway) return keyChecks.goneOn(who, against);
-  // What was answered may be from before they changed their keys.
-  const now = await answerOf(who.address, true);
-  if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
-  against = await keyChecks.against(who.address, now.held, claimsOf([who.address]));
-  if (!against) return;
-  const { shows, sure } = against;
-  const home = domainOf(who.address);
-  const problem = new Problem(
-    `${home} gives another key for ${who.address} than ${shows}${sure ? "" : ", and doesn't say whether they changed it"}. Someone may be posing as ${who.name}. Ask them another way before you go on.`,
-    "KEYS_DIFFER",
-  );
-  problem.identity = who.hex;
-  throw problem;
-}
+startKeyChecks({ published, answerOf, noteFriend, keepChoice });
 
 /// The person a friend link names. It holds their key, so no other will do.
 async function friendAt({ host, name, key, door }: FriendLink): Promise<Found> {

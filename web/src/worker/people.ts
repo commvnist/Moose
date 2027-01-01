@@ -5,9 +5,13 @@ import { blockedKeys } from "../blocked";
 import { hexOf } from "../shared/bytes";
 import { unnamedGroup } from "../shared/names";
 import { present } from "../shared/standing";
+import type { HeldKey } from "../shared/keyChecks";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Space } from "./conn";
 import { me, saved } from "./state";
+
+/// Who an address or a friend link names.
+export type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
 
 let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
 
