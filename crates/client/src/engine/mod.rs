@@ -14,6 +14,7 @@ mod log;
 mod messages;
 mod names;
 mod outbox;
+mod posting;
 mod presence;
 mod pump;
 mod queue;
