@@ -10804,7 +10804,7 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .engine
         .send_placed(forum, Some(dark), "", "seconded", vec![], now_ms());
     let reply = alongside(&mut owner_peer, alice_peer.text(forum, "seconded")).await;
-    alice_peer.engine.load_posts(forum, 0);
+    alice_peer.engine.load_posts(forum, 0, false);
     let read = alongside(
         &mut owner_peer,
         alice_peer.until(|e| matches!(e, Event::PostsRead { .. })),
@@ -10819,6 +10819,19 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .map(|p| (p.id, p.replies, p.last_reply))
         .collect();
     assert_eq!(posts, [(post.id, 1, reply.id), (light.id, 0, 0)]);
+
+    // By when they were sent, the reply moves nothing.
+    alice_peer.engine.load_posts(forum, 0, true);
+    let read = alongside(
+        &mut owner_peer,
+        alice_peer.until(|e| matches!(e, Event::PostsRead { newest: true, .. })),
+    )
+    .await;
+    let Event::PostsRead { posts, .. } = read else {
+        unreachable!()
+    };
+    let posts: Vec<_> = posts.iter().map(|p| (p.id, p.replies)).collect();
+    assert_eq!(posts, [(light.id, 0), (post.id, 1)]);
 
     // A thread longer than a page comes a page at a time, each going on where
     // the one before ended, and says what was shown before.

@@ -114,16 +114,23 @@ impl Engine {
 
     /// Fetches the posts of forum `channel` last answered before message
     /// `before` (0: the first), answered by [`Event::PostsRead`].
-    pub fn load_posts(&mut self, channel: Id, before: u64) {
-        pages::load_posts(&mut self.out, channel, before);
+    pub fn load_posts(&mut self, channel: Id, before: u64, newest: bool) {
+        pages::load_posts(&mut self.out, channel, before, newest);
     }
 
-    pub(crate) fn posts_page(&mut self, channel: Id, before: u64, page: pb::Messages) {
-        let read = pages::posts_page(before, &page);
+    pub(crate) fn posts_page(
+        &mut self,
+        channel: Id,
+        before: u64,
+        newest: bool,
+        page: pb::Messages,
+    ) {
+        let read = pages::posts_page(before, newest, &page);
         self.take_history(channel, page.messages);
         self.out.tell(Event::PostsRead {
             channel,
             before,
+            newest,
             next: Some(read.next),
             posts: read.posts,
         });

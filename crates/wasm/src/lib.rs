@@ -2085,9 +2085,10 @@ impl Session {
     }
 
     /// Fetches the posts of forum `channel` last answered before message
-    /// `before` (0: the first); answered by a postsRead event.
-    pub fn load_posts(&mut self, channel: f64, before: f64) {
-        self.engine.load_posts(channel as Id, before as u64);
+    /// `before` (0: the first), or with `newest` sent before it; answered by
+    /// a postsRead event.
+    pub fn load_posts(&mut self, channel: f64, before: f64, newest: bool) {
+        self.engine.load_posts(channel as Id, before as u64, newest);
     }
 
     /// Fetches the replies before message `before` (0: the newest) in the
@@ -3617,12 +3618,14 @@ fn event_json(event: &Event) -> Value {
         Event::PostsRead {
             channel,
             before,
+            newest,
             next,
             posts,
         } => json!({
             "type": "postsRead",
             "channel": channel,
             "before": before,
+            "newest": newest,
             "next": next,
             "posts": posts.iter().map(|p| json!({
                 "id": p.id,

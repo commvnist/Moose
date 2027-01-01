@@ -2909,7 +2909,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "postsRead":
-        pageCame(postsAsked, `${c.host}#${event.channel}:${event.before}`, event.next === null ? null : { next: event.next, posts: event.posts });
+        pageCame(postsAsked, `${c.host}#${event.channel}:${event.before}:${event.newest}`, event.next === null ? null : { next: event.next, posts: event.posts });
         break;
       case "threadRead":
         pageCame(threadAsked, `${c.host}#${event.channel}/${event.root}:${event.before}`, event.next === null ? null : { next: event.next, ids: event.ids, had: event.had });
@@ -3456,6 +3456,7 @@ const wanted = new Set<string>();
 /// from the server, once the channel's first page is here, so none of that
 /// page is taken for one asked for.
 async function fetchPinned(c: Conn, channel: number) {
+  (readings.get(c.screen.messages)?.get(channel) as Partial<ForumReading> | undefined)?.headline?.();
   const session = engineOf(c);
   if (!session) return;
   const missing = () => {
@@ -4753,8 +4754,8 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
       ...shelf,
       history,
       place: place ?? { where, root: "" },
-      ask: (before) => askPosts(where, k, channel, before),
-      ...forumAsks(channel, () => (unsettledIn(where, k, channel) ? null : sessionIn(k)), () => sessionOf(where)?.flush()),
+      ask: (before, newest) => askPosts(where, k, channel, before, newest),
+      ...forumAsks(channel, () => (unsettledIn(where, k, channel) ? null : sessionIn(k)), () => sessionOf(where)?.flush(), () => (k.screen as Screen).pins?.[channel] ?? []),
     });
   } else {
     if (!history || !place || !(first || bare)) return null;
@@ -4856,8 +4857,8 @@ function endWaits(conn: Conn) {
 
 /// Asks the server of `k` for the posts of `channel` last written in before
 /// message `before`.
-const askPosts = (where: string, k: Keeper, channel: number, before: number) =>
-  askPage(postsAsked, `${where}#${channel}:${before}`, where, k, channel, (session) => session.load_posts(channel, before));
+const askPosts = (where: string, k: Keeper, channel: number, before: number, newest: boolean) =>
+  askPage(postsAsked, `${where}#${channel}:${before}:${newest}`, where, k, channel, (session) => session.load_posts(channel, before, newest));
 
 /// Asks the server of `c` for the messages before message `before` in the
 /// thread message `root` of `channel` begins.
@@ -16165,6 +16166,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const left = viewing.place !== place || viewing.channel !== request.channel;
       return opened === undefined || left ? readUpTo(place, placeKnown(place), request.channel) : opened;
     }
+    case "sortPosts":
+      return ((await reading(request)) as ForumReading | null)?.sort(request.by === "newest") ?? null;
     case "latest":
       await (await reading(request))?.rest();
       return null;

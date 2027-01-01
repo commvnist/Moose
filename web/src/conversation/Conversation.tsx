@@ -39,6 +39,8 @@ import { Composer, type ComposerHandle, type Written } from "../log/Composer";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
+import { pinnedPosts } from "../log/postList";
+import { setForumSort, useForumSort } from "../forumSort";
 import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
 import type { FileRef } from "../log/opened";
 import { Listing } from "../log/listing";
@@ -271,6 +273,11 @@ export function Conversation({
   /// Messages of people blocked that were asked to be shown, by channel.
   const [unhidden, setUnhidden] = useState<ReadonlySet<string>>(NONE_UNHIDDEN);
   const channelKey = `${where}#${channel.id}`;
+  const sort = useForumSort(channelKey);
+  // The worker's list starts by activity, and again on another server.
+  useEffect(() => {
+    if (forum && posts && sort !== posts.sort) quietly(client.request({ op: "sortPosts", channel: channel.id, by: sort }));
+  }, [forum, sort, posts?.sort, channelKey]);
   const hidden = useCallback(
     (m: ChatMessage) => blocked.has(m.sender) && m.webhook == null && !unhidden.has(`${channelKey}#${m.id}`),
     [blocked, unhidden, channelKey],
@@ -341,6 +348,7 @@ export function Conversation({
   };
   const pinnedIds = useMemo(() => new Set(pins.map(pinnedNow)), [pins, all]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
+  const pinnedHere = useMemo(() => (forum ? pinnedPosts(pins, all, shownAll) : []), [forum, pins, all, shownAll]);
   const counts = threaded && !root ? folding.counts : undefined;
   const held = peer?.keyChange?.hold === true;
   // A thread whose first message isn't here yet, or can't be named, takes
@@ -911,9 +919,13 @@ export function Conversation({
       {banners}
       {forum && community ? (
         <Posts
+          key={posts?.sort ?? "activity"}
           forum={channelKey}
           name={title ?? channel.name}
           messages={messages}
+          pinned={pinnedHere}
+          sort={sort}
+          onSort={(by) => setForumSort(channelKey, by)}
           changed={pages}
           pending={pending}
           span={posts}

@@ -138,8 +138,8 @@ const history = {
   count: async (_p: unknown, _c: number, before: number, after = 0) => Math.max(0, Math.min(before - 1, last()) - Math.max(after, 0)),
   idAt: async (_p: unknown, _c: number, rank: number) => (rank < last() ? Math.max(1, rank + 1) : null),
   /// The forum as the store lists it (postIndex.ts), from memory.
-  posts: async (_p: unknown, _c: number, after: Cursor | null, count: number) => {
-    const { posts, more } = await (await forum()).page(after, count);
+  posts: async (_p: unknown, _c: number, after: Cursor | null, count: number, newest?: boolean) => {
+    const { posts, more } = await (await forum()).page(after, count, newest);
     return { ...(await somePosts(posts.map(([, id]) => id))), next: more ? posts.at(-1)! : null, partial: false };
   },
   somePosts: async (_p: unknown, _c: number, ids: number[]) => somePosts(ids),
@@ -474,6 +474,8 @@ async function serve(r: Request): Promise<unknown> {
       return read(r).down(r.around).then(() => null);
     case "latest":
       return read(r).rest().then(() => null);
+    case "sortPosts":
+      return (read(r) as ForumReading).sort(r.by === "newest").then(() => null);
     case "showAt":
       return read(r).jump({ rank: r.rank });
     case "showFrom":

@@ -1,5 +1,8 @@
 // The worker's window over a forum: its posts, the one last written in first.
 //
+// They may be listed by when they were sent instead: then each goes by its
+// number alone, where this speaks of when it was last written in.
+//
 // A list of messages by number, as other channels have (reading.ts), would
 // lose posts among replies: fifty of those in one thread are as many messages
 // as fifty posts. So a forum is read by posts, a page at a time: first those
@@ -36,9 +39,11 @@ export interface ForumShelf extends Omit<Shelf, "history"> {
   /// Null where this device keeps no messages.
   history: History | null;
   /// Asks the server for the posts last written in before message `before`
-  /// (0: the first). They have arrived once it answers; null where it can't
-  /// be asked, or doesn't answer.
-  ask(before: number): Promise<Answer | null>;
+  /// (0: the first), or with `newest` those sent before it. They have arrived
+  /// once it answers; null where it can't be asked, or doesn't answer.
+  ask(before: number, newest: boolean): Promise<Answer | null>;
+  /// The messages pinned in the channel, whose headlines show too.
+  pins?(): number[];
   /// Has the server give message `id`, which arrives.
   fetch(id: number): void;
   /// Has the server give what changed posts `roots` show in the list, which
@@ -49,7 +54,7 @@ export interface ForumShelf extends Omit<Shelf, "history"> {
 /// What a window asks of its server by message: `session` is null where it
 /// can't be asked. What wasn't asked is asked once the channel is ready
 /// (`ForumReading.connected`).
-export function forumAsks(channel: number, session: () => { load_messages(channel: number, ids: string): void; load_headlines(channel: number, roots: string): void } | null, flush: () => void): Pick<ForumShelf, "fetch" | "headlines"> {
+export function forumAsks(channel: number, session: () => { load_messages(channel: number, ids: string): void; load_headlines(channel: number, roots: string): void } | null, flush: () => void, pins: () => { id: number }[]): Pick<ForumShelf, "fetch" | "headlines" | "pins"> {
   const ask = (send: (to: NonNullable<ReturnType<typeof session>>) => void) => {
     const to = session();
     if (!to) return;
@@ -59,18 +64,19 @@ export function forumAsks(channel: number, session: () => { load_messages(channe
   return {
     fetch: (id) => ask((to) => to.load_messages(channel, JSON.stringify([id]))),
     headlines: (roots) => ask((to) => to.load_headlines(channel, JSON.stringify(roots))),
+    pins: () => pins().map((p) => p.id),
   };
 }
 
 export const lastWritten = (m: Pick<ChatMessage, "serverTime" | "lastReplyAt">) => Math.max(m.serverTime, m.lastReplyAt ?? 0);
-const cursorOf = (m: ChatMessage): Cursor => [lastWritten(m), m.id];
-
 const sameHere = (a?: ThreadHere, b?: ThreadHere) => a?.replies === b?.replies && a?.all === b?.all && a?.of === b?.of && a?.upTo === b?.upTo;
 
 export class ForumReading {
   /// The list holds every kept post up to this one; null once it holds all,
   /// undefined before any was read.
   private until: Cursor | null | undefined;
+  /// The posts go by when they were sent.
+  private newest = false;
   /// The kept messages aren't all looked through yet.
   private partial = false;
   private total: number | null = null;
@@ -103,7 +109,29 @@ export class ForumReading {
   constructor(private shelf: ForumShelf) {}
 
   span(): Span {
-    return { from: 0, before: 0, gap: null, posts: { until: this.until ?? null, total: this.total, given: this.given.ranges, asking: this.state } };
+    return { from: 0, before: 0, gap: null, posts: { until: this.until ?? null, total: this.total, given: this.given.ranges, asking: this.state, sort: this.newest ? "newest" : "activity" } };
+  }
+
+  /// Lists the posts anew from the first, in the other order. What was given
+  /// in the one says nothing of the other.
+  sort(newest: boolean): Promise<void> {
+    return this.run(async () => {
+      if (newest === this.newest) return;
+      this.newest = newest;
+      const given = new Given();
+      given.turn = this.given.turn + 1;
+      this.given = given;
+      this.told = given.ranges;
+      [this.until, this.partial, this.state, this.wanted, this.anew] = [undefined, false, null, false, true];
+      this.known.clear();
+      this.fetched.clear();
+      clearTimeout(this.waits);
+      await this.page();
+    }, undefined).then(() => void this.askServer());
+  }
+
+  private cursorOf(m: ChatMessage): Cursor {
+    return [this.newest ? m.id : lastWritten(m), m.id];
   }
 
   private run<T>(job: () => Promise<T>, otherwise: T): Promise<T> {
@@ -144,14 +172,15 @@ export class ForumReading {
     return this.run(async () => {
       const { history, place, channel } = this.shelf;
       if (!history || this.until === undefined || this.posts().length <= 2 * PAGE) return;
-      const { next, total, partial } = await history.posts(place, channel, null, PAGE);
+      const { next, total, partial } = await history.posts(place, channel, null, PAGE, this.newest);
       if (!this.shelf.live() || !next || partial) return;
       const read = this.shelf.readTo();
       const list = this.shelf.list();
-      const stays = new Set<number>();
+      // The pinned ones show however old.
+      const stays = new Set<number>(this.shelf.pins?.());
       for (const m of list) {
         const post = !m.thread && !m.edit && !m.reaction;
-        const here = post ? isBefore(cursorOf(m), next) : m.thread?.id === this.thread;
+        const here = post ? isBefore(this.cursorOf(m), next) : m.thread?.id === this.thread;
         if (here || m.id > read || m.id === this.thread) stays.add(m.id);
       }
       this.shelf.setList(list.filter((m) => stays.has(m.id) || stays.has(m.reaction?.target ?? m.edit?.target ?? -1)));
@@ -188,7 +217,7 @@ export class ForumReading {
     return this.run(async () => {
       const { history, place, channel } = this.shelf;
       if (!history || this.until === undefined) return this.page();
-      const page = await history.posts(place, channel, null, this.posts().length + PAGE);
+      const page = await history.posts(place, channel, null, this.posts().length + PAGE, this.newest);
       if (!this.shelf.live()) return;
       this.reach(page);
       this.tell();
@@ -221,11 +250,9 @@ export class ForumReading {
   }
 
   /// A post loads without its thread, where a newer title lies: asked for once
-  /// for each post listed.
-  private headline() {
-    const roots = this.posts()
-      .map((m) => m.id)
-      .filter((id) => !this.headlined.has(id));
+  /// for each post listed or pinned.
+  headline() {
+    const roots = [...this.posts().map((m) => m.id), ...(this.shelf.pins?.() ?? [])].filter((id) => !this.headlined.has(id));
     if (roots.length === 0) return;
     for (const id of roots) this.headlined.add(id);
     this.shelf.headlines(roots);
@@ -241,7 +268,7 @@ export class ForumReading {
       this.until = null;
       return this.tell();
     }
-    const page = await history.posts(place, channel, this.until ?? null, PAGE);
+    const page = await history.posts(place, channel, this.until ?? null, PAGE, this.newest);
     if (!this.shelf.live()) return;
     this.reach(page);
     this.tell();
@@ -312,7 +339,7 @@ export class ForumReading {
     const { history, place, channel } = this.shelf;
     const found = history ? await history.somePosts(place, channel, ids) : { posts: [], changes: [], total: null };
     if (!this.shelf.live()) return;
-    const here = found.posts.filter((p) => !this.until || isBefore(cursorOf(p), this.until));
+    const here = found.posts.filter((p) => !this.until || isBefore(this.cursorOf(p), this.until));
     const shown = new Set(here.map((p) => p.id));
     const list = new Set(this.shelf.list().map((m) => m.id));
     // What is shown is counted anew, wherever it belongs.
@@ -343,7 +370,7 @@ export class ForumReading {
 
   /// Whether the server is still to say which posts belong among those listed.
   private lacks(): boolean {
-    return lacksAmong(this.given.ranges, this.until ?? null, this.posts().map(lastWritten));
+    return lacksAmong(this.given.ranges, this.until ?? null, this.posts().map((m) => this.cursorOf(m)[0]));
   }
 
   /// Answers whether the server did.
@@ -356,7 +383,7 @@ export class ForumReading {
       if (before === null) break;
       this.say("asking");
       const { turn } = this.given;
-      const answer = await this.shelf.ask(before);
+      const answer = await this.shelf.ask(before, this.newest);
       if (!this.shelf.live()) return true;
       if (!answer) {
         if (this.anew) return false;
@@ -400,7 +427,7 @@ export class ForumReading {
     else this.recount(new Map(posts.map((p) => [p.id, p])));
     if (this.given.turn !== turn) return { came: false, none: false };
     // One without posts says nothing of when.
-    const since = posts.at(-1)?.at ?? (before > 0 ? this.given.ranges[0]?.since : undefined) ?? NEWEST;
+    const since = (this.newest ? posts.at(-1)?.id : posts.at(-1)?.at) ?? (before > 0 ? this.given.ranges[0]?.since : undefined) ?? NEWEST;
     this.given.take(before, next, Math.max(0, ...posts.map((p) => Math.max(p.id, p.lastReply))), since);
     const reached = this.given.ranges[0].since ?? NEWEST;
     // What isn't looked through yet of what is kept lies among these.

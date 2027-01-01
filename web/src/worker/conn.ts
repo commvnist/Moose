@@ -351,7 +351,7 @@ export type EngineEvent =
   | { type: "ready"; channel: number }
   | { type: "historyRead"; channel: number; newest: number | null }
   /// The answer to `load_posts`; `next` is null where the server refused.
-  | { type: "postsRead"; channel: number; before: number; next: number | null; posts: PostsAnswer["posts"] }
+  | { type: "postsRead"; channel: number; before: number; newest: boolean; next: number | null; posts: PostsAnswer["posts"] }
   /// The answer to `load_thread`, `next` as there.
   | ({ type: "threadRead"; channel: number; root: number; before: number; next: number | null } & Pick<ThreadAnswer, "ids" | "had">)
   /// What keeps this device out of a channel it may read: "in" for nothing,

@@ -1781,17 +1781,19 @@ export class History {
   /// written in first, and from where to go on; null where there are no more.
   /// While older messages are still to be looked through, the posts that surely
   /// come next, maybe none, after one part of those.
-  async posts(place: Place, channel: number, after: Cursor | null, count: number): Promise<SomePosts & { next: Cursor | null; partial: boolean }> {
+  async posts(place: Place, channel: number, after: Cursor | null, count: number, newest = false): Promise<SomePosts & { next: Cursor | null; partial: boolean }> {
     for (let took = false; ; took = true) {
       const page = await this.run("read posts", async () => {
         await this.linkOver(place, channel);
         return this.readIndex(place, channel, async (index, tx, { from, time }) => {
-          const { posts, more } = await index.page(after, count);
+          const { posts, more } = await index.page(after, count, newest);
           const partial = from !== null;
-          // One written in before all that was taken in may still be missing.
-          const sure = partial ? posts.filter(([at]) => at > time) : posts;
+          // One written in before all that was taken in may still be missing,
+          // and by number one sent before it.
+          const reached = newest ? (from ?? 0) - 1 : time;
+          const sure = partial ? posts.filter(([at]) => at > reached) : posts;
           if (sure.length < count && partial && !took) return null;
-          const read: Cursor = [time, Infinity];
+          const read: Cursor = newest ? [from ?? 0, from ?? 0] : [time, Infinity];
           const last = sure.at(-1) ?? null;
           let next = more ? last : null;
           if (partial) next = sure.length === count ? last : after && isBefore(read, after) ? after : read;

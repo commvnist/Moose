@@ -588,6 +588,8 @@ pub enum Event {
     PostsRead {
         channel: Id,
         before: u64,
+        /// As it was asked: by when posts were sent.
+        newest: bool,
         next: Option<u64>,
         posts: Vec<PostRead>,
     },
@@ -1191,6 +1193,7 @@ enum Pending {
     Posts {
         channel: Id,
         before: u64,
+        newest: bool,
     },
     /// A page of the thread message `root` roots.
     Thread {

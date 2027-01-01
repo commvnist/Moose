@@ -859,6 +859,27 @@ div.replied {
   margin-block: var(--space-2);
 }
 
+.posts-sort {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-16) 0;
+}
+
+/* Never so high that the list below is lost, however many are pinned. */
+.posts-pinned {
+  flex: none;
+  max-block-size: 35%;
+  overflow-y: auto;
+  padding-inline: var(--space-16);
+  border-block-end: 1px solid var(--line);
+}
+
+.posts-pinned h3 {
+  margin: var(--space-4) 0;
+}
+
 .edit-box .edit-title {
   inline-size: 100%;
   margin-block-end: var(--space-4);

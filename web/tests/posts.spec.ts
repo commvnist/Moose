@@ -1446,3 +1446,108 @@ test("an edited title is found by search, the old one isn't", async ({ tab }) =>
   });
   expect(found).toEqual([[[1, "Tandems"]], []]);
 });
+
+/// What the page lists of posts pinned by `pins`: those above, and those below
+/// by when each was last written in.
+async function pinnedList(page: Page, pins: number[], posts: { id: number; moved?: number; gone?: boolean; in?: number }[]) {
+  return page.evaluate(
+    async ({ pins, posts }) => {
+      const { pinnedPosts, listedPosts } = await import("/src/log/postList.ts" as string);
+      const all = posts.map((p) => ({ ...(p.in ? is.reply(p.id, p.in) : is.post(p.id)), deleted: p.gone }));
+      const shown = all.filter((m: any) => !m.thread).map((message: any) => ({ message, gone: !!message.deleted }));
+      const above = pinnedPosts(pins.map((id) => ({ id, hash: `hash-of-${id}-` })), all, shown);
+      const moved = (m: any) => posts.find((p) => p.id === m.id)!.moved ?? m.id;
+      return [above.map((s: any) => s.message.id), listedPosts(shown, above, null, moved).map((s: any) => s.shown.message.id)];
+    },
+    { pins, posts },
+  );
+}
+
+test("pinned posts stay on top whatever is answered", async ({ tab }) => {
+  const page = await tab();
+  expect(await pinnedList(page, [2, 1], [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }])).toEqual([[2, 1], [4, 3]]);
+  // Answered, the others move among themselves alone.
+  expect(await pinnedList(page, [2, 1], [{ id: 1, moved: 20 }, { id: 2 }, { id: 3, moved: 30 }, { id: 4 }])).toEqual([[2, 1], [3, 4]]);
+});
+
+test("a pinned post shows once", async ({ tab }) => {
+  const page = await tab();
+  // A pinned reply is no post, and stays in its thread.
+  expect(await pinnedList(page, [1, 3], [{ id: 1, moved: 20 }, { id: 2 }, { id: 3, in: 2 }])).toEqual([[1], [2]]);
+});
+
+test("a pinned post that was deleted leaves no gap", async ({ tab }) => {
+  const page = await tab();
+  // One that has replies is still listed as deleted; one not here is nothing.
+  expect(await pinnedList(page, [2, 9, 1], [{ id: 1 }, { id: 2, gone: true }, { id: 3 }])).toEqual([[1], [3, 2]]);
+});
+
+test("sorted by newest, a reply moves nothing", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    const { listedPosts } = await import("/src/log/postList.ts" as string);
+    for (let id = 1; id <= 3; id++) is.keep(is.post(id));
+    await is.written();
+    const w = is.reading();
+    const listed = () => {
+      const { until, sort } = w.r.span().posts;
+      const shown = w.list().filter((m: any) => !m.thread).map((message: any) => ({ message }));
+      const order = (m: any) => (sort === "newest" ? m.id : Math.max(m.serverTime, m.lastReplyAt ?? 0));
+      return listedPosts(shown, [], until, order).map((s: any) => [s.shown.message.id, s.shown.message.replies ?? 0]);
+    };
+    await w.r.sort(true);
+    const before = listed();
+    is.keep(is.reply(4, 1));
+    w.r.arrived(is.reply(4, 1));
+    await is.written();
+    for (let i = 0; i < 200 && listed().at(-1)?.[1] !== 1; i++) await new Promise((done) => setTimeout(done, 10));
+    const after = listed();
+    await w.r.sort(false);
+    return { before, after, back: listed() };
+  });
+  expect(seen).toEqual({
+    before: [[3, 0], [2, 0], [1, 0]],
+    after: [[3, 0], [2, 0], [1, 1]],
+    back: [[1, 1], [3, 0], [2, 0]],
+  });
+});
+
+test("the choice of sorting is kept after a restart", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(async () => {
+    const { setForumSort } = await import("/src/forumSort.ts" as string);
+    setForumSort("here#1", "newest");
+  });
+  await page.reload();
+  const kept = await page.evaluate(async () => {
+    const { forumSort, setForumSort } = await import("/src/forumSort.ts" as string);
+    const was = [forumSort("here#1"), forumSort("here#2")];
+    setForumSort("here#1", "activity");
+    return [...was, forumSort("here#1")];
+  });
+  expect(kept).toEqual(["newest", "activity", "activity"]);
+});
+
+test("sorting by newest goes on past 50 posts", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    for (let id = 1; id <= 120; id++) is.keep(is.post(id));
+    // By activity the first post would lead.
+    is.keep(is.reply(121, 1));
+    await is.written();
+    const w = is.reading();
+    await w.r.sort(true);
+    const listed = () => {
+      const { until } = w.r.span().posts;
+      const ids = w.list().filter((m: any) => !m.thread && (!until || m.id >= until[1])).map((m: any) => m.id);
+      return [ids.length, Math.min(...ids), Math.max(...ids)];
+    };
+    const pages = [listed()];
+    for (let i = 0; i < 2; i++) {
+      await w.r.up();
+      pages.push(listed());
+    }
+    return pages;
+  });
+  expect(seen).toEqual([[50, 71, 120], [100, 21, 120], [120, 1, 120]]);
+});

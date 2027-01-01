@@ -603,6 +603,7 @@ export type Request =
   /// where nothing tells.
   | { op: "lastRead"; channel: number; conversation?: string }
   /// Shows only the newest messages of `channel` again.
+  | { op: "sortPosts"; channel: number; by: PostSort; conversation?: string }
   | { op: "latest"; channel: number; thread?: number; conversation?: string }
   /// The thread of `channel` that message `id` is in, or, being a forum's
   /// post, begins: answers its root's id, null for a message in none or one
@@ -1497,7 +1498,11 @@ export interface ForumSpan {
   /// What its server gave, by the numbers posts were last written in under.
   given: readonly Range[];
   asking: Asking;
+  /// By when posts were last written in, or when they were sent; `until` and
+  /// `given` go by numbers alone in the second.
+  sort: PostSort;
 }
+export type PostSort = "activity" | "newest";
 
 /// What became of asking a server for more: it is on its way, didn't come, or
 /// much was looked at and none of it can be shown ("unopened").

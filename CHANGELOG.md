@@ -13,6 +13,9 @@ doesn't exist.
 - **The title of a forum post can be changed** by whoever wrote it, as they edit
   the post. The list shows the new title to everyone, also to those who haven't
   opened the post, and search finds the post by it.
+- **Pinned posts show at the top of a forum,** whatever is answered below them.
+- **A forum can be sorted by newest posts** instead of by latest activity. Each
+  device remembers the choice for each forum.
 
 ### Changed
 

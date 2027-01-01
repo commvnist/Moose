@@ -376,9 +376,14 @@ impl Engine {
                     self.history(channel, m.messages);
                 }
             },
-            (Pending::Posts { channel, before }, Reply::Messages(m)) => {
-                self.posts_page(channel, before, m);
-            }
+            (
+                Pending::Posts {
+                    channel,
+                    before,
+                    newest,
+                },
+                Reply::Messages(m),
+            ) => self.posts_page(channel, before, newest, m),
             (
                 Pending::Thread {
                     channel,
@@ -452,9 +457,14 @@ impl Engine {
                     self.newest_was_read(channel, true, false);
                 }
             }
-            Pending::Posts { channel, before } => self.out.tell(Event::PostsRead {
+            Pending::Posts {
                 channel,
                 before,
+                newest,
+            } => self.out.tell(Event::PostsRead {
+                channel,
+                before,
+                newest,
                 next: None,
                 posts: Vec::new(),
             }),

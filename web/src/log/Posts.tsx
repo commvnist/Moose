@@ -13,10 +13,11 @@ import { Row } from "../ErrorBoundary";
 import type { Folding } from "../folding";
 import { repliesSaid } from "../shared/threads";
 import { plain } from "../shared/markdown";
-import type { ChatMessage, ForumSpan, PendingMessage } from "../shared/protocol";
+import type { ChatMessage, ForumSpan, PendingMessage, PostSort } from "../shared/protocol";
 import { lacksAmong, nextBefore } from "../shared/ranges";
 import type { Shown } from "../shared/rich";
 import { FileCard } from "./Files";
+import { listedPosts } from "./postList";
 import { Asking, failureOf, NotSent, type RowActions } from "./MessageRow";
 import { Fetches, Foot } from "./Messages";
 import { Queued } from "./Queued";
@@ -70,7 +71,8 @@ function beginning(text: string): string {
 
 interface Item {
   key: string;
-  /// When it was last written in; null for one on its way.
+  /// What it is listed by: when it was last written in, or its number; null
+  /// for one on its way.
   moved: number | null;
   shown?: Shown;
   pending?: PendingMessage;
@@ -80,6 +82,9 @@ export function Posts({
   forum,
   name,
   messages,
+  pinned,
+  sort,
+  onSort,
   changed,
   pending,
   span,
@@ -104,6 +109,10 @@ export function Posts({
   forum: string;
   name: string;
   messages: Shown[];
+  /// Those of them that show above the list, newest pin first.
+  pinned: Shown[];
+  sort: PostSort;
+  onSort: (sort: PostSort) => void;
   /// Another object whenever a message of the channel changed, replies too.
   changed: unknown;
   pending: PendingMessage[];
@@ -165,12 +174,9 @@ export function Posts({
   const fresh = useMemo<Item[]>(
     () => [
       ...pending.map((p) => ({ key: `p${p.key}`, moved: null, pending: p })),
-      ...messages
-        .map((shown) => ({ key: `${shown.message.id}`, moved: folding.lastActivity(shown.message), shown }))
-        .filter(({ moved, shown }) => !until || moved > until[0] || (moved === until[0] && shown.message.id >= until[1]))
-        .sort((a, b) => b.moved - a.moved || b.shown.message.id - a.shown.message.id),
+      ...listedPosts(messages, pinned, until, (m) => (span?.sort === "newest" ? m.id : folding.lastActivity(m))).map((post) => ({ key: `${post.shown.message.id}`, ...post })),
     ],
-    [messages, changed, pending, folding, until?.[0], until?.[1]],
+    [messages, pinned, changed, pending, folding, span?.sort, until?.[0], until?.[1]],
   );
   const last = useRef(fresh);
   if (!at.pressed) last.current = fresh;
@@ -404,12 +410,12 @@ export function Posts({
   const note = (m: ChatMessage) => void read.set(`${forum}:${m.id}`, Math.max(m.id, newest(m)[0]));
   // What came while its thread was open was read there.
   useLayoutEffect(() => {
-    const m = back && messages.find((s) => s.message.id === back.opened)?.message;
+    const m = back && [...pinned, ...messages].find((s) => s.message.id === back.opened)?.message;
     if (m) note(m);
   }, []);
   const opening = useRef<(id: number) => void>(null!);
   opening.current = (id) => {
-    const m = messages.find((s) => s.message.id === id)?.message;
+    const m = [...pinned, ...messages].find((s) => s.message.id === id)?.message;
     if (m) note(m);
     look();
     left = { forum, opened: id, view: at.top < 1 ? [] : at.view };
@@ -417,14 +423,51 @@ export function Posts({
   };
   const open = useCallback((id: number) => opening.current(id), []);
 
-  const posts = items.length - pending.length;
+  const posts = items.length - pending.length + pinned.length;
   const count = more || !span ? (span?.total ?? posts) : posts;
+
+  const post = (shown: Shown) => {
+    const m = shown.message;
+    return (
+      <Row what={`post ${m.id}`} reset={shown}>
+        <Post
+          shown={shown}
+          replies={repliesSaid(folding.counts.get(m.id), "Has replies") || "0 replies"}
+          when={time(folding.lastActivity(m))}
+          fresh={isNew(m)}
+          by={relayed(m)}
+          sender={nameOf(m)}
+          blocked={isBlocked(m)}
+          reveal={reveal}
+          undone={!shown.gone && !m.deleting && undone(m)}
+          onOpen={open}
+        />
+      </Row>
+    );
+  };
 
   return (
     <>
+    <label className="posts-sort muted">
+      Sort by
+      <select value={sort} onChange={(e) => onSort(e.target.value as PostSort)}>
+        <option value="activity">Latest activity</option>
+        <option value="newest">Newest posts</option>
+      </select>
+    </label>
+    {pinned.length > 0 && (
+      <section className="posts-pinned" aria-labelledby={`pinned-${forum}`}>
+        <h3 id={`pinned-${forum}`}>Pinned</h3>
+        <ul className="posts whole">
+          {pinned.map((shown) => (
+            <li key={shown.message.id}>{post(shown)}</li>
+          ))}
+        </ul>
+      </section>
+    )}
     {/* Each post is a stop of the Tab key; without one, the list is. */}
     <div ref={scroller} className="messages in-flow" role="log" aria-live="off" aria-label={`Messages in ${name}`} tabIndex={items.length === 0 ? 0 : undefined}>
-      {items.length === 0 && (!ready || (span && more === null)) && <div className="empty">{empty}</div>}
+      {items.length === 0 && (!ready || (span && more === null && pinned.length === 0)) && <div className="empty">{empty}</div>}
       {items.length === 0 && ready && (!span || more === "more" || more === "asking") && <div className="empty">Loading…</div>}
       {items.length > 0 && (
         <p id={`posts-${forum}`} className="visually-hidden">
@@ -445,26 +488,12 @@ export function Posts({
         }}
       >
         {drawn.map((i) => {
-          const { key, moved, shown, pending: p } = items[i];
+          const { key, shown, pending: p } = items[i];
           const place = { "data-key": key, "aria-setsize": more ? -1 : items.length, "aria-posinset": i + 1, style: at.all ? undefined : { top: tops[i] + at.shift } };
           if (p) return <Waiting key={key} place={place} p={p} {...{ online, held, unanswered, actions }} />;
-          const m = shown!.message;
           return (
             <li key={key} {...place}>
-              <Row what={`post ${m.id}`} reset={shown}>
-                <Post
-                  shown={shown!}
-                  replies={repliesSaid(folding.counts.get(m.id), "Has replies") || "0 replies"}
-                  when={time(moved!)}
-                  fresh={isNew(m)}
-                  by={relayed(m)}
-                  sender={nameOf(m)}
-                  blocked={isBlocked(m)}
-                  reveal={reveal}
-                  undone={!shown!.gone && !m.deleting && undone(m)}
-                  onOpen={open}
-                />
-              </Row>
+              {post(shown!)}
             </li>
           );
         })}
