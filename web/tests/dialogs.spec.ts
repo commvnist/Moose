@@ -958,7 +958,11 @@ test("a settings page's fields count as saved but while something in them is cha
   await expect.poll(kept).toBe(true);
 });
 
-const COPY = { kept: "/home/ada/Mended", made: Date.UTC(2026, 11, 20, 12), until: Date.UTC(2027, 0, 19, 12) };
+// Made in this year and deleted in the next, whenever this runs: a date is said
+// with its year only where that is another one.
+const YEAR = new Date().getFullYear();
+const COPY = { kept: "/home/ada/Mended", made: Date.UTC(YEAR, 11, 20, 12), until: Date.UTC(YEAR + 1, 0, 19, 12) };
+const DELETED = `It is deleted after Jan 19, ${YEAR + 1}.`;
 /// `open` in the desktop app, which keeps a copy of what was damaged. `asked`:
 /// what it and the worker were asked, in order. `says`: what it answers of the
 /// copy, one after the other, the last from then on.
@@ -995,7 +999,7 @@ const kept = (more: Partial<LockState>) => ({ ...lock, pin: false, digits: false
 test("a lock set where there is a copy of what was damaged says that it doesn't protect that, and has it deleted once the lock is stored, if so chosen", async ({ page }) => {
   const asked = await openWithCopy(page, { lockState: kept({}) });
   const settings = page.getByRole("dialog", { name: "Settings" });
-  await expect(settings.getByText("a lock set or changed since doesn't protect it. It is deleted after Jan 19, 2027.", { exact: false })).toBeVisible();
+  await expect(settings.getByText(`a lock set or changed since doesn't protect it. ${DELETED}`, { exact: false })).toBeVisible();
   await expect(settings.getByText("can't be opened without it", { exact: false })).toHaveCount(0);
   const set = async (goes: boolean) => {
     await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
@@ -1065,10 +1069,10 @@ test("such a copy is said to be of a full disk or of a damage, and to be there s
   const settings = page.getByRole("dialog", { name: "Settings" });
   const { kept: at } = COPY;
   for (const [says, texts, not] of [
-    [COPY, ["after a damage, on Dec 20", "It is deleted after Jan 19, 2027."], ["still there"]],
-    [{ ...COPY, healthy: true }, ["after this device was full, on Dec 20", "It is deleted after Jan 19, 2027."], ["a damage", "still there"]],
+    [COPY, ["after a damage, on Dec 20.", DELETED], ["still there"]],
+    [{ ...COPY, healthy: true }, ["after this device was full, on Dec 20.", DELETED], ["a damage", "still there"]],
     [{ kept: at, going: true }, ["A copy Moose made of what was stored here was to be deleted and is still there. Moose tries again each time it starts."], ["a damage", "It is deleted"]],
-    [{ ...COPY, going: true }, ["after a damage, on Dec 20", "Another was to be deleted and is still there."], []],
+    [{ ...COPY, going: true }, ["after a damage, on Dec 20.", "Another was to be deleted and is still there."], []],
   ] as const) {
     await openWithCopy(page, { lockState: kept({}) }, [says]);
     for (const text of texts) await expect(settings.getByText(text, { exact: false })).toBeVisible();
@@ -1088,7 +1092,7 @@ test("while the app can't tell whether there is such a copy, a lock isn't said t
   await expect(claim).toHaveCount(0);
   await expect(claim).toBeVisible({ timeout: 15_000 });
   await openWithCopy(page, { lockState: kept({}) }, [LATER, LATER, COPY]);
-  await expect(settings.getByText("after a damage, on Dec 20", { exact: false })).toBeVisible({ timeout: 15_000 });
+  await expect(settings.getByText("after a damage, on Dec 20.", { exact: false })).toBeVisible({ timeout: 15_000 });
   await expect(claim).toHaveCount(0);
 });
 

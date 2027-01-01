@@ -4608,7 +4608,9 @@ test("what is over or was deleted since doesn't show again where the app went ba
   await save(before);
   await before.page.close();
   await new Promise((over) => setTimeout(over, 2_500));
-  const until = Date.UTC(2027, 0, 26, 12);
+  // In another year, whenever this runs, so that it is said with its year.
+  const year = new Date().getFullYear() + 1;
+  const until = Date.UTC(year, 0, 26, 12);
   await context.addInitScript((until) => Object.assign(globalThis, { files: { mended: 1, whole: true, back: until - 30 * 86_400_000, kept: "/home/ada/Mended", made: until - 30 * 86_400_000, until } }), until);
   const warning = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.accountWarning());
   const seen = new Set<string>();
@@ -4623,7 +4625,7 @@ test("what is over or was deleted since doesn't show again where the app went ba
   };
   const next = await start();
   expect(await next.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.heardAgain, ROOM)).toEqual([[1, expect.any(Number)]]);
-  await expect.poll(() => warning(next)).toMatch(/^What Moose stored on this device was damaged, so it went back.*\/home\/ada\/Mended\. It is deleted after Jan 26, 2027, and sooner if you sign out/);
+  await expect.poll(() => warning(next)).toMatch(new RegExp(`^What Moose stored on this device was damaged, so it went back.*/home/ada/Mended\\. It is deleted after Jan 26, ${year}, and sooner if you sign out`));
   // Not read yet, it is said at the next start too; read, never again.
   await next.page.close();
   // The copy that had it is gone meanwhile: one made later isn't said to have it.
