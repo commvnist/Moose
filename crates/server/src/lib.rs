@@ -820,6 +820,10 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
         .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route(
+            "/v1/peer/spaces/{space}/releases/{message}",
+            get(peer::release_files),
+        )
         .route("/v1/peer/spaces/{space}/statuses", get(peer::statuses))
         .route(
             "/v1/peer/spaces/{space}/message-ids",

@@ -314,7 +314,7 @@ impl Media {
 
     /// Where `space`'s copier writes a file before it is its copy's: a name
     /// of its own, so copiers given the same id never write over another's.
-    fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
+    pub fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
         self.dir.join(format!("{}.{space:x}.part", hex(id)))
     }
 
@@ -1047,9 +1047,10 @@ impl Media {
         }
     }
 
-    /// Serves a blob's sealed bytes, whole, to a server copying space
-    /// `space`: only a complete blob a stored message of that space names.
-    pub async fn serve_copy(&self, space: u64, id: [u8; 16]) -> Response {
+    /// Serves a blob's sealed bytes to a server copying space `space`: only
+    /// a complete blob a stored message of that space names. Whole, or from
+    /// where `asked`'s `Range` says, for a copy cut off to go on.
+    pub async fn serve_copy(&self, space: u64, id: [u8; 16], asked: &HeaderMap) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let kept: Result<Option<(Vec<u8>, bool)>, _> = sqlx::query_as(
             "SELECT id, complete FROM blobs WHERE id IN ($1, $3) AND space = $2
@@ -1072,11 +1073,22 @@ impl Media {
             Ok(None) => return not_found(),
             Err(e) => return internal(e),
         };
+        let mut request = Request::new(Body::empty());
+        if let Some(range) = asked.get(header::RANGE) {
+            request.headers_mut().insert(header::RANGE, range.clone());
+        }
         let served = tower_http::services::ServeFile::new(self.path(&id))
-            .try_call(Request::new(Body::empty()))
+            .try_call(request)
             .await;
         match served {
-            Ok(response) if response.status() == StatusCode::OK => {
+            Ok(response)
+                if [
+                    StatusCode::OK,
+                    StatusCode::PARTIAL_CONTENT,
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                ]
+                .contains(&response.status()) =>
+            {
                 let mut response = response.map(Body::new);
                 let h = response.headers_mut();
                 h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1095,6 +1107,11 @@ impl Media {
     /// The largest sealed file this server takes.
     pub fn max_sealed(&self) -> u64 {
         self.max_sealed
+    }
+
+    /// The largest sealed file a copy takes: a chat's or a library's.
+    pub fn max_copied(&self) -> u64 {
+        self.max_sealed.max(self.max_library_sealed)
     }
 
     /// Notes, in the transaction that stores the message of a copy's space
@@ -1156,8 +1173,8 @@ impl Media {
             // No upload token: a copy's file is never uploaded to.
             let noted = sqlx::query(
                 "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
-                   read_hash, complete, removed, message, attached_at, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, false, true, $8, $9, $10)
+                   read_hash, complete, removed, message, attached_at, created_at, release, is_list)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, false, true, $8, $9, $10, $11, $12)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(&id)
@@ -1170,6 +1187,8 @@ impl Media {
             .bind(i(blob.message))
             .bind(i(blob.attached_at))
             .bind(i(blob.created_at))
+            .bind((!blob.release.is_empty()).then_some(&blob.release))
+            .bind(blob.list)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1181,10 +1200,13 @@ impl Media {
     }
 
     /// How many files `space`'s copy lacks, their bytes in all, and the
-    /// largest one's.
+    /// largest one's; a release whose files aren't all listed yet counts as
+    /// one more, of unknown size.
     pub async fn lacking(&self, space: u64) -> Result<(u64, u64, u64), sqlx::Error> {
         let (files, bytes, largest): (i64, i64, i64) = sqlx::query_as(concat!(
-            "SELECT count(*), coalesce(sum(size), 0)::bigint, coalesce(max(size), 0) FROM blobs
+            "SELECT count(*) + (SELECT count(*) FROM messages
+                 WHERE space = $1 AND id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL),
+               coalesce(sum(size), 0)::bigint, coalesce(max(size), 0) FROM blobs
              WHERE space = $1 AND ",
             lacked!()
         ))
@@ -1241,7 +1263,9 @@ impl Media {
     /// The spaces hosted here that still lack files their old hub had.
     pub async fn hosted_lacking(&self) -> Result<Vec<i64>, sqlx::Error> {
         sqlx::query_scalar(concat!(
-            "SELECT id FROM spaces WHERE landed AND id IN (SELECT space FROM blobs WHERE ",
+            "SELECT id FROM spaces WHERE landed AND id IN (SELECT space FROM messages
+                 WHERE id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL
+               UNION SELECT space FROM blobs WHERE ",
             lacked!(),
             ")"
         ))
@@ -1273,7 +1297,8 @@ impl Media {
         Ok((used as u64).saturating_add(size) <= self.cap)
     }
 
-    /// Keeps the bytes of a file `space`'s copy lacks, as its hub sent them,
+    /// Keeps the bytes of a file `space`'s copy lacks, which `part` holds as
+    /// its hub sent them,
     /// counted against the media cap. Where `given_way`, the space of the
     /// same conversation that gave way to that hub
     /// ([`crate::moves::given_way_to`]), holds the file, it passes to
@@ -1282,20 +1307,18 @@ impl Media {
         &self,
         space: u64,
         blob: &pb::PeerBlob,
-        bytes: &[u8],
+        part: &Path,
         given_way: Option<u64>,
     ) -> Result<CopiedFile, ServerError> {
-        let part = self.copy_part(&blob.id, i(space));
-        let written = async {
-            let mut file = tokio::fs::File::create(&part).await?;
-            file.write_all(bytes).await?;
-            // On the disk before the database says that it is here: after a
-            // power cut it would be empty, and never asked for again.
-            file.sync_all().await
-        };
-        if let Err(e) = written.await {
-            discard(&part).await;
-            return Err(e.into());
+        // On the disk before the database says that it is here: after a
+        // power cut it would be empty, and never asked for again.
+        let file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+        file.sync_all().await?;
+        if file.metadata().await?.len() != blob.size {
+            discard(part).await;
+            return Err(ServerError::Corrupt(
+                "a copied file isn't the size listed".into(),
+            ));
         }
         let stored = async {
             let mut tx = self.pool.begin().await?;
@@ -1318,7 +1341,7 @@ impl Media {
             // Its founding entry is the one this copy was asked for.
             let passed = sqlx::query(
                 "UPDATE blobs b SET space = n.space, channel = n.channel, message = n.message,
-                   attached_at = n.attached_at
+                   attached_at = n.attached_at, release = n.release, is_list = n.is_list
                  FROM blobs n, spaces s, governance_log g
                  WHERE b.id = $1 AND b.space = $3 AND b.complete AND NOT b.removed AND NOT b.doomed
                    AND n.id = $2 AND n.size = b.size AND n.read_hash = b.read_hash
@@ -1350,14 +1373,16 @@ impl Media {
                 .bind(i(blob.size))
                 .execute(&mut *tx)
                 .await?;
-            self.settle(&part, &self.path(&place)).await?;
+            self.settle(part, &self.path(&place)).await?;
             tx.commit().await?;
             self.note_filled(used as u64 + blob.size);
             Ok::<_, ServerError>(CopiedFile::Stored)
         }
         .await;
-        if tokio::fs::try_exists(&part).await.unwrap_or(true) {
-            discard(&part).await;
+        // After a failure of this server's it is kept, and needn't be fetched
+        // again.
+        if stored.is_ok() && tokio::fs::try_exists(part).await.unwrap_or(true) {
+            discard(part).await;
         }
         stored
     }
@@ -1367,7 +1392,9 @@ impl Media {
     /// of no set never attached within 24 hours, those of a set that is gone
     /// and those whose token lapsed with no completed upload, taking them off
     /// the total (files a copy lacks, [`Media::note_missing`], are in none
-    /// of these while their message is here); then deletes each marked blob's files and row.
+    /// of these while their message is here); then deletes each marked blob's
+    /// files and row, and the part files of copies nobody went on with for 24
+    /// hours.
     pub async fn sweep(&self, now: u64) -> Result<u64, ServerError> {
         // By itself: a set's row is never taken while the total's is held.
         sqlx::query("DELETE FROM file_sets WHERE touched_at <= $1 OR opened_at <= $2")
@@ -1428,7 +1455,35 @@ impl Media {
                 deleted += 1;
             }
         }
+        self.sweep_copy_parts(now).await;
         Ok(deleted)
+    }
+
+    /// Deletes the part files of copied files that nothing was written to for
+    /// 24 hours ([`Media::copy_part`]). An upload's part goes with its row.
+    async fn sweep_copy_parts(&self, now: u64) {
+        let Ok(mut files) = tokio::fs::read_dir(&self.dir).await else {
+            return;
+        };
+        let before = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(now.saturating_sub(UNATTACHED_SECONDS));
+        while let Ok(Some(file)) = files.next_entry().await {
+            let name = file.file_name();
+            let copied = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".part"))
+                .and_then(|name| name.split_once('.'))
+                .is_some_and(|(id, space)| {
+                    blob_id(id).is_some() && u64::from_str_radix(space, 16).is_ok()
+                });
+            if !copied {
+                continue;
+            }
+            let written = file.metadata().await.and_then(|m| m.modified());
+            if written.is_ok_and(|written| written <= before) {
+                discard(&file.path()).await;
+            }
+        }
     }
 }
 

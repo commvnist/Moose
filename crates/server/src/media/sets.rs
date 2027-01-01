@@ -63,7 +63,8 @@ fn not_found(what: &str) -> Failure {
 async fn held(conn: &mut PgConnection, space: u64, release: &[u8]) -> Result<u64, sqlx::Error> {
     let files: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM blobs
-         WHERE space = $1 AND release = $2 AND NOT is_list AND NOT removed AND NOT doomed
+         WHERE space = $1 AND release = $2 AND NOT is_list AND (NOT removed OR message > 0)
+           AND NOT doomed
            AND NOT (attached_at IS NOT NULL AND message IS NULL)",
     )
     .bind(i(space))

@@ -1034,6 +1034,37 @@ impl Peers {
         })
     }
 
+    /// As [`Peers::get`], for a file, from byte `from` on: the response once
+    /// its head came within `timeout`, its body read by the caller, for at
+    /// most `lasting`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_from(
+        &self,
+        domain: &Host,
+        path: &str,
+        (signature, give): (&str, Give<'_>),
+        grant: Option<&str>,
+        from: u64,
+        timeout: Duration,
+        lasting: Duration,
+    ) -> Result<reqwest::Response, String> {
+        let door = self.door_for(domain, give).await;
+        let request = |client: &reqwest::Client, url| {
+            let mut request = self.signed(client.get(url).timeout(lasting), signature, door);
+            if let Some(grant) = grant {
+                request = request.header(crate::peer::GRANT_HEADER, grant);
+            }
+            match from {
+                0 => request,
+                from => request.header(header::RANGE, format!("bytes={from}-")),
+            }
+        };
+        tokio::time::timeout(timeout, self.ask(domain, path, request))
+            .await
+            .map_err(|_| format!("it didn't answer within {timeout:?}"))?
+            .map_err(said)
+    }
+
     /// `POST path` at `domain` with `body` and the `Moose-Peer` header
     /// `signature`, under the fetch rules of [`Peers::get`] and with its
     /// bounds. Answers the status and the body.

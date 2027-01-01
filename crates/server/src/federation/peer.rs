@@ -22,6 +22,7 @@
 //!    community, space 0, names servers keeping copies alone.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path as FilePath;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::account::Failure;
 use crate::community::CommunityService;
@@ -766,7 +768,7 @@ pub struct MessagesAfter {
 
 /// `GET /v1/peer/spaces/{space}/messages?after={id}&limit={n}`: the
 /// space's messages after `after` by id, as stored, with the files they
-/// carry: up to `limit` (at most 1,000), ending early past 8 MiB. Every
+/// carry (of a release, how many; [`release_files`] lists them): up to `limit` (at most 1,000), ending early past 8 MiB. Every
 /// message in (after, through] is in the page.
 pub async fn messages(
     State(app): State<Arc<App>>,
@@ -801,10 +803,12 @@ pub async fn messages(
         Option<Vec<u8>>,
         Option<i64>,
         bool,
+        Option<Vec<u8>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
-                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at, headline
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at, headline,
+                release
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -830,6 +834,7 @@ pub async fn messages(
         deleted_hash,
         expires_at,
         headline,
+        release,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -855,7 +860,7 @@ pub async fn messages(
             deleted_hash: deleted_hash.unwrap_or_default(),
             disappears_after: crate::expiry::lifetime(server_time, expires_at),
             headline,
-            release: Vec::new(),
+            release: release.unwrap_or_default(),
             files: 0,
         });
     }
@@ -869,7 +874,7 @@ pub async fn messages(
            channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
          WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.space = blobs.space AND m.id = blobs.message
-                           AND m.deleted_hash IS NOT NULL)
+                           AND (m.deleted_hash IS NOT NULL OR m.release IS NOT NULL))
          ORDER BY message, id",
     )
     .bind(space)
@@ -877,7 +882,23 @@ pub async fn messages(
     .bind(crate::media::BROUGHT.as_slice())
     .fetch_all(&mut *tx)
     .await?;
+    let counts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT m.id, count(*) FROM messages m
+         JOIN blobs b ON b.space = m.space AND b.message = m.id
+         WHERE m.space = $1 AND m.id = ANY($2) AND m.release IS NOT NULL AND m.deleted_hash IS NULL
+           AND b.complete AND NOT b.doomed
+         GROUP BY m.id",
+    )
+    .bind(space)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
+    for (id, files) in counts {
+        if let Ok(at) = messages.binary_search_by_key(&u(id), |m| m.id) {
+            messages[at].files = u32::try_from(files).unwrap_or(u32::MAX);
+        }
+    }
     Ok(answer(pb::PeerMessages {
         messages,
         through,
@@ -901,6 +922,102 @@ pub async fn messages(
             )
             .collect(),
     }))
+}
+
+/// Files in one page of a release's.
+pub const RELEASE_PAGE: usize = 500;
+
+#[derive(Deserialize)]
+pub struct AfterFile {
+    after: Option<String>,
+}
+
+/// `GET /v1/peer/spaces/{space}/releases/{message}?after={id as hex}`: the
+/// files of a message that publishes a release, by id after `after`, 500 at a
+/// time, and where to go on.
+pub async fn release_files(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((space, message)): Path<(u64, u64)>,
+    Query(q): Query<AfterFile>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = noted_space(&app, addr, &headers, &uri, space).await?;
+    let space = i(service.space());
+    let after = match q.after {
+        None => Vec::new(),
+        Some(hex) => crate::media::blob_id(&hex)
+            .ok_or_else(|| not_named("no such file"))?
+            .to_vec(),
+    };
+    let release: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM messages
+         WHERE space = $1 AND id = $2 AND release IS NOT NULL AND deleted_hash IS NULL)",
+    )
+    .bind(space)
+    .bind(i(message))
+    .fetch_one(&app.pool)
+    .await?;
+    if !release {
+        return Err(refused(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "That release isn't available.",
+            "no such release",
+        ));
+    }
+    type Row = (
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        i64,
+        i64,
+        Option<Vec<u8>>,
+        bool,
+    );
+    let mut rows: Vec<Row> = sqlx::query_as(
+        "SELECT * FROM (
+           SELECT CASE WHEN substr(token_hash, 17) = $3 THEN substr(token_hash, 1, 16) ELSE id END AS listed,
+             channel, uploader, size, read_hash, attached_at, created_at, release, is_list FROM blobs
+           WHERE space = $1 AND message = $2 AND complete AND NOT doomed) files
+         WHERE listed > $4 ORDER BY listed LIMIT $5",
+    )
+    .bind(space)
+    .bind(i(message))
+    .bind(crate::media::BROUGHT.as_slice())
+    .bind(after)
+    .bind(RELEASE_PAGE as i64 + 1)
+    .fetch_all(&app.pool)
+    .await?;
+    let more = rows.len() > RELEASE_PAGE;
+    rows.truncate(RELEASE_PAGE);
+    let next = match rows.last() {
+        Some(last) if more => last.0.clone(),
+        _ => Vec::new(),
+    };
+    let blobs = rows
+        .into_iter()
+        .map(
+            |(id, channel, uploader, size, read_hash, attached_at, created_at, release, list)| {
+                pb::PeerBlob {
+                    id,
+                    channel: u(channel),
+                    uploader,
+                    size: u(size),
+                    read_hash,
+                    message,
+                    attached_at: u(attached_at),
+                    created_at: u(created_at),
+                    release: release.unwrap_or_default(),
+                    list,
+                }
+            },
+        )
+        .collect();
+    Ok(answer(pb::PeerReleaseFiles { blobs, next }))
 }
 
 /// Ids in one page of `message-ids`.
@@ -935,7 +1052,8 @@ pub async fn message_ids(
 }
 
 /// `GET /v1/peer/spaces/{space}/blobs/{id as hex}`: a file one of the
-/// space's stored messages carries, its sealed bytes whole.
+/// space's stored messages carries, its sealed bytes, whole or from the byte
+/// a `Range` header names.
 pub async fn blob(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -947,7 +1065,7 @@ pub async fn blob(
     let Some(id) = crate::media::blob_id(&id) else {
         return Err(not_named("no such file"));
     };
-    Ok(app.media.serve_copy(service.space(), id).await)
+    Ok(app.media.serve_copy(service.space(), id, &headers).await)
 }
 
 /// Spaces in one question about heads.
@@ -1182,6 +1300,124 @@ pub async fn pull_bytes(
         return Err(refusal(status, &answer.body, answer.retry_after));
     }
     Ok(answer.body)
+}
+
+/// How long one file's answer may take in all.
+const FILE_LASTING: Duration = Duration::from_secs(24 * 3600);
+
+/// Brings the file at `path` of `domain`, `size` bytes, to `to`, writing it
+/// as it comes. What is there already is gone on with, and stays where the
+/// answer is cut off; only a server that sends nothing for
+/// `Config::copy_file_idle` is given up, however long the file takes.
+pub async fn pull_to_file(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    give: Give<'_>,
+    grant: Option<&pb::Signed>,
+    to: &FilePath,
+    size: u64,
+) -> Result<(), PullError> {
+    let idle = app.config.copy_file_idle;
+    let here = |e: std::io::Error| {
+        tracing::warn!(error = %e, "a file being copied couldn't be written");
+        PullError::Unreachable("a file couldn't be written here".into())
+    };
+    let mut at = match tokio::fs::metadata(to).await {
+        Ok(file) => file.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(here(e)),
+    };
+    if at == size {
+        return Ok(());
+    }
+    if at > size {
+        at = 0;
+    }
+    let signature = sign(app, domain, "GET", path, &[], now_seconds());
+    let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
+    let mut response = app
+        .peers
+        .get_from(
+            domain,
+            path,
+            (&signature, give),
+            grant.as_deref(),
+            at,
+            idle,
+            FILE_LASTING,
+        )
+        .await
+        .map_err(PullError::Unreachable)?;
+    let goes_on = |range: &header::HeaderValue| {
+        range
+            .to_str()
+            .is_ok_and(|range| range.starts_with(&format!("bytes {at}-")))
+    };
+    match response.status() {
+        // It sends the file from its start.
+        reqwest::StatusCode::OK => at = 0,
+        reqwest::StatusCode::PARTIAL_CONTENT
+            if response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .is_some_and(goes_on) => {}
+        reqwest::StatusCode::PARTIAL_CONTENT | reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+            let _ = tokio::fs::remove_file(to).await;
+            return Err(PullError::Unreachable(
+                "what it sent doesn't go on from what was here".into(),
+            ));
+        }
+        status => {
+            let answer = crate::servers::body_within(Ok(response), 0);
+            let answer = tokio::time::timeout(idle, answer)
+                .await
+                .map_err(|_| PullError::Unreachable("it answered too slowly".into()))?
+                .map_err(PullError::Unreachable)?;
+            return Err(refusal(status, &answer.body, answer.retry_after));
+        }
+    }
+    let wrong_size = || PullError::Unreadable("a file isn't the size listed".into());
+    if response.content_length().is_some_and(|n| n != size - at) {
+        let _ = tokio::fs::remove_file(to).await;
+        return Err(wrong_size());
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if at == 0 {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    let mut file = options.open(to).await.map_err(here)?;
+    let ended = loop {
+        let chunk = match tokio::time::timeout(idle, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break Ok(()),
+            Ok(Err(e)) => break Err(PullError::Unreachable(crate::servers::said(e))),
+            Err(_) => {
+                break Err(PullError::Unreachable(format!(
+                    "it sent nothing for {idle:?}"
+                )));
+            }
+        };
+        at += chunk.len() as u64;
+        if at > size {
+            drop(file);
+            let _ = tokio::fs::remove_file(to).await;
+            return Err(wrong_size());
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            break Err(here(e));
+        }
+    };
+    // What came is there for the next try.
+    file.flush().await.map_err(here)?;
+    ended?;
+    if at < size {
+        return Err(PullError::Unreachable("it sent only part of a file".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

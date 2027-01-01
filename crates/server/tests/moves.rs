@@ -1709,7 +1709,9 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     let noted = media.note_missing(&mut tx, other, &listed).await;
     assert_eq!(noted.unwrap(), Noted::Missing);
     tx.commit().await.unwrap();
-    let stored = media.store_copy(other, &listed, &[1; 4], None).await;
+    let part = media.copy_part(&listed.id, other as i64);
+    std::fs::write(&part, [1; 4]).unwrap();
+    let stored = media.store_copy(other, &listed, &part, None).await;
     assert_eq!(stored.unwrap(), CopiedFile::Stored);
     let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
         .fetch_all(&a.pool)

@@ -15,3 +15,7 @@ CREATE INDEX blobs_release ON blobs (space, release) WHERE release IS NOT NULL;
 CREATE INDEX blobs_file_set ON blobs (file_set) WHERE file_set IS NOT NULL;
 ALTER TABLE messages ADD COLUMN release BYTEA;
 CREATE INDEX messages_release ON messages (space, release) WHERE release IS NOT NULL;
+-- In a copy kept of another server: how many files that server said a
+-- release's message has, until that many are noted here.
+ALTER TABLE messages ADD COLUMN unlisted INTEGER;
+CREATE INDEX messages_unlisted ON messages (space) WHERE unlisted IS NOT NULL;

@@ -161,8 +161,9 @@ const TOO_SLOW: &str = "Copying this conversation from its server took too long.
 /// ends within the lease its copier renewed just before it, with time
 /// left to store what it brought.
 const PULL_TIMEOUT: Duration = Duration::from_secs(30);
-const FILE_TIMEOUT: Duration = Duration::from_secs(60);
-const _: () = assert!(FILE_TIMEOUT.as_secs() < LEASE_SECONDS as u64);
+/// The most files a hub may say one release's message has: as many as any
+/// server lets a release hold, and the file that lists them.
+const MOST_LISTED: u32 = crate::config::MOST_RELEASE_FILES + 1;
 const RENEWED_EVERY: Duration = Duration::from_secs(LEASE_SECONDS as u64 / 3);
 
 impl peer::Page for pb::PeerLog {
@@ -182,6 +183,9 @@ impl peer::Page for pb::PeerMessages {
     /// 20 of each, and of a message its deletions.
     const IN_ROWS: usize =
         20 * Self::ROWS + peer::MESSAGES_PAGE as usize * moose_log::deletion::MAX_DELETIONS;
+}
+impl peer::Page for pb::PeerReleaseFiles {
+    const ROWS: usize = peer::RELEASE_PAGE;
 }
 impl peer::Page for pb::PeerMessageIds {
     const BYTES: usize = 128 * 1024;
@@ -399,7 +403,7 @@ const FILE_PLACES: u32 = 4;
 /// Answers read at once for copies their moves name, which land without a
 /// copy place: apart from everything else, so only other landings are ever
 /// before one. From hubs that used up a visit before, fewer, and apart from
-/// the rest. Files have their own: one may take `FILE_TIMEOUT`.
+/// the rest. Files have their own: one takes as long as its bytes keep coming.
 const LANDING_PULLS: usize = 16;
 const LANDING_PULLS_FROM_SLOW: usize = 8;
 const LANDING_FILES: usize = 4;
@@ -1414,7 +1418,7 @@ async fn lacks_now(app: &App, id: u64, from: &Host) -> Result<bool, Failure> {
     if files == 0 {
         return Ok(false);
     }
-    if largest > app.media.max_sealed() {
+    if largest > app.media.max_copied() {
         return Err(refused(ErrorCode::NotPermitted, FILE_TOO_LARGE));
     }
     let charged = charged_member(app, id).await?;
@@ -2613,7 +2617,9 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
                 (SELECT count(*) FROM messages WHERE space = s.id),
                 extract(epoch FROM created_at)::bigint, copied_at IS NOT NULL,
                 EXISTS (SELECT 1 FROM takeovers WHERE space = s.id AND NOT compared),
-                EXISTS (SELECT 1 FROM blobs WHERE space = s.id AND ",
+                EXISTS (SELECT 1 FROM messages WHERE space = s.id
+                  AND id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL)
+                OR EXISTS (SELECT 1 FROM blobs WHERE space = s.id AND ",
         lacked!(),
         ")
          FROM spaces s WHERE id = $1",
@@ -3146,11 +3152,24 @@ pub(crate) fn check_page(page: &pb::PeerMessages, after: u64) -> Result<(), Copy
             && b.read_hash.len() == 32
             && b.size > 0
             && i64::try_from(b.size).is_ok()
+            && b.release.is_empty()
+            && !b.list
             && page
                 .messages
                 .binary_search_by_key(&b.message, |m| m.id)
-                .is_ok()
+                // A release's files are listed apart.
+                .is_ok_and(|at| page.messages[at].release.is_empty())
     };
+    let released = page.messages.iter().all(|m| match m.release.len() {
+        0 => m.files == 0,
+        16 => m.files <= MOST_LISTED,
+        _ => false,
+    });
+    if !released {
+        return Err(Copying::Refused(
+            "a release listed with a page of messages is malformed or has too many files".into(),
+        ));
+    }
     let most = page.messages.len() * crate::media::MAX_ATTACHMENTS;
     if page.blobs.len() > most || !page.blobs.iter().all(carried) {
         return Err(Copying::Refused(
@@ -3190,6 +3209,12 @@ async fn store_messages(
     // kept, for the sweep here to clear like any.
     let mut over: HashSet<u64> = HashSet::new();
     let any_aside = crate::aside::any(&mut tx, i(source.id)).await?;
+    // Only a community has libraries.
+    if copied.state.is_conversation() && page.messages.iter().any(|m| !m.release.is_empty()) {
+        return Err(Copying::Refused(
+            "it lists a release in a conversation, which has none".into(),
+        ));
+    }
     for m in &page.messages {
         // Later than now by more than two clocks may differ, it would stay
         // past every time set for it, and hold up whatever goes by the newest.
@@ -3245,13 +3270,15 @@ async fn store_messages(
         if any_aside {
             crate::aside::met(&mut tx, i(source.id), &met).await?;
         }
+        // Its files are noted once they are read ([`list_releases`]).
+        let unlisted = (m.files > 0 && deleted_hash.is_none()).then_some(m.files as i32);
         let kept: Option<bool> = sqlx::query_scalar(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash, expires_at, headline)
+                                   delete_tag, deletes, deleted_hash, expires_at, headline, release, unlisted)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                      CASE WHEN NOT EXISTS (SELECT 1 FROM messages
                                WHERE space = $1 AND sender_device = $4 AND send_id = $9) THEN $9 END,
-                     $10, $11, $12, $13, $14, $15, $16)
+                     $10, $11, $12, $13, $14, $15, $16, $17, $18)
              ON CONFLICT (space, id) DO NOTHING
              RETURNING send_id IS NOT DISTINCT FROM $9",
         )
@@ -3272,6 +3299,8 @@ async fn store_messages(
         .bind(expires_at)
         // None without a thread, as a hub takes it.
         .bind(m.headline && m.thread != 0)
+        .bind((!m.release.is_empty()).then_some(&m.release))
+        .bind(unlisted)
         .fetch_optional(&mut *tx)
         .await?;
         let stored = u64::from(kept.is_some());
@@ -3318,7 +3347,7 @@ async fn store_messages(
     }
     tx.commit().await?;
     copied.held = held;
-    if page.blobs.is_empty() {
+    if page.blobs.is_empty() && page.messages.iter().all(|m| m.files == 0) {
         return Ok(());
     }
     if copied.named() {
@@ -3722,14 +3751,18 @@ impl Lack {
 pub(crate) async fn fetch_missing(
     app: &App,
     source: &Source,
-    copied: Option<&Copied>,
+    mut copied: Option<&mut Copied>,
     after: u64,
     through: u64,
 ) -> Result<Option<Lack>, Copying> {
     // Once the move names this server, its old hub deletes what it has: only
     // the cap holds then.
-    let named = copied.is_none_or(Copied::named);
-    let (mut lack, mut after) = (None, after);
+    let named = copied.as_deref().is_none_or(Copied::named);
+    let listed = list_releases(app, source, copied.as_deref_mut(), after, through).await?;
+    if let Some(Lack::Later(_)) = listed {
+        return Ok(listed);
+    }
+    let (mut lack, mut after) = (listed, after);
     loop {
         let missing = app.media.missing(source.id, after, through).await?;
         let Some(last) = missing.last() else {
@@ -3738,16 +3771,7 @@ pub(crate) async fn fetch_missing(
         after = last.message;
         for blob in &missing {
             let fetched = fetch_file(app, source, blob, named);
-            let fetched = match copied {
-                Some(copied) => holding(app, source, copied, fetched).await??,
-                None => {
-                    sqlx::query("UPDATE spaces SET progress_at = now() WHERE id = $1")
-                        .bind(i(source.id))
-                        .execute(&app.pool)
-                        .await?;
-                    fetched.await?
-                }
-            };
+            let fetched = keeping(app, source, copied.as_deref(), fetched).await??;
             if let Some(why) = fetched {
                 tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
                 if let Lack::Later(_) = why {
@@ -3759,6 +3783,203 @@ pub(crate) async fn fetch_missing(
     }
 }
 
+/// [`holding`] for the copier; for a conversation that landed, its space
+/// kept claimed while `work` runs, so no other process starts on its files.
+async fn keeping<T>(
+    app: &App,
+    source: &Source,
+    copied: Option<&Copied>,
+    work: impl Future<Output = T>,
+) -> Result<T, Copying> {
+    if let Some(copied) = copied {
+        return holding(app, source, copied, work).await;
+    }
+    let mut work = std::pin::pin!(work);
+    loop {
+        sqlx::query("UPDATE spaces SET progress_at = now() WHERE id = $1")
+            .bind(i(source.id))
+            .execute(&app.pool)
+            .await?;
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            () = tokio::time::sleep(RENEWED_EVERY) => {}
+        }
+    }
+}
+
+/// [`list_release`] for each release's message of the copy after `after`
+/// through `through` whose files aren't all noted yet; why some still
+/// aren't, if so.
+async fn list_releases(
+    app: &App,
+    source: &Source,
+    mut copied: Option<&mut Copied>,
+    after: u64,
+    through: u64,
+) -> Result<Option<Lack>, Copying> {
+    let (mut lack, mut after) = (None, after);
+    loop {
+        let unlisted: Vec<(i64, i64, Vec<u8>, i32)> = sqlx::query_as(
+            "SELECT id, channel, release, unlisted FROM messages
+             WHERE space = $1 AND id > $2 AND id <= $3
+               AND unlisted IS NOT NULL AND deleted_hash IS NULL
+             ORDER BY id LIMIT 100",
+        )
+        .bind(i(source.id))
+        .bind(i(after))
+        .bind(i(through))
+        .fetch_all(&app.pool)
+        .await?;
+        let Some(last) = unlisted.last() else {
+            return Ok(lack);
+        };
+        after = u(last.0);
+        for (message, channel, release, said) in unlisted {
+            let listed = Listed {
+                message: u(message),
+                channel: u(channel),
+                release,
+                said: u64::try_from(said).unwrap_or(0),
+            };
+            match list_release(app, source, copied.as_deref_mut(), &listed).await? {
+                Some(Lack::Later(wait)) => return Ok(Some(Lack::Later(wait))),
+                Some(why) => lack = Some(why),
+                None => {}
+            }
+        }
+    }
+}
+
+/// A release's message in a copy, and how many files its hub said it has.
+struct Listed {
+    message: u64,
+    channel: u64,
+    release: Vec<u8>,
+    said: u64,
+}
+
+/// Reads the list of a release's files from the hub, page by page, and notes
+/// that the copy lacks each; why the list isn't all noted, if it isn't.
+async fn list_release(
+    app: &App,
+    source: &Source,
+    mut copied: Option<&mut Copied>,
+    of_message: &Listed,
+) -> Result<Option<Lack>, Copying> {
+    let Listed {
+        message,
+        channel,
+        ref release,
+        said,
+    } = *of_message;
+    let named = copied.as_deref().is_none_or(Copied::named);
+    let (mut after, mut listed) = (Vec::new(), 0);
+    loop {
+        let query = match after.as_slice() {
+            [] => String::new(),
+            id => format!("?after={}", crate::media::hex(id)),
+        };
+        let path = source.path(&format!("releases/{message}{query}"));
+        let pulled = pull::<pb::PeerReleaseFiles>(app, source, &path);
+        let page = match keeping(app, source, copied.as_deref(), pulled).await? {
+            Ok(page) => page,
+            // Deleted there meanwhile.
+            Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
+                all_listed(app, source, message).await?;
+                return Ok(None);
+            }
+            Err(e @ PullError::Refused { .. }) => {
+                return Ok(Some(match later(&e) {
+                    Some(wait) => Lack::Later(wait),
+                    None => Lack::There(e.to_string()),
+                }));
+            }
+            Err(e) if named && source.visit.as_ref().is_some_and(|v| v.over()) => {
+                return Ok(Some(Lack::There(e.to_string())));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let fits = page.blobs.len() <= peer::RELEASE_PAGE
+            && page.blobs.iter().all(|b| {
+                b.id.len() == 16
+                    && b.read_hash.len() == 32
+                    && b.size > 0
+                    && i64::try_from(b.size).is_ok()
+                    && b.message == message
+                    && b.channel == channel
+                    && &b.release == release
+            })
+            && page.blobs.first().is_none_or(|b| b.id > after)
+            && page.blobs.windows(2).all(|w| w[0].id < w[1].id)
+            && (page.next.is_empty() || page.blobs.last().map(|b| &b.id) == Some(&page.next));
+        if !fits {
+            return Err(Copying::Refused(
+                "a release's list of files is malformed".into(),
+            ));
+        }
+        listed += page.blobs.len() as u64;
+        if listed > said {
+            return Err(Copying::Refused(
+                "it lists more files of a release than it said there are".into(),
+            ));
+        }
+        let mut tx = match copied {
+            Some(_) => begin_write(app, source).await?,
+            None => app.pool.begin().await?,
+        };
+        let mut held = copied.as_deref().map(|c| c.held);
+        for blob in &page.blobs {
+            match app.media.note_missing(&mut tx, source.id, blob).await? {
+                Noted::Missing => {
+                    if let (Some(copied), Some(so_far)) = (copied.as_deref(), held) {
+                        let bytes = blob.size.saturating_add(ROW_BYTES);
+                        let max = app.config.move_max_bytes;
+                        held = Some(copied.charge(so_far, max, bytes, 0)?);
+                    }
+                }
+                Noted::Known => {}
+                Noted::Busy => {
+                    return Err(Copying::Unreachable(
+                        "a file of an earlier copy is being deleted here".into(),
+                    ));
+                }
+            }
+        }
+        tx.commit().await?;
+        if let (Some(copied), Some(held)) = (copied.as_deref_mut(), held) {
+            copied.held = held;
+        }
+        if page.next.is_empty() {
+            break;
+        }
+        after = page.next;
+    }
+    if listed < said {
+        // Fewer than it said: how many it has now.
+        let path = format!("{}?after={}&limit=1", source.path("messages"), message - 1);
+        let pulled = pull::<pb::PeerMessages>(app, source, &path);
+        let now = keeping(app, source, copied.as_deref(), pulled).await??;
+        let has = now.messages.iter().find(|m| m.id == message);
+        if has.is_some_and(|m| u64::from(m.files) > listed) {
+            return Ok(Some(Lack::There(
+                "a release's list of files ended before all of them".into(),
+            )));
+        }
+    }
+    all_listed(app, source, message).await?;
+    Ok(None)
+}
+
+/// Notes that every file of release message `message` of the copy is noted.
+async fn all_listed(app: &App, source: &Source, message: u64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE messages SET unlisted = NULL WHERE space = $1 AND id = $2")
+        .bind(i(source.id))
+        .bind(i(message))
+        .execute(&app.pool)
+        .await?;
+    Ok(())
+}
+
 /// Fetches one file a copy lacks; why it still does, if so. `named` says
 /// whether the conversation's move names this server.
 async fn fetch_file(
@@ -3767,7 +3988,7 @@ async fn fetch_file(
     blob: &pb::PeerBlob,
     named: bool,
 ) -> Result<Option<Lack>, Copying> {
-    if blob.size > app.media.max_sealed() {
+    if blob.size > app.media.max_copied() {
         return Ok(Some(Lack::Here(FILE_TOO_LARGE)));
     }
     let given_way = given_way(app, source, blob).await?;
@@ -3786,15 +4007,15 @@ async fn fetch_file(
     }
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
     let path = source.path(&format!("blobs/{hex}"));
-    let max = usize::try_from(blob.size).unwrap_or(usize::MAX);
-    let pulled = peer::pull_bytes(
+    let part = app.media.copy_part(&blob.id, i(source.id));
+    let pulled = peer::pull_to_file(
         app,
         &source.from,
         &path,
         Give::IfTold,
         source.grant.as_ref(),
-        FILE_TIMEOUT,
-        max,
+        &part,
+        blob.size,
     );
     let pulled = match &source.visit {
         Some(visit) => {
@@ -3802,13 +4023,13 @@ async fn fetch_file(
             for one in &visit.files {
                 files.push(one.acquire().await);
             }
-            visit.pull(of(app), FILE_PLACES, pulled, Vec::len).await
+            let size = usize::try_from(blob.size).unwrap_or(usize::MAX);
+            visit.pull(of(app), FILE_PLACES, pulled, |()| size).await
         }
         None => pulled.await,
     };
-    let bytes = match pulled {
-        Ok(bytes) if bytes.len() as u64 == blob.size => bytes,
-        Ok(_) => return Ok(Some(Lack::There("a file isn't the size listed".into()))),
+    match pulled {
+        Ok(()) => {}
         Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
             tracing::info!(
                 space = source.id,
@@ -3836,7 +4057,7 @@ async fn fetch_file(
             return Ok(Some(Lack::There(e.to_string())));
         }
     };
-    let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
+    let stored = app.media.store_copy(source.id, blob, &part, given_way);
     Ok(match stored.await? {
         CopiedFile::Stored => {
             if let Some(taken) = share {

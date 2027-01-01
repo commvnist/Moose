@@ -14,6 +14,12 @@ doesn't exist.
   `MOOSE_MAX_RELEASE_FILES` (100). Libraries may fill half of the room for
   files, and **Settings › Your server** shows how much of it they use.
 
+### Changed
+
+- **A server that keeps a copy of a conversation takes large files piece by
+  piece.** A copy cut off goes on where it stopped, and a slow server is waited
+  for as long as it keeps sending.
+
 ### Fixed
 
 - **A message written while its sender was cut off can now be read by those who

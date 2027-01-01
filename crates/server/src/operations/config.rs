@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::Url;
 
 /// The most files a release may be allowed.
-const MOST_RELEASE_FILES: u32 = 1000;
+pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 /// The longest endpoint taken for a push or a notice.
 const MAX_ENDPOINT: usize = 2048;
 const INVITE_SCHEME: &str = "moose-network:";
@@ -298,6 +298,10 @@ pub struct Config {
     /// it stores the move once the writes under way when it asked finish.
     /// Not read from the environment.
     pub move_answer_window: std::time::Duration,
+    /// How long a server a file is copied from may send nothing of it before
+    /// it is given up (a minute): one that keeps sending is waited for,
+    /// however long it takes. Not read from the environment.
+    pub copy_file_idle: std::time::Duration,
 }
 
 /// The network a server is in.
@@ -454,6 +458,7 @@ impl Config {
             move_max_bytes: media_max_gb.saturating_mul(100_000_000),
             move_wait: std::time::Duration::from_secs(600),
             move_answer_window: std::time::Duration::from_secs(120),
+            copy_file_idle: std::time::Duration::from_secs(60),
             livekit,
             door,
             door_before,
