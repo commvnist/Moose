@@ -262,6 +262,8 @@ import {
   serverNow,
   keptAs,
   awaitsMuch,
+  sentOn,
+  eachSaysTheOther,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
@@ -5786,21 +5788,6 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.threadSpan = null;
   hostCommunity(c, kept.at, null, null, session);
 }
-
-/// Notes that the server `here` sent the join of `kept` on to `there`. False,
-/// with nothing noted any more, where it was at `there` before: two servers
-/// that name each other would have it go to and fro without end.
-function sentOn(kept: SavedServer | SavedSpace, here: { host: string; space: string }, there: { host: string; space: string }): boolean {
-  const intent = kept.intent ?? "";
-  const places = [...(kept.via?.intent === intent ? kept.via.places : []), `${here.host}/${here.space}`];
-  delete kept.via;
-  if (places.includes(`${there.host}/${there.space}`)) return false;
-  kept.via = { intent, places };
-  return true;
-}
-
-const eachSaysTheOther = (one: string, other: string, what: string) =>
-  `${serverName(one)} and ${serverName(other)} each say that this ${what} is at the other one, so it can't be joined now. One of them may have been put back to an older state. Try again in a few minutes, and if it stays like this, tell somebody who is in it.`;
 
 /// The community `c` is joining moved before this device joined: the
 /// join goes on at its hub, `domain`'s space `space`, with the same

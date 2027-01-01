@@ -16,8 +16,9 @@ import type {
   WakeLevel,
 } from "../shared/protocol";
 import type { FileInfo } from "../shared/protocol/files";
+import { serverName } from "../shared/links";
 import { numberOf } from "../shared/rich";
-import type { KeptMessage, SearchHit } from "../shared/store";
+import type { KeptMessage, SavedServer, SavedSpace, SearchHit } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Answer as PostsAnswer } from "../forum";
 import type { ThreadAnswer, ThreadReading } from "../thread";
@@ -493,3 +494,18 @@ export function sessionsOf(c: Conn): Session[] {
 export const keptAs = (s: Space) => s.of ?? s.key;
 
 export const awaitsMuch = (c: Conn) => sessionsOf(c).some((session) => session.awaits_much());
+
+/// Notes that the server `here` sent the join of `kept` on to `there`. False,
+/// with nothing noted any more, where it was at `there` before: two servers
+/// that name each other would have it go to and fro without end.
+export function sentOn(kept: SavedServer | SavedSpace, here: { host: string; space: string }, there: { host: string; space: string }): boolean {
+  const intent = kept.intent ?? "";
+  const places = [...(kept.via?.intent === intent ? kept.via.places : []), `${here.host}/${here.space}`];
+  delete kept.via;
+  if (places.includes(`${there.host}/${there.space}`)) return false;
+  kept.via = { intent, places };
+  return true;
+}
+
+export const eachSaysTheOther = (one: string, other: string, what: string) =>
+  `${serverName(one)} and ${serverName(other)} each say that this ${what} is at the other one, so it can't be joined now. One of them may have been put back to an older state. Try again in a few minutes, and if it stays like this, tell somebody who is in it.`;
