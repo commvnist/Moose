@@ -538,7 +538,6 @@ const PINS = {
   },
   "bridgeImports": {
     "App.tsx -> appServers.ts": 1,
-    "App.tsx -> log/opened.ts": 1,
     "App.tsx -> system.ts": 1,
     "MachineNotices.tsx -> log/opened.ts": 1,
     "Setup.tsx -> log/opened.ts": 1,
@@ -546,6 +545,7 @@ const PINS = {
     "calls/live.ts -> phoneCall.ts": 1,
     "client.ts -> offline.ts": 1,
     "client.ts -> system.ts": 1,
+    "conversation/Chat.tsx -> log/opened.ts": 1,
     "desktop.ts -> appServers.ts": 1,
     "deviceLock.tsx -> system.ts": 1,
     "entry/Damaged.tsx -> system.ts": 1,

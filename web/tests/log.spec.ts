@@ -24,8 +24,8 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={whoseRow(m)} className={here", "m.name"],
-  ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
+  ["/conversation/MemberList.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={whoseRow(m)} className={here", "m.name"],
+  ["/conversation/ChannelList.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
 test.beforeAll(async () => {
