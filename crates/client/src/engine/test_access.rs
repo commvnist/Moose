@@ -215,18 +215,18 @@ impl Engine {
     }
 
     pub(crate) fn seem_offline(&mut self) {
-        self.presence.statuses_mut().seem_offline();
+        self.presence.statuses.seem_offline();
     }
 
     /// As right after signing in, before the app said whether they do.
     pub(crate) fn seem_undecided(&mut self) {
         let now_ms = self.out.clock.now_ms;
-        self.presence.statuses_mut().seem_undecided(now_ms);
+        self.presence.statuses.seem_undecided(now_ms);
     }
 
     /// See [`crate::presence::Statuses::set_hidden`].
     pub(crate) fn set_statuses_hidden(&mut self, hidden: Option<bool>) {
-        self.presence.statuses_mut().set_hidden(hidden);
+        self.presence.statuses.set_hidden(hidden);
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {

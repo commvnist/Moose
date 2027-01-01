@@ -393,12 +393,9 @@ impl Engine {
             }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
             Some(pb::content::Kind::Measurements(m)) => {
-                self.presence.measured_mut().take(
-                    opened.device,
-                    &m,
-                    server_time,
-                    self.out.clock.now,
-                );
+                self.presence
+                    .measured
+                    .take(opened.device, &m, server_time, self.out.clock.now);
             }
             Some(kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_))) => {
                 let by = (opened.device, opened.identity, opened.epoch);

@@ -38,14 +38,14 @@ impl Engine {
             &self.names,
             self.out.clock,
         );
-        (self.presence.statuses_mut(), around, &mut self.out)
+        (&mut self.presence.statuses, around, &mut self.out)
     }
 
     /// The app shows and sets statuses, so they are read, and the server is
     /// told when it isn't known yet whether this member appears offline.
     /// Call it before connecting.
     pub fn use_statuses(&mut self) {
-        self.presence.statuses_mut().use_statuses();
+        self.presence.statuses.use_statuses();
     }
 
     /// What this member shows here, and where the app has it from. Before a
@@ -64,51 +64,52 @@ impl Engine {
     /// ([`Event::AccountActivity`]).
     pub fn set_idle(&mut self, idle: bool, now_ms: u64) {
         self.set_time(now_ms);
-        self.presence.statuses_mut().set_idle(idle);
+        self.presence.statuses.set_idle(idle);
         self.pump();
     }
 
     /// Whether this server keeps statuses; false before signing in.
     pub fn statuses_served(&self) -> bool {
-        self.presence.statuses().statuses_served()
+        self.presence.statuses.statuses_served()
     }
 
     /// Whether the server tells others this member is offline; `None`
     /// before it said.
     pub fn status_hidden(&self) -> Option<bool> {
-        self.presence.statuses().status_hidden()
+        self.presence.statuses.status_hidden()
     }
 
     /// What `member` says of themselves now; `None` where they said
     /// nothing, or nothing that counts.
     pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
         let server_now = self.session.server_clock.at(self.out.clock.now);
-        self.presence.statuses().status_of(server_now, member)
+        self.presence.statuses.status_of(server_now, member)
     }
 
     /// What the server is told at sign-in.
     pub(crate) fn hidden_said(&self) -> pb::Hidden {
-        self.presence.statuses().hidden_said()
+        self.presence.statuses.hidden_said()
     }
 
     /// Whether this member appears offline; `None` while that isn't known
     /// and still may be.
     pub(crate) fn appears_offline(&self) -> Option<bool> {
         let now_ms = self.out.clock.now_ms;
-        self.presence.statuses().appears_offline(now_ms)
+        self.presence.statuses.appears_offline(now_ms)
     }
 
     /// When [`Engine::appears_offline`] stops waiting for the app (ms).
     pub(crate) fn statuses_undecided_until(&self) -> Option<u64> {
         let now_ms = self.out.clock.now_ms;
-        self.presence.statuses().statuses_undecided_until(now_ms)
+        self.presence.statuses.statuses_undecided_until(now_ms)
     }
 
     /// Signed in.
     pub(crate) fn statuses_ready(&mut self, served: bool, hidden: bool) {
         let (now_ms, relaying) = (self.out.clock.now_ms, self.relaying());
-        let statuses = self.presence.statuses_mut();
-        statuses.statuses_ready(now_ms, relaying, served, hidden);
+        self.presence
+            .statuses
+            .statuses_ready(now_ms, relaying, served, hidden);
     }
 
     /// Reads and posts what is due.
@@ -134,12 +135,6 @@ impl Engine {
         statuses.statuses_read(&around, out, after, through, held, answer);
     }
 
-    /// The server didn't give them.
-    pub(crate) fn statuses_refused(&mut self, code: ErrorCode) {
-        let now_ms = self.out.clock.now_ms;
-        self.presence.statuses_mut().statuses_refused(now_ms, code);
-    }
-
     /// One changed.
     pub(crate) fn status_changed(&mut self, row: pb::StatusRow) {
         let (statuses, around, out) = self.presence_parts();
@@ -148,20 +143,7 @@ impl Engine {
 
     /// Some may open now that didn't.
     pub(crate) fn reopen_statuses(&mut self) {
-        self.presence.statuses_mut().reopen();
-    }
-
-    /// The newest one seen of each member, for the saved state.
-    pub(crate) fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
-        self.presence.statuses().statuses_seen()
-    }
-
-    /// Takes in what was saved of that, for whoever the log has now.
-    pub(crate) fn statuses_were_seen(&mut self, saved: &[pb::StatusSeen]) {
-        let community = self.community.as_ref();
-        self.presence
-            .statuses_mut()
-            .statuses_were_seen(community, saved);
+        self.presence.statuses.reopen();
     }
 
     /// After an entry of the log: whoever is out has no status here, and one
@@ -184,13 +166,13 @@ impl Engine {
 
     pub(crate) fn status_refused(&mut self, code: ErrorCode) {
         let now_ms = self.out.clock.now_ms;
-        self.presence.statuses_mut().status_refused(now_ms, code);
+        self.presence.statuses.status_refused(now_ms, code);
     }
 
     /// A text of this member's own was seen here.
     pub(crate) fn seen_from(&mut self, sender: &PublicKey) {
         let me = self.identity();
-        self.presence.statuses_mut().seen_from(me, sender);
+        self.presence.statuses.seen_from(me, sender);
     }
 
     /// When there is something to do next (ms).
@@ -202,7 +184,7 @@ impl Engine {
             &self.names,
             self.out.clock,
         );
-        self.presence.statuses().statuses_wakeup(&around)
+        self.presence.statuses.statuses_wakeup(&around)
     }
 
     /// Whether this connection has heard who is online.
@@ -265,7 +247,10 @@ impl Engine {
         match pending {
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
-            Pending::Statuses { .. } => self.statuses_refused(code),
+            Pending::Statuses { .. } => {
+                let now_ms = self.out.clock.now_ms;
+                self.presence.statuses.statuses_refused(now_ms, code);
+            }
             Pending::Status { .. } => self.status_refused(code),
             // Told again when it changes, or on the next connection.
             Pending::Idle => {}

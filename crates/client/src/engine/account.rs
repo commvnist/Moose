@@ -10,7 +10,7 @@ impl Engine {
     /// it hasn't in the hour before.
     pub fn measure_due(&self, now_ms: u64) -> bool {
         self.presence
-            .measured()
+            .measured
             .due(&self.device.device_key(), now_ms / 1000)
     }
 
@@ -25,7 +25,7 @@ impl Engine {
         let Some(&channel) = self.text_channel_ids().first() else {
             return;
         };
-        if !self.presence.measured().due(&device, at) {
+        if !self.presence.measured.due(&device, at) {
             return;
         }
         self.set_time(now_ms);
@@ -38,11 +38,11 @@ impl Engine {
                     ms: *ms,
                 })
                 .collect(),
-            activity_weight: self.presence.measured().weight(&device, at),
+            activity_weight: self.presence.measured.weight(&device, at),
         };
         if !self
             .presence
-            .measured_mut()
+            .measured
             .take(device, &m, at, self.out.clock.now)
         {
             return;
@@ -83,7 +83,7 @@ impl Engine {
         Some(then(&moose_core::placement::Placement {
             hub: &hub,
             candidates: &candidates,
-            measurements: self.presence.measured().list(),
+            measurements: self.presence.measured.list(),
             last_moved_at,
         }))
     }
@@ -111,7 +111,7 @@ impl Engine {
     ) -> Option<String> {
         let now = now_ms / 1000;
         let me = self.device.device_key();
-        if moose_core::placement::signer(self.presence.measured().list(), now) != Some(me) {
+        if moose_core::placement::signer(self.presence.measured.list(), now) != Some(me) {
             return None;
         }
         let loads = loads

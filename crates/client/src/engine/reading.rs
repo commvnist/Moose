@@ -756,7 +756,7 @@ impl Engine {
                             answered.push((d.clone(), o.identity));
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
-                            self.presence.measured_mut().take(
+                            self.presence.measured.take(
                                 o.device,
                                 r,
                                 m.server_time,

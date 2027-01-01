@@ -125,27 +125,11 @@ impl Around<'_> {
 #[derive(Default)]
 pub(crate) struct Presence {
     online: Online,
-    measured: Measured,
-    statuses: Box<Statuses>,
+    pub(crate) measured: Measured,
+    pub(crate) statuses: Box<Statuses>,
 }
 
 impl Presence {
-    pub(crate) fn statuses(&self) -> &Statuses {
-        &self.statuses
-    }
-
-    pub(crate) fn statuses_mut(&mut self) -> &mut Statuses {
-        &mut self.statuses
-    }
-
-    pub(crate) fn measured(&self) -> &Measured {
-        &self.measured
-    }
-
-    pub(crate) fn measured_mut(&mut self) -> &mut Measured {
-        &mut self.measured
-    }
-
     /// Members with a device connected now.
     pub(crate) fn online(&self) -> &BTreeSet<PublicKey> {
         &self.online.members

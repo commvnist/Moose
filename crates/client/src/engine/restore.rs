@@ -89,11 +89,11 @@ impl Engine {
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
-            measurements: self.presence.measured().saved(),
+            measurements: self.presence.measured.saved(),
             deletions_kept: !self.messages.deletions_missed,
             deletions_whole: true,
-            introduced: self.presence.statuses().introduced(),
-            statuses_seen: self.statuses_seen(),
+            introduced: self.presence.statuses.introduced(),
+            statuses_seen: self.presence.statuses.statuses_seen(),
             unanswered: self.out.requests.unanswered_saved(self.member()),
             changes_landed: self.out.requests.changes_landed_saved(),
             groups_noted: self.noted_saved(),
@@ -226,7 +226,7 @@ impl Engine {
         );
         engine
             .presence
-            .statuses_mut()
+            .statuses
             .restore_introduced(state.introduced);
         engine.groups = groups;
         engine.history = history;
@@ -240,7 +240,10 @@ impl Engine {
             .replayed_openings(engine.community.as_ref(), &me);
         // Restore the remaining state against the replayed community.
         engine.set_fetching_entries(false);
-        engine.statuses_were_seen(&state.statuses_seen);
+        engine
+            .presence
+            .statuses
+            .statuses_were_seen(engine.community.as_ref(), &state.statuses_seen);
         engine
             .out
             .requests
@@ -249,7 +252,7 @@ impl Engine {
             .out
             .requests
             .restore_changes_landed(std::mem::take(&mut state.changes_landed));
-        *engine.presence.measured_mut() =
+        engine.presence.measured =
             presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
         engine.messages.sent = std::mem::take(&mut state.sent)
             .into_iter()
