@@ -28,8 +28,9 @@ doesn't exist.
 - **A channel's notification level, a mute and the threads you follow now count
   while the app is closed too.** For that, where you have such notifications
   on, the community's server is told which channels you chose a level for and
-  which threads you follow or turned off, among them those you start or write
-  in. Servers need the update for this.
+  which threads you chose to follow or turned off. It isn't told which threads
+  you write in: to hear of replies there with the app closed, turn on **Also
+  while the app is closed** in the thread's notifications. Servers need the update for this.
 - **A member may send 600 texts an hour in a community, and a new one 200:**
   one who joined less than a day ago and has no role. A long text counts as
   several, and one that changes how a post is listed as five. A new member may

@@ -146,7 +146,7 @@ Limits that follow from encryption:
 
 Levels for each channel, mutes and followed threads exist, and hold while the app is connected. With the app closed the server sends the wake-ups, and it knows the community's level alone. The channel menu says so today: "While the app is closed, you are notified as in {community}."
 
-So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** A thread started or written in is followed, so it learns those too. The notification settings say so.
+So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** A thread followed only because somebody wrote in it is not told: coming just after a sealed message, that would say who sent it. Its replies notify with the app closed once the person turned that on for the thread. In a library, whose server knows who publishes, such items are told. The notification settings say so.
 
 ## Part 5, polls and events
 

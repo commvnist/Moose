@@ -9805,7 +9805,11 @@ async function woken(context: BrowserContext, more: Record<string, unknown> = {}
 }
 
 test("a channel's level holds with the app closed", async ({ context }) => {
-  const { app, told } = await woken(context, { inThreads: [`${HOME}#2:9`] });
+  const { app, told } = await woken(context, {
+    places: [{ place: `${HOME}#2:9`, level: "all", addedAt: 1 }],
+    // Written in alone, which the server isn't told.
+    inThreads: [`${HOME}#2:10`],
+  });
   const followed = [{ channel: 2, thread: 9, follow: true }];
   await expect.poll(told).toMatchObject({ level: "mentions", places: { channels: [], threads: followed } });
   await ask(app, { op: "place", place: `${HOME}#2`, level: "all" });

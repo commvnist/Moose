@@ -35,7 +35,7 @@ const NOTIFY_FRESH_SECONDS = 120;
 /// How often a wake refused for a move that hasn't landed yet is asked again.
 const WAKE_TRIES = 7;
 
-/// Threads remembered as started or written in.
+/// Threads remembered as written in, and library items as made.
 const IN_THREADS = 500;
 
 /// How many messages of one number are looked through for the one a thread is
@@ -93,12 +93,11 @@ export class NoticesService {
 
   /// Keeps that this account started or wrote in the thread under message
   /// `root`: the reply, or the start, may be too far back to be loaded when
-  /// the next one comes, and with the app closed the server goes by this.
-  /// `wrote`: it did just now, which keeps it the longest.
-  private keepThread(place: string, channel: number, root: number, wrote: boolean) {
+  /// the next one comes.
+  private keepThread(place: string, channel: number, root: number) {
     const key = threadPlace(place, channel, root);
     const list = saved!.inThreads ?? [];
-    if (list.at(-1) === key || (!wrote && list.includes(key))) return;
+    if (list.at(-1) === key) return;
     saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
     const c = conns.get(place);
     // Once the events at hand are dealt with, as it goes through the session.
@@ -144,9 +143,9 @@ export class NoticesService {
     const view = k.screen.view;
     if (view && !conversation && m.sender === view.me) {
       const channel = view.community?.channels.find((c) => c.id === m.channel);
-      if (m.thread) this.keepThread(place, m.channel, m.thread.id, true);
-      // A forum's post and a library's item are followed by who made them.
-      else if (channel?.forum || channel?.library) this.keepThread(place, m.channel, numberOf(m), true);
+      if (m.thread) this.keepThread(place, m.channel, m.thread.id);
+      // A library's item is followed by who made it, also with the app closed.
+      else if (channel?.library) this.keepThread(place, m.channel, numberOf(m));
     }
     if (this.host.dnd()) return;
     if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
@@ -155,8 +154,6 @@ export class NoticesService {
     if (level === "none") return;
     const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
     const answer = !mention && !!m.thread && this.follows(place, k, m.channel, m.thread);
-    // Also one followed as this account started it, which nothing else keeps.
-    if (answer) this.keepThread(place, m.channel, m.thread!.id, false);
     if (!mention && !answer && m.thread) {
       const key = threadPlace(place, m.channel, m.thread.id);
       // Turned off in this thread, its replies notify of nothing more.
@@ -252,7 +249,8 @@ export class NoticesService {
     const on = notify.on && !!notify.push?.on;
     const level = on ? this.levelOf(place, conversation) : "none";
     // Nothing of it leaves the device while no push would come of it.
-    const places = on && !conversation ? wakePlaces(account.places ?? [], account.inThreads ?? [], place, Date.now()) : NO_PLACES;
+    const libraries = new Set(k.screen.view?.community?.channels.filter((c) => c.library).map((c) => c.id));
+    const places = on && !conversation ? wakePlaces(account.places ?? [], account.inThreads ?? [], libraries, place, Date.now()) : NO_PLACES;
     // A wake at "none" stands only for channels that notify by a level of their own.
     const wanted = level !== "none" || places.channels.some((c) => c.level !== "none");
     const told = wanted ? { level, places: JSON.stringify(places) } : { level: "off", places: JSON.stringify(NO_PLACES) };
