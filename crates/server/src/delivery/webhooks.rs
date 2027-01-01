@@ -54,6 +54,23 @@ const CLAIM_SECONDS: u64 = 60;
 /// Posts given at once.
 const CLAIM_LIMIT: i64 = 20;
 
+/// What is counted of posts to incoming webhooks (`App::webhooks`).
+pub struct Limits {
+    /// Posts to each incoming webhook, by its space.
+    posts: Limiter<(u64, u64)>,
+    /// Posts that name no webhook, by the network they come from.
+    misses: Limiter<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            posts: post_limits(),
+            misses: miss_limits(),
+        }
+    }
+}
+
 /// Posts per webhook: 30 a minute, 10 at once.
 pub fn post_limits() -> Limiter<(u64, u64)> {
     Limiter::new(0.5, 10.0)
@@ -195,7 +212,7 @@ pub async fn post(
         if there.is_empty() {
             // Before it is looked for in the database, which is given back
             // where it is there.
-            match app.webhook_misses.charge(&network, Instant::now()) {
+            match app.webhooks.misses.charge(&network, Instant::now()) {
                 Ok(charge) => miss = Some(charge),
                 Err(wait) => return limited(wait),
             }
@@ -234,7 +251,7 @@ pub async fn post(
     let Some((channel, relayers, maker, bot)) = found else {
         // Charged only here: others on the same network keep posting to
         // webhooks that are there.
-        match miss.map_or_else(|| app.webhook_misses.charge(&network, Instant::now()), Ok) {
+        match miss.map_or_else(|| app.webhooks.misses.charge(&network, Instant::now()), Ok) {
             Ok(charge) => charge.keep(),
             Err(wait) => return limited(wait),
         }
@@ -282,7 +299,7 @@ pub async fn post(
             "This webhook's posts go through a bot, and bots can't pass posts on in a community that moved here. Make a new webhook that names no bot: members' apps pass its posts on.",
         );
     }
-    if let Err(wait) = app.webhook_posts.take(&(space, webhook), Instant::now()) {
+    if let Err(wait) = app.webhooks.posts.take(&(space, webhook), Instant::now()) {
         return limited(wait);
     }
     // One whose maker's account here is suspended takes nothing either, until

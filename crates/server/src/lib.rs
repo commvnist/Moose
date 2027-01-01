@@ -293,10 +293,8 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<moose_identity::address::Host>,
-    /// Posts to each incoming webhook, by its space.
-    pub webhook_posts: Limiter<(u64, u64)>,
-    /// Posts that name no webhook, by the network they come from.
-    pub webhook_misses: Limiter<String>,
+    /// What incoming webhooks may be posted.
+    pub webhooks: webhooks::Limits,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
@@ -469,8 +467,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        webhook_posts: webhooks::post_limits(),
-        webhook_misses: webhooks::miss_limits(),
+        webhooks: webhooks::Limits::default(),
 
         newcomers: identity::Newcomers::default(),
         stopping: tokio::sync::watch::channel(false).0,
