@@ -540,3 +540,6 @@ impl Names {
         names::recover(around.identity, id).is_none()
     }
 }
+
+#[cfg(test)]
+mod tests;

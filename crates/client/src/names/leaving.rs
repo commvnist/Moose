@@ -193,3 +193,6 @@ impl Names {
             && after.names_key_newest != c.names_key_newest
     }
 }
+
+#[cfg(test)]
+mod tests;

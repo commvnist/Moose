@@ -19,6 +19,8 @@ pub(crate) mod names_keys;
 #[cfg(test)]
 mod order;
 #[cfg(test)]
+mod place;
+#[cfg(test)]
 mod telling_order;
 
 use std::cell::RefCell;
