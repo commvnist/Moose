@@ -28,9 +28,9 @@ import { Leaving, useLeaving, useStays } from "./Leaving";
 import { useTitle } from "./title";
 import { APP } from "./shared/name";
 import { checkedAs, doubtOf, isDoubted, isLoading, isUnread, lacksNames } from "./shared/names";
-import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
+import { NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
-import { awayLately, OwnerAwayNotice } from "./OwnerAway";
+import { OwnerAwayNotice } from "./OwnerAway";
 import { NewPassword } from "./NewPassword";
 import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
@@ -56,7 +56,6 @@ import { useNotice } from "./notices";
 import { EditsWithout, MachineNotices, useChangeLost } from "./MachineNotices";
 import { CategorySettings, ChannelSettings, CommunitySettings, CreateCategory, CreateChannel, MemberCard, RoleTag, takeOver } from "./Manage";
 import { act, can, type Community } from "./community";
-import { Setting } from "./ui/Setting";
 import { ChevronLeftIcon, FlagIcon, FolderPlusIcon, ForumIcon, HashIcon, EllipsisIcon, HomeIcon, LockIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon, ShieldCheckIcon, SpeakerIcon, ThreadIcon, TrashIcon, UsersIcon } from "./icons/index";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
@@ -76,7 +75,7 @@ import { LastSight, SetupCard } from "./Setup";
 import { keyHere } from "./recovery";
 import { useWayIn } from "./WayIn";
 import { RemoveDialog, deleting } from "./Moderate";
-import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine } from "./Disappearing";
+import { DISAPPEARED, TimerDialog, TimerLine } from "./Disappearing";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefriend } from "./KeyDoubts";
@@ -111,10 +110,10 @@ import { openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames } from "./typedName";
 import { platform } from "./platform";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
-import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./shared/protocol";
+import { conversationChannel, MAX_PINS } from "./shared/protocol";
 import { holesIn, NEWEST } from "./shared/ranges";
 import { pinned, refOf, repliesSaid } from "./shared/threads";
-import { nameExactly, nameInList, NameInList, nameOf } from "./unnamed";
+import { nameExactly, nameInList, NameInList } from "./unnamed";
 import type {
   Badge,
   Channel,
@@ -131,7 +130,6 @@ import type {
   KeyChange,
   LinkPreview,
   LockState,
-  Former,
   Member,
   PendingMessage,
   Role,
@@ -153,6 +151,10 @@ import { Onboarding, MoveHere } from "./entry/Onboarding";
 import { StartFresh, StartedOver } from "./entry/StartedOver";
 import { INPUTS } from "./inputs";
 import { ConversationServer } from "./conversation/MoveConversation";
+import { Away, GroupDetails } from "./group/GroupDetails";
+import { StartGroup } from "./group/StartGroup";
+import { label, former } from "./memberLabel";
+import { Count, plural } from "./counts";
 
 const { inApp, inPhoneApp } = platform;
 
@@ -852,20 +854,9 @@ function initials(name: string): string {
   return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase();
 }
 
-/// A number of unread messages or mentions, as a badge; its words are in
-/// the label of what it marks.
-function Count({ n }: { n: number }) {
-  return n > 0 ? <span className="count" aria-hidden="true">{n > 99 ? "99+" : n}</span> : null;
-}
-
 /// A channel's unread state in words, for its label.
 function unreadWords(b: Badge): string {
   return b.mentions ? `, ${plural(b.mentions, "mention")}, unread` : ", unread";
-}
-
-/// "3 mentions", for labels.
-function plural(n: number, one: string, many = `${one}s`): string {
-  return `${n} ${n === 1 ? one : many}`;
 }
 
 /// Something is new; where it can be counted, a count stands instead.
@@ -1938,33 +1929,7 @@ function listedToo(names: string[], conversation: boolean): string {
   return `This device is also on the device list of ${them}, so the apps of others here may not let it in. That ends once ${conversation ? `${them} is out of this conversation` : `whoever manages this community removes ${them}`}.`;
 }
 
-function label(m: Member | undefined): string {
-  return m ? nameOf(m) : "Someone";
-}
-
 const exactly = (m: Member | undefined) => (m ? nameExactly(m) : "Someone");
-
-/// Someone who was here, by what this device last knew.
-function former(id: string, p: Partial<Former> & { name: string }): Member {
-  return {
-    id,
-    identity: p.identity ?? id,
-    memberKey: false,
-    name: p.name,
-    address: p.address ?? "",
-    nickname: p.nickname ?? "",
-    // Leaving, or getting a new key, doesn't settle who wrote with the old one.
-    keysChanged: p.keysChanged ?? null,
-    owner: false,
-    roles: [],
-    timeoutUntil: 0,
-    online: false,
-    joinedAt: 0,
-    unverified: false,
-    former: true,
-    bot: null,
-  };
-}
 
 /// Which pane shows where the screen has room for one: the list of
 /// channels or conversations, or what is open.
@@ -3854,305 +3819,6 @@ function ConversationPane({
   );
 }
 
-/// Whether nobody in charge was seen lately, in the details of a group or chat.
-function Away({ community }: { community: Community }) {
-  const says = awayLately(community);
-  return (
-    says && (
-      <div className="stack apart">
-        <Setting name="Not seen lately" about={says} />
-      </div>
-    )
-  );
-}
-
-/// A group's name and the people in it: anyone in it may rename it, add
-/// friends and leave; its owner may take people out.
-function GroupDetails({
-  group,
-  community,
-  friends,
-  waits,
-  onClose,
-}: {
-  group: NonNullable<HomeScreen["conversation"]>;
-  community: Community;
-  friends: HomeScreen["friends"];
-  /// Why moves under way wait, by the server each goes to.
-  waits: Record<string, string>;
-  onClose: () => void;
-}) {
-  // What was typed and not yet saved; the field follows the name otherwise.
-  const [draft, setDraft] = useState<string | null>(null);
-  const name = draft ?? group.name;
-  const [adding, setAdding] = useState(false);
-  const [added, setAdded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const me = community.members.find((m) => m.id === group.view?.me);
-  const fixed = group.gone || group.replaced || group.reading !== null || !group.view?.member;
-  const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
-    setBusy(true);
-    setError(null);
-    setAdded(false);
-    client
-      .request(request)
-      .then(then, (e: Error) => setError(e.message))
-      .finally(() => setBusy(false));
-  };
-  const invited = friends.filter((f) => group.invited.includes(f.hex));
-  // By members who are their friends: their names come once they join.
-  const strangers = group.invited.filter((id) => !friends.some((f) => f.hex === id));
-  const others = friends.filter((f) => !community.members.some((m) => m.id === f.hex) && !invited.includes(f));
-  const room = GROUP_SIZE - community.members.length - group.invited.length;
-  const remove = (
-    id: string,
-    name: string,
-    question = { title: `Remove ${name} from ${group.name}?`, about: "You can add them again later." },
-  ) => (
-    <button
-      type="button"
-      disabled={busy}
-      aria-label={`Remove ${name}`}
-      onClick={async () => {
-        if (await ask({ ...question, act: "Remove" })) run({ op: "removeFromGroup", key: group.key, member: id });
-      }}
-    >
-      Remove
-    </button>
-  );
-  if (adding) {
-    return (
-      <AddToGroup
-        group={group}
-        friends={others}
-        room={room}
-        onClose={() => setAdding(false)}
-        onAdded={() => {
-          setAdding(false);
-          setAdded(true);
-        }}
-      />
-    );
-  }
-  const full = room <= 0;
-  return (
-    <Dialog title="Group details" onClose={onClose} start="dialog">
-      <div className="stack">
-        {!fixed && <GroupNameUnread client={client} group={group} community={community} />}
-        {can(community.permissions, P.manageServer) && !fixed && (community.nameAnewAt ?? null) === null ? (
-          <form
-            className="field-row"
-            onSubmit={(e) => {
-              e.preventDefault();
-              run({ op: "renameGroup", key: group.key, name }, () => setDraft(null));
-            }}
-          >
-            <label>
-              Group name
-              <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
-            </label>
-            <button type="submit" disabled={busy || !name.trim() || name.trim() === group.name}>
-              Save
-            </button>
-          </form>
-        ) : (
-          <h3>{group.name}</h3>
-        )}
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <section className="stack" aria-labelledby="group-people">
-          <h3 className="dialog-section" id="group-people">{plural(community.members.length, "member")}</h3>
-          <ul className="group-people">
-            {community.members.map((m) => (
-              <li key={m.id}>
-                <Avatar name={label(m)} of={m.address} />
-                <span>
-                  <strong>
-                    <NameInList of={m} />
-                  </strong>
-                  <small className="muted">
-                    {m.address}
-                    {m.id === me?.id ? " · You" : ""}
-                    {m.owner ? " · Owner" : ""}
-                  </small>
-                </span>
-                {me?.owner && m !== me && !fixed && remove(m.id, label(m))}
-              </li>
-            ))}
-            {invited.map((f) => (
-              <li key={f.hex} className="invited">
-                <Avatar name={f.name} of={f.address} />
-                <span>
-                  <strong>{f.name}</strong>
-                  <small className="muted">Invited · {f.address}</small>
-                </span>
-                {me?.owner && !fixed && remove(f.hex, f.name)}
-              </li>
-            ))}
-            {me?.owner &&
-              !fixed &&
-              strangers.map((id, i) => {
-                const name = strangers.length > 1 ? `Someone invited (${i + 1})` : "Someone invited";
-                return (
-                  <li key={id} className="invited">
-                    <Avatar name="?" />
-                    <span>
-                      <strong>{name}</strong>
-                      <small className="muted">Not your friend</small>
-                    </span>
-                    {remove(
-                      id,
-                      name.toLowerCase(),
-                      {
-                        title: `Take back this invite to ${group.name}?`,
-                        about: "They can't join then. To add them later, be their friend first.",
-                      },
-                    )}
-                  </li>
-                );
-              })}
-          </ul>
-          {strangers.length > 0 && (!me?.owner || fixed) && (
-            <p className="fine">
-              {plural(strangers.length, "person", "people")} who {strangers.length === 1 ? "isn't" : "aren't"} among your friends{" "}
-              {strangers.length === 1 ? "is" : "are"} invited too.
-            </p>
-          )}
-          {!fixed && (
-            <Setting
-              name="Add friends"
-              about={
-                full
-                  ? `A group holds up to ${GROUP_SIZE} people, those invited included.`
-                  : others.length === 0
-                    ? "All your friends are in this group or invited."
-                    : "They can read the messages already here."
-              }
-            >
-              <button type="button" disabled={busy || full || others.length === 0} onClick={() => setAdding(true)}>
-                Add…
-              </button>
-            </Setting>
-          )}
-          <p className="fine" role="status">
-            {added ? "Invited. They join once their app opens." : ""}
-          </p>
-        </section>
-        {!fixed && (
-          <div className="stack apart">
-            <ConversationTimer client={client} conversation={group} />
-          </div>
-        )}
-        <ConversationServer conversation={group} waits={waits} />
-        <Away community={community} />
-        {!fixed && (
-          <div className="stack apart">
-            <Setting name="Leave group" about="It comes off your list, and the messages your devices kept are deleted.">
-              <button
-                type="button"
-                className="danger"
-                disabled={busy}
-                aria-label="Leave group"
-                onClick={async () => {
-                  const yes = await ask({
-                    title: `Leave ${group.name}?`,
-                    about: "The messages your devices kept of it are deleted.",
-                    act: "Leave",
-                  });
-                  if (!yes) return;
-                  // A call goes on if leaving is refused.
-                  run({ op: "leaveGroup", key: group.key }, () => {
-                    if (calls.snapshot().call?.where === group.key) void calls.leave();
-                  });
-                }}
-              >
-                Leave
-              </button>
-            </Setting>
-          </div>
-        )}
-      </div>
-    </Dialog>
-  );
-}
-
-/// Chooses friends to add to `group`, which has room for `room` more.
-function AddToGroup({
-  group,
-  friends,
-  room,
-  onClose,
-  onAdded,
-}: {
-  group: NonNullable<HomeScreen["conversation"]>;
-  friends: HomeScreen["friends"];
-  room: number;
-  onClose: () => void;
-  onAdded: () => void;
-}) {
-  const [chosen, setChosen] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  return (
-    <Dialog title={`Add to ${group.name}`} onClose={onClose}>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setBusy(true);
-          setError(null);
-          client
-            .request({ op: "addToGroup", key: group.key, identities: chosen })
-            .then(onAdded, (e: Error) => {
-              setError(e.message);
-              setBusy(false);
-            });
-        }}
-      >
-        <PickFriends friends={friends} room={room} chosen={chosen} onChange={setChosen} />
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <FormEnd action="Add to group" disabled={busy || chosen.length === 0} onCancel={onClose} />
-      </form>
-    </Dialog>
-  );
-}
-
-/// Tick boxes for the friends to add to a group with room for `room` more.
-function PickFriends({
-  friends,
-  room,
-  chosen,
-  onChange,
-}: {
-  friends: HomeScreen["friends"];
-  room: number;
-  chosen: string[];
-  onChange: (chosen: string[]) => void;
-}) {
-  return (
-    <fieldset className="stack">
-      <legend>Friends to add (up to {room})</legend>
-      {friends.map((f) => (
-        <label key={f.identity}>
-          <input
-            type="checkbox"
-            checked={chosen.includes(f.identity)}
-            disabled={!chosen.includes(f.identity) && chosen.length >= room}
-            onChange={(e) =>
-              onChange(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
-            }
-          />
-          <span>{f.name}</span>
-        </label>
-      ))}
-    </fieldset>
-  );
-}
-
 /// A message to show and scroll to. A new one each time a match is picked,
 /// so picking the same one again scrolls to it again.
 interface Focus {
@@ -4359,42 +4025,5 @@ function Friends({
         )}
       </div>
     </div>
-  );
-}
-
-function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
-  const [chosen, setChosen] = useState<string[]>([]);
-  const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  return (
-    <Dialog title="Start a group" onClose={onClose}>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setBusy(true);
-          setError(null);
-          client
-            .request({ op: "startGroup", identities: chosen, name })
-            .then(onClose, (e: Error) => setError(e.message))
-            .finally(() => setBusy(false));
-        }}
-      >
-        <label>
-          Group name
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
-        </label>
-        {home.friends.length > 0 ? (
-          <PickFriends friends={home.friends} room={GROUP_SIZE - 1} chosen={chosen} onChange={setChosen} />
-        ) : (
-          <p className="muted">A group is made of friends. Add one by their address under Friends first.</p>
-        )}
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <FormEnd action="Start group" disabled={busy || chosen.length === 0 || !name.trim()} onCancel={onClose} />
-      </form>
-    </Dialog>
   );
 }
