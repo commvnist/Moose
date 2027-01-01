@@ -323,6 +323,7 @@ pub fn pages() -> Seeds {
         entry: Some(unsigned(&moved)),
         messages_through: 9,
         superseded: None,
+        entries: vec![unsigned(&moved)],
     };
     let refused = [
         &[29][..],
