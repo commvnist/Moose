@@ -16,6 +16,8 @@ mod outbox;
 mod presence;
 mod pump;
 mod queue;
+#[cfg(test)]
+mod queue_tests;
 mod reading;
 mod restore;
 mod sending;
