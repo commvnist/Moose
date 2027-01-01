@@ -304,7 +304,7 @@ impl Engine {
         let held = self.replay.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
-            if self.wrong_community() {
+            if self.history.wrong_community() {
                 return;
             }
         }
@@ -499,7 +499,7 @@ impl Engine {
         let applied = match &mut self.replay.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.session.wrong_root(&c.root_hash) => {
-                    self.mark_wrong_community();
+                    self.history.mark_wrong_community();
                     self.out.tell(Event::AdmissionRefused {
                         message: WRONG_COMMUNITY.into(),
                     });

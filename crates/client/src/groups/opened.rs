@@ -390,7 +390,7 @@ impl Groups {
 
     /// How `channel` is open against the rules, where what is written there
     /// waits for that.
-    pub(super) fn opening(&self, channel: Id) -> Option<&Opening> {
+    pub(crate) fn opening(&self, channel: Id) -> Option<&Opening> {
         self.openings.open.get(&channel)
     }
 

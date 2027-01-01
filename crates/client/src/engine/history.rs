@@ -1,9 +1,360 @@
-//! The engine's part in the log's history: the server's answers to the
-//! requests of the community log, and its refusals.
+//! The engine's part in the log's history: what it lends it, the order of
+//! what it does together with other modules, and the server's answers to the
+//! requests of the community log, with its refusals.
 
+use crate::history::trust::{Away, InCharge};
+use crate::history::{Around, History, Left, Waiting};
 use crate::*;
 
 impl Engine {
+    /// What history may see.
+    fn history_around(&self) -> Around<'_> {
+        Around::new(
+            &self.keys,
+            &self.session,
+            &self.replay,
+            &self.groups,
+            &self.outbox,
+            self.out.clock,
+        )
+    }
+
+    /// History, to be changed, with what it may see and where what it asks and
+    /// tells goes.
+    fn history_parts(&mut self) -> (&mut History, Around<'_>, &mut Out) {
+        // As [`Engine::history_around`], field by field, which leaves history
+        // and the way out free.
+        let around = Around::new(
+            &self.keys,
+            &self.session,
+            &self.replay,
+            &self.groups,
+            &self.outbox,
+            self.out.clock,
+        );
+        (&mut self.history, around, &mut self.out)
+    }
+
+    /// Entries were asked for; the next answer from the server settles it.
+    pub(crate) fn fetch_entries(&mut self) {
+        self.history
+            .fetch(self.replay.community.as_ref(), &mut self.out);
+    }
+
+    pub(crate) fn fetching_entries(&self) -> bool {
+        self.history.fetching_entries()
+    }
+
+    pub(crate) fn set_fetching_entries(&mut self, fetching: bool) {
+        self.history.set_fetching_entries(fetching);
+    }
+
+    /// Does what a step of catching up left, until nothing is left.
+    fn goes_on_catching_up(&mut self, mut left: Left) {
+        loop {
+            match left {
+                Left::Nothing => return,
+                // Anything held while the catch-up ran goes now (a busy
+                // channel ignores this and sends when its step ends).
+                Left::Ended => {
+                    self.sync_queued();
+                    let (history, around, out) = self.history_parts();
+                    left = history.next_heard(&around, out);
+                }
+                Left::Ask { channel, content } => {
+                    let queue = self.outbox.queues.entry(channel).or_default();
+                    queue.push_back(Outgoing::Control(*content));
+                    return self.sync_channel(channel);
+                }
+                Left::Stop => return self.stop_sending(),
+            }
+        }
+    }
+
+    /// Has each channel with something queued send what may go now.
+    fn sync_queued(&mut self) {
+        let queued: Vec<Id> = self
+            .outbox
+            .queues
+            .iter()
+            .filter(|(_, queue)| !queue.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for channel in queued {
+            self.sync_channel(channel);
+        }
+    }
+
+    fn sends_what_waited(&mut self, waiting: Waiting) {
+        match waiting {
+            Waiting::Stays => {}
+            Waiting::GoesNow => self.sync_queued(),
+        }
+    }
+
+    /// A message from another device opened, gossiping `entry` as its
+    /// sender's head.
+    pub(crate) fn heard(
+        &mut self,
+        channel: Id,
+        message: u64,
+        device: PublicKey,
+        entry: Signed,
+        server_time: u64,
+    ) {
+        let (history, around, out) = self.history_parts();
+        let left = history.heard(&around, out, (channel, message), device, entry, server_time);
+        self.goes_on_catching_up(left);
+    }
+
+    /// Whether no message names a head this device's log doesn't have yet.
+    pub(crate) fn heads_settled(&self) -> bool {
+        self.history.heads_settled()
+    }
+
+    /// Whether sending waits: a refusal of changes other members hold is
+    /// being checked, or the server failed and is being tried again.
+    /// Queued texts go once it settles.
+    pub fn sending_held(&self) -> bool {
+        self.history.sending_held()
+    }
+
+    /// The server refuses entries that replay and supplies nothing in
+    /// their place.
+    pub(crate) fn hiding_found(&mut self) {
+        let left = self.history.hiding_found(&mut self.out);
+        self.goes_on_catching_up(left);
+    }
+
+    /// An entry came by itself, or this device's own was taken: it may be the
+    /// one the sender is waited for, or stand in its place. While the server
+    /// is asked, only its answer tells what it lacks.
+    pub(crate) fn appended_for_catch_up(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let left = history.appended_for_catch_up(&around, out);
+        self.goes_on_catching_up(left);
+    }
+
+    /// The log reaches the server's head: what the server supplied settles
+    /// the catch-up, also while the sender is waited for, or the sender is
+    /// asked for the rest.
+    pub(crate) fn fetched_for_catch_up(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let left = history.fetched_for_catch_up(&around, out);
+        self.goes_on_catching_up(left);
+    }
+
+    /// The server answered a fetch with an error. Before the sender is
+    /// asked, that is the server supplying nothing, so the sender is asked;
+    /// while checking a refusal, it is a server failure, tried again and in
+    /// the end taken for hiding.
+    pub(crate) fn entries_failed_for_catch_up(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let left = history.entries_failed_for_catch_up(&around, out);
+        self.goes_on_catching_up(left);
+    }
+
+    /// Another member asks this device for entries its message gossiped.
+    pub(crate) fn entries_requested(
+        &mut self,
+        channel: Id,
+        requester: PublicKey,
+        r: &pb::EntriesRequest,
+    ) {
+        let (history, around, _) = self.history_parts();
+        let left = history.entries_requested(&around, channel, requester, r);
+        self.goes_on_catching_up(left);
+    }
+
+    /// The sender's entries arrived: replay them toward the heard head.
+    pub(crate) fn entries_delivered(&mut self, device: PublicKey, d: pb::EntriesDelivery) {
+        let (history, around, out) = self.history_parts();
+        let left = history.entries_delivered(&around, out, device, d);
+        self.goes_on_catching_up(left);
+    }
+
+    /// The server took an entry it lacked.
+    pub(crate) fn relayed(&mut self, entry: &Signed) {
+        let changed = self.take_entry(entry);
+        self.after_entry(changed);
+        if self.history.gives_back(entry) {
+            let (history, around, out) = self.history_parts();
+            let left = history.resubmit_next(&around, out);
+            self.goes_on_catching_up(left);
+        }
+    }
+
+    /// Whether `request` gives back an entry whose refusal is final here
+    /// also where the server says to try later: it says so for apps that
+    /// take any other answer for hiding changes.
+    pub(crate) fn refusal_stands(&self, request: &Request) -> bool {
+        self.history.refusal_stands(&self.history_around(), request)
+    }
+
+    /// The server refused an entry it lacked: fetch again, and stop
+    /// sending if it still supplies nothing in that entry's place. An
+    /// error that says nothing of the entry (the server failing) is tried
+    /// again.
+    pub(crate) fn relay_refused(&mut self, entry: &Signed, code: pb::ErrorCode) {
+        let (history, around, out) = self.history_parts();
+        let left = history.relay_refused(&around, out, entry, code);
+        self.goes_on_catching_up(left);
+    }
+
+    pub(crate) fn catch_up_tick(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let left = history.catch_up_tick(&around, out);
+        self.goes_on_catching_up(left);
+    }
+
+    /// Once the log is caught up: fetch the stored attestations, attest
+    /// if due, and show the trust that follows.
+    pub(crate) fn attest_if_due(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let Some(attesting) = history.ask_if_due(&around, out) else {
+            return;
+        };
+        self.load_if_answered();
+        let offline = self.appears_offline();
+        let (history, around, out) = self.history_parts();
+        history.attest(attesting, &around, out, offline);
+        self.update_trust();
+    }
+
+    /// The clock moved on by `passed` ms since the last look. After a sleep
+    /// nobody is taken for unseen before the server has answered anew.
+    pub(crate) fn time_passed(&mut self, passed: u64) {
+        let (history, around, out) = self.history_parts();
+        history.time_passed(&around, out, passed);
+    }
+
+    /// Trust loads as soon as the stored attestations came and the entries
+    /// they name were fetched. This connection's own isn't waited for: it
+    /// says nothing of who else was seen.
+    pub(crate) fn load_if_answered(&mut self) {
+        let answered = self.history.answered_now();
+        if matches!(answered, Waiting::Stays) {
+            return;
+        }
+        self.update_trust();
+        // Texts held until then go, or wait for the person, now.
+        self.sends_what_waited(answered);
+        self.history.tell_if_was_slow(&mut self.out);
+    }
+
+    /// Whether something this person wrote in `channel` waits, and has for a
+    /// while, for the server to say who was seen: nothing else tells them
+    /// why it isn't sent.
+    pub fn awaits_server(&self, channel: Id) -> bool {
+        self.history.awaits_server(&self.history_around(), channel)
+    }
+
+    /// Drops the text of `send_id` where [`Engine::awaits_server`] has it
+    /// wait, as the person took it back: answers as
+    /// [`Engine::forget_queued`].
+    pub fn take_back(&mut self, send_id: &[u8; 16]) -> Option<Vec<u8>> {
+        if !self.history.may_take_back(&self.history_around(), send_id) {
+            return None;
+        }
+        self.forget_queued(send_id)
+    }
+
+    /// An attestation from the server, stored or just made.
+    pub(crate) fn heard_attestation(&mut self, signer: PublicKey, signed: &Signed) {
+        let (history, around, out) = self.history_parts();
+        let waiting = history.heard_attestation(&around, out, signer, signed);
+        self.sends_what_waited(waiting);
+    }
+
+    /// The stored attestations: judged together, once all are in.
+    pub(crate) fn stored_attestations(&mut self, a: pb::Attestations) {
+        for event in a.attestations {
+            let (Ok(signer), Some(signed)) =
+                (PublicKey::from_bytes(&event.signer), event.attestation)
+            else {
+                continue;
+            };
+            self.heard_attestation(signer, &signed);
+        }
+        self.history.stored_all_in();
+        self.load_if_answered();
+    }
+
+    /// Shows the trust when it changes.
+    pub(crate) fn update_trust(&mut self) {
+        let (history, around, out) = self.history_parts();
+        let waiting = history.update_trust(&around, out);
+        self.sends_what_waited(waiting);
+    }
+
+    /// Whether a text for `channel` waits to be sealed until the stored
+    /// attestations load: only where a pause could apply. The owner's waits
+    /// only until the log says that they still are.
+    pub(crate) fn awaiting_trust(&self, channel: Id) -> bool {
+        self.history.awaiting_trust(&self.history_around(), channel)
+    }
+
+    /// Whether what is written in `channel` waits for the person or for
+    /// somebody in charge. Not before the stored attestations have loaded: a
+    /// text queued meanwhile is checked when it is sealed.
+    pub(crate) fn waits_for_owner(&self, channel: Id) -> bool {
+        self.history
+            .waits_for_owner(&self.history_around(), channel)
+    }
+
+    /// Why what is written in `channel` waits for somebody in charge, if it
+    /// does.
+    pub fn owner_away(&self, channel: Id) -> Option<Away> {
+        self.history.owner_away(&self.history_around(), channel)
+    }
+
+    /// The person's answer in `channel`, where [`Engine::owner_away`] asked
+    /// with this `since`: to send what waits there, and what they write next,
+    /// or to have it wait. It stands until somebody in charge is seen; to
+    /// send, for a week at most.
+    pub fn answer_away(&mut self, channel: Id, since: u64, send: bool, now_ms: u64) {
+        // As it was asked: time alone may have it looked into anew.
+        let asked = self.owner_away(channel);
+        self.set_time(now_ms);
+        self.news();
+        let (history, around, out) = self.history_parts();
+        match history.answer_away(&around, out, asked, channel, since, send) {
+            Waiting::Stays => {}
+            Waiting::GoesNow => {
+                self.sync_channel(channel);
+                self.pump();
+            }
+        }
+    }
+
+    /// Whether nothing is sent, and nobody asked, while the owner or two
+    /// moderators haven't been seen for a week. Not kept: the app says so
+    /// each time it opens the engine, and when the person changes it.
+    pub fn stop_while_away(&mut self, never: bool) {
+        match self.history.stop_while_away(&mut self.out, never) {
+            Waiting::Stays => {}
+            Waiting::GoesNow => {
+                self.sync_queued();
+                self.pump();
+            }
+        }
+    }
+
+    /// What is known of who is in charge; nothing before the stored
+    /// attestations have loaded.
+    pub fn in_charge(&self) -> Option<InCharge> {
+        self.history.in_charge(&self.history_around())
+    }
+
+    /// When the trust could next change or an attestation is due (ms).
+    pub(crate) fn trust_wakeup(&self) -> Option<u64> {
+        self.history.trust_wakeup(
+            &self.history_around(),
+            self.appears_offline(),
+            self.statuses_undecided_until(),
+        )
+    }
+
     pub(crate) fn history_answered(
         &mut self,
         pending: Pending,
@@ -29,7 +380,9 @@ impl Engine {
             }
             (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
             (Pending::Attestations, Reply::Attestations(a)) => self.stored_attestations(a),
-            (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
+            (Pending::Attest(signed), Reply::Ok(_)) => {
+                self.heard_attestation(self.identity(), &signed);
+            }
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -58,7 +411,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
-                self.attestations_failed();
+                self.history.attestations_failed(self.out.clock.now_ms);
             }
             Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
                 self.set_submitting(false);
@@ -266,7 +619,7 @@ impl Engine {
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
-            Pending::Attestations => self.attestations_failed(),
+            Pending::Attestations => self.history.attestations_failed(self.out.clock.now_ms),
             // Made again in an hour.
             Pending::Attest(_) => {}
             _ => return Err(ClientError::Malformed),

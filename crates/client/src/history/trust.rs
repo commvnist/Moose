@@ -21,10 +21,10 @@ use moose_core::gossip::{
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
-use crate::{Event, Notice, Outgoing, Pending, Queued};
+use crate::out::Out;
+use crate::{Event, Keep, Notice, Outgoing, Pending, Queued};
 
-use super::History;
-use super::host::{HistoryHost, HistoryView};
+use super::{Around, History, Waiting};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -240,37 +240,53 @@ impl Attestations {
     }
 }
 
+/// An attestation may be due: what [`History::attest`] goes on from.
+pub(crate) struct Attesting(());
+
 impl History {
-    /// Once the log is caught up: fetch the stored attestations, attest
-    /// if due, and show the trust that follows.
-    pub(super) fn attest_if_due(&mut self, host: &mut HistoryHost<'_>) {
-        let now_ms = host.now_ms();
-        if !host.member() || !host.signed_in() {
-            return;
+    /// Once the log is caught up: fetch the stored attestations. Where this
+    /// answers, trust is loaded if it can be, and then [`History::attest`]
+    /// follows.
+    #[must_use]
+    pub(crate) fn ask_if_due(&mut self, around: &Around<'_>, out: &mut Out) -> Option<Attesting> {
+        let now_ms = around.clock.now_ms;
+        if !around.session.member() || !around.session.signed_in() {
+            return None;
         }
         if !self.attestations.fetched {
             self.attestations.fetched = true;
             self.attestations.due_ms = Some(now_ms + LOAD_WAIT_MS);
-            self.ask_who_was_seen(host);
+            self.ask_who_was_seen(out);
         } else if self.attestations.again_ms.is_some_and(|at| now_ms >= at) {
-            self.ask_who_was_seen(host);
+            self.ask_who_was_seen(out);
         }
         if !self.attestations.loaded && self.attestations.due_ms.is_some_and(|due| now_ms >= due) {
             self.attestations.loaded = true;
         }
-        self.load_if_answered(host);
+        Some(Attesting(()))
+    }
+
+    /// Attests if due; `offline` is whether this member appears offline, as
+    /// far as that is known.
+    pub(crate) fn attest(
+        &mut self,
+        Attesting(()): Attesting,
+        around: &Around<'_>,
+        out: &mut Out,
+        offline: Option<bool>,
+    ) {
+        let now_ms = around.clock.now_ms;
         let due = self
             .attestations
             .attested_ms
             .is_none_or(|at| now_ms >= at + ATTEST_EVERY_MS);
         // One who appears offline is told of by this alone: not before it is
         // known that they don't, and then only as the log needs it.
-        let offline = host.appears_offline();
         let stored = self.attestations.stored_done;
         let speaks = due
             && match offline {
                 None => false,
-                Some(true) => stored && self.needed_though_hidden(&host.view()),
+                Some(true) => stored && self.needed_though_hidden(around),
                 Some(false) => true,
             };
         if due && !speaks && offline == Some(true) && stored {
@@ -278,12 +294,12 @@ impl History {
             self.attestations.attested_ms = Some(now_ms);
         }
         if speaks {
-            let signed = host
+            let signed = around
                 .community()
-                .map(|c| sign_attestation(host.signing_key(), c, host.now()));
+                .map(|c| sign_attestation(around.identity, c, around.clock.now));
             if let Some(signed) = signed {
                 self.attestations.attested_ms = Some(now_ms);
-                host.request(
+                out.ask(
                     Pending::Attest(signed.clone()),
                     Request::Attest(pb::Attest {
                         attestation: Some(signed),
@@ -291,12 +307,11 @@ impl History {
                 );
             }
         }
-        self.update_trust(host);
     }
 
-    fn ask_who_was_seen(&mut self, host: &mut HistoryHost<'_>) {
+    fn ask_who_was_seen(&mut self, out: &mut Out) {
         self.attestations.again_ms = None;
-        host.request(
+        out.ask(
             Pending::Attestations,
             Request::GetAttestations(pb::GetAttestations {}),
         );
@@ -304,24 +319,25 @@ impl History {
 
     /// The clock moved on by `passed` ms since the last look. After a sleep
     /// nobody is taken for unseen before the server has answered anew.
-    pub(super) fn time_passed(&mut self, host: &mut HistoryHost<'_>, passed: u64) {
-        if passed < SLEPT_MS || !host.signed_in() || !self.attestations.answered {
+    pub(crate) fn time_passed(&mut self, around: &Around<'_>, out: &mut Out, passed: u64) {
+        if passed < SLEPT_MS || !around.session.signed_in() || !self.attestations.answered {
             return;
         }
-        let Some(trust) = self.trust(&host.view()).filter(|t| *t != Trust::Fine) else {
+        let Some(trust) = self.trust(around).filter(|t| *t != Trust::Fine) else {
             return;
         };
         let changed = self.attestations.shown.unwrap_or(Trust::Fine) != trust;
         if !changed && trust != Trust::Paused {
             return;
         }
-        let asking = host
-            .channels()
+        let asking = around
+            .outbox
+            .queues
             .keys()
             .copied()
-            .filter(|&channel| !changed && self.holds_own(&host.view(), channel));
+            .filter(|&channel| !changed && self.holds_own(around, channel));
         let asking = asking.collect();
-        let now_ms = host.now_ms();
+        let now_ms = around.clock.now_ms;
         let a = &mut self.attestations;
         a.asking = asking;
         (a.answered, a.stored_done) = (false, false);
@@ -330,61 +346,57 @@ impl History {
             a.loaded = false;
             a.due_ms = Some(now_ms + LOAD_WAIT_MS);
         }
-        self.ask_who_was_seen(host);
+        self.ask_who_was_seen(out);
     }
 
     /// Whether nobody in charge said lately what the log holds, so that
     /// this member, who is, says it though they appear offline.
-    fn needed_though_hidden(&self, view: &HistoryView<'_>) -> bool {
-        let Some(c) = view.community() else {
+    fn needed_though_hidden(&self, around: &Around<'_>) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
-        let me = view.identity();
-        let lately = |at: u64| view.now() < at.saturating_add(HIDDEN_EVERY_SECONDS);
+        let me = around.me;
+        let now = around.clock.now;
+        let lately = |at: u64| now < at.saturating_add(HIDDEN_EVERY_SECONDS);
         let heard = self.attestations.heard();
         let own = heard.iter().find(|(k, _)| *k == me);
         c.base_permissions(&me).intersects(gossip::MODERATION)
             && !own.is_some_and(|(_, a)| lately(a.created_at))
-            && !moderator_last_seen(c, view.log(), &heard, &me, view.now()).is_some_and(lately)
+            && !moderator_last_seen(c, &around.replay.log, &heard, &me, now).is_some_and(lately)
     }
 
-    /// The server kept this member's attestation.
-    pub(super) fn attested(&mut self, host: &mut HistoryHost<'_>, signed: &Signed) {
-        let me = host.identity();
-        self.heard_attestation(host, me, signed);
-    }
-
-    /// Trust loads as soon as the stored attestations came and the entries
-    /// they name were fetched. This connection's own isn't waited for: it
-    /// says nothing of who else was seen.
-    pub(super) fn load_if_answered(&mut self, host: &mut HistoryHost<'_>) {
+    /// Whether the stored attestations have come now, and the entries they
+    /// name: trust is loaded then, and what was held until it goes. Said once.
+    pub(crate) fn answered_now(&mut self) -> Waiting {
         let a = &self.attestations;
         if a.answered || !a.stored_done || self.fetching_entries {
-            return;
+            return Waiting::Stays;
         }
         self.attestations.answered = true;
         self.attestations.asking.clear();
         self.attestations.again_ms = None;
         self.attestations.loaded = true;
-        self.update_trust(host);
-        // Texts held until then go, or wait for the person, now.
-        self.sync_queued(host);
+        Waiting::GoesNow
+    }
+
+    /// Has the app look again where it was told that the server is awaited.
+    pub(crate) fn tell_if_was_slow(&self, out: &mut Out) {
         if self.attestations.told_slow {
-            host.event(Event::CommunityChanged);
+            out.tell(Event::CommunityChanged);
         }
     }
 
     /// Signed in.
-    pub(super) fn asking_begins(&mut self, host: &mut HistoryHost<'_>) {
-        self.attestations.since_ms = Some(host.now_ms());
+    pub(crate) fn asking_begins(&mut self, now_ms: u64) {
+        self.attestations.since_ms = Some(now_ms);
     }
 
     /// Has the app look at [`crate::Engine::awaits_server`] once that has taken
     /// long enough to be shown.
-    pub(super) fn asking_tick(&mut self, host: &mut HistoryHost<'_>) {
-        if !self.attestations.told_slow && self.asks_long(host.now_ms()) {
+    pub(crate) fn asking_tick(&mut self, out: &mut Out) {
+        if !self.attestations.told_slow && self.asks_long(out.clock.now_ms) {
             self.attestations.told_slow = true;
-            host.event(Event::CommunityChanged);
+            out.tell(Event::CommunityChanged);
         }
     }
 
@@ -398,62 +410,52 @@ impl History {
     /// Whether something this person wrote in `channel` waits, and has for a
     /// while, for the server to say who was seen: nothing else tells them
     /// why it isn't sent.
-    pub(super) fn awaits_server(&self, view: &HistoryView<'_>, channel: Id) -> bool {
-        self.asks_long(view.now_ms())
-            && own_texts(view, channel).any(|t| self.awaits(view, channel, t))
+    pub(crate) fn awaits_server(&self, around: &Around<'_>, channel: Id) -> bool {
+        self.asks_long(around.clock.now_ms)
+            && own_texts(around, channel).any(|t| self.awaits(around, channel, t))
     }
 
-    fn awaits(&self, view: &HistoryView<'_>, channel: Id, text: &Queued) -> bool {
-        self.awaiting_trust(view, channel) && !view.says_nothing(channel, text)
+    fn awaits(&self, around: &Around<'_>, channel: Id, text: &Queued) -> bool {
+        self.awaiting_trust(around, channel) && !around.outbox.says_nothing(channel, text)
     }
 
-    /// Drops the text of `send_id` where [`crate::Engine::awaits_server`] has it
-    /// wait, as the person took it back: answers as
-    /// [`crate::Engine::forget_queued`].
-    pub(super) fn take_back(
-        &mut self,
-        host: &mut HistoryHost<'_>,
-        send_id: &[u8; 16],
-    ) -> Option<Vec<u8>> {
-        let waits = {
-            let view = host.view();
-            host.channels().keys().any(|&channel| {
-                own_texts(&view, channel)
-                    .any(|t| t.send_id == *send_id && self.awaits(&view, channel, t))
-            })
-        };
-        if waits {
-            host.forget_queued(self, send_id)
-        } else {
-            None
-        }
+    /// Whether the text of `send_id` is one [`crate::Engine::awaits_server`]
+    /// has wait, which the person may take back.
+    pub(crate) fn may_take_back(&self, around: &Around<'_>, send_id: &[u8; 16]) -> bool {
+        around.outbox.queues.keys().any(|&channel| {
+            own_texts(around, channel)
+                .any(|t| t.send_id == *send_id && self.awaits(around, channel, t))
+        })
     }
 
     /// An attestation from the server, stored or just made.
-    pub(super) fn heard_attestation(
+    pub(crate) fn heard_attestation(
         &mut self,
-        host: &mut HistoryHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         signer: PublicKey,
         signed: &Signed,
-    ) {
-        let Some(c) = host.community() else { return };
+    ) -> Waiting {
+        let Some(c) = around.community() else {
+            return Waiting::Stays;
+        };
         let Ok(a) = verify_attestation(c, &signer, signed) else {
-            return;
+            return Waiting::Stays;
         };
         let ahead = a.head_sequence > c.head_sequence;
         if ahead {
             // The server holds that head; it counts once replayed.
-            self.fetch_entries(host);
+            self.fetch(Some(c), out);
         }
-        let now = host.now();
+        let now = around.clock.now;
         self.attestations.settle(now);
         self.attestations.take(signer, a, now);
-        self.update_trust(host);
+        self.update_trust(around, out)
     }
 
     /// The server couldn't give the stored attestations, or the entries they
     /// name: who was seen isn't known, and it is asked again.
-    pub(super) fn attestations_failed(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn attestations_failed(&mut self, now_ms: u64) {
         let a = &mut self.attestations;
         if a.answered || !a.fetched {
             return;
@@ -461,34 +463,25 @@ impl History {
         let wait = AGAIN_MS.saturating_mul(1 << a.failures.min(16));
         a.failures += 1;
         a.stored_done = false;
-        a.again_ms = Some(host.now_ms() + wait.min(AGAIN_MOST_MS));
+        a.again_ms = Some(now_ms + wait.min(AGAIN_MOST_MS));
     }
 
-    /// The stored attestations: judged together, once all are in.
-    pub(super) fn stored_attestations(&mut self, host: &mut HistoryHost<'_>, a: pb::Attestations) {
-        for event in a.attestations {
-            let (Ok(signer), Some(signed)) =
-                (PublicKey::from_bytes(&event.signer), event.attestation)
-            else {
-                continue;
-            };
-            self.heard_attestation(host, signer, &signed);
-        }
+    /// Every stored attestation has been taken in.
+    pub(crate) fn stored_all_in(&mut self) {
         self.attestations.stored_done = true;
-        self.load_if_answered(host);
     }
 
     /// The trust the log has now, if this device is a member.
-    pub(super) fn trust(&self, view: &HistoryView<'_>) -> Option<Trust> {
-        let c = view.community()?;
-        if !view.member() {
+    fn trust(&self, around: &Around<'_>) -> Option<Trust> {
+        let c = around.community()?;
+        if !around.session.member() {
             return None;
         }
-        let joined = c.members.get(&view.identity())?.joined_at;
+        let joined = c.members.get(&around.me)?.joined_at;
         Some(gossip::trust(
             c.kind,
-            view.now(),
-            self.last_seen(view, c),
+            around.clock.now,
+            self.last_seen(around, c),
             joined,
         ))
     }
@@ -497,129 +490,117 @@ impl History {
     /// there while they use the app, whatever became of their attestation. A
     /// moderator's own presence tells them nothing: the change kept from them
     /// may be about the one other who was seen.
-    fn last_seen(&self, view: &HistoryView<'_>, c: &Community) -> Option<u64> {
-        let me = view.identity();
+    fn last_seen(&self, around: &Around<'_>, c: &Community) -> Option<u64> {
+        let me = around.me;
         if c.acts_as_owner(&me) {
-            return Some(view.now());
+            return Some(around.clock.now);
         }
         let heard = self.attestations.heard();
-        moderator_last_seen(c, view.log(), &heard, &me, view.now())
+        moderator_last_seen(c, &around.replay.log, &heard, &me, around.clock.now)
     }
 
     #[cfg(test)]
-    pub(super) fn attestations_loaded(&self) -> bool {
+    pub(crate) fn attestations_loaded(&self) -> bool {
         self.attestations.loaded
     }
 
     /// Shows the trust when it changes.
-    pub(super) fn update_trust(&mut self, host: &mut HistoryHost<'_>) {
-        let now = host.now();
+    pub(crate) fn update_trust(&mut self, around: &Around<'_>, out: &mut Out) -> Waiting {
+        let now = around.clock.now;
         self.attestations.settle(now);
         if !self.attestations.loaded {
-            return;
+            return Waiting::Stays;
         }
-        let Some(trust) = self.trust(&host.view()) else {
-            return;
+        let Some(trust) = self.trust(around) else {
+            return Waiting::Stays;
         };
         if self.attestations.shown != Some(trust) {
             // A community trusted from the start says nothing.
             if self.attestations.shown.is_some() || trust != Trust::Fine {
-                host.event(Event::Notice(Notice::Trust(trust)));
+                out.tell(Event::Notice(Notice::Trust(trust)));
             }
             let paused = self.attestations.shown == Some(Trust::Paused);
             self.attestations.shown = Some(trust);
             if trust != Trust::Paused && !self.away.by_channel.is_empty() {
                 self.away.by_channel.clear();
-                host.keep(crate::Keep::State);
+                out.keep(Keep::State);
             }
             if paused {
-                self.sync_queued(host);
+                return Waiting::GoesNow;
             }
         }
+        Waiting::Stays
     }
 
     /// Whether a text for `channel` waits to be sealed until the stored
     /// attestations load: only where a pause could apply. The owner's waits
     /// only until the log says that they still are.
-    pub(super) fn awaiting_trust(&self, view: &HistoryView<'_>, channel: Id) -> bool {
-        let Some(c) = view.community() else {
+    pub(crate) fn awaiting_trust(&self, around: &Around<'_>, channel: Id) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
-        let owner = self.attestations.fetched && c.acts_as_owner(&view.identity());
+        let owner = self.attestations.fetched && c.acts_as_owner(&around.me);
         !self.attestations.answered && !owner && gossip::may_pause(c, channel)
-    }
-
-    /// Has each channel with something queued send what may go now.
-    fn sync_queued(&mut self, host: &mut HistoryHost<'_>) {
-        let queued: Vec<Id> = host
-            .channels()
-            .iter()
-            .filter(|(_, queue)| !queue.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
-        for channel in queued {
-            host.sync_channel(self, channel);
-        }
     }
 
     /// Whether what is written in `channel` waits for the person or for
     /// somebody in charge. Not before the stored attestations have loaded: a
     /// text queued meanwhile is checked when it is sealed.
-    pub(super) fn waits_for_owner(&self, view: &HistoryView<'_>, channel: Id) -> bool {
+    pub(crate) fn waits_for_owner(&self, around: &Around<'_>, channel: Id) -> bool {
         if !self.attestations.answered && !self.attestations.asking.contains(&channel) {
             return false;
         }
-        let Some(c) = view.community() else {
+        let Some(c) = around.community() else {
             return false;
         };
         // Asked first, as who was seen takes going through all they attested.
         if !gossip::may_pause(c, channel) {
             return false;
         }
-        let Some(trust) = self.trust(view) else {
+        let Some(trust) = self.trust(around) else {
             return false;
         };
         if !gossip::sending_paused(c, channel, trust) {
             return false;
         }
-        let since = self.in_charge_seen(view);
-        let now = view.now();
+        let since = self.in_charge_seen(around);
+        let now = around.clock.now;
         let sends = |a: &Answer| since.is_some_and(|since| a.sends(since, now));
         self.away.never
-            || (gossip::others_read(c, channel, &view.identity(), now)
+            || (gossip::others_read(c, channel, &around.me, now)
                 && !self.away.by_channel.get(&channel).is_some_and(sends))
     }
 
     /// Why what is written in `channel` waits for somebody in charge, if it
     /// does.
-    pub(super) fn owner_away(&self, view: &HistoryView<'_>, channel: Id) -> Option<Away> {
-        if !self.waits_for_owner(view, channel) {
+    pub(crate) fn owner_away(&self, around: &Around<'_>, channel: Id) -> Option<Away> {
+        if !self.waits_for_owner(around, channel) {
             return None;
         }
-        let since = self.in_charge_seen(view)?;
+        let since = self.in_charge_seen(around)?;
         let answer = self.away.by_channel.get(&channel);
         Some(Away {
             since,
             waits: answer.is_some_and(|a| !a.send && since <= a.since),
-            holds: self.holds_own(view, channel),
+            holds: self.holds_own(around, channel),
             asks: !self.away.never,
         })
     }
 
     /// Whether something waits in `channel` that the person wrote; a webhook's
     /// post this device passes on isn't theirs.
-    fn holds_own(&self, view: &HistoryView<'_>, channel: Id) -> bool {
-        let queued = view.channels().get(&channel).into_iter();
+    fn holds_own(&self, around: &Around<'_>, channel: Id) -> bool {
+        let queued = around.outbox.queues.get(&channel).into_iter();
         let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
-        let opening = view.opening_exists(channel);
-        let away = self.waits_for_owner(view, channel);
+        let opening = around.groups.opening(channel).is_some();
+        let away = self.waits_for_owner(around, channel);
         queued.flatten().any(|o| {
             own(o)
                 && crate::history::text_waits_for_person(
                     o,
                     opening,
                     away,
-                    matches!(o, Outgoing::Text(text) if view.says_nothing(channel, text)),
+                    matches!(o, Outgoing::Text(text) if around.outbox.says_nothing(channel, text)),
                 )
         })
     }
@@ -627,79 +608,82 @@ impl History {
     /// The person's answer in `channel`, where [`crate::Engine::owner_away`] asked
     /// with this `since`: to send what waits there, and what they write next,
     /// or to have it wait. It stands until somebody in charge is seen; to
-    /// send, for a week at most.
-    pub(super) fn answer_away(
+    /// send, for a week at most. `asked` is what was asked before the time the
+    /// answer came at was taken in: time alone may have it looked into anew.
+    pub(crate) fn answer_away(
         &mut self,
-        host: &mut HistoryHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
+        asked: Option<Away>,
         channel: Id,
         since: u64,
         send: bool,
-        now_ms: u64,
-    ) -> bool {
-        // As it was asked: time alone may have it looked into anew.
-        let asked = self.owner_away(&host.view(), channel);
-        host.set_time(self, now_ms);
-        host.news();
+    ) -> Waiting {
         if asked.is_none_or(|a| a.since != since || !a.asks) {
-            return false;
+            return Waiting::Stays;
         }
-        let at = host.now();
+        let at = around.clock.now;
         (self.away.by_channel).insert(channel, Answer { since, send, at });
-        host.keep(crate::Keep::State);
-        host.event(Event::CommunityChanged);
-        host.sync_channel(self, channel);
-        true
+        out.keep(Keep::State);
+        out.tell(Event::CommunityChanged);
+        Waiting::GoesNow
     }
 
     /// Whether nothing is sent, and nobody asked, while the owner or two
     /// moderators haven't been seen for a week. Not kept: the app says so
     /// each time it opens the engine, and when the person changes it.
-    pub(super) fn stop_while_away(&mut self, host: &mut HistoryHost<'_>, never: bool) -> bool {
+    pub(crate) fn stop_while_away(&mut self, out: &mut Out, never: bool) -> Waiting {
         if self.away.never == never {
-            return false;
+            return Waiting::Stays;
         }
         self.away.never = never;
-        host.event(Event::CommunityChanged);
-        self.sync_queued(host);
-        true
+        out.tell(Event::CommunityChanged);
+        Waiting::GoesNow
     }
 
     /// What is known of who is in charge; nothing before the stored
     /// attestations have loaded.
-    pub(super) fn in_charge(&self, view: &HistoryView<'_>) -> Option<InCharge> {
-        let c = view.community()?;
+    pub(crate) fn in_charge(&self, around: &Around<'_>) -> Option<InCharge> {
+        let c = around.community()?;
         Some(InCharge {
-            trust: self.trust(view).filter(|_| self.attestations.loaded)?,
-            since: self.in_charge_seen(view)?,
-            moderators: gossip::other_moderators(c, &view.identity()),
+            trust: self.trust(around).filter(|_| self.attestations.loaded)?,
+            since: self.in_charge_seen(around)?,
+            moderators: gossip::other_moderators(c, &around.me),
             strict: self.away.never,
         })
     }
 
     /// When the owner or two others in charge were last seen, as far as this
     /// member could have heard: not before they joined.
-    fn in_charge_seen(&self, view: &HistoryView<'_>) -> Option<u64> {
-        let c = view.community()?;
-        let joined = c.members.get(&view.identity())?.joined_at;
-        Some(self.last_seen(view, c).unwrap_or(joined).max(joined))
+    fn in_charge_seen(&self, around: &Around<'_>) -> Option<u64> {
+        let c = around.community()?;
+        let joined = c.members.get(&around.me)?.joined_at;
+        Some(self.last_seen(around, c).unwrap_or(joined).max(joined))
     }
 
     /// When the trust could next change or an attestation is due (ms).
-    pub(super) fn trust_wakeup(&self, view: &HistoryView<'_>) -> Option<u64> {
-        if !view.member() {
+    /// `offline` is whether this member appears offline, as far as that is
+    /// known, and `undecided_until` when the app is no longer waited for.
+    pub(crate) fn trust_wakeup(
+        &self,
+        around: &Around<'_>,
+        offline: Option<bool>,
+        undecided_until: Option<u64>,
+    ) -> Option<u64> {
+        if !around.session.member() {
             return None;
         }
-        let since = self.in_charge_seen(view)?;
-        let now_ms = view.now_ms();
+        let since = self.in_charge_seen(around)?;
+        let now_ms = around.clock.now_ms;
         let change = [WARN_AFTER_SECONDS, PAUSE_AFTER_SECONDS]
             .into_iter()
-            .map(|after| view.waits_until((since + after + 1) * 1000))
+            .map(|after| around.clock.waits_until((since + after + 1) * 1000))
             .find(|&at| at > now_ms);
         let attest = match self.attestations.attested_ms {
             Some(at) => Some(at + ATTEST_EVERY_MS),
             // It waited for the app to say whether this member appears
             // offline, and that is known now.
-            None => match view.appears_offline() {
+            None => match offline {
                 Some(true) if !self.attestations.stored_done => None,
                 known => known.filter(|_| self.attestations.fetched).map(|_| now_ms),
             },
@@ -715,13 +699,13 @@ impl History {
             .filter(|_| !self.attestations.answered && !self.attestations.told_slow);
         let counts = |a: &Attested| {
             let from = a.created_at.saturating_sub(ATTESTED_AHEAD_SECONDS);
-            view.waits_until(from.saturating_mul(1000))
+            around.clock.waits_until(from.saturating_mul(1000))
         };
         let early = self.attestations.early.values().map(counts).min();
         change
             .into_iter()
             .chain(attest)
-            .chain(view.statuses_undecided_until())
+            .chain(undecided_until)
             .chain(load)
             .chain(asking)
             .chain(self.attestations.again_ms)
@@ -731,8 +715,8 @@ impl History {
 }
 
 /// The texts this device wrote in `channel`, queued there.
-fn own_texts<'a>(view: &'a HistoryView<'_>, channel: Id) -> impl Iterator<Item = &'a Queued> + 'a {
-    let queued = view.channels().get(&channel).into_iter();
+fn own_texts<'a>(around: &Around<'a>, channel: Id) -> impl Iterator<Item = &'a Queued> + use<'a> {
+    let queued = around.outbox.queues.get(&channel).into_iter();
     queued.flatten().filter_map(|o| match o {
         Outgoing::Text(t) if t.relay.is_none() && t.deletes.is_empty() => Some(t),
         _ => None,

@@ -268,7 +268,7 @@ impl Engine {
             return;
         }
         if self.session.wrong_root(&head.root_hash) {
-            self.mark_wrong_community();
+            self.history.mark_wrong_community();
             return self.out.tell(Event::AdmissionRefused {
                 message: WRONG_COMMUNITY.into(),
             });

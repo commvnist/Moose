@@ -108,6 +108,18 @@ impl Engine {
         &mut self.groups.slots
     }
 
+    pub(crate) fn set_hiding_changes(&mut self, hiding: bool) {
+        self.history.set_hiding(hiding);
+    }
+
+    pub(crate) fn strict_away(&self) -> bool {
+        self.history.strict_away()
+    }
+
+    pub(crate) fn attestations_loaded(&self) -> bool {
+        self.history.attestations_loaded()
+    }
+
     pub(crate) fn log_mut(&mut self) -> &mut Vec<Signed> {
         &mut self.replay.log
     }

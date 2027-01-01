@@ -11,7 +11,7 @@ impl Engine {
         let waiting = self.out.requests.wakeup();
         waiting
             .into_iter()
-            .chain(self.catch_up_wakeup())
+            .chain(self.history.catch_up_wakeup())
             .chain(self.restoring_wakeup())
             .chain(self.divergence_wakeup())
             .chain(self.missing_keys_wakeup())
@@ -49,7 +49,7 @@ impl Engine {
         self.told_keys_tick();
         self.ask_for_names();
         self.attest_if_due();
-        self.asking_tick();
+        self.history.asking_tick(&mut self.out);
         if self
             .messages
             .posts_at

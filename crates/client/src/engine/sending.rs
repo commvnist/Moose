@@ -536,7 +536,7 @@ impl Engine {
     /// no longer waits for.
     pub(crate) fn taken_back_since(&mut self, pending: &Pending) -> bool {
         if let Pending::Relay(entry) = pending {
-            return !self.gives_back(entry);
+            return !self.history.gives_back(entry);
         }
         let Pending::Send {
             channel,
@@ -739,7 +739,7 @@ impl Engine {
     pub(crate) fn queue_text(&mut self, channel: Id, mut text: Queued) {
         let refused = if !self.reads_texts(channel) {
             Some("Messages can't be sent here.".to_owned())
-        } else if self.hiding_changes() {
+        } else if self.history.hiding() {
             Some(HIDING.into())
         } else if self.is_reading() {
             Some(READING.into())
@@ -1035,7 +1035,7 @@ impl Engine {
     /// Queues what is to be told of keys in a channel the slot's group carries,
     /// if it can go now, before what waits there.
     fn queue_telling(&mut self, slot: Id) -> Option<Id> {
-        if self.hiding_changes() || self.sending_held() {
+        if self.history.hiding() || self.sending_held() {
             return None;
         }
         self.slot_channels(slot).into_iter().find(|&channel| {
@@ -1214,7 +1214,7 @@ impl Engine {
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() => Some((t.pay, t.signing)),
             _ => None,
         };
-        let seal = if self.hiding_changes() {
+        let seal = if self.history.hiding() {
             None
         } else if let Some((mut pay, signing)) = deletion {
             let plan = self.deletion_plan(channel, &mut pay, signing);
@@ -1272,7 +1272,7 @@ impl Engine {
             return self.send_next(slot);
         }
         let newest_names_key = carried_names_key.and_then(|id| self.names_key_held(&id));
-        let hiding = self.hiding_changes();
+        let hiding = self.history.hiding();
         let own_profile = self.own_profile().clone();
         let queue = self.outbox.queues.get_mut(&channel).expect("checked above");
         let next = queue.front().expect("checked above");

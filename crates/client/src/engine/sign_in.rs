@@ -60,7 +60,7 @@ impl Engine {
 
     pub(crate) fn server_ready(&mut self, mut ready: pb::Ready) {
         self.session.answered();
-        self.asking_begins();
+        self.history.asking_begins(self.out.clock.now_ms);
         let statuses = std::mem::take(&mut ready.statuses);
         self.statuses_ready(statuses, ready.hidden);
         if self.session.signed_in_only() {

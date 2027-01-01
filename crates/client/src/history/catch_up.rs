@@ -22,10 +22,10 @@ use moose_core::keys::PublicKey;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
-use crate::{ENTRIES_PAGE, Event, Notice, Outgoing, Pending};
+use crate::out::Out;
+use crate::{Event, Notice, Pending};
 
-use super::History;
-use super::host::{HistoryHost, HistoryView};
+use super::{Around, History, Left};
 
 /// How long the sender has to answer a request for entries (ms). A sender
 /// that is online answers within a round trip; one that went offline
@@ -138,42 +138,23 @@ pub(crate) struct Gossip {
 }
 
 impl History {
-    pub(super) fn fetch_entries(&mut self, host: &mut HistoryHost<'_>) {
-        if self.fetching_entries || self.wrong_community {
-            return;
-        }
-        self.fetching_entries = true;
-        let (after, from_start) = match host.community() {
-            Some(c) => (c.head_sequence, false),
-            None => (0, true),
-        };
-        host.request(
-            Pending::Entries,
-            Request::GetEntries(pb::GetEntries {
-                after,
-                from_start,
-                limit: ENTRIES_PAGE,
-                reads_take_over: true,
-            }),
-        );
-    }
-
-    /// A message from another device opened, gossiping `entry` as its
-    /// sender's head.
-    pub(super) fn heard(
+    /// The message `at`, a channel and its number there, from another device
+    /// opened, gossiping `entry` as its sender's head.
+    pub(crate) fn heard(
         &mut self,
-        host: &mut HistoryHost<'_>,
-        channel: Id,
-        message: u64,
+        around: &Around<'_>,
+        out: &mut Out,
+        at: (Id, u64),
         device: PublicKey,
         entry: Signed,
         server_time: u64,
-    ) {
-        if device == host.device_key() {
-            return;
+    ) -> Left {
+        let (channel, message) = at;
+        if device == around.device {
+            return Left::Nothing;
         }
         let Ok(h) = Heard::gossiped(&entry) else {
-            return;
+            return Left::Nothing;
         };
         let head = HeardHead {
             channel,
@@ -188,7 +169,7 @@ impl History {
         if let Some(current) = &mut self.gossip.current {
             if (current.head.sequence, current.head.hash) == (head.sequence, head.hash) {
                 current.messages.push((channel, message));
-                return;
+                return Left::Nothing;
             }
             // One waiting head per device, its newest, so no member's
             // heads crowd out another's.
@@ -205,19 +186,19 @@ impl History {
                 self.gossip.waiting.pop_front();
             }
             self.gossip.waiting.push_back(head);
-            return;
+            return Left::Nothing;
         }
-        self.start_catch_up(host, head);
+        self.start_catch_up(around, out, head)
     }
 
-    fn start_catch_up(&mut self, host: &mut HistoryHost<'_>, mut head: HeardHead) {
+    fn start_catch_up(&mut self, around: &Around<'_>, out: &mut Out, mut head: HeardHead) -> Left {
         let need = {
-            let (Some(community), true) = (host.community(), host.member()) else {
-                return;
+            let (Some(community), true) = (around.community(), around.session.member()) else {
+                return Left::Nothing;
             };
             gossip::need(
                 community,
-                host.log(),
+                &around.replay.log,
                 &Heard {
                     sequence: head.sequence,
                     hash: head.hash,
@@ -226,10 +207,10 @@ impl History {
             )
         };
         match need {
-            Need::Nothing => self.next_catch_up(host),
+            Need::Nothing => self.ended(),
             Need::Conflict { equivocator } => {
-                self.equivocated(host, equivocator);
-                self.next_catch_up(host);
+                self.equivocated(out, equivocator);
+                self.ended()
             }
             Need::Entries { .. } => {
                 let mut messages = std::mem::take(&mut head.earlier);
@@ -244,31 +225,29 @@ impl History {
                     failures: 0,
                     messages,
                 });
-                self.fetch_entries(host);
+                self.fetch(around.community(), out);
+                Left::Nothing
             }
         }
     }
 
-    fn next_catch_up(&mut self, host: &mut HistoryHost<'_>) {
+    /// The catch-up under way is over.
+    fn ended(&mut self) -> Left {
         self.gossip.current = None;
-        // Anything held while the catch-up ran goes now (a busy channel
-        // ignores this and sends when its step ends).
-        let queued: Vec<Id> = host
-            .channels()
-            .iter()
-            .filter(|(_, queue)| !queue.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
-        for channel in queued {
-            host.sync_channel(self, channel);
-        }
-        if let Some(head) = self.gossip.waiting.pop_front() {
-            self.start_catch_up(host, head);
+        Left::Ended
+    }
+
+    /// Looks at the next head heard, once what was held has gone
+    /// ([`Left::Ended`]).
+    pub(crate) fn next_heard(&mut self, around: &Around<'_>, out: &mut Out) -> Left {
+        match self.gossip.waiting.pop_front() {
+            Some(head) => self.start_catch_up(around, out, head),
+            None => Left::Nothing,
         }
     }
 
     /// Whether no message names a head this device's log doesn't have yet.
-    pub(super) fn heads_settled(&self) -> bool {
+    pub(crate) fn heads_settled(&self) -> bool {
         let g = &self.gossip;
         g.current.is_none() && g.waiting.is_empty() && !g.hiding
     }
@@ -276,7 +255,7 @@ impl History {
     /// Whether sending waits: a refusal of changes other members hold is
     /// being checked, or the server failed and is being tried again.
     /// Queued texts go once it settles.
-    pub(super) fn sending_held(&self) -> bool {
+    pub(crate) fn sending_held(&self) -> bool {
         self.gossip
             .current
             .as_ref()
@@ -285,51 +264,52 @@ impl History {
 
     /// The server refuses entries that replay and supplies nothing in
     /// their place.
-    pub(super) fn hiding_found(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn hiding_found(&mut self, out: &mut Out) -> Left {
         self.gossip.hiding = true;
-        host.event(Event::Notice(Notice::HidingChanges));
+        out.tell(Event::Notice(Notice::HidingChanges));
         self.gossip.current = None;
         self.gossip.waiting.clear();
-        host.stop_sending(self);
+        Left::Stop
     }
 
-    fn equivocated(&mut self, host: &mut HistoryHost<'_>, equivocator: Option<PublicKey>) {
+    fn equivocated(&mut self, out: &mut Out, equivocator: Option<PublicKey>) {
         if let Some(identity) = equivocator {
-            host.event(Event::Notice(Notice::Equivocated { identity }));
+            out.tell(Event::Notice(Notice::Equivocated { identity }));
         }
     }
 
     /// An entry came by itself, or this device's own was taken: it may be the
     /// one the sender is waited for, or stand in its place. While the server
     /// is asked, only its answer tells what it lacks.
-    pub(super) fn appended_for_catch_up(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn appended_for_catch_up(&mut self, around: &Around<'_>, out: &mut Out) -> Left {
         let current = self.gossip.current.as_ref();
         if current.is_some_and(|c| matches!(c.stage, Stage::Member { .. })) {
-            self.fetched_for_catch_up(host);
+            return self.fetched_for_catch_up(around, out);
         }
+        Left::Nothing
     }
 
     /// The log reaches the server's head: what the server supplied settles
     /// the catch-up, also while the sender is waited for, or the sender is
     /// asked for the rest.
-    pub(super) fn fetched_for_catch_up(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn fetched_for_catch_up(&mut self, around: &Around<'_>, out: &mut Out) -> Left {
         let Some(current) = &self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         if !matches!(
             current.stage,
             Stage::Server | Stage::Verifying | Stage::Member { .. }
         ) {
-            return;
+            return Left::Nothing;
         }
         let stage = current.stage.clone();
         let (community_head, need) = {
-            let Some(community) = host.community() else {
-                return;
+            let Some(community) = around.community() else {
+                return Left::Nothing;
             };
             let need = gossip::need(
                 community,
-                host.log(),
+                &around.replay.log,
                 &Heard {
                     sequence: current.head.sequence,
                     hash: current.head.hash,
@@ -342,29 +322,29 @@ impl History {
         let refused_at = current.refused_at;
         match need {
             // Reached, or the server supplied its own entry there.
-            Need::Nothing => self.next_catch_up(host),
+            Need::Nothing => self.ended(),
             Need::Conflict { equivocator } => {
-                self.equivocated(host, equivocator);
-                self.next_catch_up(host);
+                self.equivocated(out, equivocator);
+                self.ended()
             }
-            Need::Entries { .. } if matches!(&stage, Stage::Member { .. }) => {}
+            Need::Entries { .. } if matches!(&stage, Stage::Member { .. }) => Left::Nothing,
             Need::Entries { after, through }
                 if stage == Stage::Server
                     && (self.gossip.silent.contains(&device)
                         || through.saturating_sub(after) > MAX_MEMBER_ENTRIES) =>
             {
-                self.unreached(host);
+                self.unreached(out)
             }
             Need::Entries { after, through } if stage == Stage::Server => {
-                self.ask_member(host, after, through);
+                self.ask_member(around, after, through)
             }
             // The server now holds an entry where it refused the sender's:
             // it took another change there first, so the sender's chain
             // isn't the community's.
             Need::Entries { .. } if refused_at.is_some_and(|at| community_head >= at) => {
-                self.unreached(host);
+                self.unreached(out)
             }
-            Need::Entries { .. } => self.hiding_found(host),
+            Need::Entries { .. } => self.hiding_found(out),
         }
     }
 
@@ -372,82 +352,86 @@ impl History {
     /// asked, that is the server supplying nothing, so the sender is asked;
     /// while checking a refusal, it is a server failure, tried again and in
     /// the end taken for hiding.
-    pub(super) fn entries_failed_for_catch_up(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn entries_failed_for_catch_up(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+    ) -> Left {
         match self.gossip.current.as_ref().map(|c| c.stage.clone()) {
-            Some(Stage::Server) => self.fetched_for_catch_up(host),
-            Some(Stage::Verifying) => self.server_failed(host, Retry::Fetch),
-            _ => {}
+            Some(Stage::Server) => self.fetched_for_catch_up(around, out),
+            Some(Stage::Verifying) => self.server_failed(around, out, Retry::Fetch),
+            _ => Left::Nothing,
         }
     }
 
     /// Whether a message named entries this device looks for.
-    pub(super) fn catches_up(&self) -> bool {
+    pub(crate) fn catches_up(&self) -> bool {
         self.gossip.current.is_some()
     }
 
-    fn ask_member(&mut self, host: &mut HistoryHost<'_>, after: u64, through: u64) {
-        let until_ms = host.now_ms() + MEMBER_ANSWER_WAIT_MS;
+    fn ask_member(&mut self, around: &Around<'_>, after: u64, through: u64) -> Left {
+        let until_ms = around.clock.now_ms + MEMBER_ANSWER_WAIT_MS;
         let Some(current) = &mut self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         current.stage = Stage::Member { until_ms };
         current.asked_after = Some(after);
         let channel = current.head.channel;
         let device = current.head.device.to_vec();
-        host.channels_mut()
-            .entry(channel)
-            .or_default()
-            .push_back(Outgoing::Control(pb::Content {
+        Left::Ask {
+            channel,
+            content: Box::new(pb::Content {
                 kind: Some(pb::content::Kind::EntriesRequest(pb::EntriesRequest {
                     after,
                     through,
                     device,
                 })),
-            }));
-        host.sync_channel(self, channel);
+            }),
+        }
     }
 
     /// Another member asks this device for entries its message gossiped.
-    pub(super) fn entries_requested(
+    pub(crate) fn entries_requested(
         &mut self,
-        host: &mut HistoryHost<'_>,
+        around: &Around<'_>,
         channel: Id,
         requester: PublicKey,
         r: &pb::EntriesRequest,
-    ) {
-        let device = host.device_key();
+    ) -> Left {
+        let device = around.device;
         if r.device != device.to_vec() || requester == device || self.gossip.answers >= MAX_ANSWERS
         {
-            return;
+            return Left::Nothing;
         }
-        let entries = gossip::answer(host.log(), r.after, r.through);
+        let entries = gossip::answer(&around.replay.log, r.after, r.through);
         if entries.is_empty() {
-            return;
+            return Left::Nothing;
         }
         self.gossip.answers += 1;
-        host.channels_mut()
-            .entry(channel)
-            .or_default()
-            .push_back(Outgoing::Control(pb::Content {
+        Left::Ask {
+            channel,
+            content: Box::new(pb::Content {
                 kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
                     entries,
                 })),
-            }));
-        host.sync_channel(self, channel);
+            }),
+        }
     }
 
     /// The sender's entries arrived: replay them toward the heard head.
-    pub(super) fn entries_delivered(
+    pub(crate) fn entries_delivered(
         &mut self,
-        host: &mut HistoryHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         device: PublicKey,
         d: pb::EntriesDelivery,
-    ) {
-        let (Some(current), Some(community)) = (&mut self.gossip.current, host.community()) else {
-            return;
+    ) -> Left {
+        let (Some(current), Some(community)) = (&mut self.gossip.current, around.community())
+        else {
+            return Left::Nothing;
         };
         if !matches!(current.stage, Stage::Member { .. }) || device != current.head.device {
-            return;
+            return Left::Nothing;
         }
         let got_any = !d.entries.is_empty();
         let heard = Heard {
@@ -462,14 +446,14 @@ impl History {
             .get_or_insert_with(|| MemberChain::new(community));
         chain.extend(&heard, &d.entries);
         if chain.reaches(&heard) {
-            let now = current.head.server_time.max(host.now());
+            let now = current.head.server_time.max(around.clock.now);
             if chain.entries().iter().any(|e| ahead(e, now)) {
                 // Dated past what the server takes: this sender's chain
                 // can't be the community's.
-                return self.unreached(host);
+                return self.unreached(out);
             }
             current.resubmit = chain.entries().iter().cloned().collect();
-            return self.resubmit_next(host);
+            return self.resubmit_next(around, out);
         }
         // An answer holds at most 40 KiB of entries: ask again from where
         // the chain the sender supplied ends, only if the answer moved it
@@ -477,66 +461,58 @@ impl History {
         let reached = chain.head_sequence();
         let through = current.head.sequence;
         if got_any && reached < through && Some(reached) > current.asked_after {
-            self.ask_member(host, reached, through);
+            self.ask_member(around, reached, through)
         } else {
-            self.unreached(host);
+            self.unreached(out)
         }
     }
 
     /// Gives the server the next entry it lacked, vouched for by this
     /// member; each accepted one joins the log as any entry does.
-    fn resubmit_next(&mut self, host: &mut HistoryHost<'_>) {
+    pub(crate) fn resubmit_next(&mut self, around: &Around<'_>, out: &mut Out) -> Left {
         let Some(current) = &mut self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         let Some(entry) = current.resubmit.pop_front() else {
-            return self.next_catch_up(host);
+            return self.ended();
         };
-        let Some(community) = host.community() else {
-            return;
+        let Some(community) = around.community() else {
+            return Left::Nothing;
         };
         let Some(h) = Heard::gossiped(&entry).ok() else {
-            return self.unreached(host);
+            return self.unreached(out);
         };
-        let until_ms = host.now_ms() + GIVEN_BACK_WAIT_MS;
+        let until_ms = around.clock.now_ms + GIVEN_BACK_WAIT_MS;
         let vouch = sign_vouch(
-            host.signing_key(),
+            around.identity,
             community,
             h.sequence,
             h.hash,
-            host.now(),
+            around.clock.now,
         );
         current.stage = Stage::Resubmitting {
             until_ms,
             entry: entry.clone(),
         };
-        host.request(
+        out.ask(
             Pending::Relay(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
                 entry: Some(entry),
                 claim_token: String::new(),
                 relay: Some(pb::Relay {
                     replaced: vec![],
-                    attester: host.identity().to_vec(),
+                    attester: around.me.to_vec(),
                     attestation: Some(vouch),
                 }),
                 key_packages: None,
             }),
         );
-    }
-
-    /// The server took an entry it lacked.
-    pub(super) fn relayed(&mut self, host: &mut HistoryHost<'_>, entry: &Signed) {
-        let changed = host.take_entry(self, entry);
-        host.after_entry(self, changed);
-        if self.gives_back(entry) {
-            self.resubmit_next(host);
-        }
+        Left::Nothing
     }
 
     /// Whether the catch-up under way waits for the server's answer to
     /// `entry`, given back to it.
-    pub(super) fn gives_back(&self, entry: &Signed) -> bool {
+    pub(crate) fn gives_back(&self, entry: &Signed) -> bool {
         self.gossip.current.as_ref().is_some_and(
             |c| matches!(&c.stage, Stage::Resubmitting { entry: asked, .. } if asked == entry),
         )
@@ -556,11 +532,11 @@ impl History {
     ///
     /// A removal by another member, this member's own too, is never among
     /// them at the hub: a server that refuses that is caught.
-    fn may_be_refused(&self, view: &HistoryView<'_>, entry: &Signed) -> bool {
+    fn may_be_refused(&self, around: &Around<'_>, entry: &Signed) -> bool {
         let Ok((opened, author)) = open_entry(entry) else {
             return false;
         };
-        let me = view.identity();
+        let me = around.me;
         let too_long = author == me && check_lengths(&opened, entry.body.len()).is_err();
         let ends_vouch = match &opened.change {
             Some(Change::RotateIdentity(change)) => {
@@ -568,7 +544,7 @@ impl History {
             }
             _ => false,
         };
-        view.moved_away()
+        around.moved_away()
             || adds_bots(&opened)
             || matches!(opened.change, Some(Change::HubMove(_)))
             || too_long
@@ -578,31 +554,32 @@ impl History {
     /// Whether `request` gives back an entry whose refusal is final here
     /// also where the server says to try later: it says so for apps that
     /// take any other answer for hiding changes.
-    pub(super) fn refusal_stands(&self, view: &HistoryView<'_>, request: &Request) -> bool {
+    pub(crate) fn refusal_stands(&self, around: &Around<'_>, request: &Request) -> bool {
         matches!(request, Request::SubmitEntry(s)
-            if s.relay.is_some() && s.entry.as_ref().is_some_and(|e| self.may_be_refused(view, e)))
+            if s.relay.is_some() && s.entry.as_ref().is_some_and(|e| self.may_be_refused(around, e)))
     }
 
     /// The server refused an entry it lacked: fetch again, and stop
     /// sending if it still supplies nothing in that entry's place. An
     /// error that says nothing of the entry (the server failing) is tried
     /// again.
-    pub(super) fn relay_refused(
+    pub(crate) fn relay_refused(
         &mut self,
-        host: &mut HistoryHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         entry: &Signed,
         code: ErrorCode,
-    ) {
+    ) -> Left {
         // Answered after the wait for it ended.
         if !self.gives_back(entry) {
-            return;
+            return Left::Nothing;
         }
         // Another entry in its place is fetched, and a failure tried again,
         // as for any.
         if !matches!(code, ErrorCode::StaleHead | ErrorCode::Internal)
-            && self.may_be_refused(&host.view(), entry)
+            && self.may_be_refused(around, entry)
         {
-            return self.unreached(host);
+            return self.unreached(out);
         }
         let refusal = matches!(
             code,
@@ -615,53 +592,55 @@ impl History {
                 | ErrorCode::TooLarge
         );
         if !refusal {
-            return self.server_failed(host, Retry::Relay(entry.clone()));
+            return self.server_failed(around, out, Retry::Relay(entry.clone()));
         }
-        self.check_refusal(host, entry);
+        self.check_refusal(around, out, entry)
     }
 
-    fn check_refusal(&mut self, host: &mut HistoryHost<'_>, entry: &Signed) {
+    fn check_refusal(&mut self, around: &Around<'_>, out: &mut Out, entry: &Signed) -> Left {
         let Some(current) = &mut self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         current.stage = Stage::Verifying;
         current.refused_at = Heard::gossiped(entry).ok().map(|h| h.sequence);
         current.resubmit.clear();
-        self.fetch_entries(host);
+        self.fetch(around.community(), out);
+        Left::Nothing
     }
 
     /// The server failed: try again after a wait, holding sending; past
     /// [`MAX_TRIES`] the failure counts as a refusal.
-    fn server_failed(&mut self, host: &mut HistoryHost<'_>, retry: Retry) {
-        let now_ms = host.now_ms();
+    fn server_failed(&mut self, around: &Around<'_>, out: &mut Out, retry: Retry) -> Left {
+        let now_ms = around.clock.now_ms;
         let Some(current) = &mut self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         current.failures += 1;
         if current.failures > MAX_TRIES {
             return match retry {
-                Retry::Relay(entry) => self.check_refusal(host, &entry),
+                Retry::Relay(entry) => self.check_refusal(around, out, &entry),
                 // Still nothing in the refused entry's place.
-                Retry::Fetch => self.hiding_found(host),
+                Retry::Fetch => self.hiding_found(out),
             };
         }
         let until_ms = now_ms + RETRY_MS * 3_u64.pow(current.failures - 1);
         current.stage = Stage::Retrying { until_ms, retry };
+        Left::Nothing
     }
 
     /// No one supplied a chain that replays to the heard head: the
     /// messages that named it are marked.
-    fn unreached(&mut self, host: &mut HistoryHost<'_>) {
+    fn unreached(&mut self, out: &mut Out) -> Left {
         if let Some(current) = self.gossip.current.take() {
             for (channel, id) in current.messages {
-                host.event(Event::Notice(Notice::InvalidState { channel, id }));
+                out.tell(Event::Notice(Notice::InvalidState { channel, id }));
             }
         }
-        self.next_catch_up(host);
+        self.ended()
     }
 
     /// When the answer awaited is due, or the server is tried again (ms).
-    pub(super) fn catch_up_wakeup(&self) -> Option<u64> {
+    pub(crate) fn catch_up_wakeup(&self) -> Option<u64> {
         match self.gossip.current.as_ref()?.stage {
             Stage::Member { until_ms }
             | Stage::Resubmitting { until_ms, .. }
@@ -670,38 +649,42 @@ impl History {
         }
     }
 
-    pub(super) fn catch_up_tick(&mut self, host: &mut HistoryHost<'_>) {
-        let now_ms = host.now_ms();
+    pub(crate) fn catch_up_tick(&mut self, around: &Around<'_>, out: &mut Out) -> Left {
+        let now_ms = around.clock.now_ms;
         if !self
             .catch_up_wakeup()
             .is_some_and(|until_ms| now_ms >= until_ms)
         {
-            return;
+            return Left::Nothing;
         }
         let Some(current) = &mut self.gossip.current else {
-            return;
+            return Left::Nothing;
         };
         match std::mem::replace(&mut current.stage, Stage::Server) {
             Stage::Member { .. } => {
                 self.gossip.silent.insert(current.head.device);
-                self.unreached(host);
+                self.unreached(out)
             }
-            Stage::Resubmitting { .. } => self.unreached(host),
+            Stage::Resubmitting { .. } => self.unreached(out),
             Stage::Retrying {
                 retry: Retry::Relay(entry),
                 ..
             } => {
                 current.resubmit.push_front(entry);
-                self.resubmit_next(host);
+                self.resubmit_next(around, out)
             }
             Stage::Retrying {
                 retry: Retry::Fetch,
                 ..
             } => {
                 current.stage = Stage::Verifying;
-                self.fetch_entries(host);
+                self.fetch(around.community(), out);
+                Left::Nothing
             }
-            stage => current.stage = stage,
+            stage => {
+                current.stage = stage;
+                Left::Nothing
+            }
         }
     }
 }

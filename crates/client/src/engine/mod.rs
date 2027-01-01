@@ -59,7 +59,7 @@ pub struct Engine {
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     pub(crate) open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
-    pub(crate) history: crate::history::History,
+    history: crate::history::History,
     /// The log held and what replaying it gave.
     pub(crate) replay: crate::history::Replay,
     pub(crate) groups: groups::Groups,
@@ -164,7 +164,7 @@ impl Engine {
         // identity, but its community isn't the one joined.
         let me = self.identity();
         self.member()
-            && !self.wrong_community()
+            && !self.history.wrong_community()
             && self
                 .replay
                 .community

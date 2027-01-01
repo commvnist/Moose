@@ -81,7 +81,7 @@ impl Engine {
         let at = Standing {
             member: self.member(),
             relaying: self.relaying(),
-            catches_up: self.catches_up(),
+            catches_up: self.history.catches_up(),
             giving_back: self.giving_back(),
         };
         failed::goes_again(&at, pending, request, e)

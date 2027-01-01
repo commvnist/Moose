@@ -140,7 +140,7 @@ impl Engine {
                 // once; one still unanswered is waited for.
                 let now = self.out.clock.now_ms;
                 let fetching = self.fetching_entries();
-                let hiding = self.hiding_changes();
+                let hiding = self.history.hiding();
                 let s = self.groups.slots.get_mut(&slot).expect("present");
                 let (fetches, due) = match s.beyond {
                     Some((h, n, at)) if h == commit.head_sequence => (n, at),
