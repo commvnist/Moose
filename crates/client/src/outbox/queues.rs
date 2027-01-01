@@ -480,3 +480,74 @@ impl Outbox {
         self.queues.remove(&channel);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use moose_proto::v1::client_frame::Request;
+
+    use super::*;
+
+    /// A send of `channel` that the server has or is about to.
+    fn with_the_server(out: &mut Out, channel: Id) {
+        let pending = Pending::Send {
+            channel,
+            slot: channel,
+            send_id: Vec::new(),
+            hash: [0; 32],
+            paid: Vec::new(),
+            repeat: false,
+            emptied: false,
+            names_key: None,
+        };
+        out.ask(pending, Request::GetHead(pb::GetHead::default()));
+    }
+
+    fn bodies(texts: &[(Id, Queued)]) -> Vec<(Id, &str)> {
+        texts.iter().map(|(ch, t)| (*ch, t.body())).collect()
+    }
+
+    /// What is taken out of the queues spares the oldest item of a channel
+    /// that has a send with the server, and no other.
+    #[test]
+    fn what_empties_the_queues_spares_the_item_with_the_server_alone() {
+        let mut out = Out::default();
+        let mut outbox = Outbox::default();
+        for channel in [2, 1] {
+            for body in ["first", "second", "third"] {
+                outbox.push(channel, Outgoing::Text(Queued::text(body)));
+            }
+            outbox.push(channel, Outgoing::Control(pb::Content::default()));
+        }
+        with_the_server(&mut out, 2);
+
+        let second = |t: &Queued| t.body() == "second";
+        assert!(matches!(
+            outbox.drop_queued(&mut out, 1, second),
+            Dropped::Some
+        ));
+        assert!(matches!(
+            outbox.drop_queued(&mut out, 1, second),
+            Dropped::Nothing
+        ));
+        // The head of channel 2 stays though it is picked.
+        assert!(matches!(
+            outbox.drop_queued(&mut out, 2, |t| t.body() == "first"),
+            Dropped::Nothing
+        ));
+        assert_eq!(outbox.take_queued().len(), 1);
+
+        let taken = outbox.take_all_unsent(&out);
+        let all = [(1, "first"), (1, "third"), (2, "second"), (2, "third")];
+        assert_eq!(bodies(&taken), all);
+        assert_eq!(outbox.waiting_channels().collect::<Vec<_>>(), [2]);
+        assert_eq!(outbox.channels().collect::<Vec<_>>(), [1, 2]);
+        assert!(outbox.take_unsent(&out, 2).is_empty());
+        let front = outbox.front(2);
+        assert!(matches!(front, Some(Outgoing::Text(t)) if t.body() == "first"));
+
+        // Who was removed gets back what is with the server too.
+        let written = outbox.take_all_written();
+        assert_eq!(bodies(&written), [(2, "first")]);
+        assert_eq!(outbox.waiting_channels().count(), 0);
+    }
+}
