@@ -11,6 +11,7 @@ import type { Item, LibraryFile, Version } from "../shared/library";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { Notice, orSay } from "../ui/Notice";
 import { ask } from "../ui/ask";
+import { EditItem } from "./EditItem";
 import { EditVersion } from "./EditVersion";
 import { HIDDEN, versionName, type LibraryPlace } from "./place";
 import { Publish, Underway } from "./Publish";
@@ -58,6 +59,7 @@ export function ItemView({
   const [publishing, setPublishing] = useState<Opened | null>(null);
   const [editing, setEditing] = useState<{ message: number; withdraws: boolean } | null>(null);
   const edited = editing && item.versions.find((v) => v.message === editing.message);
+  const [renaming, setRenaming] = useState(false);
   const may = mayPublish && ready;
 
   const page = useRef<HTMLDivElement>(null);
@@ -116,6 +118,11 @@ export function ItemView({
             {document ? "Upload new version" : "New release"}
           </button>
         )}
+        {ready && item.by === me && (
+          <button type="button" onClick={() => setRenaming(true)} disabled={!online}>
+            Edit
+          </button>
+        )}
         {ready && !loading && item.versions.length === 0 && (item.by === me || moderates) && (
           <button type="button" onClick={onDelete} disabled={!online}>
             Delete item
@@ -154,6 +161,7 @@ export function ItemView({
           </button>
         </p>
       )}
+      {renaming && <EditItem place={place} item={item} onClose={() => setRenaming(false)} />}
       {publishing && <Publish place={place} item={item} version={publishing.version} dropped={publishing.dropped} first={first} onClose={() => setPublishing(null)} />}
       {editing && edited && <EditVersion place={place} item={item} version={edited} withdraws={editing.withdraws} onClose={() => setEditing(null)} />}
     </div>
@@ -194,6 +202,9 @@ function VersionBlock({
   };
   useEffect(open, [v.message, v.sources, online]);
   const hidden = v.held !== null && !moderates;
+  // All else as it stands. Nothing is lost by it, so nothing is asked.
+  const unwithdraw = () =>
+    orSay(client.request({ op: "editVersion", channel, item: item.root, version: v.message, name: v.name, notes: v.notes, preRelease: v.preRelease, withdrawn: null }));
   const beside = v.beside.length > 0;
   return (
     <>
@@ -250,6 +261,11 @@ function VersionBlock({
         {mine && v.withdrawn === null && (
           <button type="button" onClick={() => onEdit(true)} disabled={!online}>
             Withdraw
+          </button>
+        )}
+        {mine && v.withdrawn !== null && (
+          <button type="button" onClick={unwithdraw} disabled={!online}>
+            Undo withdrawal
           </button>
         )}
         {(mine || moderates) && (

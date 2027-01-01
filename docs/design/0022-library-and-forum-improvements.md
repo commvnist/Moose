@@ -47,7 +47,8 @@ It comes first here because it decides what part 1 must do.
 - **Releases and documents are the same thing underneath,** an item with versions, listed apart. A release has a version name its publisher types ("2.3.0"), notes and as many files as the server's owner allows, 100 unless changed. A document has one file for each version, numbered 1, 2, 3 by the app, and a line on what changed.
 - **Latest** is the newest version that is neither a pre-release nor withdrawn. Order is by when it was published, not by reading version names.
 - **New version of a document:** "Upload new version", or drop a file on the document. If two people start from the same version, both uploads are kept and the app says so; nothing is overwritten.
-- **Withdraw** keeps a version listed, with the reason, and offers its files only behind a warning. **Delete** removes it and its files for good. However many files it has, that is one deletion, or one log entry by a moderator.
+- **An item's name and description** can be changed by whoever made it, and by nobody else, as with any message. Its kind stays. The list shows the new name without the item being opened.
+- **Withdraw** keeps a version listed, with the reason, and offers its files only behind a warning. Its publisher can undo it, which makes the version count for "Latest" again. **Delete** removes it and its files for good. However many files it has, that is one deletion, or one log entry by a moderator.
 - **Files can be added** to a release later, such as a build that finished late. They come as an addition beside the version, whose own list never changes. A published file is never swapped: that takes a new version.
 - **Everyone who can see the channel can download.** Versions from before someone joined need Read message history, as with messages.
 - **Each file shows** its size, who published it and its SHA-256, which can be copied.
@@ -60,7 +61,8 @@ No new permission is added.
 |---|---|
 | See and download | View channels; for older versions also Read message history |
 | Create items, publish versions | Send messages and Attach files in that channel |
-| Change notes, withdraw, delete | being its publisher |
+| Change notes, withdraw and undo it, delete | being its publisher |
+| Change an item's name and description | being its maker |
 | Delete anyone's version, or item once it has no versions | Manage messages |
 
 Someone else's notes can't be edited, as no one's messages can. A former publisher's versions stay.

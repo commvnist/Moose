@@ -71,6 +71,13 @@ export class Publishing {
       case "publishVersion":
       case "addFiles":
         return this.publish(where, request);
+      case "editItem": {
+        const root = this.item(where, channel, request.item);
+        if (!request.name.trim()) throw new Problem("Give it a name.");
+        // In the item's own thread, as an edit of a forum post's title goes.
+        const thread = { id: request.item, hash: root.hash! };
+        return this.host.ask({ op: "edit", community: where, channel, target: request.item, targetRef: root.ref!, thread, title: request.name, text: request.about });
+      }
       case "editVersion": {
         const m = this.version(where, channel, request.version);
         const { name: title, notes: text, preRelease, withdrawn } = request;

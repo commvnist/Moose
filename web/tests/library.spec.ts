@@ -121,6 +121,30 @@ test("the newest edit alone counts", () => {
   expect(before.files.map((f) => f.name)).toEqual(["a"]);
 });
 
+/// An edit of the item's first message, as `sender` sends it.
+const rename = (id: number, title: string, text: string, sender = OWNER) =>
+  message(id, { ...inItem, sender, edit: { target: ROOT }, targetRef: `ref${ROOT}`, title, text });
+
+test("an edited item shows its newest name and about", () => {
+  const list = [item(), version(2, ["a"]), rename(3, "Toolbox", "new words"), rename(4, "Kit", "")];
+  const [kit] = items(list);
+  expect([kit.name, kit.about, kit.kind]).toEqual(["Kit", "", "releases"]);
+  expect(kit.versions).toHaveLength(1);
+});
+
+test("somebody else's edit of an item changes nothing", () => {
+  const [its] = items([item(), version(2, ["a"]), rename(3, "Theirs", "mine now", OTHER)]);
+  expect([its.name, its.about]).toEqual(["Tools", "what it is"]);
+});
+
+test("a withdrawal undone makes the version the latest again", () => {
+  const list = [item(), version(2, ["a"]), version(3, ["b"]), edit(4, 3, { preRelease: false, withdrawn: "crashes" })];
+  expect(items(list)[0].latest?.message).toBe(2);
+  const [back] = items([...list, edit(5, 3, { preRelease: false, withdrawn: null })]);
+  expect(back.latest?.message).toBe(3);
+  expect(back.latest?.withdrawn).toBe(null);
+});
+
 // -- The pages ------------------------------------------------------------------
 
 const AT = PORT + 85;
@@ -576,6 +600,60 @@ test.describe.serial("a library's pages", () => {
     // The next one comes alone too, so the first raised nothing more.
     await release(ada, [chosen("one.bin", 100)], "3.1", "one file");
     await expect.poll(shown, { timeout: 60_000 }).toEqual(["twelve files", "one file"]);
+  });
+
+  test("the maker renames an item, and a withdrawal is undone", async ({ browser }) => {
+    await openLibrary(ada);
+    await newItem(ada, "Releases", "Draft");
+    await release(ada, [chosen("draft.bin", 100)], "0.1", "early");
+    await openLibrary(erin);
+    await expect(row(erin, "Draft")).toContainText("latest 0.1", { timeout: 60_000 });
+
+    // Erin stays on the list, and never opens it.
+    await ada.locator(".library-tools").getByRole("button", { name: "Edit" }).click();
+    const dialog = ada.getByRole("dialog", { name: "Edit item" });
+    await dialog.getByLabel("Name", { exact: true }).fill("Nightly builds");
+    await dialog.getByLabel("About").fill("built each night");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+    await expect(ada.getByRole("heading", { name: "Nightly builds", level: 1 })).toBeVisible({ timeout: 30_000 });
+    await expect(row(erin, "Nightly builds")).toContainText("latest 0.1", { timeout: 60_000 });
+    await expect(row(erin, "Draft")).toHaveCount(0);
+    // One who joins later hears of the name from the list too.
+    const { page: kim } = await person(browser);
+    await enters(kim, invite, "Kim");
+    await openLibrary(kim);
+    await expect(row(kim, "Nightly builds")).toBeVisible({ timeout: 90_000 });
+    await kim.context().close();
+    // Search finds it by the new name.
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await erin.getByRole("searchbox", { name: "Search messages" }).fill("nightly");
+    await expect(erin.getByRole("list", { name: "Matches" })).toContainText("Nightly builds", { timeout: 60_000 });
+    await erin.keyboard.press("Escape");
+
+    await openItem(erin, "Nightly builds");
+    await expect(erin.getByText("built each night")).toBeVisible();
+    await expect(erin.locator(".library-tools").getByRole("button", { name: "Edit" })).toHaveCount(0);
+
+    const mine = versionOf(ada, "0.1");
+    const theirs = versionOf(erin, "0.1");
+    await mine.getByRole("button", { name: "Withdraw", exact: true }).click();
+    await ada.getByRole("dialog", { name: "Withdraw 0.1" }).getByLabel("Reason").fill("broken");
+    await ada.getByRole("dialog", { name: "Withdraw 0.1" }).getByRole("button", { name: "Withdraw" }).click();
+    await expect(theirs).toContainText("Withdrawn: broken", { timeout: 60_000 });
+    await expect(theirs.getByText("Latest")).toHaveCount(0);
+    await expect(theirs.getByRole("button", { name: "Undo withdrawal" })).toHaveCount(0);
+    // Other notes leave it withdrawn.
+    await mine.getByRole("button", { name: "Edit" }).click();
+    await ada.getByRole("dialog", { name: "Edit 0.1" }).getByLabel("What's new").fill("early, explained");
+    await ada.getByRole("dialog", { name: "Edit 0.1" }).getByRole("button", { name: "Save" }).click();
+    await expect(theirs).toContainText("early, explained", { timeout: 60_000 });
+    await expect(theirs).toContainText("Withdrawn: broken");
+    await mine.getByRole("button", { name: "Undo withdrawal" }).click();
+    await expect(theirs).not.toContainText("Withdrawn", { timeout: 60_000 });
+    await expect(theirs.getByText("Latest")).toBeVisible();
+    // It downloads with no warning now.
+    await downloads(erin, theirs, "draft.bin");
   });
 
   test("a library works by keyboard and at 360 px", async () => {

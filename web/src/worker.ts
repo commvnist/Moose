@@ -15997,7 +15997,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       target.flush();
       return null;
     }
-    case "createItem": case "publishVersion": case "addFiles": case "editVersion": case "deleteVersion":
+    case "createItem": case "publishVersion": case "addFiles": case "editVersion": case "deleteVersion": case "editItem":
     case "loadItems": case "unfinished": case "dropUnfinished": case "versionFiles":
       return publishingSvc.asked(writtenAt(request), request);
     case "openThread": {
