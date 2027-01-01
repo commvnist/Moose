@@ -1,5 +1,96 @@
 # Guidance for agents
 
+## Development
+
+[README.md](README.md) says what Moose is, [docs/testing.md](docs/testing.md)
+how to test a change, [docs/releases.md](docs/releases.md) how a release is
+made. Designs are in `docs/design`, decisions in `docs/adr`.
+
+### Layout
+
+| Path | What it is |
+|---|---|
+| `crates/proto` | Wire and saved-state messages (`.proto`) |
+| `crates/crypto` | Keys, signed envelopes, sealed boxes, anonymous tokens |
+| `crates/identity` | Identity documents, addresses, devices, vault and recovery |
+| `crates/log` | The signed log and its replay, permissions, public limits; server and apps both apply it |
+| `crates/mls-wire` | Reading and checking MLS messages, with no group state |
+| `crates/e2ee` | Device and group encryption state, for apps alone |
+| `crates/core` | Passes on `crypto`, `identity`, `log`, `mls-wire` and `e2ee` under one name, for the apps; not for the server |
+| `crates/client` | The client engine: one device's connection, with no I/O of its own |
+| `crates/wasm` | The engine for the web app |
+| `crates/server` | `moosed`; migrations in `crates/server/migrations` |
+| `crates/bot`, `sdk/bot` | The bot program and its JavaScript wrapper |
+| `web` | The web app: the page, and `src/worker.ts`, which holds the keys and runs the engine |
+| `desktop`, `android` | The Electron and Android apps around the web app |
+| `deploy`, `scripts` | Install and update, checks and release scripts |
+| `fuzz` | Changed input for what reads other people's data; its own lock file |
+
+The server must not depend on `moose-client`, `moose-e2ee` or `moose-core`,
+other than in its tests.
+
+In the engine each module (`client/src/history`, `outbox`, `groups` and so on)
+owns its state and never names `Engine`. What several modules do together is
+written in `client/src/engine`. `divergence` is the one exception, and there is
+no common module trait, both on purpose:
+[record 0021](docs/adr/0021-the-engine-and-its-modules.md) says why, and how
+the worker and the server are divided. `scripts/check.sh borders` checks these
+borders, and `rust` runs it first.
+
+### Set up
+
+Rust 1.97 with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target,
+`wasm-bindgen-cli` at the version `Cargo.lock` pins, Node 22 (24 for the
+Android app), `psql`, and Docker for the databases and the call server. In
+`web`, once: `npm ci --ignore-scripts` and `npx playwright install chromium`.
+
+### Commands
+
+| When | Command |
+|---|---|
+| Writing Rust | `cargo check -p <crate>` |
+| Some Rust tests | `node scripts/rust-tests.mjs <words in the test's name>` |
+| Seeing if a test is unsteady | `node scripts/rust-tests.mjs --repeat 20 <name>` |
+| After moving code between modules or crates | `scripts/check.sh borders` |
+| Web types and rules | `cd web && npm run wasm && npm run check` |
+| One browser test file | `cd web && npx playwright test <file>` |
+| Before a merge | `scripts/check.sh rust web` |
+| Everything, as for a release | `scripts/check.sh` |
+
+Tests by hand need the databases first: `eval "$(sh scripts/test-db.sh)"`.
+A browser test also needs the server, the bot and the app built
+(`cargo build -p moose-server -p moose-bot`, `npm run build` in `web`).
+The call and private-mode tests need `MOOSE_TEST_LIVEKIT` and
+`MOOSE_TEST_CADDY` to name those programs; `scripts/check.sh` fetches them
+into `target/`.
+
+A change under `deploy/`, `android/` or `desktop/` also needs
+`scripts/check.sh install`, `android` or `desktop`. A change in what reads
+other people's data (`crates/proto`, `crates/crypto`, `crates/identity`,
+`crates/log`, `crates/mls-wire`, `crates/e2ee`) needs `fuzz`, and a changed
+lock file needs `advisories`.
+
+`rust-tests.mjs` ends with 1 for a failed test and 2 for a machine fault.
+`UNSTEADY` means a test passed only on a second try: find out why.
+
+### Things to know
+
+- **Saved data and the protocol.** Fields are added, never renumbered or
+  reused. Names that are stored or signed can't change; `npm run check` fails
+  when one that `web/scripts/kept.mjs` lists does.
+- **Migrations.** Add a new one. Never edit one that has been released.
+- **Server and apps replay the same log.** A rule changed in `crates/log`
+  changes what both accept.
+- **A release's `Cargo.lock`** is copied to `fuzz/` (see docs/releases.md).
+- **Changelog.** What a user or an operator would notice goes under
+  `[Unreleased]`, in their words.
+- **Docs** that a change makes untrue change with it.
+- **Commits** are `type(scope): what changed` (`fix(web): ...`). Keep a move
+  of code apart from a change of behaviour.
+- **GitHub runs no checks.** Run them yourself before a merge.
+- **Tests** wait for what should happen, not for a time, and take ports and
+  names at random.
+
 ## Issues
 
 Work on Moose is tracked with [Beads](https://github.com/gastownhall/beads)
