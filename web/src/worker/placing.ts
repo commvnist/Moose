@@ -10,8 +10,9 @@ import { fetch } from "../shared/ways";
 import { load_card, server_card } from "../wasm/moose_wasm.js";
 import { hubOf, readOnly, type Conn, type Space } from "./conn";
 import { hub as up } from "./hub";
+import { moveConversation, placementCandidates } from "./moving";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./probe";
-import { allConns, conns, hostFor, mayTime, saved } from "./state";
+import { allConns, hostFor, saved } from "./state";
 
 /// How often the app looks whether a conversation is due a measurement or
 /// a move: often, so a device back from sleep measures within seconds.
@@ -28,27 +29,6 @@ type Load = { domain: string; at: number; cpuSparePct: number };
 const loads = new Map<string, { readAt: number; load: Load | null }>();
 /// A round of placement is under way.
 let placing = false;
-
-/// The servers conversation `s` may move to by placement: its members'
-/// homes that `mayTime` allows, and each server whose own community, still
-/// hosted there, every member belongs to, as this device's copy of its log
-/// says; but the one it is on. A server of the second kind takes it only if its card says
-/// it hosts for its community's members.
-export function placementCandidates(s: Space): string[] {
-  const members = s.screen.view?.community?.members ?? [];
-  const here = serverName(hubOf(s).host);
-  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
-  const shared = [...conns.values()]
-    .filter((c) => {
-      // A community key names a community hosted there, not the server's
-      // own; a server's own community that moved away admits nobody.
-      if (c.host.includes("!") || saved?.servers[c.host]?.at) return false;
-      const community = c.screen.view?.community;
-      return community && members.every((m) => community.members.some((n) => n.id === m.id));
-    })
-    .map((c) => serverName(c.host));
-  return [...new Set([...homes.filter(mayTime), ...shared])].filter((d) => d !== here).sort();
-}
 
 /// Whether `domain` is the home of a member of conversation `s`.
 function isMemberHome(s: Space, domain: string): boolean {
@@ -149,7 +129,7 @@ export async function placeConversation(c: Conn, s: Space, time: (domain: string
   );
   if (!to) return;
   try {
-    await up.moveConversation(s.key, to, true);
+    await moveConversation(s.key, to, true);
   } catch (e) {
     s.placementFailed.add(to);
     console.warn(`moose: couldn't move a conversation to ${to}, nearer its members; not trying it again before the next measurement:`, e);

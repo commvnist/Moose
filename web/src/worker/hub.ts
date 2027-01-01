@@ -4,7 +4,7 @@
 
 import type { View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
-import type { Conn, Space } from "./conn";
+import type { Conn, Keeper, Space } from "./conn";
 
 export interface Hub {
   tellFriends: () => Promise<unknown>;
@@ -21,7 +21,8 @@ export interface Hub {
   after: (c: Conn) => void;
   afterSpace: (c: Conn, s: Space) => void;
   flush: (c: Conn) => void;
-  moveConversation: (key: string, to: string, placement?: boolean) => Promise<void>;
+  lookAnew: (where: string, k: Keeper) => unknown;
+  startSpace: (c: Conn, s: Space, restored: Session | null, intent: string | null) => void;
   callHolds: (view: View | null) => boolean;
   connAt: (s: Space, host: string) => Conn;
   connFor: (host: string) => Conn;
@@ -43,7 +44,8 @@ export const hub: Hub = {
   after: early("after"),
   afterSpace: early("afterSpace"),
   flush: early("flush"),
-  moveConversation: early("moveConversation"),
+  lookAnew: early("lookAnew"),
+  startSpace: early("startSpace"),
   callHolds: early("callHolds"),
   connAt: early("connAt"),
   connFor: early("connFor"),

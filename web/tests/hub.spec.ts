@@ -13,7 +13,8 @@ test("a call through the hub names what was called too early, and reaches the wo
     after: () => void called.push("after"),
     afterSpace: () => void called.push("afterSpace"),
     flush: () => void called.push("flush"),
-    moveConversation: async () => void called.push("moveConversation"),
+    lookAnew: () => void called.push("lookAnew"),
+    startSpace: () => void called.push("startSpace"),
     callHolds: () => false,
     connAt: () => {
       throw new Error("not called");
