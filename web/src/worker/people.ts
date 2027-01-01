@@ -11,7 +11,7 @@ import type { HeldKey } from "../shared/keyChecks";
 import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Keeper, Space } from "./conn";
-import { me, saved, sessionIn } from "./state";
+import { findSpace, me, saved, sessionIn } from "./state";
 
 /// Who an address or a friend link names.
 export type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
@@ -43,6 +43,13 @@ export function title(entry: ConversationEntry, s: Space | null): string {
   if (entry.kind === "direct" && others.length > 0) return others.join(", ");
   if (entry.name) return entry.name;
   return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
+}
+
+/// The title of conversation `where`, as `title` has it; null where it is not
+/// among this account's.
+export function conversationTitle(where: string): string | null {
+  const entry = saved?.conversations.find((e) => e.conversation === where);
+  return entry ? title(entry, findSpace(where)) : null;
 }
 
 /// How long a key change heard of is checked with the friend's home.

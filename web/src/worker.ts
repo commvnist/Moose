@@ -105,7 +105,6 @@ import type {
   CustomEmoji,
   LinkPreview,
   ConversationScreen,
-  Former,
   Member,
   Envelope,
   Handover,
@@ -266,7 +265,7 @@ import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from ".
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, formerOf, homeAway, noteHomeAway, relayedAs, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, relayedAs, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, learnBlocked, unblock } from "./worker/blocking";
 import { memberName, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, isQuiet, settleDoubts, heldBack, keysShown } from "./worker/verifying";
@@ -6438,31 +6437,8 @@ function conversationBadge(
 /// The notices service: place levels, unread/mention sources, push wakes and
 /// the names a push shows. Its state lives in the service, not in this router.
 const notices = new NoticesService({
-  saved: () => saved,
-  store: () => store,
-  strict: (choice) => strict(choice),
   dnd: () => statuses.isDnd(),
-  blocked,
-  serverNow: (k) => serverNow(k),
-  sessionIn: (k) => sessionIn(k),
-  formerOf: (k, id) => formerOf(k, id),
-  formerly: <T extends Former>(who: T) => formerly(who),
-  relayedAs: (view, m) => relayedAs(view, m),
-  conversationTitle: (where) => {
-    const entry = saved?.conversations.find((e) => e.conversation === where);
-    return entry ? title(entry, findSpace(where)) : null;
-  },
-  connName: (where) => conns.get(where)?.screen.view?.community?.name,
-  serverName,
-  shownName: (who) => shownName(who),
-  blockedIn: (entry) => blockedIn(entry),
-  allConns: () => allConns(),
-  after: (c) => after(c),
-  afterSpace: (c, s) => afterSpace(c, s),
-  persist,
   authed,
-  changePushNames,
-  post: (message) => postMessage(message as Push),
 });
 
 /// Names on `c`'s screen those its messages are from or name, and whoever

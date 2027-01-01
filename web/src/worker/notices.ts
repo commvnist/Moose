@@ -7,41 +7,24 @@
 
 import { APP } from "../shared/name";
 import { b64, unb64 } from "../shared/bytes";
+import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
+import { shownName } from "../shared/names";
 import { numberOf } from "../shared/rich";
 import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../shared/levels";
-import { type Former, type Member, type Screen, type ThreadRef, type View, type WakeLevel } from "../shared/protocol";
-import type { Saved, SavedNotify, Store, KeptMessage, ConversationEntry } from "../shared/store";
-import type { StrictChoice } from "../shared/strict";
-import type { Session } from "../wasm/moose_wasm.js";
-import type { Conn, Keeper, Space } from "./conn";
+import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
+import { changePushNames, type SavedNotify, type KeptMessage } from "../shared/store";
+import { blockedIn } from "./blocking";
+import { serverNow, type Keeper } from "./conn";
 import { hub } from "./hub";
-import { history, placeOf, saved } from "./state";
+import { blocked, conversationTitle, formerly, formerOf, relayedAs, strict } from "./people";
+import { allConns, conns, history, placeOf, saved, sessionIn, store } from "./state";
 
-/// What the notices service asks of the worker around it.
+/// What the notices service asks of the worker around it: what is the
+/// worker's own, beside what it calls through the hub.
 export interface NoticesHost {
-  saved(): Saved | null;
-  store(): Store | null;
-  strict(choice: StrictChoice): boolean;
   dnd(): boolean;
-  blocked(): Set<string>;
-  serverNow(k: Keeper): number;
-  sessionIn(k: Keeper): Session | null;
-  formerOf(k: Keeper, id: string): Former | undefined;
-  formerly<T extends Former>(who: T): T;
-  relayedAs(view: View | null, m: KeptMessage): string | null;
-  conversationTitle(where: string): string | null;
-  connName(where: string): string | null | undefined;
-  serverName(host: string): string;
-  shownName(who: Pick<Member, "name" | "nickname" | "keysChanged" | "keysTold">): string;
-  blockedIn(entry: ConversationEntry): unknown;
-  allConns(): Conn[];
-  after(c: Conn): void;
-  afterSpace(c: Conn, s: Space): void;
-  persist(): Promise<void>;
-  authed(token: string, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response>;
-  changePushNames(change: (names: IDBObjectStore) => void): Promise<void>;
-  post(message: unknown): void;
+  authed(token: string, method: string, path: string): Promise<Response>;
 }
 
 /// Messages older than this when they arrive (history after a time
@@ -73,14 +56,13 @@ export class NoticesService {
   constructor(private readonly host: NoticesHost) {}
 
   notifySettings(): SavedNotify | null {
-    const saved = this.host.saved();
     if (!saved) return null;
     return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
   }
 
   /// Every choice that stands, by place: the same map until one changes.
   placesNow(): Map<string, PlaceEntry> {
-    const list = this.host.saved()?.places;
+    const list = saved?.places;
     if (this.placesKept.list !== list) {
       const present = <T extends { addedAt: number; removedAt?: number }>(all: T[]): T[] => all.filter((e) => e.addedAt > (e.removedAt ?? 0));
       this.placesKept = { list, map: new Map(present(list ?? []).map((e) => [e.place, e])) };
@@ -92,12 +74,11 @@ export class NoticesService {
   /// message of a conversation, and mentions in a community. Nothing of one
   /// muted for good, or with someone blocked.
   levelOf(place: string, conversation: boolean): WakeLevel {
-    const saved = this.host.saved();
     const own = this.placesNow().get(place);
     if (own?.until === FOR_GOOD) return "none";
     if (!conversation) return own?.level ?? saved?.notify?.levels[place] ?? "mentions";
     const entry = saved?.conversations.find((e) => e.conversation === place);
-    return entry && this.host.blockedIn(entry) ? "none" : (own?.level ?? "all");
+    return entry && blockedIn(entry) ? "none" : (own?.level ?? "all");
   }
 
   placeChoices(): Screen["places"] {
@@ -150,16 +131,15 @@ export class NoticesService {
   /// or from someone blocked, notifies no one: it shows hidden. The page
   /// shows it only while it isn't looked at.
   notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
-    const saved = this.host.saved();
     const notify = saved?.notify;
     const view = k.screen.view;
     if (view && m.sender === view.me && m.thread) this.wroteIn(place, m);
     if (this.host.dnd()) return;
-    if (!notify?.on || !view || m.sender === view.me || m.held || this.host.blocked().has(m.sender)) return;
-    if (this.host.serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
+    if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
+    if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
     const level = levelIn((p) => this.placesNow().get(p), place, m.channel, this.levelOf(place, conversation), Date.now());
     if (level === "none") return;
-    const mention = this.host.sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+    const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
     const answer = !mention && !!m.thread && this.follows(place, k, m.channel, m.thread);
     if (!mention && !answer && m.thread) {
       const key = threadPlace(place, m.channel, m.thread.id);
@@ -171,29 +151,29 @@ export class NoticesService {
       }
     }
     if (level === "mentions" && !mention && !answer) return;
-    if (this.host.strict("hidePush")) {
-      this.host.post({ type: "notify", title: APP, body: "Something new arrived.", tag: place, place, conversation, message: m.id });
+    if (strict("hidePush")) {
+      postMessage({ type: "notify", title: APP, body: "Something new arrived.", tag: place, place, conversation, message: m.id } satisfies Push);
       return;
     }
     const community = view.community;
     const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
-    const who = members.get(m.sender) ?? this.host.formerOf(k, m.sender);
-    const sender = this.host.relayedAs(view, m) ?? (who ? this.host.shownName(this.host.formerly(who)) : "Someone");
+    const who = members.get(m.sender) ?? formerOf(k, m.sender);
+    const sender = relayedAs(view, m) ?? (who ? shownName(formerly(who)) : "Someone");
     let heading: string;
     if (conversation) {
-      const name = this.host.conversationTitle(place) ?? sender;
+      const name = conversationTitle(place) ?? sender;
       heading = name === sender ? sender : `${sender} in ${name}`;
     } else {
       const channel = community?.channels.find((c) => c.id === m.channel)?.name ?? "a channel";
-      heading = `${sender} in #${channel} (${community?.name ?? this.host.serverName(place)})`;
+      heading = `${sender} in #${channel} (${community?.name ?? serverName(place)})`;
     }
     const roles = new Map((community?.roles ?? []).map((r) => [r.id, r]));
     // As it reads, without marks and with spoilers kept hidden.
     const text = plain(m.text, true)
       .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
       .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
-        const x = members.get(id) ?? this.host.formerOf(k, id);
-        return `@${x ? this.host.shownName(this.host.formerly(x)) : "someone"}`;
+        const x = members.get(id) ?? formerOf(k, id);
+        return `@${x ? shownName(formerly(x)) : "someone"}`;
       });
     const files = m.attachments.length;
     // Nothing takes a notification back once the system has ended the app, so
@@ -205,7 +185,7 @@ export class NoticesService {
           ? "Answered in a thread"
           : "New message"
       : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
-    this.host.post({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id });
+    postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id } satisfies Push);
   }
 
   /// Asks for the wake of `place` as soon as its server would grant one: at
@@ -247,10 +227,10 @@ export class NoticesService {
   /// sign-in and level. A token is made once per place and kept, so a
   /// reconnection renews the same one.
   async wake(place: string, k: Keeper, conversation: boolean) {
-    const saved = this.host.saved();
-    const notify = saved?.notify;
+    const account = saved;
+    const notify = account?.notify;
     const session = k.session;
-    if (!notify || !saved?.token || !session?.lists_this_device()) return;
+    if (!notify || !account?.token || !session?.lists_this_device()) return;
     const level = !notify.on || !notify.push?.on ? "none" : this.levelOf(place, conversation);
     const asks = k.wakeAsked !== undefined && k.wakeAsked !== level;
     if (asks) k.wakeAsked = level;
@@ -262,17 +242,17 @@ export class NoticesService {
       if (!notify.tokens[place]) {
         // The first to ask makes the token.
         if (!asks) return;
-        const r = await this.host.authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
+        const r = await this.host.authed(account.token, "POST", "/v1/push/tokens").catch(() => null);
         if (!r?.ok) {
           if (k.wakeAsked === level) k.wakeAsked = "failed";
           return;
         }
         const made = (await r.json()) as { id: string; token: string };
         notify.tokens[place] ??= made.token;
-        void this.host.persist();
+        void hub.persist();
       }
       // The account or the place went meanwhile, and what names it with it.
-      if (!this.host.saved() || !notify.tokens[place]) return;
+      if (!saved || !notify.tokens[place]) return;
       const token = notify.tokens[place];
       await this.nameToken(token, place, k, conversation);
       if (!asks || k.session !== session || k.wakeAsked !== level) return;
@@ -280,15 +260,15 @@ export class NoticesService {
       this.wakeRefused.delete(place);
       session.set_wake(token, level, Date.now());
     }
-    const c = this.host.allConns().find((c) => c === k);
-    if (c) this.host.after(c);
-    for (const at of this.host.allConns()) for (const s of [...at.spaces.values()]) if (s === k) this.host.afterSpace(at, s);
+    const c = allConns().find((c) => c === k);
+    if (c) hub.after(c);
+    for (const at of allConns()) for (const s of [...at.spaces.values()]) if (s === k) hub.afterSpace(at, s);
   }
 
   /// What a push from `place` calls it.
   wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
-    if (!conversation) return k.screen.view?.community?.name ?? this.host.serverName(place);
-    return this.host.conversationTitle(place) ?? "a conversation";
+    if (!conversation) return k.screen.view?.community?.name ?? serverName(place);
+    return conversationTitle(place) ?? "a conversation";
   }
 
   /// What a push with `token`'s id shows: the place's name, kept where the
@@ -301,7 +281,7 @@ export class NoticesService {
     const id = pushId(token);
     // While a mute lasts, the service worker shows its pushes without a sound.
     const until = this.placesNow().get(place)?.until ?? null;
-    await this.host.changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
+    await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
   }
 
   /// Whether the account shares a community or a group with the person `hex`, as
@@ -309,20 +289,19 @@ export class NoticesService {
   /// unseen, while strangers may not ask: it shows once they may, or once they
   /// are met.
   isMet(hex: string): boolean {
-    const views = this.host.allConns().flatMap((c) => [c.screen.view, ...[...c.spaces.values()].map((s) => s.screen.view)]);
+    const views = allConns().flatMap((c) => [c.screen.view, ...[...c.spaces.values()].map((s) => s.screen.view)]);
     return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && (m.identity === hex || m.id === hex)));
   }
 
   /// Whether no name may be kept for the service worker.
   hidesNames(): boolean {
-    return this.host.strict("hidePush") || (!!this.host.store()?.isLockSet() && !this.host.saved()?.notify?.text);
+    return strict("hidePush") || (!!store?.isLockSet() && !saved?.notify?.text);
   }
 
   /// Takes the names out of what is kept for the service worker, also of places
   /// that aren't connected now, which `nameToken` comes to only later.
   forgetNames() {
-    void this.host
-      .changePushNames((names) => {
+    void changePushNames((names) => {
         const rows = names.openCursor();
         rows.onsuccess = () => {
           const row = rows.result;
@@ -337,16 +316,16 @@ export class NoticesService {
 
   refusedNames(): string[] {
     return [...this.wakeRefused].map((place) => {
-      const title = this.host.conversationTitle(place);
+      const title = conversationTitle(place);
       if (title !== null) return title;
-      return this.host.connName(place) ?? this.host.serverName(place);
+      return conns.get(place)?.screen.view?.community?.name ?? serverName(place);
     });
   }
 
   /// Every place's wake, again: after a change of settings or of push.
   wakeAll() {
-    if (this.hidesNames() && Object.keys(this.host.saved()?.notify?.tokens ?? {}).length > 0) this.forgetNames();
-    for (const c of this.host.allConns()) {
+    if (this.hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) this.forgetNames();
+    for (const c of allConns()) {
       void this.wake(c.host, c.community ?? c, false);
       for (const s of c.spaces.values()) if (s.of === null) void this.wake(s.key, s, true);
     }
