@@ -25,6 +25,9 @@ doesn't exist.
 - **A file waiting to be uploaded is no longer mixed up with the next one you
   attach** when a conversation or community goes on at another server in
   between.
+- **A copy kept by a server of several processes is up to date at all of them
+  at once.** For up to five seconds after a change, some could show it as it
+  was before and refuse to take over for a server that fails.
 
 ## [0.18.0] - 2026-12-28
 
