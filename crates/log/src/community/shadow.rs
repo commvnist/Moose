@@ -477,6 +477,17 @@ impl Shadow {
         self.state.disputed.clone_from(&after.disputed);
         self.order_roles(after);
         self.drop_gone_roles(after);
+        // The only entries that can take a role without saying so.
+        if matches!(
+            entry.change,
+            Some(
+                PbChange::SetOverwrite(_)
+                    | PbChange::DeleteChannel(_)
+                    | PbChange::DeleteCategory(_)
+            )
+        ) {
+            self.take_lost_roles(after);
+        }
         if let (Some(before), Some((here, there)), Some(change)) = (before, &shut, &entry.change) {
             let entitled = before.acts_as_owner(&by);
             let moved = match change {
@@ -524,6 +535,23 @@ impl Shadow {
         self.left_out = differs.into_iter().map(|f| (f, made(&f))).collect();
         self.joined
             .retain(|who, _| self.left_out.contains_key(&Fact::Member(*who)));
+    }
+
+    /// Takes the roles that the log's state, `after`, took as they denied
+    /// nothing more (`settle_carried`), which no entry says, unless one still
+    /// denies something here, where what removed that was left out.
+    fn take_lost_roles(&mut self, after: &Community) {
+        let denying = self.state.denying_roles();
+        for (who, member) in &mut self.state.members {
+            let Some(there) = after.members.get(who) else {
+                continue;
+            };
+            member.roles.retain(|role| {
+                there.roles.contains(role)
+                    || denying.contains(role)
+                    || self.left_out.contains_key(&Fact::Holds(*who, *role))
+            });
+        }
     }
 
     /// Where `who` may let nobody in; `barred`, as they are timed out.

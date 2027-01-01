@@ -98,6 +98,18 @@ impl Carried {
         }
     }
 
+    /// What counts on after a planned move: nothing of the sides is
+    /// left to carry, but the roles kept are still to be taken. None where there
+    /// are none.
+    pub(super) fn at_planned_move(&self) -> Option<Self> {
+        if self.taken.kept.is_empty() {
+            return None;
+        }
+        let mut carried = Self::default();
+        carried.taken.kept = self.taken.kept.clone();
+        Some(carried)
+    }
+
     /// Without the states of splits before this one, which would else pile up.
     pub(super) fn forget_splits(&mut self) {
         for end in &mut self.ends {
@@ -362,8 +374,9 @@ struct Taken {
     bans: BTreeMap<PublicKey, Takers>,
     timeouts: BTreeMap<PublicKey, TimedOut>,
     roles: BTreeMap<(PublicKey, Id), Takers>,
-    /// Roles taken there and kept here, as they deny something: taken here
-    /// once they no longer do.
+    /// Roles taken there and kept here, as some overwrite denies them
+    /// something, also one of a synced channel's own that counts only once it no
+    /// longer follows its category: taken here once none is left.
     kept: BTreeMap<(PublicKey, Id), Takers>,
     permissions: BTreeMap<(Id, Hash), Permissions>,
     overwrites: BTreeMap<(Place, Subject, Hash), Overwrite>,
@@ -862,12 +875,18 @@ impl Community {
     }
 
     /// After an entry of this log other than a part of a lost side: what it
-    /// decided, no such part undoes.
-    pub(super) fn settle_carried(&mut self) {
-        if let Some(mut carried) = self.carried.take() {
-            Arc::make_mut(&mut carried).taken.settle(self);
-            self.carried = Some(carried);
-        }
+    /// decided, no such part undoes; and a role kept until now may be taken.
+    /// Whether somebody lost one.
+    #[must_use]
+    pub(super) fn settle_carried(&mut self) -> bool {
+        let Some(mut carried) = self.carried.take() else {
+            return false;
+        };
+        let taken = &mut Arc::make_mut(&mut carried).taken;
+        taken.settle(self);
+        let lost = self.take_kept(taken);
+        self.carried = Some(carried);
+        lost
     }
 
     /// The same for what entries passed over would take.
@@ -1973,17 +1992,29 @@ impl Community {
             }
         }
         if let Some(Step { taken, .. }) = step {
-            let denying = self.denying_roles();
-            taken.kept.retain(|(who, role), takers| {
-                let kept = denying.contains(role);
-                if !kept && let Some(member) = self.members.get_mut(who) {
-                    member.roles.remove(role);
-                    taken.roles.insert((*who, *role), takers.clone());
-                }
-                kept
-            });
+            self.take_kept(taken);
         }
         whole
+    }
+
+    /// Takes from their members the roles that `taken` kept as they denied
+    /// something, where they no longer do. Whether anybody lost one.
+    fn take_kept(&mut self, taken: &mut Taken) -> bool {
+        // Asked after every entry of a log that carries a side.
+        if taken.kept.is_empty() {
+            return false;
+        }
+        let denying = self.denying_roles();
+        let mut lost = false;
+        taken.kept.retain(|(who, role), takers| {
+            let kept = denying.contains(role);
+            if !kept && let Some(member) = self.members.get_mut(who) {
+                lost |= member.roles.remove(role);
+                taken.roles.insert((*who, *role), takers.clone());
+            }
+            kept
+        });
+        lost
     }
 
     /// The overwrites `all` in `other`, each by all whom it is about here.

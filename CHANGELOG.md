@@ -13,6 +13,10 @@ doesn't exist.
 - **An Android link can no longer open a stranger's page inside the app.** One
   with a server's address written in an unusual way could do that. The app now
   never shows a page that comes from the network.
+- **A role taken away during a takeover now really goes.** Where it was kept
+  because a channel still denied it something, the member held on to it, and to
+  all it allows, after that was lifted. It is now taken then, also if the
+  community has since moved on purpose.
 - **Tab no longer throws you out of a long list,** such as its banned people:
   going through it quickly, on a slow device or after scrolling away, the next
   press could land at the other end of the list.

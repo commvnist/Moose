@@ -1103,7 +1103,7 @@ fn whoever_gave_and_took_might() {
 #[test]
 fn whatever_the_lost_side_did_its_end_counts() {
     let (mut out, mut back, mut listed, mut twice, mut changed, mut both) = (0, 0, 0, 0, 0, 0);
-    let (mut nested, mut kept) = (0, 0);
+    let (mut nested, mut kept, mut freed) = (0, 0, 0);
     let few = 0..450;
     let seeds = seeds(few.clone());
     let enough = seeds == few;
@@ -1272,6 +1272,9 @@ fn whatever_the_lost_side_did_its_end_counts() {
             .iter()
             .any(|signed| matches!(about(signed).0, PbChange::SetOverwrite(o) if o.deny > 0));
         let (then, end, here) = (&s.at_split.state, &old.log.state, &new.log.state);
+        // Then nothing here denies anything any more.
+        let mut after = new.log.clone();
+        after.by(&owner, s.overwrites(Permissions::NONE));
         if quiet {
             let mut passed = passed.iter().map(about);
             // Who was out before the split stays so, and whom they let in.
@@ -1384,10 +1387,16 @@ fn whatever_the_lost_side_did_its_end_counts() {
                 let mut all = c.channels[&s.channel].overwrites.values();
                 all.any(|o| !o.deny.is_empty())
             };
-            let denies = denies(end) || denies(then);
+            let (denies_here, denies) = (denies(here), denies(end) || denies(then));
+            let later = member(&after.state).expect("in before that");
             for role in &was.roles {
                 let (there, now) = (there.roles.contains(role), now.roles.contains(role));
-                let kept = now && denies && *role == s.regular;
+                let kept = now && denies_here && *role == s.regular;
+                if kept && !there {
+                    // Kept for that alone, so gone with it.
+                    assert!(!later.roles.contains(role), "{seed}: {i}");
+                    freed += 1;
+                }
                 // What comes back with a role that denied is without it here once
                 // that no longer does.
                 let went = !now && *role == s.regular && (denied || denies);
@@ -1427,8 +1436,9 @@ fn whatever_the_lost_side_did_its_end_counts() {
                 && changed > 100
                 && both > 10
                 && nested > 5
-                && kept > 10,
-        "{out} {back} {listed} {twice} {changed} {both} {nested} {kept}"
+                && kept > 10
+                && freed > 1,
+        "{out} {back} {listed} {twice} {changed} {both} {nested} {kept} {freed}"
     );
 }
 
@@ -2611,4 +2621,255 @@ fn a_log_without_a_takeover_replays_as_it_did() {
     let digest: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let then = "fff869104d50ace9c013c3bc08cf1ff3ec2b372ff799bbe2a434c47ccedccb67";
     assert_eq!(digest, then);
+}
+
+/// Where the deny is that makes a role be kept.
+#[derive(Clone, Copy)]
+enum Denied {
+    Channel,
+    Category,
+}
+
+/// A lost side takes the regulars' role from a member while it denies
+/// something at `denied`, and is carried, so the member keeps it. With the
+/// category, which the channel is in but takes nothing from.
+fn role_kept(denied: Denied) -> (Scene, Log, Id) {
+    let mut s = scene();
+    let owner = &s.people[0].clone();
+    let place = s.at_split.by(owner, category("Quiet")).sequence;
+    let move_in = PbChange::EditChannel(pb::EditChannel {
+        channel: s.channel,
+        category: Some(place),
+        synced_with_category: Some(false),
+        ..Default::default()
+    });
+    s.at_split.by(owner, move_in);
+    let target = match denied {
+        Denied::Channel => pb::set_overwrite::Target::Channel(s.channel),
+        Denied::Category => pb::set_overwrite::Target::Category(place),
+    };
+    let subject = Subject::Role(s.regular);
+    let deny = overwrite(
+        target,
+        subject,
+        Permissions::NONE,
+        Permissions::SEND_MESSAGES,
+    );
+    s.at_split.by(owner, deny);
+    let dave = s.people[4].clone();
+    let lost = s.side(vec![(0, set_roles(&dave, &[]))]);
+    let mut new = s.taken_over();
+    new.by(owner, carries(&lost));
+    assert!(new.state.members[&dave.id()].roles.contains(&s.regular));
+    (s, new, place)
+}
+
+fn delete_category(category: Id) -> PbChange {
+    PbChange::DeleteCategory(pb::DeleteCategory { category })
+}
+
+#[test]
+fn a_role_kept_for_what_it_denies_is_taken_once_it_denies_nothing() {
+    for case in ["overwrite", "channel", "category"] {
+        let denied = match case {
+            "category" => Denied::Category,
+            _ => Denied::Channel,
+        };
+        let (s, mut new, place) = role_kept(denied);
+        let owner = &s.people[0];
+        let change = match case {
+            "overwrite" => s.overwrites(Permissions::NONE),
+            "channel" => PbChange::DeleteChannel(pb::DeleteChannel { channel: s.channel }),
+            _ => delete_category(place),
+        };
+        let applied = new.by(owner, change);
+        let dave = &new.state.members[&s.people[4].id()];
+        assert!(dave.roles.is_empty(), "{case}");
+        assert_eq!(new.state.rights, applied.sequence, "{case}");
+        assert_eq!(applied.effect, Effect::AccessChanged, "{case}");
+    }
+}
+
+/// A synced channel's own deny counts again once it no longer follows its
+/// category, and a category's deny goes on in the channels that took it once the category is
+/// gone.
+#[test]
+fn a_role_stays_while_anything_still_denies_it() {
+    let (s, mut new, place) = role_kept(Denied::Category);
+    let owner = &s.people[0];
+    let dave = s.people[4].id();
+    // The channel's own deny stays as it follows a category without one.
+    let (own, mut channels, _) = role_kept(Denied::Channel);
+    let follows = PbChange::EditChannel(pb::EditChannel {
+        channel: own.channel,
+        synced_with_category: Some(true),
+        ..Default::default()
+    });
+    channels.by(&own.people[0], follows);
+    assert!(channels.state.members[&dave].roles.contains(&own.regular));
+    let synced = PbChange::EditChannel(pb::EditChannel {
+        channel: s.channel,
+        synced_with_category: Some(true),
+        ..Default::default()
+    });
+    new.by(owner, synced);
+    new.by(owner, delete_category(place));
+    assert!(new.state.members[&dave].roles.contains(&s.regular));
+    let other = new.by(owner, channel("other", 0)).sequence;
+    let target = pb::set_overwrite::Target::Channel(other);
+    let deny = Permissions::SEND_MESSAGES;
+    let subject = Subject::Role(s.regular);
+    new.by(owner, overwrite(target, subject, Permissions::NONE, deny));
+    new.by(owner, s.overwrites(Permissions::NONE));
+    assert!(new.state.members[&dave].roles.contains(&s.regular));
+    new.by(
+        owner,
+        overwrite(target, subject, Permissions::NONE, Permissions::NONE),
+    );
+    assert!(new.state.members[&dave].roles.is_empty());
+}
+
+#[test]
+fn a_later_part_gives_back_a_role_taken_after_it_was_kept() {
+    let mut s = scene();
+    let owner = &s.people[0].clone();
+    let dave = s.people[4].clone();
+    s.at_split
+        .by(owner, s.overwrites(Permissions::SEND_MESSAGES));
+    let lost = s.side(vec![
+        (0, set_roles(&dave, &[])),
+        (0, set_roles(&dave, &[s.regular])),
+    ]);
+    let mut new = s.taken_over();
+    new.by(owner, carries(&lost[..1]));
+    new.by(owner, s.overwrites(Permissions::NONE));
+    assert!(new.state.members[&dave.id()].roles.is_empty());
+    new.by(owner, carries(&lost[1..]));
+    assert!(new.state.members[&dave.id()].roles.contains(&s.regular));
+}
+
+/// The role may have opened channels that the entry which takes it doesn't
+/// name.
+#[test]
+fn a_tracker_follows_a_role_taken_once_it_denies_nothing() {
+    let mut s = scene();
+    let owner = &s.people[0].clone();
+    let dave = s.people[4].clone();
+    let closed = s.at_split.by(owner, channel("regulars", 0)).sequence;
+    let target = pb::set_overwrite::Target::Channel(closed);
+    let (none, view) = (Permissions::NONE, Permissions::VIEW_CHANNEL);
+    let everyone = Subject::Role(EVERYONE);
+    s.at_split
+        .by(owner, overwrite(target, everyone, none, view));
+    let regulars = Subject::Role(s.regular);
+    s.at_split
+        .by(owner, overwrite(target, regulars, view, none));
+    s.at_split
+        .by(owner, s.overwrites(Permissions::SEND_MESSAGES));
+    let lost = s.side(vec![(0, set_roles(&dave, &[]))]);
+    let mut new = s.taken_over();
+    new.by(owner, carries(&lost));
+    new.by(owner, s.overwrites(Permissions::NONE));
+    let (mut state, founded) = Community::found(&new.entries[0]).unwrap();
+    let mut tracker = crate::encryption::ReaderTracker::default();
+    tracker.observe(&state, &founded.effect, &|_| None);
+    for entry in &new.entries[1..] {
+        let applied = state.apply(entry).unwrap();
+        tracker.observe(&state, &applied.effect, &|_| None);
+    }
+    let mut fresh = crate::encryption::ReaderTracker::default();
+    fresh.observe(&state, &Effect::AccessChanged, &|_| None);
+    assert!(
+        !state
+            .channel_permissions(&dave.id(), closed, 0)
+            .contains(view)
+    );
+    assert_eq!(tracker.readers, fresh.readers);
+}
+
+#[test]
+fn a_kept_role_is_taken_after_planned_moves_and_failovers_too() {
+    let (s, mut new, _) = role_kept(Denied::Channel);
+    let owner = &s.people[0];
+    let dave = s.people[4].id();
+    new.by(owner, community_copies(&["d.example"], &[]));
+    let plan = PbChange::HubMove(pb::HubMove {
+        space: 9,
+        to_domain: "d.example".into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: new.state.head_sequence,
+        reachability: vec![],
+    });
+    new.by(owner, plan);
+    assert!(new.state.left_to_carry(&new.entries).is_empty());
+    assert!(new.state.given_before(&new.entries).is_empty());
+    let mut moved = new.clone();
+    moved.by(owner, s.overwrites(Permissions::NONE));
+    assert!(moved.state.members[&dave].roles.is_empty());
+    // A failover after the move, whose lost side is carried as any.
+    new.by(owner, community_copies(&["e.example"], &[]));
+    let mut old = new.clone();
+    old.by(owner, kick(&s.people[5]));
+    let lost = after_fork(&old, &new);
+    taken_over_by(&mut new, owner, "d.example", "e.example", 10);
+    new.by(owner, carries(&lost));
+    assert!(!new.state.is_member(&s.people[5].id()));
+    assert!(new.state.members[&dave].roles.contains(&s.regular));
+    new.by(owner, s.overwrites(Permissions::NONE));
+    assert!(new.state.members[&dave].roles.is_empty());
+}
+
+/// Follows `change` by `by` in the log and in `shadow`.
+fn shadowed(log: &mut Log, shadow: &mut Shadow, by: &Person, change: PbChange) {
+    let before = log.state.clone();
+    let signed = log.next(&by.key, change);
+    let effect = log.state.apply(&signed).unwrap().effect;
+    log.entries.push(signed.clone());
+    let (entry, _) = open_entry(&signed).unwrap();
+    shadow.follow(Some(&before), &log.state, &entry, &effect);
+}
+
+/// Who `shadow` says sees the channel that they were let into against the
+/// rules.
+fn called_let_in(s: &Scene, log: &Log, shadow: &Shadow) -> Vec<PublicKey> {
+    let mut all = shadow.let_in(&log.state, &BTreeMap::new());
+    let let_in = all.remove(&s.channel).unwrap_or_default();
+    let_in.people.into_iter().collect()
+}
+
+#[test]
+fn a_shadow_takes_a_kept_role_as_the_log_does() {
+    let (s, mut new, _) = role_kept(Denied::Channel);
+    let owner = &s.people[0];
+    let mut shadow = Shadow::of(&new.state);
+    shadowed(
+        &mut new,
+        &mut shadow,
+        owner,
+        s.overwrites(Permissions::NONE),
+    );
+    assert!(new.state.members[&s.people[4].id()].roles.is_empty());
+    let deny = s.overwrites(Permissions::VIEW_CHANNEL);
+    shadowed(&mut new, &mut shadow, owner, deny);
+    assert_eq!(called_let_in(&s, &new, &shadow), []);
+}
+
+/// Where the deny went against the rules, a server that keeps them has it
+/// still, and the role with it.
+#[test]
+fn a_shadow_keeps_a_role_whose_deny_went_against_the_rules() {
+    let mut s = scene();
+    let owner = &s.people[0].clone();
+    let (moderator, dave) = (s.people[1].clone(), s.people[4].clone());
+    let closed = s.overwrites(Permissions::VIEW_CHANNEL);
+    s.at_split.by(owner, closed);
+    let lost = s.side(vec![(0, set_roles(&dave, &[]))]);
+    let mut new = s.taken_over();
+    new.by(owner, carries(&lost));
+    new.by(owner, timeout(&moderator, FAR));
+    let mut shadow = Shadow::of(&new.state);
+    let opens = s.overwrites(Permissions::NONE);
+    shadowed(&mut new, &mut shadow, &moderator, opens);
+    assert!(new.state.members[&dave.id()].roles.is_empty());
+    assert!(called_let_in(&s, &new, &shadow).contains(&dave.id()));
 }
