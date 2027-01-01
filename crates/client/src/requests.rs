@@ -14,14 +14,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::community::Id;
 use moose_proto::Message as _;
-use moose_proto::v1::{
-    self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
-};
+use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
 use crate::{
     Engine, Event, LOOKED_AT_WAIT_MS, MAX_WHOLE_FRAME_BYTES, PARTS_REFUSED_MAX_WAIT_MS, Pending,
     RATE_LIMITED_MAX_WAIT_MS, RATE_LIMITED_WAIT_MS, READING, READS_ONE_IN, REQUEST_BURST,
-    REQUESTS_PER_SECOND, goes_by_relay, kept_for,
+    REQUESTS_PER_SECOND,
 };
 use host::{RequestsHost, RequestsView};
 use unanswered::{Asked, Unanswered};
@@ -125,7 +123,7 @@ impl Default for Requests {
 impl Requests {
     /// Adds to the rate allowance what the time gone by allows, once before
     /// the requests that are due are taken ([`Requests::take_next`]).
-    fn refill(&mut self, now_ms: u64) {
+    pub(crate) fn refill(&mut self, now_ms: u64) {
         let elapsed = now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = now_ms;
@@ -185,6 +183,10 @@ impl Requests {
     /// Queues a request to go no earlier than `at` (ms), asked as it is.
     pub(crate) fn queue_at(&mut self, at: u64, pending: Pending, request: Request) {
         self.queue.push_back((at, pending, request));
+    }
+
+    pub(crate) fn reads_only(&self) -> bool {
+        self.reads_only
     }
 
     pub(crate) fn set_reads_only(&mut self, reads_only: bool) {
@@ -271,7 +273,7 @@ impl Requests {
     /// Takes the queued request that goes now ([`Requests::next_request`]),
     /// if the rate allows one and one is due by `now_ms`. `wants_reads` says
     /// of which channels the reads come before the others'.
-    fn take_next(
+    pub(crate) fn take_next(
         &mut self,
         now_ms: u64,
         wants_reads: impl Fn(Id) -> bool,
@@ -287,50 +289,6 @@ impl Requests {
             _ => self.since_read.saturating_add(1),
         };
         Some((pending, request))
-    }
-
-    /// Sends queued requests as the rate allows ([`Engine::next_request`]).
-    fn pump(&mut self, host: &mut RequestsHost<'_>) {
-        host.statuses_due(self);
-        host.sealing_tick(self);
-        host.start_uploads(self);
-        debug_assert_eq!(self.reads_only, host.is_reading());
-        self.refill(host.now_ms());
-        while let Some((pending, request)) =
-            self.take_next(host.now_ms(), |channel| wants_reads(&host.view(), channel))
-        {
-            host.keep(kept_for(&request));
-            if host.relaying() {
-                if goes_by_relay(&request) {
-                    host.send_relayed(self, pending, request, 0);
-                } else {
-                    let refused = pb::Error {
-                        code: ErrorCode::Malformed.into(),
-                        message: crate::NOT_BY_RELAY.into(),
-                        ..Default::default()
-                    };
-                    // Nothing came that could be wrong.
-                    let _ = host.failed(self, pending, refused);
-                }
-                continue;
-            }
-            if let (true, Request::SubmitCommit(commit)) = (in_parts(&request), &request) {
-                let bytes = commit.encode_to_vec();
-                host.send_part(self, Box::new((pending, request)), bytes, 0);
-                continue;
-            }
-            let id = self.next_id;
-            self.next_id += 1;
-            if !host.route_sealed(self, id, &request) {
-                let frame = pb::ClientFrame {
-                    request_id: id,
-                    space: host.space(),
-                    request: Some(request.clone()),
-                };
-                host.push_frame(frame.encode_to_vec());
-            }
-            self.requests.insert(id, (pending, request));
-        }
     }
 
     /// When the next queued request may go, or the rate allows one (ms).
@@ -350,24 +308,10 @@ impl Requests {
     }
 }
 
-/// Whether the reads of `channel`'s messages come before others': the person
-/// looks at it, or an edit waits for them.
-fn wants_reads(view: &RequestsView<'_>, channel: Id) -> bool {
-    view.open_channel() == Some(channel)
-        || (view
-            .channels()
-            .get(&channel)
-            .is_some_and(|ch| ch.asking_deletions)
-            && matches!(
-                view.queues().get(&channel).and_then(|q| q.front()),
-                Some(crate::Outgoing::Text(t)) if t.edits().is_some()
-            ))
-}
-
 /// Whether a request is too large for one frame and goes in parts:
 /// a commit whose frame, with a little for the framing around it,
 /// would pass the whole-frame limit.
-fn in_parts(request: &Request) -> bool {
+pub(crate) fn in_parts(request: &Request) -> bool {
     matches!(request, Request::SubmitCommit(c)
         if c.encoded_len() + 64 > MAX_WHOLE_FRAME_BYTES)
 }
@@ -387,11 +331,6 @@ impl Engine {
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     pub(crate) fn request(&mut self, pending: Pending, request: Request) {
         self.out.ask(pending, request);
-    }
-
-    /// Sends queued requests as the rate allows ([`Engine::next_request`]).
-    pub(crate) fn pump(&mut self) {
-        self.with_requests(|requests, host| requests.pump(host));
     }
 
     /// When the next request waits for the rate allowance (ms), if any.

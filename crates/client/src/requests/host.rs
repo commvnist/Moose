@@ -5,7 +5,7 @@ use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::Requests;
-use crate::{Channel, ClientError, Engine, Event, Keep, Outgoing, Pending, Readers, Request, Slot};
+use crate::{Engine, Event, Keep, Outgoing, Readers, Slot};
 
 /// Engine's synchronous inputs and effects for the requests state: request
 /// ids and what awaits an answer, the rate and retries, and the changes
@@ -41,16 +41,8 @@ impl<'a> RequestsHost<'a> {
         self.0.signed_in()
     }
 
-    pub(super) fn relaying(&self) -> bool {
-        self.0.relaying()
-    }
-
     pub(super) fn is_reading(&self) -> bool {
         self.0.is_reading()
-    }
-
-    pub(super) fn space(&self) -> u64 {
-        self.0.space()
     }
 
     pub(super) fn event(&mut self, event: Event) {
@@ -63,10 +55,6 @@ impl<'a> RequestsHost<'a> {
 
     pub(super) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
         self.0.fail(channel, message);
-    }
-
-    pub(super) fn push_frame(&mut self, frame: Vec<u8>) {
-        self.0.out.frame(frame);
     }
 
     pub(super) fn fetch_entries(&mut self, state: &mut Requests) {
@@ -88,56 +76,6 @@ impl<'a> RequestsHost<'a> {
 
     pub(super) fn submit_next(&mut self, state: &mut Requests) {
         self.with_state(state, |engine| engine.submit_next());
-    }
-
-    pub(super) fn statuses_due(&mut self, state: &mut Requests) {
-        self.with_state(state, |engine| engine.statuses_due());
-    }
-
-    pub(super) fn sealing_tick(&mut self, state: &mut Requests) {
-        self.with_state(state, |engine| engine.sealing_tick());
-    }
-
-    pub(super) fn start_uploads(&mut self, state: &mut Requests) {
-        self.with_state(state, |engine| engine.start_uploads());
-    }
-
-    pub(super) fn send_relayed(
-        &mut self,
-        state: &mut Requests,
-        pending: Pending,
-        request: Request,
-        tries: u8,
-    ) {
-        self.with_state(state, |engine| engine.send_relayed(pending, request, tries));
-    }
-
-    pub(super) fn send_part(
-        &mut self,
-        state: &mut Requests,
-        whole: Box<(Pending, Request)>,
-        bytes: Vec<u8>,
-        index: usize,
-    ) {
-        self.with_state(state, |engine| engine.send_part(whole, bytes, index));
-    }
-
-    pub(super) fn route_sealed(
-        &mut self,
-        state: &mut Requests,
-        id: u64,
-        request: &Request,
-    ) -> bool {
-        self.with_state(state, |engine| engine.route_sealed(id, request))
-    }
-
-    pub(super) fn failed(
-        &mut self,
-        state: &mut Requests,
-        pending: Pending,
-        e: pb::Error,
-    ) -> Result<(), ClientError> {
-        self.with_state(state, |engine| engine.failed(pending, e))
     }
 }
 
@@ -192,10 +130,6 @@ impl<'a> RequestsView<'a> {
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
         &self.0.groups.slots
-    }
-
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.messages.channels
     }
 
     pub(super) fn open_channel(&self) -> Option<Id> {

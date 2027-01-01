@@ -8,6 +8,7 @@ mod commits;
 mod frames;
 mod joining;
 mod log;
+mod pump;
 mod reading;
 mod restore;
 mod sending;
