@@ -1,7 +1,8 @@
 //! Reading what the server keeps: history, deletions and pins, and opening
 //! what comes back.
 
-use crate::messages::{deletions::ask_deletions_after, pages};
+use crate::messages::deletions::ask_deletions_after;
+use crate::messages::pages::{self, ReadBack};
 use crate::*;
 
 impl Engine {
@@ -60,30 +61,15 @@ impl Engine {
         before: u64,
         messages: Vec<pb::StoredMessage>,
     ) {
-        let ids: Vec<u64> = messages.iter().map(|m| m.id).collect();
-        let seen = self.messages.channels.get(&channel).map(|ch| &ch.seen);
-        let had = ids
-            .iter()
-            .copied()
-            .filter(|id| seen.is_some_and(|seen| seen.contains(id)))
-            .collect();
-        // Not the same page again and again, whatever the server says.
-        let next = match ids.iter().min() {
-            Some(&oldest)
-                if ids.len() >= BACK_PAGE as usize && (before == 0 || oldest < before) =>
-            {
-                oldest
-            }
-            _ => 0,
-        };
+        let page = self.messages.thread_page(channel, before, &messages);
         self.history(channel, messages);
         self.out.tell(Event::ThreadRead {
             channel,
             root,
             before,
-            next: Some(next),
-            ids,
-            had,
+            next: Some(page.next),
+            ids: page.ids,
+            had: page.had,
         });
     }
 
@@ -100,32 +86,15 @@ impl Engine {
     }
 
     pub(crate) fn posts_page(&mut self, channel: Id, before: u64, page: pb::Messages) {
-        let posts = page
-            .messages
-            .iter()
-            .map(|m| PostRead {
-                id: m.id,
-                at: m.server_time.max(m.last_reply_at),
-                replies: m.replies,
-                last_reply_at: m.last_reply_at,
-                last_reply: m.last_reply,
-            })
-            .collect();
-        let oldest = page.messages.iter().map(|m| m.id).min();
+        let read = pages::posts_page(before, &page);
         self.take_history(channel, page.messages);
-        // Not the same page again and again, whatever the server says.
-        let next = if before == 0 || page.next < before {
-            page.next
-        } else {
-            0
-        };
         self.out.tell(Event::PostsRead {
             channel,
             before,
-            next: Some(next),
-            posts,
+            next: Some(read.next),
+            posts: read.posts,
         });
-        if let Some(oldest) = oldest {
+        if let Some(oldest) = read.oldest {
             self.messages
                 .ask_older_deletions(channel, oldest, &mut self.out);
         }
@@ -274,13 +243,9 @@ impl Engine {
         pages::ask_back(&mut self.out, channel, 0, HISTORY_PAGE, Back::default());
     }
 
-    /// Reads a page of `channel` on the way back from its newest message:
-    /// messages that show nothing (keys told, keyrings asked for) are
-    /// stored among the others and must not stand for them. A server from
-    /// 0.10 on leaves them out; past those of an older one, or deletions,
-    /// it reads on, and notes where nothing shows, to go past that at once
-    /// from then on.
-    pub(crate) fn read_back(&mut self, channel: Id, page: pb::Messages, mut back: Back) {
+    /// Reads a page of `channel` on the way back from its newest message,
+    /// and on past those that show nothing ([`pages::back_page`]).
+    pub(crate) fn read_back(&mut self, channel: Id, page: pb::Messages, back: Back) {
         let pb::Messages {
             messages,
             control_apart,
@@ -294,62 +259,14 @@ impl Engine {
             self.history(channel, messages);
             return;
         }
-        // Only of these is it sure that they show nothing, whatever this
-        // device knows by now.
-        let empty = messages.iter().all(|m| m.control || m.deletion);
-        if control_apart && back.pages == 0 {
-            pages::ask_control_rows(&mut self.out, channel);
-        }
-        let limit = if back.pages == 0 {
-            HISTORY_PAGE
-        } else {
-            BACK_PAGE
-        };
-        let full = messages.len() >= limit as usize;
-        let ids: Vec<u64> = messages.iter().map(|m| m.id).collect();
-        let (oldest, newest) = (ids.iter().min().copied(), ids.iter().max().copied());
-        back.newest = back.newest.max(newest);
+        let page = pages::back_page(&mut self.out, channel, &messages, control_apart, back);
         let shown = self.take_history(channel, messages).shown;
-        back.shown += shown;
-        back.pages += 1;
-        if let (Some(newest), Some(oldest)) = (newest, oldest) {
-            back.empty = match back.empty {
-                _ if shown > 0 || !empty => None,
-                None => Some((newest.saturating_add(1), oldest)),
-                Some((before, _)) => Some((before, oldest)),
-            };
-        }
-        let mut next = oldest;
-        let known = self.messages.channels.entry(channel).or_default().empty;
-        if let (Some(before), Some((top, end))) = (&mut next, known)
-            && (end.saturating_add(1)..=top).contains(before)
+        match self
+            .messages
+            .back_page_read(channel, page, shown, &mut self.out)
         {
-            back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
-            *before = end;
-        }
-        if let Some((before, oldest)) = back.empty
-            && known.is_none_or(|(b, o)| before.saturating_sub(oldest) > b.saturating_sub(o))
-        {
-            self.messages.channels.entry(channel).or_default().empty = back.empty;
-            self.keep(Keep::Soon);
-        }
-        let short = back.shown < HISTORY_PAGE as usize && back.pages < BACK_PAGES;
-        match next {
-            Some(before) if full && short => {
-                pages::ask_back(&mut self.out, channel, before, BACK_PAGE, back);
-            }
-            _ => {
-                self.messages
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .newest_read = true;
-                self.out.tell(Event::HistoryRead {
-                    channel,
-                    newest: back.newest,
-                });
-                self.newest_was_read(channel, false, !full);
-            }
+            ReadBack::Further => {}
+            ReadBack::Newest { whole } => self.newest_was_read(channel, false, whole),
         }
     }
 
@@ -366,14 +283,7 @@ impl Engine {
         let newest = messages.iter().map(|m| m.id).max();
         let written = messages.iter().map(written_at).max();
         let read = self.read_page(channel, messages);
-        // What this device reads from here on, it hears the deletion of.
-        let ch = self.messages.channels.entry(channel).or_default();
-        ch.written_at = ch.written_at.max(written.unwrap_or(0));
-        if ch.heard_deletions.is_none() {
-            ch.heard_deletions = Some(newest.unwrap_or(0));
-            ch.deletions_from = newest.unwrap_or(0);
-            ch.deletions_caught_up = true;
-        }
+        self.messages.page_taken(channel, newest, written);
         read
     }
 

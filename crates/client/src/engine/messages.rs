@@ -13,7 +13,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::messages::moderation::{self, Filing};
 use crate::messages::own_changes::{self, Compared, Late};
-use crate::messages::{Around, Messages, pins};
+use crate::messages::{Around, Messages, pages};
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::*;
@@ -382,33 +382,10 @@ impl Engine {
             ) => self.deletions(channel, m.messages, after, stuck, from),
             (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
                 // A full page with none that counts: read further back.
-                let full = m.messages.len() >= PIN_PAGE as usize;
-                let oldest = m.messages.iter().map(|m| m.id).min();
+                let asked = pages::pin_page(&m.messages);
                 let read = self.history(channel, m.messages);
-                let (counted, unopened) = (read.pins_counted, read.unopened);
-                if counted || unopened {
-                    // Shown, or older than the list shown; or a list this
-                    // device can't open yet, read again once a keyring
-                    // opens it.
-                } else if full
-                    && page < PIN_PAGES
-                    && let Some(before) = oldest
-                {
-                    pins::ask_pins(&mut self.out, channel, before, page + 1);
-                } else {
-                    // Read back as far as lists are read, and none counts:
-                    // the channel pins nothing yet.
-                    let ch = self.messages.channels.entry(channel).or_default();
-                    if ch.pins.is_none() {
-                        ch.pins = Some((0, Vec::new()));
-                        self.out.tell(Event::Pins {
-                            channel,
-                            pins: Vec::new(),
-                            by: None,
-                            id: 0,
-                        });
-                    }
-                }
+                self.messages
+                    .pin_page_read(channel, page, asked, &read, &mut self.out);
             }
             _ => return Err(ClientError::Malformed),
         }
