@@ -318,10 +318,7 @@ impl Engine {
                 .extend(lost.iter().skip(from).cloned());
         }
         // A group that went on on the losing side can't follow the winner's.
-        for slot in next.groups.headed_past(base as u64) {
-            next.groups.doubt_keys(slot);
-            let _ = next.let_go(slot);
-        }
+        next.let_go_of_groups_past(base as u64);
         // The texts the losing copy took after the split are gone with it;
         // their files too, so they go again as text alone.
         next.set_fetching_entries(false);

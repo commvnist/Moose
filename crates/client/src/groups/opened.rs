@@ -16,9 +16,6 @@ use moose_core::community::{Community, EVERYONE, Effect, Id, Joined, LetIn, Open
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed};
 
-#[cfg(test)]
-use crate::{Engine, Outgoing};
-
 use super::{Around, Groups};
 
 /// Whether entries are judged so at all. Off, nothing is judged or kept, and
@@ -383,6 +380,7 @@ impl Groups {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::{Engine, Outgoing};
     use moose_core::community::sign_card;
     use moose_core::keys::SigningKey;
     use moose_core::permissions::Permissions;
@@ -433,7 +431,7 @@ pub(crate) mod tests {
         r.write(&by, given, None);
         r.write(&by, sight(r.channel, Subject::Role(EVERYONE), false), None);
         let head = r.log().head_sequence;
-        r.e.groups.openings.start(head);
+        r.e.groups_mut().openings.start(head);
         // Nothing waits for word of the moderators.
         r.e.stored_attestations(pb::Attestations::default());
         (r, by, mallory)
@@ -909,7 +907,7 @@ pub(crate) mod tests {
             if kicked_first {
                 r.write(&by, kicks(&mallory), None);
                 assert_eq!(r.e.opening(channel), None);
-                assert!(r.e.groups.openings.shadow.is_some());
+                assert!(r.e.groups().openings.shadow.is_some());
             }
             r.write(&by, view(seen), None);
             if kicked_first {
@@ -1015,10 +1013,10 @@ pub(crate) mod tests {
         assert!(r.e.opening(channel).is_some());
         // What an app that held it kept is left out as well.
         let kept = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
-        *r.e.groups.openings = Openings::restored_as(false, &kept);
+        *r.e.groups_mut().openings = Openings::restored_as(false, &kept);
         assert_eq!(r.e.opening(channel), None);
         let head = r.log().head_sequence;
-        r.e.groups.openings.start(head);
+        r.e.groups_mut().openings.start(head);
         r.write(
             &mallory,
             sight(channel, Subject::Role(EVERYONE), true),
@@ -1037,12 +1035,12 @@ pub(crate) mod tests {
     fn what_was_opened_before_this_app_judged_is_left_alone() {
         let (mut r, _, mallory) = private();
         let (channel, head) = (r.channel, r.log().head_sequence);
-        r.e.groups.openings.judges_from = head + 2;
+        r.e.groups_mut().openings.judges_from = head + 2;
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert_eq!(r.e.opening(channel), None);
         // Nor does knowing the log further move where it began.
-        r.e.groups.openings.start(head + 9);
-        assert_eq!(r.e.groups.openings.judges_from, head + 2);
+        r.e.groups_mut().openings.start(head + 9);
+        assert_eq!(r.e.groups().openings.judges_from, head + 2);
     }
 
     /// [`Read::write`], and the state kept is what judging the whole log
@@ -1059,17 +1057,23 @@ pub(crate) mod tests {
                 state.judges_from = 1;
             }
             let other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-            assert_eq!(other.groups.openings.open, r.e.groups.openings.open);
-            assert_eq!(other.groups.openings.accepted, r.e.groups.openings.accepted);
+            assert_eq!(other.groups().openings.open, r.e.groups().openings.open);
             assert_eq!(
-                other.groups.openings.judges_from,
-                r.e.groups.openings.judges_from
+                other.groups().openings.accepted,
+                r.e.groups().openings.accepted
+            );
+            assert_eq!(
+                other.groups().openings.judges_from,
+                r.e.groups().openings.judges_from
             );
         }
         let mut other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         other.switch_mode(true).unwrap();
-        assert_eq!(other.groups.openings.open, r.e.groups.openings.open);
-        assert_eq!(other.groups.openings.accepted, r.e.groups.openings.accepted);
+        assert_eq!(other.groups().openings.open, r.e.groups().openings.open);
+        assert_eq!(
+            other.groups().openings.accepted,
+            r.e.groups().openings.accepted
+        );
     }
 
     fn admitted<const N: usize>(r: &mut Read) -> [SigningKey; N] {
@@ -1152,7 +1156,7 @@ pub(crate) mod tests {
         );
         says(&mut r, "secret");
         // Which shows it to nobody yet.
-        assert!(r.e.groups.openings.shadow.is_some());
+        assert!(r.e.groups().openings.shadow.is_some());
         assert_eq!(r.e.opening(channel), None);
         gives(&mut r, &by, &nina, vec![guests]);
         step(&mut r, &by, sight(channel, member(&bob), true));
@@ -1249,7 +1253,7 @@ pub(crate) mod tests {
         step(&mut r, &mallory, sight(channel, everyone.clone(), true));
         waits_for(&mut r, &[&mallory, &bob, &eve]);
         step(&mut r, &by, sight(channel, everyone.clone(), false));
-        assert!(r.e.groups.openings.shadow.is_none());
+        assert!(r.e.groups().openings.shadow.is_none());
         gives(&mut r, &by, &bob, vec![staff]);
         agrees(&r);
         assert_eq!(r.e.opening(channel), None);
@@ -1510,7 +1514,7 @@ pub(crate) mod tests {
                 in_category(rooms, Subject::Role(EVERYONE), false),
             );
             step(&mut r, &mallory, in_category(rooms, member(&eve), true));
-            assert!(r.e.groups.openings.open.is_empty());
+            assert!(r.e.groups().openings.open.is_empty());
             if moved {
                 let channel = r.channel;
                 step(&mut r, &by, moves(channel, Some(rooms), true));
@@ -1536,7 +1540,7 @@ pub(crate) mod tests {
             step(&mut r, &by, clear_in_category(rooms, member(&eve)));
             assert!(r.e.let_in(r.channel, &eve.public()));
             step(&mut r, &by, clear(channel, member(&eve)));
-            assert!(r.e.groups.openings.shadow.is_none());
+            assert!(r.e.groups().openings.shadow.is_none());
         }
     }
 
@@ -1599,7 +1603,7 @@ pub(crate) mod tests {
         // One for another that sees as much, as the rules allow.
         gives(&mut r, &mallory, &dana, vec![new]);
         step(&mut r, &by, clear(channel, member(&mallory)));
-        assert!(r.e.groups.openings.shadow.is_none());
+        assert!(r.e.groups().openings.shadow.is_none());
 
         let (mut r, by, mallory) = private();
         let (channel, [dana]) = (r.channel, admitted(&mut r));
@@ -1617,7 +1621,7 @@ pub(crate) mod tests {
         assert_eq!(r.e.opening(channel), None);
         assert!(r.e.let_in(other, &dana.public()));
         gives(&mut r, &by, &dana, vec![]);
-        assert!(r.e.groups.openings.shadow.is_none());
+        assert!(r.e.groups().openings.shadow.is_none());
         gives(&mut r, &mallory, &dana, vec![old]);
         agrees(&r);
         waits_for(&mut r, &[&dana]);
@@ -1681,9 +1685,10 @@ pub(crate) mod tests {
         let keepers = r.log().head_sequence;
         gives(&mut r, &by, &me, vec![keepers]);
         r.write(&by, sight(channel, Subject::Role(EVERYONE), false), None);
-        r.e.groups.openings.start(r.log().head_sequence);
+        let head = r.log().head_sequence;
+        r.e.groups_mut().openings.start(head);
         r.write(&me, sight(channel, member(&me), true), None);
-        assert!(r.e.groups.openings.shadow.is_some());
+        assert!(r.e.groups().openings.shadow.is_some());
         assert_eq!(r.e.opening(channel), None);
         // By the rules, as she sees it now, but not without the first.
         r.write(&me, sight(channel, member(&eve), true), None);

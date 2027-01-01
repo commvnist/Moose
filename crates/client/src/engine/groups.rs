@@ -602,6 +602,46 @@ impl Engine {
     }
 }
 
+// -- For the Host of divergence, and what a losing side leaves --------------
+
+impl Engine {
+    /// [`Groups::group_of`], for the Host of divergence, which is handed the
+    /// whole engine until Phase 3 of the modularization converts that module.
+    /// The same holds for the five below.
+    pub(crate) fn hosts_group(&self, slot: Id) -> Option<&Group> {
+        self.groups.group_of(slot)
+    }
+
+    pub(crate) fn hosts_group_mut(&mut self, slot: Id) -> Option<&mut Group> {
+        self.groups.group_mut(slot)
+    }
+
+    pub(crate) fn hosts_ordered_group(&self, slot: Id) -> Option<&Group> {
+        self.groups.ordered_group(slot)
+    }
+
+    pub(crate) fn hosts_forget_out_at(&mut self, slot: Id) {
+        self.groups.forget_out_at(slot);
+    }
+
+    pub(crate) fn hosts_forget_every_out_at(&mut self) {
+        self.groups.forget_every_out_at();
+    }
+
+    pub(crate) fn hosts_forget_missing_keys(&mut self) {
+        self.groups.forget_all_missing();
+    }
+
+    /// Lets go of every group that stood at a head past `base`, on a side of
+    /// the log that lost: it can't follow the winner's.
+    pub(crate) fn let_go_of_groups_past(&mut self, base: u64) {
+        for slot in self.groups.headed_past(base) {
+            self.groups.doubt_keys(slot);
+            let _ = self.let_go(slot);
+        }
+    }
+}
+
 // -- The server's answers to the requests of groups, and its refusals ------
 
 impl Engine {

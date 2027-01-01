@@ -1762,7 +1762,7 @@ mod tests {
             let rights = r.log().rights;
             end(&mut r, &key, hour, rights);
             assert_eq!(synced(&r), idle, "{what}");
-            let s = &r.e.groups.slots[&busy];
+            let s = &r.e.slots()[&busy];
             assert!(s.busy() && !s.again(), "{what}");
         }
 

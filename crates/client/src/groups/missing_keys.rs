@@ -1062,7 +1062,7 @@ mod tests {
         let request = group.open(&request).unwrap();
         e.set_signed_in(true);
         e.channels_mut().entry(7).or_default().set_ready(true);
-        let ch = e.groups.keys_mut(7);
+        let ch = e.groups_mut().keys_mut(7);
         let late = &mut ch.groups.late_answers;
         late.keep(3, &request, 9);
         assert_eq!(late.next(), None);
@@ -1072,7 +1072,7 @@ mod tests {
         let at = late.next().expect("answered late");
         assert!((1_000..=1_000 + LATE_ANSWER_MS).contains(&at));
         assert_eq!(e.missing_keys_wakeup(), Some(at));
-        let late = &mut e.groups.keys_mut(7).groups.late_answers;
+        let late = &mut e.groups_mut().keys_mut(7).groups.late_answers;
         late.answered(&answer, &other);
         assert_eq!(late.next(), None);
         // Another's answer may come before the server's word on the claim.

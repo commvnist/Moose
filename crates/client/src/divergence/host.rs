@@ -24,7 +24,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn forget_missing_keys(&mut self) {
-        self.0.groups.forget_all_missing();
+        self.0.hosts_forget_missing_keys();
     }
 
     pub(super) fn new(engine: &'a mut Engine) -> Self {
@@ -87,21 +87,21 @@ impl<'a> DivergenceHost<'a> {
     ///
     /// [`Groups::group_of`]: crate::groups::Groups::group_of
     pub(super) fn group_mut(&mut self, slot: Id) -> Option<&mut Group> {
-        self.0.groups.group_mut(slot)
+        self.0.hosts_group_mut(slot)
     }
 
     /// [`Groups::forget_out_at`], for the Host of divergence.
     ///
     /// [`Groups::forget_out_at`]: crate::groups::Groups::forget_out_at
     pub(super) fn forget_out_at(&mut self, slot: Id) {
-        self.0.groups.forget_out_at(slot);
+        self.0.hosts_forget_out_at(slot);
     }
 
     /// [`Groups::forget_every_out_at`], for the Host of divergence.
     ///
     /// [`Groups::forget_every_out_at`]: crate::groups::Groups::forget_every_out_at
     pub(super) fn forget_every_out_at(&mut self) {
-        self.0.groups.forget_every_out_at();
+        self.0.hosts_forget_every_out_at();
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
@@ -394,14 +394,14 @@ impl<'a> DivergenceView<'a> {
     ///
     /// [`Groups::group_of`]: crate::groups::Groups::group_of
     pub(super) fn group_of(&self, slot: Id) -> Option<&Group> {
-        self.0.groups.group_of(slot)
+        self.0.hosts_group(slot)
     }
 
     /// [`Groups::ordered_group`], for the Host of divergence.
     ///
     /// [`Groups::ordered_group`]: crate::groups::Groups::ordered_group
     pub(super) fn ordered_group(&self, slot: Id) -> Option<&Group> {
-        self.0.groups.ordered_group(slot)
+        self.0.hosts_ordered_group(slot)
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {

@@ -1,8 +1,9 @@
 //! This device's place in each channel's group, the keys it lacks, the keys
 //! others told it, and channels opened against the rules.
 //!
-//! The group state is private here: the openings judged from the log, the
-//! keys told to the whole channel, the answers given to keyring requests, and
+//! The group state is private here: each group held and the work on it, the
+//! openings judged from the log, the keys told to the whole channel, the
+//! answers given to keyring requests, the devices that can't be claimed, and
 //! each channel's place in its group, what it lacks and what it waits for.
 //! The logic sees the engine through [`Around`], puts what it asks and tells
 //! into [`crate::out::Out`], and answers what else is to be done: syncing,
@@ -114,17 +115,17 @@ pub(crate) struct Groups {
     /// Channels opened against the rules, and what the person accepted there.
     openings: Box<Openings>,
     /// Keys other members told, until one opens a text.
-    pub(crate) told: told_keys::Told,
+    told: told_keys::Told,
     /// Devices whose key package request found none, or none that can be
     /// used.
     unclaimable: BTreeMap<PublicKey, Unclaimable>,
     /// The keyring requests this device answered lately, by who asked.
-    pub(crate) answered: Answered,
+    answered: Answered,
     /// Each channel's keys kept outside a group, its place in one, and what
     /// it waits for.
-    pub(crate) channels: BTreeMap<Id, ChannelKeys>,
+    channels: BTreeMap<Id, ChannelKeys>,
     /// Each group this device holds or works on, by its named slot.
-    pub(crate) slots: BTreeMap<Id, Slot>,
+    slots: BTreeMap<Id, Slot>,
 }
 
 /// A device that couldn't be added.
@@ -240,6 +241,16 @@ impl ChannelKeys {
 }
 
 impl Groups {
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> &BTreeMap<Id, Slot> {
+        &self.slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
+        &mut self.slots
+    }
+
     #[cfg(test)]
     pub(crate) fn channel(&self, channel: Id) -> &ChannelKeys {
         &self.channels[&channel]

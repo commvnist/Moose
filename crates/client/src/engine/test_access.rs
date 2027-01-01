@@ -194,11 +194,19 @@ impl Engine {
     }
 
     pub(crate) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.groups.slots
+        self.groups.slots()
     }
 
     pub(crate) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
-        &mut self.groups.slots
+        self.groups.slots_mut()
+    }
+
+    pub(crate) fn groups(&self) -> &crate::groups::Groups {
+        &self.groups
+    }
+
+    pub(crate) fn groups_mut(&mut self) -> &mut crate::groups::Groups {
+        &mut self.groups
     }
 
     pub(crate) fn set_hiding_changes(&mut self, hiding: bool) {

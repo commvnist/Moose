@@ -37,8 +37,6 @@ use crate::{BTreeMap, BTreeSet, Id, Keep, Outgoing, pb};
 
 use super::apart::{KeyId, Now, TextKey, Unopened, id_of};
 use super::{Around, Groups};
-#[cfg(test)]
-use crate::Engine;
 
 /// The most keys one message tells; one with more tells none.
 const IN_A_MESSAGE: usize = 64;
@@ -1077,6 +1075,7 @@ impl Groups {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use crate::names::names_keys::{Read as Place, channel};
     use moose_core::keys::SigningKey;
     use moose_core::permissions::Permissions;
@@ -1131,9 +1130,9 @@ mod tests {
                 r.e.keys_said(channel, (id, at), (device, by, 0), &kind);
             }
         }
-        let read = &r.e.groups.told.tells.0[&(by, channel)];
+        let read = &r.e.groups().told.tells.0[&(by, channel)];
         assert_eq!(read.len(), 2 * TELLS);
-        assert_eq!(r.e.groups.told.keys.len(), KEPT_OF_ONE);
+        assert_eq!(r.e.groups().told.keys.len(), KEPT_OF_ONE);
         // Not the same one twice, nor one with more keys than one tells.
         let mut read = Read::default();
         assert!(read.take(by, 1, 7, 0, TELLS) && !read.take(by, 1, 7, 0, TELLS));
@@ -1162,8 +1161,8 @@ mod tests {
             let id = (n as u64, 0);
             r.e.keys_said(channel, id, (device, other, 0), &kind);
         }
-        assert!(!r.e.groups.told.tells.0.contains_key(&(other, channel)));
-        assert!(r.e.groups.told.keys.iter().all(|k| k.from != other));
+        assert!(!r.e.groups().told.tells.0.contains_key(&(other, channel)));
+        assert!(r.e.groups().told.keys.iter().all(|k| k.from != other));
     }
 
     /// One of them was away as the first came, so that it read one more.
@@ -1263,7 +1262,7 @@ mod tests {
         assert!(first.0 == second.0 && first.1 != second.1);
         let keys = [first, second, next];
         let reach =
-            r.e.groups
+            r.e.groups()
                 .reach(&r.e.groups_around(), r.channel, keys.iter())
                 .unwrap();
         assert_eq!(reach[&first], only(&[there]));
@@ -1274,7 +1273,7 @@ mod tests {
         // Nor does anybody get it by asking for it.
         let readers = r.e.current_readers(r.channel).unwrap();
         let now = at(1_000);
-        let telling = &mut r.e.groups.keys_mut(r.channel).groups.telling;
+        let telling = &mut r.e.groups_mut().keys_mut(r.channel).groups.telling;
         telling.tell(
             vec![first, second],
             1_000,
@@ -1305,7 +1304,7 @@ mod tests {
         }
         let key = stands_at(&mut r, 5, &[&there]);
         assert_eq!(
-            r.e.groups
+            r.e.groups()
                 .reach(&r.e.groups_around(), r.channel, [key].iter())
                 .unwrap()[&key],
             Some(Reach::All)
@@ -1328,19 +1327,19 @@ mod tests {
         let is_in = |e: &Engine| now.devices.contains_key(&e.device().device_key());
         assert!(is_in(&there) && is_in(&new));
         stands_at(&mut r, 6, &[&there, &new]);
-        let stays = &r.e.groups.channels[&r.channel].groups.stays;
+        let stays = &r.e.groups().channels[&r.channel].groups.stays;
         assert_eq!(
             stays.under(&id_of(&key)).unwrap().sequence,
             now.head.sequence
         );
         assert_eq!(
-            r.e.groups
+            r.e.groups()
                 .reach(&r.e.groups_around(), r.channel, [key].iter())
                 .unwrap()[&key],
             None
         );
         assert_eq!(
-            r.e.groups.could_read(&r.e.groups_around(), r.channel, 5),
+            r.e.groups().could_read(&r.e.groups_around(), r.channel, 5),
             [].into()
         );
     }
@@ -1370,7 +1369,7 @@ mod tests {
             let kind = pb::content::Kind::KeysWanted(wanted);
             let by = (member(), member(), 5);
             r.e.keys_said(r.channel, (1, clock - ago), by, &kind);
-            let due = r.e.groups.channels[&r.channel].groups.telling.due.keys();
+            let due = r.e.groups().channels[&r.channel].groups.telling.due.keys();
             assert_eq!(due.collect::<Vec<_>>(), [&(epoch, key)]);
         }
     }

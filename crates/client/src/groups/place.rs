@@ -2588,7 +2588,7 @@ pub(crate) mod tests {
         let (mut r, them) = four();
         let slot = r.channel;
         let turn = |e: &Engine, at| {
-            e.groups
+            e.groups()
                 .start_turn(&e.groups_around(), slot, at, e.writes(slot))
         };
         let mut engines = vec![];
@@ -2690,7 +2690,7 @@ pub(crate) mod tests {
         for s in r.e.slots_mut().values_mut() {
             (s.outside, s.alone_with) = Default::default();
         }
-        for ch in r.e.groups.channels.values_mut() {
+        for ch in r.e.groups_mut().channels.values_mut() {
             ch.groups.stays = Default::default();
         }
         r.e.restore_noted(&noted);
