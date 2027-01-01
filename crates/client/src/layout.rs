@@ -275,3 +275,138 @@ impl Seen<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use moose_core::address::Address;
+    use moose_core::community::{Effect, sign_entry};
+    use moose_core::identity::{
+        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    };
+    use moose_core::keys::SigningKey;
+    use moose_proto::v1::community_entry::Change;
+
+    use super::*;
+
+    /// A community of one with two text channels, replayed by a tracker that
+    /// starts at its head, as one that skips a long log does.
+    fn started_part_way(
+        owner: &SigningKey,
+        device: PublicKey,
+        mode: GroupMode,
+    ) -> (Layout, Replay, [Id; 2]) {
+        let certificate = issue_device_certificate(owner, device, "Laptop", 1);
+        let document = sign_document(
+            owner,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![certificate],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let found = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document),
+            ..Default::default()
+        });
+        let mut log = vec![sign_entry(owner, 0, None, 1_000, found)];
+        let (mut community, _) = Community::found(&log[0]).unwrap();
+        for name in ["general", "random"] {
+            let channel = Change::CreateChannel(pb::CreateChannel {
+                kind: pb::ChannelKind::Text.into(),
+                name: name.into(),
+                ..Default::default()
+            });
+            let (next, head) = (community.head_sequence + 1, Some(community.head_hash));
+            log.push(sign_entry(owner, next, head, 1_000, channel));
+            community.apply(log.last().unwrap()).unwrap();
+        }
+        let mut tracker = ReaderTracker::with_history();
+        let changed = tracker.observe(&community, &Effect::AccessChanged, &|_| None);
+        let mut layout = Layout::new(mode);
+        layout.update(&community, &tracker, &changed);
+        let replay = Replay {
+            log,
+            community: Some(community),
+            tracker,
+            log_moved: false,
+        };
+        (layout, replay, [1, 2])
+    }
+
+    fn seen<'a>(
+        layout: &'a Layout,
+        replay: &'a Replay,
+        me: PublicKey,
+        device: PublicKey,
+    ) -> Seen<'a> {
+        Seen {
+            layout,
+            replay,
+            me,
+            device,
+            now: 1_000,
+        }
+    }
+
+    #[test]
+    fn a_channel_is_in_no_shared_group_until_the_groups_have_their_names() {
+        let owner = SigningKey::generate();
+        let (me, device) = (owner.public(), SigningKey::generate().public());
+        let (mut layout, replay, [first, second]) =
+            started_part_way(&owner, device, GroupMode::Shared);
+        let sequence = replay.community.as_ref().unwrap().head_sequence;
+        let here = seen(&layout, &replay, me, device);
+        let slot = here.slot_of(first).expect("a group");
+        assert_eq!(here.slot_channels(slot), [first, second]);
+
+        layout.start(sequence);
+        assert_eq!(layout.pending(), Some(sequence));
+        let here = seen(&layout, &replay, me, device);
+        assert_eq!(here.slot_of(first), None);
+        assert!(here.slot_channels(slot).is_empty());
+        // Who reads and sends doesn't hang on the names.
+        assert_eq!(here.text_channel_ids(), [first, second]);
+        assert!(here.may_send(first) && here.reads_history(first));
+        let other = SigningKey::generate().public();
+        assert!(!seen(&layout, &replay, me, other).can_read(first));
+        assert!(!seen(&layout, &replay, other, device).may_send(first));
+        assert!(layout.snapshot(sequence).is_empty());
+
+        let named = pb::Groups {
+            groups: vec![pb::GroupChannels {
+                group: 99,
+                channels: vec![first, second],
+            }],
+        };
+        assert_eq!(layout.accept(named.clone()), Ok(true));
+        assert_eq!(layout.accept(named), Ok(false));
+        let here = seen(&layout, &replay, me, device);
+        assert_eq!(here.slot_of(second), Some(99));
+        assert_eq!(here.lead(99), first);
+        let saved = layout.snapshot(sequence).into_iter();
+        let saved: BTreeMap<_, _> = saved.map(|g| (g.group, g.channels)).collect();
+        assert_eq!(saved, BTreeMap::from([(99, vec![first, second])]));
+    }
+
+    #[test]
+    fn without_shared_groups_each_channel_is_its_own() {
+        let owner = SigningKey::generate();
+        let (me, device) = (owner.public(), SigningKey::generate().public());
+        let (layout, replay, [first, second]) =
+            started_part_way(&owner, device, GroupMode::PerChannel);
+        let here = seen(&layout, &replay, me, device);
+        assert_eq!(here.slot_of(second), Some(second));
+        assert_eq!(here.slot_channels(second), [second]);
+        assert_eq!(here.lead(second), second);
+        assert_eq!(
+            here.slot_newest(first),
+            replay.tracker.newest(first).unwrap()
+        );
+    }
+}
