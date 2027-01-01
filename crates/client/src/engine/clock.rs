@@ -29,7 +29,10 @@ impl Engine {
             .chain(self.binding_wakeup())
             .chain(self.groups.slots.values().filter_map(|s| s.turn_at))
             .chain(self.groups.slots.values().filter_map(|s| s.outside.look_at))
-            .chain(self.verification_wakeup().map(|at| self.waits_until(at)))
+            .chain(
+                self.verification_wakeup()
+                    .map(|at| self.out.clock.waits_until(at)),
+            )
             .chain(self.sealing_wakeup())
             .min()
             .map(|at| at.saturating_sub(self.out.clock.set_back_ms))
@@ -102,7 +105,7 @@ impl Engine {
 
     pub(crate) fn set_time(&mut self, now_ms: u64) {
         let before = self.out.clock.now_ms;
-        self.out.clock.now_ms = self.waits_until(now_ms).max(before);
+        self.out.clock.now_ms = self.out.clock.waits_until(now_ms).max(before);
         self.out.clock.set_back_ms = self.out.clock.now_ms - now_ms;
         self.out.clock.now = now_ms / 1000;
         self.history.not_after(self.out.clock.now);
@@ -114,10 +117,5 @@ impl Engine {
     /// The clock as last given, Unix ms.
     pub(crate) fn clock_ms(&self) -> u64 {
         self.out.clock.given_ms()
-    }
-
-    /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
-    pub(crate) fn waits_until(&self, at: u64) -> u64 {
-        self.out.clock.waits_until(at)
     }
 }

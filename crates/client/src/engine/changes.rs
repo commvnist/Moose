@@ -66,7 +66,11 @@ impl Engine {
 
     /// Settles what is unanswered, the log being whole.
     pub(crate) fn settle_unanswered(&mut self) {
-        if !self.signed_in() || self.fetching_entries() || self.submitting() || self.is_reading() {
+        if !self.signed_in()
+            || self.fetching_entries()
+            || self.out.requests.submitting()
+            || self.is_reading()
+        {
             return;
         }
         let around = Around {
@@ -83,7 +87,7 @@ impl Engine {
             Some(Settled::Lost(lost)) => lost.tell(&mut self.out),
             Some(Settled::Again(entry, asked)) => {
                 self.submit(entry, String::new());
-                *self.submitted_mut() = Some(asked);
+                *self.out.requests.submitted_mut() = Some(asked);
             }
             None => {}
         }

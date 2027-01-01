@@ -310,10 +310,6 @@ impl Engine {
         self.session.pin_root(root);
     }
 
-    pub(crate) fn head_request(&self) -> pb::GetHead {
-        self.session.head_request()
-    }
-
     /// Whether this server deletes messages by their timer, as it said when
     /// this device signed in.
     pub fn hub_clears(&self) -> bool {
@@ -358,24 +354,12 @@ impl Engine {
         self.session.relaying()
     }
 
-    pub(crate) fn relays_posts(&self) -> bool {
-        self.session.relays_posts()
-    }
-
     pub(crate) fn packages_dated(&self) -> Option<(u64, u64)> {
         self.session.packages_dated()
     }
 
     pub(crate) fn set_member(&mut self, member: bool) {
         self.session.set_member(member);
-    }
-
-    pub(crate) fn set_relays(&mut self, relays: bool) {
-        self.session.set_relays(relays);
-    }
-
-    pub(crate) fn clear_published(&mut self) {
-        self.session.clear_published();
     }
 
     // -- The server's answers -------------------------------------------------
@@ -499,7 +483,7 @@ impl Engine {
                     && !self.member()
                     && !e.moved_domain.is_empty() =>
             {
-                self.set_submitting(false);
+                self.out.requests.set_submitting(false);
                 self.out.tell(Event::JoinMoved {
                     domain: e.moved_domain,
                     space: e.moved_space,
@@ -509,7 +493,7 @@ impl Engine {
                 if matches!(pending, Pending::Publish) {
                     // Nobody can let this device in without them: they go
                     // again once it is in step the next time.
-                    self.clear_published();
+                    self.session.clear_published();
                     self.session.set_packages_dated(None);
                 }
                 self.set_fetching_entries(false);

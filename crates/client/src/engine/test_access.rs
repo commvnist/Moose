@@ -40,6 +40,64 @@ impl Engine {
         self.out.requests.queued_requests()
     }
 
+    pub(crate) fn allocate_request_id(&mut self) -> u64 {
+        self.out.requests.allocate_request_id()
+    }
+
+    pub(crate) fn insert_inflight_request(&mut self, id: u64, pending: Pending, request: Request) {
+        self.out
+            .requests
+            .insert_inflight_request(id, pending, request);
+    }
+
+    pub(crate) fn clear_pending_requests(&mut self) {
+        self.out.requests.clear_pending_requests();
+    }
+
+    pub(crate) fn clear_changes(&mut self) {
+        self.out.requests.clear_changes();
+    }
+
+    pub(crate) fn submitted_mut(&mut self) -> &mut Option<crate::requests::unanswered::Asked> {
+        self.out.requests.submitted_mut()
+    }
+
+    pub(crate) fn clear_submitted(&mut self) {
+        self.out.requests.clear_submitted();
+    }
+
+    pub(crate) fn set_submitting(&mut self, submitting: bool) {
+        self.out.requests.set_submitting(submitting);
+    }
+
+    pub(crate) fn joins_waited(&self) -> usize {
+        self.out.requests.joins_waited()
+    }
+
+    pub(crate) fn set_joins_waited(&mut self, waited: usize) {
+        self.out.requests.set_joins_waited(waited);
+    }
+
+    pub(crate) fn heads_settled(&self) -> bool {
+        self.history.heads_settled()
+    }
+
+    pub(crate) fn head_request(&self) -> pb::GetHead {
+        self.session.head_request()
+    }
+
+    pub(crate) fn set_relays(&mut self, relays: bool) {
+        self.session.set_relays(relays);
+    }
+
+    pub(crate) fn relays_posts(&self) -> bool {
+        self.session.relays_posts()
+    }
+
+    pub(crate) fn hidden_said(&self) -> pb::Hidden {
+        self.presence.statuses.hidden_said()
+    }
+
     pub(crate) fn server_name(&self) -> &str {
         self.session.server_name()
     }

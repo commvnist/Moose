@@ -86,11 +86,6 @@ impl Engine {
         self.presence.statuses.status_of(server_now, member)
     }
 
-    /// What the server is told at sign-in.
-    pub(crate) fn hidden_said(&self) -> pb::Hidden {
-        self.presence.statuses.hidden_said()
-    }
-
     /// Whether this member appears offline; `None` while that isn't known
     /// and still may be.
     pub(crate) fn appears_offline(&self) -> Option<bool> {
@@ -190,11 +185,6 @@ impl Engine {
     /// Whether this connection has heard who is online.
     pub(crate) fn online_known(&self) -> bool {
         self.presence.online_known()
-    }
-
-    /// Built anew, presence is used as it was by `before`.
-    pub(crate) fn presence_goes_on_as(&mut self, before: &Self) {
-        self.presence.goes_on_as(&before.presence);
     }
 
     // -- The server's answers -------------------------------------------------

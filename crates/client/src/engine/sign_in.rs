@@ -179,7 +179,7 @@ impl Engine {
         self.set_restoring_replaced(ready.keys_replaced);
         self.session.holds_packages(&mut ready);
         // Sent on the last connection, they may have been stored.
-        self.clear_offered();
+        self.out.requests.clear_offered();
         if ready.shared_groups != self.shared() {
             if self.replay.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
@@ -249,7 +249,7 @@ impl Engine {
                 message: "This conversation was already set up.".into(),
             }),
             Intent::Join { .. } | Intent::Rotate { .. } => {
-                self.request(Pending::Head, Request::GetHead(self.head_request()));
+                self.request(Pending::Head, Request::GetHead(self.session.head_request()));
             }
             Intent::SignIn => {}
         }

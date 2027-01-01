@@ -309,7 +309,7 @@ impl Engine {
                 let (plain, sealed) = (&opened.profile, &opened.sealed_profile);
                 self.offer_profile(&opened.identity, plain, sealed, &written);
                 if opened.identity != self.identity() {
-                    self.token_key_heard(opened.token_key);
+                    self.outbox.token_key_heard(&mut self.out, opened.token_key);
                     if let Some(slot) = slot {
                         self.heard_beside(slot, opened.identity);
                     }

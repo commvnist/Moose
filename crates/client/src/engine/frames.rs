@@ -10,10 +10,14 @@ impl Engine {
     pub fn disconnected(&mut self) {
         // An upload asked for and not yet answered never will be.
         let mut lost = self.outbox.uploads_dropped();
-        let asked = self.pending_requests().filter_map(|pending| match pending {
-            Pending::Upload { handle, .. } => Some(*handle),
-            _ => None,
-        });
+        let asked = self
+            .out
+            .requests
+            .pending_requests()
+            .filter_map(|pending| match pending {
+                Pending::Upload { handle, .. } => Some(*handle),
+                _ => None,
+            });
         lost.extend(asked);
         for handle in lost {
             self.out.tell(Event::UploadRefused {
@@ -23,14 +27,14 @@ impl Engine {
         }
         self.out.requests.capture_unanswered(self.member());
         self.out.requests.changes_outlast_the_connection();
-        self.renewing_disconnected();
+        self.outbox.renewing_disconnected(&mut self.out);
         Names::binding_disconnected(&mut self.out);
         self.out.requests.clear_request_connection();
         self.session.clear_relay_dates();
         // The next connection takes nothing before it signed in.
         self.out.drop_frames();
         self.session.clear_before_switch();
-        self.clear_submitted();
+        self.out.requests.clear_submitted();
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.session.set_signed_in(false);
@@ -39,11 +43,11 @@ impl Engine {
         self.calls.voice_disconnected();
         self.messages.reports_disconnected();
         self.outbox.sealing_disconnected();
-        self.set_submitting(false);
+        self.out.requests.set_submitting(false);
         self.set_retried(false);
         // Heads are heard again from the next messages.
         self.history.disconnected();
-        self.clear_published();
+        self.session.clear_published();
         self.session.set_packages_dated(None);
         self.presence.disconnected();
         self.calls_disconnected();
@@ -123,7 +127,9 @@ impl Engine {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
                 let dated = self.session.take_relay_date(r.request_id);
-                let Some((pending, request)) = self.take_inflight_request(r.request_id) else {
+                let Some((pending, request)) =
+                    self.out.requests.take_inflight_request(r.request_id)
+                else {
                     return Ok(());
                 };
                 // A part before the last: its Ok sends the next; a refusal
@@ -237,7 +243,7 @@ impl Engine {
         let Some((hub, hub_space)) = self.session.reading().cloned() else {
             return;
         };
-        let id = self.allocate_request_id();
+        let id = self.out.requests.allocate_request_id();
         let clock_ms = self.clock_ms();
         let dated = self.session.dated_relayed_request(id, clock_ms, tries);
         let signed = self.keys.device.sign(
@@ -288,7 +294,9 @@ impl Engine {
                 self.out.frame(part);
             }
         }
-        self.insert_inflight_request(id, pending, request);
+        self.out
+            .requests
+            .insert_inflight_request(id, pending, request);
     }
 
     /// Sends part `index` of a commit sent in parts: the last part is
@@ -303,7 +311,7 @@ impl Engine {
         let last = index + 1 == count;
         let start = index * COMMIT_PART_BYTES;
         let part = bytes[start..(start + COMMIT_PART_BYTES).min(bytes.len())].to_vec();
-        let id = self.allocate_request_id();
+        let id = self.out.requests.allocate_request_id();
         self.out.frame(
             pb::ClientFrame {
                 request_id: id,
@@ -328,7 +336,9 @@ impl Engine {
                 Request::SubmitCommitPart(Default::default()),
             )
         };
-        self.insert_inflight_request(id, pending, request);
+        self.out
+            .requests
+            .insert_inflight_request(id, pending, request);
     }
 
     pub(crate) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
@@ -357,7 +367,7 @@ impl Engine {
                 identity_document: Some(self.keys.document.clone()),
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
-                hidden: self.hidden_said().into(),
+                hidden: self.presence.statuses.hidden_said().into(),
                 // By `keep_open`, which the app calls then.
                 says_got: true,
             }),

@@ -108,8 +108,8 @@ impl Engine {
             }
             _ => None,
         };
-        self.set_submitting(true);
-        self.clear_submitted();
+        self.out.requests.set_submitting(true);
+        self.out.requests.clear_submitted();
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
@@ -122,12 +122,12 @@ impl Engine {
     }
 
     pub(crate) fn submit_next(&mut self) {
-        if self.submitting()
+        if self.out.requests.submitting()
             || self.fetching_entries()
             || self.giving_back()
             || self.log_differs()
             || self.layout.pending().is_some()
-            || self.has_unanswered()
+            || self.out.requests.has_unanswered()
             || (self.is_reading() && !self.changes().is_empty())
         {
             return;
@@ -144,7 +144,7 @@ impl Engine {
             // carried, go on their own. Its retry is over, so the next
             // change gets one of its own.
             self.set_retried(false);
-            self.set_races(0);
+            self.out.requests.set_races(0);
             self.publish_once_listed();
             return self.submit_next();
         }
@@ -181,7 +181,7 @@ impl Engine {
                 self.nickname_again(c)
             };
             let Some(change) = again else {
-                let retried = self.take_retried();
+                let retried = self.out.requests.take_retried();
                 if anew && retried {
                     self.fail(None, self.no_names_key());
                 }
@@ -285,14 +285,14 @@ impl Engine {
         if carrying && (closed || c.clone().apply(&entry).is_err()) {
             // Another member's device carried it meanwhile.
             self.set_retried(false);
-            self.set_races(0);
+            self.out.requests.set_races(0);
             return self.submit_next();
         }
         if renews && !self.names.names_key_stands(c, &entry) {
             return self.submit_next();
         }
         self.submit(entry, String::new());
-        *self.submitted_mut() = Some(Asked {
+        *self.out.requests.submitted_mut() = Some(Asked {
             change: plain,
             made,
             of,
@@ -389,7 +389,7 @@ impl Engine {
             self.keep(Keep::State);
         }
         if !self.member() {
-            self.clear_unanswered();
+            self.out.requests.clear_unanswered();
             self.changes_mut().retain(|asked| asked.made.is_none());
             return self.all_outside_ended();
         }
@@ -723,8 +723,8 @@ impl Engine {
         self.set_member(false);
         self.session.set_removed(true);
         self.restores_no_more();
-        self.clear_changes();
-        self.clear_unanswered();
+        self.out.requests.clear_changes();
+        self.out.requests.clear_unanswered();
         self.all_outside_ended();
         let written = self.outbox.take_all_written();
         for (id, text) in written {

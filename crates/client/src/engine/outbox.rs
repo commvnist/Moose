@@ -97,7 +97,7 @@ impl Engine {
     /// send id, so the server stores it once.
     pub fn sealed_unposted(&mut self, id: u64, now_ms: u64) {
         self.set_time(now_ms);
-        let Some((pending, request)) = self.take_inflight_request(id) else {
+        let Some((pending, request)) = self.out.requests.take_inflight_request(id) else {
             return;
         };
         if !self.taken_back_since(&pending) {
@@ -111,7 +111,11 @@ impl Engine {
     /// nothing: it and every later text go signed in on this connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
         self.set_time(now_ms);
-        let taken = self.take_inflight_request(id).map(|(pending, _)| pending);
+        let taken = self
+            .out
+            .requests
+            .take_inflight_request(id)
+            .map(|(pending, _)| pending);
         match self.outbox.sealed_not_served(taken) {
             NotServed::Nothing => {}
             NotServed::Pump => self.pump(),
@@ -242,12 +246,6 @@ impl Engine {
         outbox.sealed_deletion_refused(&around, channel, code)
     }
 
-    /// A message another member sealed named `key` as its server's token
-    /// key: told once when it differs from the one this device was given.
-    pub(crate) fn token_key_heard(&mut self, key: Option<[u8; 32]>) {
-        self.outbox.token_key_heard(&mut self.out, key);
-    }
-
     /// Routes a request to the sealed outbox if it is one; gives it back
     /// otherwise.
     pub(crate) fn route_sealed(&mut self, id: u64, request: &Request) -> bool {
@@ -289,12 +287,6 @@ impl Engine {
             Renewal::Nothing => {}
             Renewal::Submit => self.submit_next(),
         }
-    }
-
-    /// One not sent, or whose answer was lost, isn't kept for the next
-    /// connection: the server asks again there if none landed.
-    pub(crate) fn renewing_disconnected(&mut self) {
-        self.outbox.renewing_disconnected(&mut self.out);
     }
 
     /// Why this member may not send a text in `channel` now under its slow

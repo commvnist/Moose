@@ -91,7 +91,7 @@ impl Engine {
             && !self.log_differs()
             && self.lost_branch_empty()
             && self.offered_branch_empty()
-            && self.heads_settled()
+            && self.history.heads_settled()
     }
 
     /// Whether this device is in step and has read the newest messages.
@@ -136,7 +136,7 @@ impl Engine {
 
     /// Whether the server still owes an answer to such a request.
     fn asked(&self, such: impl Fn(&Pending) -> bool) -> bool {
-        self.pending_requests().any(such)
+        self.out.requests.pending_requests().any(such)
     }
 
     /// Whether another device in `channel`'s group could answer this one.

@@ -242,7 +242,7 @@ impl Engine {
         engine
             .messages
             .restore_sent(std::mem::take(&mut state.sent));
-        engine.clear_pending_requests();
+        engine.out.requests.clear_pending_requests();
         engine
             .messages
             .restore_deletions_kept(state.deletions_kept && state.deletions_whole);
@@ -288,11 +288,11 @@ impl Engine {
         self.session
             .set_profile_key(before.session.take_profile_key());
         self.keep_app_set_names(before);
-        let relays = before.relays_posts();
-        self.set_relays(relays);
+        let relays = before.session.relays_posts();
+        self.session.set_relays(relays);
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
         self.history.goes_on_as(&before.history);
-        self.presence_goes_on_as(before);
+        self.presence.goes_on_as(&before.presence);
     }
 }

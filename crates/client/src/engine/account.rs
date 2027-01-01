@@ -552,9 +552,9 @@ impl Engine {
             // Of this device, or `renew_certificate` had left it.
             let _ = self.device.set_certificate(certificate.clone());
             // The key packages the server holds show the one before.
-            self.clear_published();
+            self.session.clear_published();
             self.session.set_packages_dated(None);
-            self.clear_offered();
+            self.out.requests.clear_offered();
         }
         // A queued entry carries the newest document, not the one it was
         // queued with.

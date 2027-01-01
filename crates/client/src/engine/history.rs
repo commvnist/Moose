@@ -100,11 +100,6 @@ impl Engine {
         self.goes_on_catching_up(left);
     }
 
-    /// Whether no message names a head this device's log doesn't have yet.
-    pub(crate) fn heads_settled(&self) -> bool {
-        self.history.heads_settled()
-    }
-
     /// Whether sending waits: a refusal of changes other members hold is
     /// being checked, or the server failed and is being tried again.
     /// Queued texts go once it settles.
@@ -356,13 +351,18 @@ impl Engine {
         match (pending, reply) {
             (Pending::Entries, Reply::Entries(e)) => self.entries(e),
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
-                self.set_submitting(false);
+                self.out.requests.set_submitting(false);
                 self.set_retried(false);
-                self.set_joins_waited(0);
-                self.set_races(0);
-                self.clear_offered();
+                self.out.requests.set_joins_waited(0);
+                self.out.requests.set_races(0);
+                self.out.requests.clear_offered();
                 self.news();
-                let plain = self.submitted_mut().take().map(|asked| asked.change);
+                let plain = self
+                    .out
+                    .requests
+                    .submitted_mut()
+                    .take()
+                    .map(|asked| asked.change);
                 self.out.requests.change_landed(&entry);
                 if self.took_over_a_shorter_log(&entry) {
                     return Ok(());
@@ -407,7 +407,7 @@ impl Engine {
                 self.history.attestations_failed(self.out.clock.now_ms);
             }
             Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
-                self.set_submitting(false);
+                self.out.requests.set_submitting(false);
                 self.set_retried(false);
                 self.fail_over_again(&entry);
                 self.out.tell(Event::MoveRefused {
@@ -423,14 +423,14 @@ impl Engine {
                     && !self.member()
                     && !e.moved_domain.is_empty() =>
             {
-                self.set_submitting(false);
+                self.out.requests.set_submitting(false);
                 self.out.tell(Event::JoinMoved {
                     domain: e.moved_domain,
                     space: e.moved_space,
                 });
             }
             Pending::Submit(entry) => {
-                self.set_submitting(false);
+                self.out.requests.set_submitting(false);
                 if matches!(
                     open_change(&entry),
                     Some(
@@ -441,7 +441,7 @@ impl Engine {
                     )
                 ) {
                     // The key packages it carried were never stored.
-                    self.clear_published();
+                    self.session.clear_published();
                 }
                 // An identity update meeting another entry is caught up
                 // and tried again for as long as entries keep landing first
@@ -466,20 +466,27 @@ impl Engine {
                     && tries == ADMISSION_RACES
                     && e.message
                         .contains(&EntryError::TimeWentBackwards.to_string());
-                if still_early && self.joins_waited() < JOINS_AGAIN {
-                    self.set_joins_waited(self.joins_waited() + 1);
-                    self.clear_submitted();
+                if still_early && self.out.requests.joins_waited() < JOINS_AGAIN {
+                    self.out
+                        .requests
+                        .set_joins_waited(self.out.requests.joins_waited() + 1);
+                    self.out.requests.clear_submitted();
                     self.queue_request_at(
                         self.out.clock.now_ms + JOINS_AGAIN_MS,
                         Pending::Head,
-                        Request::GetHead(self.head_request()),
+                        Request::GetHead(self.session.head_request()),
                     );
                     return Ok(());
                 }
-                self.set_joins_waited(0);
-                let racing = early || code == ErrorCode::StaleHead && self.races() < tries;
-                self.set_races(if racing { self.races() + 1 } else { 0 });
-                let submitted = self.submitted_mut().take();
+                self.out.requests.set_joins_waited(0);
+                let racing =
+                    early || code == ErrorCode::StaleHead && self.out.requests.races() < tries;
+                self.out.requests.set_races(if racing {
+                    self.out.requests.races() + 1
+                } else {
+                    0
+                });
+                let submitted = self.out.requests.submitted_mut().take();
                 if let Some(Change::LostBranch(lost)) = open_change(&entry) {
                     let mut lost_at = lost.entries.iter().filter_map(decode_entry);
                     let ahead = lost_at.any(|e| e.created_at > self.out.clock.now);
@@ -555,8 +562,8 @@ impl Engine {
                 // A server that shows it as taken isn't sent another.
                 let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
                 let seen = made && self.out.requests.is_in_the_log(&self.replay.log, &entry);
-                let change =
-                    submitted.filter(|_| self.member() && !seen && (!self.retried() || racing));
+                let change = submitted
+                    .filter(|_| self.member() && !seen && (!self.out.requests.retried() || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
@@ -566,9 +573,9 @@ impl Engine {
                     self.fetch_entries();
                 } else if racing {
                     // Another entry landed between the head and the join.
-                    self.request(Pending::Head, Request::GetHead(self.head_request()));
+                    self.request(Pending::Head, Request::GetHead(self.session.head_request()));
                 } else {
-                    let again = self.take_retried();
+                    let again = self.out.requests.take_retried();
                     if self.member() {
                         if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
                             && self.stays_undeleted(channel, id)
@@ -586,7 +593,7 @@ impl Engine {
                         self.change_refused_for_good(&entry, refused, anew, e.message);
                         return Ok(());
                     }
-                    self.clear_changes();
+                    self.out.requests.clear_changes();
                     let admission = matches!(
                         open_change(&entry),
                         Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))

@@ -173,7 +173,7 @@ impl Engine {
     /// webhook's bot.
     pub fn set_relaying(&mut self, on: bool, now_ms: u64) {
         self.set_time(now_ms);
-        self.set_relays(on);
+        self.session.set_relays(on);
         if on {
             self.ask_posts();
             self.pump();

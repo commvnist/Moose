@@ -48,7 +48,7 @@ impl Engine {
                 self.send_part(Box::new((pending, request)), bytes, 0);
                 continue;
             }
-            let id = self.allocate_request_id();
+            let id = self.out.requests.allocate_request_id();
             if !self.route_sealed(id, &request) {
                 let frame = pb::ClientFrame {
                     request_id: id,
@@ -57,7 +57,9 @@ impl Engine {
                 };
                 self.out.frame(frame.encode_to_vec());
             }
-            self.insert_inflight_request(id, pending, request);
+            self.out
+                .requests
+                .insert_inflight_request(id, pending, request);
         }
     }
 
