@@ -8,6 +8,8 @@ mod changes;
 mod clock;
 mod commits;
 mod frames;
+#[cfg(test)]
+mod groups_tests;
 mod history;
 mod joining;
 mod log;

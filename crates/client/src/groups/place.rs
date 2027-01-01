@@ -1895,7 +1895,7 @@ pub(crate) mod tests {
 
     /// The group of `r`'s channel with `them` in it, held by `r`, and by the
     /// second of them; and what asks `r` to add a device anew.
-    fn asked_by_a_reader(
+    pub(crate) fn asked_by_a_reader(
         r: &mut Read,
         them: &[Engine; 3],
     ) -> (Group, impl Fn(PublicKey) -> pb::ToAddAnew + use<>) {
