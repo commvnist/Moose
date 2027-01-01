@@ -2,12 +2,13 @@
 //! what they do together with other modules, and what the app asks of them.
 
 use moose_core::community::Effect;
-use moose_e2ee::encryption::Group;
+use moose_e2ee::encryption::{EncryptionError, Group};
 
 use crate::divergence::Divergence;
 use crate::groups::apart::Now;
 use crate::groups::missing_keys::Ask;
 use crate::groups::opened::{Judged, Opening};
+use crate::groups::place::{Start, Started, Then};
 use crate::groups::{Around, Groups, Online};
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
@@ -80,6 +81,213 @@ impl Engine {
 
     pub(crate) fn now_in(&self, channel: Id) -> Now {
         self.groups.now_in(&self.groups_around(), channel)
+    }
+
+    /// Whether something this person wrote waits for the slot's group. What
+    /// the app itself asks others for can wait a little longer.
+    pub(crate) fn writes(&self, slot: Id) -> bool {
+        self.outbox.any_written(&self.slot_channels(slot))
+    }
+
+    pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        let writes = self.writes(slot);
+        let (groups, around, out) = self.groups_parts();
+        match groups.replace_in_turn(&around, out, slot, at, writes) {
+            Start::Now => return self.replace_group(slot, at),
+            Start::Later => self.idle(slot),
+            Start::Claiming => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_again(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        let writes = self.writes(slot);
+        let (groups, around, out) = self.groups_parts();
+        match groups.start_again(&around, out, slot, at, writes) {
+            Start::Now => return self.restart_group(slot, at),
+            Start::Later => self.idle(slot),
+            Start::Claiming => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn outside(&mut self, slot: Id) {
+        let writes = self.writes(slot);
+        let (groups, around, out) = self.groups_parts();
+        match groups.outside(&around, out, slot, writes) {
+            Then::Idle => self.idle(slot),
+            Then::Look { starts } => self.look_through(slot, starts),
+        }
+    }
+
+    pub(crate) fn inside(&mut self, slot: Id) {
+        let channels = self.slot_channels(slot);
+        let (groups, around, out) = self.groups_parts();
+        groups.inside(&around, out, slot, &channels);
+        self.lost_no_more(slot);
+        self.groups.say_taken_out(&mut self.out, slot, channels);
+    }
+
+    pub(crate) fn let_go(&mut self, slot: Id) -> Result<(), ClientError> {
+        let (groups, around, out) = self.groups_parts();
+        groups.let_go(&around, out, slot)?;
+        self.unready(slot);
+        Ok(())
+    }
+
+    /// The server ordered a change of this device's, which `started` the
+    /// group or not.
+    pub(crate) fn own_change_ordered(&mut self, slot: Id, started: bool) {
+        if started {
+            self.groups.slots.entry(slot).or_default().alone_with = None;
+            for channel in self.slot_carries(slot) {
+                self.stands_in_another(slot, channel);
+            }
+        } else {
+            self.stepped(slot);
+        }
+    }
+
+    pub(crate) fn restart_claimed(&mut self, slot: Id, lease: &pb::CommitLease) {
+        let (groups, around, _) = self.groups_parts();
+        groups.restart_claimed(&around, slot, lease);
+        self.idle(slot);
+    }
+
+    pub(crate) fn may_restart(&mut self, slot: Id) -> bool {
+        let writes = self.writes(slot);
+        let (groups, around, _) = self.groups_parts();
+        groups.may_restart(&around, slot, writes)
+    }
+
+    pub(crate) fn asked_to_add_anew(&mut self, ask: &pb::ToAddAnew) {
+        let (groups, around, _) = self.groups_parts();
+        if let Some(device) = groups.asked_to_add_anew(&around, ask) {
+            self.unclaimable.remove(&device);
+            self.sync_slot(ask.group);
+        }
+    }
+
+    pub(crate) fn is_bounded(&self, slot: Id) -> bool {
+        self.groups.is_bounded(&self.groups_around(), slot)
+    }
+
+    pub(crate) fn heard_beside(&mut self, slot: Id, who: PublicKey) {
+        let (groups, around, _) = self.groups_parts();
+        groups.heard_beside(&around, slot, who);
+    }
+
+    pub(crate) fn somebody_may_add_anew(&mut self) {
+        let (groups, around, _) = self.groups_parts();
+        groups.somebody_may_add_anew(&around);
+    }
+
+    pub(crate) fn asked_anew(&self, slot: Id, group: &Group) -> BTreeSet<PublicKey> {
+        self.groups.asked_anew(&self.groups_around(), slot, group)
+    }
+
+    pub(crate) fn added_anew(&mut self, slot: Id) {
+        self.groups.added_anew(slot);
+    }
+
+    pub(crate) fn holds_me(&self, readers: &Readers) -> bool {
+        self.groups.holds_me(&self.groups_around(), readers)
+    }
+
+    pub(crate) fn contested(&self) -> bool {
+        self.groups.contested(&self.groups_around())
+    }
+
+    pub(crate) fn outside_paused(&mut self) {
+        let (groups, around, out) = self.groups_parts();
+        groups.outside_paused(&around, out);
+    }
+
+    pub(crate) fn outside_ended(&mut self, slot: Id) {
+        let (groups, around, out) = self.groups_parts();
+        groups.outside_ended(&around, out, slot);
+    }
+
+    pub(crate) fn all_outside_ended(&mut self) {
+        let (groups, around, out) = self.groups_parts();
+        groups.all_outside_ended(&around, out);
+    }
+
+    pub(crate) fn waited_ms(&self, channel: Id) -> u64 {
+        self.groups.waited_ms(&self.groups_around(), channel)
+    }
+
+    pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
+        self.groups.taken_out(slot, group, readers);
+    }
+
+    pub(crate) fn note_meddling(&mut self, slot: Id, by: PublicKey, before: u64, epoch: u64) {
+        let (groups, around, _) = self.groups_parts();
+        groups.note_meddling(&around, slot, by, before, epoch);
+    }
+
+    pub(crate) fn note_broken(
+        &mut self,
+        slot: Id,
+        by: Option<PublicKey>,
+        before: u64,
+        epoch: u64,
+        sure: bool,
+    ) {
+        let (groups, around, out) = self.groups_parts();
+        groups.note_broken(&around, out, slot, by, before, epoch, sure);
+    }
+
+    pub(crate) fn noted_saved(&self) -> Vec<pb::GroupNoted> {
+        self.groups.noted_saved()
+    }
+
+    pub(crate) fn restore_noted(&mut self, groups: &[pb::GroupNoted]) {
+        self.groups.restore_noted(groups);
+    }
+
+    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
+        self.groups.renamed(old, new);
+    }
+
+    pub(crate) fn server_ahead(&self) -> Option<i64> {
+        self.groups.server_ahead(&self.groups_around())
+    }
+
+    pub(crate) fn clocks_agree(&self) -> bool {
+        self.groups.clocks_agree(&self.groups_around())
+    }
+
+    pub(crate) fn is_their_doing(&self, e: &EncryptionError) -> bool {
+        self.groups.is_their_doing(&self.groups_around(), e)
+    }
+
+    pub(crate) fn left_out_by(&self, slot: Id) -> Vec<Started> {
+        self.groups.left_out_by(&self.groups_around(), slot)
+    }
+
+    pub(crate) fn could_be_added(&self) -> bool {
+        self.groups.could_be_added(&self.groups_around())
+    }
+
+    pub(crate) fn look_outside(&mut self) {
+        let (groups, around, out) = self.groups_parts();
+        groups.look_outside(&around, out);
+    }
+
+    pub(crate) fn tell_contested(&mut self) {
+        let (groups, around, out) = self.groups_parts();
+        groups.tell_contested(&around, out);
+    }
+
+    pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
+        let (groups, around, out) = self.groups_parts();
+        groups.tell_unlisted(&around, out, channels);
+    }
+
+    pub(crate) fn online_changed(&mut self) {
+        let (groups, around, _) = self.groups_parts();
+        groups.online_changed(&around);
     }
 
     pub(crate) fn judge_opening(&self, signed: &Signed, entry: &pb::CommunityEntry) -> Judged {

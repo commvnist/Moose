@@ -2,11 +2,11 @@
 //! no group holds it: how long it waits to be added before it starts the
 //! group again, and how often it may.
 
+use crate::out::Out;
 use crate::random_below;
 use crate::*;
 
-use super::Groups;
-use super::host::{GroupsHost, GroupsView};
+use super::{Around, Groups};
 
 /// The most devices a group may have for one that waited in vain to start
 /// it again while somebody who could add it is online: past this, everyone
@@ -418,32 +418,60 @@ pub(crate) struct Anew {
     done: bool,
 }
 
+/// When a slot's group is started again, or replaced: what the engine is to
+/// do.
+#[must_use]
+pub(crate) enum Start {
+    /// Now.
+    Now,
+    /// At the slot's next turn: it is idle until then.
+    Later,
+    /// Once the server answers the claim asked of it.
+    Claiming,
+}
+
+/// What the engine is to do for a slot whose group this device is out of.
+#[must_use]
+pub(crate) enum Then {
+    /// Nothing for now: the slot is idle.
+    Idle,
+    /// Look through the commits, and with `starts` start the group again
+    /// after.
+    Look { starts: bool },
+}
+
 impl Groups {
     /// This device can't go on with the slot's group, which stands at the
     /// server's epoch `at`: it replaces it, once its time came
     /// ([`ROUND_WAITS_MS`]) and its turn ([`Groups::start_turn`]).
-    pub(super) fn replace_in_turn(
+    pub(crate) fn replace_in_turn(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         slot: Id,
         at: u64,
-    ) -> Result<(), ClientError> {
-        if self.contested(&host.view()) {
-            return host.replace_group(self, slot, at);
+        writes: bool,
+    ) -> Start {
+        if self.contested(around) {
+            return Start::Now;
         }
-        let bounded = self.is_bounded(&host.view(), slot);
+        let bounded = self.is_bounded(around, slot);
         let (waits, turn) = match bounded {
             // What the server lets this member do is wait enough for a text.
-            true if self.writes(&host.view(), slot) => {
-                (&[0][..], self.start_turn(&host.view(), slot, at))
-            }
-            true => (&ROUND_WAITS_MS[..], self.start_turn(&host.view(), slot, at)),
+            true if writes => (&[0][..], self.start_turn(around, slot, at, writes)),
+            true => (
+                &ROUND_WAITS_MS[..],
+                self.start_turn(around, slot, at, writes),
+            ),
             // One of them at a time claims it.
             false => (&ROUND_WAITS_MS[..], 0),
         };
-        let (now, own) = (host.now_ms(), self.restart_waits(&host.view(), slot));
+        let (now, own) = (
+            around.clock.now_ms,
+            self.restart_waits(around, slot, writes),
+        );
         let from = {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             let from = s.rounds.begin(now, waits, turn).max(s.held_until());
             if now < from {
                 s.turn_at = Some(from);
@@ -451,49 +479,30 @@ impl Groups {
             from
         };
         if now < from {
-            host.idle(self, slot);
-            return Ok(());
+            return Start::Later;
         }
         if bounded {
-            let started = host
-                .slots_mut()
-                .entry(slot)
-                .or_default()
-                .restarts
-                .start(now, own);
+            let started = self.slots.entry(slot).or_default().restarts.start(now, own);
             if let Err(from) = started {
-                host.slots_mut().entry(slot).or_default().turn_at = Some(from);
-                host.idle(self, slot);
-                return Ok(());
+                self.slots.entry(slot).or_default().turn_at = Some(from);
+                return Start::Later;
             }
         } else {
-            match self.claim_restart(host, slot, at) {
+            match self.claim_restart(around, out, slot, at, writes) {
                 Turn::Now => {}
-                Turn::Later => {
-                    host.idle(self, slot);
-                    return Ok(());
-                }
-                Turn::Claiming => return Ok(()),
+                Turn::Later => return Start::Later,
+                Turn::Claiming => return Start::Claiming,
             }
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             // Not refused: the claim waited for it.
             let _ = s.restarts.start(now, own);
         }
-        host.slots_mut().entry(slot).or_default().rounds.open = None;
-        host.replace_group(self, slot, at)
+        self.slots.entry(slot).or_default().rounds.open = None;
+        Start::Now
     }
 
-    /// Whether something this person wrote waits for the slot's group. What
-    /// the app itself asks others for can wait a little longer.
-    fn writes(&self, view: &GroupsView<'_>, slot: Id) -> bool {
-        let own = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_));
-        let channels = view.slot_channels(slot);
-        let mut waiting = channels.iter().filter_map(|c| view.queues().get(c));
-        waiting.any(|queue| queue.iter().any(own))
-    }
-
-    fn devices(&self, view: &GroupsView<'_>, slot: Id) -> usize {
-        let readers = view.current_readers(view.lead(slot));
+    fn devices(&self, around: &Around<'_>, slot: Id) -> usize {
+        let readers = around.seen.current_readers(around.seen.lead(slot));
         readers.map_or(0, |r| r.counted())
     }
 
@@ -502,14 +511,14 @@ impl Groups {
     /// time. In a larger group, where each start costs everybody more, it
     /// counts each change that others say they can't read, and each start of
     /// another, which is claimed first ([`Groups::claim_restart`]).
-    pub(super) fn is_bounded(&self, view: &GroupsView<'_>, slot: Id) -> bool {
-        self.devices(view, slot) <= BOUNDED_DEVICES
+    pub(crate) fn is_bounded(&self, around: &Around<'_>, slot: Id) -> bool {
+        self.devices(around, slot) <= BOUNDED_DEVICES
     }
 
     /// `who` was heard where this device stands.
-    pub(super) fn heard_beside(&mut self, host: &mut GroupsHost<'_>, slot: Id, who: PublicKey) {
+    pub(crate) fn heard_beside(&mut self, around: &Around<'_>, slot: Id, who: PublicKey) {
         {
-            let Some(s) = host.slots_mut().get_mut(&slot) else {
+            let Some(s) = self.slots.get_mut(&slot) else {
                 return;
             };
             if !s.alone_with.as_ref().is_some_and(|a| a.by != Some(who)) {
@@ -517,66 +526,67 @@ impl Groups {
             }
             s.alone_with = None;
         }
-        for channel in host.slot_channels(slot) {
-            let ch = host.channels_mut().entry(channel).or_default();
+        for channel in around.seen.slot_channels(slot) {
+            let ch = self.channels.entry(channel).or_default();
             ch.groups.stays.heard_beside();
         }
     }
 
     /// Keeps the epoch of a change that its sender did wrong by: the first of
     /// the group that stands.
-    fn note_unreadable(&mut self, host: &mut GroupsHost<'_>, slot: Id, epoch: u64) {
-        let s = host.slots_mut().entry(slot).or_default();
+    fn note_unreadable(&mut self, slot: Id, epoch: u64) {
+        let s = self.slots.entry(slot).or_default();
         let stands = s.seen.0;
         s.unreadable_at = s.unreadable_at.filter(|at| *at >= stands).or(Some(epoch));
     }
 
     /// This device starts a group in the slot at epoch `at`, once that is its
     /// to do.
-    pub(super) fn start_again(
+    pub(crate) fn start_again(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         slot: Id,
         at: u64,
-    ) -> Result<(), ClientError> {
-        let from = host.slots().get(&slot).map_or(0, Slot::held_until);
-        if host.now_ms() < from {
-            host.slots_mut().entry(slot).or_default().turn_at = Some(from);
-            host.idle(self, slot);
-            return Ok(());
+        writes: bool,
+    ) -> Start {
+        let from = self.slots.get(&slot).map_or(0, Slot::held_until);
+        if around.clock.now_ms < from {
+            self.slots.entry(slot).or_default().turn_at = Some(from);
+            return Start::Later;
         }
-        if self.is_bounded(&host.view(), slot) {
-            return host.restart_group(self, slot, at);
+        if self.is_bounded(around, slot) {
+            return Start::Now;
         }
-        match self.claim_restart(host, slot, at) {
-            Turn::Now => return host.restart_group(self, slot, at),
-            Turn::Later => host.idle(self, slot),
-            Turn::Claiming => {}
+        match self.claim_restart(around, out, slot, at, writes) {
+            Turn::Now => Start::Now,
+            Turn::Later => Start::Later,
+            Turn::Claiming => Start::Claiming,
         }
-        Ok(())
     }
 
     /// How long this device leaves others the start of a group in place of
     /// the slot's, which ended for all at epoch `at`. The server orders one
     /// start whoever else makes one, and nobody holds a turn that they don't
     /// use: a claim on it would be there for whoever ended the group, too.
-    fn start_turn(&self, view: &GroupsView<'_>, slot: Id, at: u64) -> u64 {
-        if self.writes(view, slot) {
+    fn start_turn(&self, around: &Around<'_>, slot: Id, at: u64, writes: bool) -> u64 {
+        if writes {
             return random_below(SENDERS_TURN_MS);
         }
-        let (Some(community), Some(readers)) =
-            (view.community(), view.current_readers(view.lead(slot)))
-        else {
+        let (Some(community), Some(readers)) = (
+            around.seen.replay.community.as_ref(),
+            around.seen.current_readers(around.seen.lead(slot)),
+        ) else {
             return SENDERS_TURN_MS + random_below(START_TURNS_MS);
         };
-        let (me, device) = (view.identity(), view.device().device_key());
+        let (me, device) = (around.seen.me, around.device.device_key());
         let order = |key: &PublicKey| moose_e2ee::encryption::committer_order(slot, at, key);
         let online =
-            |who: &PublicKey| !view.presence_known() || *who == me || view.online().contains(who);
-        let channels = view.slot_channels(slot);
+            |who: &PublicKey| !around.online.known || *who == me || around.online.who.contains(who);
+        let channels = around.seen.slot_channels(slot);
         let may_start = |who: &PublicKey| {
             let sends = |&c: &Id| {
-                let may = community.channel_permissions(who, c, view.now());
+                let may = community.channel_permissions(who, c, around.clock.now);
                 may.contains(Permissions::SEND_MESSAGES)
             };
             channels.iter().any(sends)
@@ -593,30 +603,30 @@ impl Groups {
     }
 
     /// Lets go of the slot's group, keeping its keys.
-    pub(super) fn let_go(
+    pub(crate) fn let_go(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         slot: Id,
     ) -> Result<(), ClientError> {
-        let s = host.slots_mut().entry(slot).or_default();
+        let s = self.slots.entry(slot).or_default();
         s.sent_commit = None;
         let groups = [s.group.take(), s.previous.take()];
         for group in groups.into_iter().flatten() {
-            crate::Engine::keep_keys(host.channels_mut(), &group);
-            group.delete(host.device())?;
-            host.keep(Keep::Now);
+            crate::Engine::keep_keys(&mut self.channels, &group);
+            group.delete(around.device)?;
+            out.keep(Keep::Now);
         }
-        host.unready(slot);
         Ok(())
     }
 
     /// Whether a group of the slot went on without this device, which keeps
     /// its keys: it may hold this device nowhere, or in a place it can't read
     /// by, and perhaps no one.
-    fn left_behind(&self, view: &GroupsView<'_>, slot: Id) -> bool {
-        view.slot_channels(slot).iter().any(|c| {
-            view.channels().get(c).is_some_and(|ch| {
-                !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !view.shared())
+    fn left_behind(&self, around: &Around<'_>, slot: Id) -> bool {
+        around.seen.slot_channels(slot).iter().any(|c| {
+            self.channels.get(c).is_some_and(|ch| {
+                !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !around.seen.shared())
             })
         })
     }
@@ -624,43 +634,43 @@ impl Groups {
     /// Asks those who may commit to the slot's group to add this device anew,
     /// if a group went on without it and it may start none itself: to them it
     /// may still be in there.
-    fn ask_to_add_anew(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        if host.may_commit(slot)
-            || host.log_differs()
-            || !self.held_as_mine(&host.view(), slot)
-            || !self.left_behind(&host.view(), slot)
+    fn ask_to_add_anew(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
+        if around.may_commit(slot)
+            || around.log_differs
+            || !self.held_as_mine(around, slot)
+            || !self.left_behind(around, slot)
         {
             return;
         }
-        self.ask_anew(host, slot);
+        self.ask_anew(around, out, slot);
     }
 
     /// The asking itself, and when it is next.
-    fn ask_anew(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        let now = host.now_ms();
-        let out = &mut host.slots_mut().entry(slot).or_default().outside;
+    fn ask_anew(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
+        let now = around.clock.now_ms;
+        let outside = &mut self.slots.entry(slot).or_default().outside;
         let first = || now + ANEW_WAIT_MS + random_below(ANEW_SPREAD_MS);
-        let mut at = *out.ask_at.get_or_insert_with(first);
+        let mut at = *outside.ask_at.get_or_insert_with(first);
         if now >= at {
             at = now + ANEW_AGAIN_MS + random_below(ANEW_AGAIN_SPREAD_MS);
-            out.ask_at = Some(at);
-            out.asked_ms = Some(now);
-            let unreadable_at = host.slots()[&slot].unreadable_at;
+            outside.ask_at = Some(at);
+            outside.asked_ms = Some(now);
+            let unreadable_at = self.slots[&slot].unreadable_at;
             let ask = Request::AddAnew(pb::AddAnew {
                 group: slot,
                 unreadable_at,
             });
-            host.request(Pending::AddAnew, ask);
+            out.ask(Pending::AddAnew, ask);
         }
-        let s = host.slots_mut().entry(slot).or_default();
+        let s = self.slots.entry(slot).or_default();
         s.turn_at = Some(s.turn_at.map_or(at, |turn| turn.min(at)));
     }
 
     /// Somebody came online: a device that asked in vain to be added anew asks
     /// again soon.
-    pub(super) fn somebody_may_add_anew(&mut self, host: &mut GroupsHost<'_>) {
-        let now = host.now_ms();
-        for s in host.slots_mut().values_mut() {
+    pub(crate) fn somebody_may_add_anew(&mut self, around: &Around<'_>) {
+        let now = around.clock.now_ms;
+        for s in self.slots.values_mut() {
             let out = &mut s.outside;
             if out.ask_at.is_some() && out.asked_ms.is_some_and(|at| now >= at + ANEW_ONLINE_MS) {
                 let at = now + ANEW_WAIT_MS + random_below(ANEW_SPREAD_MS);
@@ -672,29 +682,30 @@ impl Groups {
 
     /// A device asks to be added anew to a group: done in this device's turn,
     /// if the log entitles it and it wasn't within the hour.
-    pub(super) fn asked_to_add_anew(&mut self, host: &mut GroupsHost<'_>, ask: &pb::ToAddAnew) {
+    pub(crate) fn asked_to_add_anew(
+        &mut self,
+        around: &Around<'_>,
+        ask: &pb::ToAddAnew,
+    ) -> Option<PublicKey> {
         let slot = ask.group;
         let Ok(device) = PublicKey::from_bytes(&ask.device) else {
-            return;
+            return None;
         };
-        let entitled = host
-            .current_readers(host.lead(slot))
+        let entitled = around
+            .seen
+            .current_readers(around.seen.lead(slot))
             .is_some_and(|r| r.devices.contains_key(&device));
-        if !entitled || device == host.device().device_key() || !host.may_commit(slot) {
-            return;
+        if !entitled || device == around.device.device_key() || !around.may_commit(slot) {
+            return None;
         }
-        let now = host.now_ms();
+        let now = around.clock.now_ms;
         {
-            let Some(s) = host.slots_mut().get_mut(&slot) else {
-                return;
-            };
+            let s = self.slots.get_mut(&slot)?;
             s.anew.retain(|_, a| now < a.at + ANEW_ONCE_MS);
             let held = (s.group.as_ref()).filter(|g| g.members().iter().any(|(_, d)| *d == device));
-            let Some(start) = held.map(Group::start) else {
-                return;
-            };
+            let start = held.map(Group::start)?;
             if s.anew.contains_key(&device) {
-                return;
+                return None;
             }
             let (at, done) = (now, false);
             s.anew.insert(device, Anew { start, at, done });
@@ -702,21 +713,23 @@ impl Groups {
             let ranked = ranked.filter_map(|k| PublicKey::from_bytes(k).ok());
             s.ranked = Some((ask.head_sequence, ranked.collect()));
         }
-        host.unclaimable_remove(&device);
-        host.sync_slot(self, slot);
+        Some(device)
     }
 
     /// The devices to add anew to `group`, the slot's.
-    pub(super) fn asked_anew(
+    pub(crate) fn asked_anew(
         &self,
-        view: &GroupsView<'_>,
+        around: &Around<'_>,
         slot: Id,
         group: &Group,
     ) -> BTreeSet<PublicKey> {
-        let Some(s) = view.slots().get(&slot).filter(|s| !s.anew.is_empty()) else {
+        let Some(s) = self.slots.get(&slot).filter(|s| !s.anew.is_empty()) else {
             return BTreeSet::new();
         };
-        let (now, readers) = (view.now_ms(), view.current_readers(view.lead(slot)));
+        let (now, readers) = (
+            around.clock.now_ms,
+            around.seen.current_readers(around.seen.lead(slot)),
+        );
         let due = s.anew.iter().filter(|(device, a)| {
             now < a.at + ANEW_ONCE_MS
                 && readers
@@ -729,8 +742,8 @@ impl Groups {
     }
 
     /// The slot's group took a commit: who that added needs no other one.
-    pub(super) fn added_anew(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        let Some(s) = host.slots_mut().get_mut(&slot) else {
+    pub(crate) fn added_anew(&mut self, slot: Id) {
+        let Some(s) = self.slots.get_mut(&slot) else {
             return;
         };
         let added = s.group.iter().flat_map(Group::added);
@@ -742,26 +755,30 @@ impl Groups {
     }
 
     /// Whether `readers` hold this device as this identity's.
-    pub(super) fn holds_me(&self, view: &GroupsView<'_>, readers: &Readers) -> bool {
-        readers.devices.get(&view.device().device_key()) == Some(&view.identity())
+    pub(crate) fn holds_me(&self, around: &Around<'_>, readers: &Readers) -> bool {
+        readers.devices.get(&around.device.device_key()) == Some(&around.seen.me)
     }
 
     /// Whether another member lists this device as theirs. Apps hold it for
     /// whoever listed it first (`Community::lists_before`), so where that is
     /// the other one they would replace a group this device started, again
     /// and again. It starts none while its place is in question.
-    pub(super) fn contested(&self, view: &GroupsView<'_>) -> bool {
-        view.community()
-            .is_some_and(|c| self.contenders(view, c).next().is_some())
+    pub(crate) fn contested(&self, around: &Around<'_>) -> bool {
+        around
+            .seen
+            .replay
+            .community
+            .as_ref()
+            .is_some_and(|c| self.contenders(around, c).next().is_some())
     }
 
     /// The other members of `c` who list this device as theirs.
     fn contenders<'a>(
         &self,
-        view: &GroupsView<'_>,
+        around: &Around<'_>,
         c: &'a Community,
     ) -> impl Iterator<Item = PublicKey> + use<'a> {
-        let (me, device) = (view.identity(), view.device().device_key());
+        let (me, device) = (around.seen.me, around.device.device_key());
         c.members.iter().filter_map(move |(who, member)| {
             let listed = &member.identity.document().devices;
             (*who != me && listed.iter().any(|d| d.device_key == device)).then_some(*who)
@@ -770,32 +787,36 @@ impl Groups {
 
     /// Whether another member listed this device as theirs at the log entry
     /// `sequence` or has since.
-    fn contested_since(&self, view: &GroupsView<'_>, sequence: u64) -> bool {
-        let device = view.device().device_key();
+    fn contested_since(&self, around: &Around<'_>, sequence: u64) -> bool {
+        let device = around.device.device_key();
         // Its key in any other field, which a member can write into a name
         // or a topic, lists nothing.
         let lists = |entry: &Signed| {
             entry.body.windows(32).any(|w| w == device.as_bytes())
                 && carried_document(entry).is_some_and(|d| {
                     d.devices.iter().any(|d| d.device_key == device)
-                        && !self.is_or_was_mine(view, d.identity_key)
+                        && !self.is_or_was_mine(around, d.identity_key)
                 })
         };
         let after = usize::try_from(sequence).map_or(usize::MAX, |s| s.saturating_add(1));
-        let (until, since) = view.log().split_at(after.min(view.log().len()));
+        let (until, since) = around
+            .seen
+            .replay
+            .log
+            .split_at(after.min(around.seen.replay.log.len()));
         since.iter().any(lists)
             || (until.iter().any(lists)
                 && Community::replay(until)
-                    .is_ok_and(|c| self.contenders(view, &c).next().is_some()))
+                    .is_ok_and(|c| self.contenders(around, &c).next().is_some()))
     }
 
     /// Whether `key` is this member's identity key, or one the log replaced
     /// by it. A rotation into a key the community holds as disputed replaced
     /// nobody's: the log keeps one that only disputed an identity, and it
     /// may name this member's key.
-    fn is_or_was_mine(&self, view: &GroupsView<'_>, mut key: PublicKey) -> bool {
-        let me = view.identity();
-        for entry in view.log() {
+    fn is_or_was_mine(&self, around: &Around<'_>, mut key: PublicKey) -> bool {
+        let me = around.seen.me;
+        for entry in &around.seen.replay.log {
             if key == me {
                 break;
             }
@@ -805,8 +826,11 @@ impl Groups {
                     .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok())
                 && named.old_identity_key == key.to_vec()
                 && let Ok(new) = PublicKey::from_bytes(&named.new_identity_key)
-                && !view
-                    .community()
+                && !around
+                    .seen
+                    .replay
+                    .community
+                    .as_ref()
                     .is_some_and(|c| c.disputed.contains_key(&new))
             {
                 key = new;
@@ -817,17 +841,17 @@ impl Groups {
 
     /// The connection to the hub ended: the time until the next doesn't
     /// count as waited.
-    pub(super) fn outside_paused(&mut self, host: &mut GroupsHost<'_>) {
-        let slots: Vec<Id> = host.slots().keys().copied().collect();
+    pub(crate) fn outside_paused(&mut self, around: &Around<'_>, out: &mut Out) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
-            self.set_awaits(host, slot, None);
-            let waited = self.out_ms(&host.view(), slot);
-            for channel in host.slot_channels(slot) {
-                if let Some(ch) = host.channels_mut().get_mut(&channel) {
+            self.set_awaits(around, out, slot, None);
+            let waited = self.out_ms(around, slot);
+            for channel in around.seen.slot_channels(slot) {
+                if let Some(ch) = self.channels.get_mut(&channel) {
                     ch.groups.out_ms = waited;
                 }
             }
-            let out = &mut host.slots_mut().get_mut(&slot).expect("present").outside;
+            let out = &mut self.slots.get_mut(&slot).expect("present").outside;
             out.since = None;
             out.look_at = None;
         }
@@ -835,18 +859,18 @@ impl Groups {
 
     /// A group holds this device, or the log gives it no place in one: the
     /// next time it is out counts from nothing.
-    pub(super) fn outside_ended(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        self.set_awaits(host, slot, None);
-        for channel in host.slot_channels(slot) {
-            let ended = host
-                .channels_mut()
+    pub(crate) fn outside_ended(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
+        self.set_awaits(around, out, slot, None);
+        for channel in around.seen.slot_channels(slot) {
+            let ended = self
+                .channels
                 .get_mut(&channel)
                 .is_some_and(|ch| std::mem::take(&mut ch.groups.out_ms) > 0);
             if ended {
-                host.keep(Keep::Soon);
+                out.keep(Keep::Soon);
             }
         }
-        if let Some(s) = host.slots_mut().get_mut(&slot) {
+        if let Some(s) = self.slots.get_mut(&slot) {
             let out = &mut s.outside;
             out.since = None;
             out.started = 0;
@@ -863,52 +887,46 @@ impl Groups {
     }
 
     /// This member is out of the community: so for every slot.
-    pub(super) fn all_outside_ended(&mut self, host: &mut GroupsHost<'_>) {
-        let slots: Vec<Id> = host.slots().keys().copied().collect();
+    pub(crate) fn all_outside_ended(&mut self, around: &Around<'_>, out: &mut Out) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
-            self.outside_ended(host, slot);
+            self.outside_ended(around, out, slot);
         }
     }
 
     /// How long this device has been out of the slot's group.
-    fn out_ms(&self, view: &GroupsView<'_>, slot: Id) -> u64 {
-        let channels = view.slot_channels(slot);
+    fn out_ms(&self, around: &Around<'_>, slot: Id) -> u64 {
+        let channels = around.seen.slot_channels(slot);
         let before = channels
             .iter()
-            .filter_map(|c| view.channels().get(c))
+            .filter_map(|c| self.channels.get(c))
             .map(|ch| ch.groups.out_ms)
             .max();
-        let since = view.slots().get(&slot).and_then(|s| s.outside.since);
-        before.unwrap_or(0) + since.map_or(0, |at| view.now_ms().saturating_sub(at))
+        let since = self.slots.get(&slot).and_then(|s| s.outside.since);
+        before.unwrap_or(0) + since.map_or(0, |at| around.clock.now_ms.saturating_sub(at))
     }
 
     /// How long this device has waited to be added to `channel`'s group, as
     /// the state keeps it.
-    pub(super) fn waited_ms(&self, view: &GroupsView<'_>, channel: Id) -> u64 {
-        let Some(slot) = view.slot_of(channel) else {
+    pub(crate) fn waited_ms(&self, around: &Around<'_>, channel: Id) -> u64 {
+        let Some(slot) = around.seen.slot_of(channel) else {
             return 0;
         };
-        let started = view.slots().get(&slot).map_or(0, |s| s.outside.started);
-        self.out_ms(view, slot).saturating_sub(started)
+        let started = self.slots.get(&slot).map_or(0, |s| s.outside.started);
+        self.out_ms(around, slot).saturating_sub(started)
     }
 
     /// A change took this device out of `group`, though `readers`, those at
     /// the change's own head, hold it: it keeps the keys it held.
-    pub(super) fn taken_out(
-        &mut self,
-        host: &mut GroupsHost<'_>,
-        slot: Id,
-        group: &Group,
-        readers: &Readers,
-    ) {
-        crate::Engine::keep_keys(host.channels_mut(), group);
+    pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
+        crate::Engine::keep_keys(&mut self.channels, group);
         if readers.counted() > RESTART_DEVICES {
             // Kept to read by, and no reason to start a group this large
             // before others were asked to add it.
             for channel in group.channels() {
-                host.channels_mut().entry(channel).or_default().inherited = true;
+                self.channels.entry(channel).or_default().inherited = true;
             }
-            host.slots_mut().entry(slot).or_default().outside.put_out = true;
+            self.slots.entry(slot).or_default().outside.put_out = true;
         }
     }
 
@@ -917,20 +935,20 @@ impl Groups {
     /// the group it leads to: kept to tell the person, unless there was a
     /// reason. A member who came back since has their devices added anew, and
     /// an app may take a device that another member lists for that member's.
-    pub(super) fn note_meddling(
+    pub(crate) fn note_meddling(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
         slot: Id,
         by: PublicKey,
         before: u64,
         epoch: u64,
     ) {
-        if self.has_reason(&host.view(), by, before) {
+        if self.has_reason(around, by, before) {
             return;
         }
-        self.note_unreadable(host, slot, epoch);
-        let now = host.now_ms();
-        let out = &mut host.slots_mut().entry(slot).or_default().outside;
+        self.note_unreadable(slot, epoch);
+        let now = around.clock.now_ms;
+        let out = &mut self.slots.entry(slot).or_default().outside;
         out.taken.retain(|(_, at, _)| within_a_day(*at, now));
         if out.taken.iter().any(|(_, _, e)| *e == epoch) {
             return;
@@ -944,13 +962,16 @@ impl Groups {
 
     /// Whether there may be a good reason for what `by` did to a group that
     /// stood at the log entry `before`.
-    fn has_reason(&self, view: &GroupsView<'_>, by: PublicKey, before: u64) -> bool {
-        let me = view.identity();
-        let returned = view
-            .community()
+    fn has_reason(&self, around: &Around<'_>, by: PublicKey, before: u64) -> bool {
+        let me = around.seen.me;
+        let returned = around
+            .seen
+            .replay
+            .community
+            .as_ref()
             .and_then(|c| c.members.get(&me))
             .is_none_or(|m| m.joined_sequence > before);
-        by == me || returned || self.contested_since(view, before)
+        by == me || returned || self.contested_since(around, before)
     }
 
     /// This device couldn't go on with the slot's group, which stood at the
@@ -958,32 +979,34 @@ impl Groups {
     /// person is told at once that it happens: until somebody sees to it, the
     /// group may be broken more than it works. Not `sure`: that can be for
     /// what this device lacks itself, or for its clock.
-    pub(super) fn note_broken(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_broken(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         slot: Id,
         by: Option<PublicKey>,
         before: u64,
         epoch: u64,
         sure: bool,
     ) {
-        let me = host.identity();
-        if by.is_some_and(|by| by != me && self.has_reason(&host.view(), by, before)) {
+        let me = around.seen.me;
+        if by.is_some_and(|by| by != me && self.has_reason(around, by, before)) {
             return;
         }
         // One that may stand where nobody else does knows of no change that
         // others can't read either.
         let alone = {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             let alone_since = s.alone_with.as_ref().map(|a| a.start);
             alone_since.is_some() && s.group.as_ref().map(Group::start) == alone_since
         };
         if sure && !alone {
-            self.note_unreadable(host, slot, epoch);
+            self.note_unreadable(slot, epoch);
         }
-        let now = host.now_ms();
+        let now = around.clock.now_ms;
         {
-            let broken = &mut host.slots_mut().entry(slot).or_default().outside.broken;
+            let broken = &mut self.slots.entry(slot).or_default().outside.broken;
             broken.retain(|b| within_a_day(b.at, now));
             if broken.iter().any(|b| b.epoch == epoch) {
                 return;
@@ -993,37 +1016,19 @@ impl Groups {
             }
             broken.push(Break { at: now, epoch });
         }
-        host.keep(Keep::Soon);
-        let times = host.slots()[&slot].outside.broken.len();
+        out.keep(Keep::Soon);
+        let times = self.slots[&slot].outside.broken.len();
         // The second time, the fourth, the eighth and so on.
         if times < TAKEN_OUT_TOLD || !times.is_power_of_two() {
             return;
         }
-        let channels = host.slot_channels(slot);
-        host.event(Event::Broken { channels, times });
-    }
-
-    /// The server ordered a change of this device's, which `started` the
-    /// group or not.
-    pub(super) fn own_change_ordered(
-        &mut self,
-        host: &mut GroupsHost<'_>,
-        slot: Id,
-        started: bool,
-    ) {
-        if started {
-            host.slots_mut().entry(slot).or_default().alone_with = None;
-            for channel in host.slot_carries(slot) {
-                host.stands_in_another(self, slot, channel);
-            }
-        } else {
-            host.stepped(self, slot);
-        }
+        let channels = around.seen.slot_channels(slot);
+        out.tell(Event::Broken { channels, times });
     }
 
     /// What this device noted of its groups, to be saved with them: an app is
     /// closed and opened many times a day.
-    pub(super) fn noted_saved(&self, view: &GroupsView<'_>) -> Vec<pb::GroupNoted> {
+    pub(crate) fn noted_saved(&self) -> Vec<pb::GroupNoted> {
         let saved = |(&group, s): (&Id, &Slot)| {
             let out = &s.outside;
             let broke = out.broken.iter().map(|b| pb::GroupBroke {
@@ -1054,12 +1059,12 @@ impl Groups {
             };
             (noted != empty).then_some(noted)
         };
-        view.slots().iter().filter_map(saved).collect()
+        self.slots.iter().filter_map(saved).collect()
     }
 
-    pub(super) fn restore_noted(&mut self, host: &mut GroupsHost<'_>, groups: &[pb::GroupNoted]) {
+    pub(crate) fn restore_noted(&mut self, groups: &[pb::GroupNoted]) {
         for g in groups {
-            let s = host.slots_mut().entry(g.group).or_default();
+            let s = self.slots.entry(g.group).or_default();
             s.alone_with = g.alone_since.map(|start| AloneWith {
                 start,
                 by: super::apart::key(&g.alone_with),
@@ -1078,13 +1083,13 @@ impl Groups {
     }
 
     /// A member has another key from now on: what was noted of them stays.
-    pub(super) fn renamed(&mut self, host: &mut GroupsHost<'_>, old: PublicKey, new: PublicKey) {
+    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
         let rename = |who: &mut PublicKey| {
             if *who == old {
                 *who = new;
             }
         };
-        for s in host.slots_mut().values_mut() {
+        for s in self.slots.values_mut() {
             let out = &mut s.outside;
             out.taken.iter_mut().for_each(|(who, ..)| rename(who));
             out.untold.iter_mut().for_each(|(who, _)| rename(who));
@@ -1093,13 +1098,13 @@ impl Groups {
     }
 
     /// How far the server's clock is ahead of this device's, in seconds.
-    pub(super) fn server_ahead(&self, view: &GroupsView<'_>) -> Option<i64> {
-        view.server_clock().ahead
+    pub(crate) fn server_ahead(&self, around: &Around<'_>) -> Option<i64> {
+        around.session.server_clock().ahead
     }
 
     /// Whether this device's clock and the server's agree.
-    pub(super) fn clocks_agree(&self, view: &GroupsView<'_>) -> bool {
-        self.server_ahead(view)
+    pub(crate) fn clocks_agree(&self, around: &Around<'_>) -> bool {
+        self.server_ahead(around)
             .is_some_and(|ahead| ahead.unsigned_abs() <= CLOCK_OFF)
     }
 
@@ -1110,25 +1115,25 @@ impl Groups {
     /// hands out no package that begins less than ten minutes before
     /// ([`CLOCKS_OFF`](moose_e2ee::encryption::CLOCKS_OFF)), and none that
     /// doesn't see to it says who sent a change.
-    pub(super) fn is_their_doing(&self, view: &GroupsView<'_>, e: &EncryptionError) -> bool {
-        let server_now = view.server_clock().at(view.now());
+    pub(crate) fn is_their_doing(&self, around: &Around<'_>, e: &EncryptionError) -> bool {
+        let server_now = around.session.server_clock().at(around.clock.now);
         match e {
-            EncryptionError::NotValidYet(from) => self.clocks_agree(view) && *from > server_now,
-            EncryptionError::RanOut(until) => self.clocks_agree(view) && *until <= server_now,
+            EncryptionError::NotValidYet(from) => self.clocks_agree(around) && *from > server_now,
+            EncryptionError::RanOut(until) => self.clocks_agree(around) && *until <= server_now,
             _ => true,
         }
     }
 
     /// Who started a group in place of this device's that has no place for it,
     /// though the log they knew gave it one.
-    pub(super) fn left_out_by(&self, view: &GroupsView<'_>, slot: Id) -> Vec<Started> {
-        if view.log_differs() {
+    pub(crate) fn left_out_by(&self, around: &Around<'_>, slot: Id) -> Vec<Started> {
+        if around.log_differs {
             return vec![];
         }
-        let started_by = view.slots().get(&slot).map(|s| &s.outside.started_by);
+        let started_by = self.slots.get(&slot).map(|s| &s.outside.started_by);
         let placed = |s: &&Started| {
-            let readers = view.slot_readers_at(slot, s.logged);
-            readers.is_some_and(|r| self.holds_me(view, &r))
+            let readers = around.seen.slot_readers_at(slot, s.logged);
+            readers.is_some_and(|r| self.holds_me(around, &r))
         };
         let left_out = started_by.into_iter().flatten().filter(placed);
         left_out.copied().collect()
@@ -1137,54 +1142,57 @@ impl Groups {
     /// Whether they could surely have added it: the server had packages of
     /// its to do so by, which this device holds the secrets of and any clock
     /// takes that is off by less than a day.
-    pub(super) fn could_be_added(&self, view: &GroupsView<'_>) -> bool {
-        let server_now = view.server_clock().at(view.now());
+    pub(crate) fn could_be_added(&self, around: &Around<'_>) -> bool {
+        let server_now = around.session.server_clock().at(around.clock.now);
         let lasts = moose_e2ee::encryption::PACKAGE_VALID_FOR + PACKAGES_SETTLED;
-        self.clocks_agree(view)
-            && view.packages_dated().is_some_and(|(from, until)| {
-                from.saturating_add(PACKAGES_SETTLED) <= server_now
-                    && until >= server_now.saturating_add(lasts)
-            })
+        self.clocks_agree(around)
+            && around
+                .session
+                .packages_dated()
+                .is_some_and(|(from, until)| {
+                    from.saturating_add(PACKAGES_SETTLED) <= server_now
+                        && until >= server_now.saturating_add(lasts)
+                })
     }
 
     /// Whether the log gives this device to its own member in the slot's
     /// channels, whoever else lists it.
-    fn held_as_mine(&self, view: &GroupsView<'_>, slot: Id) -> bool {
-        view.current_readers(view.lead(slot))
-            .is_some_and(|r| self.holds_me(view, &r))
+    fn held_as_mine(&self, around: &Around<'_>, slot: Id) -> bool {
+        around
+            .seen
+            .current_readers(around.seen.lead(slot))
+            .is_some_and(|r| self.holds_me(around, &r))
     }
 
     /// This device is out of the slot's group: counts for how long, tells
     /// what keeps it out of the channels, if that changed, and sets when to
     /// look again.
-    fn still_outside(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        let by: Vec<PublicKey> = {
-            let view = host.view();
-            view.community()
-                .into_iter()
-                .flat_map(|c| self.contenders(&view, c))
-                .collect()
-        };
-        let now = host.now_ms();
-        host.slots_mut()
+    fn still_outside(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
+        let by: Vec<PublicKey> = around
+            .seen
+            .replay
+            .community
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| self.contenders(around, c))
+            .collect();
+        let now = around.clock.now_ms;
+        self.slots
             .entry(slot)
             .or_default()
             .outside
             .since
             .get_or_insert(now);
-        let (out_ms, waited) = {
-            let view = host.view();
-            (
-                self.out_ms(&view, slot),
-                self.waited_ms(&view, view.lead(slot)),
-            )
-        };
+        let (out_ms, waited) = (
+            self.out_ms(around, slot),
+            self.waited_ms(around, around.seen.lead(slot)),
+        );
         if (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited) {
-            host.keep(Keep::Soon);
+            out.keep(Keep::Soon);
         }
         // Whom it waits for turns on whether its member appears offline too.
-        self.online_changed(host);
-        let undecided = host.statuses_undecided_until();
+        self.online_changed(around);
+        let undecided = around.online.undecided_until;
         let next = [
             undecided.map(|until| until.saturating_sub(now)),
             (out_ms < AWAITS_AFTER_MS).then(|| AWAITS_AFTER_MS - out_ms),
@@ -1193,12 +1201,12 @@ impl Groups {
             (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS),
         ];
         {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
         }
         // Where the log holds it for its own member, apps let it in as any
         // other: only where that takes long does the other one matter.
-        let mine = self.held_as_mine(&host.view(), slot);
+        let mine = self.held_as_mine(around, slot);
         let place = if !by.is_empty() && (!mine || out_ms >= TOLD_AFTER_MS) {
             Place::Contested { by }
         } else if out_ms < TOLD_AFTER_MS {
@@ -1208,29 +1216,28 @@ impl Groups {
         } else {
             Place::Waiting
         };
-        for channel in host.slot_channels(slot) {
-            self.set_place(host, channel, &place);
+        for channel in around.seen.slot_channels(slot) {
+            self.set_place(out, channel, &place);
         }
-        self.tell_awaits(host, slot);
+        self.tell_awaits(around, out, slot);
     }
 
     /// Tells the app what the slot's channels wait for, if that changed.
-    fn tell_awaits(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        let wait = host.slots().get(&slot).and_then(|s| s.outside.start_at);
-        let long =
-            self.out_ms(&host.view(), slot) >= AWAITS_AFTER_MS && !self.contested(&host.view());
+    fn tell_awaits(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
+        let wait = self.slots.get(&slot).and_then(|s| s.outside.start_at);
+        let long = self.out_ms(around, slot) >= AWAITS_AFTER_MS && !self.contested(around);
         let what = match wait.filter(|_| long) {
             Some((WaitFor::Own, _)) => Some(Awaits::OwnDevice),
             Some((WaitFor::Turns, _)) => Some(Awaits::Others),
             // It is in within seconds.
             Some((WaitFor::WayBack | WaitFor::Nobody, _)) | None => None,
         };
-        self.set_awaits(host, slot, what);
+        self.set_awaits(around, out, slot, what);
     }
 
-    fn set_awaits(&mut self, host: &mut GroupsHost<'_>, slot: Id, what: Option<Awaits>) {
-        for channel in host.slot_channels(slot) {
-            let changed = host.channels_mut().get_mut(&channel).is_some_and(|ch| {
+    fn set_awaits(&mut self, around: &Around<'_>, out: &mut Out, slot: Id, what: Option<Awaits>) {
+        for channel in around.seen.slot_channels(slot) {
+            let changed = self.channels.get_mut(&channel).is_some_and(|ch| {
                 if ch.groups.awaits == what {
                     false
                 } else {
@@ -1239,14 +1246,14 @@ impl Groups {
                 }
             });
             if changed {
-                host.event(Event::Awaits { channel, what });
+                out.tell(Event::Awaits { channel, what });
             }
         }
     }
 
-    fn set_place(&mut self, host: &mut GroupsHost<'_>, channel: Id, place: &Place) {
+    fn set_place(&mut self, out: &mut Out, channel: Id, place: &Place) {
         let changed = {
-            let ch = host.channels_mut().entry(channel).or_default();
+            let ch = self.channels.entry(channel).or_default();
             if ch.groups.place != *place {
                 ch.groups.place = place.clone();
                 true
@@ -1255,7 +1262,7 @@ impl Groups {
             }
         };
         if changed {
-            host.event(Event::Place {
+            out.tell(Event::Place {
                 channel,
                 place: place.clone(),
             });
@@ -1263,48 +1270,47 @@ impl Groups {
     }
 
     /// Looks at each slot whose time to has come.
-    pub(super) fn look_outside(&mut self, host: &mut GroupsHost<'_>) {
-        let now = host.now_ms();
+    pub(crate) fn look_outside(&mut self, around: &Around<'_>, out: &mut Out) {
+        let now = around.clock.now_ms;
         let due = |s: &Slot| s.outside.look_at.is_some_and(|at| now >= at);
-        let slots: Vec<Id> = host
-            .slots()
+        let slots: Vec<Id> = self
+            .slots
             .iter()
             .filter(|(_, s)| due(s))
             .map(|(&slot, _)| slot)
             .collect();
         for slot in slots {
-            self.still_outside(host, slot);
+            self.still_outside(around, out, slot);
         }
     }
 
     /// The log moved: who lists this device may have changed.
-    pub(super) fn tell_contested(&mut self, host: &mut GroupsHost<'_>) {
+    pub(crate) fn tell_contested(&mut self, around: &Around<'_>, out: &mut Out) {
         let listed = {
-            let view = host.view();
-            let community = view.community();
-            community.is_some_and(|c| self.contenders(&view, c).next().is_some())
+            let community = around.seen.replay.community.as_ref();
+            community.is_some_and(|c| self.contenders(around, c).next().is_some())
         };
         let slots: Vec<Id> = {
-            let view = host.view();
             let told = |c: &Id| {
-                view.channels()
+                self.channels
                     .get(c)
                     .is_some_and(|ch| matches!(ch.groups.place, Place::Contested { .. }))
             };
-            view.slots()
+            self.slots
                 .iter()
                 .filter(|(slot, s)| {
-                    (listed && s.group.is_none()) || view.slot_channels(**slot).iter().any(told)
+                    (listed && s.group.is_none())
+                        || around.seen.slot_channels(**slot).iter().any(told)
                 })
                 .map(|(&slot, _)| slot)
                 .collect()
         };
         for slot in slots {
-            let channels = host.slot_channels(slot);
-            if channels.iter().any(|&c| host.can_read(c)) {
-                self.still_outside(host, slot);
+            let channels = around.seen.slot_channels(slot);
+            if channels.iter().any(|&c| around.seen.can_read(c)) {
+                self.still_outside(around, out, slot);
             } else {
-                self.tell_unlisted(host, &channels);
+                self.tell_unlisted(around, out, &channels);
             }
         }
     }
@@ -1312,45 +1318,49 @@ impl Groups {
     /// The log gives this device no place in `channels`. Where this member
     /// may view one and lists the device, that is because another member
     /// listed it first: once they are out, it is this member's.
-    pub(super) fn tell_unlisted(&mut self, host: &mut GroupsHost<'_>, channels: &[Id]) {
-        if !host.log_lists_this_device() {
+    pub(crate) fn tell_unlisted(&mut self, around: &Around<'_>, out: &mut Out, channels: &[Id]) {
+        if !around.seen.lists_this_device() {
             return;
         }
-        let me = host.identity();
-        let by: Vec<PublicKey> = {
-            let view = host.view();
-            view.community()
-                .into_iter()
-                .flat_map(|c| self.contenders(&view, c))
-                .collect()
-        };
-        let now = host.now();
+        let me = around.seen.me;
+        let by: Vec<PublicKey> = around
+            .seen
+            .replay
+            .community
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| self.contenders(around, c))
+            .collect();
+        let now = around.clock.now;
         for &channel in channels {
-            let known = host.current_readers(channel).is_some();
-            let views = host.community().is_some_and(|c| {
+            let known = around.seen.current_readers(channel).is_some();
+            let views = around.seen.replay.community.as_ref().is_some_and(|c| {
                 c.channel_permissions(&me, channel, now)
                     .contains(Permissions::VIEW_CHANNEL)
             });
             if known && views {
-                self.set_place(host, channel, &Place::Contested { by: by.clone() });
+                self.set_place(out, channel, &Place::Contested { by: by.clone() });
             }
         }
     }
 
     /// The slot's group holds this device and follows the log.
-    pub(super) fn inside(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        let channels = host.slot_channels(slot);
-        for &channel in &channels {
-            self.set_place(host, channel, &Place::In);
+    pub(crate) fn inside(&mut self, around: &Around<'_>, out: &mut Out, slot: Id, channels: &[Id]) {
+        for &channel in channels {
+            self.set_place(out, channel, &Place::In);
         }
-        self.outside_ended(host, slot);
-        host.lost_no_more(slot);
-        let untold = host
-            .slots_mut()
+        self.outside_ended(around, out, slot);
+    }
+
+    /// Tells who took this device out, if that is still to be told: once it
+    /// is in again, after [`Groups::inside`].
+    pub(crate) fn say_taken_out(&mut self, out: &mut Out, slot: Id, channels: Vec<Id>) {
+        let untold = self
+            .slots
             .get_mut(&slot)
             .and_then(|s| s.outside.untold.take());
         if let Some((by, times)) = untold {
-            host.event(Event::TakenOut {
+            out.tell(Event::TakenOut {
                 channels,
                 by,
                 times,
@@ -1361,15 +1371,21 @@ impl Groups {
     /// No welcome the server holds opens for this device, and no group holds
     /// it. It starts the slot's group again once it waited to be added, if
     /// it may: the fetch this comes after was the last look for a welcome.
-    pub(super) fn outside(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
-        if host.is_reading() {
+    pub(crate) fn outside(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        slot: Id,
+        writes: bool,
+    ) -> Then {
+        if around.session.is_reading() {
             // A replica adds nobody and takes no group: the wait goes on
             // once the hub is back.
-            return host.idle(self, slot);
+            return Then::Idle;
         }
-        let log = host.log_head();
+        let log = around.log_head();
         let needs_look = {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             match s.out_at {
                 None => false,
                 Some(out) => {
@@ -1380,48 +1396,50 @@ impl Groups {
             }
         };
         if needs_look {
-            return host.look_through(slot, false);
+            return Then::Look { starts: false };
         }
-        self.still_outside(host, slot);
+        self.still_outside(around, out, slot);
         // Judged by the log its starter knew, once that is here.
-        let left_out = self.left_out_by(&host.view(), slot);
+        let left_out = self.left_out_by(around, slot);
         for s in left_out {
             if s.logged <= log {
-                let sure = self.could_be_added(&host.view());
-                self.note_broken(host, slot, Some(s.by), s.before, s.epoch, sure);
+                let sure = self.could_be_added(around);
+                self.note_broken(around, out, slot, Some(s.by), s.before, s.epoch, sure);
             }
         }
         {
-            let started_by = &mut host.slots_mut().entry(slot).or_default().outside.started_by;
+            let started_by = &mut self.slots.entry(slot).or_default().outside.started_by;
             started_by.retain(|s| s.logged > log);
         }
-        let may = host.may_commit(slot) && !self.contested(&host.view());
-        let readers = host
-            .readers_with_me(host.lead(slot))
-            .filter(|r| may && self.holds_me(&host.view(), r));
+        let may = around.may_commit(slot) && !self.contested(around);
+        let readers = around
+            .seen
+            .readers_with_me(around.seen.lead(slot))
+            .filter(|r| may && self.holds_me(around, r));
         let Some((devices, large)) =
             readers.map(|r| (r.devices.len(), r.counted() > RESTART_DEVICES))
         else {
-            self.ask_to_add_anew(host, slot);
-            return host.idle(self, slot);
+            self.ask_to_add_anew(around, out, slot);
+            return Then::Idle;
         };
         // No other device may read here, so none will ever add this one: an
         // identity that was the channel's only reader moved to new keys,
         // say.
         let alone = devices == 1;
-        let wait = if self.left_behind(&host.view(), slot) {
+        let wait = if self.left_behind(around, slot) {
             WaitFor::WayBack
         } else {
-            self.who_could_add_it(&host.view(), slot)
+            self.who_could_add_it(around, slot)
         };
-        let (now, out_ms) = (host.now_ms(), self.out_ms(&host.view(), slot));
+        let (now, out_ms) = (around.clock.now_ms, self.out_ms(around, slot));
         // Everybody out at once takes turns; one taken out alone can't wait
         // for the turns of others who are in.
-        let bounded = self.is_bounded(&host.view(), slot);
-        let replaced = host.slots().get(&slot).and_then(|s| s.outside.replaced_at);
-        let turn = (replaced.filter(|_| bounded)).map(|at| self.start_turn(&host.view(), slot, at));
+        let bounded = self.is_bounded(around, slot);
+        let replaced = self.slots.get(&slot).and_then(|s| s.outside.replaced_at);
+        let turn =
+            (replaced.filter(|_| bounded)).map(|at| self.start_turn(around, slot, at, writes));
         let at = {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             let started = s.outside.started;
             let again = bounded && (s.restarts.lately(now) || s.rounds.again(now));
             let way_back = match (again, turn) {
@@ -1458,52 +1476,52 @@ impl Groups {
             s.outside.start_at = Some((wait, at));
             at
         };
-        self.tell_awaits(host, slot);
+        self.tell_awaits(around, out, slot);
         let others = matches!(wait, WaitFor::Turns | WaitFor::Own);
         if others && large {
             // To the others it may be in there still. That one of them adds it
             // anew costs everybody far less than a new group.
-            if !host.log_differs() {
-                self.ask_anew(host, slot);
+            if !around.log_differs {
+                self.ask_anew(around, out, slot);
             }
-            if !host.slots()[&slot].outside.put_out {
-                return host.idle(self, slot);
+            if !self.slots[&slot].outside.put_out {
+                return Then::Idle;
             }
         }
         if out_ms < at && !alone {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             let at = now + (at - out_ms);
             s.turn_at = Some(s.turn_at.filter(|t| *t > now).map_or(at, |t| t.min(at)));
-            return host.idle(self, slot);
+            return Then::Idle;
         }
         // Started at the epoch the last page gives.
-        host.look_through(slot, true);
+        Then::Look { starts: true }
     }
 
     /// Who online could have a device in the slot's group: one that may read
     /// there, of a member who was one by the group's last commit. Who is
     /// online is told by person, so another device of this member's own may
     /// be open or not. Not known: as if somebody could.
-    fn who_could_add_it(&self, view: &GroupsView<'_>, slot: Id) -> WaitFor {
+    fn who_could_add_it(&self, around: &Around<'_>, slot: Id) -> WaitFor {
         let (Some(community), Some(readers), Some(at)) = (
-            view.community(),
-            view.current_readers(view.lead(slot)),
-            view.slots().get(&slot).and_then(|s| s.outside.group_head),
+            around.seen.replay.community.as_ref(),
+            around.seen.current_readers(around.seen.lead(slot)),
+            self.slots.get(&slot).and_then(|s| s.outside.group_head),
         ) else {
             return WaitFor::Turns;
         };
-        let (me, device) = (view.identity(), view.device().device_key());
+        let (me, device) = (around.seen.me, around.device.device_key());
         let was_there = |who| {
             let member = community.members.get(who);
             member.is_some_and(|m| m.joined_sequence <= at)
         };
         let devices = readers.devices.iter().filter(|(d, _)| **d != device);
         let mut there = devices.map(|(_, who)| who).filter(|who| was_there(who));
-        let others = |who: &PublicKey| *who != me && view.online().contains(who);
-        if !view.presence_known() || there.clone().any(others) {
+        let others = |who: &PublicKey| *who != me && around.online.who.contains(who);
+        if !around.online.known || there.clone().any(others) {
             WaitFor::Turns
         } else if there.any(|who| *who == me) {
-            match view.appears_offline() {
+            match around.online.appears_offline {
                 Some(false) => WaitFor::Own,
                 _ => WaitFor::Turns,
             }
@@ -1515,32 +1533,31 @@ impl Groups {
     /// Who is online, or whether this member appears so, may have changed:
     /// where that changes what this device waits for
     /// to be in a group, it looks again now.
-    pub(super) fn online_changed(&mut self, host: &mut GroupsHost<'_>) {
+    pub(crate) fn online_changed(&mut self, around: &Around<'_>) {
         let waiting: Vec<Id> = {
-            let view = host.view();
-            view.slots()
+            self.slots
                 .iter()
                 .filter(|(slot, s)| match s.outside.start_at {
                     Some((WaitFor::WayBack, _)) | None => false,
-                    Some((wait, _)) => wait != self.who_could_add_it(&view, **slot),
+                    Some((wait, _)) => wait != self.who_could_add_it(around, **slot),
                 })
                 .map(|(&slot, _)| slot)
                 .collect()
         };
-        let now = host.now_ms();
+        let now = around.clock.now_ms;
         for slot in waiting {
-            host.slots_mut().get_mut(&slot).expect("present").turn_at = Some(now);
+            self.slots.get_mut(&slot).expect("present").turn_at = Some(now);
         }
     }
 
     /// How long this device leaves between its starts of the slot's group.
-    fn restart_waits(&self, view: &GroupsView<'_>, slot: Id) -> &'static [u64] {
-        if self.is_bounded(view, slot) {
-            if self.writes(view, slot) {
+    fn restart_waits(&self, around: &Around<'_>, slot: Id, writes: bool) -> &'static [u64] {
+        if self.is_bounded(around, slot) {
+            if writes {
                 return &[0];
             }
             &RESTART_WAITS_MS
-        } else if view.slots().get(&slot).is_some_and(|s| s.outside.put_out) {
+        } else if self.slots.get(&slot).is_some_and(|s| s.outside.put_out) {
             &RESTART_WAITS_ALONE_MS
         } else {
             &RESTART_WAITS_MS
@@ -1551,16 +1568,26 @@ impl Groups {
     /// at epoch `at`: once the server told it that no other device is doing
     /// so. It asks each time, also after another's: the server counts claims,
     /// so nobody can hold one for long, and changes wait for whoever does.
-    pub(super) fn claim_restart(&mut self, host: &mut GroupsHost<'_>, slot: Id, at: u64) -> Turn {
-        if self.contested(&host.view()) {
+    pub(crate) fn claim_restart(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        slot: Id,
+        at: u64,
+        writes: bool,
+    ) -> Turn {
+        if self.contested(around) {
             return Turn::Later;
         }
-        let Some(readers) = host.readers_with_me(host.lead(slot)) else {
+        let Some(readers) = around.seen.readers_with_me(around.seen.lead(slot)) else {
             return Turn::Later;
         };
-        let (now, waits) = (host.now_ms(), self.restart_waits(&host.view(), slot));
+        let (now, waits) = (
+            around.clock.now_ms,
+            self.restart_waits(around, slot, writes),
+        );
         {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             // Nothing is claimed that can't be used at once.
             let from = s.restart_from.unwrap_or(0).max(s.restarts.next(waits));
             if now < from {
@@ -1572,7 +1599,7 @@ impl Groups {
                 return Turn::Now;
             }
         }
-        host.request(
+        out.ask(
             Pending::RestartLease { slot },
             Request::ClaimCommit(pb::ClaimCommit {
                 group: slot,
@@ -1586,22 +1613,22 @@ impl Groups {
     /// The server answered the claim to start the slot's group again:
     /// another device holds it (`other`), or this one goes on, after a look
     /// at what the group has become meanwhile.
-    pub(super) fn restart_claimed(
+    pub(crate) fn restart_claimed(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
         slot: Id,
         lease: &pb::CommitLease,
     ) {
-        let now = host.now_ms();
+        let now = around.clock.now_ms;
         let left = lease
             .expires_at
-            .saturating_sub(host.server_clock().at(host.now()));
-        let left = match self.clocks_agree(&host.view()) {
+            .saturating_sub(around.session.server_clock().at(around.clock.now));
+        let left = match self.clocks_agree(around) {
             true => (left.max(1) * 1000).min(LEASE_WAIT_MS),
             false => LEASE_WAIT_MS,
         };
         {
-            let s = host.slots_mut().entry(slot).or_default();
+            let s = self.slots.entry(slot).or_default();
             if lease.other {
                 let from = now + left + random_below(TAKEN_OUT_SPREAD_MS);
                 s.restart_from = Some(from);
@@ -1611,18 +1638,17 @@ impl Groups {
                 s.again = true;
             }
         }
-        host.idle(self, slot);
     }
 
     /// Whether this device may start the slot's group again now; if only
     /// later, it looks again then.
-    pub(super) fn may_restart(&mut self, host: &mut GroupsHost<'_>, slot: Id) -> bool {
-        if self.contested(&host.view()) {
+    pub(crate) fn may_restart(&mut self, around: &Around<'_>, slot: Id, writes: bool) -> bool {
+        if self.contested(around) {
             return false;
         }
-        let (now, out_ms) = (host.now_ms(), self.out_ms(&host.view(), slot));
-        let waits = self.restart_waits(&host.view(), slot);
-        let s = host.slots_mut().entry(slot).or_default();
+        let (now, out_ms) = (around.clock.now_ms, self.out_ms(around, slot));
+        let waits = self.restart_waits(around, slot, writes);
+        let s = self.slots.entry(slot).or_default();
         match s.restarts.start(now, waits) {
             Ok(()) => {
                 s.outside.started = out_ms;
@@ -1701,7 +1727,7 @@ pub(crate) mod tests {
                 entry(1, change),
             ]);
             assert_eq!(
-                e.groups.contested_since(&GroupsView::new(&e), 0),
+                e.groups.contested_since(&e.groups_around(), 0),
                 listed,
                 "{:?}",
                 e.log()[1]
@@ -1758,11 +1784,11 @@ pub(crate) mod tests {
         let (mut community, _) = Community::found(&sign_entry(&mine, 0, None, 1, found)).unwrap();
         // Applied, the rotation made the other member's document this one's.
         e.set_community(Some(community.clone()));
-        assert!(!e.groups.contested_since(&GroupsView::new(&e), 0));
+        assert!(!e.groups.contested_since(&e.groups_around(), 0));
         // Kept only as a dispute, it made nobody this member.
         community.disputed.insert(me, 0);
         e.set_community(Some(community));
-        assert!(e.groups.contested_since(&GroupsView::new(&e), 0));
+        assert!(e.groups.contested_since(&e.groups_around(), 0));
     }
 
     /// Puts something nothing can be sealed to in place of every key above
@@ -2468,7 +2494,10 @@ pub(crate) mod tests {
     fn one_after_the_other_starts_a_group_those_who_write_first_and_those_online_next() {
         let (mut r, them) = four();
         let slot = r.channel;
-        let turn = |e: &Engine, at| e.groups.start_turn(&GroupsView::new(e), slot, at);
+        let turn = |e: &Engine, at| {
+            e.groups
+                .start_turn(&e.groups_around(), slot, at, e.writes(slot))
+        };
         let mut engines = vec![];
         for other in them {
             let mut o = r.beside(other).e;

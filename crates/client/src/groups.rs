@@ -14,23 +14,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::PublicKey;
-use moose_e2ee::encryption::{
-    Device, EncryptionError, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id,
-};
+use moose_e2ee::encryption::{Device, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id};
 use moose_proto::v1 as pb;
 
 use crate::layout::Seen;
 use crate::out::Clock;
 use crate::session::Session;
-use crate::{ClientError, Engine, Keys, Readers};
+use crate::{Engine, Keys};
 use apart::{Stays, TextKey, Unopened};
-use host::{GroupsHost, GroupsView};
+use host::GroupsHost;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 use opened::Openings;
-use place::{Awaits, Place, Started};
+use place::{Awaits, Place};
 use slot::Slot;
 
 pub(crate) mod apart;
+#[allow(dead_code)]
 mod host;
 pub(crate) mod missing_keys;
 pub(crate) mod opened;
@@ -47,14 +46,12 @@ pub(crate) struct Around<'a> {
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
     pub(crate) clock: Clock,
-    #[allow(dead_code)]
     pub(crate) online: Online<'a>,
     /// This device's log isn't the one the server keeps.
     pub(crate) log_differs: bool,
 }
 
 /// What presence knows of who is online, as groups may see it.
-#[allow(dead_code)]
 pub(crate) struct Online<'a> {
     pub(crate) who: &'a BTreeSet<PublicKey>,
     /// This connection has heard who is online.
@@ -67,6 +64,12 @@ pub(crate) struct Online<'a> {
 }
 
 impl Around<'_> {
+    /// The sequence number of the log's newest entry.
+    pub(crate) fn log_head(&self) -> u64 {
+        let community = self.seen.replay.community.as_ref();
+        community.map_or(0, |c| c.head_sequence)
+    }
+
     /// Whether this device may send in a channel the slot carries, and so
     /// move its group; a replica's it never moves, nor one whose followers
     /// go by another log.
@@ -573,6 +576,7 @@ impl Engine {
     // Groups work can enqueue requests and events. Some host callbacks swap
     // the state back into the engine and call functions that enter Groups
     // again, so never call this while Groups is already borrowed here.
+    #[allow(dead_code)]
     fn with_groups<T>(&mut self, f: impl FnOnce(&mut Groups, &mut GroupsHost<'_>) -> T) -> T {
         let mut groups = std::mem::take(&mut self.groups);
         self.groups.channels = std::mem::take(&mut groups.channels);
@@ -582,156 +586,5 @@ impl Engine {
         groups.slots = std::mem::take(&mut self.groups.slots);
         self.groups = groups;
         result
-    }
-
-    pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
-        self.with_groups(|groups, host| groups.replace_in_turn(host, slot, at))
-    }
-
-    pub(crate) fn is_bounded(&self, slot: Id) -> bool {
-        self.groups.is_bounded(&GroupsView::new(self), slot)
-    }
-
-    pub(crate) fn heard_beside(&mut self, slot: Id, who: PublicKey) {
-        self.with_groups(|groups, host| groups.heard_beside(host, slot, who));
-    }
-
-    pub(crate) fn start_again(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
-        self.with_groups(|groups, host| groups.start_again(host, slot, at))
-    }
-
-    pub(crate) fn let_go(&mut self, slot: Id) -> Result<(), ClientError> {
-        self.with_groups(|groups, host| groups.let_go(host, slot))
-    }
-
-    pub(crate) fn somebody_may_add_anew(&mut self) {
-        self.with_groups(|groups, host| groups.somebody_may_add_anew(host));
-    }
-
-    pub(crate) fn asked_to_add_anew(&mut self, ask: &pb::ToAddAnew) {
-        self.with_groups(|groups, host| groups.asked_to_add_anew(host, ask));
-    }
-
-    pub(crate) fn asked_anew(&self, slot: Id, group: &Group) -> BTreeSet<PublicKey> {
-        self.groups.asked_anew(&GroupsView::new(self), slot, group)
-    }
-
-    pub(crate) fn added_anew(&mut self, slot: Id) {
-        self.with_groups(|groups, host| groups.added_anew(host, slot));
-    }
-
-    pub(crate) fn holds_me(&self, readers: &Readers) -> bool {
-        self.groups.holds_me(&GroupsView::new(self), readers)
-    }
-
-    pub(crate) fn contested(&self) -> bool {
-        self.groups.contested(&GroupsView::new(self))
-    }
-
-    pub(crate) fn outside_paused(&mut self) {
-        self.with_groups(|groups, host| groups.outside_paused(host));
-    }
-
-    pub(crate) fn outside_ended(&mut self, slot: Id) {
-        self.with_groups(|groups, host| groups.outside_ended(host, slot));
-    }
-
-    pub(crate) fn all_outside_ended(&mut self) {
-        self.with_groups(|groups, host| groups.all_outside_ended(host));
-    }
-
-    pub(crate) fn waited_ms(&self, channel: Id) -> u64 {
-        self.groups.waited_ms(&GroupsView::new(self), channel)
-    }
-
-    pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
-        self.with_groups(|groups, host| groups.taken_out(host, slot, group, readers));
-    }
-
-    pub(crate) fn note_meddling(&mut self, slot: Id, by: PublicKey, before: u64, epoch: u64) {
-        self.with_groups(|groups, host| {
-            groups.note_meddling(host, slot, by, before, epoch);
-        });
-    }
-
-    pub(crate) fn note_broken(
-        &mut self,
-        slot: Id,
-        by: Option<PublicKey>,
-        before: u64,
-        epoch: u64,
-        sure: bool,
-    ) {
-        self.with_groups(|groups, host| {
-            groups.note_broken(host, slot, by, before, epoch, sure);
-        });
-    }
-
-    pub(crate) fn own_change_ordered(&mut self, slot: Id, started: bool) {
-        self.with_groups(|groups, host| groups.own_change_ordered(host, slot, started));
-    }
-
-    pub(crate) fn noted_saved(&self) -> Vec<pb::GroupNoted> {
-        self.groups.noted_saved(&GroupsView::new(self))
-    }
-
-    pub(crate) fn restore_noted(&mut self, groups: &[pb::GroupNoted]) {
-        self.with_groups(|state, host| state.restore_noted(host, groups));
-    }
-
-    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
-        self.with_groups(|groups, host| groups.renamed(host, old, new));
-    }
-
-    pub(crate) fn server_ahead(&self) -> Option<i64> {
-        self.groups.server_ahead(&GroupsView::new(self))
-    }
-
-    pub(crate) fn clocks_agree(&self) -> bool {
-        self.groups.clocks_agree(&GroupsView::new(self))
-    }
-
-    pub(crate) fn is_their_doing(&self, e: &EncryptionError) -> bool {
-        self.groups.is_their_doing(&GroupsView::new(self), e)
-    }
-
-    pub(crate) fn left_out_by(&self, slot: Id) -> Vec<Started> {
-        self.groups.left_out_by(&GroupsView::new(self), slot)
-    }
-
-    pub(crate) fn could_be_added(&self) -> bool {
-        self.groups.could_be_added(&GroupsView::new(self))
-    }
-
-    pub(crate) fn look_outside(&mut self) {
-        self.with_groups(|groups, host| groups.look_outside(host));
-    }
-
-    pub(crate) fn tell_contested(&mut self) {
-        self.with_groups(|groups, host| groups.tell_contested(host));
-    }
-
-    pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
-        self.with_groups(|groups, host| groups.tell_unlisted(host, channels));
-    }
-
-    pub(crate) fn inside(&mut self, slot: Id) {
-        self.with_groups(|groups, host| groups.inside(host, slot));
-    }
-
-    pub(crate) fn outside(&mut self, slot: Id) {
-        self.with_groups(|groups, host| groups.outside(host, slot));
-    }
-
-    pub(crate) fn online_changed(&mut self) {
-        self.with_groups(|groups, host| groups.online_changed(host));
-    }
-
-    pub(crate) fn restart_claimed(&mut self, slot: Id, lease: &pb::CommitLease) {
-        self.with_groups(|groups, host| groups.restart_claimed(host, slot, lease));
-    }
-
-    pub(crate) fn may_restart(&mut self, slot: Id) -> bool {
-        self.with_groups(|groups, host| groups.may_restart(host, slot))
     }
 }

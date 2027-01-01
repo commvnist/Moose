@@ -62,6 +62,13 @@ impl Outbox {
         self.queues.entry(channel).or_default().push_front(item);
     }
 
+    /// Whether a text or a pin change waits in one of `channels`.
+    pub(crate) fn any_written(&self, channels: &[Id]) -> bool {
+        let written = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_));
+        let mut waiting = channels.iter().filter_map(|c| self.queues.get(c));
+        waiting.any(|queue| queue.iter().any(written))
+    }
+
     /// Puts what waits in `channel` that `waits` says is held, one for each
     /// item, behind the rest, each side in the order it had.
     pub(crate) fn pass(&mut self, channel: Id, waits: &[bool]) {

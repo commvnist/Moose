@@ -139,6 +139,21 @@ pub(crate) struct Seen<'a> {
 }
 
 impl Seen<'_> {
+    /// The log's document of this identity lists this device.
+    pub(crate) fn lists_this_device(&self) -> bool {
+        self.replay
+            .community
+            .as_ref()
+            .and_then(|c| c.members.get(&self.me))
+            .is_some_and(|m| {
+                m.identity
+                    .document()
+                    .devices
+                    .iter()
+                    .any(|d| d.device_key == self.device)
+            })
+    }
+
     /// Whether text channels share groups by readers here.
     pub(crate) fn shared(&self) -> bool {
         self.layout.shared()

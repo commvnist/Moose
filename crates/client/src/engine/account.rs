@@ -489,17 +489,7 @@ impl Engine {
 
     /// The log's document of this identity lists this device.
     pub fn log_lists_this_device(&self) -> bool {
-        self.replay
-            .community
-            .as_ref()
-            .and_then(|c| c.members.get(&self.identity()))
-            .is_some_and(|m| {
-                m.identity
-                    .document()
-                    .devices
-                    .iter()
-                    .any(|d| d.device_key == self.keys.device.public())
-            })
+        self.seen().lists_this_device()
     }
 
     /// The log should take this device's document: it doesn't list this
