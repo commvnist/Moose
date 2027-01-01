@@ -16134,8 +16134,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
-    case "openFile":
-      return fileSvc.fetchFile(request.where, request.channel, request.message, request.index);
+    case "openFile": case "openDownload": case "nextOfDownload": case "closeDownload":
+      return fileSvc.asked(request);
     case "search": {
       const where = request.conversation ?? active;
       return searchSvc.search(where, !!request.conversation, request.everywhere, request.query, request.limit);

@@ -6,8 +6,9 @@
 
 import { FileHash, attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
+import { Downloads, fetchFailure, type Source } from "./downloads";
 import { FileChanged, PIECE_MOST, sendInPieces } from "./pieces";
-import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo, type FileSecret } from "../fileRead";
+import { FileSecrets, fetchSealed, type FileSecret } from "../fileRead";
 import { Cleanings, type CleanAnswer } from "../shared/cleaning";
 import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../shared/hidden";
 import { roomFor } from "../pictures";
@@ -15,9 +16,8 @@ import { legible } from "../legible";
 import { hexOf } from "../shared/bytes";
 import { originOf } from "../shared/links";
 import { reach } from "../shared/ways";
-import { refusalOf } from "../shared/refusal";
 import { numberOf } from "../shared/rich";
-import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type UploadChip } from "../shared/protocol/files";
+import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type FilesRequest, type UploadChip } from "../shared/protocol/files";
 import type { Push, View } from "../shared/protocol";
 import type { Place, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
@@ -140,6 +140,7 @@ export class FilesService {
   /// The secrets of each file messages shown carry, by blob; they stay in
   /// this worker, and the page names a file by its blob alone.
   private readonly fileSecrets = new FileSecrets();
+  private readonly downloads = new Downloads((where, channel, message, index) => this.sourceOf(where, channel, message, index));
   private readonly uploads = new Map<string, Upload>();
   /// Uploads waiting for the server's answer, by `${where}#${handle}`; `lost`
   /// where none can come any more, as the connection is gone.
@@ -622,18 +623,40 @@ export class FilesService {
     return this.anew(u);
   }
 
-  /// Fetches and opens file `index` of message `message` shown at `where`.
-  /// The server's answer must be the sealed size of the size the sender
-  /// gave (padded, where the message says so), so a file can't be larger
-  /// than its message says (an image shown unasked is at most 20 MB), and
-  /// no more than that is read. Padding is cut off after opening.
-  async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
+  /// What was asked of a file shown: it whole, or a little of it at a time.
+  asked(request: Extract<FilesRequest, { op: "openFile" | "openDownload" | "nextOfDownload" | "closeDownload" }>) {
+    switch (request.op) {
+      case "openFile":
+        return this.fetchFile(request.where, request.channel, request.message, request.index);
+      case "openDownload":
+        return this.downloads.start(request.where, request.channel, request.message, request.index);
+      case "nextOfDownload":
+        return this.downloads.next(request.id);
+      case "closeDownload":
+        this.downloads.close(request.id);
+        return null;
+    }
+  }
+
+  /// Where file `index` of message `message` shown at `where` is, and what its
+  /// message said of it.
+  private sourceOf(where: string, channel: number, message: number, index: number): Source {
     const f = this.fileSecrets.get(where, channel, message, index);
     // A community that moved has its files at the server it is at now.
     const { host, space } = mediaAt(where);
     // Its server may keep another conversation's file of the same id too.
     const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}` };
+  }
+
+  /// Fetches and opens file `index` of message `message` shown at `where`.
+  /// The server's answer must be the sealed size of the size the sender
+  /// gave (padded, where the message says so), so a file can't be larger
+  /// than its message says (an image shown unasked is at most 20 MB), and
+  /// no more than that is read. Padding is cut off after opening.
+  async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
+    const { url, file: f } = this.sourceOf(where, channel, message, index);
     let expected: number;
     try {
       expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
@@ -683,7 +706,7 @@ export class FilesService {
     let began = false;
     try {
       sealed = await fetchSealed(async (from) => {
-        const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
+        const response = await fetch(url, {
           headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
           cache: "no-store",
         });
@@ -691,14 +714,7 @@ export class FilesService {
         return response;
       }, expected);
     } catch (e) {
-      if (e instanceof Refused) {
-        if (e.response.status !== 404) throw new Problem(await refusalOf(e.response, "The server"));
-        letGo(e.response);
-        throw new Problem("This file is no longer available.");
-      }
-      if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
-      if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
-      throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
+      throw await fetchFailure(e, began);
     }
     try {
       const opened = opens(sealed);

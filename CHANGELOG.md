@@ -16,6 +16,8 @@ doesn't exist.
 
 ### Changed
 
+- **A file over 50 MB is saved straight to the disk**, without being held in
+  memory first, with its progress shown and a button to cancel.
 - **A large file is uploaded piece by piece.** One cut off goes on where it
   stood, and one that changes on your device meanwhile isn't sent.
 - **A server that keeps a copy of a conversation takes large files piece by

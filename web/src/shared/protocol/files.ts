@@ -129,4 +129,9 @@ export type FilesRequest =
   /// Fetches and opens a file a message carries: answers a Blob, typed
   /// only for the image types shown inline. `where` is the server's host,
   /// or the conversation's key.
-  | { op: "openFile"; where: string; channel: number; message: number; index: number };
+  | { op: "openFile"; where: string; channel: number; message: number; index: number }
+  /// The same file a little at a time, for the disk: answers { id, size, type },
+  /// then `nextOfDownload` { bytes } until it answers { sha256 }.
+  | { op: "openDownload"; where: string; channel: number; message: number; index: number }
+  | { op: "nextOfDownload"; id: string }
+  | { op: "closeDownload"; id: string };

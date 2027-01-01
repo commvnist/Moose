@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { FIREFOX, WEBKIT } from "./engine";
+import { serveSave } from "./saveHarness";
 
 const DISK = process.env.MOOSE_SMALL_DISK ?? "";
 const ROUNDS = Number(process.env.MOOSE_SMALL_ROUNDS ?? 1);
@@ -173,3 +174,35 @@ for (const room of [24, 26, 28, 31, 34, 40, 60, 90])
     expect(counted).toBeGreaterThan(0);
     expect(lost).toEqual([]);
   });
+
+test("a download a full disk has no room for leaves no copy and says so", async ({ playwright }) => {
+  const saving = await serveSave();
+  const profile = mkdtempSync(`${DISK}/profile-`);
+  const context = await playwright.chromium.launchPersistentContext(profile);
+  try {
+    const page = await context.newPage();
+    await page.goto(saving.resolvedUrls!.local[0]);
+    leave(20 * MB);
+    const done = await page.evaluate(async () => {
+      const [session, save] = ["/src/session.ts", "/src/log/save.ts"];
+      await import(session);
+      Object.assign(window, { showSaveFilePicker: undefined });
+      Object.assign((window as any).t, { size: 200_000_000 });
+      const { saveLarge } = await import(save);
+      const failed: string | null = await saveLarge({ where: "w", channel: 1, message: 1, index: 0 }, "big.bin", { signal: new AbortController().signal, progress: () => {} }).then(
+        () => null,
+        (e: Error) => e.message,
+      );
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("saving", { create: true });
+      let copies = 0;
+      for await (const _ of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) copies++;
+      return { failed, copies };
+    });
+    expect(done).toEqual({ failed: "This browser has no room for a file this large. Use the desktop app, or Chrome or Edge.", copies: 0 });
+  } finally {
+    await context.close();
+    rmSync(filler, { force: true });
+    rmSync(profile, { recursive: true, force: true });
+    await saving.close();
+  }
+});

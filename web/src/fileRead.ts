@@ -142,3 +142,67 @@ export async function fetchSealed(
     }
   }
 }
+
+/// The same file a sealed chunk of `chunk` bytes at a time, for one that is
+/// never held whole. Nothing is read before the next chunk is asked for, so a
+/// slow disk slows the fetch. One that breaks off goes on where it stopped;
+/// a server that gives no parts has what came already passed over.
+export async function* sealedChunks(
+  ask: (from: number) => Promise<Response>,
+  expected: number,
+  chunk: number,
+  wait: (ms: number) => Promise<unknown>,
+): AsyncGenerator<Uint8Array<ArrayBuffer>, void> {
+  /// The bytes taken, and how many of the chunk being filled.
+  let at = 0;
+  let held = 0;
+  let filling = new Uint8Array(Math.min(chunk, expected));
+  let began = false;
+  for (let tries = 0; at < expected; ) {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await ask(at);
+      if (!response.ok) throw new Refused(response);
+      began = true;
+      let passed = response.status === 206 ? 0 : at;
+      if (response.status === 206 && response.headers.get("content-range") !== `bytes ${at}-${expected - 1}/${expected}`) {
+        letGo(response);
+        throw new WrongLength();
+      }
+      if (!response.body) throw new WrongLength();
+      reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let rest = value.subarray(Math.min(passed, value.length));
+        passed -= value.length - rest.length;
+        if (at + rest.length > expected) throw new WrongLength();
+        while (rest.length > 0) {
+          const take = Math.min(rest.length, filling.length - held);
+          filling.set(rest.subarray(0, take), held);
+          held += take;
+          at += take;
+          rest = rest.subarray(take);
+          tries = 0;
+          if (held === filling.length) {
+            const whole = filling;
+            filling = new Uint8Array(Math.min(chunk, expected - at));
+            held = 0;
+            yield whole;
+          }
+        }
+      }
+      if (at < expected) throw new CutShort();
+    } catch (error) {
+      // As in `fetchSealed`.
+      const passes = error instanceof Refused ? error.response.status >= 502 && error.response.status <= 504 : error instanceof CutShort || !(error instanceof WrongLength || error instanceof FileTooLarge);
+      if (!began || !passes) throw error;
+      const ms = GO_ON_MS[tries++];
+      if (ms === undefined) throw error;
+      if (error instanceof Refused) letGo(error.response);
+      await wait(ms);
+    } finally {
+      void reader?.cancel().catch(() => undefined);
+    }
+  }
+}

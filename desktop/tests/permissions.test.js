@@ -73,6 +73,18 @@ test("only the app's pages may share a screen", () => {
   }
 });
 
+// A large download is written to the file the person picked. Refused by
+// either handler, the dialog opens and the write then fails.
+test("only the app's own pages may write files", () => {
+  assert.equal(mayRequest("fileSystem", { requestingUrl: page, securityOrigin: page }, APP), true);
+  assert.equal(mayRequest("fileSystem", { requestingUrl: page }, APP), true);
+  assert.equal(mayCheck("fileSystem", "https://chat.example", {}, APP), true);
+  for (const url of ["https://other.example/", "moose-app://setup/index.html", "moose-app://picker/index.html", "not a url"]) {
+    assert.equal(mayRequest("fileSystem", { requestingUrl: url, securityOrigin: url }, APP), false, url);
+    assert.equal(mayCheck("fileSystem", url, {}, APP), false, url);
+  }
+});
+
 test("a page's mute key becomes a shortcut only if it can't take what the person types", () => {
   assert.equal(accelerator("Ctrl+Shift+KeyM"), "Control+Shift+M");
   assert.equal(accelerator("Ctrl+Digit1"), "Control+1");

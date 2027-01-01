@@ -76,7 +76,9 @@ answered only for the app's own pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
 clipboard and, on the app's own pages only, the microphone, camera and
-screen for calls, notifications and full screen (`src/permissions.js`), and Electron fuses that stop the program from running as plain
+screen for calls, notifications, full screen and writing a file the person
+picked (`src/permissions.js`), and Electron fuses that stop the program from
+running as plain
 Node, taking Node options or an inspector from its environment, or loading
 the app from anywhere but its archive, which on Windows and macOS is also
 checked against a hash built into the program (electron-builder embeds no
