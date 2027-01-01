@@ -54,6 +54,7 @@ use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
+use crate::notify::places::{Places, stored_level};
 use crate::servers::{Names, body_within};
 use crate::{App, push_line, random_bytes};
 
@@ -94,9 +95,16 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// gone takes under 400 bytes. A member chooses their home, so it may be
 /// any server.
 const WAKES_ANSWER_BYTES: usize = 4096;
-/// `SetWake` levels as stored.
-const LEVEL_MENTIONS: i16 = 1;
-const LEVEL_ALL: i16 = 2;
+/// `SetWake` levels as stored. A row is at NONE only while some channel has
+/// another level.
+pub(crate) const LEVEL_NONE: i16 = 0;
+pub(crate) const LEVEL_MENTIONS: i16 = 1;
+pub(crate) const LEVEL_ALL: i16 = 2;
+
+/// A wake's home, token, level and places.
+type WakeRow = (String, Vec<u8>, i16, Vec<u8>);
+/// The same after the device it is of.
+type DeviceRow = (Vec<u8>, String, Vec<u8>, i16, Vec<u8>);
 
 /// Why a device is woken. Serialized lowercase in requests and pushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +173,8 @@ pub(crate) enum Why {
     Direct,
     /// It mentions the device's member.
     Mention,
+    /// A reply in a thread the device follows.
+    Followed,
     /// Neither: only who asked for every message is woken.
     Other,
 }
@@ -173,7 +183,9 @@ impl Why {
     /// The wake it makes for a device that asked for `level`.
     fn kind(self, level: i16) -> Option<Kind> {
         match self {
-            Why::Direct => Some(Kind::Message),
+            _ if level == LEVEL_NONE => None,
+            // Not a mention, which the push would call it.
+            Why::Direct | Why::Followed => Some(Kind::Message),
             Why::Mention => Some(Kind::Mention),
             Why::Other => (level == LEVEL_ALL).then_some(Kind::All),
         }
@@ -909,23 +921,19 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, S
 
 // -- Gateway: devices' wakes here -----------------------------------------------
 
-/// Answers `SetWake`: keeps (or, with an empty token or level NONE, drops)
-/// this device's wake in this space, naming the member's home as the log
-/// does.
+/// Answers `SetWake`: keeps (or, with an empty token, or level NONE and no
+/// channel that notifies, drops) this device's wake in this space, naming
+/// the member's home as the log does.
 pub async fn set_wake(
     app: &App,
     community: &CommunityService,
     session: &Session,
     w: &pb::SetWake,
 ) -> Result<(), Refusal> {
-    let level = match pb::WakeLevel::try_from(w.level) {
-        Ok(pb::WakeLevel::All) => Some(LEVEL_ALL),
-        Ok(pb::WakeLevel::Mentions | pb::WakeLevel::Unspecified) => Some(LEVEL_MENTIONS),
-        Ok(pb::WakeLevel::None) => None,
-        Err(_) => return Err(ApiError::malformed().into()),
-    };
-    let keep = level.filter(|_| !w.token.is_empty());
-    if keep.is_some() && w.token.len() != TOKEN_LEN {
+    let level = stored_level(w.level)?;
+    let places = Places::parse(w)?;
+    let keep = !w.token.is_empty() && (level != LEVEL_NONE || places.any_loud());
+    if keep && w.token.len() != TOKEN_LEN {
         return Err(ApiError::malformed().into());
     }
     if !community
@@ -937,26 +945,27 @@ pub async fn set_wake(
     let space = community.space() as i64;
     let device = session.device.as_bytes().as_slice();
     match keep {
-        Some(level) => {
+        true => {
             let Some(home) = community.home_of(&session.identity).await else {
                 return Err(ApiError::not_permitted().into());
             };
             sqlx::query(
-                "INSERT INTO push_wakes (space, device, home, token, level, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, now())
+                "INSERT INTO push_wakes (space, device, home, token, level, places, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, now())
                  ON CONFLICT (space, device) DO UPDATE
-                 SET home = $3, token = $4, level = $5, updated_at = now()",
+                 SET home = $3, token = $4, level = $5, places = $6, updated_at = now()",
             )
             .bind(space)
             .bind(device)
             .bind(home.to_string())
             .bind(&w.token)
             .bind(level)
+            .bind(Places::kept(w))
             .execute(&app.pool)
             .await
             .map_err(ServerError::from)?;
         }
-        None => {
+        false => {
             sqlx::query("DELETE FROM push_wakes WHERE space = $1 AND device = $2")
                 .bind(space)
                 .bind(device)
@@ -984,8 +993,8 @@ pub async fn after_message(
         return;
     }
     let space = community.space();
-    let rows: Vec<(Vec<u8>, String, Vec<u8>, i16)> = match sqlx::query_as(
-        "SELECT device, home, token, level FROM push_wakes WHERE space = $1",
+    let rows: Vec<DeviceRow> = match sqlx::query_as(
+        "SELECT device, home, token, level, places FROM push_wakes WHERE space = $1",
     )
     .bind(space as i64)
     .fetch_all(&app.pool)
@@ -1009,7 +1018,7 @@ pub async fn after_message(
     let (mut own, mut places) = (Vec::new(), Vec::new());
     let hints = m.wake.clone().unwrap_or_default();
     let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
-    for (device, home, token, level) in rows {
+    for (device, home, token, level, chosen) in rows {
         let Ok(device) = PublicKey::from_bytes(&device) else {
             continue;
         };
@@ -1025,13 +1034,15 @@ pub async fn after_message(
             Some(Mentioned::These(named)) if named.contains(identity) => Why::Mention,
             Some(_) => Why::Other,
         };
-        let Some(kind) = why.kind(level) else {
+        let chosen = Places::of_row(&chosen);
+        let heard = chosen.why(m.channel, m.thread, why);
+        let Some(kind) = heard.and_then(|why| why.kind(chosen.level(m.channel, level))) else {
             continue;
         };
         if app.events.is_connected(space, &device) {
             // One reached through its home is the home's to know of.
             app.relay.if_not_streamed(device, space, || {
-                app.missed.waits(space, &device, m.channel, why);
+                app.missed.waits(space, &device, m.channel, m.thread, why);
             });
             continue;
         }
@@ -1057,7 +1068,7 @@ pub async fn after_message(
     }
 }
 
-/// Wakes `device`, which seemed connected, for the messages of `places` it
+/// Wakes `device`, which seemed connected, for the messages of `missed` it
 /// missed in `space`, having had everything until `since`: as it asks to be
 /// woken now, and only for channels it may still read. Until when to wait,
 /// where it was woken for something it has just before that.
@@ -1065,17 +1076,17 @@ pub(crate) async fn wake_missed(
     app: &App,
     space: u64,
     device: &PublicKey,
-    places: &[(tokio::time::Instant, u64, Why)],
+    missed: &[(tokio::time::Instant, u64, u64, Why)],
     since: Instant,
 ) -> Option<Instant> {
-    let row: Result<Option<(String, Vec<u8>, i16)>, _> = sqlx::query_as(
-        "SELECT home, token, level FROM push_wakes WHERE space = $1 AND device = $2",
+    let row: Result<Option<WakeRow>, _> = sqlx::query_as(
+        "SELECT home, token, level, places FROM push_wakes WHERE space = $1 AND device = $2",
     )
     .bind(space as i64)
     .bind(device.as_bytes().as_slice())
     .fetch_optional(&app.pool)
     .await;
-    let (home, token, level) = match row {
+    let (home, token, level, places) = match row {
         Ok(row) => row?,
         Err(e) => {
             tracing::warn!(error = %e, space, "reading a device to wake late failed; no wake for it");
@@ -1087,9 +1098,11 @@ pub(crate) async fn wake_missed(
         _ => Some(app.spaces.get(space).await.ok()??),
     };
     let community: &CommunityService = conversation.as_deref().unwrap_or(&app.community);
-    let kinds = places.iter().filter_map(|(_, channel, why)| {
+    let places = Places::of_row(&places);
+    let kinds = missed.iter().filter_map(|(_, channel, thread, why)| {
         let readers = community.readers(*channel)?;
-        let kind = why.kind(level)?;
+        let why = places.why(*channel, *thread, *why)?;
+        let kind = why.kind(places.level(*channel, level))?;
         readers.devices.contains_key(device).then_some(kind)
     });
     let kind = kinds.max_by_key(|kind| kind.urgent())?;

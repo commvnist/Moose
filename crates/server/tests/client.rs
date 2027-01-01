@@ -13322,6 +13322,36 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
     assert_eq!(owner_peer.double.sealed_posts, 0);
 }
 
+#[tokio::test]
+async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alice_peer.engine.set_sealed_sending(true);
+    alice_peer.send(general, "before").await;
+    owner_peer.text(general, "before").await;
+
+    // Turned on for an hour. She may hear of it before or after her text
+    // leaves: it goes signed in either way, once.
+    let next = owner_peer.engine.community().unwrap().head_sequence + 1;
+    assert!(owner_peer.engine.signed_sending(general, 1, now_ms()));
+    owner_peer.at_head(next).await;
+    alice_peer.engine.send_text(general, "meanwhile", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "meanwhile")).await;
+    owner_peer.text(general, "meanwhile").await;
+    assert_eq!(sealed_texts(&server).await, 1);
+    assert_eq!(signed_texts(&server).await, 1);
+
+    assert!(owner_peer.engine.signed_sending(general, 0, now_ms()));
+    owner_peer.at_head(next + 1).await;
+    alice_peer.at_head(next + 1).await;
+    alice_peer.send(general, "after").await;
+    owner_peer.text(general, "after").await;
+    assert_eq!(sealed_texts(&server).await, 2);
+    assert_eq!(signed_texts(&server).await, 1);
+}
+
 /// The texts a member may name people in: everyone, who is online, `member`
 /// and a role anyone may mention, which this creates.
 async fn naming_texts(owner_peer: &mut Peer, member: &Person) -> [String; 4] {

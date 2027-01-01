@@ -1282,3 +1282,255 @@ async fn an_item_sent_again_rings_no_phone() {
     }
     stays.none().await;
 }
+
+// -- Channels and threads a device chose ------------------------------------------
+
+fn at(channel: u64, level: pb::WakeLevel) -> pb::ChannelWake {
+    pb::ChannelWake {
+        channel,
+        level: level as i32,
+    }
+}
+
+fn following(channel: u64, thread: u64, follow: bool) -> pb::ThreadWake {
+    pb::ThreadWake {
+        channel,
+        thread,
+        follow,
+    }
+}
+
+fn choice(
+    token: &[u8],
+    level: pb::WakeLevel,
+    channels: Vec<pb::ChannelWake>,
+    threads: Vec<pb::ThreadWake>,
+) -> Request {
+    Request::SetWake(pb::SetWake {
+        token: token.to_vec(),
+        level: level as i32,
+        channels,
+        threads,
+    })
+}
+
+/// Sends a message of `thread` in general (0: in the channel itself), and
+/// gives its number.
+async fn post(c: &mut Community, thread: u64, wake: Option<pb::Wake>) -> u64 {
+    let sent = pb::SendMessage {
+        channel: c.general,
+        epoch: c.epoch,
+        envelope: vec![1, 2, 3],
+        thread,
+        wake,
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        ..Default::default()
+    };
+    let reply = c.at_bea.request(Request::SendMessage(sent)).await.unwrap();
+    let Reply::MessageAccepted(accepted) = reply else {
+        panic!("not accepted: {reply:?}");
+    };
+    accepted.id
+}
+
+impl Community {
+    /// Erin's device connects, chooses, and closes again.
+    async fn erin_chooses(
+        &self,
+        level: pb::WakeLevel,
+        channels: Vec<pb::ChannelWake>,
+        threads: Vec<pb::ThreadWake>,
+    ) {
+        let mut at_erin = self.erin_back().await;
+        at_erin
+            .request(choice(&self.erin_token, level, channels, threads))
+            .await
+            .unwrap();
+        at_erin.socket.close(None).await.unwrap();
+        until("Erin's connection closing", || {
+            let app = self.server.app.clone();
+            let device = self.erin.device.public();
+            async move { !app.events.is_connected(0, &device) }
+        })
+        .await;
+    }
+
+    async fn rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM push_wakes")
+            .fetch_one(&self.server.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_channel_at_none_wakes_nobody_and_one_at_all_wakes_for_everything() {
+    let mut c = community(pb::WakeLevel::All).await;
+    let general = c.general;
+    c.erin_chooses(
+        pb::WakeLevel::All,
+        vec![at(general, pb::WakeLevel::None)],
+        vec![],
+    )
+    .await;
+    let wake = mention(&c.erin);
+    post(&mut c, 0, None).await;
+    post(&mut c, 0, wake).await;
+    c.erin_browser.none().await;
+    c.erin_chooses(
+        pb::WakeLevel::Mentions,
+        vec![at(general, pb::WakeLevel::All)],
+        vec![],
+    )
+    .await;
+    post(&mut c, 0, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "all");
+}
+
+#[tokio::test]
+async fn a_community_at_none_still_wakes_for_a_channel_at_mentions() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let general = c.general;
+    c.erin_chooses(
+        pb::WakeLevel::None,
+        vec![at(general, pb::WakeLevel::Mentions)],
+        vec![],
+    )
+    .await;
+    assert_eq!(c.rows().await, 1);
+    let wake = mention(&c.erin);
+    post(&mut c, 0, None).await;
+    c.erin_browser.none().await;
+    post(&mut c, 0, wake).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    // With no channel left that notifies, nothing is kept.
+    c.erin_chooses(
+        pb::WakeLevel::None,
+        vec![at(general, pb::WakeLevel::None)],
+        vec![],
+    )
+    .await;
+    assert_eq!(c.rows().await, 0);
+}
+
+#[tokio::test]
+async fn a_followed_thread_wakes_and_one_turned_off_doesnt() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let general = c.general;
+    let followed = post(&mut c, 0, None).await;
+    let other = post(&mut c, 0, None).await;
+    c.erin_chooses(
+        pb::WakeLevel::Mentions,
+        vec![],
+        vec![following(general, followed, true)],
+    )
+    .await;
+    post(&mut c, other, None).await;
+    // A headline changes what a list shows and notifies of nothing.
+    let headline = pb::SendMessage {
+        channel: general,
+        epoch: c.epoch,
+        envelope: vec![1, 2, 3],
+        thread: followed,
+        quiet: true,
+        headline: true,
+        ..Default::default()
+    };
+    c.at_bea
+        .request(Request::SendMessage(headline))
+        .await
+        .unwrap();
+    c.erin_browser.none().await;
+    post(&mut c, followed, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "message");
+
+    // Turned off, not even "all" wakes for it. Its root is sent at
+    // "mentions", so that the device has had no wake yet.
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let general = c.general;
+    let off = post(&mut c, 0, None).await;
+    c.erin_chooses(
+        pb::WakeLevel::All,
+        vec![],
+        vec![following(general, off, false)],
+    )
+    .await;
+    post(&mut c, off, None).await;
+    c.erin_browser.none().await;
+    post(&mut c, 0, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "all");
+}
+
+#[tokio::test]
+async fn a_mention_wakes_in_a_thread_turned_off() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let general = c.general;
+    let root = post(&mut c, 0, None).await;
+    c.erin_chooses(
+        pb::WakeLevel::All,
+        vec![],
+        vec![following(general, root, false)],
+    )
+    .await;
+    let wake = mention(&c.erin);
+    post(&mut c, root, None).await;
+    c.erin_browser.none().await;
+    post(&mut c, root, wake).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+}
+
+#[tokio::test]
+async fn a_device_that_missed_it_while_connected_is_woken_by_the_same_rules() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
+    let general = c.general;
+    let followed = post(&mut c, 0, None).await;
+    let other = post(&mut c, 0, None).await;
+    c.erin_chooses(
+        pb::WakeLevel::Mentions,
+        vec![],
+        vec![following(general, followed, true)],
+    )
+    .await;
+    let _unread = c.erin_back().await;
+    post(&mut c, other, None).await;
+    c.erin_browser.none().await;
+    post(&mut c, followed, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "message");
+
+    let mut c = community_with(pb::WakeLevel::All, within(1)).await;
+    let general = c.general;
+    c.erin_chooses(
+        pb::WakeLevel::All,
+        vec![at(general, pb::WakeLevel::None)],
+        vec![],
+    )
+    .await;
+    let _unread = c.erin_back().await;
+    let wake = mention(&c.erin);
+    post(&mut c, 0, wake).await;
+    c.erin_browser.none().await;
+}
+
+#[tokio::test]
+async fn two_hundred_and_one_places_are_malformed() {
+    let c = community(pb::WakeLevel::Mentions).await;
+    let mut at_erin = c.erin_back().await;
+    let channels = |n| {
+        (0..n)
+            .map(|i| at(i, pb::WakeLevel::All))
+            .collect::<Vec<_>>()
+    };
+    let threads = |n| (0..n).map(|i| following(1, i, true)).collect::<Vec<_>>();
+    for (some, more) in [(channels(201), vec![]), (vec![], threads(201))] {
+        let chosen = choice(&c.erin_token, pb::WakeLevel::Mentions, some, more);
+        let err = at_erin.request(chosen).await.unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+    let chosen = choice(
+        &c.erin_token,
+        pb::WakeLevel::Mentions,
+        channels(200),
+        threads(200),
+    );
+    at_erin.request(chosen).await.unwrap();
+}

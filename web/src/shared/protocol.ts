@@ -744,6 +744,9 @@ export type Action =
       /// A forum's tags, in place of those it has.
       tags?: { id: number; name: string }[];
     }
+  /// Has texts there go signed in for a while (0: no more); also for who
+  /// has Manage messages in the channel.
+  | { kind: "signedSending"; channel: number; hours: 0 | 1 | 8 | 24 }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   /// `ref`: the message's own, so that no other is deleted that has its
   /// number since.

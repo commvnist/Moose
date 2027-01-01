@@ -695,7 +695,8 @@ impl Media {
     /// Attaches `blobs` to message `message`, inside the transaction that
     /// stores it, each only if `uploaders` (in the same order) uploaded it,
     /// or in a conversation the person with these `marks`. A conversation's
-    /// files no longer say who did. Answers with their bytes.
+    /// files no longer say who did, nor do those of a message that keeps
+    /// its sender only a while (`forget`). Answers with their bytes.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         tx: &mut sqlx::PgConnection,
@@ -706,11 +707,12 @@ impl Media {
         message: i64,
         now: u64,
         marks: Option<&Marks>,
+        forget: bool,
     ) -> Result<u64, Failure> {
         let uploaders: Vec<&[u8]> = uploaders.iter().map(|u| u.as_slice()).collect();
         let attached: Vec<i64> = sqlx::query_scalar(concat!(
             "UPDATE blobs SET message = $1, attached_at = $2,
-               uploader = CASE WHEN $8 THEN '' ELSE uploader END
+               uploader = CASE WHEN $8 OR $11 THEN '' ELSE uploader END
              FROM unnest($3::bytea[], $4::bytea[]) AS a(blob, its)
              WHERE id = a.blob AND CASE WHEN $8 THEN ",
             uploaded_by!("$9", "$10"),
@@ -730,6 +732,7 @@ impl Media {
         .bind(marks.is_some())
         .bind(marks.map_or(&[][..], |m| m.theirs.as_slice()))
         .bind(marks.and_then(|m| m.keys.as_deref()))
+        .bind(forget)
         .fetch_all(&mut *tx)
         .await
         .map_err(ServerError::from)?;

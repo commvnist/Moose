@@ -150,6 +150,12 @@ pub fn entries() -> Seeds {
                 owner(Change::DeleteChannel(pb::DeleteChannel {
                     channel: i.general,
                 })),
+                // Signed sending until a time gone by.
+                owner(Change::EditChannel(pb::EditChannel {
+                    channel: next + 1,
+                    signed_until: Some(1),
+                    ..Default::default()
+                })),
             ],
         ),
         (

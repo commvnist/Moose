@@ -1059,6 +1059,11 @@ pub async fn serve(
                 // At time 0 none has waited too long for its message.
                 let now = if likely { gateway::now_seconds() } else { 0 };
                 step("deleting unused files", expiring.media.sweep(now)).await;
+                step(
+                    "forgetting who sent texts a week old",
+                    senders::forget_week_old(&expiring.pool, now),
+                )
+                .await;
                 // They are kept while a conversation here can't be read.
                 if sure {
                     step(
