@@ -71,8 +71,7 @@ impl Engine {
     }
 
     /// Each channel's messages, for the Host of divergence, which is handed
-    /// the whole engine until Phase 3 of the modularization converts that
-    /// module. Nothing else reads them this way, and it goes with it; the
+    /// the whole engine (docs/adr/0021). Nothing else reads them this way; the
     /// same holds for the three below and for
     /// [`Engine::hosts_posts_wait_for_log`].
     pub(crate) fn hosts_channels(&self) -> &BTreeMap<Id, ChannelMessages> {

@@ -57,8 +57,8 @@ pub(crate) struct ChannelMessages {
     pub(super) asking_deletions: bool,
 }
 
-/// What groups and divergence read and change of a channel's messages, which
-/// are lent them until Phase 3 of the modularization converts those two.
+/// What divergence reads and changes of a channel's messages, which are lent
+/// to its Host.
 impl ChannelMessages {
     pub(crate) fn ready(&self) -> bool {
         self.ready

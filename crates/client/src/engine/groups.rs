@@ -606,8 +606,7 @@ impl Engine {
 
 impl Engine {
     /// [`Groups::group_of`], for the Host of divergence, which is handed the
-    /// whole engine until Phase 3 of the modularization converts that module.
-    /// The same holds for the five below.
+    /// whole engine (docs/adr/0021). The same holds for the five below.
     pub(crate) fn hosts_group(&self, slot: Id) -> Option<&Group> {
         self.groups.group_of(slot)
     }

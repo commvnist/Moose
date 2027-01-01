@@ -65,13 +65,12 @@ impl Engine {
     }
 
     /// The queues, for the Host of divergence, which is handed the whole
-    /// engine until Phase 3 of the modularization converts that module.
-    /// Nothing else reads them this way, and it goes with it.
+    /// engine (docs/adr/0021). Nothing else reads them this way.
     pub(crate) fn hosts_queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
         self.outbox.lent()
     }
 
-    /// As [`Engine::hosts_queues`], to be changed: for the same, and as long.
+    /// As [`Engine::hosts_queues`], to be changed: for the same.
     pub(crate) fn hosts_queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
         self.outbox.lent_mut()
     }
