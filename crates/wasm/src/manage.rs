@@ -835,8 +835,6 @@ mod tests {
         }))
     }
 
-    /// The page's tests show and press what stands in this file, so it has to
-    /// be what the engine gives.
     #[test]
     fn an_action_makes_a_library_or_gives_a_forum_tags() {
         let made = json!({"kind": "createChannel", "name": "downloads", "library": true});
@@ -862,6 +860,8 @@ mod tests {
         assert_eq!(other.tags, None);
     }
 
+    /// The page's tests show and press what stands in this file, so it has to
+    /// be what the engine gives.
     #[test]
     fn what_a_failure_undid_has_the_shape_the_page_is_tested_with() {
         let all = include_str!("../../../web/tests/data/left-open.json");

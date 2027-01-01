@@ -643,8 +643,8 @@ message SendMessage {
   optional uint32 disappears_after = 70;
   // This message changes what its thread's root shows in a list, such as a
   // version, a new title or a state, so a list can ask for it alone
-  // (GetHistory.headlines_of). Only for a message in a thread, or an edit
-  // of a root.
+  // (GetHistory.headlines_of). Only for a message in a thread, which an
+  // edit of the root is too; else MALFORMED.
   bool headline = 53;
   // The release set this message publishes, 16 bytes (SetOpened.set): all
   // its files hang on the message, or none do. The server checks that the

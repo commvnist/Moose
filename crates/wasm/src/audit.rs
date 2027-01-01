@@ -389,7 +389,7 @@ fn describe(
             let kind = match (voice, c.forum, c.library) {
                 (true, ..) => "made the voice channel ",
                 (_, true, _) => "made the forum ",
-                (_, _, true) => "created the library ",
+                (_, _, true) => "made the library ",
                 _ => "made the channel ",
             };
             line("channels", vec![say(kind), then.name(sequence, "")])
@@ -959,7 +959,7 @@ mod tests {
                 "channels: changed #ideas: renamed it to #plans and changed its tags",
                 "channels: changed the tags of #ideas",
                 "channels: made the forum #ideas",
-                "channels: created the library #downloads",
+                "channels: made the library #downloads",
             ]
         );
     }
