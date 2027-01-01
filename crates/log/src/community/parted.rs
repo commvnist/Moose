@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use super::carried::{Place, Rights, newest_subject};
+use super::onward::is_open;
 use super::*;
 
 /// One thing taken away or decided here, since the two part, that isn't so in
@@ -424,6 +425,19 @@ impl Community {
         }
     }
 
+    /// Whether the invite with `hash`, still open in `theirs`, is over here:
+    /// ended or unknown, or else open no more with nobody left who may come back
+    /// there by it. While a member here who came since `base` is missing from
+    /// `theirs`, one used up stays, as it may be the way they get back.
+    pub(super) fn invite_ended(&self, hash: &Hash, theirs: &Self, base: &Self, now: u64) -> bool {
+        let Some(invite) = self.invites.get(hash).filter(|invite| !invite.revoked) else {
+            return true;
+        };
+        let missing =
+            |key: &PublicKey| !base.has_person(key, self) && !theirs.has_person(key, self);
+        !is_open(invite, now) && !self.members.keys().any(missing)
+    }
+
     fn ways_in_lacked_by(
         &self,
         theirs: &Self,
@@ -440,11 +454,10 @@ impl Community {
             });
         };
         for (hash, invite) in &theirs.invites {
-            let open = !invite.revoked
-                && (invite.expires_at == 0 || invite.expires_at > now)
-                && (invite.max_uses == 0 || invite.uses < invite.max_uses);
-            let ended = self.invites.get(hash).is_none_or(|here| here.revoked);
-            if open && ended && base.invites.get(hash).is_some_and(|i| !i.revoked) {
+            if is_open(invite, now)
+                && self.invite_ended(hash, theirs, base, now)
+                && base.invites.get(hash).is_some_and(|i| !i.revoked)
+            {
                 let again = PbChange::RevokeInvite(pb::RevokeInvite {
                     code_hash: hash.to_vec(),
                 });

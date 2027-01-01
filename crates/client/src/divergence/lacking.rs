@@ -941,7 +941,12 @@ impl Divergence {
             Lacked::Invite(hash) => {
                 let invite = both.theirs.invites.get(hash);
                 let maker = invite.map_or_else(|| GONE.to_owned(), |i| person(&i.creator));
-                said("ended ", format!("an invite made by {maker}"))
+                let what = format!("an invite made by {maker}");
+                // Used up here, nobody ended it.
+                match both.ours.invites.get(hash).is_some_and(|i| !i.revoked) {
+                    true => Said::new("No use is left of ".to_owned(), what, ""),
+                    false => said("ended ", what),
+                }
             }
             Lacked::Webhook(id) => said("deleted ", webhook(id)),
             Lacked::WebhookAddress(id) => Said::new(
@@ -2097,6 +2102,30 @@ mod tests {
             identity_document: Some(crate::names::names_keys::document_of(who, 1)),
             ..Default::default()
         })
+    }
+
+    /// An invite that was used up is no invite that somebody ended.
+    #[test]
+    fn a_used_up_invite_is_not_said_to_be_ended() {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        let eve = SigningKey::generate();
+        let once = Change::CreateInvite(pb::CreateInvite {
+            code_hash: invite_code_hash(b"once").to_vec(),
+            max_uses: 1,
+            ..Default::default()
+        });
+        r.write(&by, once, None);
+        let mut there = There::at(&r);
+        r.write(&eve, joins(&eve, b"once"), None);
+        r.write(&by, kick(eve.public()), None);
+        there.write(&by, channel("meanwhile"));
+        assert!(!there.is_read(&mut r));
+        let is = lacks(&r);
+        let [missing] = &is.missing[..] else {
+            panic!("{is:?}");
+        };
+        assert_eq!(missing.text, "No use is left of an invite made by you");
     }
 
     /// Whoever was offered the community and isn't any more takes it over at

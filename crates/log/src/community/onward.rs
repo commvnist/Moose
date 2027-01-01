@@ -103,6 +103,8 @@ pub struct Onward {
     after: u64,
     /// By how much the numbers given out there since are moved on here.
     shift: u64,
+    /// The state at that entry.
+    base: Community,
     there: Community,
     here: Community,
     /// The offers of the community that this record held since the two part,
@@ -158,7 +160,7 @@ fn of(all: Option<&BTreeMap<Subject, Overwrite>>, subject: &Subject) -> Overwrit
         .unwrap_or_default()
 }
 
-fn is_open(invite: &Invite, now: u64) -> bool {
+pub(super) fn is_open(invite: &Invite, now: u64) -> bool {
     !invite.revoked
         && (invite.expires_at == 0 || invite.expires_at > now)
         && (invite.max_uses == 0 || invite.uses < invite.max_uses)
@@ -178,6 +180,7 @@ impl Onward {
             after: base.head_sequence,
             shift: ours.head_sequence.saturating_sub(base.head_sequence),
             orders: orders.collect(),
+            base: base.clone(),
             there: base,
             here: ours,
             undue: BTreeMap::new(),
@@ -1091,9 +1094,7 @@ impl Onward {
             }
         }
         for (hash, invite) in &there.invites {
-            // One that was used up here is no way in that somebody closed.
-            let ended = here.invites.get(hash).is_none_or(|mine| mine.revoked);
-            if is_open(invite, now) && ended {
+            if is_open(invite, now) && here.invite_ended(hash, there, &self.base, now) {
                 all.push(Undue::Invite(*hash));
             }
         }

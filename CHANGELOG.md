@@ -41,6 +41,9 @@ doesn't exist.
 - **A ban made after a takeover now stays.** Where somebody banned during the
   takeover was banned again since, an unban from the other side, brought over
   later, lifted the new ban too.
+- **After a restore, an invite that was used up is named among what is
+  missing,** once everybody who came by one since is back. Where the server
+  still had it open, it let somebody new in, and nothing said so.
 
 ## [0.18.0] - 2026-12-28
 
