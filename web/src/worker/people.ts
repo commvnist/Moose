@@ -1,0 +1,39 @@
+// What this account's own lists say of people and conversations: who is
+// blocked, which friends are shown, and what a conversation is called.
+
+import { blockedKeys } from "../blocked";
+import { hexOf } from "../shared/bytes";
+import { unnamedGroup } from "../shared/names";
+import { present } from "../shared/standing";
+import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
+import type { Space } from "./conn";
+import { me, saved } from "./state";
+
+let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
+
+/// Every key blocked, hex.
+export function blocked(): Set<string> {
+  const list = saved?.blocked;
+  if (blockedNow.list !== list) blockedNow = { list, keys: blockedKeys(present(list ?? [])) };
+  return blockedNow.keys;
+}
+
+/// The friends shown: none blocked, who stay friends behind it.
+export function shownFriends(): FriendEntry[] {
+  const friends = present(saved?.friends ?? []);
+  return blocked().size === 0 ? friends : friends.filter((f) => !blocked().has(hexOf(f.identity)));
+}
+
+/// The title a conversation is shown by: the friend's name for a direct
+/// one, else its name or its members'.
+export function title(entry: ConversationEntry, s: Space | null): string {
+  if (entry.kind === "direct") {
+    const friend = present(saved!.friends).find((f) => f.dm === entry.conversation);
+    if (friend) return friend.name;
+  }
+  const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
+  // With someone no longer a friend: still by their name.
+  if (entry.kind === "direct" && others.length > 0) return others.join(", ");
+  if (entry.name) return entry.name;
+  return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
+}

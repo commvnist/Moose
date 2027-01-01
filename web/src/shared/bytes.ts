@@ -139,3 +139,8 @@ export function unb64(text: string): Uint8Array {
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
   return out;
 }
+
+/// An identity's key as hex, as views name members.
+export function hexOf(identity: string): string {
+  return [...unb64(identity)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}

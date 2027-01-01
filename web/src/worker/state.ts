@@ -51,6 +51,12 @@ export function forgetReadCopy(key: string) {
   readCopies.delete(key);
 }
 
+/// This account's identity key, base64url and hex.
+export let me: { identity: string; hex: string } | null = null;
+export function setMe(to: typeof me) {
+  me = to;
+}
+
 export function memberConnKey(community: string, host: string): string {
   return `${community} ${host}`;
 }
@@ -63,6 +69,11 @@ export function spaceConn(host: string): Conn | undefined {
 /// Every connection: communities' and conversations'.
 export function allConns(): Conn[] {
   return [...conns.values(), ...identityConns.values(), ...memberConns.values()];
+}
+
+/// Every conversation open here.
+export function allSpaces(): Space[] {
+  return allConns().flatMap((c) => [...c.spaces.values()]);
 }
 
 /// The community whose member key `s`, a community's session, is reached

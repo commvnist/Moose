@@ -165,10 +165,10 @@ import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayS
 import { dayOf } from "./shared/dates";
 import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
 import { judgeStarts, risen } from "./shared/starts";
-import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, unnamedGroup, withNames } from "./shared/names";
+import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
-import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
+import { blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
 import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./shared/keyChecks";
@@ -247,6 +247,9 @@ import { join } from "./worker/hub";
 import { b64, unb64 } from "./shared/bytes";
 import {
   allConns,
+  allSpaces,
+  me,
+  setMe,
   connOf,
   conns,
   findSpace,
@@ -270,9 +273,11 @@ import {
 import { hubOf, onItsOwn, readOnly } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
+import { hexOf } from "./shared/bytes";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
+import { blocked, shownFriends, title } from "./worker/people";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -1815,11 +1820,6 @@ function named(home: Conn, state: HostState): HostState {
   return { ...state, goesOnAt: state.goesOnAt.map((g) => ({ ...g, name: name(g.space) })) };
 }
 
-/// Every conversation open here.
-function allSpaces(): Space[] {
-  return allConns().flatMap((c) => [...c.spaces.values()]);
-}
-
 /// What this device keeps of `c`'s community: none for a connection kept
 /// for conversations only, or for another community's member key.
 function keptOf(c: Conn): SavedServer | undefined {
@@ -1872,8 +1872,6 @@ let active = location.host;
 /// Home is shown, with this conversation open in it.
 let atHome = false;
 let selected: string | null = null;
-/// This account's identity key, base64url and hex.
-let me: { identity: string; hex: string } | null = null;
 /// Friend requests waiting in the inbox.
 let requests: FriendRequest[] = [];
 /// Whether each waiting request's sender asked to host direct messages.
@@ -8639,11 +8637,6 @@ async function addToGroup(s: Space, friends: FriendEntry[]) {
   sendInvites(s);
 }
 
-/// An identity's key as hex, as views name members.
-function hexOf(identity: string): string {
-  return [...unb64(identity)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 /// Adds (or updates) the conversation `entry` in the shared list.
 function listConversation(entry: Omit<ConversationEntry, "addedAt" | "removedAt">) {
   if (!saved) return;
@@ -8818,20 +8811,6 @@ function inviteAgain(key: string, friend: FriendEntry) {
 function listedName(name: unknown): string {
   const text = String(name ?? "");
   return SEALED_PLACEHOLDERS.includes(text) ? "" : text;
-}
-
-/// The title a conversation is shown by: the friend's name for a direct
-/// one, else its name or its members'.
-function title(entry: ConversationEntry, s: Space | null): string {
-  if (entry.kind === "direct") {
-    const friend = present(saved!.friends).find((f) => f.dm === entry.conversation);
-    if (friend) return friend.name;
-  }
-  const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
-  // With someone no longer a friend: still by their name.
-  if (entry.kind === "direct" && others.length > 0) return others.join(", ");
-  if (entry.name) return entry.name;
-  return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
 }
 
 /// A conversation's call, from its view: the server's word on who is in
@@ -9339,21 +9318,6 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
 // What someone blocked sends still arrives, as a shared place gives every
 // member what is sent there; this account's apps then keep it out of sight.
 // Nothing is asked of any server, whose refusal would tell them.
-
-let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
-
-/// Every key blocked, hex.
-function blocked(): Set<string> {
-  const list = saved?.blocked;
-  if (blockedNow.list !== list) blockedNow = { list, keys: blockedKeys(present(list ?? [])) };
-  return blockedNow.keys;
-}
-
-/// The friends shown: none blocked, who stay friends behind it.
-function shownFriends(): FriendEntry[] {
-  const friends = present(saved?.friends ?? []);
-  return blocked().size === 0 ? friends : friends.filter((f) => !blocked().has(hexOf(f.identity)));
-}
 
 /// The key of the person blocked that direct conversation `entry` is with,
 /// hex, or null.
@@ -16648,7 +16612,7 @@ function accountMade(admission: Admission) {
 /// This account's identity key, from its document.
 function whoAmI(state: Saved) {
   const keys = JSON.parse(state.identity) as { document: string };
-  me = JSON.parse(identity_of(unb64(keys.document))) as { identity: string; hex: string };
+  setMe(JSON.parse(identity_of(unb64(keys.document))) as { identity: string; hex: string });
 }
 
 /// Before a server is asked to make an account or to take this device into one:
