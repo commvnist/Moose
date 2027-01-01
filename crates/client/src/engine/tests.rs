@@ -3417,3 +3417,72 @@ fn deletions_nobody_can_open_are_given_up_after_ten_more_pages() {
     }
     assert_eq!(e.channels()[&1].heard_deletions, Some(1_100));
 }
+
+/// Each request goes within one `pump`: what was queued, then what is due by
+/// then. A read steps back behind the rest, but for one request in four, and
+/// a request posted sealed takes an id and leaves no frame.
+#[test]
+fn what_is_due_at_once_goes_out_in_one_order() {
+    use crate::names::names_keys::{Read, channel};
+
+    let mut r = Read::owned();
+    r.e.set_time((500_000 * moose_core::tokens::PERIOD_SECONDS + 1_800) * 1_000);
+    r.e.set_sealed_sending(true);
+    r.e.set_idle(true, r.e.now_ms());
+    r.e.statuses_ready(true, false);
+    r.e.seem_undecided();
+    // Draws the moment of the hour's token fetch.
+    r.e.sealing_tick();
+    r.e.set_time(r.e.now_ms() + 301_000);
+    r.e.clear_queued_requests();
+    r.e.take();
+
+    r.e.upload(crate::outbox::sealed::Upload {
+        handle: 1,
+        channel: r.channel,
+        size: 10,
+        read_hash: vec![1; 32],
+        // Goes signed in, without waiting for tokens.
+        refusals: 2,
+    });
+    r.e.ask_pins(r.channel, 1, 1);
+    r.e.ask_pins(r.channel, 2, 1);
+    r.e.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
+    let secret = pb::RemoveUpload {
+        attach_secret: vec![1],
+        ..Default::default()
+    };
+    r.e.request(Pending::RemoveUpload, Request::RemoveUpload(secret));
+    r.e.changes_mut().push_back(channel("second").into());
+    r.e.submit_next();
+    r.e.pump();
+
+    let posted: Vec<u64> = r.e.take_sealed().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(posted, [2]);
+    let sent: Vec<_> = (r.requests().into_iter())
+        .map(|(id, request)| {
+            let kind = match request {
+                Request::GetHead(_) => "head",
+                Request::GetHistory(_) => "history",
+                Request::SubmitEntry(_) => "submit",
+                Request::SetIdle(_) => "idle",
+                Request::GetStatuses(_) => "statuses",
+                Request::GetSendTokens(_) => "tokens",
+                Request::CreateUpload(_) => "upload",
+                other => panic!("{other:?}"),
+            };
+            (id, kind)
+        })
+        .collect();
+    let expected = [
+        (1, "head"),
+        (3, "submit"),
+        (4, "history"),
+        (5, "idle"),
+        (6, "statuses"),
+        (7, "tokens"),
+        (8, "history"),
+        (9, "upload"),
+    ];
+    assert_eq!(sent, expected);
+}
