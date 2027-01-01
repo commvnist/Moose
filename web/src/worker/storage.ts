@@ -20,10 +20,12 @@ import {
   setStuck,
 } from "../shared/disk";
 import type { Draft, Push } from "../shared/protocol";
-import { NoRoom, StorageClosed, isFull, storageFailed, wasAborted, type History, type KeptUnsent } from "../shared/store";
+import { NoRoom, StorageClosed, isFull, storageFailed, wasAborted, type KeptUnsent } from "../shared/store";
 import { freeUp, type KeyStoreAnswer, type KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
 import type { Conn } from "./conn";
+import { hub } from "./hub";
+import { allConns, history } from "./state";
 
 /// This member's edits not taken yet (each with the tab whose engine sends
 /// it) or not at all (with `why`), by `editKey`, each with its message's ref,
@@ -39,22 +41,17 @@ export interface KeptEdit {
   tab?: string;
 }
 
-/// What the storage service asks of the worker around it.
+/// What the storage service asks of the worker around it: what the worker
+/// alone runs, and what a test builds otherwise (`keepHistory`).
 export interface StorageHost {
-  history(): History | null;
-  push(): void;
-  persist(): Promise<void>;
   askSystem(call: KeyStoreCall): Promise<KeyStoreAnswer>;
   save(): Promise<void>;
   keepHistory(): boolean;
   opened(): boolean;
   lookAgain(): void;
   dropForKeys(): void;
-  connections(): Conn[];
   reconnect(c: Conn): void;
   giveUp(key: string, kept: KeptUnsent | KeptEdit): void;
-  post(message: Push): void;
-  reportError(error: unknown): void;
 }
 
 // -- The room on the disk -------------------------------------------------------
@@ -123,13 +120,13 @@ export class StorageService {
   private copyTakes = 0;
 
   constructor(private readonly host: StorageHost) {
-    setChecking((is) => host.post({ type: "checking", is }));
+    setChecking((is) => postMessage({ type: "checking", is } satisfies Push));
     setStuck(() => {
       if (this.storageWarning) {
         this.storageWarning = this.whyNotStored(null, null);
-        host.push();
+        hub.push();
       }
-      if (this.mends) host.post({ type: "anew" });
+      if (this.mends) postMessage({ type: "anew" } satisfies Push);
     });
     // Whatever ran into the storage failing, though nothing waits for it. It may
     // be the first to: a save tried now tells the person, unless storing works.
@@ -138,9 +135,9 @@ export class StorageService {
       event.preventDefault();
       if (this.storageWarning) return;
       console.warn("moose: this device's storage failed, and nothing waited for it:", event.reason);
-      host.persist().then(
+      hub.persist().then(
         // Something else was aborted, as a request is: an error like any other.
-        () => wasAborted(event.reason) && host.reportError(event.reason),
+        () => wasAborted(event.reason) && reportError(event.reason),
         () => undefined,
       );
     });
@@ -194,7 +191,7 @@ export class StorageService {
       this.slowly = true;
       this.storageWarning = SLOWLY;
       console.error("moose: a write to this device's storage hasn't ended yet");
-      this.host.push();
+      hub.push();
     }, SLOWLY_MS);
     try {
       const wrote = await write().catch((error: unknown) => {
@@ -235,12 +232,12 @@ export class StorageService {
     }
     this.lacksRoom = isFull(error) || saysFull(error);
     this.giveUpUnstored();
-    this.host.push();
+    hub.push();
     void this.freeBytes().then((free) => {
       if (!this.storageWarning) return;
       const has = typeof free === "string" ? null : free;
       this.storageWarning = this.whyNotStored(hasRoomNow(has) ? what : error, has);
-      this.host.push();
+      hub.push();
     });
     // What the browser deleted doesn't come back.
     if (!(error instanceof StorageClosed && error.gone)) this.tryStoringSoon();
@@ -299,18 +296,18 @@ export class StorageService {
     this.foundNoRoom = null;
     this.slowly = false;
     this.storedAt = Date.now();
-    this.host.history()?.tryNow();
+    history?.tryNow();
     if (this.host.opened()) this.host.lookAgain();
     // Where the kept messages didn't open, the app's copy may still have them.
-    if (this.host.history() || !this.host.keepHistory()) void this.host.askSystem("mendOver");
+    if (history || !this.host.keepHistory()) void this.host.askSystem("mendOver");
     // What wasn't sent says so itself.
-    for (const c of this.host.connections()) {
+    for (const c of allConns()) {
       for (const { screen } of [c, ...c.spaces.values()]) {
         if (screen.notice === NOT_STORED || screen.notice === EDIT_NOT_STORED) screen.notice = null;
       }
     }
-    for (const c of this.host.connections()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) this.host.reconnect(c);
-    this.host.push();
+    for (const c of allConns()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) this.host.reconnect(c);
+    hub.push();
   }
 
   /// Takes back from the engines what was written here and couldn't be stored:
@@ -365,7 +362,7 @@ export class StorageService {
   /// `Store.room` for this app.
   async needRoom(took?: number): Promise<number | null> {
     let room = await this.roomToSeal(took);
-    if (took === undefined && typeof room !== "string" && room.short > 0 && (await this.host.history()?.makeRoom().catch(() => false))) room = await this.roomToSeal(took);
+    if (took === undefined && typeof room !== "string" && room.short > 0 && (await history?.makeRoom().catch(() => false))) room = await this.roomToSeal(took);
     // What began isn't held up by a missing answer, which may never come.
     if (room === "none" || (room === "later" && took !== undefined)) return null;
     if (room === "later") throw new Problem(ROOM_UNKNOWN);

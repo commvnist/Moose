@@ -632,20 +632,14 @@ let keysAnew: object | null = null;
 /// The storage service: retry, warnings and room around the store, history
 /// and saver. Its state lives in the service, not in this router.
 const storageSvc = new StorageService({
-  history: () => history,
-  push,
-  persist,
   askSystem,
   save: () => saver.save(),
   keepHistory: () => KEEP_HISTORY,
   opened: () => opened,
   lookAgain,
   dropForKeys: () => void dropForKeys(),
-  connections: () => allConns(),
   reconnect: (c) => transport.connect(c),
   giveUp: (key, kept) => giveUpUnstoredOne(key, kept),
-  post: (message) => postMessage(message),
-  reportError: (error) => reportError(error),
 });
 
 const saver = new Saver(
