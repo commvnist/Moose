@@ -266,8 +266,8 @@ import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replica
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
-import { block, blockedChanged, blockedIn, learnBlocked, unblock } from "./worker/blocking";
-import { calledIn, memberName, nameOf, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, settleDoubts, heldBack, keysShown } from "./worker/verifying";
+import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
+import { calledIn, memberName, nameOf, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, heldBack, keysShown } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
@@ -2291,11 +2291,6 @@ const viewsSvc = new ViewsService({
   onDisk,
   skipPush: () => signingOut && !saved,
   screen: screenNow,
-  post: (message) => postMessage(message),
-  withKeysTold: (view) => withKeysTold(view),
-  learnBlocked: (view) => learnBlocked(view),
-  learnChanged: (view) => learnChanged(view),
-  settleDoubts: (session, view) => settleDoubts(session, view),
 });
 
 // -- The engine -------------------------------------------------------------

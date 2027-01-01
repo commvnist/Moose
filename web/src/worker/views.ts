@@ -10,17 +10,15 @@ import type { Push, Screen, View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import { Views } from "../views";
 import { Sent } from "../shared/changes";
+import { learnBlocked } from "./blocking";
+import { learnChanged, settleDoubts, withKeysTold } from "./verifying";
 
-/// What the views service asks of the worker around it.
+/// What the views service asks of the worker around it: when the screen may
+/// be shown and what it is, which only the worker knows.
 export interface ViewsHost {
   onDisk(): Promise<void> | null;
   skipPush(): boolean;
   screen(): Screen;
-  post(message: Push): void;
-  withKeysTold(view: View): View;
-  learnBlocked(view: View): void;
-  learnChanged(view: View): void;
-  settleDoubts(session: Session, view: View): void;
 }
 
 export class ViewsService {
@@ -70,10 +68,10 @@ export class ViewsService {
 
   /// What `session` shows, its names as they may be shown.
   viewOf(session: Session): View {
-    const view = this.host.withKeysTold(this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session));
-    this.host.learnBlocked(view);
-    this.host.learnChanged(view);
-    this.host.settleDoubts(session, view);
+    const view = withKeysTold(this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session));
+    learnBlocked(view);
+    learnChanged(view);
+    settleDoubts(session, view);
     return view;
   }
 
@@ -95,6 +93,6 @@ export class ViewsService {
     // The page that asked for it still shows how signing out or deleting went.
     if (this.host.skipPush()) return;
     const changed = this.sentToPage.change(this.host.screen());
-    if (changed) this.host.post({ type: "screen", change: changed });
+    if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
   }
 }
