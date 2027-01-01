@@ -105,7 +105,6 @@ import type {
   CustomEmoji,
   LinkPreview,
   ConversationScreen,
-  Member,
   Envelope,
   Handover,
   HomeScreen,
@@ -202,7 +201,6 @@ import {
   type Place,
   type Proof,
   type Remote,
-  type SearchHit,
   type Leaves,
   type ReadMarks,
   type Saved,
@@ -258,6 +256,8 @@ import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
   type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
   serverNow,
+  isGivenAgain,
+  numbered,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
@@ -265,10 +265,10 @@ import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from ".
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, relayedAs, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, relayedAs, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, learnBlocked, unblock } from "./worker/blocking";
-import { memberName, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, isQuiet, settleDoubts, heldBack, keysShown } from "./worker/verifying";
+import { calledIn, memberName, nameOf, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, settleDoubts, heldBack, keysShown } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
@@ -3698,25 +3698,6 @@ function mustBeSettled(k: Keeper, channel: number, id: number) {
 
 /// Whether `event` is history that is only read again: it doesn't ring.
 const isReadAgain = (k: Keeper, event: { channel: number; history?: boolean }) => !!event.history && !!k.anew?.channels.has(event.channel);
-
-/// Whether what is kept as `m`, from before a failover, is shown as the new
-/// server gave it.
-function isGivenAgain(k: Keeper, m: KeptMessage): boolean {
-  const { anew } = k;
-  if (!anew?.channels.has(m.channel) || m.era === anew.era || !m.ref) return false;
-  return !!k.screen.messages[m.channel]?.some((x) => x.ref === m.ref && x.sender === m.sender && anew.fresh.get(m.channel)?.has(x.id));
-}
-
-/// Gives `h`, found of `m`, the number it shows by where another message
-/// has its own.
-function numbered(k: Keeper, h: SearchHit, m: KeptMessage): true {
-  const { anew } = k;
-  const name = `${m.channel}:${m.id}`;
-  if (anew?.channels.has(m.channel) && m.era !== anew.era && anew.fresh.get(m.channel)?.has(m.id) && !anew.had.has(name)) {
-    h.id = k.screen.messages[m.channel]?.find((x) => numberOf(x) === m.id && x.id !== m.id && x.ref === m.ref)?.id ?? m.id + 0.5;
-  }
-  return true;
-}
 
 /// Where what came since the failovers is kept, the last one's last: of
 /// `channel`, or of any. None where that is settled.
@@ -8101,20 +8082,6 @@ function carryName(s: Space) {
   });
 }
 
-/// What the engine calls someone, and how certain that is.
-function calledIn(engine: Session | null | undefined, id: string): Pick<Member, "name" | "keysChanged"> | null {
-  const said = engine?.name_of(id);
-  return said == null ? null : (JSON.parse(said) as Pick<Member, "name" | "keysChanged">);
-}
-
-/// What someone in a log is called, members of before included.
-function nameOf(engine: Session | null | undefined, id: string): string | null {
-  const called = calledIn(engine, id);
-  if (!called) return null;
-  const { name, keysChanged } = called;
-  return shownName({ name: personName(name), nickname: "", keysChanged: isQuiet(id) ? "checking" : keysChanged });
-}
-
 function isGroup(s: Space): boolean {
   return saved?.conversations.find((e) => e.conversation === s.key)?.kind === "group";
 }
@@ -8422,18 +8389,6 @@ function notePeople(s: Space) {
   if (JSON.stringify(people) === JSON.stringify(kept.people)) return;
   kept.people = people;
   void persist();
-}
-
-/// Names for whoever wrote in conversation `key`, as this device knows them
-/// now: those it keeps, every friend of this account by their name, in it
-/// or not, and this account. So it doesn't tell who was in it.
-function peopleOf(key: string): ConversationScreen["people"] {
-  const own = info(keysOf(saved!).document);
-  return {
-    ...saved!.spaces[key]?.people,
-    ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name, address: f.address }])),
-    ...(me ? { [me.hex]: { name: own.displayName, address: own.address } } : {}),
-  };
 }
 
 /// Who was invited to group `s` and isn't in it yet, by hex identity. Its

@@ -5,12 +5,13 @@ import { blockedKeys } from "../blocked";
 import { hexOf } from "../shared/bytes";
 import { personName, visible } from "../shared/clean";
 import { unnamedGroup } from "../shared/names";
-import type { ChatMessage, Former, View } from "../shared/protocol";
+import type { ChatMessage, ConversationScreen, Former, View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { HeldKey } from "../shared/keyChecks";
 import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Keeper, Space } from "./conn";
+import { info, keysOf } from "./document";
 import { findSpace, me, saved, sessionIn } from "./state";
 
 /// Who an address or a friend link names.
@@ -88,4 +89,16 @@ export const formerly = <T extends Former>(who: T): T => ({ ...who, name: person
 export function relayedAs(view: View | null, m: Pick<ChatMessage, "webhook" | "webhookGone">): string | null {
   if (m.webhook == null && !m.webhookGone) return null;
   return view?.community?.webhooks.find((w) => w.id === m.webhook)?.name ?? "A webhook that was removed";
+}
+
+/// Names for whoever wrote in conversation `key`, as this device knows them
+/// now: those it keeps, every friend of this account by their name, in it
+/// or not, and this account. So it doesn't tell who was in it.
+export function peopleOf(key: string): ConversationScreen["people"] {
+  const own = info(keysOf(saved!).document);
+  return {
+    ...saved!.spaces[key]?.people,
+    ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name, address: f.address }])),
+    ...(me ? { [me.hex]: { name: own.displayName, address: own.address } } : {}),
+  };
 }

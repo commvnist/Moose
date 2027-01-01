@@ -16,6 +16,8 @@ import type {
   WakeLevel,
 } from "../shared/protocol";
 import type { FileInfo } from "../shared/protocol/files";
+import { numberOf } from "../shared/rich";
+import type { KeptMessage, SearchHit } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Answer as PostsAnswer } from "../forum";
 import type { ThreadAnswer, ThreadReading } from "../thread";
@@ -439,6 +441,25 @@ export function hubOf(s: Space): { host: string; space: string } {
 /// The server's time (Unix seconds), by which messages are stamped: this
 /// device's clock may be wrong.
 export const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
+
+/// Whether what is kept as `m`, from before a failover, is shown as the new
+/// server gave it.
+export function isGivenAgain(k: Keeper, m: KeptMessage): boolean {
+  const { anew } = k;
+  if (!anew?.channels.has(m.channel) || m.era === anew.era || !m.ref) return false;
+  return !!k.screen.messages[m.channel]?.some((x) => x.ref === m.ref && x.sender === m.sender && anew.fresh.get(m.channel)?.has(x.id));
+}
+
+/// Gives `h`, found of `m`, the number it shows by where another message
+/// has its own.
+export function numbered(k: Keeper, h: SearchHit, m: KeptMessage): true {
+  const { anew } = k;
+  const name = `${m.channel}:${m.id}`;
+  if (anew?.channels.has(m.channel) && m.era !== anew.era && anew.fresh.get(m.channel)?.has(m.id) && !anew.had.has(name)) {
+    h.id = k.screen.messages[m.channel]?.find((x) => numberOf(x) === m.id && x.id !== m.id && x.ref === m.ref)?.id ?? m.id + 0.5;
+  }
+  return true;
+}
 
 /// Whether conversation `s` is read from a replica, and sends nothing.
 export function readOnly(s: Space): boolean {

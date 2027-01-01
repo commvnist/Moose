@@ -5,8 +5,10 @@
 import { entriesOf } from "../blocked";
 import { b64OfHex, hexOf } from "../shared/bytes";
 import type { HeldKey } from "../shared/keyChecks";
+import { personName } from "../shared/clean";
 import { domainOf } from "../shared/links";
-import type { Contacts, KeyChange, View } from "../shared/protocol";
+import { shownName } from "../shared/names";
+import type { Contacts, KeyChange, Member, View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { Saved, VerifiedEntry } from "../shared/store";
 import { Problem } from "../problem";
@@ -322,4 +324,18 @@ export function keysShown(member: string) {
   tellingKeys.add(member);
   saved.keysTold = [...(saved.keysTold ?? []), member].slice(-KEYS_TOLD_KEPT);
   void up.persist();
+}
+
+/// What the engine calls someone, and how certain that is.
+export function calledIn(engine: Session | null | undefined, id: string): Pick<Member, "name" | "keysChanged"> | null {
+  const said = engine?.name_of(id);
+  return said == null ? null : (JSON.parse(said) as Pick<Member, "name" | "keysChanged">);
+}
+
+/// What someone in a log is called, members of before included.
+export function nameOf(engine: Session | null | undefined, id: string): string | null {
+  const called = calledIn(engine, id);
+  if (!called) return null;
+  const { name, keysChanged } = called;
+  return shownName({ name: personName(name), nickname: "", keysChanged: isQuiet(id) ? "checking" : keysChanged });
 }
