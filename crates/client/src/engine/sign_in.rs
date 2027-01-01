@@ -83,7 +83,7 @@ impl Engine {
     /// Where the server forms its groups the other way now, every group held
     /// is left ([`Engine::switch_mode`]) and with it the keys of a channel it
     /// ran for that this device doesn't know the start of yet
-    /// ([`Engine::lacks`]). So that is asked first, for channels it has read
+    /// ([`Groups::lacks`](crate::groups::Groups::lacks)). So that is asked first, for channels it has read
     /// ever since by the entries it missed too; the state saved until then is
     /// the one from before.
     fn settle_before_switch(&mut self, ready: pb::Ready) {

@@ -49,7 +49,7 @@ pub(crate) struct Slot {
     pub(super) segments_asked: Option<u64>,
     /// The channels whose whole run the server was asked for on this
     /// connection, as this group lacks them where it stands, each with the
-    /// entry that took it out of here ([`crate::Engine::lacks`]): asked for once,
+    /// entry that took it out of here ([`super::Groups::lacks`]): asked for once,
     /// whatever came of it, so a group never waits on them again.
     pub(super) traced: BTreeSet<(Id, Option<u64>)>,
     /// Questions about segments in a row that the server failed at.
