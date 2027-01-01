@@ -61,6 +61,11 @@ pub(crate) struct Outbox {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first, by channel.
     pub(crate) queues: BTreeMap<Id, VecDeque<Outgoing>>,
+    /// The texts queued, and those done with, since
+    /// [`crate::Engine::take_queued`].
+    pub(crate) queued: Vec<pb::QueuedSince>,
+    /// The handle of the newest file asked to be uploaded.
+    pub(crate) uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
     /// The entry this app is to write that ends tokens ([`renewing`]).

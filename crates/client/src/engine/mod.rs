@@ -44,8 +44,6 @@ pub struct Engine {
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
     names: crate::names::Names,
-    /// The texts queued, and those done with, since [`Engine::take_queued`].
-    pub(crate) queued: Vec<pb::QueuedSince>,
     /// Who is online, their statuses, and the round trips they shared.
     presence: crate::presence::Presence,
     pub(crate) moderation: moderation::Moderation,
@@ -55,7 +53,6 @@ pub struct Engine {
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.
     pub(crate) messages: messages::Messages,
-    pub(crate) uploads: u64,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
     pub(crate) unclaimable: BTreeMap<PublicKey, Unclaimable>,
@@ -87,13 +84,11 @@ impl Engine {
             session: crate::session::Session::new(server_name, intent),
             divergence: Default::default(),
             names: Default::default(),
-            queued: Vec::new(),
             presence: Default::default(),
             moderation: Default::default(),
             outbox: Default::default(),
             layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),
-            uploads: 0,
             unclaimable: BTreeMap::new(),
             open_channel: None,
             history: Default::default(),

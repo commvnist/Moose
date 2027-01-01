@@ -8,7 +8,8 @@ impl Engine {
     /// [`Engine::queue_again`] after a restart. A [`Engine::snapshot`] made
     /// since holds them itself.
     pub fn take_queued(&mut self) -> Vec<Vec<u8>> {
-        self.queued
+        self.outbox
+            .queued
             .drain(..)
             .map(|text| text.encode_to_vec())
             .collect()
@@ -619,7 +620,7 @@ impl Engine {
             _ => true,
         });
         if !gone.is_empty() {
-            self.queued.append(&mut gone);
+            self.outbox.queued.append(&mut gone);
             self.keep(Keep::Queued);
             if self.waits_for_owner(channel) {
                 self.out.tell(Event::CommunityChanged);
@@ -793,9 +794,9 @@ impl Engine {
         let same = |q: &&mut pb::QueuedSince| {
             !q.done && q.text.as_ref().is_some_and(|t| t.send_id == text.send_id)
         };
-        match self.queued.iter_mut().find(same) {
+        match self.outbox.queued.iter_mut().find(same) {
             Some(before) => before.text = Some(text),
-            None => self.queued.push(pb::QueuedSince {
+            None => self.outbox.queued.push(pb::QueuedSince {
                 channel,
                 text: Some(text),
                 done: false,
@@ -807,7 +808,9 @@ impl Engine {
     /// Has the app keep that `text` left the queue, before anything after it
     /// goes out: a restart from an older state doesn't send it again.
     pub(crate) fn done_with(&mut self, channel: Id, text: &Queued) {
-        self.queued.push(no_longer_queued(channel, &text.send_id));
+        self.outbox
+            .queued
+            .push(no_longer_queued(channel, &text.send_id));
         self.keep(Keep::Queued);
     }
 
@@ -931,8 +934,8 @@ impl Engine {
         now_ms: u64,
     ) -> u64 {
         self.set_time(now_ms);
-        self.uploads += 1;
-        let handle = self.uploads;
+        self.outbox.uploads += 1;
+        let handle = self.outbox.uploads;
         self.outbox.upload(outbox::sealed::Upload {
             handle,
             channel,

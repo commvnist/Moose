@@ -325,6 +325,10 @@ impl Engine {
         for (channel, queue) in std::mem::take(&mut engine.outbox.queues) {
             outbox.queues.entry(channel).or_insert(queue);
         }
+        // What the replay above left for the app to keep goes on, and the
+        // handles count on.
+        outbox.queued.append(&mut engine.outbox.queued);
+        outbox.uploads = engine.outbox.uploads;
         engine.outbox = outbox;
         engine.restore_unsettled(unsettled);
         Ok(engine)

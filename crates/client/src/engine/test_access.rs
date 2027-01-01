@@ -368,7 +368,7 @@ impl Engine {
     }
 
     pub(crate) fn queued_since(&self) -> &Vec<pb::QueuedSince> {
-        &self.queued
+        &self.outbox.queued
     }
 
     pub(crate) fn unclaimable_mut(&mut self) -> &mut BTreeMap<PublicKey, Unclaimable> {
