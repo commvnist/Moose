@@ -14,6 +14,7 @@
 //! a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
+pub mod pieces;
 pub mod sent;
 pub mod shares;
 pub mod uploaders;
@@ -47,6 +48,7 @@ use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::shares::{Holder, NoRoom, Shares, Taken};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
+use pieces::PieceRange;
 
 /// Files a message may carry.
 pub const MAX_ATTACHMENTS: usize = 10;
@@ -71,6 +73,15 @@ const QUIET_AGAIN: f64 = 0.75;
 const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner for more room.";
 const SHARE_USED: &str = "You've used your share of this server's space for files. Files you sent in conversations count for up to 60 days, even if someone else deletes them. Delete some of them yourself, or ask its owner for more room.";
 const GONE: &str = "That file is already gone.";
+
+/// An upload its token still opens.
+struct Upload {
+    size: u64,
+    uploader: Vec<u8>,
+    /// Bytes counted of one sent in pieces.
+    received: u64,
+    complete: bool,
+}
 
 /// Who starts an upload: a signed-in device, or (decision record 0006) an
 /// unnamed member paying with UPLOAD tokens, who attaches or removes it
@@ -647,51 +658,77 @@ impl Media {
         Ok(attached.iter().map(|size| *size as u64).sum())
     }
 
-    /// Takes an upload's body, if its token is good, into a part file, and
-    /// makes it the blob's file only if the blob still counts.
-    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
-        let Some(token) = bearer(headers) else {
-            return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
-        };
-        let now = now_seconds();
+    /// The upload of blob `id` that `token` opens.
+    async fn upload(
+        &self,
+        id: [u8; 16],
+        token: &str,
+        now: u64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT size, uploader FROM blobs WHERE id = $1 AND token_hash = $2 AND token_expires > $3
-               AND NOT complete AND NOT removed AND NOT doomed",
+            "SELECT size, uploader, received, complete FROM blobs
+             WHERE id = $1 AND token_hash = $2 AND token_expires > $3
+               AND NOT removed AND NOT doomed",
         )
         .bind(id.as_slice())
         .bind(sha256(token.as_bytes()))
         .bind(i(now))
         .fetch_optional(&self.pool)
-        .await;
-        let (size, uploader) = match row {
-            Ok(Some(row)) => (row.get::<i64, _>(0) as u64, row.get::<Vec<u8>, _>(1)),
-            Ok(None) => {
-                return status(
-                    StatusCode::UNAUTHORIZED,
-                    "This upload's token is wrong, used or too old. Attach the file again.",
-                );
-            }
-            Err(e) => return internal(e),
-        };
-        let mut stream = body.into_data_stream();
-        // The account may have been suspended or deleted since. A sealed
-        // upload names nobody.
+        .await?;
+        Ok(row.map(|row| Upload {
+            size: row.get::<i64, _>(0) as u64,
+            uploader: row.get(1),
+            received: row.get::<i64, _>(2) as u64,
+            complete: row.get(3),
+        }))
+    }
+
+    /// The refusal of an upload whose account may have been suspended or
+    /// deleted since it started. A sealed upload names nobody.
+    async fn shut_out(&self, app: &App, uploader: &[u8], token: &str) -> Option<Response> {
         let uploader = if uploader.len() == MARK_BYTES {
             uploader_in(token)
         } else {
-            PublicKey::from_bytes(&uploader).ok()
+            PublicKey::from_bytes(uploader).ok()
         };
-        if let Some(uploader) = uploader {
-            let keys = crate::operator::keys_anywhere(app, &uploader).await;
-            match crate::operator::shut_out(&self.pool, &keys).await {
-                Ok(None) => {}
-                Ok(Some(why)) => {
-                    read_out(&mut stream, size).await;
-                    return status(StatusCode::FORBIDDEN, &why.message);
-                }
-                Err(e) => return internal(e),
-            }
+        let keys = crate::operator::keys_anywhere(app, &uploader?).await;
+        match crate::operator::shut_out(&self.pool, &keys).await {
+            Ok(None) => None,
+            Ok(Some(why)) => Some(status(StatusCode::FORBIDDEN, &why.message)),
+            Err(e) => Some(internal(e)),
         }
+    }
+
+    /// Takes an upload's body, if its token is good, into a part file, and
+    /// makes it the blob's file only if the blob still counts. One that says
+    /// which bytes it carries is a piece ([`pieces`]).
+    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
+        let Some(token) = bearer(headers) else {
+            return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
+        };
+        if let Some(range) = headers.get(header::CONTENT_RANGE) {
+            return match PieceRange::parse(range) {
+                Some(range) => self.put_piece(app, id, range, token, body).await,
+                None => status(
+                    StatusCode::BAD_REQUEST,
+                    "That piece doesn't fit this upload.",
+                ),
+            };
+        }
+        let size = match self.upload(id, token, now_seconds()).await {
+            // One begun in pieces goes on that way.
+            Ok(Some(upload)) if !upload.complete && upload.received == 0 => {
+                let size = upload.size;
+                if let Some(refused) = self.shut_out(app, &upload.uploader, token).await {
+                    read_out(&mut body.into_data_stream(), size).await;
+                    return refused;
+                }
+                size
+            }
+            Ok(_) => return token_refused(),
+            Err(e) => return internal(e),
+        };
+        let mut stream = body.into_data_stream();
         let part = self.part(&id);
         // A second PUT of the same token finds the part file taken.
         let file = tokio::fs::OpenOptions::new()
@@ -702,10 +739,7 @@ impl Media {
         let mut file = match file {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return status(
-                    StatusCode::UNAUTHORIZED,
-                    "This upload's token is wrong, used or too old. Attach the file again.",
-                );
+                return token_refused();
             }
             Err(e) => {
                 read_out(&mut stream, size).await;
@@ -1359,6 +1393,13 @@ fn disk_error(e: std::io::Error) -> Response {
     )
 }
 
+fn token_refused() -> Response {
+    status(
+        StatusCode::UNAUTHORIZED,
+        "This upload's token is wrong, used or too old. Attach the file again.",
+    )
+}
+
 fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "serving a file failed");
     status(
@@ -1411,7 +1452,7 @@ pub async fn preflight() -> impl IntoResponse {
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization, range, content-type",
+                "authorization, range, content-type, content-range",
             ),
             (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],
