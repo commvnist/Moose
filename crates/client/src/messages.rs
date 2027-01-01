@@ -27,7 +27,6 @@ pub mod mentions;
 pub mod moderation;
 pub(crate) mod own_changes;
 pub(crate) mod posts;
-mod replies;
 pub mod rich;
 #[cfg(test)]
 mod tests;
