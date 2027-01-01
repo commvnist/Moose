@@ -256,8 +256,6 @@ import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
   type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
   serverNow,
-  isGivenAgain,
-  numbered,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
@@ -265,7 +263,7 @@ import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from ".
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, relayedAs, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, learnBlocked, unblock } from "./worker/blocking";
 import { calledIn, memberName, nameOf, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, settleDoubts, heldBack, keysShown } from "./worker/verifying";
@@ -5157,31 +5155,9 @@ setInterval(sweepIfTime, SWEEP_LOOK_MS);
 /// The search service: which kept places may be searched and what each
 /// match may show. Its query matches the kept-message index store.ts holds.
 const searchSvc = new SearchService({
-  keeper: (where, conversation) => conversation ? findSpace(where) : conns.get(where),
-  view: (k) => k.screen.view,
-  pending: (k) => k.screen.pending,
-  session: (k) => sessionIn(k),
-  placeOf: (where, k) => placeOf(where, k),
   sidesOf: (where, k, channel, place) => sidesOf(where, k, channel, place),
-  numbered: (k, h, m) => numbered(k, h, m),
   wentAs: (k, byLog, channel, id, m) => wentAs(k, byLog, channel, id, m),
-  isGivenAgain: (k, m) => isGivenAgain(k, m),
   deletedByLog: (where, session) => deletedByLog(where, session),
-  conversation: (where) => saved?.conversations.find((e) => e.conversation === where),
-  conversationTitle: (where) => {
-    const entry = saved?.conversations.find((e) => e.conversation === where);
-    return entry ? title(entry, findSpace(where)) : serverName(where);
-  },
-  placeName: (where) => serverName(where),
-  peopleOf: (where) => peopleOf(where),
-  nameOf: (session, id) => nameOf(session, id),
-  shownName: (member) => shownName(member),
-  relayedAs: (view, h) => relayedAs(view, h),
-  history: () => history,
-  saved: () => saved,
-  blockedIn: (entry) => blockedIn(entry),
-  blocked,
-  others: () => !!saved && devices(saved).some((d) => !d.current),
 });
 
 function newConn(host: string, into = conns, key = host): Conn {
