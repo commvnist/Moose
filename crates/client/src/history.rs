@@ -214,3 +214,89 @@ impl History {
         self.away.never
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use moose_core::community::{BenchmarkLog, benchmark_log, sign_entry};
+    use moose_e2ee::encryption::ReaderTracker;
+    use moose_proto::v1::community_entry::Change;
+
+    use super::catch_up::MEMBER_ANSWER_WAIT_MS;
+    use super::*;
+    use crate::{Event, Intent, Notice};
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// The keys, session and log of a member of a community of a few entries.
+    fn member(built: &BenchmarkLog) -> (Keys, Session, Replay) {
+        let keys = Keys {
+            identity: SigningKey::from_seed(&built.newcomer.to_seed()),
+            device: SigningKey::from_seed(&built.newcomer_device.to_seed()),
+            document: built.newcomer_document.clone(),
+            certificate: built.newcomer_certificate.clone(),
+        };
+        let mut session = Session::new("chat.example", Intent::SignIn);
+        session.set_member(true);
+        let replay = Replay {
+            log: built.log.clone(),
+            community: Some(built.state.clone()),
+            tracker: ReaderTracker::with_history(),
+            log_moved: false,
+        };
+        (keys, session, replay)
+    }
+
+    #[test]
+    fn a_head_the_server_stops_short_of_is_asked_of_its_sender_and_marked_if_they_say_nothing() {
+        let built = benchmark_log(3, 10).unwrap();
+        let (keys, session, replay) = member(&built);
+        let (groups, outbox) = (Groups::default(), Outbox::default());
+        let mut out = Out::default();
+        (out.clock.now, out.clock.now_ms) = (NOW, NOW * 1000);
+        let around = |clock| Around::new(&keys, &session, &replay, &groups, &outbox, clock);
+        let head = built.state.head_sequence;
+        let change = Change::CreateChannel(pb::CreateChannel {
+            name: "more".into(),
+            ..Default::default()
+        });
+        let hash = Some(built.state.head_hash);
+        let entry = sign_entry(&built.owner, head + 1, hash, NOW, change);
+        let sender = SigningKey::generate().public();
+        let mut history = History::default();
+
+        let now = around(out.clock);
+        let left = history.heard(&now, &mut out, (1, 5), sender, entry, NOW);
+        assert!(matches!(left, Left::Nothing));
+        assert!(history.fetching_entries(), "the server is asked first");
+
+        // It has nothing past this log.
+        history.set_fetching_entries(false);
+        let left = history.fetched_for_catch_up(&now, &mut out);
+        let Left::Ask {
+            channel: 1,
+            content,
+        } = left
+        else {
+            panic!("the sender is asked in the channel of the message");
+        };
+        let Some(pb::content::Kind::EntriesRequest(asked)) = content.kind else {
+            panic!("it asks for entries");
+        };
+        assert_eq!((asked.after, asked.through), (head, head + 1));
+        assert_eq!(asked.device, sender.to_vec());
+        let due = NOW * 1000 + MEMBER_ANSWER_WAIT_MS;
+        assert_eq!(history.catch_up_wakeup(), Some(due));
+
+        out.clock.now_ms = due;
+        let left = history.catch_up_tick(&around(out.clock), &mut out);
+        assert!(matches!(left, Left::Ended));
+        let (_, events) = out.take();
+        assert!(matches!(
+            events[..],
+            [Event::Notice(Notice::InvalidState { channel: 1, id: 5 })]
+        ));
+        let left = history.next_heard(&around(out.clock), &mut out);
+        assert!(matches!(left, Left::Nothing));
+        assert!(history.heads_settled());
+    }
+}
