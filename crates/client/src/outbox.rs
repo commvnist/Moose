@@ -112,6 +112,23 @@ impl Outbox {
         self.last_sent.get(&channel).copied()
     }
 
+    /// Whether `edit` edits a message whose deletion waits to be sent.
+    pub(crate) fn deletion_waits(&self, channel: Id, edit: &Queued) -> bool {
+        let Some(named) = edit.edits() else {
+            return false;
+        };
+        self.queues.get(&channel).is_some_and(|q| {
+            q.iter()
+                .any(|o| matches!(o, Outgoing::Text(t) if t.deletes.first() == Some(&named)))
+        })
+    }
+
+    /// Whether `text`, queued in `channel`, is an edit of a message deleted
+    /// since.
+    pub(crate) fn says_nothing(&self, channel: Id, text: &Queued) -> bool {
+        text.content.kind.is_none() || self.deletion_waits(channel, text)
+    }
+
     /// Why this member may not send a text in `channel` now under its slow
     /// mode, if they may not.
     fn slowmode_refusal(&self, view: &OutboxView<'_>, channel: Id) -> Option<String> {

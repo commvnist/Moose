@@ -383,7 +383,7 @@ impl Engine {
             .iter()
             .flat_map(|(&channel, queue)| queue.iter().map(move |o| (channel, o)))
             .filter_map(|(channel, o)| match o {
-                Outgoing::Text(text) if self.deletion_waits(channel, text) => None,
+                Outgoing::Text(text) if self.outbox.deletion_waits(channel, text) => None,
                 Outgoing::Text(text) => text.as_edit(channel),
                 Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
@@ -447,17 +447,6 @@ impl Engine {
         queued.signing = signing;
         queued.pay = Pay::first(signing);
         self.queue_text(channel, queued);
-    }
-
-    /// Whether `edit` edits a message whose deletion waits to be sent.
-    fn deletion_waits(&self, channel: Id, edit: &Queued) -> bool {
-        let Some(named) = edit.edits() else {
-            return false;
-        };
-        self.outbox.queues.get(&channel).is_some_and(|q| {
-            q.iter()
-                .any(|o| matches!(o, Outgoing::Text(t) if t.deletes.first() == Some(&named)))
-        })
     }
 
     /// Whether the oldest item queued in `channel` is with the server.
@@ -538,7 +527,7 @@ impl Engine {
     /// Whether `text`, queued in `channel`, is an edit of a message deleted
     /// since.
     pub(crate) fn says_nothing(&self, channel: Id, text: &Queued) -> bool {
-        text.content.kind.is_none() || self.deletion_waits(channel, text)
+        self.outbox.says_nothing(channel, text)
     }
 
     /// Whether the send `pending`, to go again, carries an edit's words
@@ -586,7 +575,7 @@ impl Engine {
                 && named(t)
                 && t.tried
             {
-                if self.deletion_waits(channel, t) {
+                if self.outbox.deletion_waits(channel, t) {
                     waited_for.insert(t.send_id);
                 } else {
                     left = true;
@@ -860,7 +849,7 @@ impl Engine {
     /// that the person is told of stay at the server, for them to try it
     /// again or put it away; all others are given up.
     fn hand_back(&mut self, channel: Id, text: &Queued) {
-        let told = text.relay.is_none() && !self.deletion_waits(channel, text);
+        let told = text.relay.is_none() && !self.outbox.deletion_waits(channel, text);
         if told && self.as_unsent(channel, text).is_some() {
             self.done_with(channel, text);
             self.keep_secrets(text.files(), &text.secrets);
@@ -886,7 +875,7 @@ impl Engine {
             return self.undeleted(channel, text, why, false);
         }
         // An edit of a message deleted since: its words went with it.
-        if text.content.kind.is_none() || self.deletion_waits(channel, text) {
+        if text.content.kind.is_none() || self.outbox.deletion_waits(channel, text) {
             return;
         }
         if let Some(edit) = text.as_edit(channel) {
