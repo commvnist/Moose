@@ -3,6 +3,7 @@
 // only through its setter. Nothing runs as this loads.
 
 import { domainOf, hostNaming, parseHost } from "../shared/links";
+import type { FriendRequest } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { History, Saved, Store } from "../shared/store";
 import { anyDoorOf } from "../shared/ways";
@@ -55,6 +56,12 @@ export function forgetReadCopy(key: string) {
 export let me: { identity: string; hex: string } | null = null;
 export function setMe(to: typeof me) {
   me = to;
+}
+
+/// Friend requests waiting in the inbox.
+export let requests: FriendRequest[] = [];
+export function setRequests(to: FriendRequest[]) {
+  requests = to;
 }
 
 export function memberConnKey(community: string, host: string): string {

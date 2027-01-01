@@ -109,7 +109,6 @@ import type {
   Former,
   Member,
   Envelope,
-  FriendRequest,
   Handover,
   HomeScreen,
   HostState,
@@ -244,6 +243,8 @@ import { join } from "./worker/hub";
 import { b64, b64OfHex, hexOf, unb64 } from "./shared/bytes";
 import {
   allConns,
+  requests,
+  setRequests,
   allSpaces,
   me,
   setMe,
@@ -1872,8 +1873,6 @@ let active = location.host;
 /// Home is shown, with this conversation open in it.
 let atHome = false;
 let selected: string | null = null;
-/// Friend requests waiting in the inbox.
-let requests: FriendRequest[] = [];
 /// Whether each waiting request's sender asked to host direct messages.
 let requestHosts = new Map<number, boolean>();
 let homeNotice: string | null = null;
@@ -9380,7 +9379,7 @@ async function block(identity: string, name: string, address?: string) {
   for (const asked of Object.keys(saved.asked)) if (theirs(asked)) delete saved.asked[asked];
   saved.outbox = saved.outbox.filter((o) => !theirs(o.recipient));
   const dropped = requests.filter((r) => theirs(r.identity));
-  requests = requests.filter((r) => !dropped.includes(r));
+  setRequests(requests.filter((r) => !dropped.includes(r)));
   const kept = keepChoice();
   push();
   await kept;
@@ -10753,7 +10752,7 @@ async function inboxOnce() {
     for (const id of done) await account("DELETE", `/v1/inbox/${id}`);
   }
   const here = (inboxStrangers = new Set(strangers.map(({ id }) => id)));
-  requests = requests.filter((r) => here.has(r.id));
+  setRequests(requests.filter((r) => here.has(r.id)));
   requestHosts = new Map(strangers.map(({ id, opened }) => [id, opened.kind.dmsAtHome === true]));
   push();
   // Shown only once the sender's home confirms the address it claims; until
@@ -10764,7 +10763,7 @@ async function inboxOnce() {
     // Answered, or gone from the inbox, meanwhile; or shown already.
     if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
       const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name), sentAt: opened.sentAt };
-      requests = [...requests, request].sort((a, b) => a.id - b.id);
+      setRequests([...requests, request].sort((a, b) => a.id - b.id));
       push();
     }
     return true;
@@ -17649,7 +17648,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
       inboxStrangers.delete(request_.id);
-      requests = requests.filter((r) => r.id !== request_.id);
+      setRequests(requests.filter((r) => r.id !== request_.id));
       push();
       return null;
     }
