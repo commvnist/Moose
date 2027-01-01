@@ -6,9 +6,8 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::{Clock, Out};
-use crate::outbox::host::{OutboxHost, OutboxView};
 use crate::outbox::renewing::Renewal;
-use crate::outbox::sealed::{Signing, Upload};
+use crate::outbox::sealed::{CarriesNone, NotServed, Signing, Upload, Waiting};
 use crate::outbox::{Around, Outbox};
 use crate::session::Session;
 use crate::*;
@@ -64,19 +63,6 @@ impl Engine {
         (&mut self.outbox, around, &mut self.out)
     }
 
-    // Outbox callbacks can enqueue requests and events. OutboxHost swaps no
-    // state back and never enters Outbox, so a callback cannot re-enter it;
-    // still never call this while Outbox is already borrowed.
-    fn with_outbox<T>(&mut self, f: impl FnOnce(&mut Outbox, &mut OutboxHost<'_>) -> T) -> T {
-        let mut outbox = std::mem::take(&mut self.outbox);
-        // The queues stay in the engine, which the host's calls read and add to.
-        self.outbox.queues = std::mem::take(&mut outbox.queues);
-        let result = f(&mut outbox, &mut OutboxHost::new(self));
-        outbox.queues = std::mem::take(&mut self.outbox.queues);
-        self.outbox = outbox;
-        result
-    }
-
     /// Sends texts sealed where the server allows it (decision record
     /// 0006), or stops; texts already queued follow the setting when sent.
     pub fn set_sealed_sending(&mut self, on: bool) {
@@ -96,32 +82,45 @@ impl Engine {
     /// isn't a frame): it is tried again later, with the same tokens and
     /// send id, so the server stores it once.
     pub fn sealed_unposted(&mut self, id: u64, now_ms: u64) {
-        let pump = self.with_outbox(|outbox, host| outbox.sealed_unposted(host, id, now_ms));
-        if pump {
-            self.pump();
+        self.set_time(now_ms);
+        let Some((pending, request)) = self.take_inflight_request(id) else {
+            return;
+        };
+        if !self.taken_back_since(&pending) {
+            self.outbox.sealed_unposted(&mut self.out, pending, request);
         }
+        self.pump();
     }
 
     /// The server has no sealed path (`/v1/sealed` answered not found: an
     /// older server, or one rolled back to it), so request `id` stored
     /// nothing: it and every later text go signed in on this connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
-        let pump = self.with_outbox(|outbox, host| outbox.sealed_not_served(host, id, now_ms));
-        if pump {
-            self.pump();
+        self.set_time(now_ms);
+        let taken = self.take_inflight_request(id).map(|(pending, _)| pending);
+        match self.outbox.sealed_not_served(taken) {
+            NotServed::Nothing => {}
+            NotServed::Pump => self.pump(),
+            NotServed::SendAgain(slot) => {
+                let s = self.groups.slots.entry(slot).or_default();
+                s.busy = false;
+                s.again = true;
+                self.sync_slot(slot);
+                self.pump();
+            }
         }
     }
 
     /// Whether texts in `channel` may go sealed now, tokens aside.
     #[cfg(test)]
     pub(crate) fn seals_in(&self, channel: Id) -> bool {
-        self.outbox.seals_in(&OutboxView::new(self), channel)
+        self.outbox.seals_in(&self.outbox_around(), channel)
     }
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
     /// wherever a text may, and in slow mode.
     pub fn seals_deletions(&self, channel: Id) -> bool {
-        self.outbox.seals_deletions(&OutboxView::new(self), channel)
+        self.outbox.seals_deletions(&self.outbox_around(), channel)
     }
 
     /// How the deletion `text` goes out of `channel` now, passing over what
@@ -132,13 +131,14 @@ impl Engine {
         pay: &mut Pay,
         signing: Signing,
     ) -> DeletionPlan {
-        self.with_outbox(|outbox, host| outbox.deletion_plan(host, channel, pay, signing))
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.deletion_plan(&around, out, channel, pay, signing)
     }
 
     /// How long `content` is once it is sealed, or a little longer, never less:
     /// a text that takes more tokens than it asked for would go signed in.
     pub(crate) fn sealed_bytes(&self, content: &pb::Content) -> usize {
-        self.outbox.sealed_bytes(&OutboxView::new(self), content)
+        self.outbox.sealed_bytes(&self.outbox_around(), content)
     }
 
     /// How a text of about `bytes` sealed goes out in `channel`, before it is
@@ -151,12 +151,14 @@ impl Engine {
         wake: Option<&pb::Wake>,
         bytes: usize,
     ) -> TextPlan {
-        self.with_outbox(|outbox, host| outbox.text_plan(host, channel, files, wake, bytes))
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.text_plan(&around, out, channel, files, wake, bytes)
     }
 
     /// Announces the files waiting, each sealed where the wallet pays for it.
     pub(crate) fn start_uploads(&mut self) {
-        self.with_outbox(|outbox, host| outbox.start_uploads(host));
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.start_uploads(&around, out);
     }
 
     /// The server refused `upload`'s tokens or, with another `code`, the file
@@ -216,7 +218,8 @@ impl Engine {
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self) {
-        self.with_outbox(|outbox, host| outbox.sealing_tick(host));
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.sealing_tick(&around, out);
     }
 
     /// The server answered what it was asked after the tokens asked for at
@@ -224,13 +227,15 @@ impl Engine {
     /// count for nothing when they do. Texts in every channel go signed in
     /// until a later fetch brings some.
     pub(crate) fn tokens_unanswered(&mut self, asked_ms: u64) {
-        self.with_outbox(|outbox, host| outbox.tokens_unanswered(host, asked_ms));
+        let (outbox, around, out) = self.outbox_parts();
+        let waiting = outbox.tokens_unanswered(&around, out, asked_ms);
+        self.resume_sealed_texts(waiting);
     }
 
     /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
     /// made at a time: the answer to it goes on with the next.
     pub(crate) fn sealing_wakeup(&self) -> Option<u64> {
-        self.outbox.sealing_wakeup(&OutboxView::new(self))
+        self.outbox.sealing_wakeup(&self.outbox_around())
     }
 
     /// The tokens asked for came. Only those for this device's own hour
@@ -238,14 +243,36 @@ impl Engine {
     /// otherwise give one member tokens of another hour than everyone else,
     /// and know their texts by it.
     pub(crate) fn tokens_came(&mut self, answer: pb::SendTokens) {
-        self.with_outbox(|outbox, host| outbox.tokens_came(host, answer));
+        let (outbox, around, _) = self.outbox_parts();
+        let came = outbox.tokens_came(&around, answer);
+        // Before anything goes on: what is sealed next names it.
+        if let Some(key) = came.carry {
+            self.device.carry_token_key(key);
+        }
+        self.resume_sealed_texts(came.waiting);
     }
 
     /// The server refused a token fetch: one that predates sealed sending
     /// is not asked again on this connection; otherwise texts go signed in
     /// until the next fetch.
     pub(crate) fn tokens_refused(&mut self, code: ErrorCode) {
-        self.with_outbox(|outbox, host| outbox.tokens_refused(host, code));
+        let (outbox, around, _) = self.outbox_parts();
+        let waiting = outbox.tokens_refused(&around, code);
+        self.resume_sealed_texts(waiting);
+    }
+
+    /// Texts waiting for tokens go on.
+    fn resume_sealed_texts(&mut self, waiting: Waiting) {
+        match waiting {
+            Waiting::Stays => {}
+            Waiting::GoOn => {
+                let idle = self.groups.slots.iter().filter(|(_, s)| !s.busy);
+                let idle: Vec<Id> = idle.map(|(&slot, _)| slot).collect();
+                for slot in idle {
+                    self.sync_slot(slot);
+                }
+            }
+        }
     }
 
     /// A sealed text paid for with tokens of `paid` was refused with `code`:
@@ -263,19 +290,21 @@ impl Engine {
     /// The sealed deletion at the head of `channel`'s queue was refused
     /// with `code`: whether it goes again, paid for in the next way.
     pub(crate) fn sealed_deletion_refused(&mut self, channel: Id, code: ErrorCode) -> bool {
-        self.with_outbox(|outbox, host| outbox.sealed_deletion_refused(host, channel, code))
+        let (outbox, around, _) = self.outbox_parts();
+        outbox.sealed_deletion_refused(&around, channel, code)
     }
 
     /// A message another member sealed named `key` as its server's token
     /// key: told once when it differs from the one this device was given.
     pub(crate) fn token_key_heard(&mut self, key: Option<[u8; 32]>) {
-        self.with_outbox(|outbox, host| outbox.token_key_heard(host, key));
+        self.outbox.token_key_heard(&mut self.out, key);
     }
 
     /// Routes a request to the sealed outbox if it is one; gives it back
     /// otherwise.
     pub(crate) fn route_sealed(&mut self, id: u64, request: &Request) -> bool {
-        self.with_outbox(|outbox, host| outbox.route_sealed(host, id, request))
+        let space = self.space();
+        self.outbox.route_sealed(space, id, request)
     }
 
     /// Clears what a connection held: fetches and posts in flight, and a
@@ -288,7 +317,8 @@ impl Engine {
     /// The community went on at another server, whose tokens and token key
     /// are its own. Members may name the key of the one before for a while.
     pub(crate) fn sealing_moved(&mut self) {
-        self.with_outbox(|outbox, host| outbox.sealing_moved(host));
+        let CarriesNone = self.outbox.sealing_moved();
+        self.device.carry_no_token_key();
     }
 
     /// Signed in on a new connection: posts that failed before say nothing

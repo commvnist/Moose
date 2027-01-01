@@ -9,9 +9,9 @@
 //!
 //! The token wallet and what is in flight, the renewal it asked for, and the
 //! slow-mode records are private here. The engine reaches them through its
-//! own methods (`engine/outbox.rs`), and the outbox logic reads and changes
-//! engine state through [`host::OutboxHost`] (which gives the inputs it reads
-//! and the effects it asks for) and [`host::OutboxView`] where it only reads.
+//! own methods. The outbox logic reads what is lent it ([`Around`]), asks and
+//! tells through [`crate::out::Out`], and leaves what other modules are to do
+//! to the engine (`engine/outbox.rs`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -27,7 +27,6 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::{Outgoing, Queued};
 
-pub(crate) mod host;
 pub(crate) mod renewing;
 mod replies;
 pub(crate) mod sealed;
