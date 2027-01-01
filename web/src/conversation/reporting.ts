@@ -1,0 +1,18 @@
+// Opening the report dialog for a message: the community screen says how, and
+// the conversation asks for it.
+
+import type { ChatMessage } from "../shared/protocol";
+
+type Opens = (m: ChatMessage, name: string) => void;
+
+/// Opens the report dialog for a message; set by the community screen.
+let openReport: Opens | null = null;
+
+export function setOpenReport(opens: Opens) {
+  openReport = opens;
+}
+
+/// Does nothing while none is set.
+export function reportMessage(m: ChatMessage, name: string) {
+  openReport?.(m, name);
+}

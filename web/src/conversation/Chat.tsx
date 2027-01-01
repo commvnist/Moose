@@ -98,6 +98,7 @@ import { useMembersBeside, MemberList, Me, MemberProfile } from "./MemberList";
 import { useIncomingSound, useViewing } from "./arrivals";
 import { type Pane, usePaneFocus, BackButton } from "../ui/pane";
 import { ConnectionBanner } from "../shell/ConnectionBanner";
+import { setOpenReport, reportMessage } from "./reporting";
 
 /// A channel's unread state in words, for its label.
 function unreadWords(b: Badge): string {
@@ -241,7 +242,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const mutedChannel = (id: number) => (screen.places[channelPlace(screen.host, id)]?.muted ?? null) !== null;
   const close = () => setOpen(null);
-  openReport = (message, name) => setOpen({ dialog: "report", message, name });
+  setOpenReport((message, name) => setOpen({ dialog: "report", message, name }));
   const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
   const waiting = approves ? toLetIn : 0;
   const offeredBy = community.offeredTo === screen.view?.me ? community.members.find((m) => m.owner) : undefined;
@@ -1221,7 +1222,7 @@ export function Conversation({
     saveEdit,
     dropEdit,
     pin,
-    report: (m, name) => openReport?.(m.current, name),
+    report: (m, name) => reportMessage(m.current, name),
     remove: (m, name, how) =>
       orSay(how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
     keep: (id) => letBe(where, id),
@@ -1686,9 +1687,6 @@ function useCountdown(seconds: number): number {
   }, [until, now]);
   return Math.max(0, Math.ceil((until - now) / 1000));
 }
-
-/// Opens the report dialog for a message; set by the community screen.
-let openReport: ((m: ChatMessage, name: string) => void) | null = null;
 
 async function deleteMessage(m: ChatMessage, sender: string) {
   if (!(await ask(deleting(sender)))) return;
