@@ -33,8 +33,8 @@ pub(crate) mod tests;
 
 use crate::*;
 
-/// What signing in waits for where the server forms its groups the other way
-/// now ([`Engine::settle_before_switch`]).
+/// One device's part in one community, with no I/O of its own: it takes in what
+/// it is given, and [`Engine::take`] gives what to send and show.
 pub struct Engine {
     pub(crate) keys: Keys,
     pub(crate) device: Device,
