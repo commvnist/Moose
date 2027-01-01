@@ -1032,7 +1032,7 @@ message TokenPayment {
 // Starts an upload of `size` sealed bytes for `channel`, by a member whose
 // device reads it and who may send and attach files there. TOO_LARGE above
 // the server's file limit (sealed); UNAVAILABLE when the server's files fill
-// its cap; RATE_LIMITED past 20 uploads not yet attached, or past the
+// its cap; RATE_LIMITED past 20 uploads not yet attached (a release set's aside), or past the
 // identity's hourly allowance.
 message CreateUpload {
   uint64 channel = 1;

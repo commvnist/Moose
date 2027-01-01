@@ -17,6 +17,7 @@
 pub mod library;
 pub mod pieces;
 pub mod sent;
+pub mod sets;
 pub mod shares;
 pub mod uploaders;
 
@@ -440,6 +441,13 @@ impl Media {
         if c.size > max_sealed {
             return Err(self.too_large(library).into());
         }
+        // A library's files are published a set at a time, and only there.
+        if library == c.set.is_empty()
+            || !(c.set.is_empty() || c.set.len() == 16)
+            || (c.list && c.set.is_empty())
+        {
+            return Err(ApiError::malformed().into());
+        }
         let mut share = None;
         if let Uploader::Signed(session) = who
             && community.space() != 0
@@ -465,6 +473,14 @@ impl Media {
             false => None,
         };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        // Before the total, as the set's locks come first ([`sets`]).
+        let set = match who {
+            Uploader::Signed(session) if !c.set.is_empty() => {
+                let most = app.config.max_release_files;
+                Some(sets::admit(&mut tx, community, session, c, most, now).await?)
+            }
+            _ => None,
+        };
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
@@ -473,17 +489,19 @@ impl Media {
         // A sealed upload was paid for in full; its uploader is its secret.
         let (uploader, attach_secret) = match (who, &marks) {
             (Uploader::Signed(session), Some(marks)) => {
+                // A release's files wait for its set, which has a limit of
+                // its own.
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM blobs
                      WHERE uploader = ANY($1) AND attached_at IS NULL AND NOT removed AND NOT doomed
-                       AND (complete OR token_expires > $2)",
+                       AND file_set IS NULL AND (complete OR token_expires > $2)",
                 )
                 .bind(&marks.theirs)
                 .bind(i(now))
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(ServerError::from)?;
-                if waiting >= MAX_UNATTACHED {
+                if set.is_none() && waiting >= MAX_UNATTACHED {
                     return Err(ApiError::new(
                         ErrorCode::RateLimited,
                         "Send or remove the files you've added first.",
@@ -554,9 +572,12 @@ impl Media {
         }
         let blob: [u8; 16] = crate::random_bytes();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+        let token_expires = set
+            .as_ref()
+            .map_or(now + TOKEN_SECONDS, |s| s.token_expires);
         sqlx::query(
-            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at, file_set, release, is_list)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(blob.as_slice())
         .bind(i(community.space()))
@@ -564,9 +585,12 @@ impl Media {
         .bind(&uploader)
         .bind(i(c.size))
         .bind(sha256(token.as_bytes()))
-        .bind(i(now + TOKEN_SECONDS))
+        .bind(i(token_expires))
         .bind(&c.read_hash)
         .bind(i(now))
+        .bind(set.is_some().then_some(c.set.as_slice()))
+        .bind(set.as_ref().map(|s| s.release.as_slice()))
+        .bind(c.list)
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -888,6 +912,7 @@ impl Media {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        sets::touch(&self.pool, &id, now_seconds()).await?;
         Ok(true)
     }
 
@@ -1337,12 +1362,19 @@ impl Media {
         stored
     }
 
-    /// Marks for deletion, in one transaction, the blobs whose message is
-    /// gone, the removed ones, those never attached within 24 hours and
-    /// those whose token lapsed with no completed upload, taking them off
+    /// Forgets the release sets left alone, then marks for deletion, in one
+    /// transaction, the blobs whose message is gone, the removed ones, those
+    /// of no set never attached within 24 hours, those of a set that is gone
+    /// and those whose token lapsed with no completed upload, taking them off
     /// the total (files a copy lacks, [`Media::note_missing`], are in none
     /// of these while their message is here); then deletes each marked blob's files and row.
     pub async fn sweep(&self, now: u64) -> Result<u64, ServerError> {
+        // By itself: a set's row is never taken while the total's is held.
+        sqlx::query("DELETE FROM file_sets WHERE touched_at <= $1 OR opened_at <= $2")
+            .bind(i(now.saturating_sub(sets::IDLE_SECONDS)))
+            .bind(i(now.saturating_sub(sets::MOST_SECONDS)))
+            .execute(&self.pool)
+            .await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
             .execute(&mut *tx)
@@ -1353,7 +1385,9 @@ impl Media {
                  WHERE NOT doomed AND (
                      (attached_at IS NOT NULL AND message IS NULL)
                      OR (removed AND message IS NULL)
-                     OR (attached_at IS NULL AND created_at <= $1)
+                     OR (attached_at IS NULL AND file_set IS NULL AND created_at <= $1)
+                     OR (file_set IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM file_sets f WHERE f.id = blobs.file_set))
                      OR (NOT complete AND message IS NULL AND token_expires <= $2))
                  RETURNING size, removed)
              SELECT sum(size)::bigint FROM marked WHERE NOT removed",

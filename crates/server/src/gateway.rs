@@ -1597,6 +1597,9 @@ pub(crate) async fn answer_relayed(
                 | Request::GetVoice(_)
                 | Request::CreateUpload(_)
                 | Request::RemoveUpload(_)
+                | Request::OpenSet(_)
+                | Request::GetSets(_)
+                | Request::DropSet(_)
                 | Request::ClaimCommit(_)
                 | Request::GetSegments(_)
                 | Request::GetGroups(_)
@@ -1749,11 +1752,24 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
-        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => to.error(
-            id,
-            &ApiError::malformed(),
-            "release sets aren't kept here yet",
-        ),
+        Request::OpenSet(o) => {
+            match crate::media::sets::open(app, community, session, &o, now_seconds()).await {
+                Ok(opened) => to.reply(id, Reply::SetOpened(opened)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetSets(g) => {
+            match crate::media::sets::unfinished(app, community, session, g.channel).await {
+                Ok(sets) => to.reply(id, Reply::Sets(sets)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::DropSet(d) => {
+            match crate::media::sets::drop_set(app, community, session, &d.set).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
         Request::SetStatus(s) => {
             let shown = s.hidden == Some(false);
             match crate::status::set(app, community, &session.identity, s).await {

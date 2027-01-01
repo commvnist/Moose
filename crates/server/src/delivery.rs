@@ -491,10 +491,13 @@ pub(crate) async fn delete_message(
         .bind(id)
         .execute(&mut *conn)
         .await?;
+    // A version goes with the files added to it later. Read after it is
+    // locked, which one being added waits for.
+    let additions = crate::media::sets::additions(&mut *conn, space, channel, id).await?;
     sqlx::query(concat!(
         "WITH stays AS MATERIALIZED (
              SELECT id FROM messages m
-             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3 OR id = ANY($4))
                AND (id = (SELECT max(id) FROM messages WHERE space = $1) OR ",
         may_be_aside!(),
         ")),
@@ -508,7 +511,8 @@ pub(crate) async fn delete_message(
          reported AS (
              DELETE FROM reports WHERE space = $1 AND message IN (SELECT id FROM kept)),
          gone AS (
-             DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+             DELETE FROM messages
+             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3 OR id = ANY($4))
                AND id NOT IN (SELECT id FROM stays)
              RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
@@ -519,6 +523,7 @@ pub(crate) async fn delete_message(
     .bind(space)
     .bind(channel)
     .bind(id)
+    .bind(&additions)
     .execute(conn)
     .await?;
     Ok(())
@@ -665,6 +670,11 @@ pub(crate) async fn delete_own(
             },
         }
         gone.ids.push(u(id));
+        // A version goes with the files added to it later, which only its
+        // sender could add. Looked for before its row goes.
+        let additions = crate::media::sets::additions(&mut *conn, space, channel, id)
+            .await
+            .map_err(ServerError::from)?;
         gone.now += sqlx::query(
             "UPDATE messages SET deleted_hash = sha256(envelope)
              WHERE space = $1 AND channel = $2 AND id = $3 AND deleted_hash IS NULL AND deletes IS NULL",
@@ -691,6 +701,25 @@ pub(crate) async fn delete_own(
         clear_deleted(&mut *conn, space, id)
             .await
             .map_err(ServerError::from)?;
+        if !additions.is_empty() {
+            sqlx::query(
+                "UPDATE messages SET deleted_hash = sha256(envelope)
+                 WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NULL",
+            )
+            .bind(space)
+            .bind(&additions)
+            .execute(&mut *conn)
+            .await
+            .map_err(ServerError::from)?;
+            mark_deleted(&mut *conn, space, &additions)
+                .await
+                .map_err(ServerError::from)?;
+            for addition in additions {
+                clear_deleted(&mut *conn, space, addition)
+                    .await
+                    .map_err(ServerError::from)?;
+            }
+        }
         // All but those an open report keeps.
         if let Some((stored_at, expires_at)) = times.filter(|_| !files.is_empty()) {
             let gone_with_it: i64 = sqlx::query_scalar(
@@ -2902,6 +2931,15 @@ impl Delivery {
                 && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
             || (m.headline && m.thread == 0)
+            // A release set is published by an ordinary message of a thread.
+            || (!m.set.is_empty()
+                && (m.set.len() != 16
+                    || m.thread == 0
+                    || m.control
+                    || m.pins
+                    || !m.deletes.is_empty()
+                    || m.webhook_post != 0
+                    || !files.is_empty()))
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
@@ -3079,7 +3117,7 @@ impl Delivery {
             community.is_reader(m.channel, &session.device)
         } else {
             let needs = Permissions::NONE
-                .union(if files.is_empty() {
+                .union(if files.is_empty() && m.set.is_empty() {
                     Permissions::NONE
                 } else {
                     Permissions::ATTACH_FILES
@@ -3269,6 +3307,10 @@ impl Delivery {
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
         // A library keeps what is published: no timer there.
         let library = community.is_library(m.channel).await;
+        // A library's files come a release set at a time, and only there.
+        if (library && !files.is_empty()) || (!library && !m.set.is_empty()) {
+            return Err(ApiError::malformed().into());
+        }
         if ordinary
             && !library
             && m.disappears_after.is_none()
@@ -3363,6 +3405,20 @@ impl Delivery {
             {
                 sending = Some(self.shares.sending(&session.identity, bytes));
             }
+        }
+        if !m.set.is_empty() {
+            let Sender::Signed(session) = sender else {
+                return Err(crate::sealed::signed_in_only().into());
+            };
+            let release =
+                crate::media::sets::publish(&mut tx, community, session, m, id, now).await?;
+            sqlx::query("UPDATE messages SET release = $3 WHERE space = $1 AND id = $2")
+                .bind(sp(community))
+                .bind(id)
+                .bind(release)
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
         }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
@@ -3946,6 +4002,7 @@ impl Delivery {
                  WHERE space = $2 AND (channel = ANY($1) OR (id < 0 AND -channel = ANY($1)))
                    AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM file_sets WHERE space = $2 AND channel = ANY($1)",
             ] {
                 sqlx::query(delete)
                     .bind(&gone)
@@ -4130,6 +4187,8 @@ pub(crate) async fn purge_space(
     space: i64,
 ) -> Result<(), sqlx::Error> {
     for delete in [
+        // First, as a set's row is taken before a message's.
+        "DELETE FROM file_sets WHERE space = $1",
         "DELETE FROM messages WHERE space = $1",
         "DELETE FROM deleted_sends WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",

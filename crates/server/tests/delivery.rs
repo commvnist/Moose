@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::sets::{item, library, new_set, open_set, per_channel, publishing, send};
 use common::unanswered::{founded_on, told, ways};
 use common::*;
 
@@ -2924,29 +2925,35 @@ async fn a_server_started_again_knows_how_far_an_upload_came() {
 
 // -- Libraries ---------------------------------------------------------------
 
-/// Settings under which a test may build each channel's group by hand.
-fn per_channel(config: &mut Config) {
-    config.group_mode = moose_core::encryption::GroupMode::PerChannel;
-}
-
-/// A new library with a group of its own, and its epoch.
-async fn library(owner: &Person, client: &mut Client) -> (u64, u64) {
-    let create = Change::CreateChannel(pb::CreateChannel {
-        kind: pb::ChannelKind::Text.into(),
-        name: "downloads".into(),
-        library: true,
-        ..Default::default()
-    });
-    let channel = client.submit_change(&owner.identity, create).await;
-    (channel, start_group(client, owner, channel).await)
-}
-
-/// An upload of `size` sealed bytes, which need not be sent.
-fn declared(channel: u64, size: u64) -> pb::CreateUpload {
+/// An upload of `size` sealed bytes for `set`, which need not be sent.
+fn declared(channel: u64, set: &[u8], size: u64) -> pb::CreateUpload {
     pb::CreateUpload {
         size,
+        set: set.to_vec(),
         ..File::of(b"declared").create(channel)
     }
+}
+
+/// Publishes `file` as a version of a new item, and answers its message and
+/// blob.
+async fn published(
+    server: &TestServer,
+    client: &mut Client,
+    (channel, epoch): (u64, u64),
+    file: &File,
+) -> (u64, Vec<u8>) {
+    let root = item(client, channel, epoch).await;
+    let set = open_set(client, channel, root, 0).await.unwrap().set;
+    let create = pb::CreateUpload {
+        set: set.clone(),
+        ..file.create(channel)
+    };
+    let ready = client.create_upload(create).await.unwrap();
+    assert_eq!(put(server, &ready, file.sealed.clone()).await, 204);
+    let version = send(client, publishing(channel, epoch, root, &set))
+        .await
+        .unwrap();
+    (version, ready.blob)
 }
 
 fn libraries_full(err: &pb::Error) {
@@ -2972,14 +2979,11 @@ async fn a_library_takes_a_file_chat_refuses() {
     let file = File::of(&vec![7; 3_000_000]);
     let err = client.create_upload(file.create(chat)).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
-    let blob = uploaded(&server, &mut client, downloads, &file).await;
-    client
-        .send_files(downloads, epoch, vec![blob])
-        .await
-        .unwrap();
+    published(&server, &mut client, (downloads, epoch), &file).await;
+    let set = new_set(&mut client, downloads, epoch).await;
     let over = attachment::sealed_len(attachment::padme(5_000_000)) + 1;
     let err = client
-        .create_upload(declared(downloads, over))
+        .create_upload(declared(downloads, &set, over))
         .await
         .unwrap_err();
     assert_eq!(
@@ -2995,19 +2999,20 @@ async fn a_small_cap_lowers_the_library_limit_and_the_server_starts() {
         c.media_max_gb = 3;
     })
     .await;
-    let (downloads, _) = library(&owner, &mut client).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let set = new_set(&mut client, downloads, epoch).await;
     let (_, ready) = Client::login(&server, &owner).await;
     let most = ready.max_library_file;
     assert!((1_000_000_000..=1_500_000_000).contains(&most), "{most}");
     assert_eq!(ready.max_release_files, 100);
     let sealed = attachment::sealed_len(attachment::padme(most));
     let err = client
-        .create_upload(declared(downloads, sealed + 1))
+        .create_upload(declared(downloads, &set, sealed + 1))
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
     client
-        .create_upload(declared(downloads, sealed))
+        .create_upload(declared(downloads, &set, sealed))
         .await
         .unwrap();
 }
@@ -3020,15 +3025,16 @@ async fn libraries_take_half_the_room_and_leave_chat_its_own() {
     })
     .await;
     let (chat, ..) = channel_with_group(&owner, &mut client).await;
-    let (downloads, _) = library(&owner, &mut client).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let set = new_set(&mut client, downloads, epoch).await;
     client
-        .create_upload(declared(downloads, 300_000_000))
+        .create_upload(declared(downloads, &set, 300_000_000))
         .await
         .unwrap();
     // Past half of the cap.
     libraries_full(
         &client
-            .create_upload(declared(downloads, 300_000_000))
+            .create_upload(declared(downloads, &set, 300_000_000))
             .await
             .unwrap_err(),
     );
@@ -3036,18 +3042,18 @@ async fn libraries_take_half_the_room_and_leave_chat_its_own() {
     // would still be within its half, but not within three quarters of all.
     for _ in 0..4 {
         client
-            .create_upload(declared(chat, 99_000_000))
+            .create_upload(declared(chat, &[], 99_000_000))
             .await
             .unwrap();
     }
     libraries_full(
         &client
-            .create_upload(declared(downloads, 60_000_000))
+            .create_upload(declared(downloads, &set, 60_000_000))
             .await
             .unwrap_err(),
     );
     client
-        .create_upload(declared(chat, 60_000_000))
+        .create_upload(declared(chat, &[], 60_000_000))
         .await
         .unwrap();
 }
@@ -3061,11 +3067,8 @@ async fn deleting_a_version_makes_room_for_the_next() {
     .await;
     let (downloads, epoch) = library(&owner, &mut client).await;
     let file = File::of(b"version one");
-    let blob = uploaded(&server, &mut client, downloads, &file).await;
-    let message = client
-        .send_files(downloads, epoch, vec![blob.clone()])
-        .await
-        .unwrap();
+    let (message, blob) = published(&server, &mut client, (downloads, epoch), &file).await;
+    let set = new_set(&mut client, downloads, epoch).await;
     // As if it were large, without sending that much.
     sqlx::query("UPDATE blobs SET size = 400000000 WHERE id = $1")
         .bind(&blob)
@@ -3079,7 +3082,7 @@ async fn deleting_a_version_makes_room_for_the_next() {
         .unwrap();
     libraries_full(
         &client
-            .create_upload(declared(downloads, 200_000_000))
+            .create_upload(declared(downloads, &set, 200_000_000))
             .await
             .unwrap_err(),
     );
@@ -3105,7 +3108,7 @@ async fn deleting_a_version_makes_room_for_the_next() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     client
-        .create_upload(declared(downloads, 200_000_000))
+        .create_upload(declared(downloads, &set, 200_000_000))
         .await
         .unwrap();
 }
@@ -3127,7 +3130,7 @@ async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
     });
     let err = sealed(&server, create).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::SendSignedIn);
-    let send = Request::SendMessage(pb::SendMessage {
+    let text = Request::SendMessage(pb::SendMessage {
         channel: downloads,
         epoch,
         envelope: vec![1; 64],
@@ -3135,9 +3138,9 @@ async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
         payment: Some(payment(&answer, &text)),
         ..Default::default()
     });
-    let err = sealed(&server, send).await.unwrap_err();
+    let err = sealed(&server, text).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::SendSignedIn);
-    uploaded(&server, &mut client, downloads, &file).await;
+    published(&server, &mut client, (downloads, epoch), &file).await;
 }
 
 #[tokio::test]
@@ -3147,11 +3150,7 @@ async fn what_someone_published_stays_when_their_account_goes() {
     make_home_account(&server, &owner, "owner").await;
     let (downloads, epoch) = library(&owner, &mut client).await;
     let file = File::of(b"a release");
-    let blob = uploaded(&server, &mut client, downloads, &file).await;
-    let message = client
-        .send_files(downloads, epoch, vec![blob.clone()])
-        .await
-        .unwrap();
+    let (message, blob) = published(&server, &mut client, (downloads, epoch), &file).await;
     let domain = moose_core::address::Host::parse(DOMAIN).unwrap();
     operator::delete(&server.pool, &domain, "owner", true)
         .await

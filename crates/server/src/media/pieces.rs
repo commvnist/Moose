@@ -24,7 +24,8 @@ use crate::gateway::now_seconds;
 pub const PIECE_BYTES: u64 = 16 * 1024 * 1024;
 /// A token lasts while pieces arrive, but not this long after its upload
 /// started: a file must be attached within 23 hours
-/// ([`super::ATTACH_WITHIN_SECONDS`]).
+/// ([`super::ATTACH_WITHIN_SECONDS`]). A file of a release set isn't
+/// attached, and its token lasts as long as the set can ([`super::sets`]).
 const TOKEN_MOST_SECONDS: u64 = 22 * 3600;
 
 /// What a `Content-Range` header of an upload says.
@@ -210,10 +211,11 @@ impl Media {
     }
 
     /// Counts the piece from `from` to `to`, if the upload still stands at
-    /// `from`, and gives its token more time.
+    /// `from`, and gives its token, or its set, more time.
     async fn count(&self, id: [u8; 16], from: u64, to: u64) -> Result<bool, sqlx::Error> {
         let counted = sqlx::query(
-            "UPDATE blobs SET received = $3, token_expires = LEAST($4, created_at + $5)
+            "UPDATE blobs SET received = $3, token_expires =
+               CASE WHEN file_set IS NULL THEN LEAST($4, created_at + $5) ELSE token_expires END
              WHERE id = $1 AND received = $2 AND NOT complete AND NOT removed AND NOT doomed",
         )
         .bind(id.as_slice())
@@ -223,7 +225,11 @@ impl Media {
         .bind(i(TOKEN_MOST_SECONDS))
         .execute(&self.pool)
         .await?;
-        Ok(counted.rows_affected() > 0)
+        let counted = counted.rows_affected() > 0;
+        if counted {
+            super::sets::touch(&self.pool, &id, now_seconds()).await?;
+        }
+        Ok(counted)
     }
 
     /// Makes the part file, all of whose bytes are counted, the blob's file.

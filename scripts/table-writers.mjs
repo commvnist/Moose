@@ -70,6 +70,7 @@ const OWNERS = {
   deleted_sends: "delivery",
   device_locks: "account",
   doors: "account",
+  file_sets: "media",
   failover_notices: "federation",
   founding_contact: "federation",
   founding_superseded: "federation",
@@ -181,6 +182,10 @@ const SHARED = {
   failover_notices: {
     owner: "federation",
     others: { community: "a failover entry opens its notice" },
+  },
+  file_sets: {
+    owner: "media",
+    others: { delivery: "a deleted space or channel takes its unfinished sets" },
   },
   governance_log: {
     owner: "community",
