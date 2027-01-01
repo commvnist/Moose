@@ -16,6 +16,7 @@ mod queue;
 mod reading;
 mod restore;
 mod sending;
+mod session;
 mod sign_in;
 mod slots;
 #[cfg(test)]
@@ -33,7 +34,7 @@ pub struct Engine {
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
     /// Sign-in, the server and space followed, and replica/relay state.
-    pub(crate) session: session::Session,
+    pub(crate) session: crate::session::Session,
     /// What to do when two records of the log disagree.
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
@@ -87,7 +88,7 @@ impl Engine {
             keys,
             device,
             calls: call::Calls::default(),
-            session: session::Session::new(server_name, intent),
+            session: crate::session::Session::new(server_name, intent),
             divergence: Default::default(),
             names: Default::default(),
             queued: Vec::new(),

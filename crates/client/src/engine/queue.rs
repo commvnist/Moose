@@ -40,6 +40,7 @@ impl Engine {
         self.out.requests.inflight_requests()
     }
 
+    #[cfg(test)]
     pub(crate) fn queued_requests(&self) -> &VecDeque<(u64, Pending, Request)> {
         self.out.requests.queued_requests()
     }

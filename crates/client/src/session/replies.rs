@@ -36,7 +36,7 @@ impl Engine {
                 })
             }
             (Pending::GatherReports { since }, Reply::GatheredReports(g)) => {
-                self.ask_copy_head(since, g.reports);
+                self.session.ask_copy_head(&mut self.out, since, g.reports);
             }
             (Pending::CopyHead { since, reports }, Reply::Head(head)) => {
                 self.sign_failover(since, reports, Some(&head));
@@ -79,7 +79,9 @@ impl Engine {
             }),
             // A server that gathers none (an older version, say): the
             // failover carries this member's report alone.
-            Pending::GatherReports { since } => self.ask_copy_head(since, Vec::new()),
+            Pending::GatherReports { since } => {
+                self.session.ask_copy_head(&mut self.out, since, Vec::new())
+            }
             Pending::CopyHead { since, reports } => self.sign_failover(since, reports, None),
             // Left again with the next round; a failover elsewhere then
             // counts this member's report only if it was left before.
