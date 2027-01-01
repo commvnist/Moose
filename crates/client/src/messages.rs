@@ -30,6 +30,8 @@ pub mod moderation;
 pub(crate) mod own_changes;
 mod replies;
 pub mod rich;
+#[cfg(test)]
+mod tests;
 pub mod timer;
 
 /// The messages work that spans several of the engine's states: what this
