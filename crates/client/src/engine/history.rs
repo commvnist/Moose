@@ -520,7 +520,7 @@ impl Engine {
                 let ends_tokens = |a: &Asked| only_renews(&a.change);
                 if submitted.as_ref().is_some_and(ends_tokens) {
                     // Nobody asked for it, so nobody is told.
-                    self.renewing_over();
+                    self.outbox.renewing_over();
                     self.set_retried(false);
                     if code == ErrorCode::StaleHead {
                         self.fetch_entries();

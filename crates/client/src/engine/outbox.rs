@@ -8,7 +8,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::{Clock, Out};
 use crate::outbox::renewing::Renewal;
-use crate::outbox::sealed::{CarriesNone, NotServed, Signing, Upload, Waiting};
+use crate::outbox::sealed::{CarriesNone, NotServed, Signing, Waiting};
 use crate::outbox::{Around, Outbox};
 use crate::session::Session;
 use crate::*;
@@ -162,60 +162,6 @@ impl Engine {
         outbox.start_uploads(&around, out);
     }
 
-    /// The server refused `upload`'s tokens or, with another `code`, the file
-    /// itself: whether it is announced again.
-    pub(crate) fn sealed_upload_refused(&mut self, upload: Upload, code: ErrorCode) -> bool {
-        self.outbox.sealed_upload_refused(upload, code)
-    }
-
-    /// Queues a file to announce.
-    pub(crate) fn upload(&mut self, upload: Upload) {
-        self.outbox.upload(upload);
-    }
-
-    /// The files that wait for tokens, which are forgotten.
-    pub(crate) fn uploads_dropped(&mut self) -> Vec<u64> {
-        self.outbox.uploads_dropped()
-    }
-
-    /// The server took a file; `secret` is empty for one uploaded signed in.
-    pub(crate) fn uploaded(&mut self, blob: &[u8], secret: Vec<u8>) {
-        self.outbox.uploaded(blob, secret);
-    }
-
-    /// The attach secret of each of `files`, empty for one uploaded signed in.
-    pub(crate) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
-        self.outbox.secrets_of(files)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
-        self.outbox.sealing_secret(blob, secret);
-    }
-
-    /// Knows the attach secrets of `files` again, for a message of an earlier
-    /// run that is to be sent anew.
-    pub(crate) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
-        self.outbox.keep_secrets(files, secrets);
-    }
-
-    /// A file went with a message, or was given up: its secret, if it was
-    /// uploaded sealed, which is forgotten.
-    pub(crate) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
-        self.outbox.secret_done(blob)
-    }
-
-    /// Takes `count` tokens of `class` for `channel`, if the wallet holds
-    /// them all.
-    pub(crate) fn pay(
-        &mut self,
-        channel: Id,
-        class: moose_core::tokens::Class,
-        count: usize,
-    ) -> Option<pb::TokenPayment> {
-        self.outbox.pay(channel, class, count)
-    }
-
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self) {
@@ -276,18 +222,6 @@ impl Engine {
         }
     }
 
-    /// A sealed text paid for with tokens of `paid` was refused with `code`:
-    /// whether it goes again (its tokens were stale, or it must go signed
-    /// in).
-    pub(crate) fn sealed_refused(
-        &mut self,
-        channel: Id,
-        paid: &[(Id, moose_core::tokens::Class)],
-        code: ErrorCode,
-    ) -> bool {
-        self.outbox.sealed_refused(channel, paid, code)
-    }
-
     /// The sealed deletion at the head of `channel`'s queue was refused
     /// with `code`: whether it goes again, paid for in the next way.
     pub(crate) fn sealed_deletion_refused(&mut self, channel: Id, code: ErrorCode) -> bool {
@@ -308,29 +242,11 @@ impl Engine {
         self.outbox.route_sealed(space, id, request)
     }
 
-    /// Clears what a connection held: fetches and posts in flight, and a
-    /// server's refusal of sealed sending, asked again on the next one
-    /// (the server may have been upgraded meanwhile).
-    pub(crate) fn sealing_disconnected(&mut self) {
-        self.outbox.sealing_disconnected();
-    }
-
     /// The community went on at another server, whose tokens and token key
     /// are its own. Members may name the key of the one before for a while.
     pub(crate) fn sealing_moved(&mut self) {
         let CarriesNone = self.outbox.sealing_moved();
         self.device.carry_no_token_key();
-    }
-
-    /// Signed in on a new connection: posts that failed before say nothing
-    /// of the server now, so a text's next failure waits as its first did.
-    pub(crate) fn sealing_reached(&mut self) {
-        self.outbox.sealing_reached();
-    }
-
-    /// A sealed message was accepted: its retries are forgotten.
-    pub(crate) fn sealed_accepted(&mut self, send_id: &[u8]) {
-        self.outbox.sealed_accepted(send_id);
     }
 
     /// The server asks for one.
@@ -366,11 +282,6 @@ impl Engine {
     /// connection: the server asks again there if none landed.
     pub(crate) fn renewing_disconnected(&mut self) {
         self.outbox.renewing_disconnected(&mut self.out);
-    }
-
-    /// The entry was taken, or refused: the server asks again if it must.
-    pub(crate) fn renewing_over(&mut self) {
-        self.outbox.renewing_over();
     }
 
     /// Why this member may not send a text in `channel` now under its slow
@@ -414,12 +325,6 @@ impl Engine {
         let (outbox, around, _) = self.outbox_parts();
         outbox.sent_at(&around, channel, server_time);
     }
-
-    /// When this identity's last text in `channel` was stored, for tests.
-    #[cfg(test)]
-    pub(crate) fn last_sent_in(&self, channel: Id) -> Option<u64> {
-        self.outbox.last_sent_in(channel)
-    }
 }
 
 impl Engine {
@@ -460,7 +365,7 @@ impl Engine {
                         self.outbox.queues.get(&channel).and_then(|q| q.front())
                 {
                     let send_id = text.send_id;
-                    self.sealed_accepted(&send_id);
+                    self.outbox.sealed_accepted(&send_id);
                 }
                 // Slow mode counts what the server knows this member sent:
                 // texts, which go signed in where it is on, and deletions.
@@ -483,7 +388,7 @@ impl Engine {
                     self.done_with(channel, text);
                     self.wrote(channel, text);
                     for file in text.files() {
-                        self.secret_done(&file.blob);
+                        self.outbox.secret_done(&file.blob);
                     }
                     if !a.deleted.contains(&a.id) {
                         self.name_in_deletion(channel, text, a.id, sealed, !repeat);
@@ -587,7 +492,7 @@ impl Engine {
             }
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
             (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
-                self.uploaded(&u.blob, u.attach_secret.clone());
+                self.outbox.uploaded(&u.blob, u.attach_secret.clone());
                 self.out.tell(Event::UploadReady {
                     handle,
                     blob: u.blob,
@@ -610,7 +515,7 @@ impl Engine {
         match pending {
             Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
             Pending::Upload { handle, sealed } => {
-                if !sealed.is_some_and(|upload| self.sealed_upload_refused(*upload, code)) {
+                if !sealed.is_some_and(|upload| self.outbox.sealed_upload_refused(*upload, code)) {
                     self.out.tell(Event::UploadRefused {
                         handle,
                         message: e.message,
@@ -674,7 +579,7 @@ impl Engine {
                     && if deletion {
                         self.sealed_deletion_refused(channel, code)
                     } else {
-                        self.sealed_refused(channel, &paid, code)
+                        self.outbox.sealed_refused(channel, &paid, code)
                     };
                 let s = self.groups.slots.entry(slot).or_default();
                 s.busy = false;

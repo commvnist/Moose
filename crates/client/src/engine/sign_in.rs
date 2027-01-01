@@ -174,7 +174,7 @@ impl Engine {
         self.session.set_signed_in(true);
         self.names_keys_may_come();
         self.session.takes(&mut ready, self.out.clock.now);
-        self.sealing_reached();
+        self.outbox.sealing_reached();
         self.compare_heads(ready.head.as_ref());
         self.set_restoring_replaced(ready.keys_replaced);
         self.session.holds_packages(&mut ready);

@@ -7,6 +7,23 @@ use crate::*;
 /// these instead of reaching into fields; when a field moves into a module,
 /// its accessor delegates to that module's interface so tests stay put.
 impl Engine {
+    pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
+        self.outbox.sealing_secret(blob, secret);
+    }
+
+    pub(crate) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
+        self.outbox.secrets_of(files)
+    }
+
+    pub(crate) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
+        self.outbox.secret_done(blob)
+    }
+
+    /// When this identity's last text in `channel` was stored.
+    pub(crate) fn last_sent_in(&self, channel: Id) -> Option<u64> {
+        self.outbox.last_sent_in(channel)
+    }
+
     pub(crate) fn server_name(&self) -> &str {
         self.session.server_name()
     }

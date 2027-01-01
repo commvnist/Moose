@@ -1422,7 +1422,7 @@ mod tests {
 
         // What one connection left out says nothing of the next.
         r.e.outbox.sealing.withheld = true;
-        r.e.sealing_disconnected();
+        r.e.outbox.sealing_disconnected();
         assert_eq!(r.e.sealed_plan(random), None);
     }
 
@@ -1453,8 +1453,11 @@ mod tests {
         let (ch, rights) = (r.channel, r.log().rights);
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour, rights);
-        assert!(r.e.pay(ch, Class::Send, TOP_UP).is_some(), "all it holds");
-        assert!(r.e.pay(ch, Class::Send, 1).is_none());
+        assert!(
+            r.e.outbox.pay(ch, Class::Send, TOP_UP).is_some(),
+            "all it holds"
+        );
+        assert!(r.e.outbox.pay(ch, Class::Send, 1).is_none());
 
         assert_eq!(r.e.sealed_plan(ch), None);
         assert_eq!(fetched(&r), [(ch, Class::Send, TOP_UP)]);
@@ -1483,7 +1486,7 @@ mod tests {
     fn file_waiting(seconds: u64) -> (Read, u64) {
         let (mut r, hour) = sender(seconds);
         r.e.outbox.sealing.hourly = Some(hour);
-        r.e.upload(Upload {
+        r.e.outbox.upload(Upload {
             handle: 1,
             channel: r.channel,
             size: 10,

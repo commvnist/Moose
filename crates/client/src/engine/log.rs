@@ -162,7 +162,7 @@ impl Engine {
         };
         let ends_tokens = only_renews(&change);
         if ends_tokens && !self.renewal_is_due() {
-            self.renewing_over();
+            self.outbox.renewing_over();
             return self.submit_next();
         }
         let binds = only_binds(&change);

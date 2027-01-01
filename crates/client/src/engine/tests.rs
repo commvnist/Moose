@@ -3576,7 +3576,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
     r.e.clear_queued_requests();
     r.e.take();
 
-    r.e.upload(crate::outbox::sealed::Upload {
+    r.e.outbox.upload(crate::outbox::sealed::Upload {
         handle: 1,
         channel: r.channel,
         size: 10,

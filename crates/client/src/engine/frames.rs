@@ -9,7 +9,7 @@ impl Engine {
     /// passing frames from a new connection.
     pub fn disconnected(&mut self) {
         // An upload asked for and not yet answered never will be.
-        let mut lost = self.uploads_dropped();
+        let mut lost = self.outbox.uploads_dropped();
         let asked = self.pending_requests().filter_map(|pending| match pending {
             Pending::Upload { handle, .. } => Some(*handle),
             _ => None,
@@ -38,7 +38,7 @@ impl Engine {
         self.session.clear_door();
         self.calls.voice_disconnected();
         self.moderation.disconnected();
-        self.sealing_disconnected();
+        self.outbox.sealing_disconnected();
         self.set_submitting(false);
         self.set_retried(false);
         // Heads are heard again from the next messages.

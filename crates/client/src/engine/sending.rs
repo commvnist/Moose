@@ -333,7 +333,7 @@ impl Engine {
             disappears_after: text.lasting.after,
             wait: 0,
             attach_secrets: if text.secrets.is_empty() {
-                self.secrets_of(&t.attachments)
+                self.outbox.secrets_of(&t.attachments)
             } else {
                 text.secrets.clone()
             },
@@ -366,7 +366,7 @@ impl Engine {
             return self.give_up_text(channel, text, why);
         };
         self.done_with(channel, text);
-        self.keep_secrets(text.files(), &text.secrets);
+        self.outbox.keep_secrets(text.files(), &text.secrets);
         self.out.tell(Event::Failed {
             channel: Some(channel),
             message: why.into(),
@@ -767,7 +767,7 @@ impl Engine {
             text.edit = Some(Box::new(waiting.edit));
         }
         text.queued_at = self.out.clock.now.max(1);
-        text.secrets = self.secrets_of(text.files());
+        text.secrets = self.outbox.secrets_of(text.files());
         if text.secrets.iter().all(Vec::is_empty) {
             text.secrets.clear();
         }
@@ -852,7 +852,7 @@ impl Engine {
         let told = text.relay.is_none() && !self.outbox.deletion_waits(channel, text);
         if told && self.as_unsent(channel, text).is_some() {
             self.done_with(channel, text);
-            self.keep_secrets(text.files(), &text.secrets);
+            self.outbox.keep_secrets(text.files(), &text.secrets);
         } else {
             self.give_up(channel, text);
         }
@@ -933,7 +933,7 @@ impl Engine {
         self.set_time(now_ms);
         self.uploads += 1;
         let handle = self.uploads;
-        self.upload(outbox::sealed::Upload {
+        self.outbox.upload(outbox::sealed::Upload {
             handle,
             channel,
             size,
@@ -949,7 +949,7 @@ impl Engine {
     pub(crate) fn give_up(&mut self, channel: Id, text: &Queued) {
         self.done_with(channel, text);
         for (i, a) in text.files().iter().enumerate() {
-            let known = self.secret_done(&a.blob);
+            let known = self.outbox.secret_done(&a.blob);
             let kept = text.secrets.get(i).cloned();
             self.drop_upload(a.blob.clone(), kept.or(known).unwrap_or_default());
         }
@@ -986,13 +986,13 @@ impl Engine {
     /// Knows again what attaches the upload `blob`, which an earlier run had
     /// from [`Event::UploadReady`]: for sending or removing it.
     pub fn attaches_with(&mut self, blob: &[u8], secret: Vec<u8>) {
-        self.uploaded(blob, secret);
+        self.outbox.uploaded(blob, secret);
     }
 
     /// Gives up an upload not yet sent with a message.
     pub fn remove_upload(&mut self, blob: Vec<u8>, now_ms: u64) {
         self.set_time(now_ms);
-        let secret = self.secret_done(&blob);
+        let secret = self.outbox.secret_done(&blob);
         self.drop_upload(blob, secret.unwrap_or_default());
         self.pump();
     }
@@ -1409,7 +1409,7 @@ impl Engine {
         let hash = moose_e2ee::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
         let count = moose_core::tokens::tokens_for_message(envelope.len());
-        let payment = seal.and_then(|class| self.pay(channel, class, count));
+        let payment = seal.and_then(|class| self.outbox.pay(channel, class, count));
         if deletion.is_some() && seal.is_some() && payment.is_none() {
             // Not one that deletes: it would tell who sent the messages.
             if let Some(Outgoing::Text(t)) = self
@@ -1424,7 +1424,7 @@ impl Engine {
         }
         let sealed = payment.is_some();
         let mention = mention.filter(|_| sealed);
-        let mention_payment = mention.and_then(|(of, class)| self.pay(of, class, 1));
+        let mention_payment = mention.and_then(|(of, class)| self.outbox.pay(of, class, 1));
         let paid = seal.filter(|_| sealed).map(|class| (channel, class));
         let paid = paid.into_iter().chain(mention).collect();
         let mut repeat = false;
