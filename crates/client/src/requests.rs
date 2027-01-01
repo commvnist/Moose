@@ -54,7 +54,7 @@ pub(crate) struct Requests {
     /// The requests the server failed at that go again
     /// ([`Engine::goes_again`]), with how often in a row it did.
     server_failed: Vec<(Request, usize)>,
-    /// A join was refused as it was dated ([`Engine::joins_at`]).
+    /// A join was refused as it was dated ([`crate::session::Session::joins_at`]).
     joins_late: bool,
     /// How often in a row it waited after that ([`crate::JOINS_AGAIN`]).
     joins_waited: usize,

@@ -238,22 +238,6 @@ impl Engine {
         std::mem::take(&mut self.replay.log_moved)
     }
 
-    /// When a join is dated: once refused, as late as the server takes it,
-    /// which is no earlier than any change it holds; by this device's own
-    /// clock no later than one some minutes behind the server's would say.
-    fn joins_at(&self) -> u64 {
-        if self.out.requests.joins_late() {
-            let latest = self
-                .session
-                .server_clock()
-                .at(self.out.clock.now)
-                .saturating_add(LATEST_SECONDS);
-            latest.clamp(self.out.clock.now, self.out.clock.now + 2 * LATEST_SECONDS)
-        } else {
-            self.out.clock.now
-        }
-    }
-
     /// Signs the Join, or the RotateIdentity, on top of the head the
     /// server gave.
     pub(crate) fn admit_at(&mut self, head: pb::Head) {
@@ -307,7 +291,8 @@ impl Engine {
             &self.keys.identity,
             head.sequence + 1,
             Some(previous),
-            self.joins_at(),
+            self.session
+                .joins_at(self.out.clock, self.out.requests.joins_late()),
             change,
             None,
             self.own_commitment(),
@@ -609,22 +594,8 @@ impl Engine {
 
     /// [`Self::offer_logged_document`], for a document from anywhere.
     pub(crate) fn offer_document(&mut self, document: Signed) {
-        let Ok(d) = moose_core::identity::verify_document(&document) else {
-            return;
-        };
-        if d.identity_key != self.keys.identity.public() {
-            return;
-        }
-        let own = self.document_version();
-        if d.version > own && d.version > self.session.offered_version() {
-            self.session.set_offered_version(d.version);
-            self.out.tell(Event::OwnDocument { document });
-        } else if d.version == own
-            && document != self.keys.document
-            && self.session.offered_fork() != Some(d.digest)
-        {
-            self.session.set_offered_fork(Some(d.digest));
-            self.out.tell(Event::OwnDocument { document });
-        }
+        let (identity, own) = (&self.keys.identity, &self.keys.document);
+        self.session
+            .offer_document(identity, own, document, &mut self.out);
     }
 }

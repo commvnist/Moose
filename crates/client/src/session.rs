@@ -3,8 +3,8 @@
 //!
 //! The connection's server name, space, replica and relay state, what signing
 //! in leads to and whether this device is signed in or a member, the server's
-//! ready state and key packages, and the dates of relayed requests are private
-//! here. What the session logic decides by is lent to it ([`Around`]), and what
+//! ready state and key packages, the documents offered to the app and the dates
+//! of relayed requests are private here. What the session logic decides by is lent to it ([`Around`]), and what
 //! it asks and tells goes to [`Out`]. Where the connection is dropped or what
 //! was asked is sent in the middle, a method stops there. The engine's part is
 //! in `engine/session.rs`.
@@ -21,7 +21,7 @@ use crate::ServerClock;
 use crate::out::{Clock, Out};
 use crate::{
     COPY_GRANT_SECONDS, ClientError, Event, FAILOVER_RETRY_MS, FAILOVER_SOON_SECONDS, Intent,
-    Pending, change_refused,
+    LATEST_SECONDS, Pending, change_refused,
 };
 
 mod dates;
@@ -815,12 +815,48 @@ impl Session {
         self.old_packages
     }
 
-    pub(crate) fn offered_version(&self) -> u64 {
-        self.offered_version
+    /// When a join is dated: once refused, as late as the server takes it,
+    /// which is no earlier than any change it holds; by this device's own
+    /// clock no later than one some minutes behind the server's would say.
+    pub(crate) fn joins_at(&self, clock: Clock, late: bool) -> u64 {
+        if late {
+            let latest = self
+                .server_clock
+                .at(clock.now)
+                .saturating_add(LATEST_SECONDS);
+            latest.clamp(clock.now, clock.now + 2 * LATEST_SECONDS)
+        } else {
+            clock.now
+        }
     }
 
-    pub(crate) fn offered_fork(&self) -> Option<[u8; 32]> {
-        self.offered_fork
+    /// Raises [`Event::OwnDocument`] for `document` where it is this
+    /// identity's and newer than `own`, this device's, once per version; or at
+    /// `own`'s version and different from it, once per such document.
+    pub(crate) fn offer_document(
+        &mut self,
+        identity: &SigningKey,
+        own: &Signed,
+        document: Signed,
+        out: &mut Out,
+    ) {
+        let Ok(d) = moose_core::identity::verify_document(&document) else {
+            return;
+        };
+        if d.identity_key != identity.public() {
+            return;
+        }
+        let own_version = moose_core::identity::verify_document(own).map_or(0, |held| held.version);
+        if d.version > own_version && d.version > self.offered_version {
+            self.offered_version = d.version;
+            out.tell(Event::OwnDocument { document });
+        } else if d.version == own_version
+            && document != *own
+            && self.offered_fork != Some(d.digest)
+        {
+            self.offered_fork = Some(d.digest);
+            out.tell(Event::OwnDocument { document });
+        }
     }
 
     pub(crate) fn pinned_root(&self) -> Option<moose_core::community::Hash> {
@@ -852,14 +888,6 @@ impl Session {
 
     pub(crate) fn set_old_packages(&mut self, old: bool) {
         self.old_packages = old;
-    }
-
-    pub(crate) fn set_offered_version(&mut self, version: u64) {
-        self.offered_version = version;
-    }
-
-    pub(crate) fn set_offered_fork(&mut self, fork: Option<[u8; 32]>) {
-        self.offered_fork = fork;
     }
 
     pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
