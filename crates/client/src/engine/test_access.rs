@@ -371,6 +371,11 @@ impl Engine {
         self.messages.posts.set_asking(asking);
     }
 
+    /// As one the server sends.
+    pub(crate) fn arrives(&mut self, m: pb::StoredMessage) {
+        self.arrived(m, false);
+    }
+
     pub(crate) fn set_deletions_missed(&mut self, missed: bool) {
         self.messages.deletions_missed = missed;
     }

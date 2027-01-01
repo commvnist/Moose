@@ -557,3 +557,388 @@ fn a_conversation_has_no_posts_to_ask_for() {
     e.pump();
     assert_eq!(e.take().0.len(), 0);
 }
+
+// -- Pages, deletions and pins -------------------------------------------
+
+/// A channel whose group reads, and the envelope of a text this member
+/// wrote in it.
+fn read_with_a_text() -> (Read, Vec<u8>) {
+    let mut r = Read::owned();
+    let (channel, now) = (r.channel, r.e.now_ms());
+    r.e.send_text(channel, "hello", now);
+    let head = r.log().head_sequence;
+    let (sent, _) = r.send_queued(head).expect("a message");
+    r.e.outbox_mut().queue_mut(channel).clear();
+    r.e.clear_queued_requests();
+    r.e.clear_inflight_requests();
+    r.e.take();
+    (r, sent.envelope)
+}
+
+/// An event in short.
+fn short(event: &Event) -> String {
+    match event {
+        Event::Message(m) => format!("message {}", m.id),
+        Event::DeletedRoot { id, .. } => format!("deleted root {id}"),
+        Event::HistoryRead { newest, .. } => format!("history to {newest:?}"),
+        Event::ThreadRead {
+            before,
+            next,
+            ids,
+            had,
+            ..
+        } => format!("thread before {before} next {next:?} {ids:?} had {had:?}"),
+        Event::PostsRead { before, next, .. } => format!("posts before {before} next {next:?}"),
+        Event::Pins { pins, id, .. } => format!("{} pins of {id}", pins.len()),
+        Event::ChannelReady { .. } => "ready".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// A request for history in short: every field that is set.
+fn asked(request: &Request) -> String {
+    let Request::GetHistory(g) = request else {
+        return format!("{request:?}");
+    };
+    let mut said = String::new();
+    let numbers = [
+        ("thread", g.thread),
+        ("before", g.before),
+        ("after", g.after),
+        ("limit", u64::from(g.limit)),
+    ];
+    for (name, n) in numbers.into_iter().filter(|(_, n)| *n > 0) {
+        said += &format!("{name} {n} ");
+    }
+    let flags = [
+        ("deletions", g.deletions),
+        ("roots", g.deleted_roots),
+        ("pins", g.pins),
+        ("activity", g.by_activity),
+        (
+            "without-control",
+            g.control == i32::from(pb::ControlRows::Without),
+        ),
+        (
+            "only-control",
+            g.control == i32::from(pb::ControlRows::Only),
+        ),
+    ];
+    for (name, _) in flags.into_iter().filter(|(_, set)| *set) {
+        said += &format!("{name} ");
+    }
+    if !g.ids.is_empty() {
+        said += &format!("ids {:?} ", g.ids);
+    }
+    said.trim_end().into()
+}
+
+fn gone(r: &mut Read) -> (Vec<String>, Vec<String>) {
+    let (requests, events) = went(r);
+    (
+        requests.iter().map(asked).collect(),
+        events.iter().map(short).collect(),
+    )
+}
+
+fn row(channel: Id, id: u64) -> pb::StoredMessage {
+    pb::StoredMessage {
+        id,
+        channel,
+        ..Default::default()
+    }
+}
+
+fn root(channel: Id, id: u64) -> pb::StoredMessage {
+    pb::StoredMessage {
+        deleted_hash: vec![1; 32],
+        ..row(channel, id)
+    }
+}
+
+/// Answers the request in flight that `to` picks with `messages`.
+fn page(
+    r: &mut Read,
+    to: impl Fn(&Pending) -> bool,
+    messages: Vec<pb::StoredMessage>,
+) -> (Vec<String>, Vec<String>) {
+    r.answer(
+        to,
+        Reply::Messages(pb::Messages {
+            messages,
+            ..Default::default()
+        }),
+    );
+    gone(r)
+}
+
+fn thread_of(root: u64, before: u64) -> impl Fn(&Pending) -> bool {
+    move |p| matches!(p, Pending::Thread { root: r, before: b, .. } if (*r, *b) == (root, before))
+}
+
+#[test]
+fn paging_back_and_forth_asks_for_the_deletions_of_what_is_older_only() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    let older = |after: u64| format!("after {after} limit 100 deletions");
+    let thread = |root: u64| format!("thread {root} limit 100 roots");
+    let none = Vec::<String>::new();
+    r.e.load_thread(ch, 9_000, 0);
+    assert_eq!(
+        gone(&mut r),
+        (vec![older(8_000), thread(9_000)], none.clone())
+    );
+    r.e.load_thread(ch, 5_000, 0);
+    assert_eq!(
+        gone(&mut r),
+        (vec![older(5_000), thread(5_000)], none.clone())
+    );
+
+    let deletion = |id| pb::StoredMessage {
+        deletion: true,
+        ..row(ch, id)
+    };
+    // Both were opened before.
+    let seen = &mut r.e.channels_mut().entry(ch).or_default().seen;
+    seen.extend([9_500, 9_600]);
+    let heard = |r: &Read| {
+        let ch = &r.e.channels()[&r.channel];
+        (
+            ch.heard_deletions,
+            ch.deletions_from,
+            ch.deletions_caught_up,
+        )
+    };
+    let from_older = |p: &Pending| {
+        matches!(
+            p,
+            Pending::Deletions {
+                from: Some(5_000),
+                ..
+            }
+        )
+    };
+    let nothing = (none.clone(), none.clone());
+    assert_eq!(page(&mut r, from_older, vec![deletion(9_500)]), nothing);
+    assert_eq!(heard(&r), (Some(9_000), 5_000, false));
+    r.e.load_thread(ch, 7_000, 0);
+    assert_eq!(gone(&mut r), (vec![thread(7_000)], none.clone()));
+    r.e.load_thread(ch, 4_000, 0);
+    assert_eq!(
+        gone(&mut r),
+        (vec![older(4_000), thread(4_000)], none.clone())
+    );
+    let all = |p: &Pending| matches!(p, Pending::Deletions { from: None, .. });
+    assert_eq!(page(&mut r, all, vec![deletion(9_600)]), nothing);
+    assert_eq!(heard(&r), (Some(9_600), 5_000, true));
+}
+
+#[test]
+fn a_thread_page_tells_what_was_had_before_it_was_read() {
+    let (mut r, envelope) = read_with_a_text();
+    let ch = r.channel;
+    let text = pb::StoredMessage {
+        envelope,
+        ..row(ch, 5)
+    };
+    let rows = vec![text, root(ch, 7)];
+    r.e.load_thread(ch, 3, 0);
+    gone(&mut r);
+    let said = |had: &str| {
+        vec![
+            "deleted root 7".to_owned(),
+            "history to Some(7)".to_owned(),
+            format!("thread before 0 next Some(0) [5, 7] had [{had}]"),
+        ]
+    };
+    let mut first = said("");
+    first.insert(1, "message 5".into());
+    assert_eq!(page(&mut r, thread_of(3, 0), rows.clone()).1, first);
+    r.e.load_thread(ch, 3, 0);
+    gone(&mut r);
+    assert_eq!(page(&mut r, thread_of(3, 0), rows).1, said("5"));
+
+    // A full page goes on; the same one again does not.
+    let full: Vec<_> = (101..=200).map(|id| root(ch, id)).collect();
+    for (before, next) in [(0, 101), (101, 0)] {
+        r.e.load_thread(ch, 3, before);
+        gone(&mut r);
+        let (_, events) = page(&mut r, thread_of(3, before), full.clone());
+        let last = events.last().unwrap();
+        assert!(
+            last.starts_with(&format!("thread before {before} next Some({next}) [101,")),
+            "{last}"
+        );
+    }
+}
+
+#[test]
+fn a_page_of_posts_is_told_before_the_deletions_of_what_is_older_are_asked() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    r.e.load_thread(ch, 9_000, 0);
+    gone(&mut r);
+    let posts = |p: &Pending| matches!(p, Pending::Posts { .. });
+    for (before, given, next) in [(0, 40, 40), (40, 40, 0)] {
+        r.e.load_posts(ch, before);
+        let mut request = "limit 50 roots activity".to_owned();
+        if before > 0 {
+            request = format!("before {before} {request}");
+        }
+        assert_eq!(gone(&mut r).0, [request]);
+        r.answer(
+            posts,
+            Reply::Messages(pb::Messages {
+                messages: vec![root(ch, 50)],
+                next: given,
+                ..Default::default()
+            }),
+        );
+        let (requests, events) = gone(&mut r);
+        assert_eq!(requests, ["after 50 limit 100 deletions"]);
+        let told = format!("posts before {before} next Some({next})");
+        assert_eq!(events, ["deleted root 50".to_owned(), told]);
+    }
+}
+
+#[test]
+fn pin_lists_are_read_further_back_until_one_counts_or_none_can() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    let lists = |p: &Pending| matches!(p, Pending::PinLists { .. });
+    let none = Vec::<String>::new();
+    r.e.channels_mut()
+        .entry(ch)
+        .or_default()
+        .seen
+        .extend(21..=40);
+    let full: Vec<_> = (21..=40).map(|id| row(ch, id)).collect();
+
+    // One that doesn't open yet says nothing.
+    r.e.ask_pins(ch, 0, 1);
+    assert_eq!(gone(&mut r).0, ["limit 20 pins"]);
+    let unopened = pb::StoredMessage {
+        envelope: vec![1, 2, 3],
+        pins: true,
+        ..row(ch, 50)
+    };
+    let read = page(&mut r, lists, vec![unopened]);
+    assert_eq!(read, (none.clone(), vec!["history to Some(50)".into()]));
+    assert!(r.e.channels()[&ch].pins.is_none());
+
+    r.e.ask_pins(ch, 0, 1);
+    gone(&mut r);
+    let read = page(&mut r, lists, full.clone());
+    let further = vec!["before 21 limit 20 pins".to_owned()];
+    assert_eq!(read, (further, vec!["history to Some(40)".into()]));
+
+    // The last page there is: nothing is pinned, and that is said once.
+    let last = |p: &Pending| matches!(p, Pending::PinLists { page: 5, .. });
+    let once: &[&str] = &["history to Some(40)", "0 pins of 0"];
+    for told in [once, &once[..1]] {
+        r.e.ask_pins(ch, 0, 5);
+        gone(&mut r);
+        let (requests, events) = page(&mut r, last, full.clone());
+        assert_eq!(requests, none);
+        assert_eq!(events, told);
+    }
+}
+
+#[test]
+fn a_channel_that_gets_ready_asks_newest_pins_deletions_and_late_in_this_order() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    let kept = r.e.channels_mut().entry(ch).or_default();
+    (kept.heard_deletions, kept.deletions_from) = (Some(9_000), 8_000);
+    kept.late.insert(3_000);
+    r.e.slots_mut().get_mut(&ch).unwrap().busy = false;
+    r.e.in_step(ch).unwrap();
+    let (requests, events) = gone(&mut r);
+    assert_eq!(
+        requests,
+        [
+            "limit 50 roots without-control",
+            "limit 20 pins",
+            "after 8000 limit 100 deletions",
+            "after 3000 limit 100 deletions",
+            "roots ids [3000]",
+        ]
+    );
+    assert_eq!(events, ["ready"]);
+
+    // One on its way is not asked for again.
+    r.e.channels_mut().entry(ch).or_default().late.insert(3_000);
+    r.e.ask_late(ch);
+    assert_eq!(gone(&mut r), (vec![], vec![]));
+}
+
+#[test]
+fn a_page_of_rows_that_show_nothing_asks_for_those_left_out_then_reads_on() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    r.e.channels_mut()
+        .entry(ch)
+        .or_default()
+        .seen
+        .extend(101..=150);
+    r.e.ask_newest(ch);
+    gone(&mut r);
+    let back = |p: &Pending| matches!(p, Pending::History { back: Some(_), .. });
+    let rows = (101..=150).map(|id| pb::StoredMessage {
+        control: true,
+        ..row(ch, id)
+    });
+    r.answer(
+        back,
+        Reply::Messages(pb::Messages {
+            messages: rows.collect(),
+            control_apart: true,
+            ..Default::default()
+        }),
+    );
+    let (requests, events) = gone(&mut r);
+    assert_eq!(
+        requests,
+        [
+            "limit 100 only-control",
+            "before 101 limit 100 roots without-control",
+        ]
+    );
+    assert_eq!(events, Vec::<String>::new());
+    let (requests, events) = page(&mut r, back, Vec::new());
+    assert_eq!(
+        (requests, events),
+        (vec![], vec!["history to Some(150)".to_owned()])
+    );
+    assert!(r.e.channels()[&ch].newest_read);
+}
+
+#[test]
+fn a_message_stored_again_under_another_id_is_shown_once() {
+    let (mut r, envelope) = read_with_a_text();
+    let ch = r.channel;
+    let text = |id| pb::StoredMessage {
+        envelope: envelope.clone(),
+        ..row(ch, id)
+    };
+    let loaded = |p: &Pending| matches!(p, Pending::History { back: None, .. });
+    r.e.load_messages(ch, vec![5, 6]);
+    gone(&mut r);
+    let (_, events) = page(&mut r, loaded, vec![text(5), text(6)]);
+    assert_eq!(events, ["message 5", "history to Some(6)"]);
+
+    // Nor as it arrives; and the first is not shown a second time.
+    r.e.arrives(text(8));
+    assert_eq!(gone(&mut r).1, Vec::<String>::new());
+    r.e.load_messages(ch, vec![5]);
+    gone(&mut r);
+    assert_eq!(
+        page(&mut r, loaded, vec![text(5)]).1,
+        ["history to Some(5)"]
+    );
+    // Unless the app lost it.
+    r.e.load_again(ch, vec![5]);
+    gone(&mut r);
+    let (_, events) = page(&mut r, loaded, vec![text(5)]);
+    assert_eq!(events, ["message 5", "history to Some(5)"]);
+}
