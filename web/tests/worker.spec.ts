@@ -2664,6 +2664,32 @@ test("a sign-out that the home doesn't take isn't taken for one later, also wher
   }
 });
 
+test("a sign-out that the home refuses on a full disk isn't taken for one later", async ({ context }) => {
+  // Its sign-in has lapsed.
+  await device(context);
+  const app = await tab(context);
+  // Nor can a note be deleted then.
+  await app.page.evaluate(() => {
+    Storage.prototype.removeItem = () => {
+      throw new DOMException("Quota exceeded.", "QuotaExceededError");
+    };
+  });
+  const refused = await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.fetch = () => Promise.reject(new TypeError("offline"));
+    CacheStorage.prototype.delete = () => Promise.reject(new DOMException("Quota exceeded.", "QuotaExceededError"));
+    IDBObjectStore.prototype.put = () => {
+      throw new DOMException("Encountered full disk while writing.", "UnknownError");
+    };
+    return g.inside.serve({ op: "signOutHere", anyway: false }).catch((e: any) => e.code);
+  });
+  expect(refused).toBe("STILL_LISTED");
+  await app.page.close();
+  const next = await loaded(context);
+  expect(await opensWith(next)).toEqual([true, false]);
+  expect(await holdsAccount(next.page)).toBe(true);
+});
+
 test("an account whose keys another tab is changing stays where this one signs out by what it read before", async ({ context }) => {
   await device(context, false, { token: "a token" });
   const [app, other] = [await tab(context), await tab(context)];

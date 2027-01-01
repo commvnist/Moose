@@ -2063,6 +2063,12 @@ export class Store {
     return { epoch: this.epoch, signIn: this.signIn };
   }
 
+  /// Whether the disk is too full to write that the account kept here stays.
+  noRoomToStay(): Promise<boolean> {
+    // With the number it has: nothing changes where this can be written.
+    return Store.stays(this.leaves(), this.stayed ?? 0).then(() => false, isDiskFull);
+  }
+
   /// Has the account that `of` names stay, whatever a note up to `upTo` says.
   /// Needs no key, so a locked device can. Throws where that can't be written.
   static async stays(of: Leaves, upTo: number): Promise<void> {

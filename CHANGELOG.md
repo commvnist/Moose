@@ -52,6 +52,9 @@ doesn't exist.
 - **A long list of reports no longer fails to load.** With many reports of long
   messages it was too large to send. The newest open ones are now listed, and
   older ones follow as those are closed.
+- **Signing out with a full disk no longer removes your account from the
+  device at the next start** when your home server refused the sign-out and the
+  app closed.
 
 ## [0.18.0] - 2026-12-28
 
