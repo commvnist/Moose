@@ -848,12 +848,12 @@ async fn refused_here(client: &mut Client, id: u64) -> Option<i32> {
 /// Waits up to 5 seconds until `server` has `free` places to assemble in.
 async fn until_free(server: &TestServer, free: usize) {
     let all = async {
-        while server.app.assembling.available_permits() != free {
+        while server.app.replies.free_assembly_places() != free {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let in_time = tokio::time::timeout(Duration::from_secs(5), all).await;
-    let now = server.app.assembling.available_permits();
+    let now = server.app.replies.free_assembly_places();
     assert!(in_time.is_ok(), "{now} places free, not {free}");
 }
 
@@ -1006,7 +1006,7 @@ async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
     );
     let mut held = unfinished_relay(a, length, Some(&signed)).await;
     assert_eq!(status(&mut held, Duration::from_secs(1)).await, None);
-    assert_eq!(a.app.assembling.available_permits(), 4);
+    assert_eq!(a.app.replies.free_assembly_places(), 4);
     let in_time = Duration::from_secs(14);
     assert_eq!(status(&mut held, in_time).await.as_deref(), Some("400"));
 }

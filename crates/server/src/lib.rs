@@ -235,12 +235,6 @@ const EVENTS: usize = 1024;
 /// conversation's get their ids from ([`media::Media`]).
 const FILES_BESIDE: &str = "files_beside";
 
-/// Large replies at once: 16 of up to 16 MiB each.
-const LARGE_REPLIES: usize = 16;
-/// Large replies kept for welcomes of channels shown now.
-const OPEN_REPLIES: usize = 4;
-/// Commits a process assembles from parts at once.
-const ASSEMBLING: usize = 4;
 /// Large replies one member may have waiting or in flight, so no member
 /// holds the server's whole allowance.
 pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
@@ -253,26 +247,13 @@ pub struct App {
     /// Conversations hosted here, each a space beside the community.
     pub spaces: crate::spaces::Spaces,
     pub delivery: crate::delivery::Delivery,
-    /// Replies that may each approach the 16 MiB frame limit (commits,
-    /// welcomes) being built or sent at once, server-wide.
-    pub large_replies: Arc<tokio::sync::Semaphore>,
-    /// Kept for welcomes of channels the app shows now (`GetWelcome.open`),
-    /// beside `large_replies`.
-    pub open_replies: Arc<tokio::sync::Semaphore>,
-    /// Places for assembling a commit sent in parts: each holds up to
-    /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
-    /// more than 128 MiB.
-    pub assembling: Arc<tokio::sync::Semaphore>,
+    /// Places for large replies, and for commits sent in parts.
+    pub replies: gateway::Replies,
     /// What is counted and held of relayed requests.
     pub relay: relay::Relaying,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
-    /// The identities assembling a commit now: one each.
-    pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_crypto::keys::PublicKey>>,
-    /// Large replies each identity has waiting or in flight.
-    pub large_by_member:
-        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, usize>>,
     pub events: Arc<bus::Events>,
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
@@ -470,13 +451,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         community,
         spaces,
         delivery,
-        large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
-        open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
-        assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
+        replies: gateway::Replies::default(),
         relay: relay::Relaying::default(),
         move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
-        assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
-        large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),

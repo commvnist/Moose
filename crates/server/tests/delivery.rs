@@ -947,14 +947,14 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     // Connections that never take their reply are closed, and give back
     // their share.
     let given_back = async {
-        while server.app.large_replies.available_permits() < 16 {
+        while server.app.replies.free_large_replies() < 16 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(60), given_back)
         .await
         .expect("connections that read nothing are closed");
-    assert!(server.app.large_by_member.lock().unwrap().is_empty());
+    assert!(server.app.replies.no_member_awaits_a_large_reply());
     drop(stalled);
 }
 
@@ -963,13 +963,7 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
     let (server, owner, mut owner_client) = founded().await;
     let (channel, ..) = channel_with_group(&owner, &mut owner_client).await;
     // Every slot is taken.
-    let _all = server
-        .app
-        .large_replies
-        .clone()
-        .acquire_many_owned(16)
-        .await
-        .unwrap();
+    let _all = server.app.replies.hold_large_replies(16).await;
     let stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
     let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome {
@@ -3648,13 +3642,7 @@ async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait()
     let (bob, mut first) = joined(&server, &owner, &mut owner_client, b"bob").await;
     let (mut second, _) = Client::login(&server, &bob).await;
     // Every large reply in use.
-    let held = server
-        .app
-        .large_replies
-        .clone()
-        .acquire_many_owned(16)
-        .await
-        .unwrap();
+    let held = server.app.replies.hold_large_replies(16).await;
     let ask = |open| {
         Request::GetWelcome(pb::GetWelcome {
             channel,
