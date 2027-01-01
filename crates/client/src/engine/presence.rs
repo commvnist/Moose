@@ -182,11 +182,6 @@ impl Engine {
         self.presence.statuses.statuses_wakeup(&around)
     }
 
-    /// Whether this connection has heard who is online.
-    pub(crate) fn online_known(&self) -> bool {
-        self.presence.online_known()
-    }
-
     // -- The server's answers -------------------------------------------------
 
     pub(crate) fn presence_answered(

@@ -5,13 +5,6 @@ use crate::messages::{Readied, pins};
 use crate::*;
 
 impl Engine {
-    /// The devices that could not be claimed, for the Host of groups, which is
-    /// handed the whole engine until Phase 3 of the modularization converts
-    /// that module. Nothing else reads them this way, and it goes with it.
-    pub(crate) fn hosts_unclaimable(&mut self) -> &mut BTreeMap<PublicKey, Unclaimable> {
-        &mut self.unclaimable
-    }
-
     pub(crate) fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
         let out_at = self.groups.slots.get(&slot).and_then(|s| s.out_at);
         candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));

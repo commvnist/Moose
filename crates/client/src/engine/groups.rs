@@ -677,10 +677,7 @@ impl Engine {
                     .or_default()
                     .groups
                     .late_answers_drop_request(message);
-                self.hosts_queues_mut()
-                    .entry(channel)
-                    .or_default()
-                    .push_back(Outgoing::Control(*answer));
+                self.outbox.push(channel, Outgoing::Control(*answer));
                 self.sync_channel(channel);
             }
             _ => return Err(ClientError::Malformed),
@@ -728,10 +725,7 @@ impl Engine {
                 let taken = code == ErrorCode::AlreadyDone;
                 if taken && unclaimed {
                     ch.groups.late_answers_drop_request(message);
-                    self.hosts_queues_mut()
-                        .entry(channel)
-                        .or_default()
-                        .push_back(Outgoing::Control(*answer));
+                    self.outbox.push(channel, Outgoing::Control(*answer));
                     self.sync_channel(channel);
                 } else {
                     if taken {

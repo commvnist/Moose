@@ -4,11 +4,9 @@
 //! The group state is private here: the openings judged from the log, the
 //! keys told to the whole channel, the answers given to keyring requests, and
 //! each channel's place in its group, what it lacks and what it waits for.
-//! The engine reaches it through its own methods, and the groups logic reads
-//! and changes engine state through [`host::GroupsHost`] (which gives the
-//! inputs it reads and the effects it asks for) and [`host::GroupsView`] where
-//! it only reads. The `impl Engine` wrappers in this file still have full
-//! access to the engine's fields.
+//! The logic sees the engine through [`Around`], puts what it asks and tells
+//! into [`crate::out::Out`], and answers what else is to be done: syncing,
+//! queueing and loading are the engine's (`engine/groups.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,20 +15,17 @@ use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::{Device, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id};
 use moose_proto::v1 as pb;
 
+use crate::Keys;
 use crate::layout::Seen;
 use crate::out::Clock;
 use crate::session::Session;
-use crate::{Engine, Keys};
 use apart::{Stays, TextKey, Unopened};
-use host::GroupsHost;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 use opened::Openings;
 use place::{Awaits, Place};
 use slot::Slot;
 
 pub(crate) mod apart;
-#[allow(dead_code)]
-mod host;
 pub(crate) mod missing_keys;
 pub(crate) mod opened;
 pub(crate) mod place;
@@ -568,22 +563,5 @@ impl ChannelGroups {
     #[cfg(test)]
     pub(crate) fn missing_remembers(&self, id: u64) -> bool {
         self.missing.remembers(id)
-    }
-}
-
-impl Engine {
-    // Groups work can enqueue requests and events. Some host callbacks swap
-    // the state back into the engine and call functions that enter Groups
-    // again, so never call this while Groups is already borrowed here.
-    #[allow(dead_code)]
-    fn with_groups<T>(&mut self, f: impl FnOnce(&mut Groups, &mut GroupsHost<'_>) -> T) -> T {
-        let mut groups = std::mem::take(&mut self.groups);
-        self.groups.channels = std::mem::take(&mut groups.channels);
-        self.groups.slots = std::mem::take(&mut groups.slots);
-        let result = f(&mut groups, &mut GroupsHost::new(self));
-        groups.channels = std::mem::take(&mut self.groups.channels);
-        groups.slots = std::mem::take(&mut self.groups.slots);
-        self.groups = groups;
-        result
     }
 }

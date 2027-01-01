@@ -70,10 +70,10 @@ impl Engine {
         (&mut self.messages, around, &mut self.out)
     }
 
-    /// Each channel's messages, for the Hosts of groups and divergence,
-    /// which are handed the whole engine until Phase 3 of the modularization
-    /// converts those two modules. Nothing else reads them this way, and it
-    /// goes with them; the same holds for the three below and for
+    /// Each channel's messages, for the Host of divergence, which is handed
+    /// the whole engine until Phase 3 of the modularization converts that
+    /// module. Nothing else reads them this way, and it goes with it; the
+    /// same holds for the three below and for
     /// [`Engine::hosts_posts_wait_for_log`].
     pub(crate) fn hosts_channels(&self) -> &BTreeMap<Id, ChannelMessages> {
         self.messages.lent_channels()

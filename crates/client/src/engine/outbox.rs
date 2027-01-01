@@ -64,10 +64,9 @@ impl Engine {
         (&mut self.outbox, around, &mut self.out)
     }
 
-    /// The queues, for the Hosts of groups and divergence and the replies of
-    /// groups, which are handed the whole engine until Phase 3 of the
-    /// modularization converts those two modules. Nothing else reads them
-    /// this way, and it goes with them.
+    /// The queues, for the Host of divergence, which is handed the whole
+    /// engine until Phase 3 of the modularization converts that module.
+    /// Nothing else reads them this way, and it goes with it.
     pub(crate) fn hosts_queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
         self.outbox.lent()
     }
