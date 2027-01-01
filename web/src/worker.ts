@@ -242,7 +242,7 @@ import type {
   Unsettled,
 } from "./worker/conn";
 import { join } from "./worker/hub";
-import { b64, unb64 } from "./shared/bytes";
+import { b64, b64OfHex, hexOf, unb64 } from "./shared/bytes";
 import {
   allConns,
   allSpaces,
@@ -271,12 +271,11 @@ import {
 import { hubOf, onItsOwn, readOnly } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
-import { hexOf } from "./shared/bytes";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { blocked, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
 import { addressOf, devices, homeName, info, keysOf, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -9197,10 +9196,8 @@ const confirmed = new Set<string>();
 /// The document version each confirmation saw, by the same key.
 const confirmedVersions = new Map<string, number>();
 const unconfirmed = new Map<string, number>();
-const unreachable = new Map<string, number>();
 /// Those of `unconfirmed` whose home gave no answer about them.
 const unanswered = new Map<string, number>();
-const ASK_AGAIN_MS = 5 * 60 * 1000;
 
 function confirmedNow(address: string, identity: string): boolean {
   return confirmed.has(`${identity} ${address}`);
@@ -9223,7 +9220,7 @@ async function askHome(key: string, address: string, identity: string): Promise<
   if (confirmed.has(key)) return true;
   // A home that couldn't be reached is asked about no one for a while.
   const domain = domainOf(address) ?? "";
-  if ((unconfirmed.get(key) ?? 0) > Date.now() || (unreachable.get(domain) ?? 0) > Date.now()) return false;
+  if ((unconfirmed.get(key) ?? 0) > Date.now() || homeAway(domain)) return false;
   let ok = false;
   try {
     const found = await lookUp(address);
@@ -9232,7 +9229,7 @@ async function askHome(key: string, address: string, identity: string): Promise<
   } catch (e) {
     // Unreachable or unknown: not confirmed.
     if (!(e instanceof Unknown)) unanswered.set(key, Date.now() + ASK_AGAIN_MS);
-    if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+    if (e instanceof Problem && e.code === "UNREACHABLE") noteHomeAway(domain);
   }
   if (ok) confirmed.add(key);
   else unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
@@ -9404,12 +9401,6 @@ async function unblock(identity: string) {
 }
 
 // -- Verifying contacts --------------------------------------------------------
-
-/// A hex identity key as base64url, or null if it isn't one.
-function b64OfHex(hex: string): string | null {
-  if (!/^[0-9a-f]{64}$/.test(hex)) return null;
-  return b64(Uint8Array.from(hex.match(/../g)!.map((h) => parseInt(h, 16))));
-}
 
 /// The name a community view shows for whichever of `identities`
 /// (base64url) is a member of it.
@@ -9952,14 +9943,14 @@ async function settleMove() {
 /// says that they moved, their new address is followed; while that can't
 /// be, it throws, as nobody reads at the old one what is sent there.
 async function livesAt(friend: FriendEntry, home: string): Promise<boolean> {
-  if (domainOf(friend.address) !== home || (unreachable.get(home) ?? 0) > Date.now()) return false;
+  if (domainOf(friend.address) !== home || homeAway(home)) return false;
   let found: Found;
   try {
     found = await documentAt(friend.address);
   } catch (e) {
     // Unreachable, so not asked once for each friend, or it knows them no
     // longer.
-    if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(home, Date.now() + ASK_AGAIN_MS);
+    if (e instanceof Problem && e.code === "UNREACHABLE") noteHomeAway(home);
     // Asked too often: it says so later.
     if (e instanceof Problem && e.status === 429) throw e;
     return false;
@@ -11005,7 +10996,7 @@ const helpers = new Helpers({
     const now = await answerOf(friend.address, true).catch(() => null);
     if (!now || now.identity === identity) return;
     unconfirmed.delete(`${now.identity} ${friend.address}`);
-    unreachable.delete(domainOf(friend.address) ?? "");
+    forgetHomeAway(domainOf(friend.address) ?? "");
     await syncInbox();
   },
   settled: async () => (await syncVault("helpers")) && (vault.hasNewest("helpers") || null),
@@ -15430,13 +15421,13 @@ async function readProfile(address: string) {
   const at = address.lastIndexOf("@");
   const domain = domainOf(address);
   if (at <= 0 || !domain) return;
-  if ((unreachable.get(domain) ?? 0) > Date.now()) return;
+  if (homeAway(domain)) return;
   profileReads.add(address);
   const before = profiles.get(address);
   try {
     const response = await published(domain, "profile", address.slice(0, at));
     if (!response || (response.status >= 500 && domain !== serverName(saved!.home))) {
-      unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+      noteHomeAway(domain);
       return;
     }
     if (response.status !== 200 && response.status !== 404) return;

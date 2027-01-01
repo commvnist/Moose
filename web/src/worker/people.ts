@@ -41,3 +41,18 @@ export function title(entry: ConversationEntry, s: Space | null): string {
   if (entry.name) return entry.name;
   return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
 }
+
+/// How long a home that gave no answer isn't asked again.
+export const ASK_AGAIN_MS = 5 * 60 * 1000;
+const unreachable = new Map<string, number>();
+
+/// Whether `domain`'s home gave no answer of late, and isn't to be asked yet.
+export const homeAway = (domain: string) => (unreachable.get(domain) ?? 0) > Date.now();
+
+export function noteHomeAway(domain: string) {
+  unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+}
+
+export function forgetHomeAway(domain: string) {
+  unreachable.delete(domain);
+}
