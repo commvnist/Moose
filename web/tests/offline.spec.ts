@@ -171,7 +171,14 @@ test("a new release that wasn't let in at its install asks once more, of a worke
   test.skip(!CHROMIUM, "only Chromium forgets that a worker asked, and what it does is played here");
   const context = await browser.newContext({ serviceWorkers: "allow" });
   const page = await context.newPage();
-  await release(page, "before", `${NOW}\naddEventListener("message", (event) => { if (event.data === "assets") event.waitUntil(caches.open("runs")); });`);
+  // It notes that it runs before it answers, as the one after asks only once.
+  const notes = `addEventListener("message", (event) => {
+  if (event.data !== "assets") return;
+  event.stopImmediatePropagation();
+  event.waitUntil(caches.open("runs").then(() => event.ports[0].postMessage(ASSETS)));
+});
+${NOW}`;
+  await release(page, "before", notes);
   await page.evaluate(() => caches.delete("runs"));
   // As Chromium does: the first time is forgotten, and only the second counts
   // after it, where the worker before runs.
