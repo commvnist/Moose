@@ -210,29 +210,6 @@ impl Engine {
         named.collect()
     }
 
-    /// Those channels alone: opening every sealed name takes a while, which
-    /// whatever only asks where this identity reads needn't wait for.
-    pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
-        let Some(c) = &self.replay.community else {
-            return Vec::new();
-        };
-        let ids = c.channels.keys().copied();
-        let mut ids: Vec<Id> = ids.filter(|&id| self.reads_texts(id)).collect();
-        ids.sort_by_key(|id| (c.channels[id].position, *id));
-        ids
-    }
-
-    /// Whether `channel` is a text channel this identity may view.
-    pub(crate) fn reads_texts(&self, channel: Id) -> bool {
-        self.replay.community.as_ref().is_some_and(|c| {
-            c.channels
-                .get(&channel)
-                .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
-                && c.channel_permissions(&self.identity(), channel, self.out.clock.now)
-                    .contains(Permissions::VIEW_CHANNEL)
-        })
-    }
-
     /// What is known here of the server's clock.
     pub fn server_clock(&self) -> ServerClock {
         *self.session.server_clock()

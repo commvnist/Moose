@@ -24,6 +24,9 @@ impl Engine {
         Seen {
             layout: &self.layout,
             replay: &self.replay,
+            me: self.keys.identity.public(),
+            device: self.device.device_key(),
+            now: self.out.clock.now,
         }
     }
 
@@ -35,20 +38,30 @@ impl Engine {
         self.seen().current_readers(channel)
     }
 
-    /// The readers of `channel` at the log's head, if this device is one.
-    /// A device that may no longer read commits nothing: MLS can't commit
-    /// one's own removal, so it leaves that to other members.
     pub(crate) fn readers_with_me(&self, channel: Id) -> Option<Readers> {
-        self.current_readers(channel)
-            .filter(|r| r.devices.contains_key(&self.device.device_key()))
+        self.seen().readers_with_me(channel)
     }
 
     pub(crate) fn can_read(&self, channel: Id) -> bool {
-        let newest = self.replay.community.as_ref().map(|c| c.head_sequence);
-        newest.is_some_and(|newest| {
-            let me = self.device.device_key();
-            self.replay.tracker.read_since(channel, &me, newest)
-        })
+        self.seen().can_read(channel)
+    }
+
+    pub(crate) fn may_send(&self, channel: Id) -> bool {
+        self.seen().may_send(channel)
+    }
+
+    pub(crate) fn reads_texts(&self, channel: Id) -> bool {
+        self.seen().reads_texts(channel)
+    }
+
+    /// Those channels alone: opening every sealed name takes a while, which
+    /// whatever only asks where this identity reads needn't wait for.
+    pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
+        self.seen().text_channel_ids()
+    }
+
+    pub(crate) fn reads_history(&self, channel: Id) -> bool {
+        self.seen().reads_history(channel)
     }
 
     pub(crate) fn slot_of(&self, channel: Id) -> Option<Id> {
@@ -76,7 +89,8 @@ impl Engine {
     /// go by another log.
     pub(crate) fn may_commit(&self, slot: Id) -> bool {
         let channels = self.slot_channels(slot);
-        !self.is_reading() && !self.log_differs() && channels.into_iter().any(|c| self.may_send(c))
+        let seen = self.seen();
+        !self.is_reading() && !self.log_differs() && channels.into_iter().any(|c| seen.may_send(c))
     }
 
     /// The `group` a request about the slot names: 0 (the channel's own)
@@ -111,7 +125,8 @@ impl Engine {
         if !channels.iter().any(text) {
             return;
         }
-        if !channels.iter().any(|&c| self.can_read(c)) {
+        let seen = self.seen();
+        if !channels.iter().any(|&c| seen.can_read(c)) {
             // Its group is kept: a later entry may give the view back
             // before any member's commit removes this device.
             self.outside_ended(slot);
@@ -230,16 +245,6 @@ impl Engine {
             ch.kept_keys.extend(group.channel_keys(channel));
             ch.left_out = true;
         }
-    }
-
-    /// Whether this device may send in `channel`.
-    pub(crate) fn may_send(&self, channel: Id) -> bool {
-        let me = self.identity();
-        self.can_read(channel)
-            && self.replay.community.as_ref().is_some_and(|c| {
-                c.channel_permissions(&me, channel, self.out.clock.now)
-                    .contains(Permissions::SEND_MESSAGES)
-            })
     }
 
     pub(crate) fn log_head(&self) -> u64 {

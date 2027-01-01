@@ -4,7 +4,6 @@
 //! are fetched again then. And the other side: answering a request that
 //! whoever took it on may have left without the right keys.
 
-use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 
 use crate::random_below;
@@ -546,16 +545,6 @@ impl LateAnswers {
 }
 
 impl Groups {
-    /// Whether this member may read `channel`'s history in the log as
-    /// replayed so far.
-    pub(super) fn reads_history(&self, view: &GroupsView<'_>, channel: Id) -> bool {
-        let me = view.identity();
-        view.community().is_some_and(|c| {
-            c.channel_permissions(&me, channel, view.now())
-                .contains(Permissions::READ_MESSAGE_HISTORY)
-        })
-    }
-
     /// Asks `channel`'s other readers for keys this device lacks, if it may
     /// read history: those older than any it has (`missing_older`); those
     /// up to epoch `wrong_key`, whose keys from the members `failed_from`
@@ -570,7 +559,7 @@ impl Groups {
         failed_from: BTreeSet<PublicKey>,
     ) {
         // A replica takes no request: they are made anew at the hub.
-        if host.is_reading() || !self.reads_history(&host.view(), channel) {
+        if host.is_reading() || !host.view().reads_history(channel) {
             return;
         }
         let now = host.now_ms();
@@ -665,8 +654,7 @@ impl Groups {
             channels
                 .iter()
                 .filter_map(|(&channel, ch)| {
-                    let lacks =
-                        ch.groups.missing.lacks_any() && self.reads_history(&host.view(), channel);
+                    let lacks = ch.groups.missing.lacks_any() && host.view().reads_history(channel);
                     (lacks != ch.groups.lacks_told).then_some((channel, lacks))
                 })
                 .collect()

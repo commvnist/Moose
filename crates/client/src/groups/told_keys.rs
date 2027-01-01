@@ -936,7 +936,7 @@ impl Groups {
         at: u64,
         told: &pb::KeysTold,
     ) {
-        let reads = self.reads_history(&host.view(), channel);
+        let reads = host.view().reads_history(channel);
         let keys: Vec<Step> = {
             let keys = host.keys();
             let mine = (told.sealed.iter()).filter_map(|s| told::open(&keys.device, s));

@@ -2,7 +2,9 @@
 //! of the shared groups standing where the reader tracker started, and what
 //! follows from both and the log alone ([`Seen`]).
 
-use moose_core::community::{Community, Id, entry_hash};
+use moose_core::community::{ChannelKind, Community, Id, entry_hash};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{
     Assignment, AssignmentChange, GroupMode, Head, NamesMismatch, ReaderTracker, Readers,
 };
@@ -121,12 +123,19 @@ impl Layout {
     }
 }
 
-/// What follows from the log alone, as it stands while this is held. Made
-/// anew for each use: it holds references and works nothing out.
+/// What follows from the log alone, for this identity and device, as it
+/// stands while this is held. Made anew for each use: it holds references and
+/// two keys, and works nothing out.
 #[derive(Clone, Copy)]
 pub(crate) struct Seen<'a> {
     pub(crate) layout: &'a Layout,
     pub(crate) replay: &'a Replay,
+    /// This identity.
+    pub(crate) me: PublicKey,
+    /// This device's key.
+    pub(crate) device: PublicKey,
+    /// The clock, Unix seconds.
+    pub(crate) now: u64,
 }
 
 impl Seen<'_> {
@@ -207,5 +216,62 @@ impl Seen<'_> {
             0
         };
         readers.max(group)
+    }
+
+    /// The readers of `channel` at the log's head, if this device is one.
+    /// A device that may no longer read commits nothing: MLS can't commit
+    /// one's own removal, so it leaves that to other members.
+    pub(crate) fn readers_with_me(&self, channel: Id) -> Option<Readers> {
+        self.current_readers(channel)
+            .filter(|r| r.devices.contains_key(&self.device))
+    }
+
+    pub(crate) fn can_read(&self, channel: Id) -> bool {
+        let newest = self.replay.community.as_ref().map(|c| c.head_sequence);
+        newest.is_some_and(|newest| {
+            self.replay
+                .tracker
+                .read_since(channel, &self.device, newest)
+        })
+    }
+
+    /// Whether this device may send in `channel`.
+    pub(crate) fn may_send(&self, channel: Id) -> bool {
+        self.can_read(channel)
+            && self.replay.community.as_ref().is_some_and(|c| {
+                c.channel_permissions(&self.me, channel, self.now)
+                    .contains(Permissions::SEND_MESSAGES)
+            })
+    }
+
+    /// Whether `channel` is a text channel this identity may view.
+    pub(crate) fn reads_texts(&self, channel: Id) -> bool {
+        self.replay.community.as_ref().is_some_and(|c| {
+            c.channels
+                .get(&channel)
+                .is_some_and(|ch| ch.kind == ChannelKind::Text)
+                && c.channel_permissions(&self.me, channel, self.now)
+                    .contains(Permissions::VIEW_CHANNEL)
+        })
+    }
+
+    /// The text channels this identity may view, by position then id.
+    pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
+        let Some(c) = &self.replay.community else {
+            return Vec::new();
+        };
+        let ids = c.channels.keys().copied();
+        let mut ids: Vec<Id> = ids.filter(|&id| self.reads_texts(id)).collect();
+        ids.sort_by_key(|id| (c.channels[id].position, *id));
+        ids
+    }
+
+    /// Whether this member may read `channel`'s history in the log as
+    /// replayed so far.
+    pub(crate) fn reads_history(&self, channel: Id) -> bool {
+        self.replay.community.as_ref().is_some_and(|c| {
+            c.channel_permissions(&self.me, channel, self.now)
+                .contains(Permissions::READ_MESSAGE_HISTORY)
+        })
     }
 }

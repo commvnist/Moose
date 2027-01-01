@@ -609,10 +609,6 @@ impl Engine {
         }
     }
 
-    pub(crate) fn reads_history(&self, channel: Id) -> bool {
-        self.groups.reads_history(&GroupsView::new(self), channel)
-    }
-
     pub(crate) fn ask_keyring(
         &mut self,
         channel: Id,

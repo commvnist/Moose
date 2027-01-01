@@ -368,6 +368,10 @@ impl<'a> GroupsView<'a> {
         self.0.readers_at(channel, sequence)
     }
 
+    pub(super) fn reads_history(&self, channel: Id) -> bool {
+        self.0.reads_history(channel)
+    }
+
     pub(super) fn current_readers(&self, channel: Id) -> Option<Readers> {
         self.0.current_readers(channel)
     }
