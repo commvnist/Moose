@@ -548,3 +548,6 @@ impl Only for Document {
         listed.next() == Some(device) && listed.next().is_none()
     }
 }
+
+#[cfg(test)]
+mod tests;
