@@ -1714,7 +1714,7 @@ pub(crate) use groups::slot::{Early, Slot};
 pub(crate) type Channel = messages::channel::ChannelMessages;
 /// One channel's group state.
 pub(crate) type ChannelKeys = groups::ChannelKeys;
-pub(crate) use messages::{FirstOpening, first_opening};
+pub(crate) use messages::FirstOpening;
 
 /// Whether a home relays `request` to the hub, which refuses any other as
 /// one it can't read.

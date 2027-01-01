@@ -16,7 +16,7 @@ use moose_proto::v1 as pb;
 use crate::layout::Seen;
 use crate::out::Clock;
 use crate::session::Session;
-use crate::{Id, SentText};
+use crate::{Id, SentText, keep_early};
 use channel::ChannelMessages;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
 use moderation::Moderation;
@@ -65,7 +65,81 @@ pub(crate) struct Messages {
     moderation: Moderation,
 }
 
+/// A channel's message state, lent to the reading of one message there or a
+/// page of them: whether one was shown before, which changes with each.
+pub(crate) struct Reading<'a> {
+    channel: Id,
+    ch: &'a mut ChannelMessages,
+    opened_recent: &'a mut VecDeque<(Id, [u8; 32])>,
+    sent: &'a VecDeque<SentText>,
+}
+
+impl Reading<'_> {
+    /// Whether message `id` was shown.
+    pub(crate) fn seen(&self, id: u64) -> bool {
+        self.ch.seen.contains(&id)
+    }
+
+    /// Message `id` is shown.
+    pub(crate) fn see(&mut self, id: u64) {
+        self.ch.seen.insert(id);
+    }
+
+    /// Notes `opening` of the message whose signed body is `body`, and
+    /// whether it is shown ([`first_opening`]).
+    pub(crate) fn first_opening(&mut self, body: [u8; 32], opening: FirstOpening) -> bool {
+        first_opening(self.ch, self.opened_recent, self.channel, body, opening)
+    }
+
+    /// A message stored at `at` is written here.
+    pub(crate) fn written(&mut self, at: u64) {
+        self.ch.written_at = self.ch.written_at.max(at);
+    }
+
+    /// `m` waits for the group to be able to open it.
+    pub(crate) fn wait_early(&mut self, m: pb::StoredMessage) {
+        keep_early(&mut self.ch.early, m);
+    }
+
+    /// Message `id` is to be read from the server's history
+    /// ([`Messages::ask_late`]).
+    pub(crate) fn read_late(&mut self, id: u64) {
+        self.ch.late.insert(id);
+    }
+
+    /// Message `id`, a deletion, arrived: it moves on up to where they are
+    /// heard, where this connection heard them all.
+    pub(crate) fn heard_as_it_came(&mut self, id: u64) {
+        if self.ch.deletions_caught_up {
+            self.ch.heard_deletions = self.ch.heard_deletions.max(Some(id));
+        }
+    }
+
+    /// A deletion arrived that couldn't be opened: this connection hasn't
+    /// heard them all.
+    pub(crate) fn missed_as_it_came(&mut self) {
+        self.ch.deletions_caught_up = false;
+    }
+
+    /// Whether this device's text, message `id`, is still to be compared.
+    pub(crate) fn unread(&self, id: u64) -> bool {
+        let unread = |t: &SentText| t.unread && (t.channel, t.id) == (self.channel, id);
+        self.sent.iter().any(unread)
+    }
+}
+
 impl Messages {
+    /// `channel`'s messages, which are known from now on, to read some with.
+    /// It borrows the messages alone, so the other modules stay free.
+    pub(crate) fn reading(&mut self, channel: Id) -> Reading<'_> {
+        Reading {
+            channel,
+            ch: self.channels.entry(channel).or_default(),
+            opened_recent: &mut self.opened_recent,
+            sent: &self.sent,
+        }
+    }
+
     pub(crate) fn restore_saved(&mut self, state: &pb::ClientState) {
         let whole = state.deletions_whole;
         for heard in state.deletions.iter().filter(|_| whole) {

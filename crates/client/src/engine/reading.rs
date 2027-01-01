@@ -272,7 +272,7 @@ impl Engine {
             c.channel_permissions(&own, channel, self.out.clock.now)
                 .contains(Permissions::READ_MESSAGE_HISTORY)
         });
-        let ch = self.messages.channels.entry(channel).or_default();
+        let mut ch = self.messages.reading(channel);
         let mut keys_said = Vec::new();
         let mut unopened = false;
         let mut shown = 0;
@@ -299,11 +299,10 @@ impl Engine {
         let mut profiles = Vec::new();
         let mut seen_before = Vec::new();
         for m in messages {
-            if ch.seen.contains(&m.id) {
+            if ch.seen(m.id) {
                 shown += usize::from(!m.control && !m.deletion);
                 // It may have been seen while this device's text still waited.
-                let unread = |t: &SentText| t.unread && (t.channel, t.id) == (channel, m.id);
-                if self.messages.sent.iter().any(unread)
+                if ch.unread(m.id)
                     && let Ok(o) = group.open_history(&m.envelope, m.epoch)
                     && o.channel == channel
                 {
@@ -348,13 +347,7 @@ impl Engine {
                             // Copies others store count against whoever
                             // made it.
                             if clock.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH
-                                && first_opening(
-                                    ch,
-                                    &mut self.messages.opened_recent,
-                                    channel,
-                                    o.body_id,
-                                    FirstOpening::of(&o, m.id, stay),
-                                )
+                                && ch.first_opening(o.body_id, FirstOpening::of(&o, m.id, stay))
                             {
                                 requests.push((m.id, o));
                             }
@@ -501,7 +494,7 @@ impl Engine {
                     continue;
                 }
             };
-            ch.seen.insert(m.id);
+            ch.see(m.id);
             self.groups
                 .channels
                 .entry(channel)
@@ -511,13 +504,7 @@ impl Engine {
             self.divergence
                 .read_unsettled(&m, Some(&o), &own, &self.replay.log);
             let opening = FirstOpening::of(&o, m.id, stay);
-            if !first_opening(
-                ch,
-                &mut self.messages.opened_recent,
-                channel,
-                o.body_id,
-                opening,
-            ) {
+            if !ch.first_opening(o.body_id, opening) {
                 continue;
             }
             carried_keys.push(CarriedNamesKeys::of(&o));

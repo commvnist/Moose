@@ -177,13 +177,13 @@ impl Engine {
             .filter(|s| !s.unordered)
             .and_then(|s| s.group.as_ref())
             .and_then(|g| Some((g, g.channel_epoch(channel)?)));
-        let ch = self.messages.channels.entry(channel).or_default();
-        ch.written_at = ch.written_at.max(written_at(&m));
-        if ch.seen.contains(&m.id) {
+        let mut ch = self.messages.reading(channel);
+        ch.written(written_at(&m));
+        if ch.seen(m.id) {
             return;
         }
         let Some((group, now_epoch)) = group else {
-            keep_early(&mut ch.early, m);
+            ch.wait_early(m);
             return self.sync_channel(channel);
         };
         let mut unopened = apart::Unopened::of(group, &m);
@@ -203,7 +203,7 @@ impl Engine {
                 if (may_read_history || m.control) && e < now_epoch =>
             {
                 if m.control {
-                    ch.seen.insert(m.id);
+                    ch.see(m.id);
                     return;
                 }
                 self.groups
@@ -269,7 +269,7 @@ impl Engine {
                         && o.channel == channel
                         && sent_by_member(self.replay.community.as_ref(), &o, m.server_time) =>
                 {
-                    ch.late.insert(m.id);
+                    ch.read_late(m.id);
                     return;
                 }
                 _ => Err(false),
@@ -286,7 +286,7 @@ impl Engine {
         });
         match opened {
             Ok(opened) => {
-                ch.seen.insert(m.id);
+                ch.see(m.id);
                 if m.control {
                     self.groups
                         .channels
@@ -297,16 +297,10 @@ impl Engine {
                 }
                 self.divergence
                     .read_unsettled(&m, Some(&opened), &me, &self.replay.log);
-                if m.deletion && ch.deletions_caught_up {
-                    ch.heard_deletions = ch.heard_deletions.max(Some(m.id));
+                if m.deletion {
+                    ch.heard_as_it_came(m.id);
                 }
-                if !first_opening(
-                    ch,
-                    &mut self.messages.opened_recent,
-                    channel,
-                    opened.body_id,
-                    FirstOpening::of(&opened, m.id, stay),
-                ) {
+                if !ch.first_opening(opened.body_id, FirstOpening::of(&opened, m.id, stay)) {
                     return;
                 }
                 self.offer_carried_names_keys(channel, &CarriedNamesKeys::of(&opened));
@@ -348,13 +342,15 @@ impl Engine {
                 }
             }
             Err(true) if wait => {
-                keep_early(&mut ch.early, m);
+                ch.wait_early(m);
                 self.sync_channel(channel);
             }
             // It came while the commits fetched last were on their way.
-            Err(true) if again => keep_early(&mut ch.early, m),
+            Err(true) if again => ch.wait_early(m),
             Err(_) => {
-                ch.deletions_caught_up &= !m.deletion;
+                if m.deletion {
+                    ch.missed_as_it_came();
+                }
                 // Somebody may tell the key it is marked with, and the history has
                 // it where there is no more room for it.
                 let keeps = match unopened {
@@ -377,7 +373,7 @@ impl Engine {
                         .stays_ask_soon(now);
                     self.open_with_told(channel);
                 } else {
-                    ch.seen.insert(m.id);
+                    ch.see(m.id);
                 }
                 self.fail(Some(channel), UNOPENED);
             }
