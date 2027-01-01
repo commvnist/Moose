@@ -435,7 +435,7 @@ impl Engine {
     pub(crate) fn sending(&self, slot: Id) -> bool {
         self.slot_channels(slot)
             .iter()
-            .any(|c| self.outbox.queues.get(c).is_some_and(|q| !q.is_empty()))
+            .any(|c| self.outbox.in_channel(*c).next().is_some())
     }
 
     /// A group started here at group epoch `at` under `head`: one carrying

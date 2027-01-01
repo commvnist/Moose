@@ -685,10 +685,7 @@ impl Engine {
         if !self.reads_texts(channel) {
             return false;
         }
-        let text = matches!(
-            self.outbox.queues.get(&channel).and_then(|q| q.front()),
-            Some(Outgoing::Text(_))
-        );
+        let text = matches!(self.outbox.front(channel), Some(Outgoing::Text(_)));
         let ch = self.messages.channels.entry(channel).or_default();
         let first = ch.refused.as_deref() != Some(send_id);
         if text && first {

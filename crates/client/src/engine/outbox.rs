@@ -360,22 +360,19 @@ impl Engine {
                 self.session
                     .server_clock_mut()
                     .heard(a.server_time, self.out.clock.now);
-                if sealed
-                    && let Some(Outgoing::Text(text)) =
-                        self.outbox.queues.get(&channel).and_then(|q| q.front())
-                {
+                if sealed && let Some(Outgoing::Text(text)) = self.outbox.front(channel) {
                     let send_id = text.send_id;
                     self.outbox.sealed_accepted(&send_id);
                 }
                 // Slow mode counts what the server knows this member sent:
                 // texts, which go signed in where it is on, and deletions.
-                if self.outbox.queues.get(&channel).is_some_and(
-                    |q| matches!(q.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed),
+                if matches!(
+                    self.outbox.front(channel),
+                    Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed
                 ) {
                     self.sent_at(channel, a.server_time);
                 }
-                let queue = self.outbox.queues.entry(channel).or_default();
-                let sent = queue.pop_front();
+                let sent = self.outbox.pop(channel);
                 if let Some(Outgoing::Control(content)) = &sent {
                     self.said(channel, content, (a.id, a.server_time));
                 }
@@ -529,8 +526,7 @@ impl Engine {
                 let s = self.groups.slots.entry(slot).or_default();
                 (s.busy, s.left) = (false, 0);
                 self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
-                let queue = self.outbox.queues.entry(channel).or_default();
-                if let Some(Outgoing::Text(text)) = queue.pop_front() {
+                if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                     self.give_back_slowed(channel, &text, e.message);
                 }
                 self.sync_slot(slot);
@@ -561,18 +557,13 @@ impl Engine {
                     return Ok(());
                 }
                 // This try isn't stored; one before it may be.
-                if let Some(Outgoing::Text(text)) = self
-                    .outbox
-                    .queues
-                    .get_mut(&channel)
-                    .and_then(|q| q.front_mut())
-                {
+                if let Some(text) = self.outbox.front_text_mut(channel) {
                     text.tried = repeat;
                 }
                 // Tokens that went stale, or a message the server takes
                 // only signed in: the text stays queued and goes again.
                 let deletion = matches!(
-                    self.outbox.queues.get(&channel).and_then(|q| q.front()),
+                    self.outbox.front(channel),
                     Some(Outgoing::Text(t)) if !t.deletes.is_empty()
                 );
                 let again = !paid.is_empty()
@@ -587,7 +578,7 @@ impl Engine {
                     // It would go again, but where to?
                     self.give_up_unreadable();
                 }
-                let front = self.outbox.queues.get(&channel).and_then(|q| q.front());
+                let front = self.outbox.front(channel);
                 let keys = matches!(front, Some(Outgoing::Control(_)));
                 let refused = !again && code == ErrorCode::NotPermitted;
                 let unlisted = !self.log_lists_this_device() && self.reads_texts(channel);
@@ -629,17 +620,16 @@ impl Engine {
                     }
                     _ => {
                         s.left = 0;
-                        let queue = self.outbox.queues.entry(channel).or_default();
-                        match queue.front() {
+                        match self.outbox.front(channel) {
                             Some(Outgoing::Text(t))
                                 if code == ErrorCode::NotFound && !t.deletes.is_empty() =>
                             {
-                                if let Some(Outgoing::Text(text)) = queue.pop_front() {
+                                if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                                     self.nothing_deleted(channel, &text);
                                 }
                             }
                             Some(Outgoing::Text(_)) => {
-                                if let Some(Outgoing::Text(text)) = queue.pop_front() {
+                                if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                                     self.give_up_text(channel, &text, e.message);
                                     if e.files_missing
                                         && let Some(Event::Failed {
@@ -660,18 +650,18 @@ impl Engine {
                                 }
                             }
                             Some(Outgoing::Pins(_)) => {
-                                queue.pop_front();
+                                self.outbox.pop(channel);
                                 self.fail(Some(channel), e.message);
                             }
                             // A refused keyring message is dropped, as
                             // before: the texts behind it still go.
                             Some(Outgoing::Control(content)) => {
                                 let content = content.clone();
-                                queue.pop_front();
+                                self.outbox.pop(channel);
                                 self.unsaid(channel, &content, false);
                             }
                             Some(Outgoing::NamesKey) => {
-                                queue.pop_front();
+                                self.outbox.pop(channel);
                                 self.names_key_untold(slot);
                             }
                             None => {}

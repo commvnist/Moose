@@ -639,16 +639,15 @@ impl Engine {
         };
         let channels = self.slot_channels(slot);
         let queued = |ch: &Id| {
-            let outbox = self.outbox.queues.get(ch);
-            outbox.is_some_and(|o| o.iter().any(|o| matches!(o, Outgoing::NamesKey)))
+            let mut queue = self.outbox.in_channel(*ch);
+            queue.any(|o| matches!(o, Outgoing::NamesKey))
         };
         if channels.iter().any(queued) {
             return;
         }
         let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && self.reads_texts(**ch);
         if let Some(&channel) = channels.iter().find(carried) {
-            let queue = self.outbox.queues.entry(channel).or_default();
-            queue.push_back(Outgoing::NamesKey);
+            self.outbox.push(channel, Outgoing::NamesKey);
         }
     }
 

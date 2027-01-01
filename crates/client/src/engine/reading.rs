@@ -39,11 +39,7 @@ impl Engine {
             })),
         };
         self.messages.channels.entry(channel).or_default();
-        self.outbox
-            .queues
-            .entry(channel)
-            .or_default()
-            .push_back(Outgoing::Pins(content));
+        self.outbox.push(channel, Outgoing::Pins(content));
         self.sync_channel(channel);
         self.pump();
     }
@@ -358,7 +354,7 @@ impl Engine {
         let ch = self.messages.channels.entry(channel).or_default();
         let waited = std::mem::take(&mut ch.asking_deletions);
         let edit = matches!(
-            self.outbox.queues.get(&channel).and_then(|q| q.front()),
+            self.outbox.front(channel),
             Some(Outgoing::Text(t)) if t.edits().is_some()
         );
         if waited && edit {
@@ -476,15 +472,15 @@ impl Engine {
             if !ours {
                 continue;
             }
-            let queue = self.outbox.queues.entry(post.channel).or_default();
-            let queued = queue.iter().any(
+            let queued = self.outbox.in_channel(post.channel).any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
             if !queued {
-                queue.push_back(Outgoing::Text(Queued {
+                let relayed = Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
                     ..Queued::relaying(&post, since)
-                }));
+                });
+                self.outbox.push(post.channel, relayed);
                 touched.insert(post.channel);
             }
         }
@@ -499,11 +495,10 @@ impl Engine {
     /// A relayed post was sent or given up: once none is left queued after
     /// a full page, the next page is asked for.
     pub(crate) fn relayed_one(&mut self) {
-        let left = self.outbox.queues.values().any(|queue| {
-            queue
-                .iter()
-                .any(|o| matches!(o, Outgoing::Text(t) if t.relay.is_some()))
-        });
+        let left = self
+            .outbox
+            .all()
+            .any(|(_, o)| matches!(o, Outgoing::Text(t) if t.relay.is_some()));
         if self.messages.posts_more && !left {
             self.messages.posts_more = false;
             self.ask_posts();
@@ -1084,9 +1079,8 @@ impl Engine {
         let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
         let left = self.drop_edits(channel, edits);
         // A deletion of it alone that waits here has nothing left to do.
-        let queue = self.outbox.queues.get(&channel);
         let waits = |o: &Outgoing| matches!(o, Outgoing::Text(t) if edits(t));
-        if queue.is_none_or(|q| !q.iter().any(waits)) {
+        if !self.outbox.in_channel(channel).any(waits) {
             self.drop_queued(
                 channel,
                 |t| matches!(t.deletes[..], [(_, of)] if of == *reference),

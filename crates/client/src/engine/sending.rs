@@ -59,21 +59,12 @@ impl Engine {
             return Ok(false);
         }
         let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
-        if self
-            .outbox
-            .queues
-            .values()
-            .any(|queue| queue.iter().any(held))
-        {
+        if self.outbox.all().any(|(_, o)| held(o)) {
             return Ok(true);
         }
         let text = Queued::restored(text, send_id);
         self.keep_queued(saved.channel, text.saved());
-        self.outbox
-            .queues
-            .entry(saved.channel)
-            .or_default()
-            .push_back(Outgoing::Text(text));
+        self.outbox.push(saved.channel, Outgoing::Text(text));
         // It may be for a channel closed or deleted since.
         if self.signed_in() && self.member() {
             self.give_up_unreadable();
@@ -293,9 +284,7 @@ impl Engine {
     /// too. Not a command, which is never shown.
     pub fn queued(&self) -> Vec<Unsent> {
         self.outbox
-            .queues
-            .iter()
-            .flat_map(|(&channel, queue)| queue.iter().map(move |o| (channel, o)))
+            .all()
             .filter_map(|(channel, o)| match o {
                 Outgoing::Text(text) => self.as_unsent(channel, text),
                 Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
@@ -305,13 +294,11 @@ impl Engine {
 
     /// Whether [`Engine::queued`] lists a text sent as `send_id`.
     pub(crate) fn is_queued(&self, send_id: &[u8; 16]) -> bool {
-        self.outbox.queues.iter().any(|(&channel, queue)| {
-            queue.iter().any(|o| match o {
-                Outgoing::Text(text) if text.send_id == *send_id => {
-                    self.as_unsent(channel, text).is_some()
-                }
-                _ => false,
-            })
+        self.outbox.all().any(|(channel, o)| match o {
+            Outgoing::Text(text) if text.send_id == *send_id => {
+                self.as_unsent(channel, text).is_some()
+            }
+            _ => false,
         })
     }
 
@@ -352,7 +339,7 @@ impl Engine {
         else {
             return false;
         };
-        let front = self.outbox.queues.get(channel).and_then(|q| q.front());
+        let front = self.outbox.front(*channel);
         e.code == ErrorCode::RateLimited as i32
             && e.slow_mode_seconds > 0
             && matches!(front, Some(Outgoing::Text(t)) if t.deletes.is_empty())
@@ -475,7 +462,7 @@ impl Engine {
     /// `channel`: this answers a second try of it, and the text that is there
     /// now hasn't been sent.
     pub(crate) fn answered_before(&self, channel: Id, send_id: &[u8]) -> bool {
-        let front = self.outbox.queues.get(&channel).and_then(|q| q.front());
+        let front = self.outbox.front(channel);
         let same = matches!(front, Some(Outgoing::Text(t)) if t.send_id == send_id);
         !send_id.is_empty() && !same
     }
@@ -521,7 +508,7 @@ impl Engine {
     /// deleted since. It says nothing then: it goes only to learn what
     /// became of an earlier try, whose id the deletion behind it names.
     fn taken_back(&self, channel: Id) -> bool {
-        let front = self.outbox.queues.get(&channel).and_then(|q| q.front());
+        let front = self.outbox.front(channel);
         matches!(front, Some(Outgoing::Text(t)) if self.says_nothing(channel, t))
     }
 
@@ -774,11 +761,7 @@ impl Engine {
         }
         self.keep_queued(channel, text.saved());
         self.messages.channels.entry(channel).or_default();
-        self.outbox
-            .queues
-            .entry(channel)
-            .or_default()
-            .push_back(Outgoing::Text(text));
+        self.outbox.push(channel, Outgoing::Text(text));
         if self.waits_for_owner(channel) {
             // The person is asked, now that something waits.
             self.out.tell(Event::CommunityChanged);
@@ -1052,11 +1035,7 @@ impl Engine {
             let Some(content) = self.tells_next(channel) else {
                 return false;
             };
-            self.outbox
-                .queues
-                .entry(channel)
-                .or_default()
-                .push_front(Outgoing::Control(content));
+            self.outbox.push_front(channel, Outgoing::Control(content));
             true
         })
     }
@@ -1096,9 +1075,9 @@ impl Engine {
         }
         for channel in self.slot_channels(slot) {
             self.pass_waiting(channel);
-            let outbox = self.outbox.queues.get(&channel);
-            let tells = outbox
-                .and_then(VecDeque::front)
+            let tells = self
+                .outbox
+                .front(channel)
                 .is_some_and(told_keys::is_telling);
             // One that didn't go is made anew.
             if tells
@@ -1113,9 +1092,7 @@ impl Engine {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
                 && self
                     .outbox
-                    .queues
-                    .get(c)
-                    .and_then(|q| q.front())
+                    .front(*c)
                     .is_some_and(|next| !self.waits(*c, next))
         });
         if self.groups.slots.get(&slot).is_some_and(|s| s.again) {
@@ -1134,7 +1111,7 @@ impl Engine {
             .is_some_and(|ch| ch.asking_deletions);
         if asking
             && matches!(
-                self.outbox.queues.get(&channel).and_then(|q| q.front()),
+                self.outbox.front(channel),
                 Some(Outgoing::Text(t)) if t.edits().is_some()
             )
         {
@@ -1152,7 +1129,7 @@ impl Engine {
             return Ok(());
         }
         let taken_back = self.taken_back(channel);
-        let refused = match self.outbox.queues.get(&channel).and_then(|q| q.front()) {
+        let refused = match self.outbox.front(channel) {
             Some(Outgoing::Text(text))
                 if taken_back && (!text.tried || text.content.kind.is_none()) =>
             {
@@ -1185,12 +1162,7 @@ impl Engine {
             _ => None,
         };
         if let Some(why) = refused {
-            if let Some(Outgoing::Text(text)) = self
-                .outbox
-                .queues
-                .get_mut(&channel)
-                .and_then(|q| q.pop_front())
-            {
+            if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                 self.give_up_text(channel, &text, why);
             }
             return self.send_next(slot);
@@ -1199,7 +1171,7 @@ impl Engine {
         // tokens goes once they come. A relayed webhook post goes signed in:
         // the server checks who may relay it. So does one with a file that
         // was uploaded signed in, whose uploader the server knows.
-        let plain = match self.outbox.queues.get(&channel).and_then(|q| q.front()) {
+        let plain = match self.outbox.front(channel) {
             Some(Outgoing::Text(t)) if t.relay.is_none() && !t.signed => {
                 let files = t.files().len();
                 let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
@@ -1209,7 +1181,7 @@ impl Engine {
             _ => None,
         };
         let mut mention = None;
-        let deletion = match self.outbox.queues.get(&channel).and_then(|q| q.front()) {
+        let deletion = match self.outbox.front(channel) {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
                 Some((Pay::Signed, Signing::IfNeeded))
@@ -1221,8 +1193,7 @@ impl Engine {
             None
         } else if let Some((mut pay, signing)) = deletion {
             let plan = self.deletion_plan(channel, &mut pay, signing);
-            let outbox = self.outbox.queues.get_mut(&channel).expect("as above");
-            if let Some(Outgoing::Text(t)) = outbox.front_mut() {
+            if let Some(t) = self.outbox.front_text_mut(channel) {
                 t.pay = pay;
             }
             match plan {
@@ -1233,7 +1204,7 @@ impl Engine {
                     return Ok(());
                 }
                 DeletionPlan::Ask => {
-                    if let Some(Outgoing::Text(t)) = outbox.pop_front() {
+                    if let Some(Outgoing::Text(t)) = self.outbox.pop(channel) {
                         self.undeleted(channel, &t, TELLS_SERVER, true);
                         self.done_with(channel, &t);
                     }
@@ -1264,23 +1235,18 @@ impl Engine {
             .expect("checked above");
         let telling = self.names.telling_waits_in(slot);
         let carried_names_key = self.names_key_carried(slot, group.head());
-        if matches!(
-            self.outbox.queues.get(&channel).and_then(|q| q.front()),
-            Some(Outgoing::NamesKey)
-        ) && (telling.is_none() || carried_names_key != telling)
+        if matches!(self.outbox.front(channel), Some(Outgoing::NamesKey))
+            && (telling.is_none() || carried_names_key != telling)
         {
             // Told since by another message, or not to be told here yet.
-            let queue = self.outbox.queues.get_mut(&channel).expect("checked above");
-            queue.pop_front();
+            self.outbox.pop(channel);
             return self.send_next(slot);
         }
         let newest_names_key = carried_names_key.and_then(|id| self.names.names_keys().get(&id));
         let hiding = self.history.hiding();
         let own_profile = self.names.own_profile().clone();
-        let queue = self.outbox.queues.get_mut(&channel).expect("checked above");
-        let next = queue.front().expect("checked above");
         if hiding {
-            if let Some(Outgoing::Text(text)) = queue.pop_front() {
+            if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                 self.give_up_text(channel, &text, HIDING);
             }
             return self.send_next(slot);
@@ -1290,6 +1256,7 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
+        let next = self.outbox.front(channel).expect("checked above");
         let control = matches!(next, Outgoing::Control(_) | Outgoing::NamesKey);
         let pins = matches!(next, Outgoing::Pins(_));
         let quiet = taken_back || matches!(next, Outgoing::Text(text) if text.quiet);
@@ -1394,12 +1361,7 @@ impl Engine {
         let envelope = match sealed {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
-                match self
-                    .outbox
-                    .queues
-                    .get_mut(&channel)
-                    .and_then(|q| q.pop_front())
-                {
+                match self.outbox.pop(channel) {
                     Some(Outgoing::Text(text)) => {
                         self.give_up_text(channel, &text, "That message is too long to send.")
                     }
@@ -1415,12 +1377,7 @@ impl Engine {
         let payment = seal.and_then(|class| self.outbox.pay(channel, class, count));
         if deletion.is_some() && seal.is_some() && payment.is_none() {
             // Not one that deletes: it would tell who sent the messages.
-            if let Some(Outgoing::Text(t)) = self
-                .outbox
-                .queues
-                .get_mut(&channel)
-                .and_then(|q| q.front_mut())
-            {
+            if let Some(t) = self.outbox.front_text_mut(channel) {
                 t.pay = t.pay.next();
             }
             return self.send_next(slot);
@@ -1436,8 +1393,7 @@ impl Engine {
             .community
             .as_ref()
             .map_or(0, |c| c.head_sequence);
-        let queue = self.outbox.queues.entry(channel).or_default();
-        if let Some(Outgoing::Text(text)) = queue.front_mut() {
+        if let Some(text) = self.outbox.front_text_mut(channel) {
             repeat = std::mem::replace(&mut text.tried, true);
             if !repeat {
                 text.tried_at = head;

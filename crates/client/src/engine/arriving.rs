@@ -138,14 +138,15 @@ impl Engine {
         let kept = |id: &Id| {
             self.messages.channels.contains_key(id)
                 || self.groups.channels.contains_key(id)
-                || self.outbox.queues.contains_key(id)
+                || self.outbox.has_queue(*id)
         };
-        let unknown: BTreeSet<&Id> = self
+        let unknown: BTreeSet<Id> = self
             .messages
             .channels
             .keys()
             .chain(self.groups.channels.keys())
-            .chain(self.outbox.queues.keys())
+            .copied()
+            .chain(self.outbox.channels())
             .filter(|id| !known(id))
             .collect();
         kept(&channel) || known(&channel) || unknown.len() < MAX_UNKNOWN_CHANNELS

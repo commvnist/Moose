@@ -51,11 +51,7 @@ impl Engine {
             kind: Some(pb::content::Kind::Measurements(m)),
         };
         self.messages.channels.entry(channel).or_default();
-        self.outbox
-            .queues
-            .entry(channel)
-            .or_default()
-            .push_back(Outgoing::Control(content));
+        self.outbox.push(channel, Outgoing::Control(content));
         self.sync_channel(channel);
         self.pump();
     }

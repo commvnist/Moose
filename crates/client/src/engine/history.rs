@@ -62,8 +62,7 @@ impl Engine {
                     left = history.next_heard(&around, out);
                 }
                 Left::Ask { channel, content } => {
-                    let queue = self.outbox.queues.entry(channel).or_default();
-                    queue.push_back(Outgoing::Control(*content));
+                    self.outbox.push(channel, Outgoing::Control(*content));
                     return self.sync_channel(channel);
                 }
                 Left::Stop => return self.stop_sending(),
@@ -73,13 +72,7 @@ impl Engine {
 
     /// Has each channel with something queued send what may go now.
     fn sync_queued(&mut self) {
-        let queued: Vec<Id> = self
-            .outbox
-            .queues
-            .iter()
-            .filter(|(_, queue)| !queue.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
+        let queued: Vec<Id> = self.outbox.waiting_channels().collect();
         for channel in queued {
             self.sync_channel(channel);
         }

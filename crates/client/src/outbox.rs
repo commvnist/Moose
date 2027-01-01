@@ -27,6 +27,7 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::{Outgoing, Queued};
 
+mod queues;
 pub(crate) mod renewing;
 pub(crate) mod sealed;
 

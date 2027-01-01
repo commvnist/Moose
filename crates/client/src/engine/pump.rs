@@ -27,7 +27,7 @@ impl Engine {
                             .get(&channel)
                             .is_some_and(|ch| ch.asking_deletions)
                             && matches!(
-                                self.outbox.queues.get(&channel).and_then(|q| q.front()),
+                                self.outbox.front(channel),
                                 Some(Outgoing::Text(t)) if t.edits().is_some()
                             ))
                 })

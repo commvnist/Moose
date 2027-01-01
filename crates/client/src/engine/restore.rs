@@ -13,24 +13,24 @@ impl Engine {
             .groups
             .channels
             .keys()
-            .chain(self.outbox.queues.keys())
-            .chain(self.messages.channels.keys())
             .copied()
+            .chain(self.outbox.channels())
+            .chain(self.messages.channels.keys().copied())
             .collect();
         let groups = channel_ids
             .into_iter()
             .filter_map(|channel| {
                 let keys = self.groups.channels.get(&channel);
-                let queue = self.outbox.queues.get(&channel);
                 let waited = self.waited_ms(channel) / 1000;
                 let kept = keys.map_or(&[][..], |k| k.kept_keys.as_slice());
-                if queue.is_none_or(|q| q.is_empty()) && kept.is_empty() && waited == 0 {
+                if self.outbox.in_channel(channel).next().is_none()
+                    && kept.is_empty()
+                    && waited == 0
+                {
                     return None;
                 }
                 let (epoch_keys, more_keys) = saved_keys(kept);
-                let queued = queue
-                    .into_iter()
-                    .flatten()
+                let queued = (self.outbox.in_channel(channel))
                     .filter_map(|o| match o {
                         Outgoing::Text(text) => Some(text.saved()),
                         // A pin change still queued isn't kept across a

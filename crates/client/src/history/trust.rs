@@ -332,9 +332,7 @@ impl History {
         }
         let asking = around
             .outbox
-            .queues
-            .keys()
-            .copied()
+            .channels()
             .filter(|&channel| !changed && self.holds_own(around, channel));
         let asking = asking.collect();
         let now_ms = around.clock.now_ms;
@@ -422,7 +420,7 @@ impl History {
     /// Whether the text of `send_id` is one [`crate::Engine::awaits_server`]
     /// has wait, which the person may take back.
     pub(crate) fn may_take_back(&self, around: &Around<'_>, send_id: &[u8; 16]) -> bool {
-        around.outbox.queues.keys().any(|&channel| {
+        around.outbox.channels().any(|channel| {
             own_texts(around, channel)
                 .any(|t| t.send_id == *send_id && self.awaits(around, channel, t))
         })
@@ -590,11 +588,11 @@ impl History {
     /// Whether something waits in `channel` that the person wrote; a webhook's
     /// post this device passes on isn't theirs.
     fn holds_own(&self, around: &Around<'_>, channel: Id) -> bool {
-        let queued = around.outbox.queues.get(&channel).into_iter();
+        let mut queued = around.outbox.in_channel(channel);
         let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
         let opening = around.groups.opening(channel).is_some();
         let away = self.waits_for_owner(around, channel);
-        queued.flatten().any(|o| {
+        queued.any(|o| {
             own(o)
                 && crate::history::text_waits_for_person(
                     o,
@@ -716,8 +714,8 @@ impl History {
 
 /// The texts this device wrote in `channel`, queued there.
 fn own_texts<'a>(around: &Around<'a>, channel: Id) -> impl Iterator<Item = &'a Queued> + use<'a> {
-    let queued = around.outbox.queues.get(&channel).into_iter();
-    queued.flatten().filter_map(|o| match o {
+    let queued = around.outbox.in_channel(channel);
+    queued.filter_map(|o| match o {
         Outgoing::Text(t) if t.relay.is_none() && t.deletes.is_empty() => Some(t),
         _ => None,
     })
