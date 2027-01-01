@@ -41,20 +41,20 @@ pub(crate) mod told_keys;
 
 /// What groups may see of the engine. Made anew each time it is lent: nothing
 /// in it changes while a method of the groups runs, as that calls nobody.
-#[expect(dead_code, reason = "read as the methods are turned around")]
 pub(crate) struct Around<'a> {
     pub(crate) keys: &'a Keys,
     pub(crate) device: &'a Device,
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
     pub(crate) clock: Clock,
+    #[allow(dead_code)]
     pub(crate) online: Online<'a>,
     /// This device's log isn't the one the server keeps.
     pub(crate) log_differs: bool,
 }
 
 /// What presence knows of who is online, as groups may see it.
-#[expect(dead_code, reason = "read as the methods are turned around")]
+#[allow(dead_code)]
 pub(crate) struct Online<'a> {
     pub(crate) who: &'a BTreeSet<PublicKey>,
     /// This connection has heard who is online.
@@ -588,10 +588,6 @@ impl Engine {
         self.with_groups(|groups, host| groups.stands_in_another(host, slot, channel));
     }
 
-    pub(crate) fn now_in(&self, channel: Id) -> apart::Now {
-        self.groups.now_in(&GroupsView::new(self), channel)
-    }
-
     pub(crate) fn stepped(&mut self, slot: Id) {
         self.with_groups(|groups, host| groups.stepped(host, slot));
     }
@@ -690,42 +686,6 @@ impl Engine {
 
     pub(crate) fn missing_keys_tick(&mut self) {
         self.with_groups(|groups, host| groups.missing_keys_tick(host));
-    }
-
-    pub(crate) fn told_keys_wakeup(&self) -> Option<u64> {
-        self.groups.told_keys_wakeup(&GroupsView::new(self))
-    }
-
-    pub(crate) fn told_keys_tick(&mut self) {
-        self.with_groups(|groups, host| groups.told_keys_tick(host));
-    }
-
-    pub(crate) fn tells_next(&mut self, channel: Id) -> Option<pb::Content> {
-        self.with_groups(|groups, host| groups.tells_next(host, channel))
-    }
-
-    pub(crate) fn said(&mut self, channel: Id, content: &pb::Content, (id, at): (u64, u64)) {
-        self.with_groups(|groups, host| groups.said(host, channel, content, (id, at)));
-    }
-
-    pub(crate) fn unsaid(&mut self, channel: Id, content: &pb::Content, behind: bool) {
-        self.with_groups(|groups, host| groups.unsaid(host, channel, content, behind));
-    }
-
-    pub(crate) fn keys_said(
-        &mut self,
-        channel: Id,
-        (id, at): (u64, u64),
-        (device, by, epoch): (PublicKey, PublicKey, u64),
-        kind: &pb::content::Kind,
-    ) {
-        self.with_groups(|groups, host| {
-            groups.keys_said(host, channel, (id, at), (device, by, epoch), kind);
-        });
-    }
-
-    pub(crate) fn open_with_told(&mut self, channel: Id) {
-        self.with_groups(|groups, host| groups.open_with_told(host, channel));
     }
 
     pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {

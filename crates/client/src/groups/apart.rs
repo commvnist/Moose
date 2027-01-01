@@ -12,9 +12,9 @@ use moose_proto::Message as _;
 use crate::random_below;
 use crate::{BTreeMap, BTreeSet, Id, PublicKey, pb};
 
-use super::Groups;
 use super::host::{GroupsHost, GroupsView};
 use super::told_keys::{ASKED_IN_A_MESSAGE, HOUR, TOGETHER};
+use super::{Around, Groups};
 
 /// Of how many keys of one step it is kept where this device had them from, also
 /// if its group doesn't hold them: twice as many as a group holds.
@@ -585,17 +585,21 @@ impl Groups {
             let ch = channels.entry(channel).or_default();
             (ch.groups.stays).stepped(id_of(&key), head, s.alone_with.is_some(), &held);
         }
-        self.open_with_told(host, channel);
+        let ids = host.turned(self, |groups, around, _| {
+            groups.open_with_told(around, channel)
+        });
+        host.load_told(self, channel, ids);
     }
 
-    pub(super) fn now_in(&self, view: &GroupsView<'_>, channel: Id) -> Now {
-        let slot = view
+    pub(crate) fn now_in(&self, around: &Around<'_>, channel: Id) -> Now {
+        let slot = around
+            .seen
             .slot_of(channel)
-            .and_then(|slot| view.slots().get(&slot));
+            .and_then(|slot| self.slots.get(&slot));
         let group = slot.and_then(|s| s.group.as_ref());
         Now {
-            clock: view.server_clock().at(view.now()),
-            ms: view.now_ms(),
+            clock: around.session.server_clock().at(around.clock.now),
+            ms: around.clock.now_ms,
             among: group.map_or(0, |g| g.members().len()),
         }
     }

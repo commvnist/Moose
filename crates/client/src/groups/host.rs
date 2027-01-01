@@ -4,8 +4,9 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Device;
 
-use super::Groups;
+use super::{Around, Groups};
 use crate::divergence::taken_over::Unsettled;
+use crate::out::Out;
 use crate::{
     ChannelKeys, ClientError, Engine, Event, Id, Keep, Keys, Outgoing, Pending, Readers, Request,
     ServerClock, Signed, Slot,
@@ -60,6 +61,22 @@ impl<'a> GroupsHost<'a> {
         std::mem::swap(&mut self.0.groups.told, &mut state.told);
         std::mem::swap(&mut self.0.groups.answered, &mut state.answered);
         result
+    }
+
+    /// Runs a method that no longer takes the host.
+    pub(super) fn turned<T>(
+        &mut self,
+        state: &mut Groups,
+        f: impl FnOnce(&mut Groups, &Around<'_>, &mut Out) -> T,
+    ) -> T {
+        self.with_state(state, |engine| {
+            let (groups, around, out) = engine.groups_parts();
+            f(groups, &around, out)
+        })
+    }
+
+    pub(super) fn load_told(&mut self, state: &mut Groups, channel: Id, ids: Vec<u64>) {
+        self.with_state(state, |engine| engine.load_told(channel, ids));
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -120,10 +137,6 @@ impl<'a> GroupsHost<'a> {
         &mut self,
     ) -> (&mut BTreeMap<Id, ChannelKeys>, &BTreeMap<Id, Slot>) {
         (&mut self.0.groups.channels, &self.0.groups.slots)
-    }
-
-    pub(super) fn unsettled_mut(&mut self) -> &mut Unsettled {
-        self.0.unsettled_mut()
     }
 
     pub(super) fn is_reading(&self) -> bool {
@@ -255,10 +268,6 @@ impl<'a> GroupsHost<'a> {
     pub(super) fn load_messages(&mut self, channel: Id, ids: Vec<u64>) {
         self.0.load_messages(channel, ids);
     }
-
-    pub(super) fn ask_deletions(&mut self, channel: Id) {
-        self.0.ask_deletions(channel);
-    }
 }
 
 /// Engine's inputs for the groups methods that only read it: an engine method
@@ -288,10 +297,6 @@ impl<'a> GroupsView<'a> {
 
     pub(super) fn now_ms(&self) -> u64 {
         self.0.out.clock.now_ms
-    }
-
-    pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in()
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -362,20 +367,12 @@ impl<'a> GroupsView<'a> {
         self.0.slot_readers_at(slot, sequence)
     }
 
-    pub(super) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
-        self.0.readers_at(channel, sequence)
-    }
-
     pub(super) fn reads_history(&self, channel: Id) -> bool {
         self.0.reads_history(channel)
     }
 
     pub(super) fn current_readers(&self, channel: Id) -> Option<Readers> {
         self.0.current_readers(channel)
-    }
-
-    pub(super) fn slot_newest(&self, slot: Id) -> u64 {
-        self.0.slot_newest(slot)
     }
 
     pub(super) fn log_differs(&self) -> bool {

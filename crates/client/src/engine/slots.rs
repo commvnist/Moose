@@ -31,6 +31,7 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
         self.seen().readers_at(channel, sequence)
     }
