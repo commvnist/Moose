@@ -1,9 +1,7 @@
+use super::sealed::Pay;
+use crate::{Engine, Event, Id, Outgoing, Pending, Request, Signed};
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
-use moose_proto::v1::{self as pb, community_entry::Change};
-
-use super::sealed::Pay;
-use crate::{Engine, Event, Id, Outgoing, Pending, Request, Signed, only_renews};
 
 /// Engine's synchronous inputs and effects for the outbox state: sealed
 /// sending, token renewal, and the slow-mode records.
@@ -33,14 +31,6 @@ impl<'a> OutboxHost<'a> {
 
     pub(crate) fn community(&self) -> Option<&Community> {
         self.0.replay.community.as_ref()
-    }
-
-    pub(crate) fn log_head(&self) -> u64 {
-        self.0.log_head()
-    }
-
-    pub(crate) fn server_now(&self) -> u64 {
-        self.0.session.server_clock().at(self.0.out.clock.now)
     }
 
     pub(crate) fn waits_until(&self, at: u64) -> u64 {
@@ -112,18 +102,6 @@ impl<'a> OutboxHost<'a> {
         self.0.sync_slot(slot);
     }
 
-    pub(crate) fn queue_renewal_change(&mut self) {
-        self.0
-            .changes_mut()
-            .push_back(Change::SetCommunity(pb::SetCommunity::default()).into());
-    }
-
-    pub(crate) fn drop_renewal_changes(&mut self) {
-        self.0
-            .changes_mut()
-            .retain(|asked| !only_renews(&asked.change));
-    }
-
     /// Lets `f` change the payment of the text at the front of `channel`'s
     /// queue, if it is one.
     pub(crate) fn front_text_pay(&mut self, channel: Id, f: impl FnOnce(&mut Pay) -> bool) -> bool {
@@ -185,28 +163,8 @@ impl<'a> OutboxView<'a> {
         self.0.log()
     }
 
-    pub(crate) fn log_head(&self) -> u64 {
-        self.0.log_head()
-    }
-
     pub(crate) fn is_reading(&self) -> bool {
         self.0.is_reading()
-    }
-
-    pub(crate) fn log_differs(&self) -> bool {
-        self.0.log_differs()
-    }
-
-    pub(crate) fn appears_offline(&self) -> Option<bool> {
-        self.0.appears_offline()
-    }
-
-    pub(crate) fn submitting(&self) -> bool {
-        self.0.submitting()
-    }
-
-    pub(crate) fn changes_empty(&self) -> bool {
-        self.0.changes().is_empty()
     }
 
     pub(crate) fn server_clock_at(&self, now: u64) -> u64 {

@@ -3,12 +3,67 @@
 
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
-use crate::outbox::Outbox;
+use crate::history::Replay;
+use crate::layout::{Layout, Seen};
+use crate::out::{Clock, Out};
 use crate::outbox::host::{OutboxHost, OutboxView};
+use crate::outbox::renewing::Renewal;
 use crate::outbox::sealed::{Signing, Upload};
+use crate::outbox::{Around, Outbox};
+use crate::session::Session;
 use crate::*;
 
+/// What the outbox may see, of the parts of the engine that are lent to it.
+fn around<'a>(
+    keys: &'a Keys,
+    session: &'a Session,
+    layout: &'a Layout,
+    replay: &'a Replay,
+    device: PublicKey,
+    clock: Clock,
+) -> Around<'a> {
+    Around {
+        session,
+        seen: Seen {
+            layout,
+            replay,
+            me: keys.identity.public(),
+            device,
+            now: clock.now,
+        },
+        clock,
+    }
+}
+
 impl Engine {
+    /// What the outbox is read by.
+    fn outbox_around(&self) -> Around<'_> {
+        around(
+            &self.keys,
+            &self.session,
+            &self.layout,
+            &self.replay,
+            self.device.device_key(),
+            self.out.clock,
+        )
+    }
+
+    /// The outbox, to be changed, with what it may see and where what it asks
+    /// and tells goes.
+    fn outbox_parts(&mut self) -> (&mut Outbox, Around<'_>, &mut Out) {
+        // As [`Engine::outbox_around`], field by field, which leaves the
+        // outbox and the way out free.
+        let around = around(
+            &self.keys,
+            &self.session,
+            &self.layout,
+            &self.replay,
+            self.device.device_key(),
+            self.out.clock,
+        );
+        (&mut self.outbox, around, &mut self.out)
+    }
+
     // Outbox callbacks can enqueue requests and events. OutboxHost swaps no
     // state back and never enters Outbox, so a callback cannot re-enter it;
     // still never call this while Outbox is already borrowed.
@@ -249,30 +304,37 @@ impl Engine {
 
     /// The server asks for one.
     pub(crate) fn asked_to_renew_rights(&mut self) {
-        self.with_outbox(|outbox, host| outbox.asked_to_renew_rights(&host.view()));
+        let (differs, offline) = (self.log_differs(), self.appears_offline());
+        let (outbox, around, _) = self.outbox_parts();
+        outbox.asked_to_renew_rights(&around, differs, offline);
     }
 
     /// Whether one this app is about to write is still needed: nothing has
     /// ended tokens since it was asked.
     pub(crate) fn renewal_is_due(&self) -> bool {
-        self.outbox.renewal_is_due(&OutboxView::new(self))
+        let (differs, offline) = (self.log_differs(), self.appears_offline());
+        self.outbox
+            .renewal_is_due(&self.outbox_around(), differs, offline)
     }
 
     pub(crate) fn renewing_wakeup(&self) -> Option<u64> {
-        self.outbox.renewing_wakeup(&OutboxView::new(self))
+        self.outbox
+            .renewing_wakeup(&self.outbox_around(), &self.out)
     }
 
     pub(crate) fn renewing_tick(&mut self) {
-        let queued = self.with_outbox(|outbox, host| outbox.renewing_tick(host));
-        if queued {
-            self.submit_next();
+        let (differs, offline) = (self.log_differs(), self.appears_offline());
+        let (outbox, around, out) = self.outbox_parts();
+        match outbox.renewing_tick(&around, out, differs, offline) {
+            Renewal::Nothing => {}
+            Renewal::Submit => self.submit_next(),
         }
     }
 
     /// One not sent, or whose answer was lost, isn't kept for the next
     /// connection: the server asks again there if none landed.
     pub(crate) fn renewing_disconnected(&mut self) {
-        self.with_outbox(|outbox, host| outbox.renewing_disconnected(host));
+        self.outbox.renewing_disconnected(&mut self.out);
     }
 
     /// The entry was taken, or refused: the server asks again if it must.
@@ -283,8 +345,7 @@ impl Engine {
     /// Why this member may not send a text in `channel` now under its slow
     /// mode, if they may not.
     pub(crate) fn slowmode_refusal(&self, channel: Id) -> Option<String> {
-        self.outbox
-            .slowmode_refusal(&OutboxView::new(self), channel)
+        self.outbox.slowmode_refusal(&self.outbox_around(), channel)
     }
 
     /// Seconds this member must still wait to send text in `channel`
@@ -293,32 +354,34 @@ impl Engine {
     /// asked of it.
     pub fn slowmode_wait(&self, channel: Id, now: u64) -> u64 {
         self.outbox
-            .slowmode_wait(&OutboxView::new(self), channel, now)
+            .slowmode_wait(&self.outbox_around(), channel, now)
     }
 
     /// Notes that slow mode lets this member write in `channel` in `wait`
     /// seconds, as the server just said: another of their devices may have
     /// written there, or this one's clock be wrong.
     pub(crate) fn held_by_slow_mode(&mut self, channel: Id, wait: u64) {
-        self.with_outbox(|outbox, host| outbox.held_by_slow_mode(host, channel, wait));
+        let (outbox, around, _) = self.outbox_parts();
+        outbox.held_by_slow_mode(&around, channel, wait);
     }
 
     /// Seconds until the wait verification level stops holding this
     /// member back; 0 when it doesn't hold them back.
     pub fn verification_wait(&self) -> u64 {
-        self.outbox.verification_wait(&OutboxView::new(self))
+        self.outbox.verification_wait(&self.outbox_around())
     }
 
     /// When (Unix ms) the wait level stops holding this member back, so
     /// the view is shown again then; None when it doesn't hold them back.
     pub(crate) fn verification_wakeup(&self) -> Option<u64> {
-        self.outbox.verification_wakeup(&OutboxView::new(self))
+        self.outbox.verification_wakeup(&self.outbox_around())
     }
 
     /// Notes a text of this identity's stored at `server_time`. One noted for
     /// later than now, before a clock was set back, gives way to any other.
     pub(crate) fn sent_at(&mut self, channel: Id, server_time: u64) {
-        self.with_outbox(|outbox, host| outbox.sent_at(host, channel, server_time));
+        let (outbox, around, _) = self.outbox_parts();
+        outbox.sent_at(&around, channel, server_time);
     }
 
     /// When this identity's last text in `channel` was stored, for tests.
