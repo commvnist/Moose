@@ -11194,7 +11194,8 @@ const dropMended = (signIn?: string) => askApp(signIn ? `mendGone ${signIn}` : "
 //    file has what is decided alone.
 // 4. A leaving that is refused, or that the person denies, is taken back in the
 //    account's own database (`Store.stays`): then no note up to that one counts,
-//    also one that can't be deleted, or not even read, just now.
+//    also one that can't be deleted or read just now. A full disk takes no such
+//    word, so one that may be refused isn't noted on it.
 // 5. What can't be read is not known: never taken for no account, or no note.
 //    What the page notes of an account in its cookie and `localStorage` besides
 //    has the first page say something where none is found, and decides nothing.
@@ -11591,10 +11592,9 @@ async function signOutHere(anyway: boolean) {
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;
   let ordered: Ordered | null = null;
-  // Before the home is asked, which may take long: they are to be signed out
-  // though the app ends meanwhile.
-  // The person's "anyway" decides it.
-  const noted = store && noteLeaves(store.leaves(), anyway ? "left" : "leaving");
+  // Noted before the home is asked, which may take long, unless the disk is too full to take it back. "anyway" decides it.
+  const full = !anyway && store && (await within(store.noRoomToStay(), NUMBER_MS));
+  const noted = store && !full ? noteLeaves(store.leaves(), anyway ? "left" : "leaving") : null;
   await noted?.noted;
   if (anyway) askedEnough();
   try {

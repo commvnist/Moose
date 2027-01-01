@@ -30,8 +30,11 @@ const REPORTS_PER_HOUR: f64 = 10.0;
 const MAX_LISTED: i64 = 200;
 /// The most closed reports one listing holds.
 const MAX_LISTED_CLOSED: i64 = 50;
+/// The most bytes of sealed copies one listing carries; with the envelopes it
+/// fits in a frame with room to spare.
+const MAX_LISTED_COPIES: i64 = 10 << 20;
 /// The most envelope bytes of sealed messages one listing carries.
-const MAX_LISTED_ENVELOPES: usize = 4 << 20;
+const MAX_LISTED_ENVELOPES: i64 = 4 << 20;
 /// Days a report is kept after it was filed, closed or not.
 const KEPT_DAYS: i64 = 30;
 
@@ -280,19 +283,31 @@ impl Reports {
             return Ok(pb::Reports::default());
         }
         let own = community.devices_ever(&session.identity).await;
+        // A listing fits in a frame: it ends where the copies pass their
+        // cap, and the rest come as these are closed. A sealed message's
+        // envelope rides along; past its cap a report is still listed,
+        // without it: its moderators see it, unconfirmed.
         let rows = sqlx::query(
-            "SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device, m.epoch,
-                    CASE WHEN m.sender_device = '' THEN m.envelope END, r.closed_at, r.closed_by
-             FROM (SELECT *, row_number() OVER (PARTITION BY closed_at IS NULL ORDER BY id DESC) AS n
-                   FROM reports r
-                   WHERE space = $1 AND channel = ANY($3) AND ($6 OR closed_at IS NULL)
-                     AND EXISTS (SELECT 1 FROM report_copies c
-                                 WHERE c.space = r.space AND c.report = r.id AND c.device = $2)) r
-             JOIN report_copies c ON c.space = r.space AND c.report = r.id AND c.device = $2
-             JOIN messages m ON m.space = r.space AND m.id = r.message
-             WHERE r.n <= CASE WHEN r.closed_at IS NULL THEN $4 ELSE $5 END
-               AND NOT (m.sender_device = ANY($7))
-             ORDER BY r.closed_at IS NOT NULL, r.id DESC",
+            "SELECT id, channel, message, created_at, sealed, sender_device, epoch,
+                    CASE WHEN envelopes <= $9 THEN envelope END, closed_at, closed_by
+             FROM (SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device,
+                          m.epoch, CASE WHEN m.sender_device = '' THEN m.envelope END AS envelope,
+                          r.closed_at, r.closed_by,
+                          sum(octet_length(c.sealed)) OVER listing AS copies,
+                          sum(CASE WHEN m.sender_device = '' THEN octet_length(m.envelope) END)
+                              OVER listing AS envelopes
+                   FROM (SELECT *, row_number() OVER (PARTITION BY closed_at IS NULL ORDER BY id DESC) AS n
+                         FROM reports r
+                         WHERE space = $1 AND channel = ANY($3) AND ($6 OR closed_at IS NULL)
+                           AND EXISTS (SELECT 1 FROM report_copies c
+                                       WHERE c.space = r.space AND c.report = r.id AND c.device = $2)) r
+                   JOIN report_copies c ON c.space = r.space AND c.report = r.id AND c.device = $2
+                   JOIN messages m ON m.space = r.space AND m.id = r.message
+                   WHERE r.n <= CASE WHEN r.closed_at IS NULL THEN $4 ELSE $5 END
+                     AND NOT (m.sender_device = ANY($7))
+                   WINDOW listing AS (ORDER BY r.closed_at IS NOT NULL, r.id DESC)) l
+             WHERE copies <= $8
+             ORDER BY closed_at IS NOT NULL, id DESC",
         )
         .bind(i(community.space()))
         .bind(session.device.as_bytes().as_slice())
@@ -301,34 +316,24 @@ impl Reports {
         .bind(MAX_LISTED_CLOSED)
         .bind(g.closed)
         .bind(&own)
+        .bind(MAX_LISTED_COPIES)
+        .bind(MAX_LISTED_ENVELOPES)
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        // A sealed message's envelope rides along, up to a cap that keeps
-        // the answer within a frame.
-        let mut envelopes = 0;
         let reports = rows
             .iter()
-            .map(|r| {
-                let mut envelope: Option<Vec<u8>> = r.get(7);
-                // Past the cap a report is still listed, without the
-                // envelope: its moderators see it, unconfirmed.
-                envelopes += envelope.as_ref().map_or(0, Vec::len);
-                if envelopes > MAX_LISTED_ENVELOPES {
-                    envelope = None;
-                }
-                pb::Report {
-                    id: u(r.get(0)),
-                    channel: u(r.get(1)),
-                    message: u(r.get(2)),
-                    created_at: u(r.get(3)),
-                    sealed: r.get(4),
-                    sender_device: r.get(5),
-                    epoch: u(r.get(6)),
-                    envelope: envelope.unwrap_or_default(),
-                    closed_at: r.get::<Option<i64>, _>(8).map_or(0, u),
-                    closed_by: r.get::<Option<Vec<u8>>, _>(9).unwrap_or_default(),
-                }
+            .map(|r| pb::Report {
+                id: u(r.get(0)),
+                channel: u(r.get(1)),
+                message: u(r.get(2)),
+                created_at: u(r.get(3)),
+                sealed: r.get(4),
+                sender_device: r.get(5),
+                epoch: u(r.get(6)),
+                envelope: r.get::<Option<Vec<u8>>, _>(7).unwrap_or_default(),
+                closed_at: r.get::<Option<i64>, _>(8).map_or(0, u),
+                closed_by: r.get::<Option<Vec<u8>>, _>(9).unwrap_or_default(),
             })
             .collect();
         Ok(pb::Reports { reports })

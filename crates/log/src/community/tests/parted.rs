@@ -392,6 +392,57 @@ fn doing_it_again_takes_no_more_than_was_taken() {
     assert_eq!(b.lacks(&here, &there), []);
 }
 
+/// An invite used up here and open there is a way in again only once nobody
+/// who came by one since is missing there: they may need it to get back.
+#[test]
+fn a_used_up_invite_is_a_way_in_once_nobody_needs_it() {
+    let mut b = Base::new();
+    b.log.by(&b.owner, invite(b"once", 0, 1));
+    b.log.by(&b.owner, invite(b"twice", 0, 2));
+    let hash = invite_code_hash(b"once");
+    let came = Person::new();
+    let mut here = b.log.clone();
+    here.by(&came, join(&came, b"once"));
+    // By another way, so that the one is still open there.
+    let mut both = b.log.clone();
+    both.admit(&b.owner, &came);
+    let mut kicked = here.clone();
+    kicked.by(&b.owner, kick(&came));
+    let mut uses_left = b.log.clone();
+    uses_left.by(&came, join(&came, b"twice"));
+    let there = b.log.clone();
+    for (name, here, there, named) in [
+        ("missing there", &here, &there, false),
+        ("in both", &here, &both, true),
+        ("removed since", &kicked, &there, true),
+        ("uses left", &uses_left, &there, false),
+    ] {
+        let lacks = b.lacks(here, there);
+        let what: Vec<_> = lacks.iter().map(|lack| lack.what.clone()).collect();
+        let expected = if named {
+            vec![Lacked::Invite(hash)]
+        } else {
+            vec![]
+        };
+        assert_eq!(what, expected, "{name}");
+        if named {
+            let again = PbChange::RevokeInvite(pb::RevokeInvite {
+                code_hash: hash.to_vec(),
+            });
+            assert_eq!(lacks[0].again, Some(again), "{name}");
+        }
+        // The same of a server's record that went on.
+        let since = after_fork(here, &b.log);
+        let mut onward = Onward::new(b.log.state.clone(), here.state.clone(), &since);
+        for signed in after_fork(there, &b.log) {
+            onward.take(&signed).unwrap();
+        }
+        let stands = onward.stands(&[], here.time.max(there.time));
+        let open = |stands: &Stands| stands.what == Undue::Invite(hash);
+        assert_eq!(stands.iter().any(open), named, "{name}");
+    }
+}
+
 /// Somebody this record never knew is nobody's removal, nor is one who was
 /// out where the two part and was let in there since, unless they were banned
 /// here meanwhile.

@@ -13,7 +13,8 @@
 //!   since. So a side carried in part takes no more than its end does once the
 //!   rest is here. Nothing else is given: a side widens nobody's access, and one
 //!   made up gives back nothing that another took. Whom two sides removed is
-//!   back once both let them in.
+//!   back once both let them in. Whom this log itself bans since, nothing there
+//!   unbans.
 //! - All of it is about people, not keys: each is who any key they had on
 //!   either side names, whoever acts and whoever it is done to, and a ban is
 //!   one of every key. Who is here by several keys is taken by each,
@@ -887,6 +888,16 @@ impl Community {
         let lost = self.take_kept(taken);
         self.carried = Some(carried);
         lost
+    }
+
+    /// This log itself bans whoever has `who`: nothing a lost side does lifts
+    /// that, by any key known for them.
+    pub(super) fn banned_anew(&mut self, who: &PublicKey) {
+        let keys = self.keys_known(who);
+        if let Some(carried) = &mut self.carried {
+            let bans = &mut Arc::make_mut(carried).taken.bans;
+            bans.retain(|banned, _| !keys.contains(banned));
+        }
     }
 
     /// The same for what entries passed over would take.

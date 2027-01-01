@@ -38,6 +38,23 @@ doesn't exist.
 - **A copy kept by a server of several processes is up to date at all of them
   at once.** For up to five seconds after a change, some could show it as it
   was before and refuse to take over for a server that fails.
+- **A ban made after a takeover now stays.** Where somebody banned during the
+  takeover was banned again since, an unban from the other side, brought over
+  later, lifted the new ban too.
+- **After a restore, an invite that was used up is named among what is
+  missing,** once everybody who came by one since is back. Where the server
+  still had it open, it let somebody new in, and nothing said so.
+- **A server that takes over now gives way only to the server the
+  conversation's own record names,** not to whatever another server answers.
+- **A removed member's takeover no longer stands where the other side had
+  removed them,** when two servers take over at once: a server taking over now
+  tells the others what it did since.
+- **A long list of reports no longer fails to load.** With many reports of long
+  messages it was too large to send. The newest open ones are now listed, and
+  older ones follow as those are closed.
+- **Signing out with a full disk no longer removes your account from the
+  device at the next start** when your home server refused the sign-out and the
+  app closed.
 
 ## [0.18.0] - 2026-12-28
 

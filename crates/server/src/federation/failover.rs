@@ -1061,10 +1061,12 @@ async fn settle_told(
             "A refused failover is told of by its own move.",
         ));
     }
+    // The failover's own side, with what its server did since.
+    let since = told.entries.iter().cloned();
     let side = told.superseded.clone().unwrap_or_else(|| pb::Superseded {
         domain: peer.to_string(),
         space: told.space,
-        entries: vec![entry.clone()],
+        entries: std::iter::once(entry.clone()).chain(since).collect(),
         messages_after: told.messages_through,
         refused: None,
     });
@@ -2113,6 +2115,11 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         return Ok(true);
     }
     let from = Host::parse(&from_domain).map_err(|e| e.to_string())?;
+    // Whoever is told judges the failover by what was done here since too.
+    let since = match !by_hand && superseded.is_none() {
+        true => entries_after(&service, sequence).await?,
+        false => Vec::new(),
+    };
     let notice = pb::PeerFailover {
         from_domain: from_domain.clone(),
         from_space: from_space as u64,
@@ -2120,6 +2127,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         entry: Some(entry.clone()),
         messages_through: through,
         superseded: superseded.clone(),
+        entries: since,
     };
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
@@ -2181,11 +2189,42 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     }
     if answer.lost && superseded.is_none() {
         let retell = named_servers(app, &state, &from);
-        give_way(app, &service, answer, through, &retell)
+        let before = community::Hub {
+            domain: from,
+            space: from_space as u64,
+        };
+        give_way(app, &service, answer, before, through, &retell)
             .await
             .map_err(|e| format!("{e:?}"))?;
     }
     Ok(true)
+}
+
+/// The most bytes of entries after a failover that its notice carries.
+const NOTICE_BYTES: usize = 1 << 20;
+
+/// The entries of the copy `service` after entry `sequence`, in order, as many
+/// as a notice takes: a first part of them replays, and only says less.
+async fn entries_after(service: &CommunityService, sequence: u64) -> Result<Vec<Signed>, String> {
+    let (mut all, mut left) = (Vec::new(), NOTICE_BYTES);
+    loop {
+        let next = sequence + 1 + all.len() as u64;
+        let (page, _) = service
+            .stored_entries(next, crate::moves::REPLAY_PAGE)
+            .await
+            .map_err(|e| e.to_string())?;
+        let last = (page.len() as i64) < crate::moves::REPLAY_PAGE;
+        for entry in page {
+            let Some(rest) = left.checked_sub(entry.encoded_len()) else {
+                return Ok(all);
+            };
+            left = rest;
+            all.push(entry);
+        }
+        if last {
+            return Ok(all);
+        }
+    }
 }
 
 /// The old hub's refusal of the failover that landed a conversation here.
@@ -2246,12 +2285,33 @@ async fn give_way_to_refusal(
     Ok(())
 }
 
+/// The hub that `side`, entries that follow on from `at_fork`, leaves the
+/// conversation on: the one they move it to, else the one it had there, which
+/// is `before` where the log names none.
+fn hub_after(
+    at_fork: &Community,
+    side: &[Signed],
+    before: community::Hub,
+) -> Option<community::Hub> {
+    let mut next = at_fork.clone();
+    for entry in side {
+        next.apply(entry).ok()?;
+    }
+    match next.hub_moved_at != at_fork.hub_moved_at {
+        true => next.hub,
+        false => Some(at_fork.hub.clone().unwrap_or(before)),
+    }
+}
+
 /// Gives way to the side another server answered wins against the
-/// failover here, once the same rule picks it here.
+/// failover here, once the same rule picks it here. The hub followed then is
+/// the one that side's entries leave the conversation on, `before` being the
+/// one it had before the failover here, whatever the answer names.
 async fn give_way(
     app: &App,
     service: &CommunityService,
     answer: pb::PeerFailoverAnswer,
+    before: community::Hub,
     messages_after: u64,
     retell: &[Host],
 ) -> Result<(), Failure> {
@@ -2262,27 +2322,28 @@ async fn give_way(
         return Ok(());
     };
     let theirs = &answer.entries;
-    if community::winning_side(&split.at_fork, &split.ours, theirs) != Some(Side::Theirs)
-        || Host::parse(&answer.domain).is_err()
-        || !wins_against_held(service, &split.at_fork, theirs)
-    {
+    let hub = hub_after(&split.at_fork, theirs, before).filter(|hub| {
+        hub.domain != app.config.domain
+            && community::winning_side(&split.at_fork, &split.ours, theirs) == Some(Side::Theirs)
+            && wins_against_held(service, &split.at_fork, theirs)
+    });
+    let Some(hub) = hub else {
         tracing::warn!(
             space = service.space(),
             "a server answered that its side of a split wins, which it doesn't by the rule here; kept"
         );
         return Ok(());
-    }
-    let winner = answer.domain.clone();
+    };
     let side = pb::Superseded {
-        domain: answer.domain,
-        space: answer.space,
+        domain: hub.domain.to_string(),
+        space: hub.space,
         entries: answer.entries,
         messages_after,
         refused: None,
     };
     let retell: Vec<Host> = retell
         .iter()
-        .filter(|d| d.to_string() != winner)
+        .filter(|d| **d != hub.domain)
         .cloned()
         .collect();
     supersede(app, service, side, &retell).await?;
