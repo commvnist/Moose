@@ -602,8 +602,9 @@ export type Request =
   /// The newest message read of `channel` before it was opened, by id; null
   /// where nothing tells.
   | { op: "lastRead"; channel: number; conversation?: string }
-  /// Shows only the newest messages of `channel` again.
+  /// Lists the posts of forum `channel` anew from the first, sorted `by`.
   | { op: "sortPosts"; channel: number; by: PostSort; conversation?: string }
+  /// Shows only the newest messages of `channel` again.
   | { op: "latest"; channel: number; thread?: number; conversation?: string }
   /// The thread of `channel` that message `id` is in, or, being a forum's
   /// post, begins: answers its root's id, null for a message in none or one
