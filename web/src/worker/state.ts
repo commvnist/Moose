@@ -3,7 +3,7 @@
 // only through its setter. Nothing runs as this loads.
 
 import { domainOf, hostNaming, parseHost, serverName } from "../shared/links";
-import type { FriendRequest } from "../shared/protocol";
+import type { ChatMessage, FriendRequest } from "../shared/protocol";
 import type { PendingMessage } from "../shared/protocol/files";
 import { present } from "../shared/standing";
 import type { Held, History, Place, Saved, Store } from "../shared/store";
@@ -65,6 +65,28 @@ export function setMe(to: typeof me) {
 export let requests: FriendRequest[] = [];
 export function setRequests(to: FriendRequest[]) {
   requests = to;
+}
+
+/// The server shown.
+export let active = "";
+export function setActive(to: typeof active) {
+  active = to;
+}
+
+/// Home is shown, with this conversation open in it.
+export let atHome = false;
+export function setAtHome(to: typeof atHome) {
+  atHome = to;
+}
+export let selected: string | null = null;
+export function setSelected(to: typeof selected) {
+  selected = to;
+}
+
+/// Shown messages already judged by their keeper's current automod rules.
+export let judged = new WeakSet<ChatMessage>();
+export function setJudged(to: typeof judged) {
+  judged = to;
 }
 
 export function memberConnKey(community: string, host: string): string {

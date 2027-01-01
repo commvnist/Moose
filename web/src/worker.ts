@@ -256,6 +256,14 @@ import {
   LOST,
   lostIn,
   mayTime,
+  active,
+  setActive,
+  atHome,
+  setAtHome,
+  selected,
+  setSelected,
+  judged,
+  setJudged,
 } from "./worker/state";
 import {
   type ArrivedMessage,
@@ -1868,11 +1876,7 @@ function communityKeys(host: string): { identity: string; profile: string | null
 
 const tellProfile = (session: Session, { profile, former }: ReturnType<typeof communityKeys>) => session.set_member_profile(profile ?? "", former);
 
-/// The server shown.
-let active = location.host;
-/// Home is shown, with this conversation open in it.
-let atHome = false;
-let selected: string | null = null;
+setActive(location.host);
 /// Whether each waiting request's sender asked to host direct messages.
 let requestHosts = new Map<number, boolean>();
 let homeNotice: string | null = null;
@@ -3903,9 +3907,6 @@ function forgetThreads(where: string, channel: number, went: (id: number) => boo
   void syncVault("places");
 }
 
-/// Shown messages already judged by their keeper's current automod rules.
-let judged = new WeakSet<ChatMessage>();
-
 /// Judges shown messages by the automod rules as they stand: those kept
 /// on this device and shown again, and all of them once the rules change,
 /// since the engine judges only what arrives.
@@ -3915,7 +3916,7 @@ function judgeHeld(k: Keeper) {
   const rules = JSON.stringify(k.screen.view?.community?.automod ?? []);
   const again = k.heldBy !== rules;
   k.heldBy = rules;
-  if (again) judged = new WeakSet();
+  if (again) setJudged(new WeakSet());
   for (const list of Object.values(k.screen.messages)) {
     list.forEach((m, i) => {
       if (judged.has(m)) return;
@@ -5421,7 +5422,7 @@ function close(c: Conn) {
     return;
   }
   conns.delete(c.host);
-  if (active === c.host && saved) active = saved.home;
+  if (active === c.host && saved) setActive(saved.home);
 }
 
 /// A server's refusals that pass by themselves, and those of a banned
@@ -5540,7 +5541,7 @@ function dropCommunity(c: Conn) {
   c.leaving = false;
   c.screen = emptyScreen(c.host);
   start(c, new Session(saved.identity, serverName(c.host), "{}"));
-  if (active === c.host) active = saved.home;
+  if (active === c.host) setActive(saved.home);
 }
 
 /// Drops `host` here and, through the shared list, on every device. The
@@ -5841,7 +5842,7 @@ function joinAt(c: Conn, domain: string, space: string) {
   const joining = c.joining;
   c.joining = null;
   delete saved.servers[c.host];
-  if (active === c.host) active = key;
+  if (active === c.host) setActive(key);
   dropCommunity(c);
   if (saved.servers[key]) {
     // Already kept there: shown.
@@ -9412,7 +9413,7 @@ function stopConversation(key: string) {
     end(s);
     connOf(s)?.spaces.delete(key);
   }
-  if (selected === key) selected = null;
+  if (selected === key) setSelected(null);
 }
 
 /// Marks conversation `key`, which another one took the place of, as
@@ -15030,12 +15031,12 @@ async function finishAccount(state: Saved, session: { token: string }) {
   void proveSession();
   void lockToRecovery();
   void tendKey();
-  active = state.home;
+  setActive(state.home);
   openHome();
   for (const key of Object.keys(state.servers)) {
     if (key === state.home) continue;
     // A community hosted at the home that the invite was for, shown.
-    active = key;
+    setActive(key);
     open(key);
   }
   // No state saved before this one holds a text still to be sent.
@@ -15096,10 +15097,10 @@ function returnToDesk(desk: Desk, step?: string): Desk {
     p && ("host" in p ? saved!.servers[p.host] : p.conversation === null || saved!.conversations.some((e) => e.conversation === p.conversation && !blockedIn(e))) ? p : null;
   const place = there(desk.steps.find(([id]) => id === step)?.[1]) ?? there(desk.place);
   if (place && "host" in place) {
-    active = place.host;
+    setActive(place.host);
   } else if (place) {
-    atHome = true;
-    selected = place.conversation;
+    setAtHome(true);
+    setSelected(place.conversation);
   }
   return { ...desk, place };
 }
@@ -15291,7 +15292,7 @@ async function openAccount(step?: string): Promise<Opened> {
     if (!isFull(error) && !saysFull(error)) throw error;
   });
   void dropForKeys();
-  active = saved!.home;
+  setActive(saved!.home);
   whoAmI(saved!);
   placesChanged();
   const kept = desk && returnToDesk(desk, step);
@@ -15785,8 +15786,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (kept) {
         const c = conns.get(key);
         // Already here, or already joining: show it.
-        active = key;
-        atHome = false;
+        setActive(key);
+        setAtHome(false);
         if (!c || !outOf(c)) {
           if (c && intent.names && intent.root === c.screen.view?.community?.root) openNames(c, intent.names);
           push();
@@ -15809,7 +15810,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         if (joinAsked.get(key) !== asked || !saved) return null;
         joinAsked.delete(key);
       }
-      active = key;
+      setActive(key);
       saved.servers[key] = hosted?.[1] ?? {
         snapshot: null,
         intent: JSON.stringify(intent),
@@ -15834,8 +15835,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!waiting.has(request.host) && (!conns.has(request.host) || !saved?.servers[request.host])) {
         throw new Problem("That server isn't in your list.");
       }
-      atHome = false;
-      active = request.host;
+      setAtHome(false);
+      setActive(request.host);
       push();
       return null;
     }
@@ -16462,11 +16463,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "home": {
       const back = saved?.conversations.find((e) => e.conversation === selected);
       // Come back to, the conversation with someone blocked isn't shown.
-      if (!atHome && back && blockedIn(back)) selected = null;
-      atHome = true;
+      if (!atHome && back && blockedIn(back)) setSelected(null);
+      setAtHome(true);
       homeNotice = null;
       if (request.conversation !== undefined) {
-        selected = request.conversation;
+        setSelected(request.conversation);
       }
       push();
       return null;
@@ -16556,8 +16557,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const chosen = chosenFriends(request.identities);
       if (chosen.length >= GROUP_SIZE) throw new Problem(`A group holds up to ${GROUP_SIZE} people, you included.`);
       const key = await startConversation("group", chosen, request.name.trim());
-      atHome = true;
-      selected = key;
+      setAtHome(true);
+      setSelected(key);
       push();
       return key;
     }
@@ -16608,8 +16609,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
       const key = await startConversation("group", chosen.slice(0, GROUP_SIZE - 1), entry.name || title(entry, findSpace(request.key)));
       replaceConversation(request.key);
-      atHome = true;
-      selected = key;
+      setAtHome(true);
+      setSelected(key);
       push();
       return key;
     }
