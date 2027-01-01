@@ -13,7 +13,7 @@ import type { Contacts, ConversationCall, HomeScreen } from "../shared/protocol"
 import { ConversationServer } from "./MoveConversation";
 import { Away, GroupDetails } from "../group/GroupDetails";
 import { former } from "../memberLabel";
-import { Conversation, type Focus } from "./Chat";
+import { Conversation, type Focus } from "./Conversation";
 import { useIncomingSound, useViewing } from "./arrivals";
 import { BackButton } from "../ui/pane";
 
