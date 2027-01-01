@@ -6162,11 +6162,18 @@ async fn lists_devices(who: &Person, client: &mut Client, version: u64, more: us
 async fn changes_that_follow_somebody_elses_entries_are_bounded_as_well() {
     let mut room = Room::of(2).await;
     let (channel, mut epoch) = (room.channel, 1);
-    let [(_, bob), (carol, carols)] = &mut room.others[..] else {
+    let [(bobs, bob), (carol, carols)] = &mut room.others[..] else {
         panic!("two others");
     };
     let started = std::time::Instant::now();
     let refused = loop {
+        // A connection has its own allowance of requests, which this many in no
+        // time use up before the changes are bounded. Both sign in anew on the
+        // way: waiting would let more changes through.
+        if epoch % 16 == 0 {
+            *bob = Client::login(&room.server, bobs).await.0;
+            *carols = Client::login(&room.server, carol).await.0;
+        }
         lists_devices(carol, carols, epoch + 1, (epoch % 2) as usize).await;
         match unreadable_change(bob, channel, epoch).await {
             Ok(()) => epoch += 1,
