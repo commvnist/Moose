@@ -1685,17 +1685,99 @@ fn carried_document(entry: &Signed) -> Option<Document> {
 pub(crate) mod tests {
     use super::*;
     use crate::engine::tests::{T0, engine};
+    use crate::groups::{Around, Groups, Online};
+    use crate::history::Replay;
+    use crate::layout::{Layout, Seen};
     use crate::names::names_keys::Read;
+    use crate::out::Clock;
+    use crate::session::Session;
     use moose_core::address::Address;
     use moose_core::community::invite_code_hash;
     use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
 
+    /// What the groups see, made without an engine: for tests of their
+    /// rules alone.
+    struct Bare {
+        keys: Keys,
+        device: Device,
+        session: Session,
+        layout: Layout,
+        replay: Replay,
+        online: BTreeSet<PublicKey>,
+    }
+
+    impl Bare {
+        fn new() -> Self {
+            let identity = SigningKey::generate();
+            let device = SigningKey::generate();
+            let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+            let document = sign_document(
+                &identity,
+                &DocumentContent {
+                    recovery: RecoveryKey::generate().public(),
+                    address: Address::parse("someone@home.example").unwrap(),
+                    display_name: "Someone".into(),
+                    devices: vec![certificate.clone()],
+                    revoked: vec![],
+                    version: 1,
+                },
+            );
+            let seed = device.to_seed();
+            Self {
+                device: Device::new(SigningKey::from_seed(&seed), certificate.clone()).unwrap(),
+                keys: Keys {
+                    identity,
+                    device,
+                    document,
+                    certificate,
+                },
+                session: Session::default(),
+                layout: Layout::new(GroupMode::PerChannel),
+                replay: Replay {
+                    log: Vec::new(),
+                    community: None,
+                    tracker: ReaderTracker::with_history(),
+                    log_moved: false,
+                },
+                online: BTreeSet::new(),
+            }
+        }
+
+        /// At `now`, in Unix seconds.
+        fn around(&self, now: u64) -> Around<'_> {
+            Around {
+                keys: &self.keys,
+                device: &self.device,
+                session: &self.session,
+                seen: Seen {
+                    layout: &self.layout,
+                    replay: &self.replay,
+                    me: self.keys.identity.public(),
+                    device: self.keys.device.public(),
+                    now,
+                },
+                clock: Clock {
+                    now,
+                    now_ms: now * 1000,
+                    set_back_ms: 0,
+                },
+                online: Online {
+                    who: &self.online,
+                    known: false,
+                    appears_offline: None,
+                    undecided_until: None,
+                },
+                log_differs: false,
+            }
+        }
+    }
+
     #[test]
     fn only_another_members_document_lists_a_device() {
-        let mut e = engine();
-        let device = e.device().device_key();
+        let mut bare = Bare::new();
+        let device = bare.keys.device.public();
         let other = SigningKey::generate();
         let theirs = sign_document(
             &other,
@@ -1719,26 +1801,23 @@ pub(crate) mod tests {
             sealed_nickname: device.to_vec(),
         });
         // Another member's app may post this member's newer document.
-        let own = update(&e.keys().document);
+        let own = update(&bare.keys.document);
         for (change, listed) in [(nickname, false), (own, false), (update(&theirs), true)] {
             let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-            e.set_log(vec![
-                entry(0, Change::Leave(pb::Leave {})),
-                entry(1, change),
-            ]);
+            bare.replay.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
             assert_eq!(
-                e.groups.contested_since(&e.groups_around(), 0),
+                Groups::default().contested_since(&bare.around(0), 0),
                 listed,
                 "{:?}",
-                e.log()[1]
+                bare.replay.log[1]
             );
         }
     }
 
     #[test]
     fn a_rotation_that_only_disputed_an_identity_makes_nobody_else_this_member() {
-        let mut e = engine();
-        let (me, device) = (e.identity(), e.device().device_key());
+        let mut bare = Bare::new();
+        let (me, device) = (bare.keys.identity.public(), bare.keys.device.public());
         let other = SigningKey::generate();
         let theirs = sign_document(
             &other,
@@ -1765,7 +1844,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-        e.set_log(vec![
+        bare.replay.log = vec![
             entry(0, rotation),
             entry(
                 1,
@@ -1773,22 +1852,22 @@ pub(crate) mod tests {
                     document: Some(theirs),
                 }),
             ),
-        ]);
+        ];
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(e.keys().document.clone()),
+            owner_document: Some(bare.keys.document.clone()),
             kind: pb::SpaceKind::Community.into(),
             ..Default::default()
         });
-        let mine = SigningKey::from_seed(&e.keys().identity.to_seed());
+        let mine = SigningKey::from_seed(&bare.keys.identity.to_seed());
         let (mut community, _) = Community::found(&sign_entry(&mine, 0, None, 1, found)).unwrap();
         // Applied, the rotation made the other member's document this one's.
-        e.set_community(Some(community.clone()));
-        assert!(!e.groups.contested_since(&e.groups_around(), 0));
+        bare.replay.community = Some(community.clone());
+        assert!(!Groups::default().contested_since(&bare.around(0), 0));
         // Kept only as a dispute, it made nobody this member.
         community.disputed.insert(me, 0);
-        e.set_community(Some(community));
-        assert!(e.groups.contested_since(&e.groups_around(), 0));
+        bare.replay.community = Some(community);
+        assert!(Groups::default().contested_since(&bare.around(0), 0));
     }
 
     /// Puts something nothing can be sealed to in place of every key above
@@ -2945,26 +3024,25 @@ pub(crate) mod tests {
 
     #[test]
     fn dates_of_a_package_count_against_whoever_added_it_by_both_clocks_only() {
-        let (mut r, _) = four();
-        let now = r.e.now();
-        let their = |e: &Engine, error| e.is_their_doing(&error);
+        let (mut bare, now) = (Bare::new(), T0 / 1000);
+        let their = |b: &Bare, error| Groups::default().is_their_doing(&b.around(now), &error);
         let (early, late) = (
             |from| EncryptionError::NotValidYet(from),
             |until| EncryptionError::RanOut(until),
         );
         // Not before the server said what time it is.
-        assert!(!their(&r.e, early(now + 60)));
-        r.e.hear_server_clock(now, now);
-        assert!(their(&r.e, early(now + 60)) && their(&r.e, late(now - 60)));
-        assert!(their(&r.e, EncryptionError::Malformed));
+        assert!(!their(&bare, early(now + 60)));
+        bare.session.server_clock_mut().heard(now, now);
+        assert!(their(&bare, early(now + 60)) && their(&bare, late(now - 60)));
+        assert!(their(&bare, EncryptionError::Malformed));
         // Two minutes slow, and two minutes fast.
-        r.e.hear_server_clock(now + 120, now);
-        assert!(!their(&r.e, early(now + 60)));
-        r.e.hear_server_clock(now - 120, now);
-        assert!(!their(&r.e, late(now - 60)));
+        bare.session.server_clock_mut().heard(now + 120, now);
+        assert!(!their(&bare, early(now + 60)));
+        bare.session.server_clock_mut().heard(now - 120, now);
+        assert!(!their(&bare, late(now - 60)));
         // Over an hour slow.
-        r.e.hear_server_clock(now + 4_300, now);
-        assert!(!their(&r.e, early(now + 60)) && !their(&r.e, early(now + 9_000)));
+        bare.session.server_clock_mut().heard(now + 4_300, now);
+        assert!(!their(&bare, early(now + 60)) && !their(&bare, early(now + 9_000)));
     }
 
     /// Of whoever adds what the server handed out, by a clock right or not,
