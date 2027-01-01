@@ -18,7 +18,6 @@ import init, {
   Session,
   add_this_device,
   change_keys,
-  document_info,
   hide_details,
   identity_of,
   inbox_item,
@@ -278,6 +277,7 @@ import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, need
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { blocked, shownFriends, title, type Found } from "./worker/people";
+import { addressOf, devices, homeName, info, keysOf, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -11723,67 +11723,6 @@ function openListed() {
 
 // -- This identity's document ------------------------------------------------
 
-interface Keys {
-  identitySeed: string;
-  deviceSeed: string;
-  document: string;
-  certificate: string;
-}
-
-function devices(state: Saved): HomeScreen["devices"] {
-  const keys = keysOf(state);
-  const mine = public_key_of(keys.deviceSeed);
-  return info(keys.document)
-    .devices.map((d) => ({ ...d, current: d.device === mine }))
-    .sort((a, b) => a.issuedAt - b.issuedAt);
-}
-
-function keysOf(state: Saved): Keys {
-  return JSON.parse(state.identity) as Keys;
-}
-
-/// The address of this account, as its document says: asked for each member
-/// shown, each time something is.
-let ownAddress = { by: "", address: "" };
-function addressOf(state: Saved): string {
-  if (ownAddress.by !== state.identity) ownAddress = { by: state.identity, address: info(keysOf(state).document).address };
-  return ownAddress.address;
-}
-
-/// Shared by all who ask (`info`), so nobody changes it.
-interface DocumentInfo {
-  readonly identity: string;
-  readonly version: number;
-  readonly address: string;
-  readonly displayName: string;
-  readonly devices: readonly Readonly<{ device: string; label: string; issuedAt: number }>[];
-  readonly revoked: readonly string[];
-  /// The recovery key it pins: its public signing key.
-  readonly recovery: string;
-}
-
-/// What the documents asked for last say, by their text, the last used at
-/// the end. Reading one checks all its signatures, and each push asks for
-/// this account's own once for every member shown.
-const infos = new Map<string, DocumentInfo>();
-const INFOS_KEPT = 32;
-
-function info(document: string): DocumentInfo {
-  // The names of this account's own devices are only for those that have
-  // its key.
-  const seed = saved ? keysOf(saved).identitySeed : undefined;
-  const of = `${seed ?? ""} ${document}`;
-  let known = infos.get(of);
-  if (known) infos.delete(of);
-  else {
-    const read = JSON.parse(document_info(document, seed)) as DocumentInfo;
-    known = { ...read, displayName: legible(read.displayName) };
-  }
-  infos.set(of, known);
-  if (infos.size > INFOS_KEPT) infos.delete(infos.keys().next().value!);
-  return known;
-}
-
 /// The home's current document of the account `name`, or null when it
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
@@ -14030,14 +13969,6 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   along.waits = {};
   carried.waits = {};
   owed.clear();
-}
-
-/// The account's name at this device's home, from its document until the
-/// account moves away.
-function homeName(state: Saved): string {
-  if (state.nameHere) return state.nameHere;
-  const address = info(keysOf(state).document).address;
-  return address.slice(0, address.lastIndexOf("@"));
 }
 
 /// The account's names a new password mustn't hold: its name at its home
