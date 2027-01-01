@@ -19,7 +19,7 @@ import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { checkedAs, doubtOf, isDoubted, isUnread } from "./shared/names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
-import { P, PERMISSIONS } from "./shared/permissions";
+import { P, PERMISSIONS, rank, roleBelow } from "./shared/permissions";
 import { SLOWMODES } from "./slowmode";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
@@ -126,8 +126,15 @@ export function CreateChannel({
   onClose: () => void;
 }) {
   const [name, setName] = useState("");
-  const [kind, setKind] = useState<"text" | "forum" | "voice">("text");
+  const [kind, setKind] = useState<"text" | "forum" | "library" | "voice">("text");
   const voice = kind === "voice";
+  const library = kind === "library";
+  /// The roles that are to publish in a library.
+  const [publishers, setPublishers] = useState<number[]>([]);
+  // Keeping others from publishing takes it.
+  const manages = can(community.permissions, P.manageRoles);
+  const height = rank(community, screen.view!.me);
+  const roles = community.roles.filter((r) => !r.everyone && roleBelow(community, r.id, height));
   const [inside, setInside] = useState<number | null>(category);
   const [closed, setClosed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -137,8 +144,8 @@ export function CreateChannel({
   const clean = channelName(name, voice);
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!clean || busy) return;
-    if (!closed) {
+    if (!clean || busy || (library && !manages)) return;
+    if (!closed && !library) {
       if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
       return;
     }
@@ -147,7 +154,7 @@ export function CreateChannel({
     try {
       const left = await client.request<string | null>({
         op: "createPrivateChannel",
-        channel: { name: clean, voice, forum: kind === "forum", category: inside },
+        channel: { name: clean, voice, forum: kind === "forum", category: inside, ...(library ? { library: { publishers, private: closed } } : {}) },
       });
       if (left) setLeft(left);
       else onClose();
@@ -176,6 +183,7 @@ export function CreateChannel({
           options={[
             { value: "text", name: "Text" },
             { value: "forum", name: "Forum" },
+            { value: "library", name: "Library" },
             { value: "voice", name: "Voice" },
           ]}
           onChange={setKind}
@@ -185,19 +193,34 @@ export function CreateChannel({
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        {can(community.permissions, P.manageRoles) && (
+        {library &&
+          (manages ? (
+            <fieldset disabled={busy}>
+              <legend>Who can publish?</legend>
+              {roles.map((r) => (
+                <label key={r.id} className="toggle">
+                  <input type="checkbox" checked={publishers.includes(r.id)} onChange={(e) => setPublishers(e.target.checked ? [...publishers, r.id] : publishers.filter((id) => id !== r.id))} />
+                  <RoleTag role={r} />
+                </label>
+              ))}
+              <p className="fine">Administrators always can. Until you pick roles, nobody else can.</p>
+            </fieldset>
+          ) : (
+            <Notice kind="info">Only someone who can manage roles can make a library, as that is what keeps others from publishing in it.</Notice>
+          ))}
+        {manages && (
           <label className="toggle">
             <input type="checkbox" checked={closed} onChange={(e) => setClosed(e.target.checked)} disabled={busy} />
             <span>
               <strong>Private</strong>
               <small className="muted">
-                Only you, the owner and administrators see it, until you add others in its settings, under Permissions.
+                Only you, the owner and administrators{library && publishers.length > 0 ? " and the roles picked" : ""} see it, until you add others in its settings, under Permissions.
               </small>
             </span>
           </label>
         )}
         {error ? <Notice kind="error">{error}</Notice> : !busy && <Told fresh notice={screen.notice} failures={screen.failures} />}
-        <FormEnd action="Create channel" busy={busy && "Creating…"} disabled={!clean} onCancel={onClose} />
+        <FormEnd action="Create channel" busy={busy && "Creating…"} disabled={!clean || (library && !manages)} onCancel={onClose} />
       </form>
     </Dialog>
   );

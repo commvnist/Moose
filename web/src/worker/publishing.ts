@@ -29,7 +29,7 @@ export interface PublishingHost {
   /// Serves a request as one of the page's.
   ask(request: Request): Promise<unknown>;
   /// The reading of a channel's list (forum.ts), where there is one.
-  reading(where: string, channel: number): Pick<ForumReading, "count" | "up"> | null;
+  reading(where: string, channel: number): Pick<ForumReading, "count" | "up" | "headlinesRead"> | null;
   /// Shows message `id` with `library` from now on, and keeps it so.
   noted(where: string, channel: number, id: number, library: LibraryNote): void;
 }
@@ -145,7 +145,10 @@ export class Publishing {
     return true;
   }
 
-  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setsRead" }>) {
+  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setsRead" | "headlinesRead" }>) {
+    // A list says it is loading until these came. A channel listed no longer
+    // has a reading of another kind.
+    if (event.type === "headlinesRead") return this.host.reading(where, event.channel)?.headlinesRead?.(event.roots);
     if (event.type === "setsRead") {
       const key = `${where}#${event.channel}`;
       for (const done of this.listing.get(key) ?? []) done(event.sets);
@@ -238,7 +241,7 @@ export class Publishing {
     if (files.length + already > most) throw new Problem(`A release holds up to ${most.toLocaleString("en")} files here.`);
     const size = view?.maxLibraryFile;
     const large = size ? files.find((f) => f.size > size) : undefined;
-    if (large) throw new Problem(`${large.name} is too large. Files can be up to ${Math.floor(size! / 1_000_000)} MB here.`);
+    if (large) throw new Problem(`${large.name} is too large. Files here can be up to ${Math.floor(size! / 1_000_000)} MB.`);
   }
 
   private publish(where: string, request: Publish): Promise<null> {

@@ -19,8 +19,9 @@ import { Popover } from "./ui/Popover";
 export type Target =
   | { kind: "community" | "direct" | "group"; where: string; name: string }
   | { kind: "channel"; where: string; channel: number; name: string; community: string }
-  /// `follows`: as it is where nothing was chosen.
-  | { kind: "thread"; where: string; channel: number; root: number; follows: boolean };
+  /// `follows`: as it is where nothing was chosen. `library`: the thread is a
+  /// library's item, whose replies are its new versions.
+  | { kind: "thread"; where: string; channel: number; root: number; follows: boolean; library?: boolean };
 
 const placeOf = (t: Target) =>
   t.kind === "channel" ? channelPlace(t.where, t.channel) : t.kind === "thread" ? threadPlace(t.where, t.channel, t.root) : t.where;
@@ -98,13 +99,14 @@ export function PlaceBell({ target }: { target: Target }) {
   const shown = useSyncExternalStore(subscribe, () => open);
   const button = useRef<HTMLButtonElement>(null);
   const off = target.kind === "thread" ? !(own?.level ? own.level !== "none" : target.follows) : own != null && own.muted !== null;
-  const name = target.kind === "thread" ? (off ? "Replies here don't notify you" : "Replies here notify you") : off ? "Muted" : "Notifications";
+  const item = target.kind === "thread" && !!target.library;
+  const name = item ? (off ? "Not followed" : "Followed") : target.kind === "thread" ? (off ? "Replies here don't notify you" : "Replies here notify you") : off ? "Muted" : "Notifications";
   return (
     <button
       ref={button}
       type="button"
       className="icon-button"
-      aria-label={target.kind === "thread" ? "Notifications of this thread" : `Notifications${off ? ", muted" : ""}`}
+      aria-label={item ? "Follow this item" : target.kind === "thread" ? "Notifications of this thread" : `Notifications${off ? ", muted" : ""}`}
       title={name}
       aria-haspopup="dialog"
       aria-expanded={shown?.from === button.current && shown !== null}
@@ -159,7 +161,8 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
   const whole = screen.places[target.where]?.level ?? screen.notify?.levels[target.where] ?? "mentions";
   const otherwise = target.kind === "community" ? (screen.notify?.levels[target.where] ?? "mentions") : "all";
   const muted = own?.muted ?? null;
-  const name = target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
+  const item = target.kind === "thread" && !!target.library;
+  const name = item ? "This item" : target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
   const pick = (next: WakeLevel | null) => {
     setChosen(next);
     void choose({ level: next });
@@ -175,8 +178,8 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
             onChange={(e) => pick(e.target.checked ? "all" : "none")}
           />
           <span>
-            <strong>Notify me of replies</strong>
-            <small className="muted">On by itself in threads you start or write in.</small>
+            <strong>{item ? "Follow" : "Notify me of replies"}</strong>
+            <small className="muted">{item ? "You're told of new versions. On by itself for items you made or published in." : "On by itself in threads you start or write in."}</small>
           </span>
         </label>
       ) : (

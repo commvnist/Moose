@@ -150,3 +150,11 @@ export function b64OfHex(hex: string): string | null {
   if (!/^[0-9a-f]{64}$/.test(hex)) return null;
   return b64(Uint8Array.from(hex.match(/../g)!.map((h) => parseInt(h, 16))));
 }
+
+/// A size as it is written for people.
+export function sizeText(bytes: number): string {
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+}

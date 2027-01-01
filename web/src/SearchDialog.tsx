@@ -124,6 +124,11 @@ export function SearchDialog({
                     </time>
                     {hit.pending && <small className="muted">{hit.pending.failed ? "Not sent" : "Sending…"}</small>}
                   </span>
+                  {hit.title && (
+                    <strong dir="auto">
+                      <Marked text={hit.title} terms={marked} />
+                    </strong>
+                  )}
                   {hit.text && <Marked text={hit.text} terms={marked} />}
                   {hit.files.map((name, i) => (
                     <span key={i} className="file-name muted">

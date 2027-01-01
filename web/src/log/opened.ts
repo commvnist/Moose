@@ -1,6 +1,7 @@
 // The files of messages on the page: fetching and opening them, keeping
 // those opened, and saving one to the device.
 
+import { sizeText } from "../shared/bytes";
 import { NotPainted, shownUrl, type Painted } from "../paint";
 import { filesBridge } from "../platform/androidBridges";
 import { SOUND_TYPES, VIDEO_TYPES } from "../shared/protocol";
@@ -106,12 +107,7 @@ client.onNotice((n) => {
   }
 });
 
-export function sizeText(bytes: number): string {
-  if (bytes < 1000) return `${bytes} B`;
-  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
-  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
-  return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
-}
+export { sizeText };
 
 const SAVE_PIECE = 1_000_000;
 

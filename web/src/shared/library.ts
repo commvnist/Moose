@@ -72,6 +72,10 @@ export interface Version {
   unopened: boolean;
   /// Other versions of the same number.
   beside: number[];
+  /// The messages that name its files: its own and its additions.
+  sources: number;
+  /// The automod rule its name or notes match, by which they show hidden.
+  held: string | null;
 }
 
 export interface Item {
@@ -83,6 +87,7 @@ export interface Item {
   /// The newest first; a document's by number.
   versions: Version[];
   latest: Version | null;
+  held: string | null;
 }
 
 /// A publication begun and not finished.
@@ -153,6 +158,8 @@ function versionOf(s: Shown, all: readonly Shown[], mayPublish: (who: string) =>
     files: filesOf([m, ...added]),
     unopened: [m, ...added].some((x) => !!x.library?.unopened),
     beside: [],
+    sources: added.length + 1,
+    held: s.held,
   };
 }
 
@@ -185,6 +192,6 @@ export function itemsOf(shown: Shown[], me: string, mayPublish: (who: string) =>
       if (v.number > 0) v.beside = versions.filter((o) => o !== v && o.number === v.number).map((o) => o.message);
     }
     const latest = versions.find((v) => !v.preRelease && v.withdrawn === null) ?? null;
-    return [{ root: numberOf(root), kind, name: s.title, about: s.text, by: root.sender, versions, latest }];
+    return [{ root: numberOf(root), kind, name: s.title, about: s.text, by: root.sender, versions, latest, held: s.held }];
   });
 }

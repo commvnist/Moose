@@ -10,6 +10,14 @@ doesn't exist.
 
 ### Added
 
+- **Library channels,** for releases and documents. A release has a version
+  name, notes and many files, and files can be added to it later. A document
+  gets its next number with each upload, and two made at once are both kept.
+  Every file shows its SHA-256. A version can be withdrawn or deleted, search
+  finds items and versions, and you can follow an item to hear of its new
+  versions. Only the roles picked when the library is made, and
+  administrators, publish there. What you publish is sealed, but the server can
+  tell that you published.
 - **The title of a forum post can be changed** by whoever wrote it, as they edit
   the post. The list shows the new title to everyone, also to those who haven't
   opened the post, and search finds the post by it.

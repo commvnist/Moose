@@ -343,6 +343,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
                             id={c.id}
                             name={c.name}
                             forum={c.forum}
+                            library={c.library}
                             host={screen.host}
                             community={community.name}
                             active={c.id === channel?.id}

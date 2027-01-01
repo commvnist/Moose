@@ -993,6 +993,8 @@ export interface Channel {
   forum: boolean;
   /// A text channel whose top-level messages are items with versions.
   library?: boolean;
+  /// Of a library: the members who may publish there now.
+  publishers?: string[] | null;
   /// The tags a forum's posts may carry.
   tags?: { id: number; name: string }[];
   /// Until when texts here go signed in, Unix seconds; 0: off.
@@ -1512,7 +1514,7 @@ export interface Span {
   from: number;
   before: number;
   gap: { after: number; before: number; count: number } | null;
-  /// Of a forum instead, which is listed by posts (forum.ts).
+  /// Of a forum or library instead, which is listed by posts (forum.ts).
   posts?: ForumSpan;
 }
 
@@ -1528,6 +1530,8 @@ export interface ForumSpan {
   /// By when posts were last written in, or when they were sent; `until` and
   /// `given` go by numbers alone in the second.
   sort: PostSort;
+  /// The server answered for the headlines of every post listed.
+  headlined?: boolean;
 }
 export type PostSort = "activity" | "newest";
 

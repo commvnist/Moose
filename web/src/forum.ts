@@ -99,6 +99,8 @@ export class ForumReading {
   private fetched = new Set<number>();
   /// The posts whose headlines were asked for on this connection.
   private headlined = new Set<number>();
+  /// Those of them whose headlines the server answered for.
+  private answered = new Set<number>();
   /// The post of each reply that arrived.
   private posted = new Map<number, number>();
   /// Posts to be looked at again.
@@ -110,7 +112,8 @@ export class ForumReading {
   constructor(private shelf: ForumShelf) {}
 
   span(): Span {
-    return { from: 0, before: 0, gap: null, posts: { until: this.until ?? null, total: this.total, given: this.given.ranges, asking: this.state, sort: this.newest ? "newest" : "activity" } };
+    const headlined = this.posts().every((m) => this.answered.has(m.id));
+    return { from: 0, before: 0, gap: null, posts: { until: this.until ?? null, total: this.total, given: this.given.ranges, asking: this.state, sort: this.newest ? "newest" : "activity", headlined } };
   }
 
   /// Lists the posts anew from the first, in the other order. What was given
@@ -232,10 +235,17 @@ export class ForumReading {
     this.anew = true;
     this.fetched.clear();
     this.headlined.clear();
+    this.answered.clear();
     if (this.until === undefined) return;
     this.state = null;
     this.tell();
     void this.askServer();
+  }
+
+  /// The server answered for the headlines of posts `roots`.
+  headlinesRead(roots: number[]) {
+    for (const id of roots) this.answered.add(id);
+    if (this.until !== undefined) this.tell();
   }
 
   /// A thread opened beside the list, whose messages stay; null once it is

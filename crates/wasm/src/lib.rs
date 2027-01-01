@@ -3186,6 +3186,7 @@ impl Session {
                         "overwrites": manage::overwrites(c.overwrites_of(ch)),
                         "synced": ch.synced && ch.category.is_some(),
                         "viewers": viewers.of(*id, ch),
+                        "publishers": ch.library.then(|| publishers(c, *id, now)),
                     })
                 })
                 .collect();
@@ -3390,6 +3391,13 @@ impl Session {
         // which a large community waits for.
         serde_json::to_string(&view).unwrap_or_else(|_| view.to_string())
     }
+}
+
+/// Who may publish in the library `channel` now, as hex keys.
+fn publishers(c: &Community, channel: Id, now: u64) -> Vec<String> {
+    let needs = Permissions::SEND_MESSAGES.union(Permissions::ATTACH_FILES);
+    let may = |m: &&PublicKey| c.channel_permissions(m, channel, now).contains(needs);
+    c.members.keys().filter(may).map(hex).collect()
 }
 
 /// Who may view each channel, for [`Session::view`].
@@ -4597,6 +4605,33 @@ mod tests {
         assert_eq!(check(&c), (0, 16));
         c.members.retain(|_, m| m.bot.is_none());
         assert_eq!(check(&c), (3, 13));
+
+        // A library's publishers may both write there and attach: the owner,
+        // and who holds the role picked and isn't timed out.
+        let send = Permissions::SEND_MESSAGES.union(Permissions::ATTACH_FILES);
+        c.channels.get_mut(&0).unwrap().overwrites = [
+            (
+                everyone,
+                Overwrite {
+                    allow: none,
+                    deny: Permissions::SEND_MESSAGES,
+                },
+            ),
+            (
+                Subject::Role(7),
+                Overwrite {
+                    allow: send,
+                    deny: none,
+                },
+            ),
+        ]
+        .into();
+        let picked = [&owner.public(), &keys[3], &keys[6], &keys[9]];
+        let mut expected: Vec<String> = picked.into_iter().map(hex).collect();
+        expected.sort();
+        let mut may = publishers(&c, 0, now);
+        may.sort();
+        assert_eq!(may, expected);
     }
 
     #[test]

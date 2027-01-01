@@ -151,20 +151,24 @@ const watch = (changed: () => void) => {
   return () => void watching.delete(changed);
 };
 
-function useDownload(file: FileInfo, at: FileRef) {
+/// Saves the file at `at`, and says how far it is. With `expect`, its SHA-256,
+/// it always goes to the disk a little at a time, and is kept only if it is the
+/// one published.
+export function useDownload(file: Pick<FileInfo, "name" | "size">, at: FileRef, expect?: string) {
   const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
   const { busy, failed, done, stop } = useSyncExternalStore(watch, () => saving.get(key) ?? IDLE);
   const download = async () => {
-    const stop = file.size > LARGE ? new AbortController() : null;
+    const stop = expect !== undefined || file.size > LARGE ? new AbortController() : null;
     let now: Saving = { busy: true, failed: null, done: 0, stop };
     savingIs(key, now);
     try {
       // The picker opens only in the click: nothing is awaited before.
       if (stop) {
         try {
-          await saveLarge(at, file.name, { signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
+          await saveLarge(at, file.name, { expect, signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
         } catch (e) {
-          if (!(e instanceof NoCopies)) throw e;
+          // Held in memory, nothing would check it.
+          if (!(e instanceof NoCopies) || expect !== undefined) throw e;
           // Held in memory then, as smaller ones are.
           savingIs(key, (now = { ...now, stop: null }));
           await saveFile(await fetchFile(at), file.name);

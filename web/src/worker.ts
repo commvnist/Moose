@@ -2674,7 +2674,7 @@ const COMMUNITY_EVENTS = new Set([
   "failed",
   "admissionRefused",
   "uploadReady",
-  "uploadRefused", "setOpened", "setRefused", "setsRead",
+  "uploadRefused", "setOpened", "setRefused", "setsRead", "headlinesRead",
   "memberKeysChanged",
   "statusesChanged",
 ]);
@@ -2901,7 +2901,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "uploadRefused":
         fileSvc.uploadAnswered(c.host, event);
         break;
-      case "setOpened": case "setRefused": case "setsRead": publishingSvc.heard(c.host, event); break;
+      case "setOpened": case "setRefused": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
       case "message":
         {
           const kept = received(c.host, c, event);
@@ -16146,8 +16146,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const place = placeOf(active, c);
       const [kept] = m || !place || !history ? [m] : await history.some(place, request.channel, [request.id]);
       if (!kept) return null;
-      const forum = c.screen.view?.community?.channels.find((x) => x.id === request.channel)?.forum;
-      return kept.thread?.id ?? (forum ? kept.id : null);
+      const its = c.screen.view?.community?.channels.find((x) => x.id === request.channel);
+      return kept.thread?.id ?? (its?.forum || its?.library ? kept.id : null);
     }
     case "showAt":
       return (await (await reading(request))?.jump({ rank: request.rank })) ?? null;
