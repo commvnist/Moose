@@ -3,29 +3,24 @@
 //! request is dated, what a message carries beyond its text, and mentions.
 //! Slow mode belongs to [`crate::outbox`].
 //!
-//! The moderation state and the timer values are private here, and [`rich`]
-//! and [`mentions`] are the public paths they always were. What those rules
-//! read and change in the engine's own fields is reached through
-//! [`host::MessagesHost`] (which gives the inputs the logic reads and the
-//! effects it asks for) and [`host::MessagesView`] where it only reads. The
-//! `impl Engine` wrappers in this file still have full access to the engine's
-//! fields.
+//! Moderation and the timer values are private here, and [`rich`] and
+//! [`mentions`] are the public paths they always were. What those rules read
+//! is lent them ([`Around`]), they ask and tell through [`crate::out::Out`],
+//! and leave what other modules are to do to the engine
+//! (`engine/messages.rs`).
 
 use std::collections::{BTreeMap, VecDeque};
 
-use moose_e2ee::encryption::Opened;
 use moose_proto::v1 as pb;
 
 use crate::layout::Seen;
 use crate::session::Session;
-use crate::{Engine, Id, Queued, SentText};
+use crate::{Id, SentText};
 use channel::ChannelMessages;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
-use host::MessagesHost;
 use moderation::Moderation;
 
 pub(crate) mod channel;
-mod host;
 pub mod mentions;
 pub mod moderation;
 pub(crate) mod own_changes;
@@ -149,31 +144,5 @@ impl Messages {
                 })
             })
             .collect();
-    }
-}
-
-impl Engine {
-    /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
-    /// this device or another.
-    pub(crate) fn own_change_heard(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        Messages::own_change_heard(&mut MessagesHost::new(self), m, o);
-    }
-
-    /// The hub has `text` as message `id` from an earlier try, whose answer
-    /// never came. A failover may have come between: what was tried then may
-    /// name a number that is another's here, or say the words of before an
-    /// edit. The message shows it, and no server's word or clock.
-    pub(crate) fn was_there(&mut self, channel: Id, id: u64, text: &Queued) {
-        Messages::was_there(&mut MessagesHost::new(self), channel, id, text);
-    }
-
-    /// Reads those of `channel` that are still to be compared.
-    pub(crate) fn read_what_was_there(&mut self, channel: Id) {
-        Messages::read_what_was_there(&mut MessagesHost::new(self), channel);
-    }
-
-    /// `o`, stored as `m`, may be one of those: what it lacks is lost.
-    pub(crate) fn is_what_was_there(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        Messages::is_what_was_there(&mut MessagesHost::new(self), m, o);
     }
 }

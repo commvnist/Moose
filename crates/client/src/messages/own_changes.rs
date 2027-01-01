@@ -7,12 +7,13 @@
 //! device lets go of its own once it hears a later one of the same message:
 //! that one's device tells of that, should it be lost.
 
+use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::{Opened, message_ref};
-use moose_proto::v1 as pb;
+use moose_proto::v1::{self as pb, Stay};
 
 use super::Messages;
-use super::host::MessagesHost;
-use crate::divergence::taken_over::{names, target};
+use crate::divergence::taken_over::{Named, names, target};
+use crate::out::Out;
 use crate::{Id, Keep, Queued, SentText};
 
 /// Whether two changes, or a text and an edit of it, say the same of a
@@ -29,6 +30,35 @@ pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
         }
         _ => words(one).is_some_and(|said| words(other) == Some(said)),
     }
+}
+
+/// The message `o`, stored as `m`, changes, where it is an edit or a reaction
+/// of `me`, this member.
+pub(crate) fn own_change(m: &pb::StoredMessage, o: &Opened, me: &PublicKey) -> Option<Named> {
+    names(&o.content).filter(|_| o.identity == *me && m.id != 0)
+}
+
+/// Whether the hub's row of `text` may say other than `text` does, so that it
+/// is to be compared.
+pub(crate) fn is_compared(text: &Queued) -> bool {
+    let edited = text.edit.is_some() || text.edited_in != 0;
+    text.deletes.is_empty() && (edited || names(&text.content).is_some())
+}
+
+/// Whether the rows of texts still to be compared are to be fetched.
+#[must_use]
+pub(crate) enum Late {
+    Nothing,
+    /// The channel's late rows are to be asked for.
+    Ask,
+}
+
+/// What comparing a row with what was sent found.
+#[must_use]
+pub(crate) enum Compared {
+    Stands,
+    /// What the row lacks is lost, and is to be told.
+    Lost(Box<Queued>),
 }
 
 /// What the text `content` says, as an edit says it.
@@ -105,25 +135,26 @@ impl Queued {
 }
 
 impl Messages {
-    /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
-    /// this device or another.
-    pub(super) fn own_change_heard(host: &mut MessagesHost<'_>, m: &pb::StoredMessage, o: &Opened) {
-        Messages::is_what_was_there(host, m, o);
-        let me = host.identity();
-        let Some(named) = names(&o.content).filter(|_| o.identity == me && m.id != 0) else {
-            return;
-        };
-        let here = host.here();
-        let there = |t: &SentText| t.channel == m.channel && t.stay() == here;
-        let known = host.sent().len();
-        host.sent_mut().retain(|t| {
-            !(there(t) && t.id < m.id && names(&t.text.content).as_ref() == Some(&named))
+    /// `o`, stored as `m`, is a change of `named` by this member, from this
+    /// device or another, in the stay `here`.
+    pub(crate) fn own_change_heard(
+        &mut self,
+        m: &pb::StoredMessage,
+        o: &Opened,
+        named: &Named,
+        here: &Stay,
+        out: &mut Out,
+    ) {
+        let there = |t: &SentText| t.channel == m.channel && t.stay() == *here;
+        let known = self.sent.len();
+        self.sent.retain(|t| {
+            !(there(t) && t.id < m.id && names(&t.text.content).as_ref() == Some(named))
         });
-        let mut changed = host.sent().len() < known;
+        let mut changed = self.sent.len() < known;
         // A text that goes again says its newest words.
         if let Some(pb::content::Kind::Edit(edit)) = &o.content.kind {
-            for t in host.sent_mut().iter_mut().filter(|t| there(t)) {
-                let edits = message_ref(&me, &t.text.send_id) == named.0;
+            for t in self.sent.iter_mut().filter(|t| there(t)) {
+                let edits = message_ref(&o.identity, &t.text.send_id) == named.0;
                 if edits && m.id > t.text.edited_in {
                     t.takes(m.id, edit);
                     changed = true;
@@ -131,89 +162,88 @@ impl Messages {
             }
         }
         if changed {
-            host.keep(Keep::Soon);
+            out.keep(Keep::Soon);
         }
     }
 
-    /// The hub has `text` as message `id` from an earlier try, whose answer
-    /// never came. A failover may have come between: what was tried then may
-    /// name a number that is another's here, or say the words of before an
-    /// edit. The message shows it, and no server's word or clock.
-    pub(super) fn was_there(host: &mut MessagesHost<'_>, channel: Id, id: u64, text: &Queued) {
-        let edited = text.edit.is_some() || text.edited_in != 0;
-        if !text.deletes.is_empty() || !edited && names(&text.content).is_none() {
-            return;
-        }
-        let here = host.here();
-        let noted = |t: &&mut SentText| (t.channel, t.id) == (channel, id) && t.stay() == here;
-        let Some(t) = host.sent_mut().iter_mut().find(noted) else {
-            return;
+    /// The hub has `text`, one that [`is_compared`], as message `id` from an
+    /// earlier try, whose answer never came. A failover may have come between:
+    /// what was tried then may name a number that is another's here, or say
+    /// the words of before an edit. The message shows it, and no server's word
+    /// or clock.
+    pub(crate) fn was_there(
+        &mut self,
+        channel: Id,
+        id: u64,
+        text: &Queued,
+        here: &Stay,
+        out: &mut Out,
+    ) -> Late {
+        let noted = |t: &&mut SentText| (t.channel, t.id) == (channel, id) && t.stay() == *here;
+        let Some(t) = self.sent.iter_mut().find(noted) else {
+            return Late::Nothing;
         };
         (t.unread, t.text.edit) = (true, text.edit.clone());
-        host.keep(Keep::State);
-        Messages::read_what_was_there(host, channel);
+        out.keep(Keep::State);
+        self.read_what_was_there(channel, here)
     }
 
-    /// Reads those of `channel` that are still to be compared.
-    pub(super) fn read_what_was_there(host: &mut MessagesHost<'_>, channel: Id) {
-        let here = host.here();
-        let unread = host.sent().iter();
-        let unread = unread.filter(|t| t.unread && t.channel == channel && t.stay() == here);
+    /// Notes those of `channel` that are still to be compared among the rows
+    /// to be read late.
+    pub(crate) fn read_what_was_there(&mut self, channel: Id, here: &Stay) -> Late {
+        let unread = self.sent.iter();
+        let unread = unread.filter(|t| t.unread && t.channel == channel && t.stay() == *here);
         let ids: Vec<u64> = unread.map(|t| t.id).collect();
-        if !ids.is_empty() {
-            host.channels_mut()
-                .entry(channel)
-                .or_default()
-                .late
-                .extend(ids);
-            host.ask_late(channel);
+        if ids.is_empty() {
+            return Late::Nothing;
         }
+        self.channels.entry(channel).or_default().late.extend(ids);
+        Late::Ask
     }
 
-    /// `o`, stored as `m`, may be one of those: what it lacks is lost.
-    pub(super) fn is_what_was_there(
-        host: &mut MessagesHost<'_>,
+    /// `o`, stored as `m` and written by this member, may be one of those:
+    /// what it lacks is lost.
+    pub(crate) fn is_what_was_there(
+        &mut self,
         m: &pb::StoredMessage,
         o: &Opened,
-    ) {
-        if o.identity != host.identity() {
-            return;
-        }
-        let here = host.here();
+        here: &Stay,
+        out: &mut Out,
+    ) -> Compared {
         let Ok(nonce) = <[u8; 16]>::try_from(o.nonce.as_slice()) else {
-            return;
+            return Compared::Stands;
         };
         let is_it = |t: &SentText| {
             t.unread && (t.channel, t.id, t.text.send_id) == (m.channel, m.id, nonce)
         };
-        let Some(at) = { host.sent().iter() }.position(|t| is_it(t) && t.stay() == here) else {
-            return;
+        let Some(at) = { self.sent.iter() }.position(|t| is_it(t) && t.stay() == *here) else {
+            return Compared::Stands;
         };
-        host.keep(Keep::State);
-        host.sent_mut()[at].unread = false;
-        let edit = host.sent_mut()[at].text.edit.take();
-        if names(&host.sent()[at].text.content).is_some() {
-            if target(&o.content) != target(&host.sent()[at].text.content)
-                && let Some(t) = host.sent_mut().remove(at)
+        out.keep(Keep::State);
+        self.sent[at].unread = false;
+        let edit = self.sent[at].text.edit.take();
+        if names(&self.sent[at].text.content).is_some() {
+            if target(&o.content) != target(&self.sent[at].text.content)
+                && let Some(t) = self.sent.remove(at)
             {
-                host.change_was_lost(m.channel, &t.text);
+                return Compared::Lost(Box::new(t.text));
             }
-            return;
+            return Compared::Stands;
         }
-        if says_the_same(&o.content, &host.sent()[at].text.content) {
-            return;
+        if says_the_same(&o.content, &self.sent[at].text.content) {
+            return Compared::Stands;
         }
         let Some(words) = words_of(&o.content) else {
-            return;
+            return Compared::Stands;
         };
         // One heard since stands, and says so.
-        if host.sent()[at].text.edited_in != 0 {
-            return;
+        if self.sent[at].text.edited_in != 0 {
+            return Compared::Stands;
         }
-        host.sent_mut()[at].text.says(&words);
+        self.sent[at].text.says(&words);
         // One made with another device is that one's to tell of.
         let Some(edit) = edit else {
-            return;
+            return Compared::Stands;
         };
         let edit = pb::Edit {
             target: m.id,
@@ -221,7 +251,7 @@ impl Messages {
         };
         let kind = Some(pb::content::Kind::Edit(edit));
         let (thread, lasting, queued_at) = {
-            let t = &host.sent()[at].text;
+            let t = &self.sent[at].text;
             (t.thread, t.lasting, t.queued_at)
         };
         let mut lost = Queued::placed(pb::Content { kind }, thread);
@@ -233,11 +263,12 @@ impl Messages {
         let itself = (message_ref(&o.identity, &o.nonce), String::new());
         let later = |t: &SentText| {
             t.channel == m.channel
-                && t.stay() == here
+                && t.stay() == *here
                 && names(&t.text.content).as_ref() == Some(&itself)
         };
-        if !host.sent().iter().any(later) {
-            host.change_was_lost(m.channel, &lost);
+        if self.sent.iter().any(later) {
+            return Compared::Stands;
         }
+        Compared::Lost(Box::new(lost))
     }
 }
