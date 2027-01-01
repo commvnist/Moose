@@ -6,7 +6,7 @@
 
 /** @typedef {{ headers: [string, string][], priority: "highest" | "medium" | "low" | "idle", incremental: boolean }} Asked */
 
-/// The addresses the app answers with its page (App.tsx `route()`). A server
+/// The addresses the app answers with its page (entry/route.tsx `route()`). A server
 /// could change it at one of them alone.
 export const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
 

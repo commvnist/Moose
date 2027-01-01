@@ -3,7 +3,7 @@
 // main process and the setup page (of the Android app too, whose native
 // side has a Java twin: android/native/.../Routes.java; change both).
 
-/// The paths the web app answers itself (App.tsx `route()`).
+/// The paths the web app answers itself (entry/route.tsx `route()`).
 const APP_PATHS = new Set(["/", "/invite", "/claim", "/join", "/friend"]);
 
 /// A private server's door: the first part of the path in a link people
@@ -74,7 +74,7 @@ export function isAppPage(url) {
 
 /**
  * Whether `url` is the page that takes in an account that moves to its server
- * (App.tsx `MoveHere`). Only a window of its own shows it (`mayMove`).
+ * (entry/Onboarding.tsx `MoveHere`). Only a window of its own shows it (`mayMove`).
  * @param {URL} url
  */
 export function isMovePage(url) {

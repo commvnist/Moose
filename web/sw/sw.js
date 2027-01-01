@@ -41,7 +41,7 @@ const ENTER_AFTER_MS = 5_000;
 const ENTER_WAIT_MS = 3_000;
 /// How long the files for calls may take before they are given up for now.
 const LATE_WAIT_MS = 120_000;
-/// The paths the app is at (App.tsx `route()`).
+/// The paths the app is at (entry/route.tsx `route()`).
 const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
 /// A private server's link: its door comes first, and the server answers it
 /// with a cookie and sends the browser on.
