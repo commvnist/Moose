@@ -8,6 +8,7 @@ mod changes;
 mod clock;
 mod commits;
 mod frames;
+mod history;
 mod joining;
 mod log;
 mod presence;
@@ -58,9 +59,9 @@ pub struct Engine {
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     pub(crate) open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
-    pub(crate) history: history::History,
+    pub(crate) history: crate::history::History,
     /// The log held and what replaying it gave.
-    pub(crate) replay: history::Replay,
+    pub(crate) replay: crate::history::Replay,
     pub(crate) groups: groups::Groups,
     /// The clock, the requests, and what goes out.
     pub(crate) out: Out,
@@ -94,7 +95,7 @@ impl Engine {
             unclaimable: BTreeMap::new(),
             open_channel: None,
             history: Default::default(),
-            replay: history::Replay {
+            replay: crate::history::Replay {
                 log: Vec::new(),
                 community: None,
                 // Readers matter only once this device is one: a device

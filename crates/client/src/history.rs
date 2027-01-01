@@ -25,7 +25,6 @@ use trust::{Attestations, Away, AwayAnswers, InCharge};
 pub(crate) mod catch_up;
 mod host;
 mod replay;
-mod replies;
 pub(crate) mod trust;
 
 pub(crate) use replay::Replay;

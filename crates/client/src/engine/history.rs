@@ -1,4 +1,5 @@
-//! What the server answers to the requests of the community log, and its refusals.
+//! The engine's part in the log's history: the server's answers to the
+//! requests of the community log, and its refusals.
 
 use crate::*;
 
