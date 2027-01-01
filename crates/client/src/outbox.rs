@@ -28,7 +28,6 @@ use crate::session::Session;
 use crate::{Outgoing, Queued};
 
 pub(crate) mod renewing;
-mod replies;
 pub(crate) mod sealed;
 
 /// What the outbox may see of the engine. Whether the log differs from the
