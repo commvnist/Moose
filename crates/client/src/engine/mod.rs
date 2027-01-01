@@ -8,6 +8,7 @@ mod changes;
 mod clock;
 mod commits;
 mod frames;
+mod give_way;
 mod groups;
 #[cfg(test)]
 mod groups_tests;

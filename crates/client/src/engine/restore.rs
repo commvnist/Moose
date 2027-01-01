@@ -274,18 +274,4 @@ impl Engine {
         engine.restore_unsettled(unsettled);
         Ok(engine)
     }
-
-    /// What the app sets once, as it starts an engine, and no snapshot holds,
-    /// goes on as `before` had it.
-    pub(crate) fn keep_what_the_app_set(&mut self, before: &mut Self) {
-        self.session
-            .set_profile_key(before.session.take_profile_key());
-        self.keep_app_set_names(before);
-        let relays = before.session.relays_posts();
-        self.session.set_relays(relays);
-        self.open_channel = before.open_channel;
-        self.outbox.goes_on_as(&mut before.outbox);
-        self.history.goes_on_as(&before.history);
-        self.presence.goes_on_as(&before.presence);
-    }
 }
