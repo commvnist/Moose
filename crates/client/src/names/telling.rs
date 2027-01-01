@@ -8,7 +8,6 @@
 //! Whoever named a key tells it in the channels they read. A device that
 //! heard it there tells it on in channels whose readers it can't have
 //! reached that way, and to members who see their first channel later.
-
 //!
 //! Names decides; the engine, which knows the groups and the outbox, carries
 //! it out ([`Taker`], [`Tells`]).
