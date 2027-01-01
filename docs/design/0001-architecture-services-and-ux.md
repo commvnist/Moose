@@ -385,6 +385,8 @@ React UI ──> app store (per server: derived community state + event stream)
 
 The app keeps a WebSocket to the home server, to the server on screen, and to servers with a call or recent activity; others reconnect when viewed. Decrypted messages are kept locally, encrypted at rest under a key the vault holds, for search and offline reading.
 
+Inside the client engine each module (session, history, names, groups, messages, outbox, presence, calls) owns its state and doesn't know the engine; what several do together is written in `crates/client/src/engine`. The worker's features are laid out the same way around `web/src/worker/hub.ts`. [Record 0021](../adr/0021-the-engine-and-its-modules.md) says why, and what is left out.
+
 ### User experience
 
 Principle: one decision at a time, defaults for everything else, and plain words for security ("Only people in this channel can read these messages. The server can't.").
