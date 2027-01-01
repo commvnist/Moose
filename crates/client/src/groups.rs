@@ -30,6 +30,7 @@ use slot::Slot;
 pub(crate) mod apart;
 mod changes;
 mod claims;
+pub(crate) mod commit;
 pub(crate) mod keyring;
 pub(crate) mod keys;
 mod look;
@@ -40,6 +41,7 @@ pub(crate) mod place;
 mod segments;
 pub(crate) mod slot;
 pub(crate) mod told_keys;
+mod turns;
 
 /// What groups may see of the engine. Made anew each time it is lent: nothing
 /// in it changes while a method of the groups runs, as that calls nobody.

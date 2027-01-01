@@ -1,6 +1,7 @@
 //! Following the log with the groups: welcomes, placing, and who is
 //! claimed, handed on or returned.
 
+use crate::groups::commit::{Adds, Follow, Turning};
 use crate::messages::{Readied, pins};
 use crate::*;
 
@@ -144,103 +145,40 @@ impl Engine {
 
     /// With the group at the server's epoch: commits it to the log's
     /// readers if they changed, claiming key packages for devices to add;
-    /// otherwise sends what is queued.
+    /// otherwise sends what is queued ([`Groups::follow`](crate::groups::Groups::follow)).
     pub(crate) fn follow_log(&mut self, slot: Id) -> Result<(), ClientError> {
         let Some(readers) = self.readers_with_me(self.lead(slot)) else {
             self.idle(slot);
             return Ok(());
         };
-        let newest = self.slot_newest(slot);
-        // A group that ended while an answer was out follows nothing.
-        let Some((s, group)) = self
-            .groups
-            .slots
-            .get(&slot)
-            .and_then(|s| s.group.as_ref().map(|g| (s, g)))
-        else {
-            return Ok(());
-        };
-        let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
-        let mut returned = self.returned(group, &readers);
-        returned.extend(self.asked_anew(slot, group));
-        let missing: Vec<PublicKey> = readers
-            .devices
-            .keys()
-            .filter(|d| !members.contains(d) || returned.contains(d))
-            .filter(|d| match s.unordered {
-                true => self.groups.may_be_started_with(d, self.out.clock.now_ms),
-                false => self.may_be_claimed(d),
-            })
-            .copied()
-            .collect();
-        let extra = members.iter().any(|d| !readers.devices.contains_key(d));
-        let behind = group.head().is_none_or(|h| h.sequence < newest);
-        let me = self.identity();
-        let own = (missing.iter()).any(|d| readers.devices.get(d) == Some(&me));
-        if s.unordered || extra || behind || !missing.is_empty() {
-            let unordered = s.unordered;
-            // Too many changes of this member's: one that follows a newer entry
-            // has an allowance of its own.
-            let held = s
-                .not_before
-                .filter(|(at, n)| self.out.clock.now_ms < *at && newest <= *n);
-            if let Some((at, _)) = held.filter(|_| !unordered) {
-                self.groups
-                    .slots
-                    .get_mut(&slot)
-                    .expect("synced slot")
-                    .turn_at = Some(at);
-                if !behind && !extra {
-                    return self.in_step(slot);
-                }
+        let (groups, around, _) = self.groups_parts();
+        let (missing, turn) = match groups.follow(&around, slot, &readers) {
+            Follow::Nothing => return Ok(()),
+            Follow::InStep => return self.in_step(slot),
+            Follow::Idle => {
                 self.idle(slot);
                 return Ok(());
             }
-            // A group started here commits its first epoch at once: its
-            // turn was taken before it was made.
-            if !unordered {
-                match self.my_turn(slot, behind || extra, own) {
-                    Turn::Now => {}
-                    // Meanwhile a group behind on no entry reads and sends
-                    // as it is: only a device to add awaits the commit.
-                    Turn::Later if !behind && !extra => return self.in_step(slot),
-                    Turn::Later => {
-                        self.idle(slot);
-                        return Ok(());
-                    }
-                    Turn::Claiming => return Ok(()),
+            Follow::Change { missing, turn } => (missing, turn),
+        };
+        if let Some(Turning { claim, own }) = turn {
+            match self.my_turn(slot, claim, own) {
+                Turn::Now => {}
+                // Meanwhile a group behind on no entry reads and sends
+                // as it is: only a device to add awaits the commit.
+                Turn::Later if !claim => return self.in_step(slot),
+                Turn::Later => {
+                    self.idle(slot);
+                    return Ok(());
                 }
+                Turn::Claiming => return Ok(()),
             }
-            let s = self.groups.slots.get_mut(&slot).expect("synced slot");
-            if missing.is_empty() {
-                return self.commit(slot, &readers);
-            }
-            s.claims.clear();
-            for device in missing {
-                s.claims.insert(device, None);
-            }
-            let devices: Vec<PublicKey> = s.claims.keys().copied().collect();
-            if devices.len() == 1 || self.is_bounded(slot) {
-                self.claim_each(slot, devices);
-                return Ok(());
-            }
-            for devices in devices.chunks(CLAIMS_IN_ONE) {
-                let devices = devices.to_vec();
-                let device_keys = devices.iter().map(PublicKey::to_vec).collect();
-                self.request(
-                    Pending::Claims { slot, devices },
-                    Request::ClaimKeyPackages(pb::ClaimKeyPackages { device_keys }),
-                );
-            }
-            return Ok(());
         }
-        // Nothing awaits a commit: the next change's turn counts afresh.
-        let s = self.groups.slots.get_mut(&slot).expect("synced slot");
-        s.waiting = None;
-        s.turn_at = None;
-        s.lease = None;
-        s.lease_held_until = None;
-        self.in_step(slot)
+        let (groups, around, out) = self.groups_parts();
+        match groups.claim_missing(&around, out, slot, missing) {
+            Adds::Commit => self.commit(slot, &readers),
+            Adds::Wait => Ok(()),
+        }
     }
 
     /// Whether the slot's group carries every channel the log places there,
@@ -351,17 +289,6 @@ impl Engine {
         self.send_next(slot)
     }
 
-    fn claim_each(&mut self, slot: Id, devices: Vec<PublicKey>) {
-        for device in devices {
-            self.request(
-                Pending::Claim { slot, device },
-                Request::ClaimKeyPackage(pb::ClaimKeyPackage {
-                    device_key: device.to_vec(),
-                }),
-            );
-        }
-    }
-
     /// `package` is empty where there is none.
     pub(crate) fn claimed(
         &mut self,
@@ -369,23 +296,7 @@ impl Engine {
         device: PublicKey,
         package: Vec<u8>,
     ) -> Result<(), ClientError> {
-        // The group ended while the claim was out (its channels went on
-        // in another group): nothing is left to add the device to.
-        let Some(s) = self
-            .groups
-            .slots
-            .get_mut(&slot)
-            .filter(|s| s.group.is_some())
-        else {
-            return Ok(());
-        };
-        // Nor where the change it was for went without it.
-        let Some(claim) = s.claims.get_mut(&device) else {
-            return Ok(());
-        };
-        // A device with no package left is added later.
-        *claim = Some(package);
-        if s.claims.values().any(Option::is_none) {
+        if let Adds::Wait = self.groups.claimed(slot, device, package) {
             return Ok(());
         }
         match self.readers_with_me(self.lead(slot)) {
@@ -395,30 +306,5 @@ impl Engine {
                 Ok(())
             }
         }
-    }
-
-    /// The devices `group` holds whose member left the community and
-    /// joined again since the group's head, before any commit took them
-    /// out. Such a device may have joined with new app state, which can't
-    /// read by the place the group holds for it, and once a commit names a
-    /// head past the join nothing tells it from a device that reads: the
-    /// commit that moves the head takes it out and adds it anew.
-    pub(super) fn returned(&self, group: &Group, readers: &Readers) -> BTreeSet<PublicKey> {
-        let (Some(head), Some(c)) = (group.head(), &self.replay.community) else {
-            return BTreeSet::new();
-        };
-        let me = self.device.device_key();
-        group
-            .members()
-            .into_iter()
-            .filter(|(identity, device)| {
-                *device != me
-                    && readers.devices.get(device) == Some(identity)
-                    && c.members
-                        .get(identity)
-                        .is_some_and(|m| m.joined_sequence > head.sequence)
-            })
-            .map(|(_, device)| device)
-            .collect()
     }
 }
