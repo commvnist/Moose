@@ -257,12 +257,15 @@ import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
   type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
   serverNow,
+  sessionsOf,
+  keptAs,
+  awaitsMuch,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
-import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
+import { askReplica, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
@@ -273,7 +276,7 @@ import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys 
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
-import { LONGEST_WAIT_MS, TransportService } from "./worker/transport";
+import { LONGEST_WAIT_MS, stale, TransportService } from "./worker/transport";
 import {
   EDIT_NOT_STORED,
   FULL,
@@ -708,13 +711,6 @@ function giveUpUnstoredOne(key: string, kept: KeptUnsent | KeptEdit) {
   if (!row || !sent) return;
   row.failed = true;
   keepUnsent(where, row, sent.request);
-}
-
-/// Another tab set this device's lock or changed the account's keys: this
-/// one's are gone, so the page reloads rather than writing what the new key
-/// can't open, or the account as it was.
-function stale() {
-  postMessage({ type: "reload" } satisfies Push);
 }
 
 // Whatever ran into another tab's change, though nothing waits for it.
@@ -2307,16 +2303,6 @@ function afterKept(act: () => void) {
   else act();
 }
 
-/// Whether `host` answers at all, if not a sign-in.
-async function isThere(host: string): Promise<boolean> {
-  try {
-    const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
-    return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
-  } catch {
-    return false;
-  }
-}
-
 /// Runs after every call that can change an engine: saves what it asks for
 /// before sending what it produced (saver.ts), so a reload never loses a
 /// commit, a key package or a text the server has seen, and at once when an
@@ -2357,19 +2343,6 @@ function afterOwn(c: Conn, session: Session) {
   );
   showEach(session, events, (events) => handle(c, events));
 }
-
-/// The engines on `c`: its own, and its conversations'. Its own community,
-/// handed over to be read from a copy with none read yet (`onItsOwn`), is
-/// left out: it is in the same space as `c`'s own engine, so it would
-/// answer the server's sign-in a second time, and it signs in again once
-/// handed back (`returnCommunity`).
-function sessionsOf(c: Conn): Session[] {
-  const spaces = [...c.spaces.values()].filter((s) => !onItsOwn(c, s));
-  return [c.session, ...spaces.map((s) => s.session)].filter((s) => s !== null);
-}
-
-/// The place `s` is known by in what is saved: a community's is its host.
-const keptAs = (s: Space) => s.of ?? s.key;
 
 /// Does `act` with `session`, the engine at `place`, so that what goes
 /// wrong there stops nothing for the others on its connection. Answers
@@ -2417,11 +2390,6 @@ function answers(session: Session): boolean {
   } catch {
     return false;
   }
-}
-
-/// Tells the conversations' engines on `c` that the connection ended.
-function spacesOffline(c: Conn) {
-  for (const s of c.spaces.values()) if (s.session) apart(keptAs(s), s.session, (session) => session.disconnected());
 }
 
 /// What a session gives to send, save and show (`Session.take`).
@@ -5245,7 +5213,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   statuses.begin(session);
   c.signedIn = false;
   endWaits(c);
-  spacesOffline(c);
+  transport.spacesOffline(c);
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.loaded = {};
@@ -9601,8 +9569,6 @@ const ANSWER_CALL_MS = 4_000;
 const ANSWER_LARGE_MS = [ANSWER_BACK_MS, 30_000, 90_000, ANSWER_MS];
 const DRAIN_MS = 5_000;
 
-const awaitsMuch = (c: Conn) => sessionsOf(c).some((session) => session.awaits_much());
-
 /// How long `c`, which should answer within `ms`, is given: `ANSWER_BACK_MS`
 /// where that wasn't enough the last time. Longer only where something large
 /// may be on its way, which counts only once it is here: a slow line would
@@ -9787,16 +9753,6 @@ function unrelay(home: Conn, s: Space, failed: boolean) {
     afterSpace(to, s);
   }
   push();
-}
-
-/// Once the home `c` has stayed unreachable a while, reaches each
-/// conversation relayed through it at its hub directly.
-function unrelayLater(c: Conn) {
-  if (c.host !== saved?.home) return;
-  setTimeout(() => {
-    if (c.signedIn || c.closed) return;
-    for (const s of [...c.spaces.values()]) if (s.relayed) unrelay(c, s, true);
-  }, READ_REPLICA_AFTER_MS);
 }
 
 /// Turns copies of conversation `key` on its members' homes on or off.
@@ -17807,7 +17763,6 @@ const transport = new TransportService({
     doubt(conn.host);
   },
   endWaits: (c) => endWaits(c),
-  spacesOffline: (c) => spacesOffline(c),
   savedHome: () => saved?.home ?? null,
   isOut: (c) => !!(c.screen.view?.removed || saved?.servers[c.host]?.banned),
   unreachable: (conn, offline) => {
@@ -17821,10 +17776,7 @@ const transport = new TransportService({
   },
   copyUnreached: (c) => copyUnreached(c),
   readReplicasLater: (c) => readReplicasLater(c, hostCommunity),
-  unrelayLater: (c) => unrelayLater(c),
-  isThere,
   fail: (c, message, code) => fail(c, message, code),
-  stale,
 });
 
 onmessage = async (event: MessageEvent<Envelope>) => {

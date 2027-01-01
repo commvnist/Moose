@@ -5,12 +5,16 @@
 // end handlers of sockets. It may depend on the pure ways and link helpers
 // and the shared protocol, never on the page.
 
-import type { Connection } from "../shared/protocol";
+import type { Connection, Push } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
-import { ShutOut, afterFailing, asksFirst, doorOf, enter, shutOut, socketAt } from "../shared/ways";
-import { serverName } from "../shared/links";
+import { ShutOut, afterFailing, asksFirst, doorOf, enter, fetch, shutOut, socketAt } from "../shared/ways";
+import { originOf, serverName } from "../shared/links";
 import { StaleKey, storageFailed } from "../shared/store";
-import type { Conn } from "./conn";
+import { keptAs, type Conn } from "./conn";
+import { hub } from "./hub";
+import { CALL_SERVER_TIMEOUT_MS } from "./probe";
+import { READ_REPLICA_AFTER_MS } from "./replicas";
+import { saved } from "./state";
 
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
@@ -21,6 +25,23 @@ const OUT_WAITS_MS = 15 * 60_000;
 /// The longest a timer can wait: with more, the browser runs it at once,
 /// again and again. What is due later is looked at again then.
 export const LONGEST_WAIT_MS = 2 ** 31 - 1;
+
+/// Another tab set this device's lock or changed the account's keys: this
+/// one's are gone, so the page reloads rather than writing what the new key
+/// can't open, or the account as it was.
+export function stale() {
+  postMessage({ type: "reload" } satisfies Push);
+}
+
+/// Whether `host` answers at all, if not a sign-in.
+async function isThere(host: string): Promise<boolean> {
+  try {
+    const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+    return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
+  } catch {
+    return false;
+  }
+}
 
 /// What the transport service asks of the worker around it.
 export interface TransportHost {
@@ -36,16 +57,12 @@ export interface TransportHost {
   noticeMessage(c: Conn, frame: Uint8Array): void;
   connectionEnded(c: Conn, wasSignedIn: boolean): void;
   endWaits(c: Conn): void;
-  spacesOffline(c: Conn): void;
   savedHome(): string | null;
   isOut(c: Conn): boolean;
   unreachable(c: Conn, offline: () => void): void;
   copyUnreached(c: Conn): void;
   readReplicasLater(c: Conn): void;
-  unrelayLater(c: Conn): void;
-  isThere(host: string): Promise<boolean>;
   fail(c: Conn, message: string, code?: string): void;
-  stale(): void;
 }
 
 export class TransportService {
@@ -175,7 +192,7 @@ export class TransportService {
       c.signedIn = false;
       this.host.endWaits(c);
       if (c.session) this.host.apart(c.host, c.session, (session) => session.disconnected());
-      this.host.spacesOffline(c);
+      this.spacesOffline(c);
       if (c.joining && !c.reached) {
         // Closed to make room for others signing in, from anywhere: the
         // server is busy, not this network.
@@ -193,7 +210,7 @@ export class TransportService {
       if (!wasSignedIn) this.host.copyUnreached(c);
       if (c.closed || c.halted) return;
       this.host.readReplicasLater(c);
-      this.host.unrelayLater(c);
+      this.unrelayLater(c);
       // Back off, with jitter, so a restarted server isn't met by every
       // client at once; at least as long as a server that turned this
       // sign-in away asked (close 1013, its reason starting with the whole
@@ -226,7 +243,7 @@ export class TransportService {
   async keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean, anew: boolean) {
     // Where too many are signing in at once it refuses the connection, which
     // looks here as if it were away: its card tells the two apart.
-    const there = c.turnedAway || busy || (await this.host.isThere(c.host));
+    const there = c.turnedAway || busy || (await isThere(c.host));
     if (c.joining !== joining || c.socket || c.closed) return;
     const late = Date.now() >= joining.until;
     // Nothing is kept of a join that didn't start.
@@ -254,7 +271,7 @@ export class TransportService {
   /// Sending without a saved state could lock this device out of a channel
   /// after a reload; reconnecting retries from a clean state.
   unsaved(ws: WebSocket | null, error: unknown) {
-    if (error instanceof StaleKey) this.host.stale();
+    if (error instanceof StaleKey) stale();
     else if (storageFailed(error)) {
       // `stored` connects again: the server is there, so nothing says it isn't.
       if (ws) this.closedUnstored.add(ws);
@@ -274,5 +291,20 @@ export class TransportService {
       },
       Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
     );
+  }
+
+  /// Tells the conversations' engines on `c` that the connection ended.
+  spacesOffline(c: Conn) {
+    for (const s of c.spaces.values()) if (s.session) this.host.apart(keptAs(s), s.session, (session) => session.disconnected());
+  }
+
+  /// Once the home `c` has stayed unreachable a while, reaches each
+  /// conversation relayed through it at its hub directly.
+  private unrelayLater(c: Conn) {
+    if (c.host !== saved?.home) return;
+    setTimeout(() => {
+      if (c.signedIn || c.closed) return;
+      for (const s of [...c.spaces.values()]) if (s.relayed) hub.unrelay(c, s, true);
+    }, READ_REPLICA_AFTER_MS);
   }
 }

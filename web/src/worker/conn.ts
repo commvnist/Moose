@@ -478,3 +478,18 @@ export function onItsOwn(c: Conn, s: Space): boolean {
 export function engineOf(c: Conn): Session | null {
   return c.community ? c.community.session : c.session;
 }
+
+/// The engines on `c`: its own, and its conversations'. Its own community,
+/// handed over to be read from a copy with none read yet (`onItsOwn`), is
+/// left out: it is in the same space as `c`'s own engine, so it would
+/// answer the server's sign-in a second time, and it signs in again once
+/// handed back (`returnCommunity`).
+export function sessionsOf(c: Conn): Session[] {
+  const spaces = [...c.spaces.values()].filter((s) => !onItsOwn(c, s));
+  return [c.session, ...spaces.map((s) => s.session)].filter((s) => s !== null);
+}
+
+/// The place `s` is known by in what is saved: a community's is its host.
+export const keptAs = (s: Space) => s.of ?? s.key;
+
+export const awaitsMuch = (c: Conn) => sessionsOf(c).some((session) => session.awaits_much());
