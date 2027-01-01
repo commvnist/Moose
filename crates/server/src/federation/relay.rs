@@ -47,7 +47,7 @@ use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::hearing::Hearing;
 use crate::identity::{self, Session};
-use crate::limits::Episodes;
+use crate::limits::{Episodes, Limiter, Places};
 use crate::presence::Connected;
 use crate::spaces::Lookup;
 use crate::{App, community, peer};
@@ -252,6 +252,87 @@ impl Homes {
     }
 }
 
+/// What this server counts and holds of relayed requests, as the hub they
+/// are relayed to and as the home that relays them (`App::relay`).
+pub struct Relaying {
+    /// The homes whose members were relayed here lately, and from where.
+    homes: Arc<Homes>,
+    /// Relayed requests waiting for others' large replies to be sent, per
+    /// network they come from (`community::site`): each holds a place of
+    /// those under way (`requests::MOST`) meanwhile.
+    waits: Arc<Places<String>>,
+    /// Relayed requests to join a call, by the home that relays them: each
+    /// waits for LiveKit, which may be down.
+    joins: Arc<Places<Host>>,
+    /// Requests members' homes relay here, per sending network, before
+    /// their signature is checked: a home relays for all its users.
+    ip_limits: Limiter<String>,
+    /// Relayed requests per device, once verified: as one connection's.
+    limits: Limiter<PublicKey>,
+    /// The bytes held of what this server relays for its own people.
+    room: Room,
+    /// Streams of conversations hosted here that members' homes hold open.
+    streams: Mutex<Streams>,
+}
+
+impl Default for Relaying {
+    fn default() -> Self {
+        Self {
+            homes: Arc::default(),
+            waits: Places::new(WAITING_OF_ONE, WAITING),
+            joins: Places::new(JOINS_OF_ONE, JOINS),
+            ip_limits: Limiter::new(NETWORK_PER_SECOND, NETWORK_BURST),
+            limits: Limiter::new(DEVICE_PER_SECOND, DEVICE_BURST),
+            room: Room::default(),
+            streams: Mutex::new(Streams::default()),
+        }
+    }
+}
+
+impl Relaying {
+    /// The homes known by the networks they relayed from, to look one up.
+    pub(crate) fn homes(&self) -> Arc<Homes> {
+        self.homes.clone()
+    }
+
+    /// Counts a request relayed from `network`, before it is checked; on
+    /// refusal, in how many seconds it may be sent.
+    #[doc(hidden)]
+    pub fn may_send_from(&self, network: String, now: Instant) -> Result<(), u64> {
+        self.ip_limits.take(&network, now)
+    }
+
+    /// Counts a relayed request `device` signed; on refusal, in how many
+    /// seconds it may make one.
+    #[doc(hidden)]
+    pub fn may_ask(&self, device: &PublicKey, now: Instant) -> Result<(), u64> {
+        self.limits.take(device, now)
+    }
+
+    /// A place to wait for others' large replies in, unless `site` or all
+    /// relayed requests hold theirs.
+    #[doc(hidden)]
+    pub fn place_to_wait(&self, site: String) -> Option<crate::limits::Place<String>> {
+        self.waits.take(site)
+    }
+
+    /// A place to wait for LiveKit in, unless `home` or all homes hold
+    /// theirs.
+    #[doc(hidden)]
+    pub fn place_to_join(&self, home: Host) -> Option<crate::limits::Place<Host>> {
+        self.joins.take(home)
+    }
+
+    /// Runs `then` unless `device`'s home holds a stream of `space` open
+    /// here; none opens or ends meanwhile.
+    pub(crate) fn if_not_streamed(&self, device: PublicKey, space: u64, then: impl FnOnce()) {
+        let streams = self.streams.lock().expect("relay streams lock");
+        if !streams.has(&(device, space)) {
+            then();
+        }
+    }
+}
+
 fn unsigned(cause: &str) -> Failure {
     peer::refused(
         StatusCode::UNAUTHORIZED,
@@ -340,8 +421,8 @@ async fn relayed(
     body: Body,
 ) -> Result<Relayed, Failure> {
     let ip = client_ip(app.config.behind_proxy, addr, headers);
-    app.relay_ip_limits
-        .take(&community::prefix(ip), Instant::now())
+    app.relay
+        .may_send_from(community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
     // The sender is checked as far as it can be without the body, which
     // its signature covers, before any of the body is read: the header's
@@ -372,8 +453,8 @@ async fn relayed(
 
     let asked = asked(&body, &app.config.domain, space, now_seconds())?;
     let device = asked.device;
-    app.relay_limits
-        .take(&device, Instant::now())
+    app.relay
+        .may_ask(&device, Instant::now())
         .map_err(Failure::limited)?;
     crate::doors::heard(app, &peer).await;
 
@@ -422,7 +503,9 @@ async fn relayed(
     if !fresh {
         return Err(unsigned("a relayed request taken before"));
     }
-    app.homes.note(&peer, community::site(ip), Instant::now());
+    app.relay
+        .homes
+        .note(&peer, community::site(ip), Instant::now());
     crate::failover::note_contact(app, &[space as i64], &peer).await;
     Ok(Relayed {
         service,
@@ -623,7 +706,7 @@ struct OpenStream {
     _end: tokio::sync::oneshot::Sender<()>,
 }
 
-/// A stream's place in `App::relay_streams`, given back when dropped.
+/// A stream's place in `Relaying::streams`, given back when dropped.
 struct Place {
     app: Arc<App>,
     key: (PublicKey, u64),
@@ -639,7 +722,8 @@ impl Place {
     fn take(app: &Arc<App>, server: Host, device: PublicKey, space: u64) -> Result<Self, Failure> {
         let key = (device, space);
         let (place, replaced) = app
-            .relay_streams
+            .relay
+            .streams
             .lock()
             .expect("relay streams lock")
             .take(key, server, STREAMS_PER_SERVER)
@@ -663,7 +747,8 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         self.app
-            .relay_streams
+            .relay
+            .streams
             .lock()
             .expect("relay streams lock")
             .release(&self.key, self.place);
@@ -915,7 +1000,7 @@ impl Relays {
             let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in a moment.");
             Some(to.error(id, &e, cause))
         };
-        let room = &self.app.relay_room;
+        let room = &self.app.relay.room;
         let Some(held) = room.now(&self.session.identity, &relay.hub, body.len()) else {
             return slow_down("relayed bytes held");
         };
@@ -1273,7 +1358,7 @@ impl Link {
                 "it answered more than {most} bytes"
             )));
         }
-        let room = &self.app.relay_room;
+        let room = &self.app.relay.room;
         let held = tokio::time::timeout(timeout, room.hold(&self.person, &self.hub, length))
             .await
             .map_err(|_| Failed::Unreachable("no room to hold the answer".into()))?;
@@ -1349,7 +1434,7 @@ impl<'a> Frames<'a> {
                 }
                 if self.held.is_none() {
                     let app = &self.link.app;
-                    let room = &app.relay_room;
+                    let room = &app.relay.room;
                     let held = room.hold(&self.link.person, &self.link.hub, length).await;
                     self.held = Some(held);
                     self.begun = Some(Instant::now());

@@ -263,18 +263,11 @@ pub struct App {
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
-    /// The homes whose members were relayed here lately, and from where.
-    pub homes: Arc<relay::Homes>,
-    /// Relayed requests waiting for others' large replies to be sent, per
-    /// network they come from (`community::site`): each holds a place of
-    /// those under way (`requests::MOST`) meanwhile.
-    pub relay_waits: Arc<Places<String>>,
+    /// What is counted and held of relayed requests.
+    pub relay: relay::Relaying,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
-    /// Relayed requests to join a call, by the home that relays them: each
-    /// waits for LiveKit, which may be down.
-    pub relay_joins: Arc<Places<moose_identity::address::Host>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_crypto::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -319,11 +312,6 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<moose_identity::address::Host>,
-    /// Requests members' homes relay here, per sending network, before
-    /// their signature is checked: a home relays for all its users.
-    pub relay_ip_limits: Limiter<String>,
-    /// Relayed requests per device, once verified: as one connection's.
-    pub relay_limits: Limiter<moose_crypto::keys::PublicKey>,
     /// Posts to each incoming webhook, by its space.
     pub webhook_posts: Limiter<(u64, u64)>,
     /// Posts that name no webhook, by the network they come from.
@@ -331,11 +319,6 @@ pub struct App {
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
-    /// The bytes held of what this server relays for its own people.
-    pub relay_room: relay::Room,
-    /// Streams of conversations hosted here that members' homes hold open
-    /// (relay.rs).
-    pub relay_streams: std::sync::Mutex<relay::Streams>,
     /// Set once the server stops, so streams it serves (relay.rs) end.
     pub stopping: tokio::sync::watch::Sender<bool>,
     /// Set once the hourly upkeep, which starts with the process, has run:
@@ -490,10 +473,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
-        homes: Arc::default(),
-        relay_waits: Places::new(relay::WAITING_OF_ONE, relay::WAITING),
+        relay: relay::Relaying::default(),
         move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
-        relay_joins: Places::new(relay::JOINS_OF_ONE, relay::JOINS),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -511,14 +492,10 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
-        relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
         webhook_misses: webhooks::miss_limits(),
 
         newcomers: identity::Newcomers::default(),
-        relay_room: relay::Room::default(),
-        relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
         accounts,
@@ -553,7 +530,7 @@ pub fn router(app: Arc<App>) -> Router {
         requests::MOST,
         app.config.behind_proxy,
         app.allowances.clone(),
-        app.homes.clone(),
+        app.relay.homes(),
     );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))

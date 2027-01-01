@@ -1527,7 +1527,7 @@ pub(crate) async fn answer_relayed(
                 if community.is_member(&session.identity).await =>
             {
                 let open = matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open);
-                let waits = app.relay_waits.take(crate::community::site(ip));
+                let waits = app.relay.place_to_wait(crate::community::site(ip));
                 match LargeReply::reserve(app, session.identity) {
                     Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
                     _ => None,
@@ -1538,7 +1538,7 @@ pub(crate) async fn answer_relayed(
             _ => Ok(None),
         };
         let joins = matches!(frame.request, Some(Request::JoinVoice(_)));
-        let join = joins.then(|| app.relay_joins.take(home.clone()));
+        let join = joins.then(|| app.relay.place_to_join(home.clone()));
         match large {
             _ if matches!(join, Some(None)) => {
                 let busy = ApiError::new(

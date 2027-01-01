@@ -1139,7 +1139,7 @@ async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
     });
     let site = moose_server::community::site("127.0.0.1".parse().unwrap());
     let mut waiting = Vec::new();
-    while let Some(one) = a.app.relay_waits.take(site.clone()) {
+    while let Some(one) = a.app.relay.place_to_wait(site.clone()) {
         waiting.push(one);
     }
     let mut ask =
@@ -1177,7 +1177,7 @@ async fn relayed_requests_are_limited_per_network_and_per_device() {
 
     let device = chat.bob.device.public();
     let takes = |at| {
-        let one = || a.app.relay_limits.take(&device, at);
+        let one = || a.app.relay.may_ask(&device, at);
         std::iter::from_fn(|| one().ok()).count()
     };
     assert_eq!((takes(later), takes(second_on)), (60, 20));
@@ -1186,7 +1186,7 @@ async fn relayed_requests_are_limited_per_network_and_per_device() {
 
     let network = moose_server::community::prefix("127.0.0.1".parse().unwrap());
     let takes = |at| {
-        let one = || a.app.relay_ip_limits.take(&network, at);
+        let one = || a.app.relay.may_send_from(network.clone(), at);
         std::iter::from_fn(|| one().ok()).count()
     };
     assert_eq!((takes(later), takes(second_on)), (1000, 500));
@@ -1208,7 +1208,7 @@ async fn few_requests_of_one_home_wait_to_join_a_call() {
         .await
         .unwrap();
     let mut waiting = Vec::new();
-    while let Some(one) = a.app.relay_joins.take(Host::parse(B).unwrap()) {
+    while let Some(one) = a.app.relay.place_to_join(Host::parse(B).unwrap()) {
         waiting.push(one);
     }
     let join = Request::JoinVoice(pb::JoinVoice::default());
