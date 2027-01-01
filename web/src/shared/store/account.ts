@@ -358,7 +358,7 @@ export interface Saved {
   /// The recovery key that friends gave back to this device, until the keys
   /// of the account it came with, `identity`, are replaced.
   cameBack?: { recovery: string; identity: string };
-  /// The threads this account wrote in, as `threadPlace`, newest last.
+  /// The threads this account started or wrote in, as `threadPlace`, newest last.
   inThreads?: string[];
   /// Key changes of friends and verified people, shown until
   /// acknowledged and kept a while after, so each is noted once.

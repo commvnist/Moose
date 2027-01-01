@@ -51,3 +51,51 @@ export function levelIn(
   if (isMuted(whole, now) || isMuted(own, now)) return "none";
   return own?.level ?? whole?.level ?? otherwise;
 }
+
+/// What a server is told beside a device's level, so that with the app closed
+/// the same notifies as with it open (`SetWake`).
+export interface WakePlaces {
+  channels: { channel: number; level: WakeLevel }[];
+  threads: { channel: number; thread: number; follow: boolean }[];
+}
+
+export const NO_PLACES: WakePlaces = { channels: [], threads: [] };
+
+/// The most channels, and the most threads, a server takes.
+const MOST_TOLD = 200;
+
+/// What to tell the server of `where` at `now`: the channels with a level of
+/// their own (a muted one at none), and the threads followed or turned off,
+/// those chosen for and those in `inThreads`, which are as `threadPlace` with
+/// the newest last. Where there are too many, those chosen last are kept, then
+/// those written in last. Nothing of a place muted for good.
+export function wakePlaces(entries: PlaceEntry[], inThreads: string[], where: string, now: number): WakePlaces {
+  const standing = entries.filter((e) => e.addedAt > (e.removedAt ?? 0)).sort((a, b) => b.addedAt - a.addedAt);
+  if (standing.find((e) => e.place === where)?.until === FOR_GOOD) return NO_PLACES;
+  const within = `${where}#`;
+  const named = (place: string) => (place.startsWith(within) ? /^(\d+)(?::(\d+))?$/.exec(place.slice(within.length)) : null);
+  const channels: WakePlaces["channels"] = [];
+  const threads = new Map<string, WakePlaces["threads"][number]>();
+  const thread = (place: string, channel: string, root: string, follow: boolean) => {
+    if (!threads.has(place)) threads.set(place, { channel: Number(channel), thread: Number(root), follow });
+  };
+  for (const e of standing) {
+    const [, channel, root] = named(e.place) ?? [];
+    if (!channel) continue;
+    if (root) {
+      if (e.level) thread(e.place, channel, root, e.level !== "none");
+      continue;
+    }
+    const level = isMuted(e, now) ? "none" : e.level;
+    if (level) channels.push({ channel: Number(channel), level });
+  }
+  for (const place of [...inThreads].reverse()) {
+    const [, channel, root] = named(place) ?? [];
+    if (channel && root) thread(place, channel, root, true);
+  }
+  // In one order, so that the same choice reads the same.
+  return {
+    channels: channels.slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel),
+    threads: [...threads.values()].slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel || a.thread - b.thread),
+  };
+}

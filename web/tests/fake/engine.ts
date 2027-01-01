@@ -315,6 +315,16 @@ class Engine {
     this.out.push(bytes({ names: add, drops: remove }));
     return true;
   }
+  /// Whether its log lists this device, as a test has it, and the wakes it
+  /// was told of since.
+  listed = false;
+  wakes: { token: string; level: string; places: unknown }[] = [];
+  lists_this_device() {
+    return this.listed;
+  }
+  set_wake(token: string, level: string, places: string) {
+    this.wakes.push({ token, level, places: JSON.parse(places) });
+  }
   /// It knows no one, so no one mentions its person.
   mentions_me() {
     return false;
@@ -462,7 +472,7 @@ class Engine {
 function session(space: string, engine = new Engine(space)): Session {
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "heardAgain" || name === "settles" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "heardAgain" || name === "settles" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes" || name === "wakes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

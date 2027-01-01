@@ -31,7 +31,8 @@ and Caddy (for HTTPS).
   direct messages, groups and mentions. They also come with the app closed:
   on the website through the browser, in the Android app over its own
   connection to your server. The desktop app shows them only while it runs. The push that wakes
-  a device carries no message.
+  a device carries no message. The level of each channel, mutes and followed
+  threads hold with the app closed too.
 - **Deleting.** Your own messages go from the server and, as they connect,
   from everyone's devices; what someone kept elsewhere stays theirs.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
@@ -436,8 +437,12 @@ machines they can run at once.
   sees which messages share a thread and how many replies each has, and
   when a pin list changes and who sent it. It doesn't see which messages a
   list pins, though a device fetching a pinned message older than the page
-  it loaded shows the server that message's id. LiveKit sees who is in
-  which call.
+  it loaded shows the server that message's id. Where notifications with the
+  app closed are on, a community's server is also told which channels a
+  device chose a level for or muted, and which threads it follows or turned
+  off. Threads you start or write in are followed, so this tells it roughly
+  where you write. Turned off, nothing of it is sent, and the server forgets
+  what it had. LiveKit sees who is in which call.
 - **When you speak in a call.** Neither the call server nor anyone watching
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
@@ -456,7 +461,8 @@ machines they can run at once.
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
   network address, whoever runs a server can often tell the sender of the
-  others too.
+  others too. With notifications for the closed app on, it also knows which
+  threads you follow, among them those you write in (see *What servers see*).
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

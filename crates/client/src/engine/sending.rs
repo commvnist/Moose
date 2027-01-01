@@ -625,17 +625,25 @@ impl Engine {
 
     /// Asks this space's server to wake this device through its home
     /// (`token` from the home's `POST /v1/push/tokens`) at `level` while
-    /// it isn't connected; an empty token stops it. Answered only on
+    /// it isn't connected; an empty token stops it. `channels` and `threads`
+    /// are those chosen here, in place of any given before. Answered only on
     /// refusal, with [`Event::WakeRefused`].
-    pub fn set_wake(&mut self, token: Vec<u8>, level: pb::WakeLevel, now_ms: u64) {
+    pub fn set_wake(
+        &mut self,
+        token: Vec<u8>,
+        level: pb::WakeLevel,
+        channels: Vec<pb::ChannelWake>,
+        threads: Vec<pb::ThreadWake>,
+        now_ms: u64,
+    ) {
         self.set_time(now_ms);
         self.request(
             Pending::SetWake,
             Request::SetWake(pb::SetWake {
                 token,
                 level: level as i32,
-                channels: Vec::new(),
-                threads: Vec::new(),
+                channels,
+                threads,
             }),
         );
         self.pump();

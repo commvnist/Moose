@@ -34,6 +34,8 @@ export interface Wakeful {
   /// What became of this device's wake here since it last signed in: to be
   /// asked for, asked for at a level, or not to be had. Absent before that.
   wakeAsked?: "due" | WakeLevel | "failed";
+  /// What the latest ask told: the level, and the chosen places as JSON.
+  wakeTold?: { level: string; places: string };
   /// How often it was refused there for a move that hadn't landed yet.
   wakeTries?: number;
   /// The name last kept for its pushes.

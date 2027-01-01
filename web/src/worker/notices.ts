@@ -11,9 +11,10 @@ import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
 import { shownName } from "../shared/names";
 import { numberOf } from "../shared/rich";
-import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../shared/levels";
+import { FOR_GOOD, isMuted, levelIn, NO_PLACES, threadPlace, wakePlaces, type PlaceEntry } from "../shared/levels";
 import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
 import { changePushNames, type SavedNotify, type KeptMessage } from "../shared/store";
+import { WakeAsks } from "../shared/wakeAsks";
 import { blockedIn } from "./blocking";
 import { serverNow, type Keeper } from "./conn";
 import { hub } from "./hub";
@@ -34,7 +35,7 @@ const NOTIFY_FRESH_SECONDS = 120;
 /// How often a wake refused for a move that hasn't landed yet is asked again.
 const WAKE_TRIES = 7;
 
-/// Threads remembered as written in.
+/// Threads remembered as started or written in.
 const IN_THREADS = 500;
 
 /// How many messages of one number are looked through for the one a thread is
@@ -52,6 +53,8 @@ export class NoticesService {
   /// Who started threads whose root isn't loaded, once looked up among the
   /// kept messages; undefined while that is under way.
   readonly threadStarters = new Map<string, string | null | undefined>();
+  /// Asks for a wake whose list of places alone changed.
+  private readonly listAsks = new WakeAsks<Keeper>();
 
   constructor(private readonly host: NoticesHost) {}
 
@@ -88,12 +91,18 @@ export class NoticesService {
     );
   }
 
-  /// Keeps that this account wrote in `m`'s thread: the reply itself may be
-  /// too far back to be loaded when the next one comes.
-  private wroteIn(place: string, m: KeptMessage) {
-    const key = threadPlace(place, m.channel, m.thread!.id);
+  /// Keeps that this account started or wrote in the thread under message
+  /// `root`: the reply, or the start, may be too far back to be loaded when
+  /// the next one comes, and with the app closed the server goes by this.
+  /// `wrote`: it did just now, which keeps it the longest.
+  private keepThread(place: string, channel: number, root: number, wrote: boolean) {
+    const key = threadPlace(place, channel, root);
     const list = saved!.inThreads ?? [];
-    if (!list.includes(key)) saved!.inThreads = [...list, key].slice(-IN_THREADS);
+    if (list.at(-1) === key || (!wrote && list.includes(key))) return;
+    saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
+    const c = conns.get(place);
+    // Once the events at hand are dealt with, as it goes through the session.
+    if (c) queueMicrotask(() => void this.wake(c.host, c.community ?? c, false));
   }
 
   /// Whether replies in the thread `root` count as mentions: as chosen for
@@ -133,7 +142,12 @@ export class NoticesService {
   notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
     const notify = saved?.notify;
     const view = k.screen.view;
-    if (view && m.sender === view.me && m.thread) this.wroteIn(place, m);
+    if (view && !conversation && m.sender === view.me) {
+      const channel = view.community?.channels.find((c) => c.id === m.channel);
+      if (m.thread) this.keepThread(place, m.channel, m.thread.id, true);
+      // A forum's post and a library's item are followed by who made them.
+      else if (channel?.forum || channel?.library) this.keepThread(place, m.channel, numberOf(m), true);
+    }
     if (this.host.dnd()) return;
     if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
     if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
@@ -141,6 +155,8 @@ export class NoticesService {
     if (level === "none") return;
     const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
     const answer = !mention && !!m.thread && this.follows(place, k, m.channel, m.thread);
+    // Also one followed as this account started it, which nothing else keeps.
+    if (answer) this.keepThread(place, m.channel, m.thread!.id, false);
     if (!mention && !answer && m.thread) {
       const key = threadPlace(place, m.channel, m.thread.id);
       // Turned off in this thread, its replies notify of nothing more.
@@ -222,29 +238,50 @@ export class NoticesService {
   }
 
   /// Gives the server of `place` (a community's host or a conversation's
-  /// key) this device's wake at its level, once push is on; with
-  /// notifications off or the level "none", takes it away. Asks once per
-  /// sign-in and level. A token is made once per place and kept, so a
+  /// key) this device's wake at its level, with the channels and threads
+  /// chosen there, once push is on; with notifications off, or nothing to
+  /// notify of, takes it away. Asks once per sign-in and change, and for a
+  /// change of the chosen places alone at most every 10 seconds (`gathered`:
+  /// that wait is over). A token is made once per place and kept, so a
   /// reconnection renews the same one.
-  async wake(place: string, k: Keeper, conversation: boolean) {
+  async wake(place: string, k: Keeper, conversation: boolean, gathered = false) {
     const account = saved;
     const notify = account?.notify;
     const session = k.session;
     if (!notify || !account?.token || !session?.lists_this_device()) return;
-    const level = !notify.on || !notify.push?.on ? "none" : this.levelOf(place, conversation);
-    const asks = k.wakeAsked !== undefined && k.wakeAsked !== level;
-    if (asks) k.wakeAsked = level;
-    if (level === "none") {
+    const on = notify.on && !!notify.push?.on;
+    const level = on ? this.levelOf(place, conversation) : "none";
+    // Nothing of it leaves the device while no push would come of it.
+    const places = on && !conversation ? wakePlaces(account.places ?? [], account.inThreads ?? [], place, Date.now()) : NO_PLACES;
+    // A wake at "none" stands only for channels that notify by a level of their own.
+    const wanted = level !== "none" || places.channels.some((c) => c.level !== "none");
+    const told = wanted ? { level, places: JSON.stringify(places) } : { level: "off", places: JSON.stringify(NO_PLACES) };
+    const before = k.wakeTold;
+    const again = k.wakeAsked === "due" || k.wakeAsked === "failed";
+    let asks = k.wakeAsked !== undefined && (again || before?.level !== told.level || before.places !== told.places);
+    if (asks && !again && !gathered && before?.level === told.level) {
+      this.listAsks.soon(k, () => void this.wake(place, k, conversation, true));
+      asks = false;
+    }
+    // What is set there, by which the worker knows whether one is: "mentions"
+    // also stands for a wake of some channels alone.
+    const set = wanted ? (level === "none" ? "mentions" : level) : "none";
+    if (asks) {
+      k.wakeAsked = set;
+      k.wakeTold = told;
+      this.listAsks.asked(k);
+    }
+    if (!wanted) {
       this.wakeRefused.delete(place);
       if (!asks || !notify.tokens[place]) return;
-      session.set_wake("", "none", Date.now());
+      session.set_wake("", "none", told.places, Date.now());
     } else {
       if (!notify.tokens[place]) {
         // The first to ask makes the token.
         if (!asks) return;
         const r = await this.host.authed(account.token, "POST", "/v1/push/tokens").catch(() => null);
         if (!r?.ok) {
-          if (k.wakeAsked === level) k.wakeAsked = "failed";
+          if (k.wakeTold === told) k.wakeAsked = "failed";
           return;
         }
         const made = (await r.json()) as { id: string; token: string };
@@ -255,10 +292,10 @@ export class NoticesService {
       if (!saved || !notify.tokens[place]) return;
       const token = notify.tokens[place];
       await this.nameToken(token, place, k, conversation);
-      if (!asks || k.session !== session || k.wakeAsked !== level) return;
+      if (!asks || k.session !== session || k.wakeTold !== told || k.wakeAsked !== set) return;
       // The notice shows only the latest answer.
       this.wakeRefused.delete(place);
-      session.set_wake(token, level, Date.now());
+      session.set_wake(token, level, told.places, Date.now());
     }
     const c = allConns().find((c) => c === k);
     if (c) hub.after(c);

@@ -9787,3 +9787,42 @@ test("where a text under a member's key names somebody else, their home settles 
   await says(next, HUB, { space: "", community: { members: members.slice(1, 2) }, events: [{ type: "signedIn", member: true }] });
   await expect.poll(async () => (await at(next)).shown).toEqual([["m2", "m2", "unread", true]]);
 });
+
+/// An account whose home can wake this device, signed in there, and what its
+/// engine was told of the wake.
+async function woken(context: BrowserContext, more: Record<string, unknown> = {}) {
+  const notify = { on: true, text: true, levels: {}, push: { on: true }, tokens: { [HOME]: "A".repeat(54) } };
+  await device(context, false, { token: "t", places: [], notify, ...more });
+  const app = await tab(context);
+  await app.worker.evaluate((home) => {
+    const g = globalThis as any;
+    g.marks = true;
+    g.inside.conns.get(home).session.listed = true;
+  }, HOME);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const told = (): Promise<any> => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.wakes.at(-1), HOME);
+  return { app, told };
+}
+
+test("a channel's level holds with the app closed", async ({ context }) => {
+  const { app, told } = await woken(context, { inThreads: [`${HOME}#2:9`] });
+  const followed = [{ channel: 2, thread: 9, follow: true }];
+  await expect.poll(told).toMatchObject({ level: "mentions", places: { channels: [], threads: followed } });
+  await ask(app, { op: "place", place: `${HOME}#2`, level: "all" });
+  await expect
+    .poll(told, { timeout: 30_000 })
+    .toMatchObject({ level: "mentions", places: { channels: [{ channel: 2, level: "all" }], threads: followed } });
+  // Turned off, nothing of it is told, and the server forgets what it had.
+  await ask(app, { op: "notify", on: false });
+  await expect.poll(told).toEqual({ token: "", level: "none", places: { channels: [], threads: [] } });
+});
+
+test("a mute ends and the server is told", async ({ context }) => {
+  const { app, told } = await woken(context);
+  await expect.poll(told).toMatchObject({ places: { channels: [] } });
+  await ask(app, { op: "place", place: `${HOME}#2`, level: "all", until: Date.now() + 15_000 });
+  const channels = async () => (await told()).places.channels;
+  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "none" }]);
+  await expect.poll(channels, { timeout: 30_000 }).toEqual([{ channel: 2, level: "all" }]);
+});
+
