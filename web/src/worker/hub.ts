@@ -18,6 +18,7 @@ export interface Hub {
   close: (c: Conn) => void;
   returnCommunity: (c: Conn, s: Space) => void;
   readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
+  unrelay: (home: Conn, s: Space, failed: boolean) => void;
 }
 
 const early = (name: keyof Hub) => (): never => {
@@ -37,6 +38,7 @@ export const hub: Hub = {
   close: early("close"),
   returnCommunity: early("returnCommunity"),
   readFrom: early("readFrom"),
+  unrelay: early("unrelay"),
 };
 
 let joined = false;
