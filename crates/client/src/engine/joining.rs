@@ -168,7 +168,7 @@ impl Engine {
             .keys()
             .filter(|d| !members.contains(d) || returned.contains(d))
             .filter(|d| match s.unordered {
-                true => self.may_be_started_with(d),
+                true => self.groups.may_be_started_with(d, self.out.clock.now_ms),
                 false => self.may_be_claimed(d),
             })
             .copied()
@@ -446,17 +446,6 @@ impl Engine {
         self.send_next(slot)
     }
 
-    /// Whether `device` may be asked for: not where it had no key packages,
-    /// or none of use, a while ago.
-    pub(crate) fn may_be_claimed(&self, device: &PublicKey) -> bool {
-        let wait = |times: usize| {
-            let last = UNCLAIMABLE_WAITS_MS.len() - 1;
-            UNCLAIMABLE_WAITS_MS[times.saturating_sub(1).min(last)]
-        };
-        let found = self.unclaimable.get(device);
-        found.is_none_or(|u| self.out.clock.now_ms.saturating_sub(u.at) >= wait(u.times))
-    }
-
     fn claim_each(&mut self, slot: Id, devices: Vec<PublicKey>) {
         for device in devices {
             self.request(
@@ -466,19 +455,6 @@ impl Engine {
                 }),
             );
         }
-    }
-
-    /// The same for whoever starts a group: it would be without the device,
-    /// so what was wrong with its packages before doesn't count.
-    fn may_be_started_with(&self, device: &PublicKey) -> bool {
-        let found = self.unclaimable.get(device);
-        found.is_none_or(|u| !u.none || self.out.clock.now_ms.saturating_sub(u.at) >= HAD_NONE_MS)
-    }
-
-    pub(crate) fn found_unclaimable(&mut self, device: PublicKey, none: bool) {
-        let found = self.unclaimable.entry(device).or_default();
-        (found.at, found.none) = (self.out.clock.now_ms, none);
-        found.times += 1;
     }
 
     /// `package` is empty where there is none.

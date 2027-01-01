@@ -29,6 +29,7 @@ use slot::Slot;
 
 pub(crate) mod apart;
 mod changes;
+mod claims;
 mod keys;
 mod look;
 pub(crate) mod missing_keys;
@@ -106,6 +107,9 @@ pub(crate) struct Groups {
     openings: Box<Openings>,
     /// Keys other members told, until one opens a text.
     pub(crate) told: told_keys::Told,
+    /// Devices whose key package request found none, or none that can be
+    /// used.
+    unclaimable: BTreeMap<PublicKey, Unclaimable>,
     /// The keyring requests this device answered lately, by who asked.
     pub(crate) answered: Answered,
     /// Each channel's keys kept outside a group, its place in one, and what
@@ -113,6 +117,16 @@ pub(crate) struct Groups {
     pub(crate) channels: BTreeMap<Id, ChannelKeys>,
     /// Each group this device holds or works on, by its named slot.
     pub(crate) slots: BTreeMap<Id, Slot>,
+}
+
+/// A device that couldn't be added.
+#[derive(Default)]
+pub(crate) struct Unclaimable {
+    /// When that was found (ms).
+    pub(crate) at: u64,
+    pub(crate) times: usize,
+    /// The server had no package of it, rather than none of use.
+    pub(crate) none: bool,
 }
 
 /// Kept keys as they are saved: each epoch's first confirmed key, else its

@@ -1699,7 +1699,7 @@ fn carried_document(entry: &Signed) -> Option<Document> {
 pub(crate) mod tests {
     use super::*;
     use crate::engine::tests::{T0, engine};
-    use crate::groups::{Around, Groups, Online};
+    use crate::groups::{Around, Groups, Online, Unclaimable};
     use crate::history::Replay;
     use crate::layout::{Layout, Seen};
     use crate::names::names_keys::Read;

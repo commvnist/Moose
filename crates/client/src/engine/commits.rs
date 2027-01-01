@@ -668,7 +668,7 @@ impl Engine {
                         .get(d)
                         .is_some_and(|c| c.as_ref().is_some_and(|p| !p.is_empty()))
                 };
-                self.unclaimable.retain(|d, _| !had(d));
+                self.groups.had_packages(had);
                 // Sealing it used a secret up, and it may wait its turn.
                 self.keep(Keep::Now);
                 self.request(

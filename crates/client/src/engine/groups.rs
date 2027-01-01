@@ -99,6 +99,17 @@ impl Engine {
         self.groups_around().new_group(slot, at, head)
     }
 
+    /// [`Groups::may_be_claimed`].
+    pub(crate) fn may_be_claimed(&self, device: &PublicKey) -> bool {
+        self.groups.may_be_claimed(device, self.out.clock.now_ms)
+    }
+
+    /// [`Groups::found_unclaimable`].
+    pub(crate) fn found_unclaimable(&mut self, device: PublicKey, none: bool) {
+        let now = self.out.clock.now_ms;
+        self.groups.found_unclaimable(device, none, now);
+    }
+
     /// [`Groups::drop_unordered`].
     pub(crate) fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
         self.groups.drop_unordered(&self.device, slot)
@@ -189,7 +200,7 @@ impl Engine {
     pub(crate) fn asked_to_add_anew(&mut self, ask: &pb::ToAddAnew) {
         let (groups, around, _) = self.groups_parts();
         if let Some(device) = groups.asked_to_add_anew(&around, ask) {
-            self.unclaimable.remove(&device);
+            self.groups.may_be_claimed_again(&device);
             self.sync_slot(ask.group);
         }
     }

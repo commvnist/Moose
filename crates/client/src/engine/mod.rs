@@ -57,9 +57,6 @@ pub struct Engine {
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.
     messages: crate::messages::Messages,
-    /// Devices whose key package request found none, or none that can be
-    /// used, with when (ms).
-    unclaimable: BTreeMap<PublicKey, Unclaimable>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
@@ -92,7 +89,6 @@ impl Engine {
             outbox: Default::default(),
             layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),
-            unclaimable: BTreeMap::new(),
             open_channel: None,
             history: Default::default(),
             replay: crate::history::Replay {

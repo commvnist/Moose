@@ -34,7 +34,7 @@ impl Engine {
             Some(E::GroupBehind(b)) => {
                 // Readers changed, or a device that had no key packages of use
                 // published some: ask for every missing device again.
-                self.unclaimable.clear();
+                self.groups.all_may_be_claimed();
                 if self.replay.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
                     self.fetch_entries();
                 }

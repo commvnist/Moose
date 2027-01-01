@@ -1,6 +1,7 @@
 //! Narrow test accessors for the engine.
 
 use crate::group_names::GroupNames;
+use crate::groups::Unclaimable;
 use crate::*;
 
 /// Narrow test accessors for state `Engine` still owns directly. Tests use
@@ -463,7 +464,7 @@ impl Engine {
     }
 
     pub(crate) fn unclaimable_mut(&mut self) -> &mut BTreeMap<PublicKey, Unclaimable> {
-        &mut self.unclaimable
+        self.groups.unclaimable_mut()
     }
 
     pub(crate) fn clear_inflight_requests(&mut self) {

@@ -340,15 +340,6 @@ fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
         .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
 }
 
-/// A device that couldn't be added.
-#[derive(Default)]
-struct Unclaimable {
-    at: u64,
-    times: usize,
-    /// The server had no package of it, rather than none of use.
-    none: bool,
-}
-
 const UNOPENED: &str = "A message couldn't be opened, so it isn't shown.";
 
 /// How many of this device's texts a hub took are kept to send again

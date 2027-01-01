@@ -36,7 +36,7 @@ impl Engine {
         self.session.clear_before_switch();
         self.out.requests.clear_submitted();
         // An announcement may have been missed while away.
-        self.unclaimable.clear();
+        self.groups.all_may_be_claimed();
         self.session.set_signed_in(false);
         self.names.names_disconnected(self.out.clock.now_ms);
         self.session.clear_door();
