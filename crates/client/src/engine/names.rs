@@ -6,7 +6,7 @@ use crate::layout::{Layout, Seen};
 use crate::names::behind::{Commitment, Written};
 use crate::names::called::{Called, Last};
 use crate::names::lost::Refused;
-use crate::names::telling::{PAGES_COME_MS, text_channels};
+use crate::names::telling::{Left, Look, PAGES_COME_MS, Taker, Tells, text_channels};
 use crate::names::{Around, Came, Names, Standing, ToSubmit};
 use crate::out::{Clock, Out};
 use crate::session::Session;
@@ -459,6 +459,158 @@ impl Engine {
         if let Some(key) = self.names.first_names_key(community) {
             self.device.carry_names_key(key);
         }
+    }
+
+    /// Whether the group in `slot` has reached what the log asks of it, which
+    /// a message with a newer names key needs.
+    fn takes_names_key(&self, slot: Id) -> bool {
+        let newest = self.slot_newest(slot);
+        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        group
+            .and_then(Group::head)
+            .is_some_and(|head| head.sequence >= newest)
+    }
+
+    /// The group in `slot` as telling a key goes by it: as it is now, not to
+    /// be kept past anything that changes it.
+    fn names_taker(&self, slot: Id) -> Taker {
+        let takes = self.takes_names_key(slot);
+        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        Taker {
+            slot,
+            takes,
+            may_move: !takes && self.may_commit(slot),
+            inside: group.is_some(),
+        }
+    }
+
+    /// Has `telling_tick` look in `after` ms, or sooner where it will
+    /// already, where a key is still to be told.
+    pub(crate) fn plan_telling(&mut self, after: u64) {
+        let (names, around, _) = self.names_parts();
+        names.plan_telling(&around, after);
+    }
+
+    /// The log took this device's `entry`, which makes the change `plain`
+    /// before its names were sealed.
+    pub(crate) fn named_names_key(&mut self, entry: &Signed, plain: Option<&Change>) {
+        let (names, around, _) = self.names_parts();
+        match names.named_names_key(&around, entry, plain) {
+            Look::No => {}
+            Look::Now => self.telling_tick(),
+        }
+    }
+
+    pub(crate) fn telling_wakeup(&self) -> Option<u64> {
+        self.names.telling_wakeup(&self.session)
+    }
+
+    /// Tells the key in the groups where this device's turn has come, and
+    /// looks where else it is to be told, for one key after another.
+    pub(crate) fn telling_tick(&mut self) {
+        loop {
+            let now = self.out.clock.now_ms;
+            let Some(due) = self.names.telling_due(&self.session, now) else {
+                return;
+            };
+            for slot in due.turns {
+                self.tell_in(slot);
+                self.sync_slot(slot);
+            }
+            if !(due.looks && self.tell_names_key()) {
+                return;
+            }
+        }
+    }
+
+    /// Tells the key in the groups that reach whoever it hasn't. Returns
+    /// whether it is done with it, so that another may be due.
+    fn tell_names_key(&mut self) -> bool {
+        let waits: BTreeSet<Id> = self.names.telling_waits().collect();
+        let texts = self.text_channel_ids().into_iter();
+        let mut slots: BTreeSet<Id> = texts.filter_map(|ch| self.slot_of(ch)).collect();
+        slots.extend(waits);
+        let takers: Vec<Taker> = slots.into_iter().map(|s| self.names_taker(s)).collect();
+        let (names, around, out) = self.names_parts();
+        match names.tell_names_key(&around, out, &takers) {
+            Tells::Done => true,
+            Tells::In(slots) => {
+                // Each is looked at anew: a sync comes between them.
+                for slot in slots {
+                    self.names.row_goes(self.out.clock.now_ms);
+                    self.tell_in(slot);
+                    self.sync_slot(slot);
+                }
+                false
+            }
+        }
+    }
+
+    /// Before `entry`, just come: the members who see no text channel, where
+    /// it may let them into one and there is a newer names key to have.
+    pub(crate) fn members_in_no_channel(&self, entry: &pb::CommunityEntry) -> BTreeSet<PublicKey> {
+        let fetching = self.fetching_entries();
+        self.names
+            .members_in_no_channel(&self.names_around(), fetching, entry)
+    }
+
+    /// After an entry, which may have let those of `blind` into a channel.
+    pub(crate) fn telling_after(&mut self, blind: &BTreeSet<PublicKey>) {
+        let stuck = (self.names.telling_waits()).any(|slot| !self.names_taker(slot).may_take());
+        let (names, around, _) = self.names_parts();
+        names.telling_after(&around, stuck, blind);
+    }
+
+    /// Queues the message that tells the key in the group in `slot`, if it
+    /// is to be told there, none is waiting, and whoever went is out of it.
+    pub(crate) fn tell_in(&mut self, slot: Id) {
+        let now = self.out.clock.now_ms;
+        if !(self.names.is_to_tell(slot)
+            && self.takes_names_key(slot)
+            && self.names.turn_has_come(slot, now))
+        {
+            return;
+        }
+        let Some(group) = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+            return;
+        };
+        let channels = self.slot_channels(slot);
+        let queued = |ch: &Id| {
+            let outbox = self.outbox.queues.get(ch);
+            outbox.is_some_and(|o| o.iter().any(|o| matches!(o, Outgoing::NamesKey)))
+        };
+        if channels.iter().any(queued) {
+            return;
+        }
+        let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && self.reads_texts(**ch);
+        if let Some(&channel) = channels.iter().find(carried) {
+            let queue = self.outbox.queues.entry(channel).or_default();
+            queue.push_back(Outgoing::NamesKey);
+        }
+    }
+
+    /// The server took a message of the group in `slot` that carried the
+    /// names key `id`.
+    pub(crate) fn told_names_key(&mut self, slot: Id, id: KeyId) {
+        let channels = self.slot_channels(slot);
+        match self.names.told_names_key(&mut self.out, channels, slot, id) {
+            Left::Waits => {}
+            Left::Nothing => {
+                if self.tell_names_key() {
+                    self.telling_tick();
+                }
+            }
+        }
+    }
+
+    /// A message in `channel` carried the names key `id`.
+    pub(crate) fn heard_names_key(&mut self, channel: Id, id: KeyId) {
+        let Some(slot) = self.slot_of(channel) else {
+            return;
+        };
+        let (names, around, _) = self.names_parts();
+        let carried = names.heard_names_key(&around, id);
+        self.told_names_key(slot, carried.0);
     }
 
     /// Takes a names key from `from`. A new one is carried, may open

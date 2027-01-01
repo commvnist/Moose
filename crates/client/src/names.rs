@@ -6,12 +6,10 @@
 //! state, member bindings and the log-name cache are private here. What names
 //! decide by is lent to them ([`Around`], [`Standing`]), and what they ask and
 //! tell goes to `Out`; the sequences with other modules are in
-//! `engine/names.rs`. Telling a key still reads and changes engine state
-//! through [`host::NamesHost`], and [`host::NamesView`] where it only reads.
+//! `engine/names.rs`.
 
 pub(crate) mod behind;
 pub(crate) mod called;
-mod host;
 pub(crate) mod leaving;
 pub(crate) mod lost;
 pub(crate) mod telling;
@@ -35,8 +33,6 @@ use crate::layout::Seen;
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::{Engine, Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE};
-use host::NamesHost;
-pub(crate) use host::NamesView;
 use moose_e2ee::encryption::Head;
 use telling::Telling;
 
@@ -501,13 +497,6 @@ impl Names {
 }
 
 impl Engine {
-    fn with_names<T>(&mut self, f: impl FnOnce(&mut Names, &mut NamesHost<'_>) -> T) -> T {
-        let mut names = std::mem::take(&mut self.names);
-        let result = f(&mut names, &mut NamesHost::new(self));
-        self.names = names;
-        result
-    }
-
     pub(crate) fn own_profile(&self) -> &Vec<u8> {
         &self.names.own_profile
     }
@@ -527,48 +516,11 @@ impl Engine {
 
     #[cfg(test)]
     pub(crate) fn names_key_to_tell(&self) -> Option<KeyId> {
-        self.names.names_key_to_tell(&NamesView::new(self))
-    }
-
-    pub(crate) fn plan_telling(&mut self, after: u64) {
-        self.with_names(|names, host| names.plan_telling(host, after));
-    }
-
-    pub(crate) fn named_names_key(&mut self, entry: &Signed, plain: Option<&Change>) {
-        self.with_names(|names, host| names.named_names_key(host, entry, plain));
-    }
-
-    pub(crate) fn telling_wakeup(&self) -> Option<u64> {
-        self.names.telling_wakeup(&NamesView::new(self))
-    }
-
-    pub(crate) fn telling_tick(&mut self) {
-        self.with_names(|names, host| names.telling_tick(host));
-    }
-
-    pub(crate) fn members_in_no_channel(&self, entry: &pb::CommunityEntry) -> BTreeSet<PublicKey> {
-        self.names
-            .members_in_no_channel(&NamesView::new(self), entry)
-    }
-
-    pub(crate) fn telling_after(&mut self, blind: &BTreeSet<PublicKey>) {
-        self.with_names(|names, host| names.telling_after(host, blind));
-    }
-
-    pub(crate) fn tell_in(&mut self, slot: Id) {
-        self.with_names(|names, host| names.tell_in(host, slot));
-    }
-
-    pub(crate) fn told_names_key(&mut self, slot: Id, id: KeyId) {
-        self.with_names(|names, host| names.told_names_key(host, slot, id));
+        self.names.names_key_to_tell(&self.names_around())
     }
 
     pub(crate) fn names_key_untold(&mut self, slot: Id) {
         self.names.names_key_untold(slot);
-    }
-
-    pub(crate) fn heard_names_key(&mut self, channel: Id, id: KeyId) {
-        self.with_names(|names, host| names.heard_names_key(host, channel, id));
     }
 
     /// Whether what names are shown by changed since the last call.
