@@ -121,11 +121,11 @@ Today's default limit is 100 MB. These stand in the way of more:
 - **Only large files take the new ways.** Up to 16 MB goes up in one piece, and up to 50 MB is opened in memory, as today.
 - **A limit of its own:** `MOOSE_MAX_LIBRARY_FILE_MB`, 2,000 by default. Chat keeps `MOOSE_MAX_FILE_MB`.
 - **The server already answers range requests,** and files are already sealed in separate chunks. The file format doesn't change.
-- **Saving.** The desktop app and Chromium browsers write straight to the file the person picks. Other browsers write to the browser's private storage first, then hand the file over and delete it, so they need the space twice for a moment. Android writes pieces already. The desktop app refuses the needed browser permission today, so that is opened for the app's own pages alone.
+- **Saving.** The desktop app and Chromium browsers write straight to the file the person picks. Other browsers write to the browser's private storage first, then hand the file over and delete the copy an hour or more later, as a page can't tell when the download has ended. They need the space twice until then, and say so where the browser gives too little. Android writes pieces already. The desktop app refuses the needed browser permission today, so that is opened for the app's own pages alone.
 - **A file counts as saved only once its last chunk has opened.** Anything cut short or altered is deleted, with an error.
 - **Never seal changed bytes under the same key.** Each chunk's nonce is its number, so resuming with a file that changed would expose both versions. An upload resumes only from the same file, held open by the app. After a restart, or if the file changed, it starts again with a new key.
 
-Part 1 begins with a short trial of saving 2 GB in Chromium, Firefox, WebKit, Electron and Android. Its result may change "Saving" above.
+Part 1 begins with a short trial of saving 2 GB in Chromium, Firefox, WebKit, Electron and Android. Done on 1 January 2027 on Linux: 2 GB were saved whole in Chromium, Electron and Firefox, with no more than about 90 MB of memory in the page for it, or 160 MB in Electron. The WebKit build tried gave a page 1,000 MB of storage, so 2 GB failed there and 900 MB worked. Safari itself, Windows, macOS and Android weren't tried.
 
 ## Part 3, the forum
 
