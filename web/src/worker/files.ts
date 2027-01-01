@@ -67,8 +67,7 @@ export interface Upload {
   /// The SHA-256 of the file as sent, once it is up; of a set's files, and of
   /// those that went in pieces.
   sha256?: string;
-  /// Whether anything was sealed under its key to be sent in pieces: another
-  /// try takes another key.
+  /// Whether anything was sealed under its key: another try takes another key.
   used?: boolean;
   /// What is sent (`chosen` until its hidden data is taken out) and what was
   /// chosen; null for one of an earlier run, which only its server has.
@@ -419,8 +418,9 @@ export class FilesService {
     Object.assign(u, { blob: answer.blob, attachSecret: answer.attachSecret });
     // Removed while the server made room for it.
     if (gone()) return this.removeBlob(u);
-    const file = u.bytes!.file;
+    let file: Blob = u.bytes!.file;
     const padded = paddedSize(u.size);
+    u.used = true;
     const progress = (sent: number) => {
       u.sent = Math.min(sent, u.total);
       this.progressTimer ??= setTimeout(() => {
@@ -433,15 +433,17 @@ export class FilesService {
       const stop = new AbortController();
       u.put = () => stop.abort();
       const at = await url();
-      u.used = true;
       u.sha256 = (await sendInPieces({ url: at, token: answer.token, file, padded, key: u.key, progress, signal: stop.signal })).sha256;
     } else {
-      const sealed = await sealFile(padFile(file, padded), u.key);
       if (u.set) {
+        // Read once, so that what is named is what is sealed.
+        const bytes = new Uint8Array(await file.arrayBuffer());
         const hash = new FileHash();
-        hash.update(new Uint8Array(await file.arrayBuffer()));
+        hash.update(bytes);
         u.sha256 = hash.finish();
+        file = new Blob([bytes]);
       }
+      const sealed = await sealFile(padFile(file, padded), u.key);
       if (gone()) return this.removeBlob(u);
       const put = putSealed(await url(), answer.token, sealed, progress);
       u.put = put.abort;

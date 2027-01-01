@@ -8,7 +8,7 @@ import { NotPainted, useRoomToPaint, type Painted } from "../paint";
 import { UNKNOWN } from "../pictures";
 import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../shared/protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
-import { saveLarge } from "./save";
+import { NoCopies, saveLarge } from "./save";
 import { say, wordsOf } from "../ui/Notice";
 
 /// Over this a file goes to the disk a little at a time, as one of a library
@@ -160,8 +160,16 @@ function useDownload(file: FileInfo, at: FileRef) {
     savingIs(key, now);
     try {
       // The picker opens only in the click: nothing is awaited before.
-      if (stop) await saveLarge(at, file.name, { signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
-      else await saveFile(await fetchFile(at), file.name);
+      if (stop) {
+        try {
+          await saveLarge(at, file.name, { signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
+        } catch (e) {
+          if (!(e instanceof NoCopies)) throw e;
+          // Held in memory then, as smaller ones are.
+          savingIs(key, (now = { ...now, stop: null }));
+          await saveFile(await fetchFile(at), file.name);
+        }
+      } else await saveFile(await fetchFile(at), file.name);
       savingIs(key, null);
     } catch (e) {
       const ended = e instanceof DOMException && e.name === "AbortError";

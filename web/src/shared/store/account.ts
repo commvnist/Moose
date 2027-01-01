@@ -4,6 +4,7 @@ import type { KeptCopies, RecoveryCopy } from "../recoveryCopy";
 import type { HeldKey, KeyDoubt } from "../keyChecks";
 import type { PlaceEntry } from "../levels";
 import type { Draft, PendingMessage, Remembered, Request, UploadChip } from "../protocol";
+import { forgetCopies } from "../copies";
 import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore } from "../disk";
 import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
@@ -929,7 +930,7 @@ export class Store {
   /// Deletes all this browser keeps for Moose. All of it is asked for at once,
   /// so that what another tab holds keeps nothing else here.
   private static async eraseAll(): Promise<void> {
-    const [account, ...rest] = await Promise.allSettled([dropDatabase(DB), History.erase(), forgetPushNames()]);
+    const [account, ...rest] = await Promise.allSettled([dropDatabase(DB), History.erase(), forgetPushNames(), forgetCopies()]);
     if (account.status === "rejected") throw account.reason;
     for (const each of rest) if (each.status === "rejected") throw new Leftover(each.reason, false);
   }

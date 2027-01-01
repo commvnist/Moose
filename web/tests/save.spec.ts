@@ -239,6 +239,22 @@ test.describe("where the browser has no picker", () => {
     expect(await copies(page)).toEqual([]);
   });
 
+  test("erasing this device takes the copies too", async ({ page }) => {
+    const download = page.waitForEvent("download");
+    expect((await save(page, 3 * MB)).failed).toBeNull();
+    await (await download).path();
+    expect(await copies(page)).toHaveLength(1);
+    const forget = () =>
+      page.evaluate(async () => {
+        const path = "/src/shared/copies.ts";
+        await (await import(path)).forgetCopies();
+      });
+    await forget();
+    expect(await copies(page)).toEqual([]);
+    // And where there is none.
+    await forget();
+  });
+
   test("a browser without room says so and keeps nothing", async ({ page }) => {
     await page.evaluate(() => {
       navigator.storage.estimate = async () => ({ quota: 2_000_000, usage: 0 });

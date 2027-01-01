@@ -5,6 +5,7 @@
 
 import { filesBridge, type SaveBridge } from "../platform/androidBridges";
 import { client } from "../session";
+import { copiesFolder } from "../shared/copies";
 import { say } from "../ui/Notice";
 
 /// Where a file is: its message's place, and its place in the message.
@@ -21,7 +22,9 @@ const NOT_PUBLISHED = "This file isn't the one that was published, so it wasn't 
 /// How long a private copy stays after it was written: long enough for the
 /// browser to have copied it to the downloads.
 const KEPT_MS = 60 * 60 * 1000;
-const COPIES = "saving";
+
+/// This browser keeps no private files, as in some private windows.
+export class NoCopies extends Error {}
 
 /// Where a download is written. Nothing of it may pass for the file until
 /// `finish`.
@@ -73,13 +76,11 @@ export function phoneSink(bridge: SaveBridge, name: string, type: string) {
   };
 }
 
-const copies = async (create: boolean) => (await navigator.storage.getDirectory()).getDirectoryHandle(COPIES, { create });
-
 /// Removes the private copies written over an hour ago: those a download was
 /// done with long since, and those a closed tab left.
 export async function sweepCopies(): Promise<void> {
   try {
-    const dir = await copies(false);
+    const dir = await copiesFolder(false);
     for await (const name of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) {
       try {
         const file = await (await dir.getFileHandle(name)).getFile();
@@ -97,16 +98,15 @@ export async function sweepCopies(): Promise<void> {
 /// stays after that: removed right after the click, the download is lost.
 async function privateSink(name: string, size: number): Promise<Sink> {
   await sweepCopies();
-  const { quota, usage } = await navigator.storage.estimate();
-  if (quota !== undefined && quota - (usage ?? 0) < size) throw new Error(NO_ROOM);
   const copy = crypto.randomUUID();
   let dir: FileSystemDirectoryHandle;
   try {
-    dir = await copies(true);
+    dir = await copiesFolder(true);
   } catch {
-    // A private window of some browsers has no such files.
-    throw new Error(NO_ROOM);
+    throw new NoCopies(NO_ROOM);
   }
+  const { quota, usage } = await navigator.storage.estimate();
+  if (quota !== undefined && quota - (usage ?? 0) < size) throw new Error(NO_ROOM);
   const worker = new Worker(new URL("../save.worker.ts", import.meta.url), { type: "module" });
   const tell = (message: object, transfer: Transferable[] = []) =>
     new Promise<void>((done, failed) => {
@@ -140,6 +140,8 @@ async function privateSink(name: string, size: number): Promise<Sink> {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      // Where the app stays open, no start comes to remove it.
+      setTimeout(() => void sweepCopies(), KEPT_MS + 60_000);
     },
     abort: remove,
   };
