@@ -159,7 +159,7 @@ impl Engine {
                             && !(e.wait_ms > 0 && matches!(pending, Pending::Commit { .. }))
                             // There may be newer keys by then.
                             && !matches!(pending, Pending::Call(call::PendingCall::Keys { .. }))
-                            && !self.slowed(&pending, &e)
+                            && !self.outbox.slowed(&pending, &e)
                             // Every other change would wait behind it.
                             && !carries_lost(&pending)
                             // Any answer to it will do.

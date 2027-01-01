@@ -1,5 +1,6 @@
 //! What the person writes: queued, sent, deleted and given back.
 
+use crate::outbox::Outbox;
 use crate::outbox::queues::{Dropped, Recalled, Silenced};
 use crate::*;
 
@@ -266,83 +267,12 @@ impl Engine {
     /// in the order they go, channel by channel: those of an earlier run
     /// too. Not a command, which is never shown.
     pub fn queued(&self) -> Vec<Unsent> {
-        self.outbox
-            .all()
-            .filter_map(|(channel, o)| match o {
-                Outgoing::Text(text) => self.as_unsent(channel, text),
-                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
-            })
-            .collect()
+        self.outbox.queued(self.identity())
     }
 
     /// Whether [`Engine::queued`] lists a text sent as `send_id`.
     pub(crate) fn is_queued(&self, send_id: &[u8; 16]) -> bool {
-        self.outbox.all().any(|(channel, o)| match o {
-            Outgoing::Text(text) if text.send_id == *send_id => {
-                self.as_unsent(channel, text).is_some()
-            }
-            _ => false,
-        })
-    }
-
-    /// `text` as the person wrote it; `None` for what they see no message
-    /// of: a reaction, an edit, a command or a relayed webhook post. Nor of
-    /// a call's note: it says what became of a call just now, and tried
-    /// again later it could be taken for another's.
-    fn as_unsent(&self, channel: Id, text: &Queued) -> Option<Unsent> {
-        let Some(pb::content::Kind::Text(t)) = &text.content.kind else {
-            return None;
-        };
-        let note = t.call != pb::CallNote::None as i32;
-        (!note && t.command.is_none() && !text.is_post()).then(|| Unsent {
-            channel,
-            reference: self.reference_of(text),
-            send_id: text.send_id,
-            queued_at: text.queued_at,
-            thread: text.thread(),
-            text: t.clone(),
-            disappears_after: text.lasting.after,
-            wait: 0,
-            attach_secrets: if text.secrets.is_empty() {
-                self.outbox.secrets_of(&t.attachments)
-            } else {
-                text.secrets.clone()
-            },
-            files_missing: false,
-        })
-    }
-
-    /// Whether `e` refuses a text that the person wrote for slow mode alone.
-    /// It is given back with the time it says: up to hours, which nothing else
-    /// of its group is to wait for.
-    pub(crate) fn slowed(&self, pending: &Pending, e: &pb::Error) -> bool {
-        let Pending::Send {
-            channel, send_id, ..
-        } = pending
-        else {
-            return false;
-        };
-        let front = self.outbox.front(*channel);
-        e.code == ErrorCode::RateLimited as i32
-            && e.slow_mode_seconds > 0
-            && matches!(front, Some(Outgoing::Text(t)) if t.deletes.is_empty())
-            && !self.outbox.answered_before(*channel, send_id)
-    }
-
-    /// Gives back a text for `channel` that slow mode refused. A message
-    /// keeps its files.
-    pub(crate) fn give_back_slowed(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        let wait = self.slowmode_wait(channel, self.out.clock.now);
-        let Some(unsent) = self.as_unsent(channel, text) else {
-            return self.give_up_text(channel, text, why);
-        };
-        self.done_with(channel, text);
-        self.outbox.keep_secrets(text.files(), &text.secrets);
-        self.out.tell(Event::Failed {
-            channel: Some(channel),
-            message: why.into(),
-            unsent: Some(Box::new(Unsent { wait, ..unsent })),
-        });
+        self.outbox.is_queued(self.identity(), send_id)
     }
 
     /// The edits a person made here that their servers haven't taken yet, in
@@ -637,78 +567,20 @@ impl Engine {
         }
     }
 
-    /// Done with a text that won't be sent as it is. The files of a message
-    /// that the person is told of stay at the server, for them to try it
-    /// again or put it away; all others are given up.
-    fn hand_back(&mut self, channel: Id, text: &Queued) {
-        let told = text.relay.is_none() && !self.outbox.deletion_waits(channel, text);
-        if told && self.as_unsent(channel, text).is_some() {
-            self.done_with(channel, text);
-            self.outbox.keep_secrets(text.files(), &text.secrets);
-        } else {
-            self.give_up(channel, text);
-        }
-    }
-
     /// Drops a queued text that won't be sent, and tells the person why,
     /// unless it relays a webhook post (which the person didn't write;
     /// another relayer may send it).
     pub(crate) fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        self.hand_back(channel, text);
-        if text.relay.is_none() {
-            self.unsent(channel, text, why);
-        }
+        let me = self.identity();
+        self.outbox
+            .give_up_text(me, &mut self.out, channel, text, why);
     }
 
     /// Says that a text won't be sent, with the text where it is a message
     /// of its own or an edit; for a deletion, which message stands.
     pub(crate) fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        if !text.deletes.is_empty() {
-            return self.undeleted(channel, text, why, false);
-        }
-        // An edit of a message deleted since: its words went with it.
-        if text.content.kind.is_none() || self.outbox.deletion_waits(channel, text) {
-            return;
-        }
-        if let Some(edit) = text.as_edit(channel) {
-            return self.out.tell(Event::EditRefused {
-                edit: Box::new(edit),
-                message: why.into(),
-            });
-        }
-        if text.is_post() {
-            return self.fail(Some(channel), POST_LOST);
-        }
-        let unsent = self.as_unsent(channel, text).map(Box::new);
-        self.out.tell(Event::Failed {
-            channel: Some(channel),
-            message: why.into(),
-            unsent,
-        });
-    }
-
-    /// Says that `deletion` didn't go through, and gives back the edit it
-    /// kept from going out.
-    fn undeleted(&mut self, channel: Id, deletion: &Queued, why: impl Into<String>, ask: bool) {
-        if let Some(edit) = &deletion.edit {
-            let edit = UnsentEdit {
-                channel,
-                edit: pb::Edit::clone(edit),
-                lasting: deletion.lasting,
-                send_id: deletion.send_id,
-                queued_at: deletion.queued_at,
-            };
-            self.out.tell(Event::EditRefused {
-                edit: Box::new(edit),
-                message: EDIT_HELD.into(),
-            });
-        }
-        self.out.tell(Event::DeletionRefused {
-            channel,
-            id: deletion.deletes[0].0,
-            message: why.into(),
-            ask,
-        });
+        let me = self.identity();
+        self.outbox.unsent(me, &mut self.out, channel, text, why);
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
@@ -731,24 +603,7 @@ impl Engine {
     /// Done with a text that won't be sent. The uploads it carried are given
     /// up, so they stop counting against this member's waiting files at once.
     pub(crate) fn give_up(&mut self, channel: Id, text: &Queued) {
-        self.done_with(channel, text);
-        for (i, a) in text.files().iter().enumerate() {
-            let known = self.outbox.secret_done(&a.blob);
-            let kept = text.secrets.get(i).cloned();
-            self.drop_upload(a.blob.clone(), kept.or(known).unwrap_or_default());
-        }
-    }
-
-    /// Gives up the upload `blob`; `attach_secret` is empty for one uploaded
-    /// signed in.
-    fn drop_upload(&mut self, blob: Vec<u8>, attach_secret: Vec<u8>) {
-        self.request(
-            Pending::RemoveUpload,
-            Request::RemoveUpload(pb::RemoveUpload {
-                blob,
-                attach_secret,
-            }),
-        );
+        self.outbox.give_up(&mut self.out, channel, text);
     }
 
     /// Asks this space's server to wake this device through its home
@@ -777,18 +632,15 @@ impl Engine {
     pub fn remove_upload(&mut self, blob: Vec<u8>, now_ms: u64) {
         self.set_time(now_ms);
         let secret = self.outbox.secret_done(&blob);
-        self.drop_upload(blob, secret.unwrap_or_default());
+        Outbox::drop_upload(&mut self.out, blob, secret.unwrap_or_default());
         self.pump();
     }
 
     /// The server is hiding changes: every queued text fails, except one
     /// the server is already answering, and nothing else goes.
     pub(crate) fn stop_sending(&mut self) {
-        let failed = self.outbox.take_all_unsent(&self.out);
-        for (id, text) in failed {
-            self.hand_back(id, &text);
-            self.unsent(id, &text, HIDING);
-        }
+        let me = self.identity();
+        self.outbox.stop_sending(me, &mut self.out);
     }
 
     /// Queues what is to be told of keys in a channel the slot's group carries,
@@ -974,7 +826,7 @@ impl Engine {
                 }
                 DeletionPlan::Ask => {
                     if let Some(Outgoing::Text(t)) = self.outbox.pop(channel) {
-                        self.undeleted(channel, &t, TELLS_SERVER, true);
+                        Outbox::undeleted(&mut self.out, channel, &t, TELLS_SERVER, true);
                         self.done_with(channel, &t);
                     }
                     return self.send_next(slot);

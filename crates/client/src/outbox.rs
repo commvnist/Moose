@@ -10,9 +10,10 @@
 //! The queues of what waits to be sent ([`queues`]), with what the app is to
 //! keep of them, the token wallet and what is in flight, the renewal it asked
 //! for, and the slow-mode records are private here. The engine reaches them
-//! through the outbox's methods. The outbox logic reads what is lent it ([`Around`]), asks and
-//! tells through [`crate::out::Out`], and leaves what other modules are to do
-//! to the engine (`engine/outbox.rs`).
+//! through the outbox's methods. The outbox logic reads what is lent it
+//! ([`Around`]), asks and tells through [`crate::out::Out`], and leaves what
+//! other modules are to do to the engine (`engine/outbox.rs`). What is said and
+//! given up where a queued text won't go as it is stands in `handed_back`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -28,6 +29,7 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::{Outgoing, Queued};
 
+mod handed_back;
 pub(crate) mod queues;
 pub(crate) mod renewing;
 pub(crate) mod sealed;

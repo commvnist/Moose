@@ -320,6 +320,13 @@ impl Engine {
         outbox.held_by_slow_mode(&around, channel, wait);
     }
 
+    /// Gives back a text for `channel` that slow mode refused. A message
+    /// keeps its files.
+    pub(crate) fn give_back_slowed(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.give_back_slowed(&around, out, channel, text, why);
+    }
+
     /// Seconds until the wait verification level stops holding this
     /// member back; 0 when it doesn't hold them back.
     pub fn verification_wait(&self) -> u64 {
@@ -544,7 +551,7 @@ impl Engine {
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
             Pending::Tokens => self.tokens_refused(code),
-            Pending::Send { channel, slot, .. } if self.slowed(&pending, &e) => {
+            Pending::Send { channel, slot, .. } if self.outbox.slowed(&pending, &e) => {
                 let s = self.groups.slots.entry(slot).or_default();
                 (s.busy, s.left) = (false, 0);
                 self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
