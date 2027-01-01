@@ -852,9 +852,17 @@ impl Community {
         let carries = matches!(change, PbChange::LostBranch(_));
         let was_member = self.is_member(&author);
         let was_here = was_member || self.gone.contains_key(&author);
-        let effect = self.change(&context, change)?;
-        if !carries {
-            self.settle_carried();
+        let mut effect = self.change(&context, change)?;
+        // A role the entry no longer lets them keep may have opened any
+        // channel. Only SetOverwrite, DeleteChannel and DeleteCategory bring
+        // that about, which all narrow rights, and whose own effects say
+        // nothing else.
+        if !carries && self.settle_carried() {
+            debug_assert!(matches!(
+                effect,
+                Effect::None | Effect::AccessChanged | Effect::ChannelsChanged(_)
+            ));
+            effect = Effect::AccessChanged;
         }
         if carries || narrows {
             self.settle_passed();
@@ -2819,8 +2827,11 @@ impl Community {
                 });
                 self.failover_base = base;
                 self.carried = { self.carried.take() }
-                    .filter(|_| failover)
-                    .map(|carried| Arc::new(carried.at_next_split()));
+                    .and_then(|carried| match failover {
+                        true => Some(carried.at_next_split()),
+                        false => carried.at_planned_move(),
+                    })
+                    .map(Arc::new);
                 self.let_in_again.clear();
                 self.unbanned.clear();
                 self.hub = Some(hub.clone());

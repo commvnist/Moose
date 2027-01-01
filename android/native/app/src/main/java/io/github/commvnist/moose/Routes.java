@@ -2,6 +2,7 @@ package io.github.commvnist.moose;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -10,7 +11,9 @@ import java.util.regex.Pattern;
  * Which addresses the app opens as its own pages: the Android twin of
  * desktop/src/setup/routes.js, which the setup page itself runs. Change both
  * together. Unlike the desktop app, only HTTPS: the phone is no server, and
- * https://localhost is Capacitor's own origin for the setup page.
+ * https://localhost is Capacitor's own origin for the setup page. The twin's
+ * URL class writes a host as Chromium does; java.net.URI doesn't, so
+ * `appOrigin` does that here.
  */
 final class Routes {
     /** The setup page's origin (Capacitor's local server). */
@@ -28,11 +31,28 @@ final class Routes {
     private static final Pattern DOOR_FIRST = Pattern.compile("/([0-9a-f]{32})(/.*)?");
     private static final Pattern DOOR_LAST = Pattern.compile("![0-9a-f]{32}$");
 
+    /** Four numbers to 255 without a leading zero, which every reader takes for the same address. */
+    private static final Pattern IPV4 = Pattern.compile("((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)");
+    /** A last label that makes Chromium read the whole host as an IPv4 address. */
+    private static final Pattern NUMBER = Pattern.compile("[0-9]+|0x[0-9a-f]*");
+    private static final Pattern GROUP = Pattern.compile("[0-9a-f]{1,4}");
+
     private Routes() {}
 
     /** Whether `url` is the setup page's. */
     static boolean isSetup(String url) {
         return url != null && (url.equals(SETUP_ORIGIN) || url.startsWith(SETUP_ORIGIN + "/"));
+    }
+
+    /**
+     * Whether a request that the app's own files don't answer is refused
+     * rather than sent to the network. A page from there, whatever led the view
+     * to it, would have the app's bridges in reach, so no page comes from it:
+     * only Capacitor's setup page, and that not in the window an account moves
+     * in (`moves`).
+     */
+    static boolean refused(boolean mainFrame, String url, boolean moves) {
+        return mainFrame && (moves || !isSetup(url));
     }
 
     /** `text` as a URI, or null when it isn't one. */
@@ -45,16 +65,84 @@ final class Routes {
         }
     }
 
-    /** The origin of a server the app may run its pages for, or null. */
+    /**
+     * The origin of a server the app may run its pages for, written as
+     * WebView writes it, so that it matches the requests the view makes, or
+     * null.
+     */
     static String appOrigin(String url) {
         URI uri = parse(url);
         if (uri == null || !"https".equals(uri.getScheme()) || uri.getRawUserInfo() != null) return null;
         String host = uri.getHost();
         if (host == null || host.isEmpty() || host.equalsIgnoreCase("localhost")) return null;
-        // Written as WebView's URL parser writes it, without the default
-        // port, so the origin matches the requests the view makes.
+        host = hostOf(host.toLowerCase(Locale.ROOT));
         int port = uri.getPort();
-        return "https://" + host.toLowerCase(java.util.Locale.ROOT) + (port == -1 || port == 443 ? "" : ":" + port);
+        if (host == null || port > 65535) return null;
+        return "https://" + host + (port == -1 || port == 443 ? "" : ":" + port);
+    }
+
+    /**
+     * `host`, in lower case, as Chromium writes it, or null for one it would
+     * read as another or that isn't worth rewriting. Names stay as they are.
+     */
+    private static String hostOf(String host) {
+        if (host.startsWith("[")) return ipv6(host.substring(1, host.length() - 1));
+        String[] labels = host.split("\\.");
+        // Such as 203.000.075.005, whose parts are octal to Chromium, 127.1 or 0x7f000001.
+        boolean number = NUMBER.matcher(labels[labels.length - 1]).matches();
+        return number && !IPV4.matcher(host).matches() ? null : host;
+    }
+
+    /**
+     * The IPv6 address `text` in brackets, in the one form URL parsers write
+     * (RFC 5952, with an IPv4 tail as two groups), or null, also where it names
+     * a zone. Not InetAddress, which may ask the network.
+     */
+    private static String ipv6(String text) {
+        int tail = text.lastIndexOf(':') + 1;
+        if (text.indexOf('.', tail) >= 0) {
+            String four = text.substring(tail);
+            if (!IPV4.matcher(four).matches()) return null;
+            String[] b = four.split("\\.");
+            text = text.substring(0, tail)
+                    + Integer.toHexString(Integer.parseInt(b[0]) << 8 | Integer.parseInt(b[1])) + ":"
+                    + Integer.toHexString(Integer.parseInt(b[2]) << 8 | Integer.parseInt(b[3]));
+        }
+        int gap = text.indexOf("::");
+        String[] head = groupsOf(gap < 0 ? text : text.substring(0, gap));
+        String[] end = groupsOf(gap < 0 ? "" : text.substring(gap + 2));
+        int written = head.length + end.length;
+        if (gap < 0 ? written != 8 : written > 7) return null;
+        int[] groups = new int[8];
+        for (int i = 0; i < written; i++) {
+            String group = i < head.length ? head[i] : end[i - head.length];
+            if (!GROUP.matcher(group).matches()) return null;
+            groups[i < head.length ? i : 8 - written + i] = Integer.parseInt(group, 16);
+        }
+        // The longest run of two or more zero groups, the first of equals, is written "::".
+        int start = -1;
+        int length = 1;
+        for (int i = 0, j = 0; i < 8; i = j + 1) {
+            for (j = i; j < 8 && groups[j] == 0; ) j++;
+            if (j - i > length) {
+                start = i;
+                length = j - i;
+            }
+        }
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < 8; i++) {
+            if (i == start) {
+                out.append(i == 0 ? "::" : ":");
+                i += length - 1;
+            } else {
+                out.append(Integer.toHexString(groups[i])).append(i < 7 ? ":" : "");
+            }
+        }
+        return out.append(']').toString();
+    }
+
+    private static String[] groupsOf(String text) {
+        return text.isEmpty() ? new String[0] : text.split(":", -1);
     }
 
     /** Whether `url` is one of the app's pages, shown from the app's own files. */

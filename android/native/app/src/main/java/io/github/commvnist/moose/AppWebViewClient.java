@@ -16,6 +16,7 @@ import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebViewClient;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashSet;
@@ -28,7 +29,8 @@ import java.util.function.BooleanSupplier;
  * Shows the web app from the app's own files under the address of the server
  * it talks to, as the desktop app does (desktop/README.md): the page works as
  * on the website while its code comes from this package, never from a server.
- * Everything else goes to the network unchanged.
+ * What pages load besides goes to the network unchanged, but no page does
+ * (`Routes.refused`).
  */
 final class AppWebViewClient extends BridgeWebViewClient {
     /** The web app's build, under the assets Capacitor copies from www/. */
@@ -153,6 +155,11 @@ final class AppWebViewClient extends BridgeWebViewClient {
         view.loadUrl(url);
     }
 
+    /** Whether the app's own view was opened for `origin`. On the view's thread. */
+    boolean opened(String origin) {
+        return opened.contains(origin);
+    }
+
     /** Gives `window`, which is about to show the page an account moves to at `origin`, that page and its way to the key store. */
     void prepare(WebView window, String origin) {
         appOrigins.add(origin);
@@ -170,16 +177,23 @@ final class AppWebViewClient extends BridgeWebViewClient {
         return own != null ? own : super.shouldInterceptRequest(view, request);
     }
 
-    /** The app's own file for `request`, or null for what goes to the network. `moves`: in the window an account moves in. */
+    /**
+     * What `request` gets in place of the network: the app's own file, or
+     * nothing where it asks for another page. Null for what goes to the network
+     * and for the setup page, which is Capacitor's to answer. `moves`: in the
+     * window an account moves in.
+     */
     WebResourceResponse answer(WebResourceRequest request, boolean moves) {
         String url = request.getUrl().toString();
         String origin = Routes.appOrigin(url);
         if ("GET".equals(request.getMethod()) && origin != null && appOrigins.contains(origin)) {
             String path = request.getUrl().getPath();
             String asset = Routes.isAppPage(url) || (moves && Routes.isMovePage(url)) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
-            if (asset != null && !asset.isEmpty()) return open(asset);
+            WebResourceResponse file = asset == null || asset.isEmpty() ? null : open(asset);
+            if (file != null) return file;
         }
-        return null;
+        if (!Routes.refused(request.isForMainFrame(), url, moves)) return null;
+        return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", HEADERS, new ByteArrayInputStream(new byte[0]));
     }
 
     /** The app's file `asset`, or null when the build has no such file. */

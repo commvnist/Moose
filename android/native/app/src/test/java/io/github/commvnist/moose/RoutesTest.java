@@ -35,6 +35,81 @@ public class RoutesTest {
         assertNull(Routes.appOrigin(null));
     }
 
+    /** Chromium reads a part with a leading zero as octal: this is 203.0.61.5 to it. */
+    @Test
+    public void anAddressChromiumReadsAsAnotherOpensNowhere() {
+        assertNull(Routes.appOrigin("https://203.000.075.005/"));
+        assertNull(Routes.linkToOpen("https://203.000.075.005/invite#AbC"));
+        assertNull(Routes.linkFromAppLink("moose://203.000.075.005/invite#AbC"));
+        assertEquals("https://203.0.61.5", Routes.appOrigin("https://203.0.61.5/"));
+        assertEquals("https://10.0.0.255:8443", Routes.appOrigin("https://10.0.0.255:8443/"));
+    }
+
+    /** Numbers in any other form that Chromium takes for an IPv4 address. */
+    @Test
+    public void aHostThatEndsInANumberIsFourPlainPartsOrNothing() {
+        for (String host : new String[] {
+            "01.2.3.4", "1.2.3.00", "2130706433", "2130706433.", "017700000001", "0x7f000001", "0X7F000001",
+            "0x", "0", "127.1", "1.2.3.4.", "256.1.1.1", "a.example.0x1",
+        }) {
+            assertNull(host, Routes.appOrigin("https://" + host + "/"));
+        }
+        for (String host : new String[] { "1a", "0xg", "123.example", "a1.b2", "xn--bcher-kva.example", "chat.example." }) {
+            assertEquals(host, "https://" + host, Routes.appOrigin("https://" + host + "/"));
+        }
+    }
+
+    @Test
+    public void anIpv6AddressIsWrittenAsChromiumWritesIt() {
+        for (String[] row : new String[][] {
+            {"[::1]", "[::1]"},
+            {"[0:0:0:0:0:0:0:1]", "[::1]"},
+            {"[0:0:0:0:0:0:0:0]", "[::]"},
+            {"[2001:0DB8:0000:0000:0000:0000:0000:0001]", "[2001:db8::1]"},
+            {"[1:0:0:0:0:0:0:0]", "[1::]"},
+            {"[1:0:0:2:0:0:3:4]", "[1::2:0:0:3:4]"},
+            {"[1:0:0:2:0:0:0:3]", "[1:0:0:2::3]"},
+            {"[1:0:2:3:4:5:6:7]", "[1:0:2:3:4:5:6:7]"},
+            {"[1::2:3:4:5:6:7]", "[1:0:2:3:4:5:6:7]"},
+            {"[::ffff:1.2.3.4]", "[::ffff:102:304]"},
+            {"[0:0:0:0:0:0:13.1.68.3]", "[::d01:4403]"},
+        }) {
+            assertEquals(row[0], "https://" + row[1], Routes.appOrigin("https://" + row[0] + "/"));
+            assertEquals(row[0], "https://" + row[1] + ":8443", Routes.appOrigin("https://" + row[0] + ":8443/"));
+        }
+        for (String host : new String[] { "[fe80::1%25eth0]", "[fe80::1%eth0]", "[::ffff:001.2.3.4]" }) {
+            assertNull(host, Routes.appOrigin("https://" + host + "/"));
+        }
+    }
+
+    @Test
+    public void aPortIsWrittenAsChromiumWritesIt() {
+        assertEquals("https://chat.example", Routes.appOrigin("https://chat.example:00443/"));
+        assertEquals("https://chat.example", Routes.appOrigin("https://chat.example:/"));
+        assertEquals("https://chat.example:8443", Routes.appOrigin("https://chat.example:08443/"));
+        assertEquals("https://chat.example:65535", Routes.appOrigin("https://chat.example:65535/"));
+        assertNull(Routes.appOrigin("https://chat.example:65536/"));
+        assertNull(Routes.appOrigin("https://chat.example:99999999999/"));
+    }
+
+    /** A page of the network would have the app's bridges in reach. */
+    @Test
+    public void noPageComesFromTheNetwork() {
+        for (String url : new String[] {
+            HOME, "https://chat.example/no-such-file.js", "https://chat.example/v1/x", "https://203.0.61.5/",
+            "http://chat.example/", "https://localhost.example/", "data:text/html,x", null,
+        }) {
+            assertTrue(url, Routes.refused(true, url, false));
+            assertTrue(url, Routes.refused(true, url, true));
+            // What a page loads: calls to the server, pictures.
+            assertFalse(url, Routes.refused(false, url, false));
+            assertFalse(url, Routes.refused(false, url, true));
+        }
+        // Capacitor answers the setup page, in the app's own view alone.
+        assertFalse(Routes.refused(true, SETUP, false));
+        assertTrue(Routes.refused(true, SETUP, true));
+    }
+
     @Test
     public void anAppPageMovesToLinksNotToOtherSites() {
         assertTrue(Routes.mayNavigate(HOME, "https://chat.example/"));

@@ -10,6 +10,16 @@ doesn't exist.
 
 ### Fixed
 
+- **A message written while its sender was cut off can now be read by those who
+  were away,** also after everybody else has restarted the app. In a channel
+  where newcomers can't read the past, it could stay unreadable to them for good.
+- **An Android link can no longer open a stranger's page inside the app.** One
+  with a server's address written in an unusual way could do that. The app now
+  never shows a page that comes from the network.
+- **A role taken away during a takeover now really goes.** Where it was kept
+  because a channel still denied it something, the member held on to it, and to
+  all it allows, after that was lifted. It is now taken then, also if the
+  community has since moved on purpose.
 - **Tab no longer throws you out of a long list,** such as its banned people:
   going through it quickly, on a slow device or after scrolling away, the next
   press could land at the other end of the list.
