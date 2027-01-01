@@ -22,6 +22,7 @@ import type { History, Place, Store, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
 import type { ArrivedFile } from "./conn";
+import { conns, hostOf, spaceOf } from "./state";
 
 /// What an upload target gives the files service.
 export interface FileTarget {
@@ -39,7 +40,6 @@ export interface FilesHost {
   placeOf(where: string): Place | null;
   sidesOf(where: string, channel: number, place: Place): Place[];
   history(): History | null;
-  mediaAt(where: string): { host: string; space: string | null };
   stripMusic(): boolean;
   push(): void;
   tell(call: CleanCall): void;
@@ -50,6 +50,16 @@ export interface FilesHost {
   freeBytes(): Promise<number | "none" | "later">;
   askSystem(call: KeyStoreCall): Promise<KeyStoreAnswer>;
   store(): Store | null;
+}
+
+/// Where a conversation's or community's files live now: its host, and the
+/// space there when it is a conversation hosted elsewhere.
+function mediaAt(where: string): { host: string; space: string | null } {
+  const moved = where.includes("/") ? null : conns.get(where)?.community;
+  return {
+    host: where.includes("/") ? hostOf(where) : (moved?.host ?? where),
+    space: where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null,
+  };
 }
 
 /// A file in a composer: `where` is the server's host or the
@@ -581,7 +591,7 @@ export class FilesService {
   async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
     const f = this.fileSecrets.get(where, channel, message, index);
     // A community that moved has its files at the server it is at now.
-    const { host, space } = this.host.mediaAt(where);
+    const { host, space } = mediaAt(where);
     // Its server may keep another conversation's file of the same id too.
     const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);

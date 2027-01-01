@@ -243,8 +243,10 @@ import {
   memberConns,
   placeKnown,
   placeOf,
+  reaches,
   saved,
   sessionIn,
+  sessionOf,
   setHistory,
   setSaved,
   setStore,
@@ -6560,16 +6562,6 @@ function strictChanged(before: Strict) {
 /// can't be had any more: only their names were kept.
 const outgoing = new Map<string, { request: SendRequest; where: string; files: Upload[] | null }>();
 
-/// Where a conversation's or community's files live now: its host, and the
-/// space there when it is a conversation hosted elsewhere.
-function mediaAt(where: string): { host: string; space: string | null } {
-  const moved = where.includes("/") ? null : conns.get(where)?.community;
-  return {
-    host: where.includes("/") ? hostOf(where) : (moved?.host ?? where),
-    space: where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null,
-  };
-}
-
 /// The files service: uploads, cleaning, opening, and each shown message's
 /// file secrets. Its state lives in the service, not in this router.
 const fileSvc = new FilesService({
@@ -6585,7 +6577,6 @@ const fileSvc = new FilesService({
     return k ? sidesOf(where, k, channel, place) : [];
   },
   history: () => history,
-  mediaAt,
   stripMusic: () => strict("stripMusic"),
   push,
   tell: (call) => postMessage(call satisfies Push),
@@ -6598,34 +6589,6 @@ const fileSvc = new FilesService({
   store: () => store,
 });
 
-/// Whether what the session of `where` asks for now gets to its server.
-function reaches(where: string): boolean {
-  const s = findSpace(where);
-  const c = s ? connOf(s) : conns.get(where);
-  return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
-}
-
-
-/// The session that sends for `where`, with what runs after a call on it.
-function sessionOf(where: string): {
-  session: Session;
-  conn: Conn;
-  host: string;
-  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
-  flush(): void;
-} | null {
-  if (where.includes("/")) {
-    const s = findSpace(where);
-    const c = s && connOf(s);
-    if (!s?.session || !c) return null;
-    return { session: s.session, conn: c, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
-  }
-  const c = conns.get(where);
-  const session = c && engineOf(c);
-  if (!c || !session) return null;
-  const conn = (c.community && connOf(c.community)) ?? c;
-  return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
-}
 
 
 

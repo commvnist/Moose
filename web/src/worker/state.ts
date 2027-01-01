@@ -4,11 +4,12 @@
 
 import { domainOf, hostNaming, parseHost } from "../shared/links";
 import type { FriendRequest } from "../shared/protocol";
+import type { PendingMessage } from "../shared/protocol/files";
 import { present } from "../shared/standing";
 import type { Held, History, Place, Saved, Store } from "../shared/store";
 import { anyDoorOf } from "../shared/ways";
 import type { Session } from "../wasm/moose_wasm.js";
-import { engineOf, type Conn, type Keeper, type Space } from "./conn";
+import { engineOf, hubOf, type Conn, type Keeper, type Space } from "./conn";
 import { hub } from "./hub";
 
 export let store: Store | null = null;
@@ -172,4 +173,32 @@ export function placeOf(where: string, k: Keeper, kept: History | Held | null = 
   if (!kept || !session) return null;
   const root = k.screen.view?.community?.root ?? hub.viewOf(session).community?.root;
   return root ? { where, root } : null;
+}
+
+/// Whether what the session of `where` asks for now gets to its server.
+export function reaches(where: string): boolean {
+  const s = findSpace(where);
+  const c = s ? connOf(s) : conns.get(where);
+  return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
+}
+
+/// The session that sends for `where`, with what runs after a call on it.
+export function sessionOf(where: string): {
+  session: Session;
+  conn: Conn;
+  host: string;
+  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
+  flush(): void;
+} | null {
+  if (where.includes("/")) {
+    const s = findSpace(where);
+    const c = s && connOf(s);
+    if (!s?.session || !c) return null;
+    return { session: s.session, conn: c, host: hubOf(s).host, screen: s.screen, flush: () => hub.afterSpace(c, s) };
+  }
+  const c = conns.get(where);
+  const session = c && engineOf(c);
+  if (!c || !session) return null;
+  const conn = (c.community && connOf(c.community)) ?? c;
+  return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => hub.flush(c) };
 }
