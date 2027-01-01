@@ -538,3 +538,30 @@ impl Engine {
         self.outbox.last_sent_in(channel)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::names::names_keys::Read;
+
+    #[test]
+    fn a_wait_the_server_says_counts_whether_the_log_says_more_or_less() {
+        let mut r = Read::joined();
+        let ch = r.channel;
+        let community = r.e.community_mut().as_mut().unwrap();
+        community.channels.get_mut(&ch).unwrap().slowmode_seconds = 600;
+        let now = r.e.now();
+
+        // Less than a whole wait: the text it counts from was sent before.
+        r.e.held_by_slow_mode(ch, 100);
+        assert_eq!(r.e.slowmode_wait(ch, now), 100);
+        assert_eq!(r.e.last_sent_in(ch), Some(now - 500));
+
+        // More than the log says: held for as long, until the log moves on.
+        r.e.held_by_slow_mode(ch, 900);
+        assert_eq!(r.e.slowmode_wait(ch, now), 900);
+        assert_eq!(r.e.last_sent_in(ch), Some(now - 500));
+        let by = r.owner_key();
+        r.write(&by, crate::names::names_keys::channel("more"), None);
+        assert_eq!(r.e.slowmode_wait(ch, now), 100);
+    }
+}

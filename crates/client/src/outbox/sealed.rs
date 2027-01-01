@@ -1109,10 +1109,9 @@ mod tests {
     use moose_proto::v1::community_entry::Change;
 
     use super::*;
-    use crate::Engine;
     use crate::engine::tests::{T0, engine};
     use crate::names::names_keys::Read;
-    use crate::{Frame, Reply};
+    use crate::{Engine, Frame, Outgoing, Queued, Reply};
 
     impl Engine {
         /// How a short text goes out.
@@ -1398,6 +1397,376 @@ mod tests {
         r.e.outbox.sealing.withheld = true;
         r.e.sealing_disconnected();
         assert_eq!(r.e.sealed_plan(random), None);
+    }
+
+    /// The batches of the fetch under way: channel, class and count.
+    fn fetched(r: &Read) -> Vec<(Id, Class, usize)> {
+        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
+        let batch =
+            |(channel, class, b): &(Id, Class, Blinded)| (*channel, *class, b.blinded.len());
+        asked.iter().map(batch).collect()
+    }
+
+    /// Answers the fetch under way with no token in any batch.
+    fn answer_with_none(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
+        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
+        let batches = asked.iter().map(|_| pb::IssuedTokens::default()).collect();
+        r.e.tokens_came(pb::SendTokens {
+            key: key.public().to_vec(),
+            rights,
+            period,
+            batches,
+        });
+    }
+
+    #[test]
+    fn a_channel_out_of_tokens_is_topped_up_and_goes_signed_in_where_none_come() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour, rights);
+        assert!(r.e.pay(ch, Class::Send, TOP_UP).is_some(), "all it holds");
+        assert!(r.e.pay(ch, Class::Send, 1).is_none());
+
+        assert_eq!(r.e.sealed_plan(ch), None);
+        assert_eq!(fetched(&r), [(ch, Class::Send, TOP_UP)]);
+        answer_with_none(&mut r, &key, hour, rights);
+        assert_eq!(r.e.sealed_plan(ch), Some(false));
+        assert!(r.e.outbox.sealing.fetching.is_none(), "not asked again");
+    }
+
+    /// The files announced since the last call, and whether each goes sealed.
+    fn announced(r: &mut Read) -> Vec<bool> {
+        let posted =
+            r.e.take_sealed().into_iter().filter_map(|(_, frame)| {
+                pb::ClientFrame::decode(frame.as_slice()).unwrap().request
+            });
+        let mut requests: Vec<Request> = posted.collect();
+        requests.extend(r.requests().into_iter().map(|(_, request)| request));
+        let uploads = requests.into_iter().filter_map(|request| match request {
+            Request::CreateUpload(c) => Some(c.payment.is_some()),
+            _ => None,
+        });
+        uploads.collect()
+    }
+
+    /// A file of `r`'s waiting to be announced, with the hour's fixed batches
+    /// done with.
+    fn file_waiting(seconds: u64) -> (Read, u64) {
+        let (mut r, hour) = sender(seconds);
+        r.e.outbox.sealing.hourly = Some(hour);
+        r.e.upload(Upload {
+            handle: 1,
+            channel: r.channel,
+            size: 10,
+            read_hash: vec![1; 32],
+            refusals: 0,
+        });
+        (r, hour)
+    }
+
+    fn refuse_upload(r: &mut Read, code: ErrorCode) {
+        let error = pb::Error {
+            code: code.into(),
+            ..Default::default()
+        };
+        r.answer(|p| matches!(p, Pending::Upload { .. }), Reply::Error(error));
+    }
+
+    /// The files the app was told are refused, and hasn't taken yet.
+    fn refused_uploads(r: &Read) -> usize {
+        let told = r.e.events().iter();
+        told.filter(|e| matches!(e, Event::UploadRefused { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_file_whose_tokens_are_refused_is_announced_again_and_then_signed_in() {
+        let key = TokenKey::generate();
+        for code in [
+            ErrorCode::StaleToken,
+            ErrorCode::NotPermitted,
+            ErrorCode::Malformed,
+        ] {
+            let (mut r, hour) = file_waiting(1800);
+            let rights = r.log().rights;
+            r.e.pump();
+            assert_eq!(announced(&mut r), [] as [bool; 0], "it waits for tokens");
+            answer(&mut r, &key, hour, rights);
+            r.e.pump();
+            assert_eq!(announced(&mut r), [true]);
+
+            refuse_upload(&mut r, code);
+            if code == ErrorCode::StaleToken {
+                // All the wallet held is void: new ones are fetched.
+                assert_eq!(announced(&mut r), [] as [bool; 0]);
+                answer(&mut r, &key, hour, rights);
+                r.e.pump();
+            }
+            assert_eq!(announced(&mut r), [true], "{code:?}");
+
+            refuse_upload(&mut r, code);
+            assert_eq!(refused_uploads(&r), 0);
+            assert_eq!(announced(&mut r), [false], "{code:?}, twice");
+            refuse_upload(&mut r, code);
+            assert_eq!(refused_uploads(&r), 1, "{code:?}, signed in");
+            assert_eq!(announced(&mut r), [] as [bool; 0]);
+        }
+
+        // Refused for what it is, it isn't announced again.
+        let (mut r, hour) = file_waiting(1800);
+        let rights = r.log().rights;
+        r.e.pump();
+        answer(&mut r, &key, hour, rights);
+        r.e.pump();
+        assert_eq!(announced(&mut r), [true]);
+        refuse_upload(&mut r, ErrorCode::NotFound);
+        assert_eq!(refused_uploads(&r), 1);
+        assert_eq!(announced(&mut r), [] as [bool; 0]);
+        assert!(!r.e.outbox.sealing.wallet.is_empty());
+    }
+
+    /// A file announced sealed: the request id it was posted under.
+    fn posted_file(key: &TokenKey) -> (Read, u64) {
+        let (mut r, hour) = file_waiting(1800);
+        let rights = r.log().rights;
+        r.e.pump();
+        answer(&mut r, key, hour, rights);
+        r.e.pump();
+        let posted = r.e.take_sealed();
+        assert_eq!(posted.len(), 1);
+        (r, posted[0].0)
+    }
+
+    #[test]
+    fn a_post_that_failed_goes_again_ever_later_with_the_same_tokens() {
+        let (mut r, mut id) = posted_file(&TokenKey::generate());
+        let first = r.e.inflight_requests()[&id].1.clone();
+        r.e.clear_queued_requests();
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            let now = r.e.now_ms();
+            r.e.sealed_unposted(id, now);
+            let queued = r.e.queued_requests().iter();
+            let again: Vec<_> = queued
+                .filter(|(_, p, _)| matches!(p, Pending::Upload { .. }))
+                .map(|(at, _, request)| (*at - now, request.clone()))
+                .collect();
+            assert_eq!(again, [(seconds * 1000, first.clone())]);
+            r.e.tick(now + seconds * 1000 - 1);
+            assert!(r.e.take_sealed().is_empty());
+            r.e.tick(now + seconds * 1000);
+            let posted = r.e.take_sealed();
+            assert_eq!(posted.len(), 1);
+            id = posted[0].0;
+        }
+        // One answered for an unknown request changes nothing.
+        r.e.sealed_unposted(id + 100, r.e.now_ms());
+        assert!(r.e.queued_requests().is_empty());
+    }
+
+    /// A sealed text of `channel`'s, as one in flight is kept.
+    fn in_flight(r: &mut Read, channel: Id, emptied: bool) -> u64 {
+        let id = r.e.allocate_request_id();
+        let pending = Pending::Send {
+            channel,
+            slot: channel,
+            send_id: vec![7; 16],
+            hash: [0; 32],
+            paid: vec![(channel, Class::Send)],
+            repeat: false,
+            emptied,
+            names_key: None,
+        };
+        let request = pb::SendMessage {
+            channel,
+            send_id: vec![7; 16],
+            payment: Some(pb::TokenPayment::default()),
+            ..Default::default()
+        };
+        r.e.insert_inflight_request(id, pending, Request::SendMessage(request));
+        id
+    }
+
+    /// The slots whose commits are asked for and not yet sent, in that order.
+    fn synced(r: &Read) -> Vec<Id> {
+        let queued = r.e.queued_requests().iter();
+        let slots = queued.filter_map(|(_, p, _)| match p {
+            Pending::Commits { slot, .. } => Some(*slot),
+            _ => None,
+        });
+        slots.collect()
+    }
+
+    /// What was sent and what waits to be.
+    fn asked_of_slots(r: &mut Read) -> (usize, usize) {
+        let sent = r.requests().into_iter();
+        let mut sends = sent.filter(|(_, q)| matches!(q, Request::SendMessage(_)));
+        let commits = r.e.inflight_requests().values();
+        let commits = commits.filter(|(p, _)| matches!(p, Pending::Commits { .. }));
+        (sends.by_ref().count(), commits.count())
+    }
+
+    #[test]
+    fn a_failed_post_of_a_text_taken_back_since_leaves_its_slot_to_go_on() {
+        let (mut r, _) = sender(1800);
+        let ch = r.channel;
+        // An edit whose words are gone says nothing any more.
+        let mut text = Queued::text("gone");
+        text.content.kind = None;
+        r.e.outbox.queue_mut(ch).push_back(Outgoing::Text(text));
+        r.e.slots_mut().entry(ch).or_default().busy = true;
+        let id = in_flight(&mut r, ch, false);
+        r.e.take();
+        r.e.clear_queued_requests();
+        r.e.sealed_unposted(id, r.e.now_ms());
+        assert!(r.e.outbox.sealing.tries.is_empty(), "not tried again");
+        assert_eq!(asked_of_slots(&mut r), (0, 1), "its slot is synced");
+
+        // One already emptied goes again.
+        let id = in_flight(&mut r, ch, true);
+        r.e.sealed_unposted(id, r.e.now_ms());
+        assert_eq!(r.e.outbox.sealing.tries.get(&vec![7; 16]), Some(&1));
+        assert_eq!(asked_of_slots(&mut r), (0, 1), "nothing more is asked");
+    }
+
+    #[test]
+    fn with_no_sealed_path_a_text_and_a_file_go_signed_in_at_once() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour, rights);
+        r.e.slots_mut().entry(ch).or_default().busy = true;
+        let id = in_flight(&mut r, ch, false);
+        r.e.clear_queued_requests();
+        r.e.sealed_not_served(id, r.e.now_ms());
+        assert!(r.e.outbox.sealing.wallet.is_empty());
+        assert_eq!(r.e.sealed_plan(ch), Some(false));
+        assert!(!r.e.inflight_requests().contains_key(&id));
+        assert_eq!(asked_of_slots(&mut r), (0, 1), "its slot is synced");
+
+        let (mut r, id) = posted_file(&key);
+        r.e.sealed_not_served(id, r.e.now_ms());
+        assert_eq!(announced(&mut r), [false]);
+
+        // Also where the request it answers is gone.
+        let (mut r, _) = sender(1800);
+        r.e.sealed_not_served(99, r.e.now_ms());
+        assert_eq!(r.e.sealed_plan(r.channel), Some(false));
+        assert!(r.e.queued_requests().is_empty());
+    }
+
+    /// Someone whose four text channels each have a slot, the second one
+    /// busy, and whose text in the first waits for tokens. The slots that may
+    /// be synced come with them.
+    fn slots_waiting() -> (Read, u64, [Id; 3], Id) {
+        let (mut r, hour) = sender(1800);
+        let mut channels = vec![r.channel];
+        for name in ["second", "third", "fourth"] {
+            let by = r.owner_key();
+            r.write(&by, crate::names::names_keys::channel(name), None);
+            channels.push(r.log().head_sequence);
+        }
+        for &channel in &channels {
+            r.e.slots_mut().entry(channel).or_default().busy = false;
+        }
+        r.e.slots_mut().entry(channels[1]).or_default().busy = true;
+        assert_eq!(r.e.sealed_plan(r.channel), None);
+        r.e.clear_queued_requests();
+        let idle = [channels[0], channels[2], channels[3]];
+        (r, hour, idle, channels[1])
+    }
+
+    #[test]
+    fn whatever_becomes_of_a_fetch_the_idle_slots_are_synced_in_their_order() {
+        type Ends = fn(&mut Read, &TokenKey, u64, u64);
+        let ends: [(&str, Ends); 7] = [
+            ("they come", |r, key, hour, rights| {
+                answer(r, key, hour, rights);
+            }),
+            ("for another hour", |r, key, hour, rights| {
+                answer(r, key, hour + 1, rights);
+            }),
+            ("too late for their hour", |r, key, hour, rights| {
+                at(r, hour + 1, 600);
+                answer(r, key, hour, rights);
+            }),
+            ("for older rights", |r, key, hour, rights| {
+                r.e.community_mut().as_mut().unwrap().rights = rights + 1;
+                answer(r, key, hour, rights);
+            }),
+            ("under no key", |r, _, hour, rights| {
+                r.e.tokens_came(pb::SendTokens {
+                    rights,
+                    period: hour,
+                    ..Default::default()
+                });
+            }),
+            ("refused", |r, _, _, _| {
+                r.e.tokens_refused(ErrorCode::Unavailable);
+            }),
+            ("never", |r, _, _, _| {
+                r.e.outbox.sealing.overdue = true;
+                r.e.tokens_unanswered(r.e.outbox.sealing.asked_ms);
+            }),
+        ];
+        let key = TokenKey::generate();
+        for (what, end) in ends {
+            let (mut r, hour, idle, busy) = slots_waiting();
+            let rights = r.log().rights;
+            end(&mut r, &key, hour, rights);
+            assert_eq!(synced(&r), idle, "{what}");
+            let s = &r.e.groups.slots[&busy];
+            assert!(s.busy && !s.again, "{what}");
+        }
+
+        // No fetch was under way, or one that isn't overdue: nothing goes on.
+        let (mut r, hour, _, _) = slots_waiting();
+        r.e.tokens_unanswered(r.e.outbox.sealing.asked_ms);
+        assert_eq!(synced(&r), [] as [Id; 0]);
+        r.e.outbox.sealing.fetching = None;
+        let rights = r.log().rights;
+        r.e.tokens_came(pb::SendTokens {
+            key: key.public().to_vec(),
+            rights,
+            period: hour,
+            batches: Vec::new(),
+        });
+        assert_eq!(synced(&r), [] as [Id; 0]);
+    }
+
+    /// The token key a message `r` sends now names.
+    fn carried(r: &mut Read) -> Option<[u8; 32]> {
+        r.e.set_sealed_sending(false);
+        r.e.queue_text(r.channel, Queued::text("hello"));
+        let head = r.log().head_sequence;
+        let (_, opened) = r.send_queued(head).expect("it is sent");
+        opened.token_key
+    }
+
+    #[test]
+    fn the_device_carries_the_servers_token_key_however_its_tokens_are_taken() {
+        let key = TokenKey::generate();
+        // Taken, for another hour, and too late for theirs.
+        for (period, late) in [(0, false), (1, false), (0, true)] {
+            let (mut r, hour) = sender(1800);
+            let (ch, rights) = (r.channel, r.log().rights);
+            assert_eq!(r.e.sealed_plan(ch), None);
+            if late {
+                at(&mut r, hour + 1, 600);
+            }
+            answer(&mut r, &key, hour + period, rights);
+            assert_eq!(carried(&mut r), Some(key.public()), "{period} {late}");
+        }
+
+        // At another server, it names none until that one's is known.
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour, rights);
+        r.e.sealing_moved();
+        assert_eq!(carried(&mut r), None);
     }
 
     #[test]
