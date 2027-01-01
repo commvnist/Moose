@@ -219,6 +219,8 @@ test("the author and a moderator can close, others can't", () => {
   expect(forged[0].state).toMatchObject({ closed: false, solved: false });
   expect(fold([post(), state(2, ALICE, true)], BOB, true)[0].state).toMatchObject({ closed: true, by: ALICE });
   expect(fold([post(), state(2, BOB, true, true, true)], ALICE, true)[0].state).toMatchObject({ closed: true, solved: true, by: BOB });
+  // A post needs no title for it.
+  expect(fold([{ ...post(), title: undefined }, state(2, ALICE, true)], BOB, true)[0].state).toMatchObject({ closed: true });
   // Nor does one that names another message under the post's number.
   expect(fold([post(), { ...state(2, ALICE, true), targetRef: "r9" }], BOB, true)[0].state).toMatchObject({ closed: false });
 });

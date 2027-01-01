@@ -197,7 +197,7 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
     reactions: reacted(m, around),
     gone: false,
   };
-  const states = m.title ? around.states(m) : [];
+  const states = m.thread ? [] : around.states(m);
   if (states.length > 0) shown.state = stateOf(m, states);
   if (m.replyTo !== undefined) {
     const target = around.message(m.replyTo, m.targetRef);
