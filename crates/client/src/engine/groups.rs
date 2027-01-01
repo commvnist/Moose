@@ -556,7 +556,7 @@ impl Engine {
         {
             return;
         }
-        let channels = self.groups.channels.keys().copied();
+        let channels = self.groups.known();
         let ready: Vec<Id> = channels.filter(|&c| self.messages.ready(c)).collect();
         for channel in ready {
             let (groups, around, _) = self.groups_parts();
@@ -708,12 +708,7 @@ impl Engine {
                 },
                 Reply::Ok(_),
             ) => {
-                self.groups
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .groups
-                    .late_answers_drop_request(message);
+                self.groups.late_answer_dropped(channel, message);
                 self.outbox.push(channel, Outgoing::Control(*answer));
                 self.sync_channel(channel);
             }
@@ -758,20 +753,15 @@ impl Engine {
                 answer,
                 unclaimed,
             } => {
-                let ch = self.groups.channels.entry(channel).or_default();
                 let taken = code == ErrorCode::AlreadyDone;
                 if taken && unclaimed {
-                    ch.groups.late_answers_drop_request(message);
+                    self.groups.late_answer_dropped(channel, message);
                     self.outbox.push(channel, Outgoing::Control(*answer));
                     self.sync_channel(channel);
                 } else {
-                    if taken {
-                        ch.groups
-                            .late_answers_refused(message, self.out.clock.now_ms);
-                    } else {
-                        ch.groups.late_answers_drop_request(message);
-                    }
-                    self.groups.answered_take_back(&asker, channel);
+                    let now = self.out.clock.now_ms;
+                    self.groups
+                        .claim_refused(channel, message, &asker, taken, now);
                 }
             }
             Pending::Claim { slot, device } => {

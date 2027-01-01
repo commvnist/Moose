@@ -52,26 +52,11 @@ impl Engine {
         self.presence.disconnected();
         self.calls_disconnected();
         self.divergence_disconnected();
-        for slot in self.groups.slots.values_mut() {
-            slot.no_welcome.clear();
-            slot.early.clear();
-            slot.busy = false;
-            slot.claims.clear();
-            slot.segments_asked = None;
-            slot.traced.clear();
-            slot.segments_failed = 0;
-            slot.refusals = 0;
-            slot.retry_at = None;
-        }
+        self.groups.slots_disconnected();
         self.outside_paused();
         self.messages.channels_disconnected();
         self.outbox.queues_disconnected();
-        for channel in self.groups.channels.values_mut() {
-            // Keyring requests and answers belong to this connection's
-            // view; history is asked for again on the next one, which
-            // brings what was sent while this device was away.
-            channel.groups.disconnected();
-        }
+        self.groups.channels_disconnected();
     }
 
     /// Takes one frame from the server; `now_ms` is Unix milliseconds.

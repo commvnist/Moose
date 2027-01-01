@@ -30,9 +30,11 @@ use slot::Slot;
 pub(crate) mod apart;
 mod changes;
 mod claims;
-mod keys;
+pub(crate) mod keyring;
+pub(crate) mod keys;
 mod look;
 pub(crate) mod missing_keys;
+pub(crate) mod notes;
 pub(crate) mod opened;
 pub(crate) mod place;
 mod segments;
@@ -172,20 +174,20 @@ pub(crate) struct ChannelKeys {
     /// keys this browser held under the account's keys before a key
     /// change, or those of a group too large for this device to start
     /// again ([`crate::Engine::taken_out`]), kept until a group holds this device.
-    pub(crate) kept_keys: Vec<HeldKey>,
+    kept_keys: Vec<HeldKey>,
     /// This channel's place in its group, the keys it lacks and what it
     /// waits for.
-    pub(crate) groups: ChannelGroups,
+    groups: ChannelGroups,
     /// `kept_keys` came from before a key change or from a large group: they
     /// open history, but don't make this device start a group of its own,
     /// since the members add it as they would any new device.
-    pub(crate) inherited: bool,
+    inherited: bool,
     /// `kept_keys` came from a group that went on without this device (a
     /// replacement that left it out, or groups left when the server
     /// changed mode), so with shared groups this device may start one.
     /// Keys kept from a channel moving between groups don't count: the
     /// group it moved to is standing, and adds this device.
-    pub(crate) left_out: bool,
+    left_out: bool,
 }
 
 /// Per-channel group state: this device's place, what it lacks and waits for,
@@ -204,7 +206,39 @@ pub(crate) struct ChannelGroups {
     out_ms: u64,
 }
 
+#[cfg(test)]
+impl ChannelKeys {
+    pub(crate) fn groups(&self) -> &ChannelGroups {
+        &self.groups
+    }
+
+    pub(crate) fn groups_mut(&mut self) -> &mut ChannelGroups {
+        &mut self.groups
+    }
+
+    pub(crate) fn kept_keys(&self) -> &Vec<HeldKey> {
+        &self.kept_keys
+    }
+
+    pub(crate) fn kept_keys_mut(&mut self) -> &mut Vec<HeldKey> {
+        &mut self.kept_keys
+    }
+
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out
+    }
+
+    pub(crate) fn set_left_out(&mut self, left_out: bool) {
+        self.left_out = left_out;
+    }
+}
+
 impl Groups {
+    #[cfg(test)]
+    pub(crate) fn channel(&self, channel: Id) -> &ChannelKeys {
+        &self.channels[&channel]
+    }
+
     #[cfg(test)]
     pub(crate) fn keys_mut(&mut self, channel: Id) -> &mut ChannelKeys {
         self.channels.entry(channel).or_default()
@@ -517,10 +551,6 @@ impl ChannelGroups {
 
     pub(crate) fn stays_row_came(&mut self, id: u64) {
         self.stays.row_came(id);
-    }
-
-    pub(crate) fn stays_ask_soon(&mut self, now: apart::Now) {
-        self.stays.ask_soon(now);
     }
 
     pub(crate) fn late_answers_drop_request(&mut self, message: u64) {

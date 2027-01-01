@@ -255,10 +255,7 @@ impl Engine {
     pub(crate) fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
         let stay = self.stay_since().unwrap_or(0);
         let slot = self.slot_of(channel);
-        let Some(group) = slot
-            .and_then(|slot| self.groups.slots.get_mut(&slot))
-            .and_then(|s| s.group.as_mut())
-        else {
+        let Some((group, mut notes)) = self.groups.reading(slot, channel) else {
             return PageRead {
                 unopened: !messages.is_empty(),
                 ..Default::default()
@@ -377,17 +374,7 @@ impl Engine {
             }
             let mut marked = apart::Unopened::of(group, &m);
             if let Some(text) = &mut marked {
-                text.key = match self
-                    .groups
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .groups
-                    .stays_key_of(m.id)
-                {
-                    apart::TextKey::Unknown => self.groups.told.find(channel, text),
-                    known => known,
-                };
+                text.key = notes.key_of(m.id, text);
             }
             let over = |t: &&mut apart::Unopened| now_epoch.is_some_and(|now| t.epoch < now);
             let told = marked.as_mut().filter(over).map(|t| &mut t.key);
@@ -395,7 +382,7 @@ impl Engine {
                 Some(told @ &mut apart::TextKey::Told(key, from)) => {
                     let opened = group.open_told(&m.envelope, m.epoch, &key, from);
                     if opened.is_ok() && group.holds_key(channel, m.epoch, &key) {
-                        self.groups.told.done_with(channel, m.epoch, &key);
+                        notes.told_done_with(m.epoch, &key);
                     }
                     if matches!(opened, Err(EncryptionError::BadMessage)) {
                         // No other key opens what is marked with this one.
@@ -406,33 +393,14 @@ impl Engine {
                 _ => group.open_history(&m.envelope, m.epoch),
             };
             match marked {
-                Some(text) if opened.is_err() => {
-                    _ = self
-                        .groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_unopened(m.id, text, reads)
-                }
-                _ => self
-                    .groups
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .groups
-                    .stays_done_with(m.id),
+                Some(text) if opened.is_err() => _ = notes.stays_unopened(m.id, text, reads),
+                _ => notes.stays_done_with(m.id),
             }
             let o = match opened {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel || !sent_by_member(community, &o, m.server_time) => {
-                    self.groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .missing_done_with(m.id);
+                    notes.missing_done_with(m.id);
                     continue;
                 }
                 Ok(o) => o,
@@ -446,12 +414,7 @@ impl Engine {
                         missing_older = true;
                     }
                     if !m.pins && now_epoch.is_some_and(|now| epoch < now) {
-                        self.groups
-                            .channels
-                            .entry(channel)
-                            .or_default()
-                            .groups
-                            .missing_note(m.id, epoch, false);
+                        notes.missing_note(m.id, epoch, false);
                     }
                     unopened = true;
                     shown += 1;
@@ -466,21 +429,11 @@ impl Engine {
                         wrong_key = wrong_key.max(Some(m.epoch));
                         failed_from.extend(group.vouchers(channel, m.epoch));
                         if !m.pins {
-                            self.groups
-                                .channels
-                                .entry(channel)
-                                .or_default()
-                                .groups
-                                .missing_note(m.id, m.epoch, true);
+                            notes.missing_note(m.id, m.epoch, true);
                         }
                     } else {
                         // No key a keyring brings opens it.
-                        self.groups
-                            .channels
-                            .entry(channel)
-                            .or_default()
-                            .groups
-                            .missing_done_with(m.id);
+                        notes.missing_done_with(m.id);
                     }
                     unopened = true;
                     shown += 1;
@@ -495,12 +448,7 @@ impl Engine {
                 }
             };
             ch.see(m.id);
-            self.groups
-                .channels
-                .entry(channel)
-                .or_default()
-                .groups
-                .missing_opened(m.id, self.out.clock.now_ms);
+            notes.missing_opened(m.id, self.out.clock.now_ms);
             self.divergence
                 .read_unsettled(&m, Some(&o), &own, &self.replay.log);
             let opening = FirstOpening::of(&o, m.id, stay);
@@ -569,8 +517,7 @@ impl Engine {
             self.keys_said(channel, id, by, &kind);
         }
         let now = self.now_in(channel);
-        let kept = self.groups.channels.entry(channel).or_default();
-        kept.groups.stays_ask_soon(now);
+        self.groups.ask_soon(channel, now);
         self.ask_keyring(channel, missing_older, wrong_key, failed_from);
         PageRead {
             pins_counted,

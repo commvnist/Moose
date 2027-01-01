@@ -351,7 +351,7 @@ fn who_may_start_no_group_asks_to_be_added_anew() {
     r.write(&by, Change::SetOverwrite(deny), None);
     let kept = HeldKey::confirmed(1, [1; 32]);
     r.e.channels_mut().entry(slot).or_default();
-    r.e.groups.keys_mut(slot).kept_keys = vec![kept];
+    *r.e.groups.keys_mut(slot).kept_keys_mut() = vec![kept];
     said(&mut r);
     r.e.outside(slot);
     assert_eq!(said(&mut r), <[String; 0]>::default());
@@ -545,8 +545,8 @@ fn late_keyring_answers_due_at_once_are_queued_and_synced_one_by_one() {
                 let group = r.e.slots()[&slots[n]].group.as_ref().unwrap();
                 let opened = group.open(&envelope).unwrap();
                 let ch = r.e.groups.keys_mut(channel);
-                ch.groups.late_answers_keep(message, &opened, 9);
-                ch.groups.late_answers_put_off(message, now + 1_000);
+                ch.groups_mut().late_answers_keep(message, &opened, 9);
+                ch.groups_mut().late_answers_put_off(message, now + 1_000);
             }
         }
         said(&mut r);
@@ -596,7 +596,7 @@ fn keys_lacking_in_two_channels_are_asked_for_again_and_then_the_messages() {
     let (mut r, _, channels, _, _) = two_channels(false);
     for channel in channels {
         let ch = r.e.groups.keys_mut(channel);
-        ch.groups.missing_note(900 + channel, 7, false);
+        ch.groups_mut().missing_note(900 + channel, 7, false);
     }
     said(&mut r);
     for channel in channels {
@@ -615,7 +615,7 @@ fn keys_lacking_in_two_channels_are_asked_for_again_and_then_the_messages() {
     // Another step's key lacks meanwhile.
     for channel in channels {
         let ch = r.e.groups.keys_mut(channel);
-        ch.groups.missing_note(950 + channel, 8, false);
+        ch.groups_mut().missing_note(950 + channel, 8, false);
     }
     pass(&mut r, 11_000);
     r.e.missing_keys_tick();
@@ -645,8 +645,8 @@ fn keys_to_ask_for_and_to_tell_in_two_channels_go_channel_by_channel() {
         let (epoch, key) = group.key_now(channel).unwrap();
         let now = r.e.now_in(channel);
         let ch = r.e.groups.keys_mut(channel);
-        assert!(ch.groups.stays_unopened(text.id, unopened, true));
-        ch.groups.stays_ask_soon(now);
+        assert!(ch.groups_mut().stays_unopened(text.id, unopened, true));
+        r.e.groups.ask_soon(channel, now);
         let nonce = [1; 24];
         let mark = moose_e2ee::encryption::key_mark(&key, &nonce);
         let wanted = pb::KeysWanted {

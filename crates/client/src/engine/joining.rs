@@ -254,71 +254,11 @@ impl Engine {
         false
     }
 
-    /// The segments of the channels `slot`'s group carries now, or of one
-    /// channel from its first: each channel the log places there that the
-    /// group doesn't carry yet is carried from where its segment starts,
-    /// with the keys it held, and one that moved out since gives its keys up
-    /// to there. A segment is taken only for a channel the log places in
-    /// the group: the server can delay a channel, never move it.
+    /// Takes in the segments the server named
+    /// ([`Groups::place`](crate::groups::Groups::place)).
     pub(super) fn place(&mut self, slot: Id, segments: &[pb::Segment]) {
-        let channels = self.slot_channels(slot);
-        let lacks = self.lacks(slot);
-        let Some(group) = self
-            .groups
-            .slots
-            .get_mut(&slot)
-            .and_then(|s| s.group.as_mut())
-        else {
-            return;
-        };
-        let carried = group.channels();
-        let epoch = group.epoch();
-        let current = segments.iter().filter(|s| {
-            s.group == slot
-                && s.ended_at_head == 0
-                && channels.contains(&s.channel)
-                && !carried.contains(&s.channel)
-        });
-        // The one that ran at the group's epoch, where that is over.
-        let past = lacks.iter().filter_map(|&(channel, until)| {
-            let at = |s: &pb::Segment| {
-                let run = epoch.checked_sub(s.group_start)?;
-                s.channel_start.checked_add(run)
-            };
-            let of = || segments.iter().filter(|s| s.channel == channel);
-            let ran = of().find(|s| {
-                let next = of().map(|n| n.channel_start);
-                let next = next.filter(|n| *n > s.channel_start).min();
-                // A channel's run in a group it left stands open until the
-                // next one carries it.
-                s.group == slot
-                    && (s.ended_at_head != 0 || until.is_some())
-                    && at(s).is_some_and(|e| next.is_none_or(|n| e < n))
-            })?;
-            Some((ran, until))
-        });
-        let mut taken = vec![];
-        for (segment, until) in current.map(|s| (s, None)).chain(past) {
-            if let Some(until) = until {
-                group.follow_leaving(LeavingChannel {
-                    channel: segment.channel,
-                    channel_start: segment.channel_start,
-                    group_start: segment.group_start,
-                    until,
-                });
-                continue;
-            }
-            let ch = self.groups.channels.entry(segment.channel).or_default();
-            group.carry(
-                segment.channel,
-                segment.channel_start,
-                segment.group_start,
-                std::mem::take(&mut ch.kept_keys),
-            );
-            ch.inherited = false;
-            ch.left_out = false;
-            taken.push(segment.channel);
-        }
+        let (groups, around, _) = self.groups_parts();
+        let taken = groups.place(&around, slot, segments);
         for channel in &taken {
             self.stands_in_another(slot, *channel);
         }
@@ -367,49 +307,14 @@ impl Engine {
         }
     }
 
-    /// Hands on the keys the slot's group reached for channels on their way
-    /// out of it ([`Group::leave`]): to the group that carries the channel
-    /// now, else kept for it, as those held when it left were. The channels
-    /// in use that got some, for [`Engine::keys_came`].
+    /// Hands on the keys of channels on their way out of the slot's group
+    /// ([`Groups::hand_on_left`](crate::groups::Groups::hand_on_left)). The
+    /// channels in use whose carrying group got some, for
+    /// [`Engine::keys_came`].
     pub(super) fn hand_on_left(&mut self, slot: Id) -> Vec<Id> {
-        let mut came = Vec::new();
-        let group = self
-            .groups
-            .slots
-            .get_mut(&slot)
-            .and_then(|s| s.group.as_mut());
-        let left = group.map(Group::take_left).unwrap_or_default();
-        for (channel, mut keys) in left {
-            let now = self
-                .slot_of(channel)
-                .and_then(|to| self.groups.slots.get_mut(&to));
-            let carrying = now.into_iter().flat_map(|s| {
-                let groups = [s.group.as_mut(), s.previous.as_mut()];
-                groups.into_iter().flatten()
-            });
-            let mut handed = false;
-            for group in carrying {
-                let Some(start) = group.segment_start(channel) else {
-                    continue;
-                };
-                // From there on the channel's epochs are that group's.
-                keys.retain(|k| k.epoch < start);
-                group.adopt_channel_keys(channel, keys.clone());
-                handed = true;
-            }
-            let ready = self.messages.ready(channel);
-            let ch = self.groups.channels.entry(channel).or_default();
-            if handed {
-                if ready {
-                    came.push(channel);
-                }
-            } else {
-                let held = |k: &HeldKey| (k.epoch, k.key);
-                keys.retain(|k| !ch.kept_keys.iter().any(|h| held(h) == held(k)));
-                ch.kept_keys.extend(keys);
-            }
-            self.keep(Keep::Now);
-        }
+        let (groups, around, out) = self.groups_parts();
+        let mut came = groups.hand_on_left(&around, out, slot);
+        came.retain(|&channel| self.messages.ready(channel));
         came
     }
 
@@ -429,7 +334,7 @@ impl Engine {
                 .collect()
         };
         for channel in open {
-            self.groups.channels.entry(channel).or_default();
+            self.groups.know(channel);
             if let Readied::Now = self.messages.make_ready(channel, &mut self.out) {
                 self.ask_newest(channel);
                 pins::ask_pins(&mut self.out, channel, 0, 1);

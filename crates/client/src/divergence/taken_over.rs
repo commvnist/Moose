@@ -1763,9 +1763,7 @@ impl Divergence {
         for ch in host.channels_mut().values_mut() {
             ch.forget_numbers();
         }
-        for ch in host.key_states_mut().values_mut() {
-            ch.groups.forget_missing();
-        }
+        host.forget_missing_keys();
         for slot in host.slots_mut().values_mut() {
             slot.out_at = None;
         }

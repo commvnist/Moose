@@ -275,9 +275,7 @@ impl Engine {
             let there = self.log_stay();
             self.messages.forget_sent_deleted(channel, &there, id);
             self.deletion_landed(channel, id);
-            if let Some(ch) = self.groups.channels.get_mut(&channel) {
-                ch.groups.missing_done_with(id);
-            }
+            self.groups.message_deleted(channel, id);
             self.out.tell(Event::MessageDeleted { channel, id });
         }
         if let Some(Change::LostBranch(carried)) = &decoded.change {
@@ -436,59 +434,12 @@ impl Engine {
 
     // -- Group names ------------------------------------------------------------
 
-    /// Takes in what one entry changed in the groups: a channel that left a
-    /// group (moved, or deleted) is no longer carried there, its keys kept
-    /// for the group it moves to; a group with no channel left is dropped.
-    /// Commits made before a channel moved may not be read yet, as after
-    /// time away: its keys at the epochs they start are handed on too
-    /// ([`Engine::hand_on_left`]), unless this device reads it no more.
+    /// Takes in what one entry changed in the groups
+    /// ([`Groups::assignment_changed`](crate::groups::Groups::assignment_changed)).
     fn groups_changed(&mut self, change: &AssignmentChange, sequence: u64) {
-        for &name in &change.started {
-            self.groups.slots.entry(name).or_default().started_at = Some(sequence);
-        }
-        let me = self.device.device_key();
-        let readers = &self.replay.tracker.readers;
-        let reads = |c: Id| {
-            let of = readers.get(&c);
-            of.is_some_and(|r| r.devices.contains_key(&me))
-        };
-        let slots: Vec<Id> = self.groups.slots.keys().copied().collect();
-        for slot in slots {
-            let channels = self.slot_channels(slot);
-            let s = self.groups.slots.get_mut(&slot).expect("listed");
-            for group in [s.group.as_mut(), s.previous.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                for channel in group.channels() {
-                    if channels.contains(&channel) {
-                        continue;
-                    }
-                    let keys = group.leave(channel, sequence).unwrap_or_default();
-                    let ch = self.groups.channels.entry(channel).or_default();
-                    ch.kept_keys.extend(keys);
-                    self.messages.unready(channel);
-                }
-                // One this device reads no more is followed no further.
-                let leaving: Vec<Id> = group.leaving().map(|l| l.channel).collect();
-                for channel in leaving.into_iter().filter(|&c| !reads(c)) {
-                    group.uncarry(channel);
-                }
-            }
-        }
-        for name in &change.ended {
-            if let Some(s) = self.groups.slots.remove(name) {
-                for group in [s.group, s.previous].into_iter().flatten() {
-                    // Its state stays in the store, unused: nothing reads
-                    // a group whose name holds no channel.
-                    if let Err(e) = group.delete(&self.device) {
-                        self.fail(
-                            None,
-                            format!("An ended encryption group couldn't be removed ({e})."),
-                        );
-                    }
-                }
-            }
+        let (groups, around, out) = self.groups_parts();
+        for channel in groups.assignment_changed(&around, out, change, sequence) {
+            self.messages.unready(channel);
         }
     }
 
@@ -547,13 +498,7 @@ impl Engine {
         } else {
             GroupMode::PerChannel
         };
-        for (_, s) in std::mem::take(&mut self.groups.slots) {
-            for group in [s.group, s.previous].into_iter().flatten() {
-                crate::groups::Groups::keep_keys(&mut self.groups.channels, &group);
-                group.delete(&self.device)?;
-                self.keep(Keep::Now);
-            }
-        }
+        self.groups.leave_all(&self.device, &mut self.out)?;
         self.messages.unready_all();
         let log = std::mem::take(&mut self.replay.log);
         let events = self.out.events_waiting();

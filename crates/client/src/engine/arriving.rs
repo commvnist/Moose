@@ -1,5 +1,6 @@
 //! What arrives by itself: events, messages and the keys they carry.
 
+use crate::groups::keyring::Keyring;
 use crate::messages::pins;
 use crate::*;
 
@@ -137,14 +138,12 @@ impl Engine {
                 .is_some_and(|c| c.channels.contains_key(id))
         };
         let kept = |id: &Id| {
-            self.messages.knows(*id)
-                || self.groups.channels.contains_key(id)
-                || self.outbox.has_queue(*id)
+            self.messages.knows(*id) || self.groups.knows(*id) || self.outbox.has_queue(*id)
         };
         let unknown: BTreeSet<Id> = self
             .messages
             .known()
-            .chain(self.groups.channels.keys().copied())
+            .chain(self.groups.known())
             .chain(self.outbox.channels())
             .filter(|id| !known(id))
             .collect();
@@ -186,7 +185,7 @@ impl Engine {
         };
         let mut unopened = apart::Unopened::of(group, &m);
         if let Some(text) = &mut unopened {
-            text.key = self.groups.told.find(channel, text);
+            text.key = self.groups.told_key(channel, text);
         }
         let opened = match group.open_live(&m.envelope, newest) {
             Ok(opened) => Ok(opened),
@@ -204,19 +203,9 @@ impl Engine {
                     ch.see(m.id);
                     return;
                 }
-                self.groups
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .groups
-                    .missing_note(m.id, e, false);
+                self.groups.notes(channel).missing_note(m.id, e, false);
                 if let Some(text) = unopened {
-                    self.groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_unopened(m.id, text, true);
+                    self.groups.notes(channel).stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
                 return self.ask_keyring(channel, false, None, BTreeSet::new());
@@ -231,19 +220,9 @@ impl Engine {
                     && may_lack_key(group, channel, &m) =>
             {
                 let from = group.vouchers(channel, m.epoch);
-                self.groups
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .groups
-                    .missing_note(m.id, m.epoch, true);
+                self.groups.notes(channel).missing_note(m.id, m.epoch, true);
                 if let Some(text) = unopened {
-                    self.groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_unopened(m.id, text, true);
+                    self.groups.notes(channel).stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
@@ -286,12 +265,7 @@ impl Engine {
             Ok(opened) => {
                 ch.see(m.id);
                 if m.control {
-                    self.groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_row_came(m.id);
+                    self.groups.notes(channel).stays_row_came(m.id);
                 }
                 self.divergence
                     .read_unsettled(&m, Some(&opened), &me, &self.replay.log);
@@ -352,23 +326,16 @@ impl Engine {
                 // Somebody may tell the key it is marked with, and the history has
                 // it where there is no more room for it.
                 let keeps = match unopened {
-                    Some(text) => self
-                        .groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_unopened(m.id, text, may_read_history),
+                    Some(text) => {
+                        self.groups
+                            .notes(channel)
+                            .stays_unopened(m.id, text, may_read_history)
+                    }
                     None => false,
                 };
                 if keeps {
                     let now = self.now_in(channel);
-                    self.groups
-                        .channels
-                        .entry(channel)
-                        .or_default()
-                        .groups
-                        .stays_ask_soon(now);
+                    self.groups.ask_soon(channel, now);
                     self.open_with_told(channel);
                 } else {
                     ch.see(m.id);
@@ -433,85 +400,29 @@ impl Engine {
         {
             return;
         }
-        let group = self
-            .slot_of(channel)
-            .and_then(|slot| self.groups.slots.get_mut(&slot))
-            .and_then(|s| s.group.as_mut());
-        let kept = self.groups.channels.entry(channel).or_default();
-        let (Some(group), Some(readers)) = (group, readers) else {
-            return;
-        };
-        if let Some(pb::content::Kind::KeyringDelivery(d)) = &opened.content.kind {
-            kept.groups.late_answers_answered(d, &opened.identity);
-        }
-        match &opened.content.kind {
-            Some(pb::content::Kind::KeyringRequest(_))
-                if opened.device != mine && !let_in && !kept.groups.keyring_claimed(id) =>
-            {
-                // Not entitled, behind the log, or named as a member whose
-                // keys failed: another reader answers, or the requester
-                // asks again later.
-                if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
-                    kept.groups.claim_keyring(id);
-                    let unclaimed = self.device.answers_claimed_request(opened, &readers);
-                    let reading = |m: &&PublicKey| readers.history.contains(*m);
-                    let among = readers.devices.values().filter(reading).count();
-                    kept.groups.late_answers_keep(id, opened, among);
-                    let (asker, now) = (opened.identity, self.out.clock.now_ms);
-                    if asker != self.keys.identity.public()
-                        && let Err(at) = self.groups.answered.count(asker, channel, now)
-                    {
-                        return kept.groups.late_answers_put_off(id, at);
-                    }
-                    self.request(
-                        Pending::KeyringClaim {
-                            channel,
-                            message: id,
-                            asker,
-                            answer: Box::new(answer),
-                            unclaimed,
-                        },
-                        Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
-                            channel,
-                            message_id: id,
-                        }),
-                    );
-                }
-            }
-            Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
-                // One addressed to this device that can't be used brought no
-                // key: others take whoever sent it to have answered. An
-                // answer to a request forgotten says nothing of anybody.
-                let Some(i) = kept.groups.keyring_position(d) else {
-                    return;
-                };
-                let newest_request = i + 1 == kept.groups.keyring_len();
-                let taken = self
-                    .device
-                    .accept_keyring_page(
-                        group,
-                        kept.groups.keyring_at(i).expect("seen above"),
-                        opened,
-                        &readers,
-                    )
-                    .unwrap_or_default();
-                kept.groups.missing_answered(
-                    opened.identity,
-                    newest_request,
-                    &taken,
-                    group,
+        let (groups, around, _) = self.groups_parts();
+        let next = groups.keyring_content(&around, channel, id, opened, let_in, readers, newest);
+        match next {
+            Some(Keyring::Claim {
+                asker,
+                answer,
+                unclaimed,
+            }) => self.request(
+                Pending::KeyringClaim {
                     channel,
-                );
-                if taken.added == 0 {
-                    // Whoever answered lacks what was asked for.
-                    if newest_request {
-                        self.ask_keyring(channel, false, None, BTreeSet::new());
-                    }
-                } else {
-                    self.keys_came(channel);
-                }
-            }
-            _ => {}
+                    message: id,
+                    asker,
+                    answer,
+                    unclaimed,
+                },
+                Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
+                    channel,
+                    message_id: id,
+                }),
+            ),
+            Some(Keyring::AskAgain) => self.ask_keyring(channel, false, None, BTreeSet::new()),
+            Some(Keyring::Came) => self.keys_came(channel),
+            None => {}
         }
     }
 
@@ -525,11 +436,7 @@ impl Engine {
         let Some(group) = slot.and_then(|s| s.group.as_ref()) else {
             return;
         };
-        let opens = self
-            .groups
-            .channels
-            .get(&channel)
-            .map_or_else(Vec::new, |ch| ch.groups.missing_may_open(group, channel));
+        let opens = self.groups.may_open(group, channel);
         for ids in opens.chunks(MAX_PINS) {
             self.load_messages(channel, ids.to_vec());
         }

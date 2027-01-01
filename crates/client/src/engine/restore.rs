@@ -11,25 +11,22 @@ impl Engine {
         let (member_profiles, behind_keys) = self.names.saved_behind();
         let channel_ids: BTreeSet<Id> = self
             .groups
-            .channels
-            .keys()
-            .copied()
+            .known()
             .chain(self.outbox.channels())
             .chain(self.messages.known())
             .collect();
         let groups = channel_ids
             .into_iter()
             .filter_map(|channel| {
-                let keys = self.groups.channels.get(&channel);
+                let kept = self.groups.kept(channel);
                 let waited = self.waited_ms(channel) / 1000;
-                let kept = keys.map_or(&[][..], |k| k.kept_keys.as_slice());
                 if self.outbox.in_channel(channel).next().is_none()
-                    && kept.is_empty()
+                    && kept.keys.is_empty()
                     && waited == 0
                 {
                     return None;
                 }
-                let (epoch_keys, more_keys) = saved_keys(kept);
+                let (epoch_keys, more_keys) = saved_keys(kept.keys);
                 let queued = self.outbox.saved_texts(channel);
                 Some(pb::ChannelGroup {
                     channel,
@@ -38,8 +35,8 @@ impl Engine {
                     keys_checked: true,
                     // Keyring messages aren't kept: a restored device asks again.
                     queued,
-                    inherited: keys.is_some_and(|k| k.inherited),
-                    left_out: keys.is_some_and(|k| k.left_out),
+                    inherited: kept.inherited,
+                    left_out: kept.left_out,
                     waited_seconds: waited,
                     ..Default::default()
                 })
@@ -274,7 +271,7 @@ impl Engine {
         }
         let shown: Vec<Id> = engine.messages.known().collect();
         for channel in shown {
-            engine.groups.channels.entry(channel).or_default();
+            engine.groups.know(channel);
         }
         engine.out.drop_events();
         engine.outbox.give_way_to(outbox);

@@ -3426,7 +3426,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
     e.slots_mut().get_mut(&channel).unwrap().unordered = false;
     // The key a member offered for it is a wrong one.
     e.arrived(text(4, 3), true);
-    assert!(e.groups.channels[&channel].groups.missing_remembers(4));
+    assert!(e.groups.channel(channel).groups().missing_remembers(4));
     assert!(e.events().is_empty(), "{:?}", e.events());
 
     // Nothing to come opens these: the group has been there, and no

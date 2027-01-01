@@ -450,7 +450,7 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
     let general = r.channel;
     let ch = r.e.groups.keys_mut(general);
     for id in [4, 5, 6] {
-        ch.groups.missing_note(id, 1, false);
+        ch.groups_mut().missing_note(id, 1, false);
     }
     let lacks = |r: &mut Read| {
         r.e.tell_lacking();
@@ -481,7 +481,7 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
         );
     };
     answer(&mut r, vec![4, 5], &[4]);
-    let held = |r: &Read, id| r.e.groups.channels[&general].groups.missing_remembers(id);
+    let held = |r: &Read, id| r.e.groups.channel(general).groups().missing_remembers(id);
     assert!(held(&r, 4) && !held(&r, 5) && held(&r, 6));
     assert_eq!(lacks(&mut r), None);
     // Deleted by a moderator.
@@ -507,7 +507,7 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
         .set_ready(true);
     r.e.groups
         .keys_mut(general)
-        .groups
+        .groups_mut()
         .missing_note(4, 1, false);
     r.e.take();
     r.requests();
@@ -527,7 +527,7 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
         |p| matches!(p, Pending::History { .. }),
         Reply::Messages(pb::Messages::default()),
     );
-    assert!(!r.e.groups.channels[&general].groups.missing_remembers(4));
+    assert!(!r.e.groups.channel(general).groups().missing_remembers(4));
     assert_eq!(r.e.missing_keys_wakeup(), None);
 }
 
@@ -826,7 +826,8 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
             .collect();
         r.e.slots_mut().entry(channel).or_default().group = None;
         let ch = r.e.groups.keys_mut(channel);
-        (ch.kept_keys, ch.left_out) = (kept.clone(), keys > 0);
+        *ch.kept_keys_mut() = kept.clone();
+        ch.set_left_out(keys > 0);
         match at {
             0 => r.e.start_group(channel).unwrap(),
             _ => r.e.restart_group(channel, at).unwrap(),
@@ -835,12 +836,12 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
         let held = |k: &HeldKey| given.holds_key(channel, k.epoch, &k.key);
         assert!(kept.iter().all(held), "at {at}");
         assert!(
-            r.e.slots()[&channel].unordered && r.e.groups.channels[&channel].kept_keys.is_empty()
+            r.e.slots()[&channel].unordered && r.e.groups.channel(channel).kept_keys().is_empty()
         );
         r.e.drop_unordered(channel).unwrap();
-        let ch = &r.e.groups.channels[&channel];
-        assert_eq!(ch.left_out, keys > 0);
-        assert!(kept.iter().all(|k| ch.kept_keys.contains(k)), "at {at}");
+        let ch = r.e.groups.channel(channel);
+        assert_eq!(ch.left_out(), keys > 0);
+        assert!(kept.iter().all(|k| ch.kept_keys().contains(k)), "at {at}");
     }
 }
 
@@ -872,8 +873,8 @@ fn a_state_with_a_damaged_group_loads_and_comes_into_the_group_again() {
     for (state, keys) in [(emptied, 1), (cut, 1), (keyless, 0)] {
         let e = load(&state).unwrap();
         assert!(e.slots().get(&channel).is_none_or(|s| s.group.is_none()));
-        let ch = &e.groups.channels[&channel];
-        assert_eq!((ch.kept_keys.len(), ch.left_out), (keys, true));
+        let ch = e.groups.channel(channel);
+        assert_eq!((ch.kept_keys().len(), ch.left_out()), (keys, true));
         assert_eq!(e.queued().len(), 1);
         assert_eq!(e.community().unwrap().head_sequence, r.log().head_sequence);
         // Nothing of it stands in the way of a welcome to that group.

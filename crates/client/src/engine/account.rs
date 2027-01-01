@@ -1,6 +1,7 @@
 //! This device and its account in the community: founding and joining,
 //! key packages, the account's document, the hub and what moving needs.
 
+use crate::groups::keys::Inherited;
 use crate::*;
 
 impl Engine {
@@ -155,13 +156,10 @@ impl Engine {
             if carried {
                 continue;
             }
-            let ch = self.groups.channels.entry(channel).or_default();
-            if ch.kept_keys.is_empty() {
-                ch.inherited = true;
+            if let Inherited::First = self.groups.inherit(channel, keys) {
                 // So may the messages kept under them be.
                 self.messages.deletions_may_be_missed();
             }
-            ch.kept_keys.extend(keys);
         }
     }
 

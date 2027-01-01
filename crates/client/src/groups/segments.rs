@@ -2,6 +2,7 @@
 //! to ask the server about it.
 
 use moose_core::community::Id;
+use moose_e2ee::encryption::LeavingChannel;
 use moose_proto::v1 as pb;
 
 use super::{Around, Groups};
@@ -35,6 +36,76 @@ impl Groups {
             !known && around.seen.replay.tracker.read_since(channel, &me, head)
         });
         stays
+    }
+
+    /// The segments of the channels `slot`'s group carries now, or of one
+    /// channel from its first: each channel the log places there that the
+    /// group doesn't carry yet is carried from where its segment starts,
+    /// with the keys it held, and one that moved out since gives its keys up
+    /// to there. A segment is taken only for a channel the log places in
+    /// the group: the server can delay a channel, never move it.
+    /// Returns the channels the group took.
+    #[must_use = "the engine tells where this device stands there, and saves"]
+    pub(crate) fn place(
+        &mut self,
+        around: &Around<'_>,
+        slot: Id,
+        segments: &[pb::Segment],
+    ) -> Vec<Id> {
+        let channels = around.seen.slot_channels(slot);
+        let lacks = self.lacks(around, slot);
+        let Some(group) = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut()) else {
+            return Vec::new();
+        };
+        let carried = group.channels();
+        let epoch = group.epoch();
+        let current = segments.iter().filter(|s| {
+            s.group == slot
+                && s.ended_at_head == 0
+                && channels.contains(&s.channel)
+                && !carried.contains(&s.channel)
+        });
+        // The one that ran at the group's epoch, where that is over.
+        let past = lacks.iter().filter_map(|&(channel, until)| {
+            let at = |s: &pb::Segment| {
+                let run = epoch.checked_sub(s.group_start)?;
+                s.channel_start.checked_add(run)
+            };
+            let of = || segments.iter().filter(|s| s.channel == channel);
+            let ran = of().find(|s| {
+                let next = of().map(|n| n.channel_start);
+                let next = next.filter(|n| *n > s.channel_start).min();
+                // A channel's run in a group it left stands open until the
+                // next one carries it.
+                s.group == slot
+                    && (s.ended_at_head != 0 || until.is_some())
+                    && at(s).is_some_and(|e| next.is_none_or(|n| e < n))
+            })?;
+            Some((ran, until))
+        });
+        let mut taken = vec![];
+        for (segment, until) in current.map(|s| (s, None)).chain(past) {
+            if let Some(until) = until {
+                group.follow_leaving(LeavingChannel {
+                    channel: segment.channel,
+                    channel_start: segment.channel_start,
+                    group_start: segment.group_start,
+                    until,
+                });
+                continue;
+            }
+            let ch = self.channels.entry(segment.channel).or_default();
+            group.carry(
+                segment.channel,
+                segment.channel_start,
+                segment.group_start,
+                std::mem::take(&mut ch.kept_keys),
+            );
+            ch.inherited = false;
+            ch.left_out = false;
+            taken.push(segment.channel);
+        }
+        taken
     }
 
     /// What to ask the server for the channels the slot's group lacks

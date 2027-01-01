@@ -394,9 +394,10 @@ impl Engine {
                 self.numbers_looked_at(channel, ask, &m.messages);
             }
             (Pending::ControlRows { channel }, Reply::Messages(m)) => {
-                let ch = self.groups.channels.entry(channel).or_default();
                 let more = m.messages.len() >= BACK_PAGE as usize;
-                ch.groups.stays_rows_read(&m.messages, more);
+                self.groups
+                    .notes(channel)
+                    .stays_rows_read(&m.messages, more);
                 self.read_page(channel, m.messages);
             }
             (

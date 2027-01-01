@@ -75,8 +75,8 @@ use moose_core::tokens::Class;
 #[cfg(test)]
 use moose_e2ee::encryption::Assignment;
 use moose_e2ee::encryption::{
-    AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey, LeavingChannel,
-    Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame, parse_group_id,
+    AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey, Opened,
+    ReaderTracker, Readers, WelcomedNamesKeys, commit_frame, parse_group_id,
 };
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;

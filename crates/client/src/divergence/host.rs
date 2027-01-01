@@ -7,7 +7,7 @@ use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry
 
 use super::Divergence;
 use crate::divergence::lacking::Chosen;
-use crate::{Channel, ChannelKeys, Engine, Event, Keep, Outgoing, Pending, SentText, Slot};
+use crate::{Channel, Engine, Event, Keep, Outgoing, Pending, SentText, Slot};
 
 /// Engine's synchronous inputs and effects for the divergence state: what two
 /// records of the log disagree on, and what is still to be settled about it.
@@ -22,8 +22,8 @@ impl<'a> DivergenceHost<'a> {
         self.0.hosts_queues()
     }
 
-    pub(super) fn key_states_mut(&mut self) -> &mut BTreeMap<Id, ChannelKeys> {
-        &mut self.0.groups.channels
+    pub(super) fn forget_missing_keys(&mut self) {
+        self.0.groups.forget_all_missing();
     }
 
     pub(super) fn new(engine: &'a mut Engine) -> Self {
