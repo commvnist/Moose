@@ -1764,9 +1764,7 @@ impl Divergence {
             ch.forget_numbers();
         }
         host.forget_missing_keys();
-        for slot in host.slots_mut().values_mut() {
-            slot.out_at = None;
-        }
+        host.forget_every_out_at();
     }
 
     /// Whether a member deleted `channel`, rather than that it went with a log
@@ -1915,10 +1913,7 @@ impl Divergence {
         slot: Id,
         page: &pb::Commits,
     ) -> bool {
-        let Some(s) = view.slots().get(&slot).filter(|s| !s.unordered) else {
-            return false;
-        };
-        let Some(group) = &s.group else {
+        let Some(group) = view.ordered_group(slot) else {
             return false;
         };
         !view.is_reading()
@@ -1934,10 +1929,7 @@ impl Divergence {
     /// hub that failed, its keys may not be those others hold.
     pub(crate) fn doubt_group(&mut self, host: &mut DivergenceHost<'_>, slot: Id) {
         let doubted = self.stood_before_a_failover(&host.view(), slot);
-        let group = host
-            .slots_mut()
-            .get_mut(&slot)
-            .and_then(|s| s.group.as_mut());
+        let group = host.group_mut(slot);
         if let Some(group) = group.filter(|_| doubted) {
             group.doubt_keys();
         }
@@ -1951,7 +1943,7 @@ impl Divergence {
             .community_field()
             .as_ref()
             .and_then(|c| c.failed_over_at);
-        let group = view.slots().get(&slot).and_then(|s| s.group.as_ref());
+        let group = view.group_of(slot);
         failed
             .zip(group)
             .is_some_and(|(failed, group)| group.head().is_none_or(|h| h.sequence < failed))
@@ -3398,10 +3390,7 @@ impl Divergence {
         let me = host.identity();
         for m in page.iter().filter(|m| m.deleted_hash.is_empty()) {
             let opened = {
-                let slot = host
-                    .slot_of(channel)
-                    .and_then(|slot| host.slots_mut().get_mut(&slot));
-                let group = slot.and_then(|s| s.group.as_mut());
+                let group = host.slot_of(channel).and_then(|slot| host.group_mut(slot));
                 let opened = group.and_then(|g| g.open_history(&m.envelope, m.epoch).ok());
                 opened.filter(|o| o.channel == channel)
             };

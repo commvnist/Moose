@@ -119,9 +119,8 @@ impl Engine {
             NotServed::Nothing => {}
             NotServed::Pump => self.pump(),
             NotServed::SendAgain(slot) => {
-                let s = self.groups.slots.entry(slot).or_default();
-                s.busy = false;
-                s.again = true;
+                self.groups.step_over(slot);
+                self.groups.sync_again(slot);
                 self.sync_slot(slot);
                 self.pump();
             }
@@ -229,9 +228,7 @@ impl Engine {
         match waiting {
             Waiting::Stays => {}
             Waiting::GoOn => {
-                let idle = self.groups.slots.iter().filter(|(_, s)| !s.busy);
-                let idle: Vec<Id> = idle.map(|(&slot, _)| slot).collect();
-                for slot in idle {
+                for slot in self.groups.idle_slots() {
                     self.sync_slot(slot);
                 }
             }
@@ -360,8 +357,7 @@ impl Engine {
                 Reply::MessageAccepted(a),
             ) => {
                 let sealed = !paid.is_empty();
-                let s = self.groups.slots.entry(slot).or_default();
-                (s.busy, s.left, s.moving) = (false, 0, 0);
+                self.groups.send_went(slot);
                 if self.outbox.answered_before(channel, &send_id) {
                     self.sync_slot(slot);
                     return Ok(());
@@ -543,8 +539,7 @@ impl Engine {
             Pending::RemoveUpload => {}
             Pending::Tokens => self.tokens_refused(code),
             Pending::Send { channel, slot, .. } if self.outbox.slowed(&pending, &e) => {
-                let s = self.groups.slots.entry(slot).or_default();
-                (s.busy, s.left) = (false, 0);
+                self.groups.send_slowed(slot);
                 self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
                 if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                     self.give_back_slowed(channel, &text, e.message);
@@ -568,7 +563,7 @@ impl Engine {
                     let moving = matches!(code, ErrorCode::SpaceMoving | ErrorCode::SpaceMoved);
                     let behind = matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind);
                     self.unsaid(channel, &content, moving || behind);
-                    self.groups.slots.entry(slot).or_default().busy = false;
+                    self.groups.step_over(slot);
                     match () {
                         () if behind => self.refused_as_behind(slot),
                         () if moving => self.offer_later(slot),
@@ -592,8 +587,7 @@ impl Engine {
                     } else {
                         self.outbox.sealed_refused(channel, &paid, code)
                     };
-                let s = self.groups.slots.entry(slot).or_default();
-                s.busy = false;
+                self.groups.step_over(slot);
                 if again || matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind) {
                     // It would go again, but where to?
                     self.give_up_unreadable();
@@ -603,10 +597,10 @@ impl Engine {
                 let refused = !again && code == ErrorCode::NotPermitted;
                 let unlisted = !self.log_lists_this_device() && self.reads_texts(channel);
                 let asks = refused && !unlisted && self.asks_the_log(channel, &send_id);
-                let s = self.groups.slots.entry(slot).or_default();
+                let now = self.out.clock.now_ms;
                 match code {
                     _ if again => {
-                        s.again = true;
+                        self.groups.sync_again(slot);
                         self.sync_slot(slot);
                     }
                     // The group moved or must follow the log first; the
@@ -617,13 +611,12 @@ impl Engine {
                     // Still on its way here.
                     ErrorCode::SpaceMoving => self.offer_later(slot),
                     // Somebody waits for these keys, or to be given them.
-                    ErrorCode::Internal | ErrorCode::Unavailable if keys && s.left < KEYS_TRIES => {
-                        s.left += 1;
-                        s.turn_at = Some(self.out.clock.now_ms + MOVING_RETRY_MS);
+                    ErrorCode::Internal | ErrorCode::Unavailable
+                        if keys && self.groups.tries_keys_again(slot, now) =>
+                    {
                         self.idle(slot);
                     }
-                    ErrorCode::SpaceMoved if s.left < LEFT_TRIES => {
-                        s.left += 1;
+                    ErrorCode::SpaceMoved if self.groups.tries_left_again(slot) => {
                         self.offer_later(slot);
                     }
                     // Refused for this device alone, which the log doesn't
@@ -639,7 +632,7 @@ impl Engine {
                         self.fetch_entries();
                     }
                     _ => {
-                        s.left = 0;
+                        self.groups.left_told(slot);
                         match self.outbox.front(channel) {
                             Some(Outgoing::Text(t))
                                 if code == ErrorCode::NotFound && !t.deletes.is_empty() =>

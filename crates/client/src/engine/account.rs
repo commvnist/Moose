@@ -150,8 +150,7 @@ impl Engine {
         for (channel, keys) in keys {
             let carried = self
                 .slot_of(channel)
-                .and_then(|slot| self.groups.slots.get(&slot))
-                .and_then(|s| s.group.as_ref())
+                .and_then(|slot| self.groups.group_of(slot))
                 .is_some_and(|g| g.channels().contains(&channel));
             if carried {
                 continue;

@@ -27,8 +27,7 @@ impl Engine {
             .chain(self.names_key_due_wakeup())
             .chain(self.renewing_wakeup())
             .chain(self.binding_wakeup())
-            .chain(self.groups.slots.values().filter_map(|s| s.turn_at))
-            .chain(self.groups.slots.values().filter_map(|s| s.outside.look_at))
+            .chain(self.groups.wakeups())
             .chain(
                 self.verification_wakeup()
                     .map(|at| self.out.clock.waits_until(at)),
@@ -87,16 +86,7 @@ impl Engine {
         let (clock, now) = (*self.session.server_clock(), self.out.clock.now);
         self.messages.forget_due_sent(clock, now);
         let now_ms = self.out.clock.now_ms;
-        let turns: Vec<Id> = self
-            .groups
-            .slots
-            .iter_mut()
-            .filter(|(_, s)| s.turn_at.is_some_and(|at| now_ms >= at))
-            .map(|(&slot, s)| {
-                s.turn_at = None;
-                slot
-            })
-            .collect();
+        let turns = self.groups.turns_due(now_ms);
         for slot in turns {
             self.sync_slot(slot);
         }

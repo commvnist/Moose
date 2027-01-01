@@ -102,15 +102,8 @@ impl Engine {
 
     /// Whether this device has read what was last written in `channel`.
     fn has_read(&self, channel: Id) -> bool {
-        let slot = self
-            .slot_of(channel)
-            .and_then(|slot| self.groups.slots.get(&slot));
-        let Some(s) = slot else {
-            return false;
-        };
-        s.group.as_ref().is_some_and(|g| g.is_active())
-            && !s.unordered
-            && s.beyond.is_none()
+        let slot = self.slot_of(channel);
+        slot.is_some_and(|slot| self.groups.is_settled(slot))
             && self.messages.read_to_the_end(channel)
             && !self.asked(|p| matches!(p, Pending::ControlRows { channel: of } if *of == channel))
     }
@@ -121,7 +114,7 @@ impl Engine {
         let Some(slot) = self.slot_of(channel) else {
             return false;
         };
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         self.has_read(channel)
             && group.is_some_and(|g| {
                 g.members() == [(self.identity(), self.device_key())]
@@ -143,9 +136,9 @@ impl Engine {
     fn may_answer(&self, channel: Id) -> bool {
         let group = self
             .slot_of(channel)
-            .and_then(|slot| self.groups.slots.get(&slot));
-        let others = (group.and_then(|s| s.group.as_ref()))
-            .is_some_and(|g| g.members().len() > 1 && g.channel_epoch(channel).is_some());
+            .and_then(|slot| self.groups.group_of(slot));
+        let others =
+            group.is_some_and(|g| g.members().len() > 1 && g.channel_epoch(channel).is_some());
         others && self.reads_history(channel) && self.may_send(channel)
     }
 
@@ -526,7 +519,7 @@ impl Engine {
     /// a message with a newer names key needs.
     fn takes_names_key(&self, slot: Id) -> bool {
         let newest = self.slot_newest(slot);
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         group
             .and_then(Group::head)
             .is_some_and(|head| head.sequence >= newest)
@@ -536,7 +529,7 @@ impl Engine {
     /// be kept past anything that changes it.
     fn names_taker(&self, slot: Id) -> Taker {
         let takes = self.takes_names_key(slot);
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         Taker {
             slot,
             takes,
@@ -632,7 +625,7 @@ impl Engine {
         {
             return;
         }
-        let Some(group) = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+        let Some(group) = self.groups.group_of(slot) else {
             return;
         };
         let channels = self.slot_channels(slot);

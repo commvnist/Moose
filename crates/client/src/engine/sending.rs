@@ -358,7 +358,7 @@ impl Engine {
         let Some(Recalled { slot }) = self.outbox.recall(&mut self.out, channel, which) else {
             return false;
         };
-        self.groups.slots.entry(slot).or_default().busy = false;
+        self.groups.step_over(slot);
         true
     }
 
@@ -389,7 +389,7 @@ impl Engine {
         if !self.outbox.front_says_nothing(channel) {
             return false;
         }
-        self.groups.slots.entry(slot).or_default().busy = false;
+        self.groups.step_over(slot);
         self.sync_slot(slot);
         true
     }
@@ -463,10 +463,9 @@ impl Engine {
         }
         // It comes in once its program has connected and a member's device
         // let it in, and never reads what was written before.
-        let slot = self
+        let group = self
             .slot_of(channel)
-            .and_then(|slot| self.groups.slots.get(&slot));
-        let group = slot.and_then(|s| s.group.as_ref());
+            .and_then(|slot| self.groups.group_of(slot));
         if group.is_some_and(|g| g.members().iter().all(|(who, _)| who != bot)) {
             return self.fail(Some(channel), BOT_NOT_IN);
         }

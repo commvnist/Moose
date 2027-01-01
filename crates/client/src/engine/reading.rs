@@ -217,8 +217,7 @@ impl Engine {
             ..
         } = page;
         let slot = self.slot_of(channel);
-        let slot = slot.and_then(|slot| self.groups.slots.get(&slot));
-        if slot.is_none_or(|s| s.group.is_none()) {
+        if slot.and_then(|slot| self.groups.group_of(slot)).is_none() {
             // Nothing opens, so this says nothing of what is there: it is
             // read once the channel is ready again.
             self.history(channel, messages);

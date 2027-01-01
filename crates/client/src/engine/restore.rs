@@ -129,18 +129,14 @@ impl Engine {
                 && r.devices.contains_key(&device)
                 && !self
                     .slot_of(*channel)
-                    .and_then(|slot| self.groups.slots.get(&slot))
-                    .and_then(|s| s.group.as_ref())
+                    .and_then(|slot| self.groups.group_of(slot))
                     .is_some_and(|g| g.channels().contains(channel))
         });
         if groupless {
             return 0;
         }
         self.groups
-            .slots
-            .values()
-            .flat_map(|s| [s.group.as_ref(), s.previous.as_ref()])
-            .flatten()
+            .held()
             .map(|g| g.head().map_or(0, |h| h.sequence))
             .min()
             .unwrap_or(0)

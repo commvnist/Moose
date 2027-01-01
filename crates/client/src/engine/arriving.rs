@@ -44,23 +44,13 @@ impl Engine {
                     self.groups.moved_on(slot, self.out.clock.now_ms);
                 }
                 // A notice that only names a device to add ranks no one.
-                let most = self
-                    .replay
-                    .community
-                    .as_ref()
-                    .map_or(0, |c| c.channels.len());
-                let room = self.groups.slots.len() < most + MAX_UNKNOWN_CHANNELS;
-                if let Some(slot) = slot
-                    .filter(|_| !b.ranked.is_empty())
-                    .filter(|slot| room || self.groups.slots.contains_key(slot))
-                {
-                    let ranked = b
-                        .ranked
-                        .iter()
-                        .filter_map(|k| PublicKey::from_bytes(k).ok())
-                        .collect();
-                    self.groups.slots.entry(slot).or_default().ranked =
-                        Some((b.head_sequence, ranked));
+                if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
+                    let most = self
+                        .replay
+                        .community
+                        .as_ref()
+                        .map_or(0, |c| c.channels.len());
+                    self.groups.ranks(slot, b.head_sequence, &b.ranked, most);
                 }
                 self.sync_group(b.group, b.channel);
             }
@@ -165,14 +155,12 @@ impl Engine {
         // group's commit after the move hasn't come) opens nothing of it.
         // Nor does one of this device's own that the server hasn't ordered:
         // at its epoch others still seal in the group it is to replace.
-        let standing = slot.and_then(|s| self.groups.slots.get(&s));
-        let again = standing.is_some_and(|s| s.again);
+        let again = slot.is_some_and(|s| self.groups.wants_sync(s));
         let may_fork = slot.is_some_and(|s| self.stood_before_a_failover(s));
         let stay = self.stay_since().unwrap_or(0);
         let me = self.identity();
-        let group = standing
-            .filter(|s| !s.unordered)
-            .and_then(|s| s.group.as_ref())
+        let group = slot
+            .and_then(|s| self.groups.ordered_group(s))
             .and_then(|g| Some((g, g.channel_epoch(channel)?)));
         let mut ch = self.messages.reading(channel);
         ch.written(written_at(&m));
@@ -430,10 +418,10 @@ impl Engine {
     /// later page of keys, if any is still missing or wrong, is asked for
     /// from there.
     pub(super) fn keys_came(&mut self, channel: Id) {
-        let slot = self
+        let group = self
             .slot_of(channel)
-            .and_then(|slot| self.groups.slots.get(&slot));
-        let Some(group) = slot.and_then(|s| s.group.as_ref()) else {
+            .and_then(|slot| self.groups.group_of(slot));
+        let Some(group) = group else {
             return;
         };
         let opens = self.groups.may_open(group, channel);

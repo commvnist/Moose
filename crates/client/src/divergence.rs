@@ -318,20 +318,8 @@ impl Engine {
                 .extend(lost.iter().skip(from).cloned());
         }
         // A group that went on on the losing side can't follow the winner's.
-        let slots = next.groups.slots.iter();
-        let split = slots.filter_map(|(&slot, s)| {
-            let head = s.group.as_ref()?.head()?;
-            (head.sequence > base as u64).then_some(slot)
-        });
-        for slot in split.collect::<Vec<_>>() {
-            if let Some(group) = next
-                .groups
-                .slots
-                .get_mut(&slot)
-                .and_then(|s| s.group.as_mut())
-            {
-                group.doubt_keys();
-            }
+        for slot in next.groups.headed_past(base as u64) {
+            next.groups.doubt_keys(slot);
             let _ = next.let_go(slot);
         }
         // The texts the losing copy took after the split are gone with it;

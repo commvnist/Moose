@@ -232,4 +232,11 @@ impl Groups {
     pub(crate) fn look_on(&mut self, slot: Id, seek: Seek) {
         self.slots.entry(slot).or_default().seek = Some(seek);
     }
+
+    /// A failover or a restore makes every slot's older welcomes good again.
+    pub(crate) fn forget_every_out_at(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.out_at = None;
+        }
+    }
 }

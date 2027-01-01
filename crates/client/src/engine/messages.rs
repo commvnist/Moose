@@ -184,12 +184,10 @@ impl Engine {
             self.device.device_key(),
             self.out.clock,
         );
-        let slots = &self.groups.slots;
+        let groups = &self.groups;
         moderation::report_message(&mut self.out, filing, messages, |channel, envelope| {
-            let s = slots.get(&around.seen.slot_of(channel)?)?;
-            [s.group.as_ref(), s.previous.as_ref()]
-                .into_iter()
-                .flatten()
+            groups
+                .groups_of(around.seen.slot_of(channel)?)
                 .find_map(|g| g.sealed_plaintext(envelope).ok())
         });
     }
@@ -211,14 +209,14 @@ impl Engine {
             self.device.device_key(),
             self.out.clock,
         );
-        let slots: &BTreeMap<_, _> = &self.groups.slots;
+        let groups = &self.groups;
         around.reports(
             &mut self.out,
             &self.keys.device,
             listed,
             |channel, envelope| {
-                let s = slots.get(&around.seen.slot_of(channel)?)?;
-                s.group.as_ref()?.open(envelope).ok()
+                let slot = around.seen.slot_of(channel)?;
+                groups.group_of(slot)?.open(envelope).ok()
             },
         );
     }

@@ -563,10 +563,7 @@ impl Divergence {
         if view.is_reading() {
             return false;
         }
-        let Some(s) = view.slots().get(&slot) else {
-            return false;
-        };
-        let Some(group) = s.group.as_ref().filter(|_| !s.unordered) else {
+        let Some(group) = view.ordered_group(slot) else {
             return false;
         };
         let at = group.epoch();
@@ -592,7 +589,7 @@ impl Divergence {
     ) -> Result<(), ClientError> {
         host.let_go(self, slot)?;
         // The server counts from an older step again.
-        host.slots_mut().entry(slot).or_default().out_at = None;
+        host.forget_out_at(slot);
         self.restoring.lost.insert(slot);
         self.tell_restored(host);
         host.try_page(self, slot, page);

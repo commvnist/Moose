@@ -87,7 +87,7 @@ impl Engine {
     /// ever since by the entries it missed too; the state saved until then is
     /// the one from before.
     fn settle_before_switch(&mut self, ready: pb::Ready) {
-        let has_lacks = self.groups.slots.keys().any(|&s| !self.lacks(s).is_empty());
+        let has_lacks = self.groups.any_lacks(&self.groups_around());
         let needs = ready.shared_groups != self.shared() && has_lacks;
         let Some(log) = self.replay.community.clone().filter(|_| needs) else {
             return self.ready_on(ready);

@@ -227,10 +227,7 @@ impl Engine {
         {
             self.bound_now(&author);
         }
-        let slots: Vec<Id> = self.groups.slots.keys().copied().collect();
-        for slot in slots {
-            self.groups.moved_on(slot, self.out.clock.now_ms);
-        }
+        self.groups.all_moved_on(self.out.clock.now_ms);
         self.learn_names_keys();
         self.replay.log_moved = true;
         self.offer_logged_document(&decoded);
@@ -343,10 +340,7 @@ impl Engine {
             self.sync_channel(channel);
         }
         let head = self.log_head();
-        let came = |e: &Early| e.tried.sequence < e.logged && e.logged <= head;
-        let slots = self.groups.slots.iter();
-        let due = slots.filter(|(_, s)| s.group.is_none() && s.early.values().any(came));
-        for slot in due.map(|(&id, _)| id).collect::<Vec<_>>() {
+        for slot in self.groups.early_came(head) {
             self.sync_slot(slot);
         }
         self.appended_for_catch_up();

@@ -4,7 +4,7 @@
 use moose_core::community::Id;
 
 use super::Groups;
-use crate::WELCOME_SEARCH;
+use crate::{KEYS_TRIES, LEFT_TRIES, MOVING_RETRY_MS, WELCOME_SEARCH};
 
 /// The commits a step of a slot goes on by.
 #[must_use]
@@ -77,5 +77,62 @@ impl Groups {
     /// it.
     pub(crate) fn sync_covered(&mut self, slot: Id) {
         self.slots.entry(slot).or_default().again = false;
+    }
+
+    /// A step of the slot starts, without a look at what waits.
+    pub(crate) fn take_step(&mut self, slot: Id) {
+        self.slots.entry(slot).or_default().busy = true;
+    }
+
+    /// Something happened that the step may have missed: the slot is synced
+    /// again.
+    pub(crate) fn sync_again(&mut self, slot: Id) {
+        self.slots.entry(slot).or_default().again = true;
+    }
+
+    /// The slot is looked at again at `at` (ms), unless sooner.
+    pub(crate) fn look_again(&mut self, slot: Id, at: u64) {
+        let s = self.slots.entry(slot).or_default();
+        s.turn_at = s.turn_at.or(Some(at));
+    }
+
+    /// The server took a message sealed in the slot's group.
+    pub(crate) fn send_went(&mut self, slot: Id) {
+        let s = self.slots.entry(slot).or_default();
+        (s.busy, s.left, s.moving) = (false, 0, 0);
+    }
+
+    /// The server held a message back, by slow mode.
+    pub(crate) fn send_slowed(&mut self, slot: Id) {
+        let s = self.slots.entry(slot).or_default();
+        (s.busy, s.left) = (false, 0);
+    }
+
+    /// Whether a keyring message the server failed at is tried again, and
+    /// when.
+    pub(crate) fn tries_keys_again(&mut self, slot: Id, now: u64) -> bool {
+        let s = self.slots.entry(slot).or_default();
+        if s.left >= KEYS_TRIES {
+            return false;
+        }
+        s.left += 1;
+        s.turn_at = Some(now + MOVING_RETRY_MS);
+        true
+    }
+
+    /// Whether a message is offered again though the server says that the
+    /// conversation left it.
+    pub(crate) fn tries_left_again(&mut self, slot: Id) -> bool {
+        let s = self.slots.entry(slot).or_default();
+        if s.left >= LEFT_TRIES {
+            return false;
+        }
+        s.left += 1;
+        true
+    }
+
+    /// The refusal is the message's to bear: the count starts anew.
+    pub(crate) fn left_told(&mut self, slot: Id) {
+        self.slots.entry(slot).or_default().left = 0;
     }
 }

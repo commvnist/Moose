@@ -98,7 +98,7 @@ impl Engine {
     /// The server took this device's change of the group `slot`: the next one
     /// may go at once.
     pub(crate) fn change_taken(&mut self, slot: Id) {
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         let readers = self.current_readers(self.lead(slot));
         let (Some(group), Some(readers)) = (group, readers) else {
             return;

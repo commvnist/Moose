@@ -63,6 +63,14 @@ impl Groups {
         Ok(Seek::new(commit.epoch, log, false))
     }
 
+    /// [`Groups::moved_on`] for every slot: the log went on.
+    pub(crate) fn all_moved_on(&mut self, now: u64) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            self.moved_on(slot, now);
+        }
+    }
+
     /// Something new came that the slot's group may follow: a send or
     /// commit refused as behind is tried again now.
     pub(crate) fn moved_on(&mut self, slot: Id, now: u64) {

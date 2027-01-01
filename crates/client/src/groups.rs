@@ -39,6 +39,7 @@ pub(crate) mod notes;
 pub(crate) mod opened;
 pub(crate) mod page;
 pub(crate) mod place;
+mod reads;
 mod segments;
 pub(crate) mod slot;
 pub(crate) mod steps;
@@ -239,11 +240,6 @@ impl ChannelKeys {
 }
 
 impl Groups {
-    /// The group in `slot`, if one is held or being started there.
-    pub(crate) fn group_of(&self, slot: Id) -> Option<&Group> {
-        self.slots.get(&slot).and_then(|s| s.group.as_ref())
-    }
-
     #[cfg(test)]
     pub(crate) fn channel(&self, channel: Id) -> &ChannelKeys {
         &self.channels[&channel]

@@ -1701,7 +1701,7 @@ pub const MAX_ATTACHMENTS: usize = 10;
 /// Webhook posts the server gives at once (GetWebhookPosts).
 const WEBHOOK_POSTS_PAGE: usize = 20;
 
-pub(crate) use groups::slot::{Early, Slot};
+pub(crate) use groups::slot::Slot;
 
 /// One channel's message state.
 pub(crate) type Channel = messages::channel::ChannelMessages;

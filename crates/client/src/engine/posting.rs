@@ -17,17 +17,13 @@ impl Engine {
         let in_step = self.signed_in()
             && self.member()
             && self.messages.ready(channel)
-            && self
-                .groups
-                .slots
-                .get(&slot)
-                .is_some_and(|s| s.group.is_some() && !s.busy && !s.again);
+            && self.groups.stands_ready(slot);
         if !in_step {
             return self.sync_slot(slot);
         }
-        self.groups.slots.entry(slot).or_default().busy = true;
+        self.groups.take_step(slot);
         if let Err(e) = self.follow_log(slot) {
-            self.groups.slots.entry(slot).or_default().busy = false;
+            self.groups.step_over(slot);
             self.fail(
                 Some(channel),
                 format!("That message couldn't be sent ({e})."),
@@ -42,7 +38,7 @@ impl Engine {
             return None;
         }
         self.slot_channels(slot).into_iter().find(|&channel| {
-            let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+            let group = self.groups.group_of(slot);
             if group.is_none_or(|g| g.channel_epoch(channel).is_none())
                 || self.outbox.with_server(&self.out, channel)
                 || self.awaiting_trust(channel)
@@ -73,8 +69,7 @@ impl Engine {
         if self.out.requests.is_removing() {
             // Whoever is on their way out is still in the group.
             let look = self.out.clock.now_ms + catch_up::RETRY_MS;
-            let s = self.groups.slots.entry(slot).or_default();
-            s.turn_at = s.turn_at.or(Some(look));
+            self.groups.look_again(slot, look);
             self.idle(slot);
             return Ok(());
         }
@@ -92,7 +87,7 @@ impl Engine {
                 self.unsaid(channel, &content, true);
             }
         }
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
                 && self
@@ -100,7 +95,7 @@ impl Engine {
                     .front(*c)
                     .is_some_and(|next| !self.waits(*c, next))
         });
-        if self.groups.slots.get(&slot).is_some_and(|s| s.again) {
+        if self.groups.wants_sync(slot) {
             self.idle(slot);
             return Ok(());
         }
@@ -124,8 +119,7 @@ impl Engine {
             // One at a time: the next goes once that is answered, wherever
             // the channel was when it left.
             let look = self.out.clock.now_ms + catch_up::RETRY_MS;
-            let s = self.groups.slots.entry(slot).or_default();
-            s.turn_at = s.turn_at.or(Some(look));
+            self.groups.look_again(slot, look);
             self.idle(slot);
             return Ok(());
         }
@@ -230,10 +224,7 @@ impl Engine {
         let gossip = self.replay.log.last().cloned();
         let on_hold = self.sending_held();
         let awaiting = self.awaiting_trust(channel);
-        let group = self.groups.slots[&slot]
-            .group
-            .as_ref()
-            .expect("checked above");
+        let group = self.groups.group_of(slot).expect("checked above");
         let telling = self.names.telling_waits_in(slot);
         let carried_names_key = self.names_key_carried(slot, group.head());
         if matches!(self.outbox.front(channel), Some(Outgoing::NamesKey))

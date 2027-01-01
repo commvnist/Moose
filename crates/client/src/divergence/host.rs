@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, VecDeque};
 use moose_core::community::{Community, Id};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::names::NamesKeys;
+use moose_e2ee::encryption::Group;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
 use super::Divergence;
 use crate::divergence::lacking::Chosen;
-use crate::{Channel, Engine, Event, Keep, Outgoing, Pending, SentText, Slot};
+use crate::{Channel, Engine, Event, Keep, Outgoing, Pending, SentText};
 
 /// Engine's synchronous inputs and effects for the divergence state: what two
 /// records of the log disagree on, and what is still to be settled about it.
@@ -82,8 +83,25 @@ impl<'a> DivergenceHost<'a> {
         self.0.hosts_channels_mut()
     }
 
-    pub(super) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
-        &mut self.0.groups.slots
+    /// [`Groups::group_of`], for the Host of divergence.
+    ///
+    /// [`Groups::group_of`]: crate::groups::Groups::group_of
+    pub(super) fn group_mut(&mut self, slot: Id) -> Option<&mut Group> {
+        self.0.groups.group_mut(slot)
+    }
+
+    /// [`Groups::forget_out_at`], for the Host of divergence.
+    ///
+    /// [`Groups::forget_out_at`]: crate::groups::Groups::forget_out_at
+    pub(super) fn forget_out_at(&mut self, slot: Id) {
+        self.0.groups.forget_out_at(slot);
+    }
+
+    /// [`Groups::forget_every_out_at`], for the Host of divergence.
+    ///
+    /// [`Groups::forget_every_out_at`]: crate::groups::Groups::forget_every_out_at
+    pub(super) fn forget_every_out_at(&mut self) {
+        self.0.groups.forget_every_out_at();
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
@@ -372,8 +390,18 @@ impl<'a> DivergenceView<'a> {
         self.0.hosts_channels()
     }
 
-    pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.groups.slots
+    /// [`Groups::group_of`], for the Host of divergence.
+    ///
+    /// [`Groups::group_of`]: crate::groups::Groups::group_of
+    pub(super) fn group_of(&self, slot: Id) -> Option<&Group> {
+        self.0.groups.group_of(slot)
+    }
+
+    /// [`Groups::ordered_group`], for the Host of divergence.
+    ///
+    /// [`Groups::ordered_group`]: crate::groups::Groups::ordered_group
+    pub(super) fn ordered_group(&self, slot: Id) -> Option<&Group> {
+        self.0.groups.ordered_group(slot)
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
