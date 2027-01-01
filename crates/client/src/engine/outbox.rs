@@ -367,7 +367,7 @@ impl Engine {
                     return Ok(());
                 }
                 self.news();
-                self.moved_on(slot);
+                self.groups.moved_on(slot, self.out.clock.now_ms);
                 self.session
                     .server_clock_mut()
                     .heard(a.server_time, self.out.clock.now);

@@ -40,7 +40,7 @@ impl Engine {
                 }
                 let slot = self.named_slot(b.group, b.channel);
                 if let Some(slot) = slot {
-                    self.moved_on(slot);
+                    self.groups.moved_on(slot, self.out.clock.now_ms);
                 }
                 // A notice that only names a device to add ranks no one.
                 let most = self
@@ -67,7 +67,7 @@ impl Engine {
             Some(E::CallKeys(from)) => self.call_keys_came(from),
             Some(E::Commit(c)) => {
                 if let Some(slot) = self.named_slot(c.group, c.channel) {
-                    self.moved_on(slot);
+                    self.groups.moved_on(slot, self.out.clock.now_ms);
                 }
                 self.sync_group(c.group, c.channel);
             }

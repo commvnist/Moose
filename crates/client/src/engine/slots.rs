@@ -193,18 +193,6 @@ impl Engine {
         self.sync_slot(slot);
     }
 
-    /// Something new came that the slot's group may follow: a send or
-    /// commit refused as behind is tried again now.
-    pub(crate) fn moved_on(&mut self, slot: Id) {
-        let now = self.out.clock.now_ms;
-        if let Some(s) = self.groups.slots.get_mut(&slot) {
-            (s.refusals, s.moving) = (0, 0);
-            if s.retry_at.take().is_some() {
-                s.turn_at = Some(now);
-            }
-        }
-    }
-
     /// The step ended: runs another sync if one was asked for meanwhile.
     pub(crate) fn idle(&mut self, slot: Id) {
         let s = self.groups.slots.entry(slot).or_default();
@@ -234,27 +222,10 @@ impl Engine {
         }
     }
 
-    /// Keeps the keys `group` holds for each channel it carries, for the
-    /// group that carries the channel next, which went on without this
-    /// device ([`Channel::left_out`]).
-    pub(crate) fn keep_keys(channels: &mut BTreeMap<Id, ChannelKeys>, group: &Group) {
-        for channel in group.channels() {
-            let ch = channels.entry(channel).or_default();
-            ch.kept_keys.extend(group.channel_keys(channel));
-            ch.left_out = true;
-        }
-    }
-
     pub(crate) fn log_head(&self) -> u64 {
         self.replay
             .community
             .as_ref()
             .map_or(0, |c| c.head_sequence)
-    }
-
-    /// The channels the slot's group carries, by what this device knows.
-    pub(crate) fn slot_carries(&self, slot: Id) -> Vec<Id> {
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
-        group.map(Group::channels).unwrap_or_default()
     }
 }

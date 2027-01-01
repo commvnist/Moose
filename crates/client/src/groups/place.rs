@@ -613,7 +613,7 @@ impl Groups {
         s.sent_commit = None;
         let groups = [s.group.take(), s.previous.take()];
         for group in groups.into_iter().flatten() {
-            crate::Engine::keep_keys(&mut self.channels, &group);
+            Groups::keep_keys(&mut self.channels, &group);
             group.delete(around.device)?;
             out.keep(Keep::Now);
         }
@@ -919,7 +919,7 @@ impl Groups {
     /// A change took this device out of `group`, though `readers`, those at
     /// the change's own head, hold it: it keeps the keys it held.
     pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
-        crate::Engine::keep_keys(&mut self.channels, group);
+        Groups::keep_keys(&mut self.channels, group);
         if readers.counted() > RESTART_DEVICES {
             // Kept to read by, and no reason to start a group this large
             // before others were asked to add it.

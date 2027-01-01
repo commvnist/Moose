@@ -89,6 +89,32 @@ impl Engine {
         self.outbox.any_written(&self.slot_channels(slot))
     }
 
+    /// [`Around::new_group`].
+    pub(crate) fn new_group(
+        &self,
+        slot: Id,
+        at: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        self.groups_around().new_group(slot, at, head)
+    }
+
+    /// [`Groups::drop_unordered`].
+    pub(crate) fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
+        self.groups.drop_unordered(&self.device, slot)
+    }
+
+    /// [`Groups::lacks`].
+    pub(crate) fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
+        self.groups.lacks(&self.groups_around(), slot)
+    }
+
+    /// [`Groups::ask_segments`].
+    pub(crate) fn ask_segments(&mut self, slot: Id) -> Option<(Option<Id>, Request)> {
+        let (groups, around, _) = self.groups_parts();
+        groups.ask_segments(&around, slot)
+    }
+
     pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
         let writes = self.writes(slot);
         let (groups, around, out) = self.groups_parts();
@@ -140,7 +166,7 @@ impl Engine {
     pub(crate) fn own_change_ordered(&mut self, slot: Id, started: bool) {
         if started {
             self.groups.slots.entry(slot).or_default().alone_with = None;
-            for channel in self.slot_carries(slot) {
+            for channel in self.groups.slot_carries(slot) {
                 self.stands_in_another(slot, channel);
             }
         } else {
@@ -630,7 +656,7 @@ impl Engine {
                 self.own_change_ordered(slot, started);
                 self.added_anew(slot);
                 self.change_taken(slot);
-                self.moved_on(slot);
+                self.groups.moved_on(slot, self.out.clock.now_ms);
                 self.keep(Keep::Now);
                 if started && self.is_bounded(slot) && self.sending(slot) {
                     // What waits goes at once: a member who ends each new

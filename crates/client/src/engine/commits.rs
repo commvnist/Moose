@@ -272,31 +272,6 @@ impl Engine {
         self.follow_log(slot)
     }
 
-    /// Drops a group started here whose first commit another commit beat
-    /// to the server, going back to the group it would have replaced.
-    pub(crate) fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
-        let s = self.groups.slots.entry(slot).or_default();
-        s.unordered = false;
-        if let Some(group) = s.group.take() {
-            let was_given = |c: &Id| {
-                let made = group.key_now(*c);
-                let mut held = group.channel_keys(*c).into_iter();
-                held.any(|k| made != Some((k.epoch, k.key)))
-            };
-            let given = group.start() > 0 || group.channels().iter().any(was_given);
-            if s.previous.is_none() && given {
-                // It replaced no group of this device's (a restart after
-                // being left out): its keys are the ones kept from the
-                // group replaced before. At epoch 0 too, where the server
-                // was put back to before all of the group's changes.
-                Self::keep_keys(&mut self.groups.channels, &group);
-            }
-            group.delete(&self.device)?;
-        }
-        s.group = s.previous.take();
-        Ok(())
-    }
-
     /// Whether a refusal of a group's commits or segments means only that
     /// the group ended, or moved on, in entries this device hasn't
     /// replayed yet: with shared groups, a group's channels move between
@@ -438,22 +413,6 @@ impl Engine {
             .any(|c| self.outbox.in_channel(*c).next().is_some())
     }
 
-    /// A group started here at group epoch `at` under `head`: one carrying
-    /// the channel it is named by in per-channel mode, else one carrying no
-    /// channel until the server's segments say where each starts.
-    pub(super) fn new_group(
-        &self,
-        slot: Id,
-        at: u64,
-        head: Head,
-    ) -> Result<Group, EncryptionError> {
-        if self.shared() {
-            self.device.create_shared_group(slot, at, head)
-        } else {
-            self.device.create_group(slot, at, head)
-        }
-    }
-
     /// Every device refused an ordered commit (this one did): a new group
     /// replaces the slot's, starting at the server's epoch `at` under the
     /// log's current head, with every device the log entitles. It keeps
@@ -485,15 +444,6 @@ impl Engine {
         self.follow_log(slot)
     }
 
-    /// Gives `group` the keys kept for the channels it carries.
-    pub(super) fn takes_kept_keys(&mut self, group: &mut Group) {
-        for channel in group.channels() {
-            let ch = self.groups.channels.entry(channel).or_default();
-            group.adopt_channel_keys(channel, std::mem::take(&mut ch.kept_keys));
-            (ch.inherited, ch.left_out) = (false, false);
-        }
-    }
-
     /// Starts a group at the slot's epoch `at` for a device that no group
     /// holds ([`Engine::outside`]), or that held the channels of a group
     /// formed again under a name the server keeps at an epoch past 0,
@@ -508,7 +458,7 @@ impl Engine {
             return Ok(());
         };
         let mut group = self.new_group(slot, at, readers.head)?;
-        self.takes_kept_keys(&mut group);
+        self.groups.takes_kept_keys(&mut group);
         let s = self.groups.slots.get_mut(&slot).expect("synced slot");
         s.group = Some(group);
         s.unordered = true;
@@ -534,7 +484,7 @@ impl Engine {
         if let Some(group) = s.group.take() {
             let before = group.head().map_or(0, |h| h.sequence);
             s.outside.stood_at = Some((before, commit.epoch));
-            Self::keep_keys(&mut self.groups.channels, &group);
+            crate::groups::Groups::keep_keys(&mut self.groups.channels, &group);
             group.delete(&self.device)?;
             self.keep(Keep::Now);
         }
@@ -652,7 +602,7 @@ impl Engine {
         let mut group = self.new_group(slot, 0, start)?;
         // Not only its first: where the server was put back to before all of
         // the group's changes, this device has the keys of what was read then.
-        self.takes_kept_keys(&mut group);
+        self.groups.takes_kept_keys(&mut group);
         let s = self.groups.slots.entry(slot).or_default();
         s.group = Some(group);
         s.unordered = true;

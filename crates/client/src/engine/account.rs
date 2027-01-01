@@ -137,23 +137,7 @@ impl Engine {
     /// browser's new device with [`Engine::inherit_keys`], so history it
     /// could read stays readable. Secret: the caller sends it nowhere.
     pub fn epoch_keys(&self) -> BTreeMap<Id, Vec<HeldKey>> {
-        let mut all: BTreeMap<Id, Vec<HeldKey>> = BTreeMap::new();
-        for (&channel, ch) in &self.groups.channels {
-            if !ch.kept_keys.is_empty() {
-                all.entry(channel)
-                    .or_default()
-                    .extend(ch.kept_keys.iter().cloned());
-            }
-        }
-        for group in self.groups.slots.values().filter_map(|s| s.group.as_ref()) {
-            for channel in group.channels() {
-                let keys = group.channel_keys(channel);
-                if !keys.is_empty() {
-                    all.entry(channel).or_default().extend(keys);
-                }
-            }
-        }
-        all
+        self.groups.epoch_keys()
     }
 
     /// Keeps `keys` (from [`Engine::epoch_keys`] of this browser's engine

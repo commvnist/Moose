@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::PublicKey;
-use moose_e2ee::encryption::{Device, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id};
+use moose_e2ee::encryption::{
+    Device, EncryptionError, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id,
+};
 use moose_proto::v1 as pb;
 
 use crate::Keys;
@@ -26,9 +28,12 @@ use place::{Awaits, Place};
 use slot::Slot;
 
 pub(crate) mod apart;
+mod changes;
+mod keys;
 pub(crate) mod missing_keys;
 pub(crate) mod opened;
 pub(crate) mod place;
+mod segments;
 pub(crate) mod slot;
 pub(crate) mod told_keys;
 
@@ -72,6 +77,22 @@ impl Around<'_> {
         !self.session.is_reading()
             && !self.log_differs
             && self.seen.slot_channels(slot).into_iter().any(may_send)
+    }
+
+    /// A group started here at group epoch `at` under `head`: one carrying
+    /// the channel it is named by in per-channel mode, else one carrying no
+    /// channel until the server's segments say where each starts.
+    pub(crate) fn new_group(
+        &self,
+        slot: Id,
+        at: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        if self.seen.shared() {
+            self.device.create_shared_group(slot, at, head)
+        } else {
+            self.device.create_group(slot, at, head)
+        }
     }
 }
 

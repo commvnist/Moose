@@ -155,17 +155,6 @@ impl Engine {
         }
     }
 
-    /// A member was taken out, who may have been the one that spoiled groups:
-    /// one that waits to be replaced is now.
-    fn rounds_forgotten(&mut self) {
-        let now = self.out.clock.now_ms;
-        for s in self.groups.slots.values_mut() {
-            if std::mem::take(&mut s.rounds).waits() {
-                s.turn_at = Some(now);
-            }
-        }
-    }
-
     /// Applies one entry from the server: the next in sequence is replayed,
     /// a repeat is ignored, and a gap is filled by fetching.
     /// Returns the channels whose readers it changed.
@@ -228,7 +217,7 @@ impl Engine {
         };
         self.replay.log.push(entry.clone());
         if matches!(decoded.change, Some(Change::Kick(_) | Change::Ban(_))) {
-            self.rounds_forgotten();
+            self.groups.rounds_forgotten(self.out.clock.now_ms);
         }
         let settled = self.openings_after(&decoded, &effect, opened);
         self.telling_after(&blind);
@@ -240,7 +229,7 @@ impl Engine {
         }
         let slots: Vec<Id> = self.groups.slots.keys().copied().collect();
         for slot in slots {
-            self.moved_on(slot);
+            self.groups.moved_on(slot, self.out.clock.now_ms);
         }
         self.learn_names_keys();
         self.replay.log_moved = true;
@@ -560,7 +549,7 @@ impl Engine {
         };
         for (_, s) in std::mem::take(&mut self.groups.slots) {
             for group in [s.group, s.previous].into_iter().flatten() {
-                Self::keep_keys(&mut self.groups.channels, &group);
+                crate::groups::Groups::keep_keys(&mut self.groups.channels, &group);
                 group.delete(&self.device)?;
                 self.keep(Keep::Now);
             }
