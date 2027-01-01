@@ -142,6 +142,13 @@ Some settings people look for (all are [below](#every-setting)):
   since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
+- **Libraries keep every version** until someone deletes it: neither
+  disappearing messages nor the community's retention removes them, and
+  backups and other servers' copies hold their files too. Libraries may fill
+  half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
+  quarters of it, so that chat goes on. One library file is at most
+  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less.
+  **Settings › Your server** shows what libraries use.
 
 **Handing the community over.** To make someone else its owner, open them in
 the member list, press **Hand over…** and enter your recovery key. They then
@@ -1050,6 +1057,8 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_BOTS` | `false` | Whether admins may add bots and webhooks |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
+| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
+| `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_PROCESSES` | `1` | How many server processes share the load |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |

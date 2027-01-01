@@ -1725,6 +1725,9 @@ export interface HostState {
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
+  /// Bytes the libraries here hold, and may hold.
+  libraryUsed: number;
+  libraryMost: number;
   /// When backups were last copied to another machine; whether they are on
   /// another's disk anyway.
   copied: number;

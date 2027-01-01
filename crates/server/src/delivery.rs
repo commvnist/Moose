@@ -1023,12 +1023,14 @@ pub(crate) async fn clear_deleted(
 }
 
 /// Marks the newest message of `space` deleted where `goes`, with `by`, says
-/// that it goes: its place stays, as [`clear_deleted`] leaves it.
+/// that it goes: its place stays, as [`clear_deleted`] leaves it. None of
+/// the channels `spared` goes.
 async fn keep_newest<'a, T>(
     conn: &mut sqlx::PgConnection,
     space: i64,
     goes: &str,
     by: T,
+    spared: &[i64],
 ) -> Result<(), sqlx::Error>
 where
     T: sqlx::Encode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + 'a,
@@ -1036,10 +1038,11 @@ where
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE messages m SET deleted_hash = sha256(m.envelope)
          WHERE m.space = $1 AND m.id = (SELECT max(id) FROM messages WHERE space = $1)
-           AND m.deleted_hash IS NULL AND {goes}"
+           AND m.deleted_hash IS NULL AND abs(m.channel) <> ALL($3) AND {goes}"
     )))
     .bind(space)
     .bind(by)
+    .bind(spared)
     .execute(conn)
     .await?;
     Ok(())
@@ -2941,7 +2944,9 @@ impl Delivery {
             Sender::Sealed(tokens) => {
                 if m.pins
                     || m.webhook_post != 0
-                    || (!m.control && community.slowmode_on(m.channel).await)
+                    || (!m.control
+                        && (community.slowmode_on(m.channel).await
+                            || community.is_library(m.channel).await))
                 {
                     return Err(crate::sealed::signed_in_only().into());
                 }
@@ -3021,7 +3026,7 @@ impl Delivery {
         };
         match check(Class::Control).await {
             Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {
-                if community.slowmode_on(m.channel).await {
+                if community.slowmode_on(m.channel).await || community.is_library(m.channel).await {
                     return Err(e.into());
                 }
                 check(Class::Send).await
@@ -3262,7 +3267,10 @@ impl Delivery {
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        // A library keeps what is published: no timer there.
+        let library = community.is_library(m.channel).await;
         if ordinary
+            && !library
             && m.disappears_after.is_none()
             && disappear_here(&mut tx, community, now).await?
         {
@@ -3289,7 +3297,7 @@ impl Delivery {
         };
         let expires_at = m
             .disappears_after
-            .filter(|after| ordinary && *after > 0)
+            .filter(|after| ordinary && !library && *after > 0)
             .and_then(|after| crate::expiry::expires_at(now, after.max(least)));
         // From here on a conversation's message, and a community's control
         // message, is stored and passed on without its sender.
@@ -3848,6 +3856,9 @@ impl Delivery {
             self.expire_by_age().await?;
         }
         let days = community.retention_days().await;
+        // What is in a library is kept, however old.
+        let libraries = community.library_ids().await;
+        let libraries: Vec<i64> = libraries.into_iter().map(i).collect();
         // Channels are numbered by the entry that created them, so one
         // created while this runs has an id above `head` and is never taken
         // for deleted. No group started after the names are read is taken
@@ -3863,12 +3874,13 @@ impl Delivery {
         if likely && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             let goes = "m.server_time < $2 AND NOT m.headline";
-            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
+            keep_newest(&mut conn, sp(community), goes, i(cutoff), &libraries).await?;
             // A thread's root stays while a reply in it is within
             // retention, so the thread still shows. Headlines are no replies.
             sqlx::query(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
                  AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
+                 AND abs(m.channel) <> ALL($3)
                  AND NOT m.headline
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
@@ -3878,6 +3890,7 @@ impl Delivery {
             )
             .bind(i(cutoff))
             .bind(sp(community))
+            .bind(&libraries)
             .execute(&mut *conn)
             .await?;
             // A headline stays as long as its root, so it goes after it. A
@@ -3892,14 +3905,16 @@ impl Delivery {
                 };
             }
             let goes = concat!("m.server_time < $2 AND ", root_gone!());
-            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
+            keep_newest(&mut conn, sp(community), goes, i(cutoff), &libraries).await?;
             sqlx::query(concat!(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
-                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2) AND ",
+                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
+                 AND abs(m.channel) <> ALL($3) AND ",
                 root_gone!()
             ))
             .bind(i(cutoff))
             .bind(sp(community))
+            .bind(&libraries)
             .execute(&mut *conn)
             .await?;
         }
@@ -3925,7 +3940,7 @@ impl Delivery {
         .fetch_all(&mut *conn)
         .await?;
         if !gone.is_empty() {
-            keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone).await?;
+            keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone, &[]).await?;
             for delete in [
                 "DELETE FROM messages
                  WHERE space = $2 AND (channel = ANY($1) OR (id < 0 AND -channel = ANY($1)))

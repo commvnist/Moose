@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **Two settings for libraries:** `MOOSE_MAX_LIBRARY_FILE_MB` (2,000) and
+  `MOOSE_MAX_RELEASE_FILES` (100). Libraries may fill half of the room for
+  files, and **Settings › Your server** shows how much of it they use.
+
 ### Fixed
 
 - **A message written while its sender was cut off can now be read by those who

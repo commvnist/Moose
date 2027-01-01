@@ -240,6 +240,7 @@ sed -i 's/^MOOSE_MEDIA_MAX_GB=.*/MOOSE_MEDIA_MAX_GB=3/' "$WORK/stack/.env"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5c" 2>&1 || { cat "$WORK/out5c"; exit 1; }
 check "update keeps a media cap set in .env" "grep -qx 'MOOSE_MEDIA_MAX_GB=3' '$WORK/stack/.env'"
 check "the server is told the file limits" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_MAX_FILE_MB=50'"
+check "the server is told the library limits" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_MAX_LIBRARY_FILE_MB=2000' && (cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_MAX_RELEASE_FILES=100'"
 check "update keeps a call address set in .env" "grep -qx 'MOOSE_PUBLIC_IP=198.51.100.7' '$WORK/stack/.env'"
 
 # A call address given again (as the install's warning about DNS proxies

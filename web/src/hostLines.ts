@@ -7,7 +7,7 @@ import { BACKUP, because, certificate, COPY } from "./shared/host";
 import type { HostState } from "./shared/protocol";
 
 export interface HostLine {
-  id: "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "certificate" | "version" | "updates" | "notice";
+  id: "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "libraries" | "certificate" | "version" | "updates" | "notice";
   name: string;
   text: string;
   /// It needs its owner.
@@ -19,6 +19,7 @@ export interface HostLine {
 
 const DAY = 86_400;
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const size = (bytes: number) => (bytes >= 1e9 ? `${Number((bytes / 1e9).toFixed(1))} GB` : `${Math.round(bytes / 1e6)} MB`);
 
 export function hostLines(h: HostState): HostLine[] {
   const out: HostLine[] = [];
@@ -47,6 +48,8 @@ export function hostLines(h: HostState): HostLine[] {
   if (h.calls === "down") line("calls", "Calls", "Calls don't work. Messages do.", "doctor", "Says what is wrong", true);
   if (h.calls === "off") line("calls", "Calls", "They aren't set up.", "update", "Adds them", true);
   if (h.diskUsed) line("disk", "Disk", `${h.diskUsed}% full.${h.diskUsed >= 90 ? " Once it's full, nobody can send messages." : ""}`, "doctor", h.diskUsed >= 90 ? "Says what helps" : "Looks closer", h.diskUsed >= 90);
+  // The libraries' room is half of the cap on all files.
+  if (h.libraryMost) line("libraries", "Libraries", `${size(h.libraryUsed)} of ${size(h.libraryMost)}`, `set MOOSE_MEDIA_MAX_GB=${Math.round((h.libraryMost * 2) / 1e9)}`, "Sets the room for all files");
   if (h.certificateEnds) line("certificate", "Certificate", certificate(h), "doctor", "Says why", true);
   if (h.runs) {
     const runs = `It runs ${h.runs}.`;

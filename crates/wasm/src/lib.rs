@@ -3491,11 +3491,12 @@ fn edit_json(u: &UnsentEdit) -> Value {
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
 /// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
-/// gap: {from, until}?, diskUsed, copied, away, nightly: bool?, encrypted: bool?, backupAt,
+/// gap: {from, until}?, diskUsed,
+/// libraryUsed, libraryMost, copied, away, nightly: bool?, encrypted: bool?, backupAt,
 /// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
 /// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing, certificateEnds}`: times in Unix seconds, 0
 /// or "" where not known, null where there is nothing to tell or it isn't known; `diskUsed` in
-/// percent.
+/// percent, the libraries' in bytes.
 fn host_state_json(s: &pb::HostState) -> Value {
     let failure =
         |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
@@ -3519,6 +3520,8 @@ fn host_state_json(s: &pb::HostState) -> Value {
             .collect::<Vec<_>>(),
         "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
         "diskUsed": s.disk_used_percent,
+        "libraryUsed": s.library_used,
+        "libraryMost": s.library_most,
         "copied": s.copied,
         "away": s.away,
         "nightly": s.nightly,

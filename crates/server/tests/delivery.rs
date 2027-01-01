@@ -2527,8 +2527,17 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open =
-            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32], None);
+        let open = || {
+            moose_server::media::Media::open(
+                pool.clone(),
+                dir.clone(),
+                100,
+                2000,
+                20,
+                [0; 32],
+                None,
+            )
+        };
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
@@ -2911,6 +2920,251 @@ async fn a_server_started_again_knows_how_far_an_upload_came() {
     );
     let stored = server.app.config.media_dir.join(hex(&ready.blob));
     assert_eq!(std::fs::read(stored).unwrap(), file.sealed);
+}
+
+// -- Libraries ---------------------------------------------------------------
+
+/// Settings under which a test may build each channel's group by hand.
+fn per_channel(config: &mut Config) {
+    config.group_mode = moose_core::encryption::GroupMode::PerChannel;
+}
+
+/// A new library with a group of its own, and its epoch.
+async fn library(owner: &Person, client: &mut Client) -> (u64, u64) {
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "downloads".into(),
+        library: true,
+        ..Default::default()
+    });
+    let channel = client.submit_change(&owner.identity, create).await;
+    (channel, start_group(client, owner, channel).await)
+}
+
+/// An upload of `size` sealed bytes, which need not be sent.
+fn declared(channel: u64, size: u64) -> pb::CreateUpload {
+    pb::CreateUpload {
+        size,
+        ..File::of(b"declared").create(channel)
+    }
+}
+
+fn libraries_full(err: &pb::Error) {
+    assert_eq!(
+        (code(err), err.message.as_str()),
+        (
+            ErrorCode::Unavailable,
+            "The libraries here are full. Delete old versions, or ask this server's owner for more room."
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_library_takes_a_file_chat_refuses() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.max_file_mb = 1;
+        c.max_library_file_mb = 5;
+    })
+    .await;
+    let (chat, ..) = channel_with_group(&owner, &mut client).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(&vec![7; 3_000_000]);
+    let err = client.create_upload(file.create(chat)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
+    let blob = uploaded(&server, &mut client, downloads, &file).await;
+    client
+        .send_files(downloads, epoch, vec![blob])
+        .await
+        .unwrap();
+    let over = attachment::sealed_len(attachment::padme(5_000_000)) + 1;
+    let err = client
+        .create_upload(declared(downloads, over))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (code(&err), err.message.as_str()),
+        (ErrorCode::TooLarge, "Files can be up to 5 MB here.")
+    );
+}
+
+#[tokio::test]
+async fn a_small_cap_lowers_the_library_limit_and_the_server_starts() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 3;
+    })
+    .await;
+    let (downloads, _) = library(&owner, &mut client).await;
+    let (_, ready) = Client::login(&server, &owner).await;
+    let most = ready.max_library_file;
+    assert!((1_000_000_000..=1_500_000_000).contains(&most), "{most}");
+    assert_eq!(ready.max_release_files, 100);
+    let sealed = attachment::sealed_len(attachment::padme(most));
+    let err = client
+        .create_upload(declared(downloads, sealed + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
+    client
+        .create_upload(declared(downloads, sealed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn libraries_take_half_the_room_and_leave_chat_its_own() {
+    let (_server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 1;
+    })
+    .await;
+    let (chat, ..) = channel_with_group(&owner, &mut client).await;
+    let (downloads, _) = library(&owner, &mut client).await;
+    client
+        .create_upload(declared(downloads, 300_000_000))
+        .await
+        .unwrap();
+    // Past half of the cap.
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, 300_000_000))
+            .await
+            .unwrap_err(),
+    );
+    // Chat takes what brings all files to 696 MB, and a library of 360 MB
+    // would still be within its half, but not within three quarters of all.
+    for _ in 0..4 {
+        client
+            .create_upload(declared(chat, 99_000_000))
+            .await
+            .unwrap();
+    }
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, 60_000_000))
+            .await
+            .unwrap_err(),
+    );
+    client
+        .create_upload(declared(chat, 60_000_000))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_version_makes_room_for_the_next() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 1;
+    })
+    .await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(b"version one");
+    let blob = uploaded(&server, &mut client, downloads, &file).await;
+    let message = client
+        .send_files(downloads, epoch, vec![blob.clone()])
+        .await
+        .unwrap();
+    // As if it were large, without sending that much.
+    sqlx::query("UPDATE blobs SET size = 400000000 WHERE id = $1")
+        .bind(&blob)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 400000000 - $1")
+        .bind(file.sealed.len() as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, 200_000_000))
+            .await
+            .unwrap_err(),
+    );
+    client
+        .submit_change(
+            &owner.identity,
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel: downloads,
+                message_id: message.to_be_bytes().to_vec(),
+            }),
+        )
+        .await;
+    let started = std::time::Instant::now();
+    loop {
+        server.app.media.sweep(now()).await.unwrap();
+        if media_bytes(&server).await == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the version's file is still counted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    client
+        .create_upload(declared(downloads, 200_000_000))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
+    let (server, owner, mut client) = founded_with(per_channel).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Upload, 0, 1), (Class::Send, downloads, 1)],
+    )
+    .await;
+    let (upload, text) = (tokens.remove(0), tokens.remove(0));
+    let file = File::of(b"a build");
+    let create = Request::CreateUpload(pb::CreateUpload {
+        payment: Some(payment(&answer, &upload)),
+        ..file.create(downloads)
+    });
+    let err = sealed(&server, create).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    let send = Request::SendMessage(pb::SendMessage {
+        channel: downloads,
+        epoch,
+        envelope: vec![1; 64],
+        send_id: vec![1; 16],
+        payment: Some(payment(&answer, &text)),
+        ..Default::default()
+    });
+    let err = sealed(&server, send).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    uploaded(&server, &mut client, downloads, &file).await;
+}
+
+#[tokio::test]
+async fn what_someone_published_stays_when_their_account_goes() {
+    use moose_server::operator;
+    let (server, owner, mut client) = founded_with(per_channel).await;
+    make_home_account(&server, &owner, "owner").await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(b"a release");
+    let blob = uploaded(&server, &mut client, downloads, &file).await;
+    let message = client
+        .send_files(downloads, epoch, vec![blob.clone()])
+        .await
+        .unwrap();
+    let domain = moose_core::address::Host::parse(DOMAIN).unwrap();
+    operator::delete(&server.pool, &domain, "owner", true)
+        .await
+        .unwrap();
+    server.app.media.sweep(now()).await.unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 AND envelope <> ''")
+            .bind(message as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
+    assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 200);
 }
 
 // -- Welcomes, trees and commits in parts -----------------------------------

@@ -850,8 +850,14 @@ pub(crate) async fn opened_ready(
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
         keys_replaced: !member && community.is_replaced(&session.identity).await,
-        max_library_file: 0,
-        max_release_files: 0,
+        max_library_file: match community.is_conversation() {
+            true => 0,
+            false => app.media.max_library_file(),
+        },
+        max_release_files: match community.is_conversation() {
+            true => 0,
+            false => app.config.max_release_files,
+        },
     }
 }
 
@@ -1133,8 +1139,8 @@ async fn run(
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),
             keys_replaced: !member && app.community.is_replaced(&session.identity).await,
-            max_library_file: 0,
-            max_release_files: 0,
+            max_library_file: app.media.max_library_file(),
+            max_release_files: app.config.max_release_files,
         };
         if through_door
             && member
@@ -2060,7 +2066,7 @@ async fn handle(
             match app
                 .media
                 .create(
-                    &app.delivery,
+                    app,
                     community,
                     crate::media::Uploader::Signed(session),
                     app.community.is_member(&session.identity).await,

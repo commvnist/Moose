@@ -1757,6 +1757,27 @@ impl CommunityService {
             .is_some_and(|c| c.slowmode_seconds > 0)
     }
 
+    /// Whether `channel` is a library, whose files and messages are kept.
+    pub async fn is_library(&self, channel: Id) -> bool {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        held.as_ref()
+            .map(|h| &h.access)
+            .or(guard.as_ref())
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|c| c.library)
+    }
+
+    /// The libraries that exist now.
+    pub async fn library_ids(&self) -> Vec<Id> {
+        let guard = self.state.read().await;
+        let channels = guard.as_ref().map(|c| &c.channels).into_iter().flatten();
+        channels
+            .filter(|(_, c)| c.library)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// The channels in slow mode now, as stored.
     pub async fn slow_channels(&self) -> Vec<i64> {
         let guard = self.state.read().await;

@@ -14,6 +14,7 @@
 //! a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
+pub mod library;
 pub mod pieces;
 pub mod sent;
 pub mod shares;
@@ -48,6 +49,7 @@ use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::shares::{Holder, NoRoom, Shares, Taken};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
+use library::Libraries;
 use pieces::PieceRange;
 
 /// Files a message may carry.
@@ -99,6 +101,11 @@ pub struct Media {
     max_sealed: u64,
     /// The largest file, in megabytes, as people are told.
     max_file_mb: u64,
+    /// The largest library file in force, before padding and sealed.
+    max_library_file: u64,
+    max_library_sealed: u64,
+    /// Bytes of library uploads each identity may still start, per process.
+    library_allowance: Limiter<PublicKey>,
     /// All files together, sealed.
     cap: u64,
     /// Upload bytes each identity may still start, per process.
@@ -235,6 +242,7 @@ impl Media {
         pool: PgPool,
         dir: PathBuf,
         max_file_mb: u64,
+        max_library_file_mb: u64,
         cap_gb: u64,
         secret: [u8; 32],
         bus: Option<Arc<crate::bus::Bus>>,
@@ -258,11 +266,17 @@ impl Media {
         }
         let shares = Shares::new(pool.clone(), &dir, cap, bus).await?;
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
+        let max_library_file = Libraries::largest(max_library_file_mb, cap);
+        let max_library_sealed = sealed_len(padme(max_library_file));
+        let library_per_hour = library::FILES_PER_HOUR * max_library_sealed as f64;
         Ok(Self {
             pool,
             dir,
             max_sealed,
             max_file_mb,
+            max_library_file,
+            max_library_sealed,
+            library_allowance: Limiter::new(library_per_hour / 3600.0, library_per_hour),
             cap,
             secret,
             allowance: Limiter::new(per_hour / 3600.0, per_hour),
@@ -358,10 +372,11 @@ impl Media {
     /// (a sealed one: its tokens pay for its size), the size, the cap, and
     /// a signed-in member's unattached uploads and allowance and, outside
     /// the community, their share of the space; `member` says whether they
-    /// belong to it.
+    /// belong to it. A library has a size limit, an allowance and a share of
+    /// the cap of its own ([`library`]), and takes uploads signed in alone.
     pub async fn create(
         &self,
-        delivery: &crate::delivery::Delivery,
+        app: &App,
         community: &CommunityService,
         who: Uploader<'_>,
         member: bool,
@@ -371,10 +386,19 @@ impl Media {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
+        let library = community.is_library(c.channel).await;
+        let max_sealed = if library {
+            self.max_library_sealed
+        } else {
+            self.max_sealed
+        };
         let paid = match who {
             Uploader::Signed(session) => {
                 let may = c.payment.is_none()
-                    && delivery.may_send(community, session, c.channel, now).await
+                    && app
+                        .delivery
+                        .may_send(community, session, c.channel, now)
+                        .await
                     && community
                         .channel_permissions(&session.identity, c.channel, now)
                         .await
@@ -391,8 +415,13 @@ impl Media {
                 if community.space() != 0 {
                     return Err(ApiError::malformed().into());
                 }
+                // Who publishes is known, and an upload of hundreds of
+                // MiB would take as many tokens.
+                if library {
+                    return Err(crate::sealed::signed_in_only().into());
+                }
                 if c.size > self.max_sealed {
-                    return Err(self.too_large().into());
+                    return Err(self.too_large(false).into());
                 }
                 Some(
                     crate::sealed::check(
@@ -408,8 +437,8 @@ impl Media {
                 )
             }
         };
-        if c.size > self.max_sealed {
-            return Err(self.too_large().into());
+        if c.size > max_sealed {
+            return Err(self.too_large(library).into());
         }
         let mut share = None;
         if let Uploader::Signed(session) = who
@@ -430,6 +459,10 @@ impl Media {
         let marks = match who {
             Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity).await),
             Uploader::Sealed(_) => None,
+        };
+        let libraries = match library {
+            true => Some(library::places(app).await?),
+            false => None,
         };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
@@ -475,6 +508,24 @@ impl Media {
                 )
             }
         };
+        if let Some(libraries) = &libraries {
+            let mut held = 0;
+            for (space, channels) in libraries {
+                held += Libraries::used(&mut tx, *space, channels).await?;
+            }
+            // Never past three quarters of the cap, so that chat goes on.
+            if held.saturating_add(c.size) > Libraries::most(self.cap)
+                || (used as u64).saturating_add(c.size) > self.cap / 4 * 3
+            {
+                tracing::warn!(
+                    held,
+                    used,
+                    cap = self.cap,
+                    "a library upload was refused: libraries have their share of the media cap"
+                );
+                return Err(ApiError::new(ErrorCode::Unavailable, library::FULL).into());
+            }
+        }
         if (used as u64).saturating_add(c.size) > self.cap {
             tracing::warn!(
                 used,
@@ -484,12 +535,13 @@ impl Media {
             return Err(ApiError::new(ErrorCode::Unavailable, OUT_OF_SPACE).into());
         }
         if let Uploader::Signed(session) = who {
-            self.allowance
-                .take_amount(
-                    &session.identity,
-                    Instant::now(),
-                    self.costs(c.size, used as u64),
-                )
+            let (allowance, costs) = if library {
+                (&self.library_allowance, c.size as f64)
+            } else {
+                (&self.allowance, self.costs(c.size, used as u64))
+            };
+            allowance
+                .take_amount(&session.identity, Instant::now(), costs)
                 .map_err(|wait| {
                     ApiError::new(
                         ErrorCode::RateLimited,
@@ -552,10 +604,20 @@ impl Media {
         self.max_file_mb.saturating_mul(1_000_000)
     }
 
-    fn too_large(&self) -> ApiError {
+    /// The largest library file taken, in bytes before padding.
+    pub fn max_library_file(&self) -> u64 {
+        self.max_library_file
+    }
+
+    fn too_large(&self, library: bool) -> ApiError {
+        let mb = if library {
+            self.max_library_file / 1_000_000
+        } else {
+            self.max_file_mb
+        };
         ApiError::new(
             ErrorCode::TooLarge,
-            format!("Files can be up to {} MB here.", self.max_file_mb),
+            format!("Files can be up to {mb} MB here."),
         )
     }
 

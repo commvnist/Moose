@@ -40,6 +40,12 @@ pub async fn state(app: &App) -> pb::HostState {
             tracing::warn!(error = %e, "which servers go on with what was taken over here couldn't be read; the owner isn't told of them now");
             Vec::new()
         });
+    match crate::media::library::usage(app).await {
+        Ok((used, most)) => (state.library_used, state.library_most) = (used, most),
+        Err(e) => {
+            tracing::warn!(error = %e, "what libraries hold couldn't be read; the owner isn't told of it now")
+        }
+    }
     state
 }
 

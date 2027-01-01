@@ -17,7 +17,7 @@ test.use(NAMED);
 const at = (when: string) => Date.parse(when) / 1000;
 const well: HostState = {
   ...{ now: at("2026-12-23T12:00:00Z"), written: at("2026-12-23T03:41:07Z"), backup: at("2026-12-23T03:40:55Z"), stale: false },
-  ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40 },
+  ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40, libraryUsed: 0, libraryMost: 0 },
   ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
   ...{ offer: "", offerDue: 0, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 },
 };
@@ -68,7 +68,7 @@ test("an owner is told of servers that go on with what theirs took over", () => 
 test("a server can't put words or a command of its own into what its owner is told", () => {
   expect(heardState(all)).toEqual(all);
   const none: HostState = {
-    ...{ ...well, now: 0, written: 0, backup: 0, runs: "", diskUsed: 0 },
+    ...{ ...well, now: 0, written: 0, backup: 0, runs: "", diskUsed: 0, libraryUsed: 0, libraryMost: 0 },
     ...{ nightly: null, encrypted: null, backupAt: "", backupWeeks: 0, calls: "", updateDays: 0, hears: false },
   };
   // As from a server that leaves out what it knows nothing of.
@@ -133,6 +133,7 @@ test("the page of a server says how each thing stands, with its command, and not
   expect(fine.copies).toBe("The backups exist only on this machine. If it is lost, so are they.");
   expect(fine.kept).toBe("One a day for a week, and one a week for 4 weeks.");
   expect(fine.disk).toBe("40% full.");
+  expect(said({ libraryUsed: 3_200_000_000, libraryMost: 10_000_000_000 }).libraries).toBe("3.2 GB of 10 GB");
   // A machine that notes nothing, or less, as of an older installer.
   expect(hostLines(heardState({}))).toEqual([]);
   expect(Object.keys(said({ nightly: null, encrypted: null, backupWeeks: 0, calls: "" }))).toEqual(["backup", "disk", "version"]);

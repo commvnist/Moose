@@ -534,7 +534,7 @@ pub async fn post(
             match app
                 .media
                 .create(
-                    &app.delivery,
+                    &app,
                     community,
                     crate::media::Uploader::Sealed(&app.tokens),
                     true,

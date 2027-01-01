@@ -428,6 +428,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         pool.clone(),
         config.media_dir.clone(),
         config.max_file_mb,
+        config.max_library_file_mb,
         config.media_max_gb,
         beside,
         bus.clone(),
