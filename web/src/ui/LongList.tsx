@@ -40,6 +40,10 @@ class Nearness {
       this.watcher?.unobserve(el);
     };
   }
+  /// Tells the run `el` that it is near, before the watcher does.
+  need(el: Element | null) {
+    if (el) this.told.get(el)?.(true);
+  }
 }
 
 export interface Together {
@@ -99,9 +103,13 @@ export const Run = memo(
     useEffect(() => {
       let off = () => {};
       const at = ref.current!;
+      const list = at.parentElement!;
+      const beside = () => [at.previousElementSibling, at.nextElementSibling];
+      // Tab goes on to a button of the run beside, sooner than the watcher may say that that one is near.
+      const entered = () => beside().forEach((run) => nearness.need(run));
       const leave = () => {
-        // What has the focus stays, with what else is in its row.
-        if (at.contains(document.activeElement)) return at.addEventListener("focusout", later, { once: true });
+        // What has the focus stays, and the runs beside it.
+        if ([at, ...beside()].some((run) => run?.contains(document.activeElement))) return list.addEventListener("focusout", later, { once: true });
         full.current = false;
         setWas(at.offsetHeight / items.length);
         setSeen(false);
@@ -109,7 +117,7 @@ export const Run = memo(
       const later = () => void (off = whenQuiet(leave));
       const stop = nearness.watch(at, (is) => {
         off();
-        at.removeEventListener("focusout", later);
+        list.removeEventListener("focusout", later);
         if (is) {
           full.current = true;
           setUpTo(Infinity);
@@ -118,7 +126,8 @@ export const Run = memo(
           later();
         }
       });
-      return () => (off(), stop(), at.removeEventListener("focusout", later));
+      at.addEventListener("focusin", entered);
+      return () => (off(), stop(), at.removeEventListener("focusin", entered), list.removeEventListener("focusout", later));
     }, [nearness, items.length]);
     useEffect(() => {
       if (!near) return;

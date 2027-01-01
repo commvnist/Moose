@@ -2,7 +2,7 @@
 //! do next, and a reference that matches the server's log line, so a person
 //! reporting a problem can quote it.
 
-use moose_core::community::Hub;
+use moose_log::community::Hub;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 // The page's way to the system's key store: Windows' DPAPI, or the keyring
 // on Linux, through Electron's safeStorage. It seals a secret of 32 bytes
 // for the page's own origin and opens it again; nothing is kept here
-// (web/src/store.ts keeps what was sealed). What can't be done is answered
+// (web/src/shared/store.ts keeps what was sealed). What can't be done is answered
 // as { error }:
 //   refused  a wrong argument, or sealed for another origin
 //   none     no real store in this run of the app

@@ -5,7 +5,7 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { counterOf, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, withCounter, wholeVault, type VaultItem, type VaultSeen } from "../src/vault";
+import { counterOf, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, withCounter, wholeVault, type VaultItem, type VaultSeen } from "../src/shared/vault";
 import { watchConsole } from "./console";
 
 watchConsole();

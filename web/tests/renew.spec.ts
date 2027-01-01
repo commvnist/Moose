@@ -44,7 +44,7 @@ test.beforeAll(async () => {
 test.afterAll(() => server.close());
 
 async function share() {
-  const now = await import("/src/store.ts" as string);
+  const now = await import("/src/shared/store.ts" as string);
   const then = await import("/tests/data/store-0.17.2.js" as string);
   const bytes = (n: number) => new Uint8Array(32).fill(n);
   const S = bytes(2);

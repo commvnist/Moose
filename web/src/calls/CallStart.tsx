@@ -3,9 +3,9 @@
 
 import { createContext, memo, useContext } from "react";
 import type { CallPlace } from "../callState";
-import { PhoneIcon, PhoneMissedIcon, PhoneOffIcon, SpeakerIcon } from "../icons";
-import type { CallNote, Channel, ConversationCall, Member } from "../protocol";
-import { shownName } from "../names";
+import { PhoneIcon, PhoneMissedIcon, PhoneOffIcon, SpeakerIcon } from "../icons/index";
+import type { CallNote, Channel, ConversationCall, Member } from "../shared/protocol";
+import { shownName } from "../shared/names";
 import { NameHere } from "../NamesAnew";
 import { Avatar } from "../ui/Avatar";
 import { CallPeople } from "./CallPerson";

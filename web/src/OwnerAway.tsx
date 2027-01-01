@@ -6,8 +6,8 @@
 // nothing goes at all meanwhile.
 
 import type { Client } from "./client";
-import { dayOf } from "./dates";
-import type { Channel, Member, View } from "./protocol";
+import { dayOf } from "./shared/dates";
+import type { Channel, Member, View } from "./shared/protocol";
 import { nameOf } from "./unnamed";
 import { Notice, orSay } from "./ui/Notice";
 

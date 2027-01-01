@@ -12,10 +12,10 @@
 // What the server gave shows at once, whatever is still looked for on this
 // device.
 
-import { Given, holesIn, NEWEST } from "./ranges";
-import type { Asking, ChatMessage, Span, ThreadRef, ThreadSpan } from "./protocol";
-import { Reading, type Around, type Shelf } from "./reading";
-import type { KeptMessage, KeptReplies } from "./store";
+import { Given, holesIn, NEWEST } from "./shared/ranges";
+import type { Asking, ChatMessage, Span, ThreadRef, ThreadSpan } from "./shared/protocol";
+import { Reading, type Around, type Shelf } from "./shared/reading";
+import type { KeptMessage, KeptReplies } from "./shared/store";
 
 /// What the server says of a page of a thread: from where to go on (0: that
 /// was the last), its messages, and those among them that this session gave

@@ -7,6 +7,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 |---|---|---|
 | While writing Rust | `cargo check -p <crate>`, then `node scripts/rust-tests.mjs <words>` | the tests whose name holds one of the words |
 | While writing the web app | `cd web && npm run check`, then `npx playwright test <file>` | types, texts and rules; that file's tests |
+| After moving code between modules or crates | `scripts/check.sh borders` | what may use what, who writes which table, what is saved ([record 0021](adr/0021-the-engine-and-its-modules.md)); a few seconds, and nothing to build |
 | For Firefox or Safari | the same with `E2E_ENGINE=firefox` or `webkit` | those tests in that engine, after `npx playwright install` of it; a test left out there says why |
 | Before a merge | `scripts/check.sh rust web`, and the other checks for what changed | everything but what the table below names |
 | Before a release | `scripts/check.sh` | everything |
@@ -16,7 +17,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 | `deploy/`, `scripts/install-test*` | `scripts/check.sh install` |
 | `android/`, or what the app's shell asks of the page | `scripts/check.sh android` |
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
-| what reads other people's data (`crates/proto`, `crates/core`, `crates/e2ee`) | `scripts/check.sh fuzz` |
+| what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`) | `scripts/check.sh fuzz` |
 | a lock file | `scripts/check.sh advisories` |
 
 ## The Rust tests

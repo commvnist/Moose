@@ -5,7 +5,7 @@ import { test, expect, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { ConversationScreen, View } from "../src/protocol";
+import type { ConversationScreen, View } from "../src/shared/protocol";
 import type { Fake } from "./fake/client";
 import { watchConsole } from "./console";
 

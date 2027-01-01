@@ -1,19 +1,20 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
-import { apply, tell } from "./changes";
-import { cleaners } from "./cleaning";
-import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
-import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./given";
+import { apply, tell } from "./shared/changes";
+import { cleaners } from "./shared/cleaning";
+import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./shared/protocol";
+import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./shared/given";
 import { forgetHadAccount } from "./keep";
 import { replaced } from "./offline";
-import { ANEW, ANEW_NOW, RELOADED } from "./storageNames";
-import type { Leaves } from "./store";
+import { ANEW, ANEW_NOW, RELOADED } from "./shared/storageNames";
+import type { Leaves } from "./shared/store";
 import { readCommon } from "./password";
-import { leavingHere } from "./leaving";
-import { askKeyStore, inPhoneApp } from "./system";
+import { leavingHere } from "./shared/leaving";
+import { askKeyStore } from "./system";
+import { platform } from "./platform";
+const inPhoneApp = platform.inPhoneApp;
 import { quietly, say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { sayMaking } from "./phoneMove";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -229,7 +230,7 @@ export class Client {
         } else if (data.type === "anew") {
           void this.anew();
         } else if (data.type === "making") {
-          sayMaking("making");
+          platform.sayMoveMaking("making");
         } else if (data.type === "puttingBack") {
           this.puttingBack = data.part;
           for (const listener of this.puttingListeners) listener();

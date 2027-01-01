@@ -1,8 +1,8 @@
 import { useEffect } from "react";
-import { desktop } from "./desktop";
-import type { LockState } from "./protocol";
+import { platform } from "./platform";
+import type { LockState } from "./shared/protocol";
 import { client } from "./session";
-import { LOCK_CHANGED } from "./Settings";
+import { LOCK_CHANGED } from "./lockChanged";
 
 /// Tells the desktop app whether it may end and open again by itself while
 /// nobody looks, to install an update: not in a `call`, nor while it `sends`
@@ -12,20 +12,20 @@ import { LOCK_CHANGED } from "./Settings";
 export function useRestartable(call: boolean, sends: boolean) {
   const busy = call || sends;
   useEffect(() => {
-    if (!desktop) return;
+    if (!platform.canRestart) return;
     let left = false;
     const say = () =>
       void client.request<LockState>({ op: "lockState" }).then(
-        ({ asks }) => left || desktop!.restartable(!busy && !asks, busy, call),
-        () => left || desktop!.restartable(false, busy, call),
+        ({ asks }) => left || platform.restartable(!busy && !asks, busy, call),
+        () => left || platform.restartable(false, busy, call),
       );
-    desktop.restartable(false, busy, call);
+    platform.restartable(false, busy, call);
     say();
     addEventListener(LOCK_CHANGED, say);
     return () => {
       left = true;
       removeEventListener(LOCK_CHANGED, say);
-      desktop!.restartable(false, busy, call);
+      platform.restartable(false, busy, call);
     };
   }, [busy, call]);
 }

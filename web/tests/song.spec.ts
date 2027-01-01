@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { deflateSync } from "node:zlib";
-import { isSong, lookInto, Uncleanable, withoutHidden } from "../src/hidden";
+import { isSong, lookInto, Uncleanable, withoutHidden } from "../src/shared/hidden";
 import { watchConsole } from "./console";
 
 watchConsole();

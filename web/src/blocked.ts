@@ -3,7 +3,7 @@
 // key made for it, so blocking them names every key they are known by: the
 // one they were blocked under, and those learnt since.
 
-import type { BlockedEntry } from "./store";
+import type { BlockedEntry } from "./shared/store";
 
 /// Every key `e` is known by, hex.
 export function keysOfBlocked(e: BlockedEntry): string[] {

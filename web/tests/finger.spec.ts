@@ -2,7 +2,7 @@
 // worker and the phone's side (FingerBridge.java) are stood in for.
 
 import { test, expect, type Page } from "@playwright/test";
-import type { LockState, Screen } from "../src/protocol";
+import type { LockState, Screen } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
 

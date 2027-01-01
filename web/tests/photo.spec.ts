@@ -3,7 +3,7 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import { deflateSync, inflateSync } from "node:zlib";
-import { lookInto, Uncleanable, withoutHidden } from "../src/hidden";
+import { lookInto, Uncleanable, withoutHidden } from "../src/shared/hidden";
 import { watchConsole } from "./console";
 import { CHROMIUM } from "./engine";
 

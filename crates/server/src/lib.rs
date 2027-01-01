@@ -6,74 +6,44 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub use account::{came_back, device_lock, doors, helpers, link, operator, places};
 pub mod android;
-pub mod aside;
-pub mod asks;
-pub mod budget;
 pub mod bus;
 pub mod calls;
-pub mod came_back;
-pub mod collecting;
+pub use calls::{crashed_calls, tickets};
 pub mod community;
-pub mod config;
-pub mod crashed_calls;
+pub use community::{log_allowance, spaces, takeovers};
 pub mod db;
 pub mod delivery;
-pub mod device_lock;
-pub mod doors;
-pub mod elsewhere;
+pub use delivery::{expiry, sealed, senders, webhooks};
+pub mod directory;
+pub use directory::{elsewhere, identity, inbox, profile};
 pub mod error;
-pub mod expiry;
-pub mod failover;
+pub mod federation;
+pub use federation::{aside, collecting, failover, moves, network, peer, relay, replicas, servers};
 pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod gateway;
-pub mod health;
 mod hearing;
-pub mod helpers;
-pub mod host;
-pub mod identity;
-pub mod inbox;
 pub mod json;
-pub mod limits;
-pub mod link;
-pub mod log_allowance;
 pub mod media;
+pub use media::{sent, shares, uploaders};
 pub mod metered;
-pub mod missed;
-pub mod moves;
-pub mod network;
+pub mod notify;
+pub use notify::{missed, push, push_line};
 pub mod open_files;
-pub mod operator;
-pub mod peer;
-pub mod places;
+pub mod operations;
+pub use operations::{asks, budget, config, health, host, limits, trouble, upkeep};
 pub mod presence;
-pub mod profile;
-pub mod push;
-pub mod push_line;
-pub mod relay;
+pub use presence::status;
 pub mod renewal;
-pub mod replicas;
 pub mod reports;
 pub mod requests;
-pub mod sealed;
-pub mod senders;
-pub mod sent;
-pub mod servers;
-pub mod shares;
-pub mod spaces;
-pub mod status;
-pub mod takeovers;
-pub mod tickets;
 mod told;
-pub mod trouble;
 mod turns;
-pub mod upkeep;
-pub mod uploaders;
 pub mod web;
-pub mod webhooks;
 
 use account::signin;
 use std::net::SocketAddr;
@@ -115,7 +85,7 @@ pub struct Outgoing {
     pub frame: axum::body::Bytes,
     /// Where each device of the audience is told something else, that
     /// ([`Outgoing::to_each`]); `event` and `frame` are nobody's then.
-    each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
+    each: std::collections::BTreeMap<moose_crypto::keys::PublicKey, axum::body::Bytes>,
     /// Its share of what waits here in all, once it does.
     pub(crate) weighed: hearing::Weighed,
 }
@@ -132,7 +102,7 @@ pub enum Audience {
 }
 
 /// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
-pub type Keys = Arc<std::collections::BTreeSet<moose_core::keys::PublicKey>>;
+pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
     fn keys(&self) -> &Keys {
@@ -153,7 +123,7 @@ impl Outgoing {
     /// the members before and after it, so a member it removes hears of it.
     pub fn to_members<'a>(
         space: u64,
-        states: impl IntoIterator<Item = &'a moose_core::community::Community>,
+        states: impl IntoIterator<Item = &'a moose_log::community::Community>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         let members = states
@@ -166,7 +136,7 @@ impl Outgoing {
     /// To `members`' signed-in devices, about `space`.
     pub fn to_these(
         space: u64,
-        members: std::collections::BTreeSet<moose_core::keys::PublicKey>,
+        members: std::collections::BTreeSet<moose_crypto::keys::PublicKey>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(space, event, Audience::Members(Arc::new(members)))
@@ -175,7 +145,7 @@ impl Outgoing {
     /// To the devices `readers` entitles.
     pub fn to_readers(
         space: u64,
-        readers: &moose_core::encryption::Readers,
+        readers: &moose_log::encryption::Readers,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(
@@ -187,7 +157,7 @@ impl Outgoing {
 
     /// To one identity's signed-in devices, on space 0.
     pub fn to_identity(
-        identity: moose_core::keys::PublicKey,
+        identity: moose_crypto::keys::PublicKey,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::to_these(0, [identity].into(), event)
@@ -198,7 +168,7 @@ impl Outgoing {
     /// connection's place in it.
     pub fn to_each(
         space: u64,
-        events: std::collections::BTreeMap<moose_core::keys::PublicKey, pb::event::Event>,
+        events: std::collections::BTreeMap<moose_crypto::keys::PublicKey, pb::event::Event>,
     ) -> Arc<Self> {
         let framed = events
             .into_iter()
@@ -208,7 +178,7 @@ impl Outgoing {
 
     fn of_each(
         space: u64,
-        each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
+        each: std::collections::BTreeMap<moose_crypto::keys::PublicKey, axum::body::Bytes>,
     ) -> Arc<Self> {
         Arc::new(Self {
             space,
@@ -221,7 +191,7 @@ impl Outgoing {
     }
 
     /// What `device`, which it reaches, is sent.
-    pub fn frame_for(&self, device: &moose_core::keys::PublicKey) -> &axum::body::Bytes {
+    pub fn frame_for(&self, device: &moose_crypto::keys::PublicKey) -> &axum::body::Bytes {
         self.each.get(device).unwrap_or(&self.frame)
     }
 
@@ -240,8 +210,8 @@ impl Outgoing {
 
     pub fn reaches(
         &self,
-        identity: &moose_core::keys::PublicKey,
-        device: &moose_core::keys::PublicKey,
+        identity: &moose_crypto::keys::PublicKey,
+        device: &moose_crypto::keys::PublicKey,
     ) -> bool {
         match &self.audience {
             Audience::Members(members) => members.contains(identity),
@@ -265,12 +235,6 @@ const EVENTS: usize = 1024;
 /// conversation's get their ids from ([`media::Media`]).
 const FILES_BESIDE: &str = "files_beside";
 
-/// Large replies at once: 16 of up to 16 MiB each.
-const LARGE_REPLIES: usize = 16;
-/// Large replies kept for welcomes of channels shown now.
-const OPEN_REPLIES: usize = 4;
-/// Commits a process assembles from parts at once.
-const ASSEMBLING: usize = 4;
 /// Large replies one member may have waiting or in flight, so no member
 /// holds the server's whole allowance.
 pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
@@ -283,45 +247,25 @@ pub struct App {
     /// Conversations hosted here, each a space beside the community.
     pub spaces: crate::spaces::Spaces,
     pub delivery: crate::delivery::Delivery,
-    /// Replies that may each approach the 16 MiB frame limit (commits,
-    /// welcomes) being built or sent at once, server-wide.
-    pub large_replies: Arc<tokio::sync::Semaphore>,
-    /// Kept for welcomes of channels the app shows now (`GetWelcome.open`),
-    /// beside `large_replies`.
-    pub open_replies: Arc<tokio::sync::Semaphore>,
-    /// Places for assembling a commit sent in parts: each holds up to
-    /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
-    /// more than 128 MiB.
-    pub assembling: Arc<tokio::sync::Semaphore>,
-    /// The homes whose members were relayed here lately, and from where.
-    pub homes: Arc<relay::Homes>,
-    /// Relayed requests waiting for others' large replies to be sent, per
-    /// network they come from (`community::site`): each holds a place of
-    /// those under way (`requests::MOST`) meanwhile.
-    pub relay_waits: Arc<Places<String>>,
+    /// Places for large replies, and for commits sent in parts.
+    pub replies: gateway::Replies,
+    /// What is counted and held of relayed requests.
+    pub relay: relay::Relaying,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
-    pub move_checks: Arc<Places<moose_core::address::Host>>,
-    /// Relayed requests to join a call, by the home that relays them: each
-    /// waits for LiveKit, which may be down.
-    pub relay_joins: Arc<Places<moose_core::address::Host>>,
-    /// The identities assembling a commit now: one each.
-    pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_core::keys::PublicKey>>,
-    /// Large replies each identity has waiting or in flight.
-    pub large_by_member:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+    pub move_checks: Arc<Places<moose_identity::address::Host>>,
     pub events: Arc<bus::Events>,
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, presence::Here>>,
+        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
     /// Devices of each account at home here that are in use, on this
     /// process.
     pub(crate) in_use:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, usize>>,
     /// What each member sets of their status in a space.
-    pub(crate) statuses: Limiter<(u64, moose_core::keys::PublicKey)>,
+    pub(crate) statuses: Limiter<(u64, moose_crypto::keys::PublicKey)>,
     /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
     /// and per site (`community::site`).
     pub sign_ins: gateway::SignInLimits,
@@ -336,13 +280,6 @@ pub struct App {
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: ClientLimiter,
-    /// Remote-wipe unlock attempts per client network: 60 an hour. The
-    /// per-share count of wrong proofs is what bounds guessing.
-    pub device_lock_limits: ClientLimiter,
-    /// What friends' apps and new devices ask of `helpers`, per client
-    /// network: 4 a minute, 60 at once. A new device that waits asks once a
-    /// minute.
-    pub helper_limits: ClientLimiter,
     /// Requests for accounts, before anything is looked up for them.
     pub helper_inbox: helpers::Inbox,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
@@ -355,24 +292,12 @@ pub struct App {
     /// signature is checked (which may read the sender's card).
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
-    pub peer_limits: Limiter<moose_core::address::Host>,
-    /// Requests members' homes relay here, per sending network, before
-    /// their signature is checked: a home relays for all its users.
-    pub relay_ip_limits: Limiter<String>,
-    /// Relayed requests per device, once verified: as one connection's.
-    pub relay_limits: Limiter<moose_core::keys::PublicKey>,
-    /// Posts to each incoming webhook, by its space.
-    pub webhook_posts: Limiter<(u64, u64)>,
-    /// Posts that name no webhook, by the network they come from.
-    pub webhook_misses: Limiter<String>,
+    pub peer_limits: Limiter<moose_identity::address::Host>,
+    /// What incoming webhooks may be posted.
+    pub webhooks: webhooks::Limits,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
-    /// The bytes held of what this server relays for its own people.
-    pub relay_room: relay::Room,
-    /// Streams of conversations hosted here that members' homes hold open
-    /// (relay.rs).
-    pub relay_streams: std::sync::Mutex<relay::Streams>,
     /// Set once the server stops, so streams it serves (relay.rs) end.
     pub stopping: tokio::sync::watch::Sender<bool>,
     /// Set once the hourly upkeep, which starts with the process, has run:
@@ -382,8 +307,6 @@ pub struct App {
     pub inbox: inbox::Limits,
     /// What accounts here may have read at other servers.
     pub elsewhere: elsewhere::Limits,
-    /// The link relay's limits and wake-ups.
-    pub link: link::Relay,
     /// Calls, when LiveKit is set up.
     pub calls: calls::Calls,
     /// Attachments' sealed files.
@@ -396,14 +319,8 @@ pub struct App {
     pub server: servers::ServerIdentity,
     /// Other servers' keys, from their cards.
     pub peers: servers::Peers,
-    /// Places for copying conversations moving here (moves.rs).
-    pub copies: Arc<tokio::sync::Semaphore>,
-    /// Who holds those places.
-    pub copying: moves::CopyPlaces,
-    /// Places for what replicas here read from their hubs.
-    pub pulls: moves::Pulls,
-    /// The hubs replicas here wait for.
-    pub waited: replicas::Waited,
+    /// Places for copying from other servers, and what is known of them.
+    pub copies: moves::Copies,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Who was told this server's door, and who may ask for others'.
@@ -526,15 +443,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         community,
         spaces,
         delivery,
-        large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
-        open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
-        assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
-        homes: Arc::default(),
-        relay_waits: Places::new(relay::WAITING_OF_ONE, relay::WAITING),
+        replies: gateway::Replies::default(),
+        relay: relay::Relaying::default(),
         move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
-        relay_joins: Places::new(relay::JOINS_OF_ONE, relay::JOINS),
-        assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
-        large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
@@ -545,37 +456,26 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
-        helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         helper_inbox: helpers::Inbox::default(),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
-        relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
-        webhook_posts: webhooks::post_limits(),
-        webhook_misses: webhooks::miss_limits(),
+        webhooks: webhooks::Limits::default(),
 
         newcomers: identity::Newcomers::default(),
-        relay_room: relay::Room::default(),
-        relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
         elsewhere: elsewhere::Limits::default(),
-        link: link::Relay::default(),
         calls,
         media,
         places,
         reports,
         server,
         peers,
-        copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
-        copying: moves::CopyPlaces::default(),
-        pulls: moves::Pulls::default(),
-        waited: replicas::Waited::default(),
+        copies: moves::Copies::default(),
         network,
         doors: doors::Doors::default(),
         push,
@@ -595,7 +495,7 @@ pub fn router(app: Arc<App>) -> Router {
         requests::MOST,
         app.config.behind_proxy,
         app.allowances.clone(),
-        app.homes.clone(),
+        app.relay.homes(),
     );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
@@ -1046,7 +946,7 @@ pub async fn serve(
                 let likely = expiring.delivery.clock.is_likely(gateway::now_seconds());
                 step(
                     "ending waits set by a clock that was ahead",
-                    expiry::pull_back(&expiring.pool),
+                    upkeep::pull_back(&expiring.pool),
                 )
                 .await;
                 if sure {

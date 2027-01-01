@@ -4,7 +4,7 @@ package io.github.commvnist.moose;
  * Moving an account to another server: the account's page asks for the one
  * window it may open, at that server's page `/move`, and the two pages talk
  * to each other in it, as in a browser (web/src/Settings.tsx `startMove`,
- * web/src/App.tsx `MoveHere`). Nothing of the account passes through here.
+ * web/src/entry/Onboarding.tsx `MoveHere`). Nothing of the account passes through here.
  * Once the account is at the new home, that server's page takes the
  * place of the account's, which first tells the old home where it went.
  * On the main thread alone.
@@ -55,7 +55,7 @@ final class Moves {
     private String at;
     /** Whether the new home is being asked to make the account: ended now, it may have it while nobody here knows. */
     private boolean making;
-    /** Whether the window's page said how it stands: it keeps every try that got no answer (web/src/moveTries.ts), also of an earlier window. */
+    /** Whether the window's page said how it stands: it keeps every try that got no answer (web/src/shared/moveTries.ts), also of an earlier window. */
     private boolean heard;
     /** Whether the page that asked is gone, so that nobody is left to tell the old home now. */
     private boolean alone;
@@ -208,7 +208,7 @@ final class Moves {
 
     /**
      * The window's page is at `url` now. It leaves `/move` for the app's root
-     * only once it made the account there and stored it (App.tsx `onDone`);
+     * only once it made the account there and stored it (entry/Onboarding.tsx `onDone`);
      * where this phone has another account there, it stays and says so.
      */
     void shows(String url) {

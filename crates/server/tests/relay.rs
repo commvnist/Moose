@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::kept::*;
 use common::*;
@@ -848,12 +848,12 @@ async fn refused_here(client: &mut Client, id: u64) -> Option<i32> {
 /// Waits up to 5 seconds until `server` has `free` places to assemble in.
 async fn until_free(server: &TestServer, free: usize) {
     let all = async {
-        while server.app.assembling.available_permits() != free {
+        while server.app.replies.free_assembly_places() != free {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let in_time = tokio::time::timeout(Duration::from_secs(5), all).await;
-    let now = server.app.assembling.available_permits();
+    let now = server.app.replies.free_assembly_places();
     assert!(in_time.is_ok(), "{now} places free, not {free}");
 }
 
@@ -1006,7 +1006,7 @@ async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
     );
     let mut held = unfinished_relay(a, length, Some(&signed)).await;
     assert_eq!(status(&mut held, Duration::from_secs(1)).await, None);
-    assert_eq!(a.app.assembling.available_permits(), 4);
+    assert_eq!(a.app.replies.free_assembly_places(), 4);
     let in_time = Duration::from_secs(14);
     assert_eq!(status(&mut held, in_time).await.as_deref(), Some("400"));
 }
@@ -1139,7 +1139,7 @@ async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
     });
     let site = moose_server::community::site("127.0.0.1".parse().unwrap());
     let mut waiting = Vec::new();
-    while let Some(one) = a.app.relay_waits.take(site.clone()) {
+    while let Some(one) = a.app.relay.place_to_wait(site.clone()) {
         waiting.push(one);
     }
     let mut ask =
@@ -1148,6 +1148,50 @@ async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
     assert_eq!(code(&e), ErrorCode::RateLimited);
     drop(waiting);
     ask().await.unwrap();
+}
+
+/// A home's network and each of its devices may send so many relayed
+/// requests at once, and so many more each second.
+#[tokio::test]
+async fn relayed_requests_are_limited_per_network_and_per_device() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let commits = Request::GetCommits(pb::GetCommits {
+        channel: chat.channel,
+        ..Default::default()
+    });
+    let mut ask =
+        async || through_home(&mut at_b_bob, &chat.bob, chat.space, commits.clone()).await;
+    // Taken at a moment far off, so nothing comes back while they are
+    // counted, nor before the next request.
+    let later = Instant::now() + Duration::from_secs(3600);
+    let second_on = later + Duration::from_secs(1);
+
+    let device = chat.bob.device.public();
+    let takes = |at| {
+        let one = || a.app.relay.may_ask(&device, at);
+        std::iter::from_fn(|| one().ok()).count()
+    };
+    assert_eq!((takes(later), takes(second_on)), (60, 20));
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
+
+    let network = moose_server::community::prefix("127.0.0.1".parse().unwrap());
+    let takes = |at| {
+        let one = || a.app.relay.may_send_from(network.clone(), at);
+        std::iter::from_fn(|| one().ok()).count()
+    };
+    assert_eq!((takes(later), takes(second_on)), (1000, 500));
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
 }
 
 /// A home's requests to join calls that wait for LiveKit are few.
@@ -1164,7 +1208,7 @@ async fn few_requests_of_one_home_wait_to_join_a_call() {
         .await
         .unwrap();
     let mut waiting = Vec::new();
-    while let Some(one) = a.app.relay_joins.take(Host::parse(B).unwrap()) {
+    while let Some(one) = a.app.relay.place_to_join(Host::parse(B).unwrap()) {
         waiting.push(one);
     }
     let join = Request::JoinVoice(pb::JoinVoice::default());

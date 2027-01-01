@@ -11,7 +11,7 @@ import javax.crypto.spec.GCMParameterSpec;
 /**
  * Seals a secret of 32 bytes for one origin under the phone's own key, which
  * never leaves the Android Keystore, and opens it again. Nothing is kept here
- * (web/src/store.ts keeps what was sealed). The desktop app's is
+ * (web/src/shared/store.ts keeps what was sealed). The desktop app's is
  * desktop/src/keys.js; both answer the same.
  *
  * What is sealed is the 12 bytes the Keystore chose for this one use, then

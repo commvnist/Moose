@@ -18,14 +18,14 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, Mac};
-use moose_core::account::{
+use moose_crypto::keys::PublicKey;
+use moose_identity::account::{
     DeviceOrder, RecoveryOrder, Suite, verify_notice_answer, verify_session_proof,
 };
-use moose_core::address;
-use moose_core::community::{Hash, invite_code_hash};
-use moose_core::identity::{self, IdentityError, KnownIdentity};
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_identity::address;
+use moose_identity::identity::{self, IdentityError, KnownIdentity};
+use moose_log::community::{Hash, invite_code_hash};
+use moose_log::wait;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
@@ -53,6 +53,14 @@ use crate::{App, Outgoing, community, db, random_bytes, told};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub mod came_back;
+pub mod device_lock;
+pub mod doors;
+pub mod helpers;
+pub mod link;
+pub mod operator;
+pub mod places;
+pub(crate) mod records;
 pub mod signin;
 use signin::{note_removal, way_in_shown};
 
@@ -102,6 +110,12 @@ pub struct Accounts {
     by_client: ClientLimiter,
     wrong: WrongPasswords,
     open: OpenSignUps,
+    /// The link relay's limits and wake-ups.
+    pub(crate) link: link::Relay,
+    /// Remote-wipe unlock attempts per client network: 60 an hour.
+    pub(crate) device_lock_limits: ClientLimiter,
+    /// What friends' apps and new devices ask of `helpers`, per client network.
+    pub(crate) helper_limits: ClientLimiter,
 }
 
 /// Failed password sign-ins. A site is `community::site`: an IPv6 /56, else
@@ -186,12 +200,8 @@ impl Accounts {
                 let setup = ServerSetup::<Suite>::new(&mut rand_core::OsRng);
                 // Insert only if absent, so two processes starting together
                 // agree on one key.
-                sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(OPAQUE_SETUP)
-                    .bind(setup.serialize().to_vec())
-                    .execute(pool)
-                    .await?;
-                let stored = db::setting(pool, OPAQUE_SETUP).await?.expect("just stored");
+                let setup = setup.serialize();
+                let stored = db::settled(pool, OPAQUE_SETUP, &setup).await?;
                 ServerSetup::<Suite>::deserialize(&stored)
                     .map_err(|e| ServerError::Corrupt(format!("OPAQUE server key: {e}")))?
             }
@@ -202,6 +212,9 @@ impl Accounts {
             by_client: ClientLimiter::new(10.0 / 60.0, 20.0),
             wrong: WrongPasswords::new(),
             open: OpenSignUps::default(),
+            link: link::Relay::default(),
+            device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
+            helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         })
     }
 }
@@ -926,7 +939,7 @@ async fn admit_member(
         .map_err(|_| Failure::malformed())?;
     let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
     let signature = decode_b64(&proof.signature)?;
-    moose_core::account::verify_move_proof(
+    moose_identity::account::verify_move_proof(
         &document.identity_key,
         &signature,
         &app.config.domain,
@@ -1004,17 +1017,18 @@ pub(crate) async fn not_shut_out(
 fn shown_member_key(
     app: &App,
     proof: &MemberProof,
-    document: &moose_core::identity::Document,
+    document: &moose_identity::identity::Document,
     name: &str,
 ) -> Option<PublicKey> {
     let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
         return None;
     };
-    let (member_key, behind) = moose_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
+    let (member_key, behind) =
+        moose_identity::member::read_profile(&decode_b64(profile).ok()?).ok()?;
     if behind.identity_key != document.identity_key {
         return None;
     }
-    moose_core::account::verify_move_proof(
+    moose_identity::account::verify_move_proof(
         &member_key,
         &decode_b64(signature).ok()?,
         &app.config.domain,
@@ -2570,7 +2584,7 @@ pub struct AccountNotices {
 pub struct NoticesSeen {
     pub ids: Vec<i64>,
     /// The device's signature over `ids`
-    /// (`moose_core::account::sign_notice_answer`), unpadded base64url:
+    /// (`moose_identity::account::sign_notice_answer`), unpadded base64url:
     /// answers for the account's other devices too. Apps up to 0.15 send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -3018,7 +3032,7 @@ pub async fn session_put(
 }
 
 /// The device's signature for its session
-/// (`moose_core::account::sign_session_proof`), unpadded base64url.
+/// (`moose_identity::account::sign_session_proof`), unpadded base64url.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SessionProof {
     pub signature: String,
@@ -3357,7 +3371,7 @@ pub struct DeviceRemoved {
 }
 
 /// The device to remove, and the recovery key's order that it deletes what
-/// it kept (`moose_core::account::RecoveryOrder`), unpadded base64url. A
+/// it kept (`moose_identity::account::RecoveryOrder`), unpadded base64url. A
 /// server up to 0.8.1 passes over the order.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct DeviceRemoval {
@@ -4014,7 +4028,7 @@ pub async fn session_for_device(
     signin::none_waits(&mut tx, &name, "link the device").await?;
     // Only a device on the account links another, by its key: a sign-in
     // alone, which someone may have copied, makes no other.
-    let order = moose_core::account::DeviceOrder::Link(&device);
+    let order = moose_identity::account::DeviceOrder::Link(&device);
     let asking = answer
         .by_asking(&app, &mut tx, &name, &headers, order)
         .await?;
@@ -4132,18 +4146,7 @@ pub async fn identity_put(
     let revoked = signin::taken_off(&current, &document);
     // A new recovery key is taken only with the change its predecessor
     // signed, which `offer_document` followed above.
-    sqlx::query(
-        "UPDATE identities SET document = $2, version = $3, address = $4, recovery_key = $5,
-                updated_at = now()
-         WHERE identity_key = $1",
-    )
-    .bind(document.identity_key.as_bytes().as_slice())
-    .bind(presented.encode_to_vec())
-    .bind(document.version as i64)
-    .bind(document.address.to_string())
-    .bind(document.recovery.sign_key.as_bytes().as_slice())
-    .execute(&mut *tx)
-    .await?;
+    crate::identity::update_stored_document(&mut tx, &document, &presented).await?;
     if document.recovery != current.recovery || document.address != current.address {
         crate::helpers::forget(&mut tx, &name).await?;
     }
@@ -4186,14 +4189,12 @@ pub async fn identity_put(
         .execute(&mut *tx)
         .await?;
         // A device that signs itself out no longer stands before the others.
-        sqlx::query(
-            "UPDATE listed_devices SET left_itself = true
-             WHERE identity_key = $1 AND device_key = $2 AND device_key = ANY($3)",
+        crate::identity::mark_left_itself(
+            &mut tx,
+            document.identity_key.as_bytes().as_slice(),
+            asking.as_deref(),
+            &revoked,
         )
-        .bind(document.identity_key.as_bytes().as_slice())
-        .bind(&asking)
-        .bind(&revoked)
-        .execute(&mut *tx)
         .await?;
         // A device signed in to the account left these out.
         sqlx::query(

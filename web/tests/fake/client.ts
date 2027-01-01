@@ -4,14 +4,14 @@
 // worker tells it (src/changes.ts). It answers only what a conversation
 // asks; whoever tests with it drives the rest through `window.fake`.
 
-import { strictOf } from "../../src/strict";
-import { apply, Sent, tell } from "../../src/changes";
-import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, PendingMessage, Push, Request, Screen, UploadChip } from "../../src/protocol";
+import { strictOf } from "../../src/shared/strict";
+import { apply, Sent, tell } from "../../src/shared/changes";
+import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, PendingMessage, Push, Request, Screen, UploadChip } from "../../src/shared/protocol";
 import { roomFor } from "../../src/pictures";
 import { ForumReading, type Answer } from "../../src/forum";
-import { entryOf, PostIndex, threadOf, type Cursor } from "../../src/postIndex";
-import { Reading } from "../../src/reading";
-import type { History, KeptMessage, KeptReplies } from "../../src/store";
+import { entryOf, PostIndex, threadOf, type Cursor } from "../../src/shared/postIndex";
+import { Reading } from "../../src/shared/reading";
+import type { History, KeptMessage, KeptReplies } from "../../src/shared/store";
 import { ThreadReading, type ThreadAnswer } from "../../src/thread";
 
 const asked = new URLSearchParams(location.search);
@@ -367,15 +367,20 @@ function reading(of: number): Reading | ForumReading {
 const sent = new Sent();
 const listeners = new Set<(s: Screen) => void>();
 let told: Screen | null = null;
+/// Once the page has heard all that was pushed.
+let heard = Promise.resolve();
 /// As from the worker: later, and as a copy of what changed.
 function push() {
   const change = sent.change(screen);
   if (!change) return;
   const copy = structuredClone(change);
-  setTimeout(() => {
-    told = apply(told, copy);
-    tell(listeners, told);
-  }, 0);
+  heard = new Promise((done) =>
+    setTimeout(() => {
+      told = apply(told, copy);
+      tell(listeners, told);
+      done();
+    }, 0),
+  );
 }
 
 let held: (() => void)[] | null = null;
@@ -592,7 +597,8 @@ export class Client {
     if (request.op === "warningSeen") fake.warned.push(request.warning);
     const why = lost[request.op];
     if (why) return Promise.reject(new WorkerError(why));
-    return serve(request) as Promise<T>;
+    // As from the worker: an answer never comes before the screen it speaks of.
+    return serve(request).finally(() => heard) as Promise<T>;
   }
   open = <T,>(request: Request) => this.request<T>(request);
   onScreen(listener: (s: Screen) => void) {

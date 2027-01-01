@@ -7,15 +7,15 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { time } from "../dates";
+import { time } from "../shared/dates";
 import { TimerMark } from "../Disappearing";
 import { Row } from "../ErrorBoundary";
 import type { Folding } from "../folding";
-import { repliesSaid } from "../threads";
-import { plain } from "../markdown";
-import type { ChatMessage, ForumSpan, PendingMessage } from "../protocol";
-import { lacksAmong, nextBefore } from "../ranges";
-import type { Shown } from "../rich";
+import { repliesSaid } from "../shared/threads";
+import { plain } from "../shared/markdown";
+import type { ChatMessage, ForumSpan, PendingMessage } from "../shared/protocol";
+import { lacksAmong, nextBefore } from "../shared/ranges";
+import type { Shown } from "../shared/rich";
 import { FileCard } from "./Files";
 import { Asking, failureOf, NotSent, type RowActions } from "./MessageRow";
 import { Fetches, Foot } from "./Messages";

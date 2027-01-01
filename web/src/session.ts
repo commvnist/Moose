@@ -2,7 +2,7 @@
 // the profiles it reads.
 
 import { Client } from "./client";
-import { Profiles } from "./profiles";
+import { Profiles } from "./profileStore";
 
 export const client = new Client();
 export const profiles = new Profiles(client);

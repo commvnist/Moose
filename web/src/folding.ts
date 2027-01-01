@@ -3,11 +3,11 @@
 // out again, and those that show something of it. What comes out is what
 // `fold` makes of the whole list.
 
-import type { ChatMessage } from "./protocol";
-import { editsMessage, fold, names, numberOf, shownOf, type Shown } from "./rich";
+import type { ChatMessage } from "./shared/protocol";
+import { editsMessage, fold, names, numberOf, shownOf, type Shown } from "./shared/rich";
 import { keepSame, sameShown } from "./log/rows";
-import { byId, changes, patched, placeOf, type Patch } from "./sorted";
-import { countReplies, replyCounts, type Replies } from "./threads";
+import { byId, changes, patched, placeOf, type Patch } from "./shared/sorted";
+import { countReplies, replyCounts, type Replies } from "./shared/threads";
 
 /// The replies each message has, by its id.
 export type Counts = Pick<ReadonlyMap<number, Replies>, "get" | "has">;

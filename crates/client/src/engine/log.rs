@@ -1,0 +1,513 @@
+//! The community's log: what each entry and catching up bring about.
+
+use crate::*;
+
+impl Engine {
+    pub(crate) fn entries(&mut self, e: pb::Entries) {
+        self.set_fetching_entries(false);
+        let held = self.replay.log.len();
+        for entry in &e.entries {
+            let _ = self.take_entry(entry);
+            if self.history.wrong_community() {
+                return;
+            }
+        }
+        let behind = match (&self.replay.community, &e.head) {
+            (Some(c), Some(head)) => c.head_sequence < head.sequence,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        // Asked on only from further on: entries that don't bring the log on
+        // would come again just so.
+        if behind && self.replay.log.len() > held {
+            return self.fetch_entries();
+        }
+        // Fetched again once the groups have their names.
+        if behind && self.layout.pending().is_some() {
+            return;
+        }
+        if let Some(side) = self.take_pending_side()
+            && self.give_way(side)
+        {
+            return;
+        }
+        if self.give_back_from(e.head.as_ref()) {
+            return;
+        }
+        self.tell_restored();
+        self.caught_up();
+        self.load_if_answered();
+        self.fetched_for_catch_up();
+    }
+
+    /// Notes what this device sent, now stored as message `id`: sent again if
+    /// a failover drops it.
+    pub(crate) fn note_sent(&mut self, channel: Id, id: u64, text: &Queued) {
+        self.note_sent_at(channel, id, text, self.out.clock.now);
+    }
+
+    /// The same, taken by a server at `taken_at`.
+    pub(crate) fn note_sent_at(&mut self, channel: Id, id: u64, text: &Queued, taken_at: u64) {
+        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+        let since = self.stay_since().unwrap_or(0);
+        if self.messages.noted(channel, id, since) {
+            return;
+        }
+        if let Some(before) = self.messages.make_room_for_sent() {
+            self.sent_long_before(&before);
+        }
+        let mut text = text.clone();
+        if text.deletes.is_empty() {
+            // The hub's says so, or it was given back.
+            (text.edit, text.edited_in) = (None, 0);
+        }
+        self.messages.note_sent(SentText {
+            hub,
+            space,
+            since,
+            id,
+            channel,
+            text,
+            taken_at,
+            earlier: Vec::new(),
+            unread: false,
+        });
+    }
+
+    /// The log reaches the server's head: list this device if the log
+    /// doesn't yet, publish key packages, bring every channel in step, and
+    /// submit what is queued.
+    pub(crate) fn caught_up(&mut self) {
+        let me = self.identity();
+        let Some(c) = &self.replay.community else {
+            return;
+        };
+        let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
+        let is_member = c.is_member(&me);
+        let head = c.head_sequence;
+        let was = self.member();
+        self.set_member(is_member);
+        if self.member() && !was {
+            // An app that starts from before this joins anew, without what is
+            // written here from now on.
+            self.keep(Keep::State);
+        }
+        if !self.member() {
+            self.out.requests.clear_unanswered();
+            self.changes_mut().retain(|asked| asked.made.is_none());
+            return self.all_outside_ended();
+        }
+        self.session.set_removed(false);
+        self.groups.start_openings(head);
+        self.carry_lost_branch();
+        self.looks_for_given();
+        self.settling_starts();
+        // The join or founding is done; a later sign-in only signs in. A
+        // founding goes on to what the log lacks of its setup, judged on
+        // the whole log, so waits for a fetch under way.
+        let founding = matches!(
+            self.session.intent(),
+            Intent::Found { .. } | Intent::Start { .. }
+        );
+        if !(founding && self.fetching_entries()) {
+            let intent = self.session.replace_intent(Intent::SignIn);
+            let missing = self.setup_missing(&intent);
+            self.changes_mut()
+                .extend(missing.into_iter().map(Asked::from));
+        }
+        if self.signed_in() {
+            self.publish_report_key();
+        }
+        self.fetch_reports(false);
+        if self.signed_in() && self.messages.posts.take_wait_for_log() {
+            self.ask_posts();
+        }
+        self.names_caught_up(unnamed);
+        if self.signed_in() && self.presence.ask_who_is_online() {
+            self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
+            self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
+        }
+        let listed = self.log_lists_this_device();
+        if self.log_needs_document() && !self.out.requests.queued_identity_update() {
+            // Only devices the log lists can read channels, and a change
+            // another device made (a new or removed device) reaches this
+            // log from whichever of the identity's devices connects.
+            let document = self.keys.document.clone();
+            let asked = Asked::from(Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document),
+            }));
+            self.changes_mut().push_front(asked);
+        } else {
+            self.publish_once_listed();
+        }
+        self.settle_unanswered();
+        self.submit_next();
+        self.give_up_unreadable();
+        // An unlisted device is refused every channel until its entry lands.
+        if listed {
+            for id in self.text_channel_ids() {
+                self.sync_channel(id);
+            }
+            self.sync_calls();
+            self.attest_if_due();
+        } else {
+            self.calls_unlisted();
+        }
+    }
+
+    /// Applies one entry from the server: the next in sequence is replayed,
+    /// a repeat is ignored, and a gap is filled by fetching.
+    /// Returns the channels whose readers it changed.
+    pub(crate) fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
+        // Set aside until the groups' names come, then fetched again.
+        if self.layout.pending().is_some() {
+            return Vec::new();
+        }
+        let sequence = self.replay.log.len() as u64;
+        // Its signature is checked once, by the replay below, which drops
+        // a forged entry; a forged later sequence costs only a fetch.
+        let Some(decoded) = decode_entry(entry) else {
+            return Vec::new();
+        };
+        let next = decoded.sequence;
+        if next <= sequence && !self.log_differs() && self.other_log(entry) {
+            self.found_to_differ();
+        }
+        if self.log_differs() {
+            self.parted_goes_on(entry);
+        }
+        if next < sequence {
+            return Vec::new();
+        }
+        if next > sequence {
+            self.fetch_entries();
+            return Vec::new();
+        }
+        let opened = self.judge_opening(entry, &decoded);
+        let blind = self.members_in_no_channel(&decoded);
+        let passed_over = self.passed_over(&decoded);
+        let applied = match &mut self.replay.community {
+            None => match Community::found(entry) {
+                Ok((c, _)) if self.session.wrong_root(&c.root_hash) => {
+                    self.history.mark_wrong_community();
+                    self.out.tell(Event::AdmissionRefused {
+                        message: WRONG_COMMUNITY.into(),
+                    });
+                    return Vec::new();
+                }
+                found => found.map(|(c, _)| {
+                    self.replay.community = Some(c);
+                    LogEffect::AccessChanged
+                }),
+            },
+            Some(c) => c.apply(entry).map(|a| a.effect),
+        };
+        let effect = match applied {
+            Ok(effect) => effect,
+            // Not tied to its author (no valid key, or its signature
+            // fails): dropped, as a made-up entry stops no one.
+            Err(_) if moose_core::community::open_entry(entry).is_err() => return Vec::new(),
+            Err(e) => {
+                // One on top of another log, which is told of by itself.
+                if !self.log_differs() {
+                    self.refused_entry(e);
+                }
+                return Vec::new();
+            }
+        };
+        self.replay.log.push(entry.clone());
+        if matches!(decoded.change, Some(Change::Kick(_) | Change::Ban(_))) {
+            self.groups.rounds_forgotten(self.out.clock.now_ms);
+        }
+        let settled = self.openings_after(&decoded, &effect, opened);
+        self.telling_after(&blind);
+        self.statuses_after(&decoded);
+        if !decoded.identity_commitment.is_empty()
+            && let Ok(author) = PublicKey::from_bytes(&decoded.author)
+        {
+            self.bound_now(&author);
+        }
+        self.groups.all_moved_on(self.out.clock.now_ms);
+        self.learn_names_keys();
+        self.replay.log_moved = true;
+        self.offer_logged_document(&decoded);
+        if let LogEffect::IdentityRotated { old, new } = &effect {
+            self.renamed(*old, *new);
+        }
+        if let LogEffect::IdentityRotated { old, new } = &effect
+            && *old != self.identity()
+        {
+            self.out.tell(Event::MemberKeysChanged {
+                old: *old,
+                new: *new,
+            });
+        }
+        if let LogEffect::IdentityRotated { old, .. } = &effect
+            && *old == self.identity()
+            && let Some(Change::RotateIdentity(pb::RotateIdentity {
+                statement: Some(statement),
+                ..
+            })) = decoded.change.clone()
+        {
+            self.out.tell(Event::KeysChanged { statement });
+        }
+        if let LogEffect::MessageDeleted {
+            channel,
+            message_id,
+        } = &effect
+            && let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice())
+        {
+            let (channel, id) = (*channel, u64::from_be_bytes(id));
+            // A thread's root takes its replies with it.
+            let (elsewhere, deleted) = self.named_elsewhere(channel, id);
+            self.drop_edits(channel, |t| match t.edits() {
+                // By the number another hub gave, that may be another message.
+                Some((_, of)) if elsewhere.contains(&t.send_id) => Some(of) == deleted,
+                edits => {
+                    edits.is_some_and(|(of, _)| of == id) || t.thread.is_some_and(|t| t.id == id)
+                }
+            });
+            self.own_one_goes(channel, id);
+            // Nor does the hub of a failover get it again.
+            let there = self.log_stay();
+            self.messages.forget_sent_deleted(channel, &there, id);
+            self.deletion_landed(channel, id);
+            self.groups.message_deleted(channel, id);
+            self.out.tell(Event::MessageDeleted { channel, id });
+        }
+        if let Some(Change::LostBranch(carried)) = &decoded.change {
+            let c = self.replay.community.as_ref();
+            let left_out = |e: &Signed| c.is_some_and(|c| c.left_out(e));
+            let there = carried.entries.iter().filter(|e| !left_out(e));
+            let there: Vec<Signed> = there.cloned().collect();
+            self.lost_were_carried(&there, &passed_over);
+        }
+        if let (Some(change), Ok(by)) = (&decoded.change, PublicKey::from_bytes(&decoded.author)) {
+            self.settles_what_was_left(change, &by);
+        }
+        if let LogEffect::HubMoved(_) = &effect
+            && let Some(hub) = self.moved_away()
+        {
+            self.out.tell(Event::Moved {
+                domain: hub.domain.to_string(),
+                space: hub.space,
+            });
+        }
+        let c = self.replay.community.as_ref().expect("applied above");
+        let was_waiting = self.replay.tracker.waiting();
+        let mut changed = self.replay.tracker.observe(c, &effect, &|_| None);
+        if !self.replay.tracker.waiting() {
+            let change = self.layout.update(c, &self.replay.tracker, &changed);
+            if self.shared() {
+                if was_waiting && sequence > 0 {
+                    // Started part way: the groups found here are named
+                    // as the server named them, and what this entry
+                    // changed is the starting state, not a change.
+                    self.name_groups(sequence);
+                } else {
+                    self.groups_changed(&change, sequence);
+                    for name in &change.changed {
+                        changed.extend(self.slot_channels(*name));
+                    }
+                    changed.sort_unstable();
+                    changed.dedup();
+                }
+            }
+        }
+        self.out.tell(Event::CommunityChanged);
+        // What waited there goes on.
+        changed.extend(settled);
+        changed
+    }
+
+    /// After one entry: becoming a member starts everything; otherwise the
+    /// channels whose readers changed follow, and queued changes go on.
+    pub(crate) fn after_entry(&mut self, changed: Vec<Id>) {
+        let me = self.identity();
+        let member = self
+            .replay
+            .community
+            .as_ref()
+            .is_some_and(|c| c.is_member(&me));
+        if !self.member() && member {
+            return self.caught_up();
+        }
+        if self.member() && !member {
+            return self.no_longer_member();
+        }
+        self.give_up_unreadable();
+        for channel in changed {
+            self.sync_channel(channel);
+        }
+        let head = self.log_head();
+        for slot in self.groups.early_came(head) {
+            self.sync_slot(slot);
+        }
+        self.appended_for_catch_up();
+        self.tell_contested();
+        self.tell_restored();
+        // Who may be in a call may have changed.
+        self.sync_calls();
+        self.submit_next();
+        self.plan_names_key();
+        // Who moderates may have changed.
+        self.update_trust();
+    }
+
+    /// Whether the log is to be fetched before the text `send_id`, which the
+    /// server refused in `channel`, is given back: once for each.
+    pub(crate) fn asks_the_log(&mut self, channel: Id, send_id: &[u8]) -> bool {
+        let fetching = self.fetching_entries();
+        if !self.reads_texts(channel) {
+            return false;
+        }
+        let text = matches!(self.outbox.front(channel), Some(Outgoing::Text(_)));
+        let first = self.messages.note_refused(channel, send_id, text);
+        text && (first || fetching)
+    }
+
+    /// Whether something waits because the log doesn't list this device: the
+    /// person is told, once, after [`UNLISTED_MS`].
+    pub(crate) fn look_unlisted(&mut self) {
+        let first = self.outbox.oldest_text_at(|id| self.reads_texts(id));
+        match first.filter(|_| self.member() && !self.log_lists_this_device()) {
+            None => self.session.forget_unlisted(),
+            // Its own document may be on its way.
+            Some(first) => {
+                let at = first.saturating_add(UNLISTED_MS);
+                let soonest = self.out.clock.now_ms + NAMES_RETRY_MAX_MS;
+                self.session.unlisted_told_at(at.max(soonest));
+            }
+        }
+    }
+
+    /// Gives up what waits to be sent in a channel that was deleted, or closed
+    /// to this member: nothing would send it any more, or say so. One with the
+    /// server now is for its answer to settle. A device the log doesn't list
+    /// for now, as after another one changed the account's document, keeps
+    /// what waits: it goes once the log has this device again. Nor while the
+    /// log is still being fetched, which may open the channel again.
+    pub(crate) fn give_up_unreadable(&mut self) {
+        if self.fetching_entries() {
+            return;
+        }
+        let waiting: Vec<Id> = self.outbox.waiting_channels().collect();
+        for channel in waiting {
+            if self.reads_texts(channel) {
+                continue;
+            }
+            for text in self.outbox.take_unsent(&self.out, channel) {
+                self.give_up_text(channel, &text, UNREADABLE);
+            }
+        }
+        self.look_unlisted();
+    }
+
+    pub(crate) fn no_longer_member(&mut self) {
+        // Kicked, banned or left: nothing more is sent here.
+        self.set_member(false);
+        self.session.set_removed(true);
+        self.restores_no_more();
+        self.out.requests.clear_changes();
+        self.out.requests.clear_unanswered();
+        self.all_outside_ended();
+        let written = self.outbox.take_all_written();
+        for (id, text) in written {
+            self.unsent(id, &text, REMOVED);
+        }
+        self.tell_restored();
+        self.fail(None, REMOVED);
+    }
+
+    fn refused_entry(&mut self, e: EntryError) {
+        self.fail(
+            None,
+            format!("The server sent a change that doesn't follow the community's rules ({e})."),
+        );
+    }
+
+    // -- Group names ------------------------------------------------------------
+
+    /// Takes in what one entry changed in the groups
+    /// ([`Groups::assignment_changed`](crate::groups::Groups::assignment_changed)).
+    fn groups_changed(&mut self, change: &AssignmentChange, sequence: u64) {
+        let (groups, around, out) = self.groups_parts();
+        for channel in groups.assignment_changed(&around, out, change, sequence) {
+            self.messages.unready(channel);
+        }
+    }
+
+    /// The tracker started working out readers at the entry at `sequence`,
+    /// part way through the log, so the groups it worked out there carry
+    /// names of its own: they are renamed by the names saved at that entry,
+    /// else by the server's.
+    fn name_groups(&mut self, sequence: u64) {
+        self.layout.start(sequence);
+        self.ask_names();
+    }
+
+    pub(crate) fn group_names_pending(&self) -> bool {
+        self.layout.pending().is_some()
+    }
+
+    /// Returns whether the person is to be told ([`Layout::refused`]).
+    #[must_use = "the person may have to be told"]
+    pub(crate) fn group_names_refused(&mut self) -> bool {
+        self.layout.refused(self.out.clock.now_ms)
+    }
+
+    pub(crate) fn ask_names(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        if let Some(at) = self.layout.pending() {
+            self.request(Pending::Groups, Request::GetGroups(pb::GetGroups { at }));
+        }
+    }
+
+    /// The server's names for the groups standing where the tracker
+    /// started: taken only if they name exactly this device's own groups.
+    pub(crate) fn named(&mut self, groups: pb::Groups) {
+        match self.layout.accept(groups) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => return self.fail(
+                None,
+                "This server named the channels' encryption groups wrongly, so nothing more is read here. Reconnect later, or ask the server's owner.",
+            ),
+        }
+        // Entries after the one named were set aside; they come again.
+        self.fetch_entries();
+        for channel in self.text_channel_ids() {
+            self.sync_channel(channel);
+        }
+    }
+
+    /// The server shares groups by readers (or stopped): every group held
+    /// was formed under the other mode. Each is left, its keys kept for the
+    /// groups of the new mode, and the log is replayed to assign them.
+    pub(crate) fn switch_mode(&mut self, shared: bool) -> Result<(), ClientError> {
+        let mode = if shared {
+            GroupMode::Shared
+        } else {
+            GroupMode::PerChannel
+        };
+        self.groups.leave_all(&self.device, &mut self.out)?;
+        self.messages.unready_all();
+        let log = std::mem::take(&mut self.replay.log);
+        let events = self.out.events_waiting();
+        self.replay.community = None;
+        self.names.reset_names_keys_named();
+        self.replay.tracker = ReaderTracker::with_history();
+        self.layout.reset(mode);
+        self.groups.replay_openings();
+        for entry in &log {
+            let _ = self.take_entry(entry);
+        }
+        let me = self.identity();
+        self.groups
+            .replayed_openings(self.replay.community.as_ref(), &me);
+        self.out.forget_events_after(events);
+        Ok(())
+    }
+}

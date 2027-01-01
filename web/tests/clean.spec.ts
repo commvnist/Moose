@@ -1,10 +1,10 @@
 // Names, links and file names chosen by others, as they are shown.
 
 import { test, expect } from "@playwright/test";
-import { cleaned, fileName, looks, personName, webLink } from "../src/clean";
-import { parse } from "../src/markdown";
-import { shownName } from "../src/names";
-import type { View } from "../src/protocol";
+import { cleaned, fileName, looks, personName, webLink } from "../src/shared/clean";
+import { parse } from "../src/shared/markdown";
+import { shownName } from "../src/shared/names";
+import type { View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();

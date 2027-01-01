@@ -4,8 +4,8 @@
 
 import "livekit-client/e2ee-worker";
 import { decryptAlways } from "./callFrames";
-import { Openings } from "./callOpens";
-import { evenMessage, evenTransformer, hush } from "./callSound";
+import { Openings } from "./shared/callOpens";
+import { evenMessage, evenTransformer, hush } from "./shared/callSound";
 
 type Transformer = { options: unknown; readable: ReadableStream; writable: WritableStream };
 

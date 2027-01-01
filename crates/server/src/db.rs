@@ -11,6 +11,9 @@ use sqlx::{Connection as _, Executor as _};
 
 use crate::error::ServerError;
 
+/// A day this version was made after, in SQL: a clock that says less is wrong.
+pub(crate) const MADE_ON: &str = "TIMESTAMPTZ '2026-12-27 00:00:00+00'";
+
 /// What the database is to do about a server gone without a word, as
 /// [`line`] does about the database: end its connections, and with them the
 /// locks they hold, after a minute and not after two hours.
@@ -584,7 +587,7 @@ pub const DOMAIN: &str = "domain";
 /// was kept keeps the one it runs under now.
 pub async fn keep_domain(
     pool: &PgPool,
-    domain: &moose_core::address::Host,
+    domain: &moose_identity::address::Host,
 ) -> Result<(), ServerError> {
     if let Some(stored) = setting(pool, DOMAIN).await? {
         let stored = String::from_utf8_lossy(&stored);

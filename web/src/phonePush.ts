@@ -5,9 +5,10 @@
 // page doesn't run. So it is told what the
 // places are called that a push can name.
 
-import { mayOpen } from "./disk";
+import { pushBridge } from "./platform/androidBridges";
+import { mayOpen } from "./shared/disk";
 
-interface MoosePush {
+export interface MoosePush {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
 }
@@ -54,7 +55,7 @@ interface NamedPlace {
   until?: number | null;
 }
 
-const bridge = (globalThis as { moosePush?: MoosePush }).moosePush;
+const bridge = pushBridge();
 
 const asked = new Map<string, (answer: Record<string, unknown>) => void>();
 
@@ -71,6 +72,19 @@ function heard({ data }: { data: string }) {
 }
 
 const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+
+export interface PhonePush {
+  state(): Promise<PhoneState>;
+  allow(): Promise<PhoneState>;
+  battery(): Promise<PhoneState>;
+  register(vapid: string, choosing: boolean, way: PushWay): Promise<PhoneSubscription>;
+  taken(endpoint: string): Promise<void>;
+  names(): Promise<unknown>;
+  show(n: { place: string; conversation: boolean; title: string; body: string }): void;
+  close(place: string): void;
+  off(): Promise<unknown>;
+  settings(): void;
+}
 
 /// How long an answer may take: as system.ts, and where the person is
 /// asked something first. One can be lost, as when Android makes the app's
@@ -121,7 +135,7 @@ async function namedPlaces(): Promise<NamedPlace[]> {
   });
 }
 
-function over(to: MoosePush) {
+function over(to: MoosePush): PhonePush {
   let last: Promise<unknown> = Promise.resolve();
   let waits = false;
   /// Gives the app the places as they are now, one time after the other.
@@ -165,4 +179,4 @@ function over(to: MoosePush) {
 
 /// Null on the website, in the desktop app, and in an Android app whose
 /// WebView is too old for it.
-export const phonePush = bridge ? over(bridge) : null;
+export const phonePush: PhonePush | null = bridge ? over(bridge) : null;

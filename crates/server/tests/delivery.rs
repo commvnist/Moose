@@ -947,14 +947,14 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     // Connections that never take their reply are closed, and give back
     // their share.
     let given_back = async {
-        while server.app.large_replies.available_permits() < 16 {
+        while server.app.replies.free_large_replies() < 16 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(60), given_back)
         .await
         .expect("connections that read nothing are closed");
-    assert!(server.app.large_by_member.lock().unwrap().is_empty());
+    assert!(server.app.replies.no_member_awaits_a_large_reply());
     drop(stalled);
 }
 
@@ -963,13 +963,7 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
     let (server, owner, mut owner_client) = founded().await;
     let (channel, ..) = channel_with_group(&owner, &mut owner_client).await;
     // Every slot is taken.
-    let _all = server
-        .app
-        .large_replies
-        .clone()
-        .acquire_many_owned(16)
-        .await
-        .unwrap();
+    let _all = server.app.replies.hold_large_replies(16).await;
     let stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
     let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome {
@@ -3648,13 +3642,7 @@ async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait()
     let (bob, mut first) = joined(&server, &owner, &mut owner_client, b"bob").await;
     let (mut second, _) = Client::login(&server, &bob).await;
     // Every large reply in use.
-    let held = server
-        .app
-        .large_replies
-        .clone()
-        .acquire_many_owned(16)
-        .await
-        .unwrap();
+    let held = server.app.replies.hold_large_replies(16).await;
     let ask = |open| {
         Request::GetWelcome(pb::GetWelcome {
             channel,
@@ -6162,11 +6150,18 @@ async fn lists_devices(who: &Person, client: &mut Client, version: u64, more: us
 async fn changes_that_follow_somebody_elses_entries_are_bounded_as_well() {
     let mut room = Room::of(2).await;
     let (channel, mut epoch) = (room.channel, 1);
-    let [(_, bob), (carol, carols)] = &mut room.others[..] else {
+    let [(bobs, bob), (carol, carols)] = &mut room.others[..] else {
         panic!("two others");
     };
     let started = std::time::Instant::now();
     let refused = loop {
+        // A connection has its own allowance of requests, which this many in no
+        // time use up before the changes are bounded. Both sign in anew on the
+        // way: waiting would let more changes through.
+        if epoch % 16 == 0 {
+            *bob = Client::login(&room.server, bobs).await.0;
+            *carols = Client::login(&room.server, carol).await.0;
+        }
         lists_devices(carol, carols, epoch + 1, (epoch % 2) as usize).await;
         match unreadable_change(bob, channel, epoch).await {
             Ok(()) => epoch += 1,

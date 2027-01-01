@@ -7,7 +7,7 @@ import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { KeptUnsent, Saved } from "../src/store";
+import type { KeptUnsent, Saved } from "../src/shared/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
@@ -24,8 +24,8 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={whoseRow(m)} className={here", "m.name"],
-  ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
+  ["/conversation/MemberList.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={whoseRow(m)} className={here", "m.name"],
+  ["/conversation/ChannelList.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
 test.beforeAll(async () => {
@@ -463,6 +463,9 @@ async function look(page: Page, name: string) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} at ${width}`).toBe(true);
   }
   await page.setViewportSize({ width: 1280, height: 720 });
+  // The list puts what is read back in its place before the next frame is painted. Until then,
+  // which a busy machine makes long, its rows lie where the new size alone puts them.
+  await settled(page);
 }
 
 const TAKES = { member: { id: "cc", name: "Cara" }, roles: [], place: null, permissions: 0, until: 0 };
@@ -2556,8 +2559,8 @@ test("one of 5,000 members is found by a search to give them a channel's permiss
   await expect(menu).toHaveValue(`m${last.id}`);
 });
 
-test("3,000 banned people: the ends, their places, a search and the focus", async ({ page }) => {
-  test.slow();
+/// The community's settings, open at 3,000 banned people.
+async function openBans(page: Page) {
   await open(page, "n=30&members=6");
   await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
@@ -2567,6 +2570,11 @@ test("3,000 banned people: the ends, their places, a search and the focus", asyn
   });
   await page.getByRole("button", { name: "Community settings" }).click();
   await page.getByRole("dialog").getByText("Bans", { exact: true }).click();
+}
+
+test("3,000 banned people: the ends, their places, a search and the focus", async ({ page }) => {
+  test.slow();
+  await openBans(page);
   const list = page.locator(".long-list");
   const row = (n: number) => list.getByRole("listitem").filter({ hasText: new RegExp(`Banned ${n}\\b`) });
   await expect(row(0)).toHaveAttribute("aria-setsize", "3000");
@@ -2614,6 +2622,43 @@ test("3,000 banned people: the ends, their places, a search and the focus", asyn
   });
   await expect(row(0)).toHaveCount(0);
   await expect(last).toBeFocused();
+});
+
+test("banned people walked by keyboard: the focus goes on to the next row, also after scrolling away and faster than the list is told what is near", async ({ page }) => {
+  // What the list is told of what is near the screen can be held back, as on a busy machine.
+  await page.addInitScript(() => {
+    const Watcher = IntersectionObserver;
+    window.IntersectionObserver = class extends Watcher {
+      constructor(tell: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((seen, watcher) => (window as unknown as { untold?: boolean }).untold || tell(seen, watcher), options);
+      }
+    };
+  });
+  await openBans(page);
+  const list = page.locator(".long-list");
+  const runs = list.locator(":scope > .run");
+  const far = /\bfar\b/;
+  // The focus on the first button of a run in the middle, and the list scrolled a long way off. Runs are left one
+  // after another in the order they went out of sight: once a later one is, those beside the focus had their turn.
+  await runs.nth(100).scrollIntoViewIfNeeded();
+  await expect(runs.nth(99)).not.toHaveClass(far);
+  await runs.nth(100).getByRole("button").first().focus();
+  await runs.nth(120).scrollIntoViewIfNeeded();
+  await expect(runs.nth(120)).not.toHaveClass(far);
+  await list.evaluate((el) => (el.closest(".surface-section")!.scrollTop = 0));
+  await expect(runs.nth(120)).toHaveClass(far);
+  await page.keyboard.press("Shift+Tab");
+  await expect(runs.nth(99).getByRole("button").last()).toBeFocused();
+  // From below, through several runs, while the list hears nothing more.
+  await expect(list.getByRole("button", { name: "Unban Banned 2999" })).toBeAttached();
+  await page.evaluate(() => ((window as unknown as { untold?: boolean }).untold = true));
+  await list.getByRole("button", { name: "Unban Banned 2999" }).focus();
+  await page.keyboard.press("Shift+Tab");
+  for (let n = 2998; n > 2960; n--) {
+    await page.keyboard.press("Shift+Tab");
+    await expect(list.getByRole("button", { name: `Unban Banned ${n}` })).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+  }
 });
 
 test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {
@@ -3346,7 +3391,7 @@ test("files chosen and not sent are asked for again once the page ended", async 
 test("drafts are kept sealed, open again after a first lock, and go with the account", async ({ page }) => {
   await page.goto(origin);
   const seen = await page.evaluate(async () => {
-    const { Store } = (await import("/src/store.ts" as string)) as typeof import("../src/store");
+    const { Store } = (await import("/src/shared/store.ts" as string)) as typeof import("../src/shared/store");
     const raw = () =>
       new Promise<Record<string, unknown>>((done, fail) => {
         const r = indexedDB.open("moose", 1);

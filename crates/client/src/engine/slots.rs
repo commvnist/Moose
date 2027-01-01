@@ -1,0 +1,201 @@
+//! Which group each channel is in, who reads it, and keeping it in step.
+
+use crate::groups::steps::NextCommits;
+use crate::*;
+
+impl Engine {
+    /// Syncs the text channels' `group` an event names, or the group of
+    /// `channel` where it names none (per-channel mode).
+    pub(super) fn sync_group(&mut self, group: Id, channel: Id) {
+        if let Some(slot) = self.named_slot(group, channel) {
+            self.sync_slot(slot);
+        }
+    }
+
+    /// The slot of the group an event names, as [`Engine::sync_group`].
+    pub(super) fn named_slot(&self, group: Id, channel: Id) -> Option<Id> {
+        if self.shared() && group != 0 {
+            Some(group)
+        } else {
+            self.slot_of(channel)
+        }
+    }
+
+    /// What follows from the log alone, as it stands now.
+    pub(super) fn seen(&self) -> Seen<'_> {
+        Seen {
+            layout: &self.layout,
+            replay: &self.replay,
+            me: self.keys.identity.public(),
+            device: self.device.device_key(),
+            now: self.out.clock.now,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
+        self.seen().readers_at(channel, sequence)
+    }
+
+    pub(crate) fn current_readers(&self, channel: Id) -> Option<Readers> {
+        self.seen().current_readers(channel)
+    }
+
+    pub(crate) fn readers_with_me(&self, channel: Id) -> Option<Readers> {
+        self.seen().readers_with_me(channel)
+    }
+
+    pub(crate) fn can_read(&self, channel: Id) -> bool {
+        self.seen().can_read(channel)
+    }
+
+    pub(crate) fn may_send(&self, channel: Id) -> bool {
+        self.seen().may_send(channel)
+    }
+
+    pub(crate) fn reads_texts(&self, channel: Id) -> bool {
+        self.seen().reads_texts(channel)
+    }
+
+    /// Those channels alone: opening every sealed name takes a while, which
+    /// whatever only asks where this identity reads needn't wait for.
+    pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
+        self.seen().text_channel_ids()
+    }
+
+    pub(crate) fn reads_history(&self, channel: Id) -> bool {
+        self.seen().reads_history(channel)
+    }
+
+    pub(crate) fn slot_of(&self, channel: Id) -> Option<Id> {
+        self.seen().slot_of(channel)
+    }
+
+    pub(crate) fn slot_channels(&self, slot: Id) -> Vec<Id> {
+        self.seen().slot_channels(slot)
+    }
+
+    pub(crate) fn lead(&self, slot: Id) -> Id {
+        self.seen().lead(slot)
+    }
+
+    pub(crate) fn slot_readers_at(&self, slot: Id, sequence: u64) -> Option<Readers> {
+        self.seen().slot_readers_at(slot, sequence)
+    }
+
+    pub(crate) fn slot_newest(&self, slot: Id) -> u64 {
+        self.seen().slot_newest(slot)
+    }
+
+    /// [`Around::may_commit`](crate::groups::Around::may_commit).
+    pub(crate) fn may_commit(&self, slot: Id) -> bool {
+        self.groups_around().may_commit(slot)
+    }
+
+    /// The `group` a request about the slot names: 0 (the channel's own)
+    /// in per-channel mode.
+    pub(super) fn request_group(&self, slot: Id) -> u64 {
+        if self.shared() { slot } else { 0 }
+    }
+
+    /// Brings the group carrying `channel` in step with the server and the
+    /// log, then sends what is queued.
+    pub(crate) fn sync_channel(&mut self, channel: Id) {
+        if let Some(slot) = self.slot_of(channel) {
+            self.sync_slot(slot);
+        }
+    }
+
+    /// Brings the group in `slot` in step with the server and the log,
+    /// then sends what is queued. One step runs at a time per slot.
+    pub(crate) fn sync_slot(&mut self, slot: Id) {
+        if !self.member() || !self.signed_in() || self.giving_back() || self.log_differs() {
+            return;
+        }
+        // Voice channels carry no messages; their call keys come later.
+        let text = |channel: &Id| {
+            self.replay
+                .community
+                .as_ref()
+                .and_then(|c| c.channels.get(channel))
+                .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
+        };
+        let channels = self.slot_channels(slot);
+        if !channels.iter().any(text) {
+            return;
+        }
+        let seen = self.seen();
+        if !channels.iter().any(|&c| seen.can_read(c)) {
+            // Its group is kept: a later entry may give the view back
+            // before any member's commit removes this device.
+            self.outside_ended(slot);
+            self.tell_unlisted(&channels);
+            return;
+        }
+        let now = self.out.clock.now_ms;
+        if !self.groups.begins_step(slot, now) {
+            return;
+        }
+        self.get_next_commits(slot);
+    }
+
+    /// Fetches the commits this device goes on by. In no group it looks for a
+    /// welcome, from where it came to be out.
+    pub(super) fn get_next_commits(&mut self, slot: Id) {
+        match self.groups.next_commits(slot) {
+            NextCommits::From { epoch, limit } => self.get_commits(slot, epoch, limit, false),
+            NextCommits::Look => self.look_through(slot, false),
+        }
+    }
+
+    pub(crate) fn get_commits(&mut self, slot: Id, from_epoch: u64, limit: u32, searching: bool) {
+        let (channel, group) = (self.lead(slot), self.request_group(slot));
+        self.request(
+            Pending::Commits { slot, searching },
+            Request::GetCommits(pb::GetCommits {
+                group,
+                channel,
+                from_epoch,
+                limit,
+            }),
+        );
+    }
+
+    /// The server refused the slot's send or commit as behind its group or
+    /// the log: brings both in step and tries again, ever later while that
+    /// brings nothing new.
+    pub(crate) fn refused_as_behind(&mut self, slot: Id) {
+        self.groups.refused_as_behind(slot, self.out.clock.now_ms);
+        self.sync_slot(slot);
+    }
+
+    /// The step ended: runs another sync if one was asked for meanwhile.
+    pub(crate) fn idle(&mut self, slot: Id) {
+        if self.groups.step_done(slot) {
+            self.sync_slot(slot);
+        }
+    }
+
+    /// What waits for the slot is offered again in a moment: the server is
+    /// still being given the conversation. Where that goes on, the person is
+    /// told what it waits for.
+    pub(crate) fn offer_later(&mut self, slot: Id) {
+        let (groups, around, out) = self.groups_parts();
+        groups.offer_later(&around, out, slot);
+        self.idle(slot);
+    }
+
+    /// Marks each channel of the slot not ready: its group is gone.
+    pub(crate) fn unready(&mut self, slot: Id) {
+        for channel in self.slot_channels(slot) {
+            self.messages.unready(channel);
+        }
+    }
+
+    pub(crate) fn log_head(&self) -> u64 {
+        self.replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence)
+    }
+}

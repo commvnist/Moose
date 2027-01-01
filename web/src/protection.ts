@@ -3,7 +3,7 @@
 // never says the first while anything is left or unknown.
 
 import type { NoticeItem } from "./notices";
-import type { KeyStoreState, Screen, SignedIn, SystemState } from "./protocol";
+import type { KeyStoreState, Screen, SignedIn, SystemState } from "./shared/protocol";
 
 export type Fix = "save" | "check" | "link" | "devices" | "device" | "lists";
 

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::Outgoing;
@@ -176,8 +176,8 @@ mod tests {
 
     #[tokio::test]
     async fn events_while_a_connection_waits_are_kept_in_order_up_to_a_bound() {
-        let me = moose_core::keys::SigningKey::generate().public();
-        let other = moose_core::keys::SigningKey::generate().public();
+        let me = moose_crypto::keys::SigningKey::generate().public();
+        let other = moose_crypto::keys::SigningKey::generate().public();
         let (tx, rx) = broadcast::channel(4);
         let waiting = Waiting::default();
         let mut hearing = Hearing::new((rx, waiting.clone()), me, me);
@@ -208,7 +208,7 @@ mod tests {
     /// A server that runs out of memory loses every connection at once.
     #[tokio::test]
     async fn what_waits_for_all_connections_is_bounded_and_each_event_counts_once() {
-        let me = moose_core::keys::SigningKey::generate().public();
+        let me = moose_crypto::keys::SigningKey::generate().public();
         let (tx, _) = broadcast::channel(4);
         let waiting = Waiting::default();
         let new = || Hearing::new((tx.subscribe(), waiting.clone()), me, me);

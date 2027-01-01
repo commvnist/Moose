@@ -2,14 +2,16 @@
 
 import { useEffect, useState } from "react";
 import type { Client } from "./client";
-import { finger, NoFinger } from "./finger";
-import { phonePasskey } from "./phonePasskey";
-import type { LockState } from "./protocol";
-import { Setting } from "./Manage";
+import { NoFinger } from "./fingerError";
+import { platform } from "./platform";
+import type { LockState } from "./shared/protocol";
+import { Setting } from "./ui/Setting";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
-const updates = (globalThis as { mooseUpdates?: { open(): void } }).mooseUpdates;
+const updates = platform.updates;
+const phonePasskey = platform.passkey;
+const finger = platform.finger;
 
 /// Opens the app's own window about its updates, which alone can change
 /// anything about them. Null outside the Android app.

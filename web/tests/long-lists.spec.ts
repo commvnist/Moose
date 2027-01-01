@@ -3,7 +3,7 @@
 
 import { expect, test } from "@playwright/test";
 import { Grouped, Named, type Listed } from "../src/memberGroups";
-import type { Member, Role } from "../src/protocol";
+import type { Member, Role } from "../src/shared/protocol";
 import { LONGEST, newStood, put, putIn, runAt, runsOf, type RunOf } from "../src/ui/runs";
 import { nameOf } from "../src/unnamed";
 import { chance } from "./nasty";

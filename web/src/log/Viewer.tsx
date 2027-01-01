@@ -3,11 +3,11 @@
 // copied from here.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { time } from "../dates";
-import { fileName } from "../clean";
-import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, DownloadIcon } from "../icons";
-import { shownInline, type ChatMessage, type FileInfo } from "../protocol";
-import type { Shown } from "../rich";
+import { time } from "../shared/dates";
+import { fileName } from "../shared/clean";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, DownloadIcon } from "../icons/index";
+import { shownInline, type ChatMessage, type FileInfo } from "../shared/protocol";
+import type { Shown } from "../shared/rich";
 import { client } from "../session";
 import { useBack } from "../ui/back";
 import { say } from "../ui/Notice";

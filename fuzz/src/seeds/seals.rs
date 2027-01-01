@@ -47,7 +47,7 @@ pub fn sealed() -> Seeds {
         identity_document: None,
         binding: Some(unsigned(&binding(0, 1))),
     };
-    let sizes = [1000, moose_core::attachment::padme(1000)].map(u64::to_le_bytes);
+    let sizes = [1000, moose_e2ee::attachment::padme(1000)].map(u64::to_le_bytes);
     let lock = [&8u32.to_le_bytes()[..], &[1, 0, 0, 0, 1, 0, 0, 0], &[7; 16]].concat();
     let all = |fields: &[u8]| {
         let records = fields.iter().map(|f| (NAME + f * KINDS, name("one")));

@@ -8,10 +8,13 @@ license.workspace = true
 publish = false
 
 [features]
-spoiling = ["moose-core/spoiling"]
+spoiling = ["moose-crypto/spoiling", "moose-log/spoiling", "moose-mls-wire/spoiling"]
 
 [dependencies]
-moose-core.workspace = true
+moose-crypto.workspace = true
+moose-identity.workspace = true
+moose-log.workspace = true
+moose-mls-wire.workspace = true
 moose-proto.workspace = true
 chacha20poly1305.workspace = true
 hkdf.workspace = true
@@ -22,8 +25,15 @@ rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom.workspace = true
+openmls = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
-moose-core = { workspace = true, features = ["spoiling"] }
+moose-crypto = { workspace = true, features = ["spoiling"] }
+moose-log = { workspace = true, features = ["spoiling", "test-fixtures"] }
+moose-mls-wire = { workspace = true, features = ["spoiling"] }

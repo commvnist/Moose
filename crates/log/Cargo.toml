@@ -1,0 +1,27 @@
+[package]
+name = "moose-log"
+description = "Moose signed community log, replay, permissions and public limits and checks"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+spoiling = ["moose-crypto/spoiling"]
+test-fixtures = []
+
+[dependencies]
+serde.workspace = true
+moose-proto.workspace = true
+moose-crypto.workspace = true
+moose-identity.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+hkdf.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+chacha20poly1305.workspace = true

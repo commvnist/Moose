@@ -255,15 +255,17 @@ test("the question whether the copy is to go is in view and has the focus on a s
   await page.setViewportSize({ width: 1200, height: 600 });
   await page.addInitScript(() => localStorage.setItem("moose.hadAccount", "1"));
   await inDesktopApp(page, () => ({ mend: async () => ({ mended: 0 }) }));
+  // In another year, whenever this runs, so that it is said with its year.
+  const year = new Date().getFullYear() + 1;
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
       body: `onmessage = ({ data: { id, request } }) =>
-        postMessage({ id, reply: { ok: true, value: request.op === "init" ? { account: false, fresh: true, copy: { at: "/home/ada/Mended", until: Date.UTC(2027, 0, 26, 12) } } : null } });`,
+        postMessage({ id, reply: { ok: true, value: request.op === "init" ? { account: false, fresh: true, copy: { at: "/home/ada/Mended", until: Date.UTC(${year}, 0, 26, 12) } } : null } });`,
     }),
   );
   await page.goto("/");
-  await expect(page.getByText("Moose can't open that copy, but somebody with the skill may. It is deleted after Jan 26, 2027, and sooner if you sign out here or your account's keys are changed.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Moose can't open that copy, but somebody with the skill may. It is deleted after Jan 26, " + year + ", and sooner if you sign out here or your account's keys are changed.", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Delete that copy" }).click();
   await expect(page.getByText("Delete the copy?", { exact: false })).toBeFocused();
   await expect(page.getByText("Delete the copy?", { exact: false })).toBeInViewport({ ratio: 1 });

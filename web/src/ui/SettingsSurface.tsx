@@ -17,7 +17,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Part } from "../ErrorBoundary";
-import { ChevronRightIcon } from "../icons";
+import { ChevronRightIcon } from "../icons/index";
 import { ask } from "./ask";
 import { useBack } from "./back";
 import { Dialog } from "./Dialog";

@@ -1,7 +1,7 @@
 // The mark of someone's state: a shape of its own for each, so that the
 // colour says nothing alone.
 
-import type { Choice } from "../status";
+import type { Choice } from "../shared/status";
 
 const SHAPES: Record<Choice, React.ReactNode> = {
   online: <circle cx="5" cy="5" r="5" />,

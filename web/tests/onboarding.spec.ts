@@ -12,7 +12,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type ConsoleMessage, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalRequest, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
-import { P } from "../src/permissions";
+import { P } from "../src/shared/permissions";
 import { watchConsole } from "./console";
 import { CALLS, CHROMIUM, deleteStorage, FIREFOX, MOBILE, passkeys, SAFARI, sendOn, WEBKIT } from "./engine";
 import { inDesktopApp } from "./desktopApp";

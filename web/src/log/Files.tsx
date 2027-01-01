@@ -2,11 +2,11 @@
 // start: nothing that happens to a file changes the height of its row.
 
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
-import { DownloadIcon, FileIcon, PlayIcon } from "../icons";
-import { fileName } from "../clean";
+import { DownloadIcon, FileIcon, PlayIcon } from "../icons/index";
+import { fileName } from "../shared/clean";
 import { NotPainted, useRoomToPaint, type Painted } from "../paint";
 import { UNKNOWN } from "../pictures";
-import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../protocol";
+import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../shared/protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
 
 /// How long a picture stays near the screen before it is fetched: one that

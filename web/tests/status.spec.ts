@@ -4,9 +4,9 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import type { ConversationTab, Member, Screen, View } from "../src/protocol";
+import type { ConversationTab, Member, Screen, View } from "../src/shared/protocol";
 import { isIdle, type Use } from "../src/activity";
-import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/status";
+import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/shared/status";
 import { Statuses, type Place } from "../src/statuses";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
@@ -413,6 +413,25 @@ async function shot(page: Page, name: string) {
     await page.screenshot({ path: `${shots}/${name}${colorScheme === "dark" ? "-dark" : ""}.png` });
   }
 }
+
+test("an Android user agent with a fine pointer and hover is not a phone for idleness", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, "userAgent", {
+      get: () => "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36",
+    });
+    const real = window.matchMedia.bind(window);
+    window.matchMedia = ((query: string) => {
+      if (query !== "(pointer: coarse) and (hover: none)") return real(query);
+      return { media: query, matches: false, onchange: null, addListener() {}, removeListener() {},
+        addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false } as MediaQueryList;
+    }) as typeof window.matchMedia;
+  });
+  await open(page, screen());
+  await expect(page.locator(".app")).toBeVisible();
+  await page.clock.runFor(11 * 60_000);
+  await expect.poll(() => asked(page, "idle")).toEqual({ op: "idle", idle: true });
+});
 
 test("a member shows their state and message, on the list and on their card", async ({ page }) => {
   await open(page, screen());

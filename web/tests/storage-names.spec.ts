@@ -4,14 +4,14 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
-import * as storageNames from "../src/storageNames";
+import * as storageNames from "../src/shared/storageNames";
 
 const NAMES: Record<string, string> = { ...storageNames };
 const SRC = path.resolve(import.meta.dirname, "../src");
 /// These take the name from whoever calls them, by `localSettings`.
 const ITS_OWN = "localSettings.ts";
 /// Goes through all there are, to clear them.
-const CLEARS = "leaving.ts";
+const CLEARS = "shared/leaving.ts";
 
 /// What is wrong in `files`, by their names, and which file uses which name.
 function look(files: Record<string, string>) {
@@ -19,7 +19,7 @@ function look(files: Record<string, string>) {
   const users = new Map<string, Set<string>>();
   for (const [file, text] of Object.entries(files)) {
     const code = text.replace(/^\s*\/\/.*$/gm, "");
-    const imported = [...code.matchAll(/import \{([^}]*)\} from "(?:\.\.?\/)+storageNames"/g)].flatMap(([, names]) => names.split(",").map((name) => name.trim()).filter(Boolean));
+    const imported = [...code.matchAll(/import \{([^}]*)\} from "(?:\.\.?\/)+(?:shared\/)?storageNames"/g)].flatMap(([, names]) => names.split(",").map((name) => name.trim()).filter(Boolean));
     for (const name of imported) users.set(name, (users.get(name) ?? new Set()).add(file));
     const uses = [
       ...code.matchAll(/\b(?:local|session)Storage\b(?!\.clear\(\))(?:\s*\.\s*(?:get|set|remove)Item\(\s*([^,)]*))?/g),
@@ -40,7 +40,7 @@ function look(files: Record<string, string>) {
 const all = () =>
   Object.fromEntries(
     readdirSync(SRC, { recursive: true, encoding: "utf8" })
-      .filter((file) => /\.tsx?$/.test(file) && !file.startsWith("wasm") && file !== "storageNames.ts")
+      .filter((file) => /\.tsx?$/.test(file) && !file.startsWith("wasm") && file !== "shared/storageNames.ts")
       .map((file) => [file.replaceAll("\\", "/"), readFileSync(path.join(SRC, file), "utf8")]),
   );
 

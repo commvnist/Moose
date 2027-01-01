@@ -58,7 +58,7 @@ import java.util.function.Consumer;
  * The window's own page says as `mooseMoving` when it starts to make the
  * account ("making"), and when that failed ("failed") or no answer came to it
  * ("unsure"), to this try or to one before. It says one of the last two as it
- * opens, too: that server's page keeps such tries (web/src/moveTries.ts), and
+ * opens, too: that server's page keeps such tries (web/src/shared/moveTries.ts), and
  * says there how to sign in. This app keeps the server, to say so itself where
  * the window is gone, whatever ended it. And it says as "used" that the person
  * does something there, which the account's page hears too, as its lock counts

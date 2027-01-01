@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, type ReactNode, type Ref } from "react";
 import { flushSync } from "react-dom";
-import type { Places } from "../sorted";
+import type { Places } from "../shared/sorted";
 import { Layout, type Hole } from "./layout";
 
 /// How near the end, in pixels, still counts as reading the newest.

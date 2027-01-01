@@ -4,32 +4,35 @@
 
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
-import { ChooseHelpers, HelpersSetting } from "./HelpFromFriends";
-import { ShieldCheckIcon } from "./icons";
+import { HelpersSetting } from "./HelpFromFriends";
+import { ChooseHelpers } from "./chooseHelpers";
+import { ShieldCheckIcon } from "./icons/index";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { YourFriendLink } from "./KeyDoubts";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
 import { NotifyWay } from "./notify";
 import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
-import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
+import type { HomeScreen, Screen, SignedIn, SystemState } from "./shared/protocol";
 import { Passkeys } from "./Passkeys";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
-import { ChangeKeys, DeviceLock, Devices, KeptByBrowser, LinkDevice, LOCK_CHANGED, useRun } from "./Settings";
+import { ChangeKeys } from "./changeKeys";
+import { Devices, LinkDevice } from "./devices";
+import { DeviceLock, KeptByBrowser } from "./deviceLock";
+import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
-import { inApp } from "./system";
+import { platform } from "./platform";
 import { useListsHere } from "./ui/listsHere";
 import { Notice, orSay } from "./ui/Notice";
 
-/// The parts of the page, for `openSettings` to lead to.
-export type Part = "keys" | "device" | "devices" | "reach" | "others" | "stricter";
+export type { Part };
 
 type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | "helpers" | null;
 
@@ -38,7 +41,7 @@ const LOOK_AGAIN_MS = 10_000;
 /// What the first line depends on that this page has to ask for.
 function useAsked(home: HomeScreen | null) {
   const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
-  const [system, setSystem] = useState<SystemState | null | undefined>(inApp ? undefined : null);
+  const [system, setSystem] = useState<SystemState | null | undefined>(platform.inApp ? undefined : null);
   const listed = home?.devices.map((d) => d.device).join();
   useEffect(() => {
     // An answer from before the server went out of reach says nothing now.
@@ -48,7 +51,7 @@ function useAsked(home: HomeScreen | null) {
     return () => clearInterval(timer);
   }, [listed]);
   useEffect(() => {
-    if (!inApp) return;
+    if (!platform.inApp) return;
     const look = () => void client.request<SystemState | null>({ op: "systemState" }).then(setSystem, () => setSystem(undefined));
     look();
     addEventListener(LOCK_CHANGED, look);

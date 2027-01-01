@@ -4,8 +4,8 @@
 
 import { useEffect, useState } from "react";
 import { arrivedWith, cameThrough } from "./arrive";
-import { behindDoor, originOf, splitDoor } from "./links";
-import { APP } from "./name";
+import { behindDoor, originOf, splitDoor } from "./shared/links";
+import { APP } from "./shared/name";
 import { client } from "./session";
 import { CopyButton, useCopy } from "./ui/Copy";
 

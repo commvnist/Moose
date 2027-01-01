@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { MOBILE, passkeys } from "./engine";
-import type { StrictChoice } from "../src/strict";
+import type { StrictChoice } from "../src/shared/strict";
 
 const PASSWORD = "purple kettle runs north";
 

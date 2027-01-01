@@ -16,7 +16,7 @@ final class Routes {
     /** The setup page's origin (Capacitor's local server). */
     static final String SETUP_ORIGIN = "https://localhost";
 
-    /** The paths the web app answers itself (web/src/App.tsx `route()`). */
+    /** The paths the web app answers itself (web/src/entry/route.tsx `route()`). */
     private static final Set<String> APP_PATHS = Set.of("/", "/invite", "/claim", "/join", "/friend");
 
     /**
@@ -65,7 +65,7 @@ final class Routes {
 
     /**
      * Whether `url` is the page that takes in an account that moves to its
-     * server (web/src/App.tsx `MoveHere`). Only a window of its own shows it
+     * server (web/src/entry/Onboarding.tsx `MoveHere`). Only a window of its own shows it
      * (MoveWindow).
      */
     static boolean isMovePage(String url) {

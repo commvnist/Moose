@@ -3,10 +3,10 @@
 
 import { useEffect, useId, useState, type ReactNode } from "react";
 import type { Client } from "./client";
-import { full, sentence, when } from "./dates";
-import { dueAt, type Timed } from "./expiry";
-import { HourglassIcon } from "./icons";
-import type { ConversationScreen, TimerSet, View } from "./protocol";
+import { full, sentence, when } from "./shared/dates";
+import { dueAt, type Timed } from "./shared/expiry";
+import { HourglassIcon } from "./icons/index";
+import type { ConversationScreen, TimerSet, View } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
 import { Notice, Told } from "./ui/Notice";
 

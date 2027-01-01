@@ -4,10 +4,10 @@
 // or it isn't shown.
 
 import { useLayoutEffect, useState, type RefObject } from "react";
-import { bytesOf } from "./bytes";
-import { desktop } from "./desktop";
+import { bytesOf } from "./shared/bytes";
+import { platform } from "./platform";
 import { pictureSize, type PictureSize } from "./pictureSize";
-import { IMAGE_MAX } from "./protocol";
+import { IMAGE_MAX } from "./shared/protocol";
 
 /// The types painted from others: a browser runs nothing in any of them, as
 /// it does in SVG.
@@ -160,7 +160,7 @@ const together = () =>
   (most ||= mostTogether(
     (navigator as { deviceMemory?: number }).deviceMemory,
     // Some phones say they hover, for their pen, and a tablet that it is a computer.
-    !desktop && (/Android|Mobi/.test(navigator.userAgent) || matchMedia("(pointer: coarse) and (hover: none)").matches),
+    platform.phoneLayout(),
   ));
 
 interface Wish {

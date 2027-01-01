@@ -3,7 +3,7 @@
 // in, and when it is overwritten, is for the engine to say. Kept apart from
 // LiveKit so it can be tested alone.
 
-import type { KeyPut } from "./protocol";
+import type { KeyPut } from "./shared/protocol";
 
 /// LiveKit's per-participant keyring: 16 slots per device.
 export interface Keyring {

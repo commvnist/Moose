@@ -1263,7 +1263,7 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
         .await
         .unwrap();
     let started = Instant::now();
-    while b.app.copies.available_permits() < moose_server::moves::COPIES_AT_ONCE {
+    while b.app.copies.free_places() < moose_server::moves::COPIES_AT_ONCE {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the copier didn't stop within 30 seconds"
@@ -1278,8 +1278,7 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
     let _places = b
         .app
         .copies
-        .clone()
-        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
+        .try_hold_places(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     sqlx::query("UPDATE spaces SET progress_at = now() - interval '2 hours' WHERE id = $1")
         .bind(id as i64)
@@ -1350,7 +1349,7 @@ async fn a_copier_whose_copy_was_taken_over_mid_request_writes_nothing() {
     stall.commit().await.unwrap();
 
     let started = Instant::now();
-    while b.app.copies.available_permits() < moose_server::moves::COPIES_AT_ONCE {
+    while b.app.copies.free_places() < moose_server::moves::COPIES_AT_ONCE {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the copier didn't stop within 30 seconds"
@@ -1766,8 +1765,7 @@ async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
     let _places = b
         .app
         .copies
-        .clone()
-        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
+        .try_hold_places(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     let waits = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
         .await
@@ -1788,8 +1786,7 @@ async fn a_stopped_copy_of_someone_without_an_account_takes_no_members_turn() {
     let mut places = b
         .app
         .copies
-        .clone()
-        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
+        .try_hold_places(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     sqlx::query(
         "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
@@ -1820,7 +1817,7 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     let (a, b) = (&all[0], &all[1]);
     let mut chat = conversation(a).await;
     let mut at_b_bob = bob_at_home(b, &chat).await;
-    let mut places = vec![b.app.copies.clone().try_acquire_many_owned(3).unwrap()];
+    let mut places = vec![b.app.copies.try_hold_places(3).unwrap()];
     let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
     let other = Person::new();
     let (mut at_b_other, _) = Client::login(b, &other).await;
@@ -1828,11 +1825,8 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     ask_move(&mut at_b_other, "other.example", 5, &chat.root)
         .await
         .unwrap();
-    let place = tokio::time::timeout(
-        Duration::from_secs(30),
-        b.app.copies.clone().acquire_owned(),
-    );
-    places.push(place.await.expect("the copy left its place").unwrap());
+    let place = tokio::time::timeout(Duration::from_secs(30), b.app.copies.hold_place());
+    places.push(place.await.expect("the copy left its place"));
     // With a message and its file sent since.
     stored_traffic(a, chat.space, 100, 7).await;
 

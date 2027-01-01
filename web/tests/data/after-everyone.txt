@@ -1,6 +1,6 @@
 # What may follow @everyone and @here, by its code point: after it a mention
 # ends, or the word goes on and is none. Read by mentions.spec.ts and by
-# crates/client/src/mentions.rs.
+# crates/client/src/messages/mentions.rs.
 0009 mention
 000a mention
 0020 mention

@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use redis::aio::ConnectionManager;
@@ -128,7 +128,7 @@ pub struct Events {
     audiences: Mutex<HashMap<(u64, bool, usize), Audienced>>,
     waiting: Waiting,
     /// How spaces loaded in this process give text channels groups.
-    group_mode: std::sync::OnceLock<moose_core::encryption::GroupMode>,
+    group_mode: std::sync::OnceLock<moose_log::encryption::GroupMode>,
     /// Devices with a connection to this process that opened each space,
     /// counted per connection: who a `GroupBehind` here may rank.
     connected: std::sync::Mutex<
@@ -295,15 +295,15 @@ impl Events {
 
     /// Sets how spaces loaded from now on give text channels groups; once,
     /// before any is loaded. Per channel when never set.
-    pub fn set_group_mode(&self, mode: moose_core::encryption::GroupMode) {
+    pub fn set_group_mode(&self, mode: moose_log::encryption::GroupMode) {
         let _ = self.group_mode.set(mode);
     }
 
-    pub fn group_mode(&self) -> moose_core::encryption::GroupMode {
+    pub fn group_mode(&self) -> moose_log::encryption::GroupMode {
         self.group_mode
             .get()
             .copied()
-            .unwrap_or(moose_core::encryption::GroupMode::PerChannel)
+            .unwrap_or(moose_log::encryption::GroupMode::PerChannel)
     }
 
     /// A connection to this process opened `space` as `device`.

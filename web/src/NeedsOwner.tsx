@@ -2,9 +2,9 @@
 // can mend what has been wrong with its machine for a week. What it is, is the
 // owner's to know.
 
-import { claimedName } from "./names";
+import { claimedName } from "./shared/names";
 import { useNotice } from "./notices";
-import type { HomeScreen } from "./protocol";
+import type { HomeScreen } from "./shared/protocol";
 
 const WEEK_MS = 7 * 86_400_000;
 

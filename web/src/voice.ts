@@ -4,7 +4,7 @@
 // and shared screens it sends are. Kept on this device only.
 
 import { localSettings } from "./localSettings";
-import { VOICE } from "./storageNames";
+import { VOICE } from "./shared/storageNames";
 
 /// Off: the microphone as it is. Standard: the browser's own noise
 /// suppression. Strong: RNNoise, a small neural network run on this

@@ -1949,7 +1949,7 @@ async fn first_copies_from_silent_servers_leave_their_places_to_others() {
         copied_from(b, name, 1_000 + name as i64, copy, Some(person), false).await;
     }
     moose_server::moves::sweep(&b.app).await.unwrap();
-    assert_eq!(b.app.copies.available_permits(), 0);
+    assert_eq!(b.app.copies.free_places(), 0);
     let other = conversation(c, pb::SpaceKind::Group).await;
     let mut carol = at_home(b, &other.bob, "carol@b.example").await;
     let waits = Request::KeepReplica(pb::KeepReplica {

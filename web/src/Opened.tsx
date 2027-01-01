@@ -5,7 +5,7 @@
 
 import { createContext } from "react";
 import type { Client } from "./client";
-import type { Channel } from "./protocol";
+import type { Channel } from "./shared/protocol";
 import { orSay } from "./ui/Notice";
 
 /// The community around a call's bar, for what the bar says of its channels.

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import type { ScanFound, ScanPicture } from "../scan.worker";
-import { inPhoneApp } from "../system";
+import { platform } from "../platform";
 import engineUrl from "../wasm/moose_wasm_bg.wasm?url";
 
 /// The part of the Barcode Detection API used here, which TypeScript's DOM
@@ -14,11 +14,11 @@ type BarcodeDetectorClass = new (options: { formats: string[] }) => BarcodeDetec
 
 /// Not in the Android app, whose WebView has one that needs a Google library
 /// in the app: used without it, it ends the app.
-const detectorClass = () => (inPhoneApp ? null : ((globalThis as { BarcodeDetector?: BarcodeDetectorClass }).BarcodeDetector ?? null));
+const detectorClass = () => (platform.inPhoneApp ? null : ((globalThis as { BarcodeDetector?: BarcodeDetectorClass }).BarcodeDetector ?? null));
 
 /// Whether codes can be scanned here: where the browser reads them, and in
 /// the Android app, which brings a reader.
-export const canScan = () => navigator.mediaDevices !== undefined && (detectorClass() !== null || inPhoneApp);
+export const canScan = () => navigator.mediaDevices !== undefined && (detectorClass() !== null || platform.inPhoneApp);
 
 interface Reader {
   read(video: HTMLVideoElement): Promise<string | null>;
@@ -124,7 +124,7 @@ export function Scanner(props: { label: string; instead: string; onCode: (code: 
         // with a new reader.
         codes?.end();
         codes = null;
-        if (inPhoneApp && ++broken === BROKEN && !stopped) {
+        if (platform.inPhoneApp && ++broken === BROKEN && !stopped) {
           end();
           handlers.current.onError(`Codes can't be read here just now. Try again later, or ${handlers.current.instead}.`);
         }
@@ -144,7 +144,7 @@ export function Scanner(props: { label: string; instead: string; onCode: (code: 
         void look();
       })
       .catch(() => {
-        if (!stopped) handlers.current.onError(`The camera couldn't be opened. Allow it for this ${inPhoneApp ? "app" : "site"}, or ${handlers.current.instead}.`);
+        if (!stopped) handlers.current.onError(`The camera couldn't be opened. Allow it for this ${platform.inPhoneApp ? "app" : "site"}, or ${handlers.current.instead}.`);
       });
     return end;
   }, []);

@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
  * distributor, which nobody else learns. Android names the sender only from 14
  * on, and only of an app that lets it, as ntfy doesn't; where it does, one from
  * another app than that distributor is refused as well. A push says which place woke the phone and what
- * kind of wake it is, nothing else (crates/server/src/push.rs, `payload`).
+ * kind of wake it is, nothing else (crates/server/src/notify/push.rs, `payload`).
  */
 final class Pushes {
     static final String NEW_ENDPOINT = "org.unifiedpush.android.connector.NEW_ENDPOINT";

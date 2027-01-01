@@ -2,8 +2,8 @@
 // connection that can be cut halfway.
 
 import { test, expect } from "@playwright/test";
-import type { Action, Invite, Removal, View } from "../src/protocol";
-import { remove, type Hands } from "../src/removal";
+import type { Action, Invite, Removal, View } from "../src/shared/protocol";
+import { remove, type Hands } from "../src/shared/removal";
 import { watchConsole } from "./console";
 
 watchConsole();

@@ -65,7 +65,7 @@ test("what is sent and what is answered take as long as they need", async () => 
 
 test("nothing is given up that the page still waits for", () => {
   const number = (/** @type {string} */ file, /** @type {string} */ name) =>
-    Number(new RegExp(`const ${name} = ([\\d_]+);`).exec(readFileSync(new URL(`../../web/src/${file}`, import.meta.url), "utf8"))?.[1].replaceAll("_", ""));
+    Number(new RegExp(`const ${name} = ([\\d_]+);`).exec(readFileSync(new URL(`../../web/src/shared/${file}`, import.meta.url), "utf8"))?.[1].replaceAll("_", ""));
   assert.ok(ANSWER_MS > number("refusal.ts", "QUIET_MS"));
   assert.ok(BYTE_MS >= 1000 / number("ways.ts", "SLOWEST"));
 });

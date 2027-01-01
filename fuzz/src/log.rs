@@ -2,13 +2,13 @@
 
 use std::sync::OnceLock;
 
-use moose_core::community::{
+use moose_log::community::{
     Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
     sign_entry, sign_entry_with,
 };
-use moose_core::keys::{PublicKey, Purpose};
-use moose_core::names::{self, Field, NamesKey, NamesKeys};
-use moose_core::permissions::Permissions;
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
+use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};

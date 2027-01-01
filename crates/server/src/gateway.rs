@@ -24,10 +24,10 @@ use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
 use crate::random_bytes;
 use crate::spaces::Lookup;
-use moose_core::address::Host;
-use moose_core::community::{adds_bots, entry_hash, open_entry};
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_log::community::{adds_bots, entry_hash, open_entry};
+use moose_log::wait;
 
 /// What each connection keeps for reading, for as long as it is open: most
 /// frames fit, and a larger one gets room of its own. Unset it is 128 KiB,
@@ -300,6 +300,72 @@ impl SocketPlaces {
 }
 /// Spaces one connection may have open.
 const MAX_OPEN_SPACES: usize = 1_000;
+/// Large replies at once: 16 of up to 16 MiB each.
+const LARGE_REPLIES: usize = 16;
+/// Large replies kept for welcomes of channels shown now.
+const OPEN_REPLIES: usize = 4;
+/// Commits a process assembles from parts at once.
+const ASSEMBLING: usize = 4;
+
+/// What a process holds at once of large replies and of commits sent in
+/// parts (`App::replies`).
+pub struct Replies {
+    /// Replies that may each approach the 16 MiB frame limit (commits,
+    /// welcomes) being built or sent at once, server-wide.
+    large_replies: Arc<tokio::sync::Semaphore>,
+    /// Kept for welcomes of channels the app shows now (`GetWelcome.open`),
+    /// beside `large_replies`.
+    open_replies: Arc<tokio::sync::Semaphore>,
+    /// Places for assembling a commit sent in parts: each holds up to
+    /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
+    /// more than 128 MiB.
+    assembling: Arc<tokio::sync::Semaphore>,
+    /// The identities assembling a commit now: one each.
+    assembling_by: std::sync::Mutex<std::collections::HashSet<PublicKey>>,
+    /// Large replies each identity has waiting or in flight.
+    large_by_member: std::sync::Mutex<std::collections::HashMap<PublicKey, usize>>,
+}
+
+impl Default for Replies {
+    fn default() -> Self {
+        Self {
+            large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
+            open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
+            assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
+            assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
+            large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl Replies {
+    /// Takes `count` places for large replies, once they are free.
+    #[doc(hidden)]
+    pub async fn hold_large_replies(&self, count: u32) -> tokio::sync::OwnedSemaphorePermit {
+        let places = self.large_replies.clone().acquire_many_owned(count).await;
+        places.expect("never closed")
+    }
+
+    /// How many places for large replies are free.
+    #[doc(hidden)]
+    pub fn free_large_replies(&self) -> usize {
+        self.large_replies.available_permits()
+    }
+
+    /// Whether no member has a large reply waiting or in flight.
+    #[doc(hidden)]
+    pub fn no_member_awaits_a_large_reply(&self) -> bool {
+        let counts = self.large_by_member.lock().expect("large replies lock");
+        counts.is_empty()
+    }
+
+    /// How many places to assemble a commit in are free.
+    #[doc(hidden)]
+    pub fn free_assembly_places(&self) -> usize {
+        self.assembling.available_permits()
+    }
+}
+
 /// A place for assembling a commit from parts, held by one identity
 /// (one each), given back when dropped.
 pub(crate) struct AssemblySlot {
@@ -310,11 +376,11 @@ pub(crate) struct AssemblySlot {
 
 impl AssemblySlot {
     pub(crate) fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
-        let mut by = app.assembling_by.lock().expect("assembling lock");
+        let mut by = app.replies.assembling_by.lock().expect("assembling lock");
         if by.contains(&member) {
             return None;
         }
-        let permit = app.assembling.clone().try_acquire_owned().ok()?;
+        let permit = app.replies.assembling.clone().try_acquire_owned().ok()?;
         by.insert(member);
         Some(Self {
             app: app.clone(),
@@ -327,6 +393,7 @@ impl AssemblySlot {
 impl Drop for AssemblySlot {
     fn drop(&mut self) {
         self.app
+            .replies
             .assembling_by
             .lock()
             .expect("assembling lock")
@@ -568,7 +635,11 @@ struct LargeReply {
 impl LargeReply {
     /// Counts one more large reply for `member`, unless it has its share.
     fn reserve(app: &Arc<App>, member: PublicKey) -> Option<Self> {
-        let mut counts = app.large_by_member.lock().expect("large replies lock");
+        let mut counts = app
+            .replies
+            .large_by_member
+            .lock()
+            .expect("large replies lock");
         let count = counts.entry(member).or_insert(0);
         if *count >= crate::LARGE_REPLIES_PER_MEMBER {
             return None;
@@ -585,9 +656,9 @@ impl LargeReply {
     /// shows now (`open`) may also take one of the few kept for those, so
     /// it isn't queued behind every other device's welcomes.
     async fn acquire(mut self, open: bool) -> Result<Self, &'static str> {
-        let large = self.app.large_replies.clone();
+        let large = self.app.replies.large_replies.clone();
         let permit = if open {
-            let reserved = self.app.open_replies.clone();
+            let reserved = self.app.replies.open_replies.clone();
             tokio::select! {
                 p = large.acquire_owned() => p,
                 p = reserved.acquire_owned() => p,
@@ -602,7 +673,12 @@ impl LargeReply {
 
 impl Drop for LargeReply {
     fn drop(&mut self) {
-        let mut counts = self.app.large_by_member.lock().expect("large replies lock");
+        let mut counts = self
+            .app
+            .replies
+            .large_by_member
+            .lock()
+            .expect("large replies lock");
         if let Some(count) = counts.get_mut(&self.member) {
             *count -= 1;
             if *count == 0 {
@@ -762,7 +838,7 @@ pub(crate) async fn opened_ready(
         takeovers: takeovers(app, community, member).await,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
-        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+        shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
         superseded: community.superseded().filter(|_| member),
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
@@ -940,7 +1016,7 @@ async fn run(
     let known = match auth
         .identity_document
         .as_ref()
-        .and_then(|d| moose_core::identity::verify_document(d).ok())
+        .and_then(|d| moose_identity::identity::verify_document(d).ok())
     {
         Some(d) => app.community.member_identity(&d.identity_key).await,
         None => None,
@@ -1041,7 +1117,7 @@ async fn run(
             takeovers: Vec::new(),
             head: app.community.head().await,
             needs_founding: !app.community.is_founded().await,
-            shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+            shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
             // A failover of this server's own community that won against it,
             // told only to members, as for a conversation (`opened_ready`).
             superseded: app.community.superseded().filter(|_| member),
@@ -1448,7 +1524,7 @@ async fn still_listed(app: &App, session: &Session) -> bool {
         return false;
     }
     match identity::stored_document(&app.pool, &session.identity).await {
-        Ok(Some(signed)) => match moose_core::identity::verify_document(&signed) {
+        Ok(Some(signed)) => match moose_identity::identity::verify_document(&signed) {
             Ok(document) => document.device(&session.device).is_ok(),
             Err(_) => false,
         },
@@ -1527,7 +1603,7 @@ pub(crate) async fn answer_relayed(
                 if community.is_member(&session.identity).await =>
             {
                 let open = matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open);
-                let waits = app.relay_waits.take(crate::community::site(ip));
+                let waits = app.relay.place_to_wait(crate::community::site(ip));
                 match LargeReply::reserve(app, session.identity) {
                     Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
                     _ => None,
@@ -1538,7 +1614,7 @@ pub(crate) async fn answer_relayed(
             _ => Ok(None),
         };
         let joins = matches!(frame.request, Some(Request::JoinVoice(_)));
-        let join = joins.then(|| app.relay_joins.take(home.clone()));
+        let join = joins.then(|| app.relay.place_to_join(home.clone()));
         match large {
             _ if matches!(join, Some(None)) => {
                 let busy = ApiError::new(

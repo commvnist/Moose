@@ -37,6 +37,14 @@ async function launch(dir: string, args: string[] = []): Promise<{ app: Electron
   return { app, page };
 }
 
+/// Ends the app at once. Not within the call: it can be gone before that is
+/// answered.
+async function exits(app: ElectronApplication) {
+  const closed = app.waitForEvent("close");
+  await app.evaluate(({ app }) => void setTimeout(() => app.exit(), 100));
+  await closed;
+}
+
 const seen = (app: ElectronApplication) => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible());
 
 test("a page that asks for the front, as when a notification is clicked, comes back from the tray", async () => {
@@ -297,7 +305,7 @@ async function updating(newOne: string, { auto = false, answer = 0, more = {} } 
     });
   /// Its next start, as the person makes it.
   const next = async (ended = false) => {
-    if (!ended) await app.evaluate(({ app }) => app.exit());
+    if (!ended) await exits(app);
     ({ app, page } = await open());
     return app;
   };
@@ -312,7 +320,7 @@ test("a new version that doesn't start here takes nothing's place, and the perso
   await copied();
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 doesn't start on this computer"]);
   expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 test("one whose start ended without a word stays ready, as something else may have taken it over", async () => {
@@ -322,7 +330,7 @@ test("one whose start ended without a word stays ready, as something else may ha
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 wasn't installed"]);
   expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
   expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 for (const [what, script, least] of [
@@ -346,7 +354,7 @@ for (const [what, script, least] of [
     expect(Date.now() - third).toBeLessThan(8_000);
     await new Promise((later) => setTimeout(later, 2_000));
     expect([await did(), readFileSync(starts, "utf8").length, kept().failed, kept().ready.version]).toEqual([[], 2, null, "9.9.9"]);
-    await app.evaluate(({ app }) => app.exit());
+    await exits(app);
   });
 }
 
@@ -356,7 +364,7 @@ test("the old version, started just as the new one took its place, gives way to 
   const app = await electron.launch({ args: ["-r", "./tests/update-start.cjs", ".", LINK], cwd: root, env: { ...process.env, XDG_CONFIG_HOME: dir } });
   await expect.poll(() => app.evaluate(() => (globalThis as unknown as { did: string[] }).did)).toEqual([`opens again with ${LINK}`, "ends"]);
   expect(readFileSync(own, "utf8")).toBe(RUNS);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 test("a version too slow for the app's start gets in once the person says so, and a link opened meanwhile isn't lost", async () => {
@@ -374,7 +382,7 @@ test("a version too slow for the app's start gets in once the person says so, an
     app.emit("quit", {}, 0);
   }, LINK);
   expect((await did()).slice(3)).toEqual([`opens again with ${LINK}`]);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 for (const slowly of [false, true]) {
@@ -432,7 +440,7 @@ for (const where of ["as it looks for room for an update", "in the middle of an 
     expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
     const again = await next(true);
     expect([await did(), existsSync(`${own}.new`)]).toEqual([[], false]);
-    await again.evaluate(({ app }) => app.exit());
+    await exits(again);
   });
 }
 
@@ -454,7 +462,7 @@ test("a message that couldn't be sent doesn't hold back the question about a ver
   process.env.MOOSE_TEST_BUSY = "1";
   const { app, did } = await updating("#!/bin/sh\nexit 0\n", { auto: true, answer: 1, more: { late: { version: "9.9.9", times: 1 } } }).finally(() => delete process.env.MOOSE_TEST_BUSY);
   await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 const LINK = "moose://a.example/invite#x";
@@ -478,7 +486,7 @@ test("opened as it ends, the app opens again, once and with the last link", asyn
   expect([again.before, again.args.length]).toEqual([0, 1]);
   expect(again.args[0]).not.toContain("--hidden");
   expect(again.args[0]!.at(-1)).toBe(LINK);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
@@ -510,7 +518,7 @@ test("a call that begins while an update is copied into place goes on, and none 
   expect(readFileSync(own, "utf8")).toBe(RUNS);
   await page.mouse.click(200, 200);
   expect(await calls()).toBe(2);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 for (const [when, more, arg] of [
@@ -543,10 +551,7 @@ test("a click on its icon while it still starts opens no window before its setti
   expect(windows).toBe(0);
   const page = await app.firstWindow();
   await page.waitForURL(`${SERVER}/**`, { waitUntil: "domcontentloaded" });
-  // Not within the call: as its window comes up it can be gone before that is answered.
-  const closed = app.waitForEvent("close");
-  await app.evaluate(({ app }) => void setTimeout(() => app.exit(), 100));
-  await closed;
+  await exits(app);
 });
 
 // The start of a new version before it is put in place, and what keeps the
@@ -567,7 +572,7 @@ test("a start to try a version shows nothing, changes nothing and ends", async (
   expect(run(dir, [".", `--try=${tried}`]).status).toBe(0);
   expect(readFileSync(path.join(tried, "ran"), "utf8")).toBe(JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version);
   expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
   // With no other running it still touches nothing of the person's.
   const alone = home({ width: 700 });
   expect(run(alone, [".", `--try=${tried}`]).status).toBe(0);
@@ -642,7 +647,7 @@ test("a download the page gives up or leaves lets its connection go", async () =
     await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
     await expect.poll(() => open.size).toBe(0);
   } finally {
-    await app.evaluate(({ app }) => app.exit());
+    await exits(app);
     slow.closeAllConnections();
     slow.close();
   }
@@ -654,7 +659,7 @@ test("an empty folder in the place of the app's mark doesn't keep it from openin
   mkdirSync(path.join(dir, "Moose", "SingletonLock"));
   const { app } = await launch(dir);
   await expect.poll(() => seen(app)).toBe(true);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 test("the mark of an app that was open under another name of this computer doesn't either", async () => {
@@ -663,7 +668,7 @@ test("the mark of an app that was open under another name of this computer doesn
   symlinkSync("another-computer-123", path.join(dir, "Moose", "SingletonLock"));
   const { app } = await launch(dir);
   await expect.poll(() => seen(app)).toBe(true);
-  await app.evaluate(({ app }) => app.exit());
+  await exits(app);
 });
 
 test("a file of someone's there is named, and stays", () => {

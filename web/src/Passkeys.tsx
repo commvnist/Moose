@@ -2,13 +2,12 @@
 // into the account besides this device, and every other device is told.
 
 import { useEffect, useState, type FormEvent } from "react";
-import { full } from "./dates";
+import { full } from "./shared/dates";
 import { Cancelled, makePasskey, passkeysLikely, type MadePasskey } from "./passkey";
-import type { HomeScreen, OwnPasskeys } from "./protocol";
+import type { HomeScreen, OwnPasskeys } from "./shared/protocol";
 import { client } from "./session";
-import { useRun } from "./Settings";
-import { phonePasskey } from "./phonePasskey";
-import { inApp } from "./system";
+import { useRun } from "./settingsState";
+import { platform } from "./platform";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -22,7 +21,7 @@ export function Passkeys({ home, onClose }: { home: HomeScreen; onClose: () => v
   const read = () => client.request<OwnPasskeys>({ op: "passkeys" }).then(setOwn);
   useEffect(() => {
     void run(read);
-    void passkeysLikely().then((likely) => setCanMake(likely && (!inApp || !!phonePasskey)));
+    void passkeysLikely().then((likely) => setCanMake(likely && (!platform.inApp || !!platform.passkey)));
   }, []);
   const make = () =>
     run(async () => {

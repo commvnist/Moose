@@ -2,7 +2,8 @@
 // those opened, and saving one to the device.
 
 import { NotPainted, shownUrl, type Painted } from "../paint";
-import { SOUND_TYPES, VIDEO_TYPES } from "../protocol";
+import { filesBridge } from "../platform/androidBridges";
+import { SOUND_TYPES, VIDEO_TYPES } from "../shared/protocol";
 import { client } from "../session";
 import { say } from "../ui/Notice";
 
@@ -118,17 +119,6 @@ export function sizeText(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
 }
 
-/// The Android app's bridge for saving files into Downloads, whose WebView
-/// ignores download links: a save opened by name and type, written in
-/// pieces of at most 1 MB as base64, then finished or aborted. Each call
-/// answers what it gives, or "!" and why it failed.
-interface SaveBridge {
-  open(name: string, type: string): string;
-  write(handle: string, base64: string): string;
-  finish(handle: string): string;
-  abort(handle: string): void;
-}
-
 const SAVE_PIECE = 1_000_000;
 
 /// A bridge answer, or what it says went wrong as an error.
@@ -138,7 +128,7 @@ function bridged(answer: string): string {
 }
 
 export async function saveFile(blob: Blob, name: string): Promise<void> {
-  const bridge = (globalThis as { mooseFiles?: SaveBridge }).mooseFiles;
+  const bridge = filesBridge();
   if (bridge) {
     const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
     try {

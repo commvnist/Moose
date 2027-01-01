@@ -1,0 +1,444 @@
+//! The channels' groups: which there are, their commits, and keeping in
+//! step with them.
+
+use crate::groups::commit::{CommitWith, Made};
+use crate::groups::page::{Beyond, Sent, Verdict};
+use crate::groups::place::Looking;
+use crate::*;
+
+impl Engine {
+    pub(crate) fn commits(
+        &mut self,
+        slot: Id,
+        searching: bool,
+        page: CommitsPage,
+    ) -> Result<(), ClientError> {
+        let mut came = BTreeSet::new();
+        let read = self.read_commits(slot, searching, page, &mut came);
+        // Once for the page: each asks the server for messages again.
+        for channel in came {
+            self.keys_came(channel);
+        }
+        read
+    }
+
+    /// Reads the page for [`Engine::commits`]; `came` gets the channels in
+    /// use whose older messages may open now.
+    fn read_commits(
+        &mut self,
+        slot: Id,
+        searching: bool,
+        page: CommitsPage,
+        came: &mut BTreeSet<Id>,
+    ) -> Result<(), ClientError> {
+        let CommitsPage {
+            commits: page,
+            mut moved,
+        } = page;
+        self.groups.page_came(slot, &page);
+        if self.groups.group_of(slot).is_none() {
+            if page.epoch == 0 {
+                return self.start_group(slot);
+            }
+            let reading = self.is_reading();
+            let elsewhere = self.groups.out_of_group(slot, &page, reading);
+            // A name formed again: the group the server keeps under it is
+            // the one that ended before the log formed this one, which no
+            // commit carries yet.
+            if self.groups.formed_after(slot, page.head_sequence) && self.may_commit(slot) {
+                return self.restart_group(slot, page.epoch);
+            }
+            if let Some(seek) = self.groups.take_seek(slot).filter(|_| !elsewhere) {
+                return self.looked_at(slot, seek, &page);
+            }
+            if !searching && (elsewhere || page.epoch > WELCOME_SEARCH) {
+                // Look among the newest commits for the one that added
+                // this device.
+                let from = page.epoch.saturating_sub(WELCOME_SEARCH);
+                self.get_commits(slot, from, 0, true);
+                return Ok(());
+            }
+            self.try_page(slot, &page);
+            return Ok(());
+        }
+        if self.group_forked(slot, &page) {
+            // At once: what is sealed in it opens for nobody here.
+            self.doubt_group(slot);
+            self.let_go(slot)?;
+            self.groups.forget_out_at(slot);
+            self.try_welcomes(slot, Vec::new());
+            return Ok(());
+        }
+        if self.group_lost(slot, &page) {
+            self.doubt_group(slot);
+            return self.let_go_of_lost(slot, &page);
+        }
+        let head = self
+            .replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
+        let mut ask = None;
+        for commit in &page.commits {
+            let group = self.groups.group_of(slot).expect("checked above");
+            if commit.epoch < group.epoch() {
+                continue;
+            }
+            // The next epoch replaces this one's secrets, so every channel
+            // the group ran for here is carried first.
+            ask = self.ask_segments(slot);
+            if ask.is_some() {
+                break;
+            }
+            let sent =
+                self.groups
+                    .settle_sent(&self.device, &mut self.out, slot, &commit.commit)?;
+            match sent {
+                Some(Sent::Merged { started }) => {
+                    moved = true;
+                    self.own_change_ordered(slot, started);
+                    self.added_anew(slot);
+                    came.extend(self.hand_on_left(slot));
+                    self.keep(Keep::Now);
+                    continue;
+                }
+                Some(Sent::Dropped) => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+                None => {}
+            }
+            let start = self.groups.group_of(slot).expect("checked above").start();
+            if replaces(slot, commit) && commit.epoch != start {
+                return self.group_replaced(slot, commit, &page);
+            }
+            if commit.head_sequence > head {
+                // The commit names entries this device hasn't replayed yet:
+                // fetched again a few times, then the server is taken for
+                // hiding them. A fetch that brings them syncs the group at
+                // once; one still unanswered is waited for.
+                let now = self.out.clock.now_ms;
+                let fetching = self.fetching_entries();
+                let hiding = self.history.hiding();
+                let head = commit.head_sequence;
+                match self.groups.awaits_entries(slot, head, now, fetching) {
+                    Beyond::Wait => {}
+                    Beyond::Fetch => self.fetch_entries(),
+                    Beyond::GaveUp if !hiding => self.hiding_found(),
+                    Beyond::GaveUp => {}
+                }
+                self.idle(slot);
+                return Ok(());
+            }
+            let (groups, around, out) = self.groups_parts();
+            let Verdict {
+                before,
+                wrong_by,
+                by,
+            } = groups.judge(&around, out, slot, commit);
+            let by = match by {
+                Ok(by) => by,
+                Err(e) => {
+                    // Of a server that failed: both sides' groups went on, and
+                    // nobody broke one.
+                    let forked = self.stood_before_a_failover(slot);
+                    self.doubt_group(slot);
+                    if let Some(by) = wrong_by {
+                        self.note_meddling(slot, by, before, commit.epoch);
+                    } else if !forked && !self.log_differs() {
+                        let by = apart::key(&commit.sent_by);
+                        // Lacking keys, as in a group an earlier version
+                        // joined, it can't read some that are as they should
+                        // be, nor by a wrong clock.
+                        let group = self.groups.group_of(slot);
+                        let sure = group.is_some_and(|g| self.device.holds_its_keys(g))
+                            && self.is_their_doing(&e);
+                        self.note_broken(slot, by, before, commit.epoch, sure);
+                    }
+                    // A group that replaced this one later on is joined, also
+                    // where this page ends before it; else this device
+                    // replaces it, if it may send.
+                    if page.start > commit.epoch {
+                        return self.group_replaced(slot, commit, &page);
+                    }
+                    if self.may_commit(slot) {
+                        return self.replace_in_turn(slot, page.epoch);
+                    }
+                    // One that went on at a hub that failed can't follow.
+                    if !self.moved_between(before, commit.head_sequence) {
+                        self.fail(
+                            Some(self.lead(slot)),
+                            format!("A change to this channel's encryption was refused ({e})."),
+                        );
+                    }
+                    if self.is_reading() || self.log_differs() {
+                        self.idle(slot);
+                        return Ok(());
+                    }
+                    // It opens nothing more here: out of the group, it asks
+                    // to be added anew.
+                    self.let_go(slot)?;
+                    self.groups.out_since(slot, commit);
+                    let seek = Seek::new(commit.epoch, self.log_head(), false);
+                    return self.looked_at(slot, seek, &page);
+                }
+            };
+            moved = true;
+            if let Some(group) = self.groups.took_commit(slot, commit) {
+                // Removed from the group: it can't be read until re-added,
+                // and a welcome back to the same group id needs the old
+                // one gone from the store.
+                let readers = group
+                    .head()
+                    .and_then(|h| self.slot_readers_at(slot, h.sequence))
+                    .filter(|r| self.holds_me(r));
+                if let Some(readers) = readers {
+                    self.taken_out(slot, &group, &readers);
+                    self.note_meddling(slot, by, before, commit.epoch);
+                }
+                group.delete(&self.device)?;
+                self.unready(slot);
+                break;
+            }
+            self.stepped(slot);
+            self.added_anew(slot);
+            came.extend(self.hand_on_left(slot));
+        }
+        // Before a commit of this device's own, too.
+        if let Some((of, request)) = ask.or_else(|| self.ask_segments(slot)) {
+            let page = Some(Box::new(CommitsPage {
+                commits: page,
+                moved,
+            }));
+            self.request(Pending::Segments { slot, of, page }, request);
+            return Ok(());
+        }
+        let epoch = self.groups.group_of(slot).map_or(0, Group::epoch);
+        if page.epoch > epoch && moved {
+            self.get_next_commits(slot);
+            return Ok(());
+        }
+        self.follow_log(slot)
+    }
+
+    /// Whether a refusal of a group's commits or segments means only that
+    /// the group ended, or moved on, in entries this device hasn't
+    /// replayed yet: with shared groups, a group's channels move between
+    /// groups and a group ends, so the server may know a group no longer
+    /// stands before this device does.
+    fn behind_on_groups(&self, code: ErrorCode) -> bool {
+        self.shared() && matches!(code, ErrorCode::NotPermitted | ErrorCode::NotFound)
+    }
+
+    /// A refusal of a group's commits or segments: caught up from once per
+    /// log head where it may mean this device is behind, else told, so a
+    /// refusal that stands doesn't send requests without end unseen.
+    pub(crate) fn group_refused(&mut self, slot: Id, code: ErrorCode, message: String) {
+        let head = self
+            .replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
+        let first = self.groups.first_refusal(slot, head);
+        if first && self.behind_on_groups(code) {
+            self.fetch_entries();
+        } else {
+            self.fail(Some(self.lead(slot)), message);
+        }
+    }
+
+    /// [`Groups::my_turn`](crate::groups::Groups::my_turn), with whether
+    /// something waits here for the slot's group.
+    pub(super) fn my_turn(&mut self, slot: Id, claim: bool, own: bool) -> Turn {
+        let sending = self.sending(slot);
+        let (groups, around, out) = self.groups_parts();
+        groups.my_turn(&around, out, slot, claim, own, sending)
+    }
+
+    /// Whether this device has texts or keyring messages queued in a
+    /// channel the slot carries: they wait on the group being current.
+    pub(crate) fn sending(&self, slot: Id) -> bool {
+        self.slot_channels(slot)
+            .iter()
+            .any(|c| self.outbox.in_channel(*c).next().is_some())
+    }
+
+    /// Every device refused an ordered commit (this one did): a new group
+    /// replaces the slot's, starting at the server's epoch `at` under the
+    /// log's current head, with every device the log entitles. It keeps
+    /// the old group's keys, and each channel goes on in it from its epoch
+    /// after the old group's epoch `at`, so history still opens.
+    pub(crate) fn replace_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        if self.contested() {
+            self.outside(slot);
+            return Ok(());
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            self.idle(slot);
+            return Ok(());
+        };
+        let group = self.new_group(slot, at, readers.head)?;
+        let shared = self.shared();
+        self.groups.replace_with(slot, group, at, shared);
+        self.follow_log(slot)
+    }
+
+    /// Starts a group at the slot's epoch `at` for a device that no group
+    /// holds ([`Engine::outside`]), or that held the channels of a group
+    /// formed again under a name the server keeps at an epoch past 0,
+    /// keeping the keys it held.
+    pub(crate) fn restart_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        if !self.may_restart(slot) {
+            self.idle(slot);
+            return Ok(());
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            self.idle(slot);
+            return Ok(());
+        };
+        let mut group = self.new_group(slot, at, readers.head)?;
+        self.groups.takes_kept_keys(&mut group);
+        self.groups.start_with(slot, group);
+        self.follow_log(slot)
+    }
+
+    /// Another device replaced the slot's group at `commit`, one of the
+    /// page's ([`Groups::group_replaced`](crate::groups::Groups::group_replaced)):
+    /// this device looks for its way into the group that stands.
+    pub(crate) fn group_replaced(
+        &mut self,
+        slot: Id,
+        commit: &pb::GroupCommit,
+        page: &pb::Commits,
+    ) -> Result<(), ClientError> {
+        let (groups, around, out) = self.groups_parts();
+        let seek = groups.group_replaced(&around, out, slot, commit)?;
+        self.unready(slot);
+        self.looked_at(slot, seek, page)
+    }
+
+    /// Looks through the commits of the slot's group for one that lets this
+    /// device in, however many pages they are: from the one it came to be out
+    /// at, else from the group's first; and `starts` a group itself if there
+    /// is none. Nobody should find a new group where they had a place.
+    pub(crate) fn look_through(&mut self, slot: Id, starts: bool) {
+        let log = self.log_head();
+        let from = self.groups.begin_look(slot, log, starts);
+        self.get_commits(slot, from, 0, false);
+    }
+
+    /// Joins the slot's group by a welcome in `page`. The commits of a large
+    /// group may be a page each: where this one ends before the newest, the
+    /// look goes on with those of the group that stands.
+    pub(crate) fn try_page(&mut self, slot: Id, page: &pb::Commits) {
+        let found = Candidate::among(&page.commits);
+        let Some((first, last)) = page.commits.first().zip(page.commits.last()) else {
+            return self.try_welcomes(slot, found);
+        };
+        if last.epoch + 1 >= page.epoch {
+            return self.try_welcomes(slot, found);
+        }
+        let mut seek = Seek::new(first.epoch, self.log_head(), false);
+        seek.found = found;
+        seek.next = page.start.max(last.epoch + 1);
+        let next = seek.next;
+        self.groups.look_on(slot, seek);
+        self.get_commits(slot, next, 0, false);
+    }
+
+    /// One page of such a look, and what it leads to
+    /// ([`Groups::looked_at`](crate::groups::Groups::looked_at)).
+    fn looked_at(&mut self, slot: Id, seek: Seek, page: &pb::Commits) -> Result<(), ClientError> {
+        match self.groups.looked_at(slot, seek, page) {
+            Looking::On(next) => self.get_commits(slot, next, 0, false),
+            Looking::Start => return self.start_again(slot, page.epoch),
+            Looking::Join(found) => self.try_welcomes(slot, found),
+        }
+        Ok(())
+    }
+
+    /// Starts the slot's group here, committed under the log's first entry
+    /// so the server orders it; another device starting it first wins.
+    pub(crate) fn start_group(&mut self, slot: Id) -> Result<(), ClientError> {
+        if self.contested() {
+            self.outside(slot);
+            return Ok(());
+        }
+        if self.replay.log.is_empty() {
+            self.idle(slot);
+            return Ok(());
+        }
+        match self.my_turn(slot, true, false) {
+            Turn::Now => {}
+            Turn::Later => {
+                self.idle(slot);
+                return Ok(());
+            }
+            Turn::Claiming => return Ok(()),
+        }
+        let first = &self.replay.log[0];
+        let start = Head {
+            sequence: 0,
+            hash: entry_hash(first),
+        };
+        let mut group = self.new_group(slot, 0, start)?;
+        // Not only its first: where the server was put back to before all of
+        // the group's changes, this device has the keys of what was read then.
+        self.groups.takes_kept_keys(&mut group);
+        self.groups.start_with(slot, group);
+        self.follow_log(slot)
+    }
+
+    pub(crate) fn commit(&mut self, slot: Id, readers: &Readers) -> Result<(), ClientError> {
+        // Named by a channel this device may send in, where the server
+        // checks the sender's right to commit.
+        let channel = self
+            .slot_channels(slot)
+            .into_iter()
+            .find(|&c| self.may_send(c))
+            .unwrap_or_else(|| self.lead(slot));
+        let request_group = self.request_group(slot);
+        let group = self.groups.group_of(slot);
+        let renew = group.map(|g| moose_e2ee::encryption::Renew {
+            regardless: self.groups_around().returned(g, readers),
+            if_added: self.asked_anew(slot, g),
+        });
+        let names_key = self.names_key_carried(slot, Some(readers.head));
+        let wrong = !self.clocks_agree() && self.session.server_clock().told;
+        let wrong = wrong.then(|| (self.server_ahead(), self.slot_newest(slot)));
+        let server_now = self.session.server_clock().at(self.out.clock.now);
+        let names_key = names_key.and_then(|id| self.names.names_keys().get(&id));
+        let with = CommitWith {
+            readers,
+            channel,
+            request_group,
+            renew,
+            names_key,
+            wrong_clock: wrong,
+            server_now,
+        };
+        match self
+            .groups
+            .make_commit(&mut self.device, &mut self.out, slot, with)?
+        {
+            Made::Done => Ok(()),
+            Made::InStep => self.in_step(slot),
+            Made::Replace(epoch) => self.replace_in_turn(slot, epoch),
+            Made::Failed(message) => {
+                self.idle(slot);
+                self.fail(Some(channel), message);
+                Ok(())
+            }
+            Made::Misdated { time_unheard } => {
+                self.idle(slot);
+                if time_unheard {
+                    self.groups.time_unheard(&mut self.out, slot, channel);
+                } else {
+                    let message = "Your device's clock is more than 5 minutes off, so it can't repair this channel's encryption. Set it to update automatically.";
+                    self.fail(Some(channel), message.to_owned());
+                }
+                Ok(())
+            }
+        }
+    }
+}

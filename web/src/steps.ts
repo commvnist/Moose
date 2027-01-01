@@ -4,7 +4,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { goToChannel, lastChannel } from "./Keyboard";
-import type { Remembered, Spot } from "./protocol";
+import type { Remembered, Spot } from "./shared/protocol";
 import { client } from "./session";
 import { onStep, showStep, stepAtStart } from "./ui/back";
 import { quietly } from "./ui/Notice";

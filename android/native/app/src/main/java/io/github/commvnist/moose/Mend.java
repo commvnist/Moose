@@ -69,7 +69,7 @@ final class Mend {
     private static final byte[] TABLE_ENDS = { 0x57, (byte) 0xfb, (byte) 0x80, (byte) 0x8b, 0x24, 0x75, 0x47, (byte) 0xdb };
     /** How long the WebView may take to let go of the databases. */
     private static final long LET_GO_MS = 5_000;
-    /** How long the app's start waits, with nothing on the screen yet. The page then waits itself: nothing of it opens a database before `mendStart` is answered (web/src/disk.ts, `mayOpen`). */
+    /** How long the app's start waits, with nothing on the screen yet. The page then waits itself: nothing of it opens a database before `mendStart` is answered (web/src/shared/disk.ts, `mayOpen`). */
     private static final long START_MS = 700;
 
     static final String FULL = "full";

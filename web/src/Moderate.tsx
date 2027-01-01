@@ -2,15 +2,15 @@
 // out, with what they leave behind chosen in the same place.
 
 import { useEffect, useState } from "react";
-import { time } from "./dates";
+import { time } from "./shared/dates";
 import { Client } from "./client";
-import { act, can, memberWith, type Community } from "./Manage";
-import { P } from "./permissions";
+import { act, can, memberWith, type Community } from "./community";
+import { P } from "./shared/permissions";
 import { FormEnd } from "./ui/FormEnd";
 import { Dialog } from "./ui/Dialog";
 import { Notice, Told, say } from "./ui/Notice";
-import { DAY, HOUR, WEEK } from "./removal";
-import type { Invite, Member, RecentMessages, Removal, Removed, Screen } from "./protocol";
+import { DAY, HOUR, WEEK } from "./shared/removal";
+import type { Invite, Member, RecentMessages, Removal, Removed, Screen } from "./shared/protocol";
 import { nameOf } from "./unnamed";
 
 /// Says who reads a reason.

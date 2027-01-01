@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn only_a_saved_map_for_the_reconstructed_checkpoint_is_used() {
-        let read = crate::names_keys::Read::owned();
+        let read = crate::names::names_keys::Read::owned();
         let sequence = read.log().head_sequence;
         let channel = read.channel;
         for (saved_at, saved_channel, pending) in [
@@ -143,7 +143,7 @@ mod tests {
             (sequence, channel + 1, Some(sequence)),
         ] {
             let mut assignment = Assignment::new(GroupMode::Shared);
-            assignment.update(read.log(), &read.e.tracker, &[channel]);
+            assignment.update(read.log(), read.e.tracker(), &[channel]);
             let saved = Checkpoint {
                 sequence: saved_at,
                 names: BTreeMap::from([(99, BTreeSet::from([saved_channel]))]),

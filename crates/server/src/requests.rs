@@ -22,7 +22,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use futures_util::task::AtomicWaker;
 use http_body::{Frame, SizeHint};
-use moose_core::address::Host;
+use moose_identity::address::Host;
 use moose_proto::v1::ErrorCode;
 
 use crate::account::Failure;
@@ -73,8 +73,8 @@ const PIECE: usize = 64 * 1024;
 /// One being worked on ends by itself soon, and where it may wait for long,
 /// how many do at once has a limit of its own, all of them together below
 /// `Most::of_all`: for another server's card (`servers`), for large replies
-/// (`App::relay_waits`), for a move's new server (`App::move_checks`) and
-/// for a device being linked (`link`).
+/// (`relay::Relaying::place_to_wait`), for a move's new server
+/// (`App::move_checks`) and for a device being linked (`link`).
 const ARRIVING: u8 = 0;
 const WORKED_ON: u8 = 1;
 const ANSWERED: u8 = 2;

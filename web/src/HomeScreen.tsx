@@ -5,9 +5,9 @@
 import { useState, type FormEvent } from "react";
 import { arrivedWith, openedAt } from "./arrive";
 import { forgetsUnvisited } from "./keep";
-import { behindDoor, splitDoor, typedUrl } from "./links";
-import { APP } from "./name";
-import { inApp } from "./system";
+import { behindDoor, splitDoor, typedUrl } from "./shared/links";
+import { APP } from "./shared/name";
+import { platform } from "./platform";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Notice } from "./ui/Notice";
 
@@ -47,7 +47,7 @@ export function KeepsAsking({ asked }: { asked?: boolean }) {
   );
 }
 
-const startsAlone = !inApp && matchMedia("(display-mode: standalone)").matches;
+const startsAlone = !platform.inApp && matchMedia("(display-mode: standalone)").matches;
 
 /// On the first page of the app from a Home Screen, which has no address bar:
 /// the invite or setup link to go on with.

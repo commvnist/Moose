@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
-import type { Screen } from "../src/protocol";
+import type { Screen } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { CHROMIUM } from "./engine";
 import { baseScreen } from "./fake/screen";

@@ -1,13 +1,12 @@
 import { useEffect, useState } from "react";
 import { passkeysLikely } from "./passkey";
-import { phonePasskey } from "./phonePasskey";
-import { inApp } from "./system";
+import { platform } from "./platform";
 
 /// Whether this is an app that can't use the account's passkeys here.
 export function useNoPasskeys(): boolean {
-  const [none, setNone] = useState(inApp && !phonePasskey);
+  const [none, setNone] = useState(platform.inApp && !platform.passkey);
   useEffect(() => {
-    if (phonePasskey) void passkeysLikely().then((likely) => setNone(!likely));
+    if (platform.passkey) void passkeysLikely().then((likely) => setNone(!likely));
   }, []);
   return none;
 }

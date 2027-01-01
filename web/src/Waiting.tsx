@@ -1,14 +1,14 @@
 // Who waits to be let in, where a community approves its new members.
 
 import { useCallback, useMemo, useRef } from "react";
-import { time } from "./dates";
-import { act, type Community } from "./Manage";
+import { time } from "./shared/dates";
+import { act, type Community } from "./community";
 import { useNamed } from "./memberGroups";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
 import { LongList } from "./ui/LongList";
 import { Told } from "./ui/Notice";
-import type { Member, Screen } from "./protocol";
+import type { Member, Screen } from "./shared/protocol";
 import { nameInList, NameInList } from "./unnamed";
 
 /// Those a moderator must still approve, who waited longest first.

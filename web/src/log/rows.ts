@@ -2,10 +2,10 @@
 // object for a message that shows the same, so only rows that changed are
 // drawn again.
 
-import { moment } from "../dates";
-import type { ChatMessage, FileInfo, PendingMessage } from "../protocol";
-import type { Reacted, Shown } from "../rich";
-import { Made } from "../sorted";
+import { moment } from "../shared/dates";
+import type { ChatMessage, FileInfo, PendingMessage } from "../shared/protocol";
+import type { Reacted, Shown } from "../shared/rich";
+import { Made } from "../shared/sorted";
 
 /// A row's name: the message's id, or for one sent from this page the name
 /// it had before the server gave it an id, so the row stays the row.

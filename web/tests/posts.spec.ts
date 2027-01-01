@@ -13,13 +13,13 @@ let server: ViteDevServer;
 
 /// What each tab has as `is`.
 async function share() {
-  const { Store } = await import("/src/store.ts" as string);
+  const { Store } = await import("/src/shared/store.ts" as string);
   // As the worker does as it starts: until told, the store waits 3 s.
-  const { setApp } = await import("/src/disk.ts" as string);
+  const { setApp } = await import("/src/shared/disk.ts" as string);
   setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
   const { ForumReading } = await import("/src/forum.ts" as string);
   const { ThreadReading } = await import("/src/thread.ts" as string);
-  const { holesIn, nextBefore } = await import("/src/ranges.ts" as string);
+  const { holesIn, nextBefore } = await import("/src/shared/ranges.ts" as string);
   /// How what the server has beside what it gave stands: null for nothing.
   const moreOf = (span: any) => (span.until ? "more" : nextBefore(span.given) === null ? null : (span.asking ?? "more"));
   const place = { where: "here", root: "r" };
@@ -845,7 +845,8 @@ test("a connection that is back before its loss was noticed has the server asked
     await until(() => !!go);
     f.r.connected();
     go!(null);
-    await until(() => f.posts().length === 2 && f.more() === null);
+    // `more` is null before the server's count is in: it is read from the store after.
+    await until(() => f.posts().length === 2 && f.more() === null && f.posts().some(([id, replies]: number[]) => id === 1 && replies === 400));
     return { thread, forum: [f.posts(), f.more()] };
   });
   expect(seen).toEqual({ thread: [300, "more"], forum: [[[1, 400], [900, 0]], null] });
@@ -1264,7 +1265,7 @@ for (const start of ["empty", "only old", "only new", "a hole", "nothing kept", 
       const page = await tab();
       const seen = await page.evaluate(
         async ([start, seed]) => {
-          const { nextBefore, lacksAmong } = await import("/src/ranges.ts" as string);
+          const { nextBefore, lacksAmong } = await import("/src/shared/ranges.ts" as string);
           let x = seed * 7919 + start.length;
           const chance = (n: number) => ((x = (x * 48271) % 2147483647), x % n);
           let next = 0;

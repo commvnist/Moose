@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Client } from "./client";
 import { Dialog } from "./ui/Dialog";
-import type { FoundMessage, Screen } from "./protocol";
+import type { FoundMessage, Screen } from "./shared/protocol";
 import { orSay } from "./ui/Notice";
 
 // -- Going to a channel ---------------------------------------------------------

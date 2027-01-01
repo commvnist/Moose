@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { createServer, type ViteDevServer } from "vite";
-import type { Request } from "../src/protocol";
+import type { Request } from "../src/shared/protocol";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
@@ -305,10 +305,12 @@ test("the keys of a call work while a word is composed, and one that is let go i
 
 test("a message taken back leaves the title and the answer that another draft has, here and in a channel left since", async ({ page }) => {
   await open(page);
-  const reply = async (text: string) => {
-    await said(page, text).hover();
-    await said(page, text).getByRole("button", { name: "Reply", exact: true }).click();
-  };
+  // The list moves as a message goes into it, and the pointer is over another then.
+  const reply = (text: string) =>
+    expect(async () => {
+      await said(page, text).hover();
+      await said(page, text).getByRole("button", { name: "Reply", exact: true }).click({ timeout: 2_000 });
+    }).toPass();
   const texts = await page.getByRole("log").getByRole("article").evaluateAll((all) => all.slice(-2).map((e) => e.querySelector(".text")?.textContent ?? ""));
   await tell(page, (fake) => fake.wait({ until: Date.now() + 45_000 }));
   await reply(texts[0]);

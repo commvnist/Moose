@@ -8,8 +8,8 @@
 
 use std::sync::atomic::Ordering;
 
-use moose_core::community::{Community, Effect, EntryError};
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_log::community::{Community, Effect, EntryError};
 use moose_proto::{Message as _, v1 as pb};
 use sqlx::{PgConnection, Postgres, Transaction};
 

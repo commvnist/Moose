@@ -1,11 +1,11 @@
 // A message being edited, where it stands.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Shown } from "../rich";
+import type { Shown } from "../shared/rich";
 import { saying } from "../drafts";
 import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
-import type { LinkPreview } from "../protocol";
+import type { LinkPreview } from "../shared/protocol";
 import { FormEnd } from "../ui/FormEnd";
 import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";

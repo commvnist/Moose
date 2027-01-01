@@ -11,10 +11,10 @@ import {
   type KeyboardEvent,
   type Ref,
 } from "react";
-import { fileName } from "../clean";
+import { fileName } from "../shared/clean";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft, onDraftSent, sentDraft } from "../drafts";
 import { named } from "../emoji";
-import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons";
+import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons/index";
 import { useMentions } from "../mentions";
 import { EmojiPicker } from "../EmojiPicker";
 import { useEmojiLibrary } from "../MessageParts";
@@ -30,8 +30,8 @@ import {
   type LinkPreview,
   type TakenBack,
   type UploadChip,
-} from "../protocol";
-import type { Shown } from "../rich";
+} from "../shared/protocol";
+import type { Shown } from "../shared/rich";
 import { client } from "../session";
 import { useHint } from "../ui/hint";
 import { Notice, orSay, say, wordsOf } from "../ui/Notice";

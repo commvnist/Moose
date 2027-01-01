@@ -3,9 +3,9 @@
 use std::cell::RefCell;
 
 use moose_client::{mentions, rich};
-use moose_core::gossip::Heard;
-use moose_core::keys::Purpose;
-use moose_core::member::read_profile;
+use moose_log::gossip::Heard;
+use moose_crypto::keys::Purpose;
+use moose_identity::member::read_profile;
 use moose_e2ee::encryption::{EncryptionError, Opened, key_commitment, verify_sealed};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb};

@@ -2,9 +2,9 @@
 // has them made anew, with what can still be read of them.
 
 import { useState } from "react";
-import type { Screen } from "./protocol";
+import type { Screen } from "./shared/protocol";
 import { client } from "./session";
-import { useRun } from "./Settings";
+import { useRun } from "./settingsState";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";

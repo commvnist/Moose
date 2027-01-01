@@ -5,9 +5,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
-use moose_core::address::Host;
-use moose_core::community::{Community, Hub};
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_log::community::{Community, Hub};
 use moose_proto::v1 as pb;
 
 use crate::peer::{self, PeerHeader};
@@ -248,7 +248,7 @@ pub fn vault(body: &[u8]) -> Option<usize> {
 
 /// What a password sign-up or sign-in sends, sealed by OPAQUE.
 pub fn password_message(which: u8, bytes: &[u8]) -> bool {
-    use moose_core::account::Suite;
+    use moose_identity::account::Suite;
     use opaque_ke::{
         CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
     };

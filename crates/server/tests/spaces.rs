@@ -1050,3 +1050,165 @@ async fn an_unreadable_conversation_keeps_no_other_s_senders() {
     assert!(!due, "what was cleared is still in the table's files");
     drop(server);
 }
+
+/// Every table that holds something of a conversation, by the column naming
+/// which one.
+const STORED: [(&str, &str); 16] = [
+    ("messages", "space"),
+    ("deleted_sends", "space"),
+    ("groups", "space"),
+    ("group_segments", "space"),
+    ("commit_leases", "space"),
+    ("commit_pace", "space"),
+    ("commit_senders", "space"),
+    ("key_packages", "space"),
+    ("attestations", "space"),
+    ("member_presence", "space"),
+    ("member_statuses", "space"),
+    ("call_rooms", "space"),
+    ("call_servers", "space"),
+    ("ban_prefixes", "space"),
+    ("governance_log", "space"),
+    ("spaces", "id"),
+];
+
+/// A row for `space` in each of [`STORED`] that founding it didn't fill
+/// anyway.
+async fn fill(pool: &PgPool, space: u64) {
+    for insert in [
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time)
+             VALUES ($1, 999, decode(repeat('07', 32), 'hex'), 0, '\\x01', 0)",
+        "INSERT INTO deleted_sends (space, mark, message, server_time)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 1, 0)",
+        "INSERT INTO groups (space, channel, epoch, head_sequence) VALUES ($1, 999, 0, 0)",
+        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+             VALUES ($1, 999, 0, 999, 0)",
+        "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at)
+             VALUES ($1, 999, 0, decode(repeat('07', 32), 'hex'), 0)",
+        "INSERT INTO commit_pace
+             (space, group_name, identity, full_at, following_full_at, counted_at)
+             VALUES ($1, 999, decode(repeat('07', 32), 'hex'), now(), now(), now())",
+        "INSERT INTO commit_senders (space, group_name, epoch, identity)
+             VALUES ($1, 999, 0, decode(repeat('07', 32), 'hex'))",
+        "INSERT INTO key_packages (space, device_key, package)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), '\\x01')",
+        "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 0, 0, '\\x01')",
+        "INSERT INTO member_presence (space, identity_key)
+             VALUES ($1, decode(repeat('07', 32), 'hex'))",
+        "INSERT INTO member_statuses (space, member, joined)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 0)",
+        "INSERT INTO call_rooms (room, space, channel, participants)
+             VALUES ('room-' || $1::text, $1, 999, '[]')",
+        "INSERT INTO call_servers (space, channel, via, named_by)
+             VALUES ($1, 999, '', decode(repeat('07', 32), 'hex'))",
+        "INSERT INTO ban_prefixes (space, prefix, ban_sequence, expires_at)
+             SELECT $1, '192.0.2.0/24', min(sequence), now() + interval '1 day'
+             FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(insert)
+            .bind(space as i64)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// How many rows each of [`STORED`] holds for `space`.
+async fn stored(pool: &PgPool, space: u64) -> Vec<(&'static str, i64)> {
+    let mut held = Vec::new();
+    for (table, column) in STORED {
+        let count = format!("SELECT count(*) FROM {table} WHERE {column} = $1");
+        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+            .bind(space as i64)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        held.push((table, rows));
+    }
+    held
+}
+
+/// The tables of [`STORED`] that hold rows among `held`.
+fn holding(held: &[(&'static str, i64)]) -> Vec<&'static str> {
+    held.iter()
+        .filter(|(_, rows)| *rows > 0)
+        .map(|(table, _)| *table)
+        .collect()
+}
+
+/// Two conversations with a row in every table: one Alice and Bob both left,
+/// to purge, and one of Alice's to keep.
+async fn two_filled() -> (TestServer, u64, u64) {
+    let (server, alice, mut a, bob, mut b, gone) = group_with_bob().await;
+    let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
+    a.submit(leave).await.unwrap();
+    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    b.submit(leave).await.unwrap();
+    let kept = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    a.open_space(kept).await.unwrap();
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    for space in [gone, kept] {
+        fill(&server.pool, space).await;
+        assert_eq!(holding(&stored(&server.pool, space).await), tables_but(&[]));
+    }
+    (server, gone, kept)
+}
+
+fn tables_but(left_out: &[&str]) -> Vec<&'static str> {
+    STORED
+        .iter()
+        .map(|(table, _)| *table)
+        .filter(|table| !left_out.contains(table))
+        .collect()
+}
+
+#[tokio::test]
+async fn deleting_an_unused_conversation_empties_every_table_of_it_alone() {
+    let (server, gone, kept) = two_filled().await;
+    let before = stored(&server.pool, kept).await;
+    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
+    assert!(service.delete_if_unused(false).await.unwrap());
+    assert!(holding(&stored(&server.pool, gone).await).is_empty());
+    assert_eq!(stored(&server.pool, kept).await, before);
+}
+
+#[tokio::test]
+async fn purging_a_conversation_deleted_elsewhere_leaves_what_the_deleter_takes() {
+    let (server, gone, kept) = two_filled().await;
+    let before = stored(&server.pool, kept).await;
+    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
+    // As on hearing that another process deleted the space.
+    service.sync_to(None, None).await.unwrap();
+    service.purge_if_deleted_elsewhere().await.unwrap();
+    assert_eq!(
+        holding(&stored(&server.pool, gone).await),
+        ["ban_prefixes", "governance_log", "spaces"]
+    );
+    assert_eq!(stored(&server.pool, kept).await, before);
+}
+
+#[tokio::test]
+async fn purging_a_conversation_moved_long_ago_keeps_its_log_and_attestations() {
+    let (server, gone, kept) = two_filled().await;
+    let before = stored(&server.pool, kept).await;
+    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
+    service.adopt_superseded(Some(pb::Superseded {
+        domain: "b.example".into(),
+        space: 1,
+        ..Default::default()
+    }));
+    sqlx::query("UPDATE spaces SET superseded_at = now() - interval '8 days' WHERE id = $1")
+        .bind(gone as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    service.purge_if_moved_long_ago().await.unwrap();
+    assert_eq!(
+        holding(&stored(&server.pool, gone).await),
+        ["attestations", "ban_prefixes", "governance_log", "spaces"]
+    );
+    assert_eq!(stored(&server.pool, kept).await, before);
+}

@@ -3,17 +3,17 @@
 // A list of messages by number, as other channels have (reading.ts), would
 // lose posts among replies: fifty of those in one thread are as many messages
 // as fifty posts. So a forum is read by posts, a page at a time: first those
-// this device kept (store.ts, `History.posts`), and at their end those its
+// this device kept (store/history.ts, `History.posts`), and at their end those its
 // server still has. The server is asked for what is shown of the kept ones
 // too, once each time this device connects: it knows of replies that never
 // came here.
 
-import { Given, lacksAmong, NEWEST } from "./ranges";
-import { isBefore, type Cursor, type Told } from "./postIndex";
-import type { Asking, ChatMessage, Span, ThreadHere } from "./protocol";
-import { isRow, type Around, type Shelf } from "./reading";
-import type { History, KeptMessage, ListedPost, SomePosts } from "./store";
-import { hereOf } from "./threads";
+import { Given, lacksAmong, NEWEST } from "./shared/ranges";
+import { isBefore, type Cursor, type Told } from "./shared/postIndex";
+import type { Asking, ChatMessage, Span, ThreadHere } from "./shared/protocol";
+import { isRow, type Around, type Shelf } from "./shared/reading";
+import type { History, KeptMessage, ListedPost, SomePosts } from "./shared/store";
+import { hereOf } from "./shared/threads";
 
 /// Posts read at a time.
 const PAGE = 50;

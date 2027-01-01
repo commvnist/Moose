@@ -2,7 +2,7 @@
 // a new browser or app gets a blank page there.
 
 import { useEffect, useState } from "react";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import { client } from "./session";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";

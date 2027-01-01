@@ -10,6 +10,9 @@ doesn't exist.
 
 ### Fixed
 
+- **Tab no longer throws you out of a long list,** such as its banned people:
+  going through it quickly, on a slow device or after scrolling away, the next
+  press could land at the other end of the list.
 - **A photo taken back can no longer look as if it will go with its hidden
   data.** Where only the server still has it, without that data, unticking
   "Remove hidden data" now says under the photo that it is already removed.
@@ -19,6 +22,12 @@ doesn't exist.
   other change.
 - **Two takeovers at once no longer leave a conversation that no server takes
   messages for.**
+- **A file waiting to be uploaded is no longer mixed up with the next one you
+  attach** when a conversation or community goes on at another server in
+  between.
+- **A copy kept by a server of several processes is up to date at all of them
+  at once.** For up to five seconds after a change, some could show it as it
+  was before and refuse to take over for a server that fails.
 
 ## [0.18.0] - 2026-12-28
 

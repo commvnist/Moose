@@ -2,10 +2,10 @@
 // stops: on a stand-in for the connection that can be cut after any change.
 
 import { test, expect } from "@playwright/test";
-import { P } from "../src/permissions";
-import { createPrivate, keepClosed } from "../src/privateChannel";
-import type { Hands } from "../src/removal";
-import type { Action, Overwrite, View } from "../src/protocol";
+import { P } from "../src/shared/permissions";
+import { createPrivate, keepClosed } from "../src/shared/privateChannel";
+import type { Hands } from "../src/shared/removal";
+import type { Action, Overwrite, View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -15,7 +15,7 @@ const EVERYONE = 0;
 
 /// A community with a category "Projects" (5), on a server that takes `takes`
 /// changes and then goes quiet, or refuses. Permissions follow as in
-/// crates/core/src/community.rs: a channel made in a category follows it, and
+/// crates/log/src/community.rs: a channel made in a category follows it, and
 /// keeps what it had through it once that is deleted.
 function community(takes: number, permissions: number, refuses = "") {
   type Chan = { id: number; category: number | null; synced: boolean; own: Overwrite[]; name: string };

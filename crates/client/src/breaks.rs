@@ -16,9 +16,9 @@ use moose_proto::v1::event::Event as E;
 use moose_proto::v1::server_frame::Frame;
 use moose_proto::v1::{self as pb, ErrorCode};
 
-use crate::names_keys::Read;
-use crate::sealed::random_below;
-use crate::tests::engine;
+use crate::engine::tests::engine;
+use crate::names::names_keys::Read;
+use crate::random_below;
 use crate::{Assignment, Engine, Event, GroupMode, Reply, Request};
 
 /// A frame's way to the server or back.
@@ -325,12 +325,12 @@ fn document_of(keys: &crate::Keys, recovery: &moose_core::identity::RecoveryKey)
 /// `e`'s person lists `more` devices that nobody has beside its own.
 fn listing(e: &Engine, version: u64, more: usize) -> (SigningKey, Change) {
     use moose_core::identity::{issue_device_certificate, next_document};
-    let who = SigningKey::from_seed(&e.keys.identity.to_seed());
+    let who = SigningKey::from_seed(&e.keys().identity.to_seed());
     let nobodys = |_| {
         let device = SigningKey::generate().public();
         issue_device_certificate(&who, device, "Phone", 1)
     };
-    let document = next_document(&who, &e.keys.document, |content| {
+    let document = next_document(&who, &e.keys().document, |content| {
         content.devices.extend((0..more).map(nobodys));
         content.version = version;
     });
@@ -363,15 +363,15 @@ impl World {
             for n in s.online - s.breakers..s.online {
                 let key = moose_core::identity::RecoveryKey::generate();
                 let e = &mut others[n - 1];
-                e.keys.document = document_of(&e.keys, &key);
+                e.keys_mut().document = document_of(e.keys(), &key);
                 recovery.insert(n, key);
             }
         }
         for other in &others {
-            let who = SigningKey::from_seed(&other.keys.identity.to_seed());
+            let who = SigningKey::from_seed(&other.keys().identity.to_seed());
             let join = pb::Join {
                 invite_code: b"welcome".to_vec(),
-                identity_document: Some(other.keys.document.clone()),
+                identity_document: Some(other.keys().document.clone()),
                 ..Default::default()
             };
             r.write(&who, Change::Join(join), None);
@@ -383,13 +383,13 @@ impl World {
             }
         }
         let counted = r.e.current_readers(r.channel).unwrap().counted();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         let mut server = Server {
-            log: r.e.log.clone(),
+            log: r.e.log().to_vec(),
             ..Server::default()
         };
         for e in others.iter().chain([&r.e]) {
-            let device = &e.device;
+            let device = &e.device();
             let some = (0..10).map(|_| device.key_package().unwrap()).collect();
             let last = device.last_resort_key_package().unwrap();
             let key = device.device_key().to_vec();
@@ -397,23 +397,27 @@ impl World {
         }
         others.truncate(s.online + s.returning - 1);
         let first = r.e.first_names_key().unwrap();
-        let log = r.e.log.clone();
+        let log = r.e.log().to_vec();
         for e in &mut others {
-            e.assignment = Assignment::new(GroupMode::PerChannel);
+            e.set_assignment(Assignment::new(GroupMode::PerChannel));
             e.set_time(now);
             for entry in &log {
                 e.take_entry(entry);
             }
             e.offer_names_key(first);
-            (e.signed_in, e.names_key_looked, e.member) = (true, true, true);
+            e.set_signed_in(true);
+            e.set_names_key_looked(true);
+            e.set_member(true);
         }
         let mut apps = vec![r.e];
         apps.append(&mut others);
         let online: BTreeSet<PublicKey> = apps.iter().map(Engine::identity).collect();
         for e in &mut apps {
-            (e.online, e.presence_known) = (online.clone().into_iter().collect(), true);
-            (e.published, e.packages_dated) = (true, Some((0, u64::MAX)));
-            e.server_clock.heard(e.now, e.now);
+            e.set_online(online.clone().into_iter().collect());
+            e.set_presence_known(true);
+            e.set_published(true);
+            e.set_packages_dated(Some((0, u64::MAX)));
+            e.hear_server_clock(e.now(), e.now());
         }
         let many = apps.len();
         Self {
@@ -499,16 +503,16 @@ impl World {
             }
         }
         if let Some(&since) = self.back.get(&n) {
-            let slot = &self.apps[n].slots[&self.channel];
-            let epoch = slot.group.as_ref().map(crate::Group::epoch);
-            if epoch == Some(self.server.epoch) && !slot.unordered {
+            let slot = &self.apps[n].slots()[&self.channel];
+            let epoch = slot.group().as_ref().map(crate::Group::epoch);
+            if epoch == Some(self.server.epoch) && !slot.unordered() {
                 self.returns.push(self.now - since);
                 self.back.remove(&n);
             }
         }
         if n == 0 {
-            let slot = self.apps[0].slots.get(&self.channel);
-            let inside = slot.is_some_and(|s| s.group.is_some() && !s.unordered);
+            let slot = self.apps[0].slots().get(&self.channel);
+            let inside = slot.is_some_and(|s| s.group().is_some() && !s.unordered());
             match (inside, self.out_since) {
                 (false, None) => self.out_since = Some(self.now),
                 (true, Some(since)) => {
@@ -560,7 +564,7 @@ impl World {
     fn ranked(&self, head: u64, but: usize) -> Vec<Vec<u8>> {
         let on = (0..self.apps.len()).filter(|n| *n != but && !self.away.contains(n));
         let on = on.filter(|n| !self.armed || !self.breakers().contains(n));
-        let mut on: Vec<_> = on.map(|n| self.apps[n].device.device_key()).collect();
+        let mut on: Vec<_> = on.map(|n| self.apps[n].device().device_key()).collect();
         on.sort_by_key(|d| committer_order(self.channel, head, d));
         on.iter().take(8).map(|d| d.to_vec()).collect()
     }
@@ -836,7 +840,7 @@ impl World {
     }
 
     fn is_in(&self, n: usize, tree: &[u8]) -> bool {
-        let device = self.apps[n].device.device_key();
+        let device = self.apps[n].device().device_key();
         tree.windows(32).any(|w| w == device.as_bytes())
     }
 
@@ -890,7 +894,7 @@ impl World {
                 refuse(ErrorCode::SpaceMoving)
             }
             Request::PublishKeyPackages(p) => {
-                let key = self.apps[n].device.device_key().to_vec();
+                let key = self.apps[n].device().device_key().to_vec();
                 let adds = moose_e2ee::encryption::key_package_adds;
                 let had = self.server.packages.get(&key);
                 let first = had.is_none_or(|(_, last)| !adds(last)) && adds(&p.last_resort);
@@ -988,7 +992,7 @@ impl World {
                 let stored = pb::StoredMessage {
                     id,
                     channel: m.channel,
-                    sender_device: self.apps[n].device.device_key().to_vec(),
+                    sender_device: self.apps[n].device().device_key().to_vec(),
                     epoch: m.epoch,
                     envelope: m.envelope,
                     server_time: self.now / 1000,
@@ -1056,7 +1060,7 @@ impl World {
                 let head_sequence = self.server.head;
                 self.tell_all(E::ToAddAnew(pb::ToAddAnew {
                     group: a.group,
-                    device: self.apps[n].device.device_key().to_vec(),
+                    device: self.apps[n].device().device_key().to_vec(),
                     head_sequence,
                     ranked: self.ranked(head_sequence, n),
                 }));
@@ -1064,7 +1068,7 @@ impl World {
             }
             // As who changed their keys has the names sealed anew.
             Request::SubmitEntry(s) => {
-                let log = self.apps[0].community.as_ref().unwrap().head_sequence;
+                let log = self.apps[0].community().unwrap().head_sequence;
                 let next = log.max(self.server.entry.0) + 1;
                 let entry = s.entry.unwrap();
                 if crate::decode_entry(&entry).is_none_or(|e| e.sequence != next) {
@@ -1119,7 +1123,7 @@ impl World {
 
     /// `n` lists one more device, or one less.
     fn feed(&mut self, n: usize) {
-        let log = self.apps[0].community.as_ref().unwrap();
+        let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
         if self.server.entry.0 >= sequence {
             // The apps haven't heard of the last one yet.
@@ -1142,7 +1146,7 @@ impl World {
 
     /// Somebody new comes in, unless the apps haven't heard of the last entry yet.
     fn somebody_joins(&mut self) {
-        let log = self.apps[0].community.as_ref().unwrap();
+        let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
         if self.server.entry.0 >= sequence {
             return;
@@ -1150,10 +1154,10 @@ impl World {
         let new = engine();
         let join = pb::Join {
             invite_code: b"welcome".to_vec(),
-            identity_document: Some(new.keys.document.clone()),
+            identity_document: Some(new.keys().document.clone()),
             ..Default::default()
         };
-        let who = SigningKey::from_seed(&new.keys.identity.to_seed());
+        let who = SigningKey::from_seed(&new.keys().identity.to_seed());
         let (at, change) = (self.now / 1000, Change::Join(join));
         let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
         (self.server.unfollowed).push((sequence, self.now, false));
@@ -1231,7 +1235,7 @@ impl World {
         let trick = |n: usize| TRICKS[(n - first) % TRICKS.len()];
         // Not all against the same one.
         let whom = (self.breaks + n) % self.honest();
-        let whom = self.apps[whom].device.device_key();
+        let whom = self.apps[whom].device().device_key();
         let (epoch, start) = (self.server.epoch, self.server.start);
         let ordered = match trick(n) {
             Trick::Unreadable | Trick::Rename => {
@@ -1292,7 +1296,7 @@ impl World {
             let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
             Some(last.clone())
         };
-        let device = &mut self.apps[n].device;
+        let device = self.apps[n].device_mut();
         // With no new keys in them, both changes would be the same.
         device.renews = true;
         let device = &*device;
@@ -1320,14 +1324,14 @@ impl World {
     /// The breaker `n` goes by another identity key from now on.
     fn rename(&mut self, n: usize) {
         use moose_core::identity::{issue_device_certificate, rotate_identity};
-        let log = self.apps[0].community.as_ref().unwrap();
+        let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
         if self.server.entry.0 >= sequence {
             // The apps haven't heard of the last one yet.
             return;
         }
         let (at, new) = (self.now / 1000, SigningKey::generate());
-        let keys = &mut self.apps[n].keys;
+        let keys = self.apps[n].keys_mut();
         let certificate = issue_device_certificate(&new, keys.device.public(), "Laptop", at);
         let rotated = rotate_identity(&self.recovery[&n], &keys.document, &new, &certificate, at);
         let (statement, document) = rotated.unwrap();
@@ -1369,13 +1373,13 @@ impl World {
         }
         let readers = self.apps[0].current_readers(self.channel).unwrap();
         let epoch = self.server.epoch;
-        let one = self.apps[1].device.device_key();
+        let one = self.apps[1].device().device_key();
         let packages = |d: &PublicKey| {
             let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
             (!leaves_out || *d == one).then(|| last.clone())
         };
-        let owner = packages(&self.apps[0].device.device_key());
-        let device = &mut self.apps[n].device;
+        let owner = packages(&self.apps[0].device().device_key());
+        let device = self.apps[n].device_mut();
         (device.renews, device.withholds) = (true, withholds);
         device.spares = owner.filter(|_| spares).into_iter().collect();
         let group = device.create_group(self.channel, epoch, readers.head);
@@ -1406,21 +1410,27 @@ impl World {
     /// group and the breaker's app is in step.
     fn take_out(&mut self, n: usize) {
         self.put(self.now + 100, What::Breaks(n));
-        let victim = self.apps[0].device.device_key();
+        let victim = self.apps[0].device().device_key();
         let app = &mut self.apps[n];
         let Some(readers) = app.current_readers(self.channel) else {
             return;
         };
-        let Some(slot) = app.slots.get_mut(&self.channel) else {
-            return;
+        let mut group = {
+            let Some(slot) = app.slots_mut().get_mut(&self.channel) else {
+                return;
+            };
+            if slot.sent_commit().is_some() || slot.unordered() {
+                return;
+            }
+            let Some(group) = slot.group_mut().take() else {
+                return;
+            };
+            if group.epoch() != self.server.epoch || self.out_since.is_some() {
+                *slot.group_mut() = Some(group);
+                return;
+            }
+            group
         };
-        let quiet = slot.sent_commit.is_none() && !slot.unordered;
-        let Some(group) = slot.group.as_mut().filter(|_| quiet) else {
-            return;
-        };
-        if group.epoch() != self.server.epoch || self.out_since.is_some() {
-            return;
-        }
         let package = self.server.packages[victim.as_bytes().as_slice()].1.clone();
         let renew = moose_e2ee::encryption::Renew {
             regardless: [victim].into(),
@@ -1428,8 +1438,9 @@ impl World {
         };
         let packages = |d: &PublicKey| (*d == victim).then(|| package.clone());
         let made = app
-            .device
-            .reconcile_renewing(group, &readers, &renew, &packages, false);
+            .device()
+            .reconcile_renewing(&mut group, &readers, &renew, &packages, false);
+        *app.slots_mut().get_mut(&self.channel).unwrap().group_mut() = Some(group);
         let Ok(Some(commit)) = made else {
             return;
         };
@@ -1442,14 +1453,20 @@ impl World {
         };
         let ordered = self.order(n, &submit).is_ok();
         let app = &mut self.apps[n];
-        let slot = app.slots.get_mut(&self.channel).unwrap();
-        let group = slot.group.as_mut().unwrap();
+        let mut group = app
+            .slots_mut()
+            .get_mut(&self.channel)
+            .unwrap()
+            .group_mut()
+            .take()
+            .unwrap();
         if ordered {
-            group.merge_own_commit(&app.device).unwrap();
+            group.merge_own_commit(app.device()).unwrap();
             self.breaks += 1;
         } else {
-            group.discard_own_commit(&app.device).unwrap();
+            group.discard_own_commit(app.device()).unwrap();
         }
+        *app.slots_mut().get_mut(&self.channel).unwrap().group_mut() = Some(group);
     }
 
     fn step(&mut self, until: u64) -> bool {
@@ -1528,7 +1545,7 @@ impl World {
     /// Opens or closes the app of somebody who isn't here all the time.
     fn returns(&mut self, n: usize) {
         let who = self.apps[n].identity();
-        let mut online = self.apps[0].online.clone();
+        let mut online = self.apps[0].online().clone();
         let opens = self.away.remove(&n);
         if opens {
             online.insert(who);
@@ -1541,7 +1558,7 @@ impl World {
             self.woken_at[n] = None;
         }
         for e in &mut self.apps {
-            e.online.clone_from(&online);
+            e.online_mut().clone_from(&online);
         }
         // Open for two minutes, and closed for five to ten.
         let after = if opens {
@@ -1553,9 +1570,11 @@ impl World {
         if opens {
             let e = &mut self.apps[n];
             e.set_time(self.now);
-            (e.signed_in, e.names_key_looked) = (true, true);
-            (e.presence_known, e.published) = (true, true);
-            e.packages_dated = Some((0, u64::MAX));
+            e.set_signed_in(true);
+            e.set_names_key_looked(true);
+            e.set_presence_known(true);
+            e.set_published(true);
+            e.set_packages_dated(Some((0, u64::MAX)));
             e.sync_slot(self.channel);
             e.pump();
             self.back.insert(n, self.now);
@@ -1585,7 +1604,7 @@ impl World {
         self.run(first + 30_000);
         let epoch = self.server.epoch;
         for (n, e) in self.apps.iter().enumerate() {
-            let group = e.slots[&self.channel].group.as_ref();
+            let group = e.slots()[&self.channel].group().as_ref();
             assert_eq!(group.map(crate::Group::epoch), Some(epoch), "app {n}");
         }
     }
@@ -1778,7 +1797,7 @@ fn two_come_late() {
     for n in 0..2 {
         w.away.remove(&n);
         w.apps[n].set_time(w.now);
-        w.apps[n].published = false;
+        w.apps[n].set_published(false);
         w.apps[n].publish_once_listed();
         w.apps[n].sync_slot(channel);
         w.apps[n].pump();
@@ -1824,7 +1843,7 @@ fn who_is_back_after_weeks_is_let_in_within_seconds() {
             ..Setting::of(members, 0, Break::Each, 0)
         });
         let channel = w.channel;
-        let back = w.apps[2].device.device_key();
+        let back = w.apps[2].device().device_key();
         let ran_out = (vec![], b"ran out".to_vec());
         w.server.packages.insert(back.to_vec(), ran_out);
         w.returns(2);
@@ -1838,12 +1857,12 @@ fn who_is_back_after_weeks_is_let_in_within_seconds() {
             w.run(70_000);
         }
         for n in 0..2 {
-            let entry = w.apps[n].unclaimable.entry(back).or_default();
+            let entry = w.apps[n].unclaimable_mut().entry(back).or_default();
             (entry.at, entry.times) = (w.now, 8);
         }
         let (starts, epoch) = (w.starts.len(), w.server.epoch);
         w.returns(2);
-        w.apps[2].published = false;
+        w.apps[2].set_published(false);
         w.apps[2].publish_once_listed();
         w.apps[2].pump();
         w.after(2);
@@ -2014,17 +2033,22 @@ impl World {
         let (channel, epoch) = (self.channel, self.server.epoch);
         let e = &mut self.apps[n];
         let readers = e.current_readers(channel).unwrap();
-        let slot = e.slots.get_mut(&channel).unwrap();
-        let old = slot.group.take().unwrap();
+        let old = e
+            .slots_mut()
+            .get_mut(&channel)
+            .unwrap()
+            .group_mut()
+            .take()
+            .unwrap();
         assert_eq!(old.epoch(), epoch);
         let mut keys = old.channel_keys(channel);
         keys.retain(|k| k.epoch < epoch);
-        old.delete(&e.device).unwrap();
+        old.delete(e.device()).unwrap();
         let last = |d: &PublicKey| {
             let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
             Some(last.clone())
         };
-        let device = &e.device;
+        let device = e.device();
         let mut group = device
             .create_group(channel, epoch - 1, readers.head)
             .unwrap();
@@ -2033,16 +2057,17 @@ impl World {
         group.merge_own_commit(device).unwrap();
         group.adopt_channel_keys(channel, keys);
         assert_eq!(group.epoch(), epoch);
-        slot.alone_with = Some(crate::place::AloneWith::nobody(group.start()));
-        slot.group = Some(group);
+        let slot = e.slots_mut().get_mut(&channel).unwrap();
+        *slot.alone_with_mut() = Some(crate::groups::place::AloneWith::nobody(group.start()));
+        *slot.group_mut() = Some(group);
         e.stands_in_another(channel, channel);
         self.notes_key(n);
     }
 
     /// Keeps under which entry the key was made that the app `n` seals with.
     fn notes_key(&mut self, n: usize) {
-        let slot = self.apps[n].slots.get(&self.channel);
-        let group = slot.and_then(|s| s.group.as_ref());
+        let slot = self.apps[n].slots().get(&self.channel);
+        let group = slot.and_then(|s| s.group().as_ref());
         let key = group.and_then(|g| Some((g.key_now(self.channel)?, g.head()?.sequence)));
         if let Some((key, head)) = key {
             self.made.entry(key).or_insert(head);
@@ -2075,8 +2100,8 @@ impl World {
 
     /// The app `n` is opened again, and has the log's entries since.
     fn is_back(&mut self, n: usize) {
-        let log = self.apps[0].log.clone();
-        let known = self.apps[n].log.len();
+        let log = self.apps[0].log().to_vec();
+        let known = self.apps[n].log().len();
         for entry in &log[known..] {
             self.apps[n].take_entry(entry);
         }
@@ -2096,10 +2121,8 @@ impl World {
         if closed {
             let e = &mut self.apps[n];
             let mut restored = Engine::restore(&e.snapshot(), e.hub_name()).unwrap();
-            restored.online.clone_from(&e.online);
-            restored
-                .server_clock
-                .heard(self.now / 1000, self.now / 1000);
+            restored.online_mut().clone_from(e.online());
+            restored.hear_server_clock(self.now / 1000, self.now / 1000);
             *e = restored;
         }
         let next = self.count + 1;
@@ -2126,13 +2149,13 @@ impl World {
         let (channel, epoch) = (self.channel, self.server.epoch);
         for kind in kinds {
             let e = &self.apps[n];
-            let group = e.slots[&channel].group.as_ref();
+            let group = e.slots()[&channel].group().as_ref();
             let Some(group) = group.filter(|g| g.epoch() == epoch) else {
                 return false;
             };
             let content = pb::Content { kind: Some(kind) };
             // Not while its group forms anew.
-            let Ok(envelope) = e.device.seal(group, content, None, e.now) else {
+            let Ok(envelope) = e.device().seal(group, content, None, e.now()) else {
                 return false;
             };
             let said = pb::SendMessage {
@@ -2149,7 +2172,10 @@ impl World {
 
     /// The keys the app `n` had where it stood, up to now.
     fn keys_of(&self, n: usize) -> Vec<pb::EpochKey> {
-        let group = self.apps[n].slots[&self.channel].group.as_ref().unwrap();
+        let group = self.apps[n].slots()[&self.channel]
+            .group()
+            .as_ref()
+            .unwrap();
         let own = |epoch| group.own_keys(self.channel, epoch).into_iter();
         let key = |epoch| {
             own(epoch).map(move |key| pb::EpochKey {
@@ -2195,7 +2221,7 @@ impl World {
 
     /// What the control messages say that `reader` can open.
     fn controls(&self, reader: usize) -> Vec<(u64, pb::content::Kind)> {
-        let group = self.apps[reader].slots[&self.channel].group.as_ref();
+        let group = self.apps[reader].slots()[&self.channel].group().as_ref();
         let opened = |m: &pb::StoredMessage| {
             let opened = group?.open(&m.envelope).ok()?;
             Some((m.id, opened.content.kind?))
@@ -2281,7 +2307,7 @@ fn a_key_is_told_however_long_after() {
         w.come_together();
         let telling_now = |w: &World| {
             let said = |o: &crate::Outgoing| matches!(o, crate::Outgoing::Control(_));
-            w.apps[1].channels[&w.channel].outbox.iter().any(said)
+            w.apps[1].outbox().queue(w.channel).iter().any(said)
         };
         let until = w.now + 60_000;
         let mut due = false;
@@ -2361,7 +2387,7 @@ fn nobody_hides_what_was_written_apart() {
             let readers = w.apps[by].current_readers(w.channel).unwrap();
             let mut holders: Vec<PublicKey> = readers.devices.into_keys().collect();
             if way == ToWhoHasIt {
-                holders = [1, 5, 6].map(|n| w.apps[n].device.device_key()).to_vec();
+                holders = [1, 5, 6].map(|n| w.apps[n].device().device_key()).to_vec();
             }
             let mut keys: Vec<_> = (1..64).map(made_up).collect();
             let mut first = pb::KeysTold::default();
@@ -2506,7 +2532,7 @@ fn who_was_there_reads_what_was_written_apart_and_who_came_later_does_not() {
         let to_all = |t: &pb::KeysTold| t.keys.iter().any(|k| k.epoch <= epoch);
         assert_eq!(told.iter().any(to_all), !newcomer);
         assert_eq!(told.iter().any(|t| !t.sealed.is_empty()), newcomer);
-        let there: Vec<PublicKey> = w.apps.iter().map(|e| e.device.device_key()).collect();
+        let there: Vec<PublicKey> = w.apps.iter().map(|e| e.device().device_key()).collect();
         let there = |of: &[u8]| there.iter().any(|d| d.as_bytes().starts_with(&of[..6]));
         for told in told {
             let steps = told.sealed.iter().flat_map(|s| &s.steps);
@@ -2684,8 +2710,8 @@ fn attack(w: &mut World, by: usize) {
 /// No app but `but` told a key to a device that may not have it.
 fn nobody_was_told_too_much(w: &World, but: usize) {
     let (e, channel) = (&w.apps[0], w.channel);
-    let group = e.slots[&channel].group.as_ref().unwrap();
-    let but = w.apps[but].device.device_key();
+    let group = e.slots()[&channel].group().as_ref().unwrap();
+    let but = w.apps[but].device().device_key();
     let mut told_keys = 0;
     for m in w.server.messages.iter().filter(|m| m.control) {
         let (Ok(o), Some(&head)) = (group.open(&m.envelope), w.said_at.get(&m.id)) else {

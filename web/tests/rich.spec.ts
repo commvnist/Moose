@@ -2,10 +2,10 @@
 // how message text is formatted.
 
 import { test, expect } from "@playwright/test";
-import { deletionKey, emptied } from "../src/deletions";
-import { fold } from "../src/rich";
-import { onlyEmoji, parse, plain } from "../src/markdown";
-import type { ChatMessage } from "../src/protocol";
+import { deletionKey, emptied } from "../src/shared/deletions";
+import { fold } from "../src/shared/rich";
+import { onlyEmoji, parse, plain } from "../src/shared/markdown";
+import type { ChatMessage } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();

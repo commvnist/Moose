@@ -5,8 +5,10 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
-import { time } from "./dates";
+import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { time } from "./shared/dates";
+import { act, can, channelName, roleName, useLocal, type Community } from "./community";
+import { Setting } from "./ui/Setting";
 import { Client } from "./client";
 import { Access } from "./Access";
 import { Audit } from "./Audit";
@@ -14,10 +16,10 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { CopyLink, Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
-import { checkedAs, doubtOf, isDoubted, isUnread } from "./names";
+import { checkedAs, doubtOf, isDoubted, isUnread } from "./shared/names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
-import { P, PERMISSIONS } from "./permissions";
+import { P, PERMISSIONS } from "./shared/permissions";
 import { SLOWMODES } from "./slowmode";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
@@ -27,13 +29,12 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { useNamed } from "./memberGroups";
 import { LongList } from "./ui/LongList";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
-import { Notice, say, Told, wordsOf } from "./ui/Notice";
-import { useLists, useWebhookLinks } from "./webhookLinks";
+import { Notice, Told } from "./ui/Notice";
+import { useLists, useWebhookLinks } from "./ui/webhookLinks";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
-import { STATE_NAMES } from "./status";
+import { STATE_NAMES } from "./shared/status";
 import type {
-  Action,
   AutomodRule,
   BotCard,
   Category,
@@ -44,108 +45,12 @@ import type {
   Role,
   Screen,
   Verification,
-  View,
-} from "./protocol";
+} from "./shared/protocol";
 import { nameInList, nameOf, nameOfBan } from "./unnamed";
-
-export type Community = NonNullable<View["community"]>;
 
 /// What a bot is granted in each channel picked for it: to read, answer
 /// and read back.
 const BOT_GRANT = Number(P.viewChannel | P.sendMessages | P.readMessageHistory);
-
-/// Whether a permission set holds a permission; administrators hold all.
-export function can(permissions: number, bit: bigint): boolean {
-  const p = BigInt(permissions);
-  return (p & P.administrator) !== 0n || (p & bit) !== 0n;
-}
-
-/// The member who has, or once had, the key `id`.
-export function memberWith(community: Community, id: string | null): Member | undefined {
-  return id === null ? undefined : community.members.find((m) => m.id === id || m.earlier?.includes(id));
-}
-
-/// How many acts came to no answer: `useLocal` then drops what it shows.
-let unanswered = 0;
-const waiting = new Set<() => void>();
-const onUnanswered = (listener: () => void) => {
-  waiting.add(listener);
-  return () => void waiting.delete(listener);
-};
-
-/// The change asked for last, with what becomes of it.
-let newest: { change: string; taken: Promise<boolean>; answered: boolean } | null = null;
-
-/// Whether it was taken: if not, the screen's notice says why, or, where it
-/// never came as far, `say`. Never throws. A button pressed again while its
-/// change is on its way asks for nothing more: the server would refuse the
-/// second one, and the person read that it failed.
-export function act(client: Client, action: Action & { anew?: true }): Promise<boolean> {
-  const change = JSON.stringify([client.screen()?.host, action]);
-  if (newest?.change === change && (!newest.answered || client.screen()?.changing)) return newest.taken;
-  const asked = { change, taken: takes(client, action), answered: false };
-  newest = asked;
-  void asked.taken.then((taken) => {
-    asked.answered = true;
-    if (!taken && newest === asked) newest = null;
-  });
-  return asked.taken;
-}
-
-async function takes(client: Client, action: Action & { anew?: true }): Promise<boolean> {
-  try {
-    return await client.request<boolean>({ op: "act", action });
-  } catch (error) {
-    say(wordsOf(error));
-    unanswered++;
-    for (const listener of waiting) listener();
-    return false;
-  }
-}
-
-/// A value shown before the change that sets it has come back: starts as
-/// `value` and follows it whenever it changes, so that several quick
-/// edits each build on the one before instead of on what was last applied.
-/// A change refused (`failures` grows) or never answered drops what was
-/// shown back to `value`.
-export function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
-  const lost = useSyncExternalStore(onUnanswered, () => unanswered);
-  const seen = JSON.stringify([value, failures, lost]);
-  const [state, setState] = useState({ value, seen });
-  if (state.seen !== seen) {
-    setState({ value, seen });
-    return [value, (next) => setState({ value: next, seen })];
-  }
-  return [state.value, (next) => setState({ value: next, seen })];
-}
-
-/// A row of a dialog: what it is at the left, and what can be done about
-/// it, one or two buttons, at the right.
-export function Setting({
-  name,
-  about,
-  mark,
-  children,
-}: {
-  name: string;
-  about?: string;
-  /// How it stands, as a mark after its name.
-  mark?: ReactNode;
-  children?: ReactNode;
-}) {
-  return (
-    <div className="setting">
-      <span>
-        <strong>
-          {name}
-          {mark}
-        </strong>
-        {about && <small className="muted">{about}</small>}
-      </span>
-      {children}
-    </div>
-  );
-}
 
 // -- Ordering -----------------------------------------------------------------
 
@@ -181,13 +86,6 @@ function PositionSelect({ others, value, onChange }: { others: { id: number; nam
 }
 
 // -- Channels and categories --------------------------------------------------
-
-/// Text channel names are lower case with dashes for spaces, as people
-/// type them after #; voice channel names stay as written.
-export function channelName(name: string, voice: boolean): string {
-  const trimmed = name.trim();
-  return voice ? trimmed : trimmed.toLowerCase().replace(/\s+/g, "-");
-}
 
 function CategorySelect({
   categories,
@@ -529,11 +427,6 @@ export function ChannelSettings({
   if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
   if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: <Access {...{ client, screen, community, channel }} /> });
   return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} start={start} onClose={onClose} />;
-}
-
-export function roleName(r: Role | undefined): string {
-  if (!r) return "A deleted role";
-  return r.everyone ? "@everyone" : r.name;
 }
 
 /// A role by its name, with a bar in its colour before it: never a dot,

@@ -4,14 +4,16 @@
 //! Everything that tells members who is here goes through this file, which
 //! leaves out whoever appears offline (status.rs).
 
+pub mod status;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use moose_proto::v1::{self as pb, Hidden};
 
 use crate::community::CommunityService;
-use crate::{App, Outgoing, status};
+use crate::{App, Outgoing};
 
 /// How long members wait to be told of someone whose app may have yet to
 /// say whether they appear offline.
@@ -361,4 +363,16 @@ pub(crate) fn event(identity: PublicKey, online: bool) -> pb::event::Event {
         identity: identity.as_bytes().to_vec(),
         online,
     })
+}
+
+/// Deletes what presence stored for `space`, in the caller's transaction.
+pub(crate) async fn purge_space(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM member_statuses WHERE space = $1")
+        .bind(space)
+        .execute(tx)
+        .await?;
+    Ok(())
 }

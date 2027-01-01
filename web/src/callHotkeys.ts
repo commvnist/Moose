@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 import type { Calls } from "./call";
-import { desktop } from "./desktop";
+import { platform } from "./platform";
 import { hotkeyOf, parseHotkey, useVoiceSettings } from "./voice";
 
 /// The mute key (Settings), while this device is in a call: across the
@@ -11,12 +11,13 @@ export function useMuteKey(calls: Calls, inCall: boolean) {
   const { muteKey } = useVoiceSettings();
   const key = inCall ? muteKey : null;
   useEffect(() => {
-    return desktop?.onMuteKey(() => calls.toggleMuted());
+    return platform.onMuteKey(() => calls.toggleMuted()) ?? undefined;
   }, []);
   useEffect(() => {
-    if (desktop) {
-      void desktop.setMuteKey(key).then((held) => {
-        if (!held && key) console.error(`the system refused the mute key ${key}: another app may hold it`);
+    const held = platform.setMuteKey(key);
+    if (held) {
+      void held.then((ok) => {
+        if (!ok && key) console.error(`the system refused the mute key ${key}: another app may hold it`);
       });
       return;
     }

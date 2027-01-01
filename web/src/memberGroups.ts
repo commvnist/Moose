@@ -4,8 +4,8 @@
 // comes online all the time: only what that changes is looked at again.
 
 import { useMemo } from "react";
-import { same } from "./changes";
-import type { Channel, Member, Role } from "./protocol";
+import { same } from "./shared/changes";
+import type { Channel, Member, Role } from "./shared/protocol";
 import { newStood, put, putIn, runAt, runsOf, type RunOf, type Stood } from "./ui/runs";
 import { nameOf } from "./unnamed";
 

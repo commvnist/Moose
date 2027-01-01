@@ -2,11 +2,8 @@
 // device. Loaded before the app draws, so nothing changes under the eye.
 
 import { localSettings } from "./localSettings";
-import { APPEARANCE } from "./storageNames";
-
-/// The Android app's own windows and what is behind the system's bars
-/// follow the page (Themes.java); the desktop app looks by itself.
-const phone = (globalThis as { mooseTheme?: { chosen(theme: Theme): void } }).mooseTheme;
+import { platform } from "./platform";
+import { APPEARANCE } from "./shared/storageNames";
 
 const THEMES = ["system", "light", "dark"] as const;
 const SIZES = ["small", "normal", "large", "largest"] as const;
@@ -29,7 +26,9 @@ function show() {
   else root.theme = theme;
   if (text === "normal") delete root.text;
   else root.text = text;
-  phone?.chosen(theme);
+  // The Android app's own windows and what is behind the system's bars
+  // follow the page (Themes.java); the desktop app looks by itself.
+  platform.chooseTheme(theme);
 }
 
 show();

@@ -5,8 +5,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
-import type { KeyStoreState, Screen, SignedIn } from "../src/protocol";
-import { STRICT_CHOICES, strictOf } from "../src/strict";
+import type { KeyStoreState, Screen, SignedIn } from "../src/shared/protocol";
+import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";
@@ -157,7 +157,7 @@ const link = { friendLink: "https://here.example/friend#ada@here.example" };
 const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
 const full = { ...home([me, other], null), helpers } as unknown as Screen["home"];
 for (const [name, says, changed, answers] of [
-  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: 1_800_000_000_000, home: home([me], null) }, link],
+  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: Date.now() + 365 * 86_400_000, home: home([me], null) }, link],
   ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
   ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000, lockLeft: true } as unknown as Screen["home"] }, link],
   ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [mallory] }, home: full }, { ...link, lockState: locked }],

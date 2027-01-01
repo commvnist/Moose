@@ -4,8 +4,9 @@
 
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Part } from "../ErrorBoundary";
-import { ChevronLeftIcon, CloseIcon } from "../icons";
+import { ErrorBoundary, Part } from "../ErrorBoundary";
+import { ChevronLeftIcon, CloseIcon } from "../icons/index";
+import { APP } from "../shared/name";
 import { useBack } from "./back";
 
 const FIELD =
@@ -143,5 +144,27 @@ export function Dialog({
       )}
     </dialog>,
     document.body,
+  );
+}
+
+/// The same for a dialog that can't be opened at all. `reset`: which is open.
+export function DialogPart({ reset, onClose, children }: { reset: unknown; onClose: () => void; children: ReactNode }) {
+  return (
+    <ErrorBoundary
+      what="a dialog"
+      reset={reset}
+      fallback={(retry) => (
+        <Dialog title="This can't be shown" onClose={onClose}>
+          <p>Something went wrong here. The rest of {APP} still works.</p>
+          <div className="actions">
+            <button type="button" onClick={() => retry()}>
+              Try again
+            </button>
+          </div>
+        </Dialog>
+      )}
+    >
+      {children}
+    </ErrorBoundary>
   );
 }

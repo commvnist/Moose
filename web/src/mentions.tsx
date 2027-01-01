@@ -4,8 +4,8 @@
 // composer shows "@Name" and sends the token; a message shows the name.
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { doubtOf, shownName } from "./names";
-import type { Member, Role } from "./protocol";
+import { doubtOf, shownName } from "./shared/names";
+import type { Member, Role } from "./shared/protocol";
 
 /// `text` in small letters, for two spellings of one name to be the same: an
 /// accent may be part of its letter or stand behind it, and a Greek word ends
@@ -15,7 +15,7 @@ const small = (text: string) => (/^[\0-\x7f]*$/.test(text) ? text.toLowerCase() 
 const capital = (text: string) => text.slice(0, 1).toUpperCase() + text.slice(1);
 
 /// What follows "@everyone" or "@here" and makes it another word is told by the
-/// engine too (`has_word` in crates/client/src/mentions.rs): were the two not the
+/// engine too (`has_word` in crates/client/src/messages/mentions.rs): were the two not the
 /// same, one would wake everyone with nothing marked in the text.
 const TOKEN = /<@&(\d+)>|<@([0-9a-f]{64})>|@(everyone|here)(?![\p{Alphabetic}\p{N}_\u0300-\u036f])/gu;
 

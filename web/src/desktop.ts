@@ -3,7 +3,8 @@
 // page along, so each has what the other knows.
 
 import type { AppServers } from "./appServers";
-import type { KeyStoreError } from "./keyStore";
+import { desktopBridge } from "./platform/electron";
+import type { KeyStoreError } from "./shared/keyStore";
 
 export interface DesktopBridge {
   /// Makes `hotkey` (voice.ts) a shortcut that works across the whole
@@ -58,4 +59,4 @@ export interface LinkPage {
   image: { type: string; bytes: Uint8Array } | null;
 }
 
-export const desktop: DesktopBridge | undefined = (globalThis as { mooseDesktop?: DesktopBridge }).mooseDesktop;
+export const desktop: DesktopBridge | undefined = desktopBridge();

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use moose_e2ee::encryption::{
     CarriedChannel, Commit, Device, EncryptionError, Group, Head, HeldKey, Readers, commit_frame,
     commit_head_hint, key_package_owner, key_package_ref, parse_group_id, trim_welcome,
@@ -35,7 +35,7 @@ pub struct Small {
 
 fn device(n: usize) -> Device {
     let person = &people()[n];
-    let key = moose_core::keys::SigningKey::from_seed(&person.device.to_seed());
+    let key = moose_crypto::keys::SigningKey::from_seed(&person.device.to_seed());
     Device::new(key, person.certificate()).expect("the certificate is its own")
 }
 

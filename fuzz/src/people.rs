@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use moose_core::identity::{RecoveryKey, issue_device_certificate};
-use moose_core::keys::{Purpose, SigningKey};
+use moose_identity::identity::{RecoveryKey, issue_device_certificate};
+use moose_crypto::keys::{Purpose, SigningKey};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 
@@ -65,7 +65,7 @@ pub fn binding(by: usize, member: usize) -> pb::MemberBinding {
         address: document.address,
         display_name: document.display_name,
         version: document.version,
-        salt: moose_core::member::salt(&people()[member].key).to_vec(),
+        salt: moose_identity::member::salt(&people()[member].key).to_vec(),
     }
 }
 

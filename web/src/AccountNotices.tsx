@@ -3,19 +3,20 @@
 // done it.
 
 import { useEffect, useState } from "react";
-import { APP } from "./name";
-import { full, sentence, when } from "./dates";
+import { APP } from "./shared/name";
+import { full, sentence, when } from "./shared/dates";
 import { localSettings } from "./localSettings";
 import { useNoPasskeys } from "./noPasskeys";
 import { useNotice } from "./notices";
-import type { HomeScreen, Screen } from "./protocol";
+import type { HomeScreen, Screen } from "./shared/protocol";
 import { client } from "./session";
-import { ChangeKeys, openSettings, useRun } from "./Settings";
+import { ChangeKeys } from "./changeKeys";
+import { openSettings, useRun } from "./settingsState";
 import { ShutOut } from "./ShutOut";
 import { ChangePassword } from "./SignIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { PASSWORD_LATER } from "./storageNames";
+import { PASSWORD_LATER } from "./shared/storageNames";
 import { Notice, say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>

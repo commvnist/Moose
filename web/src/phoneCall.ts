@@ -2,14 +2,15 @@
 // the screen is locked (InCall.java), for which it has to know of the call.
 
 import type { Calls } from "./call";
+import { callBridge } from "./platform/androidBridges";
 
-interface PhoneCall {
+export interface PhoneCall {
   /// How this device's call stands; "none" once it is over.
   state(how: "connecting" | "connected" | "none"): void;
 }
 
 export function keepOnPhone(calls: Pick<Calls, "subscribe" | "snapshot" | "leave">) {
-  const phone = (globalThis as { mooseCall?: PhoneCall }).mooseCall;
+  const phone = callBridge();
   if (!phone) return;
   let told = "none";
   calls.subscribe(() => {

@@ -2,11 +2,12 @@
 # Runs the checks a change must pass, the same ones release.sh runs on the
 # commit it releases.
 #
-#   scripts/check.sh [rust | fuzz | web | desktop | android | install | advisories]...
+#   scripts/check.sh [rust | fuzz | web | desktop | android | install | advisories | borders]...
 #
 # Without a name it runs them all, one after another, and stops at the first
-# that fails. Needs what README.md, "Build and test from source" lists, for
-# the checks named; Node 24 runs all of them. A database, a Valkey and the
+# that fails; `borders`, the first part of `rust`, is for running by itself.
+# Needs what README.md, "Build and test from source" lists, for the checks
+# named; Node 24 runs all of them. A database, a Valkey and the
 # call server are started or fetched with Docker unless the MOOSE_TEST_
 # variables name them.
 set -eu
@@ -14,7 +15,7 @@ cd "$(dirname "$0")/.."
 export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 all="rust fuzz web desktop android install advisories"
 for name in "$@"; do
-    case " $all " in *" $name "*) ;; *) echo "There's no check $name, only: $all" >&2; exit 1 ;; esac
+    case " $all borders " in *" $name "*) ;; *) echo "There's no check $name, only: $all borders" >&2; exit 1 ;; esac
 done
 [ "$#" -gt 0 ] || set -- $all
 
@@ -84,8 +85,19 @@ wasm_bindgen() {
         || cargo install --locked wasm-bindgen-cli --version "$want"
 }
 
-rust() {
+# The rules on what may use what, and on what is saved: quick, and nothing to build.
+borders() {
     node scripts/server-dependencies.mjs
+    node scripts/crate-dependencies.mjs
+    node scripts/log-no-openmls.mjs
+    node scripts/table-writers.mjs
+    node scripts/engine-borders.mjs
+    node scripts/client-state.mjs
+    node --test scripts/check-scripts.test.mjs
+}
+
+rust() {
+    borders
     livekit
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings

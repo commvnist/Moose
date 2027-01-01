@@ -4,14 +4,14 @@
 // The worker keeps the choices with the account (worker.ts, `choosePlace`).
 
 import { useId, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent } from "react";
-import { time } from "./dates";
-import { BellIcon, BellOffIcon } from "./icons";
-import { channelPlace, FOR_GOOD, threadPlace } from "./levels";
-import type { Screen, WakeLevel } from "./protocol";
+import { time } from "./shared/dates";
+import { BellIcon, BellOffIcon } from "./icons/index";
+import { channelPlace, FOR_GOOD, threadPlace } from "./shared/levels";
+import type { Screen, WakeLevel } from "./shared/protocol";
 import { client } from "./session";
 import { sliceOf } from "./slice";
-import { openSettings } from "./Settings";
-import { inPhoneApp } from "./system";
+import { openSettings } from "./settingsState";
+import { platform } from "./platform";
 import { say } from "./ui/Notice";
 import { Popover } from "./ui/Popover";
 
@@ -232,7 +232,7 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
           )}
           <p className="fine">
             Devices whose app is closed take this up when it is next opened.
-            {!inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
+            {!platform.inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
           </p>
           {target.kind === "channel" && screen.notify?.on && screen.notify.push?.on && (
             <p className="fine">While the app is closed, you are notified as in {target.community}.</p>

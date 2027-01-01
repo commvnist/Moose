@@ -3,10 +3,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::address::Host;
-use moose_core::encryption::{key_package_owner, key_package_ref};
-use moose_core::keys::{PublicKey, Purpose};
-use moose_core::status::SEALED_BYTES;
+use moose_identity::address::Host;
+use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_e2ee::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 use moose_server::{delivery, failover, fuzzing, network};

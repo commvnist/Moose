@@ -3,12 +3,14 @@
 // do, as JSON. Null elsewhere, before Android 14, and in builds that aren't
 // releases.
 
-interface MoosePasskey {
+import { passkeyBridge } from "./platform/androidBridges";
+
+export interface MoosePasskey {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
 }
 
-const phone = (globalThis as { moosePasskey?: MoosePasskey }).moosePasskey;
+const phone = passkeyBridge();
 const asked = new Map<string, (answer: Record<string, unknown>) => void>();
 
 /// No time ends it, as the person may take long over it; Android ends its
@@ -66,7 +68,13 @@ const named = async () => {
   return response?.ok === true && (response.headers.get("content-type") ?? "").startsWith("application/json");
 };
 
-export const phonePasskey = phone
+export interface PhonePasskey {
+  likely(): Promise<boolean>;
+  make(options: object): Promise<PasskeyJson>;
+  use(options: object): Promise<PasskeyJson>;
+}
+
+export const phonePasskey: PhonePasskey | null = phone
   ? {
       likely: async () => (await ask(phone, "state")).can === true && (await named()),
       make: (options: object) => through("make", { ...options, rp: { ...(options as { rp?: object }).rp, id: location.hostname } }),

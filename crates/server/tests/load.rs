@@ -385,7 +385,7 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
     let general = ids[0];
     let entry = owner_client.entry(&owner.identity, invite(b"load")).await;
     owner_client.submit(entry).await.unwrap();
-    // What an app asks for (crates/client/src/sealed.rs), at most eight kinds
+    // What an app asks for (crates/client/src/outbox/sealed.rs), at most eight kinds
     // a request, and those for mentions in one of their own.
     let mut kinds = vec![(0, Class::Upload, 8)];
     for &channel in &ids {

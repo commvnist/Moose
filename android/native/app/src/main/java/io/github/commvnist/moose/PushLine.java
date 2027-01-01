@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 /**
  * The app's own line to one server: a request that is answered with a push
  * each time there is one, and with an empty line every few minutes
- * (crates/server/src/push_line.rs). It is opened again whenever it ends, until
+ * (crates/server/src/notify/push_line.rs). It is opened again whenever it ends, until
  * the server says that this phone gets no pushes there any more.
  *
  * Its token does nothing but this. Whoever stole it could take the line from

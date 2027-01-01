@@ -6,7 +6,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { type Client, WorkerError } from "../client";
 import { keptDraft } from "../drafts";
-import { FILES_GONE, type PendingMessage, type Request, type UploadChip } from "../protocol";
+import { FILES_GONE, type PendingMessage, type Request, type UploadChip } from "../shared/protocol";
 
 /// A file chosen and not yet among the uploads.
 export interface Adding extends Pick<UploadChip, "id" | "name" | "type" | "size"> {

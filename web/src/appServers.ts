@@ -2,7 +2,7 @@
 // server to use: the Android app's (ServersBridge.java) or the desktop app's
 // (desktop/src/preload.cjs). Absent on the website.
 
-import { desktop } from "./desktop";
+import { platform } from "./platform";
 
 export interface AppServers {
   /// This page's server has an account of the person's here: the app lists it
@@ -13,4 +13,4 @@ export interface AppServers {
   show(server: string): void;
 }
 
-export const appServers: AppServers | undefined = (globalThis as { mooseServers?: AppServers }).mooseServers ?? desktop?.servers;
+export const appServers: AppServers | undefined = platform.servers;

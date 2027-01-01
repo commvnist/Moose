@@ -15,7 +15,7 @@
 
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { localSettings, type LocalSettings } from "./localSettings";
-import { NOTICES } from "./storageNames";
+import { NOTICES } from "./shared/storageNames";
 
 /// In the order they go: something is stopped or lost now; a question that
 /// only the person can answer; something good to know, told once.

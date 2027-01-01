@@ -10,7 +10,7 @@ const FIRST = "11111111111111111111111111111111";
 const SECOND = "22222222222222222222222222222222";
 const global = globalThis as any;
 const real = { fetch: global.fetch, now: Date.now };
-let ways: typeof import("../src/ways");
+let ways: typeof import("../src/shared/ways");
 
 /// A server at `host`: the doors it opens to, and what happens first to a
 /// request.
@@ -48,7 +48,7 @@ test.beforeAll(async () => {
     if (init.mode === "no-cors") return new Response("");
     throw new TypeError("closed");
   };
-  ways = await import("../src/ways");
+  ways = await import("../src/shared/ways");
 });
 test.afterAll(() => {
   global.fetch = real.fetch;

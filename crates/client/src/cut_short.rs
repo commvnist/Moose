@@ -6,9 +6,9 @@ use moose_core::encryption::Head;
 use moose_core::keys::{Purpose, SigningKey};
 
 use super::*;
-use crate::failed::tests::{failure, told};
-use crate::names_keys::{Read, channel};
-use crate::tests::engine;
+use crate::engine::tests::engine;
+use crate::names::names_keys::{Read, channel};
+use crate::requests::failed::tests::{failure, told};
 
 /// A slot goes on to its next step only by the answer to the one before:
 /// else a text goes out twice, and the second answer takes the text
@@ -16,28 +16,33 @@ use crate::tests::engine;
 #[test]
 fn history_refused_while_a_text_is_out_sends_nothing_twice() {
     let mut r = Read::owned();
-    let (slot, now) = (r.channel, r.e.now_ms);
-    let group = r.e.device.create_group(slot, 0, Head::of(r.log())).unwrap();
-    let s = r.e.slots.entry(slot).or_default();
-    (s.group, s.busy, s.again) = (Some(group), true, false);
-    r.e.channels.entry(slot).or_default().ready = true;
+    let (slot, now) = (r.channel, r.e.now_ms());
+    let group =
+        r.e.device()
+            .create_group(slot, 0, Head::of(r.log()))
+            .unwrap();
+    let s = r.e.slots_mut().entry(slot).or_default();
+    *s.group_mut() = Some(group);
+    *s.busy_mut() = true;
+    *s.again_mut() = false;
+    r.e.channels_mut().entry(slot).or_default().set_ready(true);
     r.e.send_text(slot, "one", now);
     r.e.send_text(slot, "two", now);
-    r.e.queue.clear();
-    r.e.requests.clear();
+    r.e.clear_queued_requests();
+    r.e.clear_inflight_requests();
     let sends = |r: &mut Read| {
         let sent = r.requests().into_iter();
         sent.filter(|(_, q)| matches!(q, Request::SendMessage(_)))
             .count()
     };
-    r.e.slots.get_mut(&slot).unwrap().again = false;
+    *r.e.slots_mut().get_mut(&slot).unwrap().again_mut() = false;
     r.e.send_next(slot).unwrap();
     r.e.load_messages(slot, vec![1]);
     r.e.pump();
     assert_eq!(sends(&mut r), 1);
     let history = |p: &Pending| matches!(p, Pending::History { .. });
     r.answer(history, failure(ErrorCode::NotPermitted));
-    assert!(r.e.slots[&slot].busy, "the text is still out");
+    assert!(r.e.slots()[&slot].busy(), "the text is still out");
     // Nor by any other way to the next step.
     r.e.send_next(slot).unwrap();
     r.e.pump();
@@ -50,14 +55,19 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
 fn a_text_the_server_refuses_while_the_conversation_moves_isnt_given_back() {
     for code in [ErrorCode::SpaceMoving, ErrorCode::SpaceMoved] {
         let mut r = Read::owned();
-        let (slot, now) = (r.channel, r.e.now_ms);
-        let group = r.e.device.create_group(slot, 0, Head::of(r.log())).unwrap();
-        let s = r.e.slots.entry(slot).or_default();
-        (s.group, s.busy, s.again) = (Some(group), false, false);
-        r.e.channels.entry(slot).or_default().ready = true;
-        r.e.queue.clear();
-        r.e.requests.clear();
-        r.e.events.clear();
+        let (slot, now) = (r.channel, r.e.now_ms());
+        let group =
+            r.e.device()
+                .create_group(slot, 0, Head::of(r.log()))
+                .unwrap();
+        let s = r.e.slots_mut().entry(slot).or_default();
+        *s.group_mut() = Some(group);
+        *s.busy_mut() = false;
+        *s.again_mut() = false;
+        r.e.channels_mut().entry(slot).or_default().set_ready(true);
+        r.e.clear_queued_requests();
+        r.e.clear_inflight_requests();
+        r.e.events_mut().clear();
         r.e.send_text(slot, "one", now);
         let (mut tries, mut given_back) = (0, 0);
         for second in 0..400 {
@@ -101,7 +111,7 @@ fn a_page_of_changes_that_dont_follow_on_isnt_asked_for_again() {
     let mut r = Read::owned();
     let by = r.owner_key();
     let next = r.log().head_sequence + 1;
-    let entry = sign_entry(&by, next, Some([7; 32]), r.e.now, channel("other"));
+    let entry = sign_entry(&by, next, Some([7; 32]), r.e.now(), channel("other"));
     r.e.fetch_entries();
     r.e.pump();
     r.requests();
@@ -123,7 +133,7 @@ fn a_page_of_changes_that_dont_follow_on_isnt_asked_for_again() {
 fn what_was_not_taken_before_a_connection_ended_goes_out_on_no_other() {
     let mut r = Read::owned();
     r.requests();
-    r.e.keep_open(r.e.now_ms);
+    r.e.keep_open(r.e.now_ms());
     r.e.disconnected();
     assert_eq!(r.requests().len(), 0);
 }
@@ -132,11 +142,11 @@ fn what_was_not_taken_before_a_connection_ended_goes_out_on_no_other() {
 fn a_second_answer_to_one_text_leaves_the_next_queued() {
     for refused in [false, true] {
         let mut r = Read::owned();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         r.e.send_text(channel, "one", now);
         r.e.send_text(channel, "two", now);
-        r.e.queue.clear();
-        r.e.requests.clear();
+        r.e.clear_queued_requests();
+        r.e.clear_inflight_requests();
         let ids = r.e.queued().into_iter().map(|u| u.send_id.to_vec());
         let first = ids.collect::<Vec<_>>().swap_remove(0);
         for _ in 0..2 {
@@ -185,25 +195,25 @@ fn texts_waiting_in_a_channel_that_went_away_are_given_back() {
     let deleted = |channel| Change::DeleteChannel(pb::DeleteChannel { channel });
     for change in [&deleted as &dyn Fn(Id) -> Change, &hidden] {
         let mut r = Read::joined();
-        let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms);
+        let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms());
         r.e.send_text(general, "are you there", now);
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.write(&owner, change(general), None);
         r.e.caught_up();
         let told = told(&mut r);
         assert_eq!(told, [(Some("are you there".into()), UNREADABLE.into())]);
-        assert!(r.e.channels[&general].outbox.is_empty());
+        assert!(r.e.outbox().queue(general).is_empty());
     }
 }
 
 /// The account's document at `version`, with this device in it or another
 /// alone.
 fn document(e: &Engine, version: u64, listed: bool) -> Change {
-    let mut body = pb::IdentityDocument::decode(e.keys.document.body.as_slice()).unwrap();
+    let mut body = pb::IdentityDocument::decode(e.keys().document.body.as_slice()).unwrap();
     if !listed {
         let other = moose_core::identity::issue_device_certificate;
         body.devices = vec![other(
-            &e.keys.identity,
+            &e.keys().identity,
             SigningKey::generate().public(),
             "Phone",
             1,
@@ -211,7 +221,7 @@ fn document(e: &Engine, version: u64, listed: bool) -> Change {
     }
     body.version = version;
     let purpose = Purpose::IdentityDocument;
-    let document = e.keys.identity.sign(purpose, body.encode_to_vec());
+    let document = e.keys().identity.sign(purpose, body.encode_to_vec());
     Change::UpdateIdentity(pb::UpdateIdentity {
         document: Some(document),
     })
@@ -224,15 +234,15 @@ fn document(e: &Engine, version: u64, listed: bool) -> Change {
 fn a_text_waits_while_the_log_doesnt_list_its_device() {
     for refused in [false, true] {
         let mut r = Read::joined();
-        let (general, now) = (r.channel, r.e.now_ms);
+        let (general, now) = (r.channel, r.e.now_ms());
         let head = r.log().head_sequence;
         r.e.send_text(general, "still at home", now);
         if refused {
             // It was with the server as that heard of the other document.
             r.send_queued(head).expect("it goes");
         }
-        r.e.events.clear();
-        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        r.e.events_mut().clear();
+        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
         let others = document(&r.e, 2, false);
         r.write(&me, others, None);
         assert!(!r.e.log_lists_this_device());
@@ -268,11 +278,11 @@ fn a_text_waits_while_the_log_doesnt_list_its_device() {
 fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
     for unlisted in [true, false] {
         let mut r = Read::joined();
-        let (general, now) = (r.channel, r.e.now_ms);
+        let (general, now) = (r.channel, r.e.now_ms());
         let head = r.log().head_sequence;
         r.e.send_text(general, "still at home", now);
         r.send_queued(head).expect("it goes");
-        r.e.events.clear();
+        r.e.events_mut().clear();
         let no = || failure(ErrorCode::NotPermitted);
         r.answer(|p| matches!(p, Pending::Send { .. }), no());
         assert_eq!(told(&mut r), [], "{unlisted}");
@@ -281,9 +291,9 @@ fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
         r.e.sync_channel(general);
         r.e.pump();
         assert_eq!(told(&mut r), [], "{unlisted}");
-        assert!(r.e.fetching_entries);
+        assert!(r.e.fetching_entries());
         if unlisted {
-            let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+            let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
             r.write(&me, document(&r.e, 2, false), None);
         }
         r.answer(
@@ -308,13 +318,13 @@ fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
 #[test]
 fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
     let mut r = Read::joined();
-    let (general, now) = (r.channel, r.e.now_ms);
-    let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+    let (general, now) = (r.channel, r.e.now_ms());
+    let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
     let others = document(&r.e, 2, false);
     r.write(&me, others, None);
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let said = |r: &mut Read| {
-        let events = std::mem::take(&mut r.e.events);
+        let events = std::mem::take(r.e.events_mut());
         let said = |e: &&Event| matches!(e, Event::Failed { message, .. } if message == UNLISTED);
         events.iter().filter(said).count()
     };
@@ -329,7 +339,7 @@ fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
     r.write(&me, own, None);
     r.e.caught_up();
     r.e.tick(now + 4_000 * 60_000);
-    assert_eq!((said(&mut r), r.e.unlisted_at), (0, None));
+    assert_eq!((said(&mut r), r.e.unlisted_at()), (0, None));
 }
 
 /// The first message of its thread was lost with a server that failed: the
@@ -337,7 +347,7 @@ fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
 #[test]
 fn a_reply_whose_thread_is_gone_is_given_back_and_the_next_text_goes() {
     let mut r = Read::joined();
-    let (general, now) = (r.channel, r.e.now_ms);
+    let (general, now) = (r.channel, r.e.now_ms());
     let head = r.log().head_sequence;
     let root = ThreadRef {
         id: 80,
@@ -350,7 +360,7 @@ fn a_reply_whose_thread_is_gone_is_given_back_and_the_next_text_goes() {
     r.e.send_text(general, "in the channel", now);
     let (sent, _) = r.send_queued(head).expect("it goes");
     assert_eq!(sent.thread, 80);
-    r.e.events.clear();
+    r.e.events_mut().clear();
     let gone = "That thread is gone.";
     let no = Reply::Error(pb::Error {
         code: ErrorCode::NotFound.into(),
@@ -367,10 +377,10 @@ fn a_reply_whose_thread_is_gone_is_given_back_and_the_next_text_goes() {
 #[test]
 fn a_text_taken_over_for_a_channel_that_closed_is_given_back() {
     let mut r = Read::joined();
-    let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms);
+    let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms());
     r.write(&owner, hidden(general), None);
     r.e.caught_up();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let since = pb::QueuedSince {
         channel: general,
         text: Some(Queued::text("are you there").saved()),
@@ -380,14 +390,14 @@ fn a_text_taken_over_for_a_channel_that_closed_is_given_back() {
     assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
     let told = told(&mut r);
     assert_eq!(told, [(Some("are you there".into()), UNREADABLE.into())]);
-    assert!(r.e.channels[&general].outbox.is_empty());
+    assert!(r.e.outbox().queue(general).is_empty());
 }
 
 /// What this device holds of the log may be from before it opened again.
 #[test]
 fn a_text_taken_over_isnt_given_back_before_the_log_is_here() {
     let mut r = Read::joined();
-    let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms);
+    let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms());
     r.write(&owner, hidden(general), None);
     r.e.caught_up();
     r.e.fetch_entries();
@@ -415,8 +425,8 @@ fn a_text_taken_over_isnt_given_back_before_the_log_is_here() {
 #[test]
 fn what_waits_is_given_back_to_who_was_removed_while_away() {
     let mut r = Read::joined();
-    let (general, now) = (r.channel, r.e.now_ms);
-    r.e.intent = Intent::SignIn;
+    let (general, now) = (r.channel, r.e.now_ms());
+    r.e.set_intent(Intent::SignIn);
     r.e.disconnected();
     r.e.send_text(general, "are you there", now);
     r.e.take();
@@ -424,16 +434,16 @@ fn what_waits_is_given_back_to_who_was_removed_while_away() {
         member,
         ..Default::default()
     };
-    r.e.ready(ready(false));
+    r.e.server_ready(ready(false));
     assert!(r.e.is_removed());
     let back = (Some("are you there".into()), REMOVED.into());
     assert_eq!(told(&mut r), [back, (None, REMOVED.into())]);
     // Told once, and nothing goes once they are in again.
     r.e.disconnected();
-    r.e.ready(ready(false));
+    r.e.server_ready(ready(false));
     assert_eq!(told(&mut r), []);
     r.e.disconnected();
-    r.e.ready(ready(true));
+    r.e.server_ready(ready(true));
     assert!(r.e.queued().is_empty());
 }
 
@@ -442,9 +452,9 @@ fn what_waits_is_given_back_to_who_was_removed_while_away() {
 fn a_message_the_server_no_longer_has_waits_for_no_key() {
     let mut r = Read::owned();
     let general = r.channel;
-    let ch = r.e.channels.entry(general).or_default();
+    let ch = r.e.groups_mut().keys_mut(general);
     for id in [4, 5, 6] {
-        ch.missing.note(id, 1, false);
+        ch.groups_mut().missing_note(id, 1, false);
     }
     let lacks = |r: &mut Read| {
         r.e.tell_lacking();
@@ -475,7 +485,7 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
         );
     };
     answer(&mut r, vec![4, 5], &[4]);
-    let held = |r: &Read, id| r.e.channels[&general].missing.remembers(id);
+    let held = |r: &Read, id| r.e.groups().channel(general).groups().missing_remembers(id);
     assert!(held(&r, 4) && !held(&r, 5) && held(&r, 6));
     assert_eq!(lacks(&mut r), None);
     // Deleted by a moderator.
@@ -494,10 +504,15 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
 #[test]
 fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
     let mut r = Read::owned();
-    let (general, now) = (r.channel, r.e.now_ms);
-    let ch = r.e.channels.entry(general).or_default();
-    ch.ready = true;
-    ch.missing.note(4, 1, false);
+    let (general, now) = (r.channel, r.e.now_ms());
+    r.e.channels_mut()
+        .entry(general)
+        .or_default()
+        .set_ready(true);
+    r.e.groups_mut()
+        .keys_mut(general)
+        .groups_mut()
+        .missing_note(4, 1, false);
     r.e.take();
     r.requests();
     r.e.tick(now + 4 * 60_000);
@@ -516,7 +531,7 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
         |p| matches!(p, Pending::History { .. }),
         Reply::Messages(pb::Messages::default()),
     );
-    assert!(!r.e.channels[&general].missing.remembers(4));
+    assert!(!r.e.groups().channel(general).groups().missing_remembers(4));
     assert_eq!(r.e.missing_keys_wakeup(), None);
 }
 
@@ -524,12 +539,12 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
 fn a_change_is_dated_no_earlier_than_the_one_before_it() {
     let mut r = Read::owned();
     r.requests();
-    let (owner, now) = (r.owner_key(), r.e.now_ms);
+    let (owner, now) = (r.owner_key(), r.e.now_ms());
     // Made on a device whose clock is four minutes ahead.
     r.e.set_time(now + 240_000);
     let ahead = r.signed(&owner, channel("plans"), None);
     r.e.set_time(now);
-    r.e.now = now / 1000;
+    r.e.set_now(now / 1000);
     r.e.take_entry(&ahead);
     assert!(r.e.change(channel("notes"), now));
     let made = r.requests().into_iter().find_map(|(_, q)| match q {
@@ -556,13 +571,13 @@ fn a_join_refused_as_dated_too_early_goes_once_more_as_late_as_may_be() {
 fn second_join_after(ahead: u64) -> u64 {
     let owned = Read::owned();
     let mut r = owned.beside(engine());
-    let now = owned.e.now_ms;
+    let now = owned.e.now_ms();
     r.e.set_time(now);
-    r.e.signed_in = true;
-    r.e.server_clock.heard(now / 1000 + ahead, now / 1000);
-    r.e.intent = Intent::Join {
+    r.e.set_signed_in(true);
+    r.e.hear_server_clock(now / 1000 + ahead, now / 1000);
+    r.e.set_intent(Intent::Join {
         invite_code: b"welcome".to_vec(),
-    };
+    });
     let head = pb::Head {
         sequence: owned.log().head_sequence,
         hash: owned.log().head_hash.to_vec(),
@@ -584,13 +599,13 @@ fn second_join_after(ahead: u64) -> u64 {
                 .unwrap()
                 .created_at,
         );
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.answer(
             |p| matches!(p, Pending::Submit(_)),
             failure(ErrorCode::EntryRefused),
         );
         let refused = |e: &Event| matches!(e, Event::AdmissionRefused { .. });
-        let refused = r.e.events.iter().any(refused);
+        let refused = r.e.events().iter().any(refused);
         assert_eq!(refused, dated.len() == 2);
     }
     let now = now / 1000;
@@ -603,13 +618,13 @@ fn second_join_after(ahead: u64) -> u64 {
 fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
     let owned = Read::owned();
     let mut r = owned.beside(engine());
-    r.e.set_time(owned.e.now_ms);
-    r.e.signed_in = true;
-    r.e.joins_late = true;
-    r.e.server_clock.heard(r.e.now, r.e.now);
-    r.e.intent = Intent::Join {
+    r.e.set_time(owned.e.now_ms());
+    r.e.set_signed_in(true);
+    r.e.out.requests.set_joins_late(true);
+    r.e.hear_server_clock(r.e.now(), r.e.now());
+    r.e.set_intent(Intent::Join {
         invite_code: b"welcome".to_vec(),
-    };
+    });
     let head = pb::Head {
         sequence: owned.log().head_sequence,
         hash: owned.log().head_hash.to_vec(),
@@ -626,7 +641,7 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
     let too_early = EntryError::TimeWentBackwards.to_string();
     let told = |r: &mut Read| {
         let refused = |e: &Event| matches!(e, Event::AdmissionRefused { .. });
-        std::mem::take(&mut r.e.events).iter().any(refused)
+        std::mem::take(r.e.events_mut()).iter().any(refused)
     };
     r.e.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
     for tried in 0..=JOINS_AGAIN {
@@ -640,8 +655,8 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
         assert!(r.requests().is_empty(), "it waits");
         let next = r.e.next_wakeup().unwrap_or(0);
         if tried < JOINS_AGAIN {
-            assert!(next <= r.e.now_ms + JOINS_AGAIN_MS);
-            r.e.tick(r.e.now_ms + JOINS_AGAIN_MS);
+            assert!(next <= r.e.now_ms() + JOINS_AGAIN_MS);
+            r.e.tick(r.e.now_ms() + JOINS_AGAIN_MS);
         }
     }
     // Refused for anything else, the person is told at once.
@@ -661,18 +676,18 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
 #[test]
 fn a_join_waits_as_often_on_each_connection() {
     let mut r = Read::owned();
-    r.e.joins_waited = JOINS_AGAIN;
+    r.e.set_joins_waited(JOINS_AGAIN);
     r.e.disconnected();
-    assert_eq!(r.e.joins_waited, 0);
-    r.e.signed_in = true;
-    r.e.joins_waited = JOINS_AGAIN;
+    assert_eq!(r.e.joins_waited(), 0);
+    r.e.set_signed_in(true);
+    r.e.set_joins_waited(JOINS_AGAIN);
     let entry = r.signed(&r.owner_key(), channel("more"), None);
     let submit = Request::SubmitEntry(pb::SubmitEntry::default());
     r.e.request(Pending::Submit(entry), submit);
     r.e.pump();
     let accepted = Reply::EntryAccepted(pb::EntryAccepted::default());
     r.answer(|p| matches!(p, Pending::Submit(_)), accepted);
-    assert_eq!(r.e.joins_waited, 0);
+    assert_eq!(r.e.joins_waited(), 0);
 }
 
 /// Many people may have written just before they were removed.
@@ -682,7 +697,11 @@ fn messages_that_came_late_are_asked_for_together_and_once() {
     let general = r.channel;
     r.requests();
     let asked = |r: &mut Read, late: std::ops::Range<u64>| {
-        r.e.channels.entry(general).or_default().late.extend(late);
+        r.e.channels_mut()
+            .entry(general)
+            .or_default()
+            .late_mut()
+            .extend(late);
         r.e.ask_late(general);
         r.e.pump();
         let asked = r.requests().into_iter().filter_map(|(_, q)| match q {
@@ -710,14 +729,18 @@ fn a_message_that_came_late_is_asked_for_though_a_failover_looks_at_its_number()
                 ..Default::default()
             })
         };
-        let ask = crate::taken_over::Ask::Block(100);
+        let ask = crate::divergence::taken_over::Ask::Block(100);
         let looks = Pending::Numbers { channel, ask };
         r.e.request(looks, ids(100, 150));
         if sent {
             r.e.pump();
             assert_eq!(r.requests().len(), 1);
         }
-        r.e.channels.entry(channel).or_default().late.insert(120);
+        r.e.channels_mut()
+            .entry(channel)
+            .or_default()
+            .late_mut()
+            .insert(120);
         r.e.ask_late(channel);
         r.e.pump();
         let asks = r.requests().into_iter().filter(|(_, q)| match q {
@@ -732,12 +755,12 @@ fn a_message_that_came_late_is_asked_for_though_a_failover_looks_at_its_number()
 #[test]
 fn who_is_refused_the_log_as_no_member_knows_they_were_removed() {
     let mut r = Read::joined();
-    let (general, now) = (r.channel, r.e.now_ms);
+    let (general, now) = (r.channel, r.e.now_ms());
     r.e.send_text(general, "are you there", now);
-    r.e.fetching_entries = false;
+    r.e.set_fetching_entries(false);
     r.e.fetch_entries();
     r.e.pump();
-    r.e.events.clear();
+    r.e.events_mut().clear();
     r.answer(
         |p| matches!(p, Pending::Entries),
         failure(ErrorCode::NotAMember),
@@ -772,14 +795,14 @@ fn refused_history_is_passed_over_only_where_the_log_closed_the_channel() {
             r.write(&owner, hidden(channel), None);
             r.e.caught_up();
         }
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.answer(
             |p| matches!(p, Pending::History { .. }),
             failure(ErrorCode::NotPermitted),
         );
         // An app would take it for read, and a bot start at its first message.
         let read = |e: &Event| matches!(e, Event::HistoryRead { .. });
-        assert!(!r.e.events.iter().any(read));
+        assert!(!r.e.events().iter().any(read));
         assert_eq!(told(&mut r).len(), usize::from(!closed));
     }
 }
@@ -788,7 +811,7 @@ fn refused_history_is_passed_over_only_where_the_log_closed_the_channel() {
 #[test]
 fn joining_is_saved_before_anything_is_written() {
     let mut r = Read::joined();
-    r.e.member = false;
+    r.e.set_member(false);
     r.e.take_keep();
     r.e.caught_up();
     assert!(r.e.is_member());
@@ -805,21 +828,25 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
         let kept: Vec<_> = (0..keys)
             .map(|_| HeldKey::confirmed(at + 1, [5; 32]))
             .collect();
-        r.e.slots.entry(channel).or_default().group = None;
-        let ch = r.e.channels.entry(channel).or_default();
-        (ch.kept_keys, ch.left_out) = (kept.clone(), keys > 0);
+        *r.e.slots_mut().entry(channel).or_default().group_mut() = None;
+        let ch = r.e.groups_mut().keys_mut(channel);
+        *ch.kept_keys_mut() = kept.clone();
+        ch.set_left_out(keys > 0);
         match at {
             0 => r.e.start_group(channel).unwrap(),
             _ => r.e.restart_group(channel, at).unwrap(),
         }
-        let given = r.e.slots[&channel].group.as_ref().unwrap();
+        let given = r.e.slots()[&channel].group().as_ref().unwrap();
         let held = |k: &HeldKey| given.holds_key(channel, k.epoch, &k.key);
         assert!(kept.iter().all(held), "at {at}");
-        assert!(r.e.slots[&channel].unordered && r.e.channels[&channel].kept_keys.is_empty());
+        assert!(
+            r.e.slots()[&channel].unordered()
+                && r.e.groups().channel(channel).kept_keys().is_empty()
+        );
         r.e.drop_unordered(channel).unwrap();
-        let ch = &r.e.channels[&channel];
-        assert_eq!(ch.left_out, keys > 0);
-        assert!(kept.iter().all(|k| ch.kept_keys.contains(k)), "at {at}");
+        let ch = r.e.groups().channel(channel);
+        assert_eq!(ch.left_out(), keys > 0);
+        assert!(kept.iter().all(|k| ch.kept_keys().contains(k)), "at {at}");
     }
 }
 
@@ -827,15 +854,15 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
 #[test]
 fn a_state_with_a_damaged_group_loads_and_comes_into_the_group_again() {
     let mut r = Read::joined();
-    let (channel, now) = (r.channel, r.e.now_ms);
+    let (channel, now) = (r.channel, r.e.now_ms());
     let head = Head::of(r.log());
-    let mut group = r.e.device.create_group(channel, 0, head).unwrap();
+    let mut group = r.e.device().create_group(channel, 0, head).unwrap();
     group.carry(channel, 0, 0, vec![]);
-    r.e.slots.entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     r.e.send_text(channel, "still here", now);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     let load = |state: &pb::ClientState| Engine::restore(&state.encode_to_vec(), "chat.example");
-    assert!(load(&whole).unwrap().slots[&channel].group.is_some());
+    assert!(load(&whole).unwrap().slots()[&channel].group().is_some());
 
     let mut emptied = whole.clone();
     emptied.store.clear();
@@ -850,13 +877,13 @@ fn a_state_with_a_damaged_group_loads_and_comes_into_the_group_again() {
     }
     for (state, keys) in [(emptied, 1), (cut, 1), (keyless, 0)] {
         let e = load(&state).unwrap();
-        assert!(e.slots.get(&channel).is_none_or(|s| s.group.is_none()));
-        let ch = &e.channels[&channel];
-        assert_eq!((ch.kept_keys.len(), ch.left_out), (keys, true));
+        assert!(e.slots().get(&channel).is_none_or(|s| s.group().is_none()));
+        let ch = e.groups().channel(channel);
+        assert_eq!((ch.kept_keys().len(), ch.left_out()), (keys, true));
         assert_eq!(e.queued().len(), 1);
         assert_eq!(e.community().unwrap().head_sequence, r.log().head_sequence);
         // Nothing of it stands in the way of a welcome to that group.
-        assert!(e.device.create_group(channel, 0, head).is_ok());
+        assert!(e.device().create_group(channel, 0, head).is_ok());
     }
 }
 
@@ -866,8 +893,8 @@ fn a_state_with_any_one_value_of_a_group_damaged_loads() {
     let mut r = Read::joined();
     let channel = r.channel;
     let head = Head::of(r.log());
-    let group = r.e.device.create_group(channel, 0, head).unwrap();
-    r.e.slots.entry(channel).or_default().group = Some(group);
+    let group = r.e.device().create_group(channel, 0, head).unwrap();
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     assert!(whole.store.len() > 5);
     for at in 0..whole.store.len() {
@@ -887,13 +914,13 @@ fn a_group_whose_own_place_is_damaged_is_lost_alone() {
     let mut r = Read::joined();
     let channel = r.channel;
     let head = Head::of(r.log());
-    let group = r.e.device.create_group(channel, 0, head).unwrap();
-    r.e.slots.entry(channel).or_default().group = Some(group);
+    let group = r.e.device().create_group(channel, 0, head).unwrap();
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     let held = |state: &pb::ClientState| {
         let e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         assert_eq!(e.log().len(), r.e.log().len());
-        e.slots.get(&channel).is_some_and(|s| s.group.is_some())
+        e.slots().get(&channel).is_some_and(|s| s.group().is_some())
     };
     assert!(held(&whole));
     let own = |e: &&mut pb::StoreEntry| e.key.starts_with(b"OwnLeafNodeIndex");
@@ -909,9 +936,10 @@ fn a_group_whose_own_place_is_damaged_is_lost_alone() {
 #[test]
 fn what_goes_by_no_relay_isnt_sent_by_one() {
     let mut r = Read::owned();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     assert!(r.e.moderates());
-    (r.e.reading, r.e.relaying) = (Some(("b.example".into(), 7)), true);
+    r.e.set_reading(Some(("b.example".into(), 7)));
+    r.e.set_relaying_state(true);
     r.e.take();
     r.e.publish_report_key();
     r.e.fetch_reports(false);
@@ -928,9 +956,10 @@ fn what_goes_by_no_relay_isnt_sent_by_one() {
     });
     assert!(said, "{events:?}");
     // By itself again, once the hub is reached.
-    (r.e.reading, r.e.relaying) = (None, false);
+    r.e.set_reading(None);
+    r.e.set_relaying_state(false);
     r.e.publish_report_key();
     r.e.pump();
     let asks = |(_, q): &(Pending, Request)| matches!(q, Request::SetReportKey(_));
-    assert!(r.e.requests.values().any(asks));
+    assert!(r.e.inflight_requests().values().any(asks));
 }

@@ -11,12 +11,12 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use moose_core::address::Host;
-use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
-use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use moose_core::identity::KnownIdentity;
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_identity::identity::KnownIdentity;
+use moose_log::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
+use moose_log::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
+use moose_log::wait;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sha2::{Digest, Sha256};
@@ -28,15 +28,20 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::Outgoing;
 use crate::bus::Events;
+use crate::calls;
 use crate::collecting::{self, Collecting, Waits};
 use crate::db;
-use crate::delivery::{check_key_packages, store_key_packages};
+use crate::delivery::{self, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
+use crate::presence;
 use crate::told::{self, Stamp};
 
 mod append;
+pub mod log_allowance;
+pub mod spaces;
+pub mod takeovers;
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
@@ -953,20 +958,16 @@ impl CommunityService {
                 return Ok(false);
             }
         }
+        delivery::purge_space(&mut tx, space).await?;
         for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
+        ] {
+            sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+        }
+        presence::purge_space(&mut tx, space).await?;
+        calls::purge_space(&mut tx, space).await?;
+        for delete in [
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
@@ -1093,7 +1094,7 @@ impl CommunityService {
             })
             .map(|(device, owner)| {
                 let order =
-                    moose_core::encryption::committer_order(group, state.head_sequence, device);
+                    moose_log::encryption::committer_order(group, state.head_sequence, device);
                 ((waiting.contains_key(device), order), *device, *owner)
             })
             .collect();
@@ -1104,7 +1105,7 @@ impl CommunityService {
                 channels.iter().any(|&c| {
                     state
                         .channel_permissions(owner, c, now)
-                        .contains(moose_core::permissions::Permissions::SEND_MESSAGES)
+                        .contains(moose_log::permissions::Permissions::SEND_MESSAGES)
                 })
             })
             .take(RANKED)
@@ -1199,7 +1200,7 @@ impl CommunityService {
             g.channels.iter().any(|&c| {
                 state
                     .channel_permissions(owner, c, now)
-                    .contains(moose_core::permissions::Permissions::SEND_MESSAGES)
+                    .contains(moose_log::permissions::Permissions::SEND_MESSAGES)
             })
         });
         let none = Default::default();
@@ -1287,26 +1288,18 @@ impl CommunityService {
         }
         let _writes = self.writes.write().await;
         let mut tx = self.pool.begin().await?;
+        delivery::purge_space(&mut tx, self.sql_space()).await?;
         for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
         ] {
             sqlx::query(delete)
                 .bind(self.sql_space())
                 .execute(&mut *tx)
                 .await?;
         }
+        presence::purge_space(&mut tx, self.sql_space()).await?;
+        calls::purge_space(&mut tx, self.sql_space()).await?;
         tx.commit().await?;
         self.purged.store(true, Relaxed);
         Ok(())
@@ -1340,25 +1333,13 @@ impl CommunityService {
         }
         let _writes = self.writes.write().await;
         let mut tx = self.pool.begin().await?;
-        for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
-            "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
-        ] {
-            sqlx::query(delete)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-        }
+        delivery::purge_space(&mut tx, self.sql_space()).await?;
+        sqlx::query("DELETE FROM member_presence WHERE space = $1")
+            .bind(self.sql_space())
+            .execute(&mut *tx)
+            .await?;
+        presence::purge_space(&mut tx, self.sql_space()).await?;
+        calls::purge_space(&mut tx, self.sql_space()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1625,7 +1606,7 @@ impl CommunityService {
         member: &PublicKey,
         channel: Id,
         now: u64,
-    ) -> moose_core::permissions::Permissions {
+    ) -> moose_log::permissions::Permissions {
         let (permissions, waits_from) = {
             let guard = self.state.read().await;
             let held = self.held.read().expect("held lock");
@@ -1634,7 +1615,7 @@ impl CommunityService {
                     c.channel_permissions(member, channel, now),
                     c.wait_counts_from(member),
                 ),
-                None => return moose_core::permissions::Permissions::NONE,
+                None => return moose_log::permissions::Permissions::NONE,
             }
         };
         // A joiner sets their join entry's time, so a relayed join dated
@@ -1643,7 +1624,7 @@ impl CommunityService {
         if let Some(sequence) = waits_from {
             let stored = self.stored_at(sequence).await.unwrap_or(u64::MAX);
             if stored.saturating_add(community::VERIFICATION_WAIT_SECONDS) > now {
-                return permissions.minus(moose_core::permissions::Permissions::UNVERIFIED_REVOKES);
+                return permissions.minus(moose_log::permissions::Permissions::UNVERIFIED_REVOKES);
             }
         }
         permissions
@@ -1695,7 +1676,7 @@ impl CommunityService {
     }
 
     /// The sequence of the log's newest entry that may narrow what members
-    /// may send or read, which send tokens name ([`moose_core::tokens`]);
+    /// may send or read, which send tokens name ([`moose_crypto::tokens`]);
     /// 0 before the community is founded.
     pub async fn rights(&self) -> u64 {
         self.state.read().await.as_ref().map_or(0, |c| c.rights)
@@ -1800,7 +1781,7 @@ impl CommunityService {
 
     /// Whether `member` may attach files in some channel now.
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
-        use moose_core::permissions::Permissions;
+        use moose_log::permissions::Permissions;
         let guard = self.state.read().await;
         let held = self.held.read().expect("held lock");
         let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
@@ -1848,7 +1829,7 @@ impl CommunityService {
             .iter()
             .filter(|(id, _)| {
                 c.channel_permissions(id, channel, now)
-                    .contains(moose_core::permissions::Permissions::MANAGE_MESSAGES)
+                    .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
             .map(|(id, m)| {
                 let d = m.identity.document();
@@ -1878,7 +1859,7 @@ impl CommunityService {
             .copied()
             .filter(|&ch| {
                 c.channel_permissions(member, ch, now)
-                    .contains(moose_core::permissions::Permissions::MANAGE_MESSAGES)
+                    .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
             .collect()
     }
@@ -1914,7 +1895,7 @@ impl CommunityService {
         wake: &pb::Wake,
         now: u64,
     ) -> Option<Mentioned> {
-        use moose_core::permissions::Permissions;
+        use moose_log::permissions::Permissions;
         let guard = self.state.read().await;
         let c = guard.as_ref()?;
         if c.is_conversation() {
@@ -1963,7 +1944,7 @@ impl CommunityService {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| {
             c.channels.get(&channel).is_some_and(|ch| {
-                ch.kind == moose_core::community::ChannelKind::Voice || c.is_conversation()
+                ch.kind == moose_log::community::ChannelKind::Voice || c.is_conversation()
             })
         })
     }
@@ -2304,7 +2285,7 @@ impl CommunityService {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| {
             c.base_permissions(identity)
-                .contains(moose_core::permissions::Permissions::ADMINISTRATOR)
+                .contains(moose_log::permissions::Permissions::ADMINISTRATOR)
         }) && !self.held_out(identity)
     }
 
@@ -3136,7 +3117,7 @@ impl CommunityService {
             .fetch_optional(&self.pool)
             .await
             .map_err(ServerError::from)?;
-            let owner = package.and_then(|p| moose_core::encryption::key_package_owner(&p));
+            let owner = package.and_then(|p| moose_mls_wire::encryption::key_package_owner(&p));
             let anothers = match owner {
                 Some((owner, signer)) => signer == *device && owner != *was && owner != *is,
                 None if given_back.is_some()
@@ -3684,7 +3665,7 @@ impl CommunityService {
                 .keys()
                 .filter(|m| {
                     c.base_permissions(m)
-                        .intersects(moose_core::gossip::MODERATION)
+                        .intersects(moose_log::gossip::MODERATION)
                 })
                 .map(|m| m.to_vec())
                 .collect()

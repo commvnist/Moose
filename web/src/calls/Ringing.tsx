@@ -2,12 +2,12 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { RING_MS } from "../call";
-import { PhoneIcon, PhoneOffIcon } from "../icons";
-import type { ConversationTab } from "../protocol";
+import { PhoneIcon, PhoneOffIcon } from "../icons/index";
+import type { ConversationTab } from "../shared/protocol";
 import { client } from "../session";
 import { startRing } from "../sounds";
 import { useOwnStatus } from "../Status";
-import { isDnd } from "../status";
+import { isDnd } from "../shared/status";
 import { Avatar } from "../ui/Avatar";
 import { useClear } from "../ui/clear";
 import { orSay } from "../ui/Notice";

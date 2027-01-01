@@ -3,12 +3,14 @@
 // pages then talk as in a browser. Null on the website, in the desktop app,
 // and in an Android app whose WebView is too old for it.
 
-interface MooseMove {
+import { moveBridge, movingBridge } from "./platform/androidBridges";
+
+export interface MooseMove {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
 }
 
-const bridge = (globalThis as { mooseMove?: MooseMove }).mooseMove;
+const bridge = moveBridge();
 
 /// The app answers at once. A tap opens a window for 5 seconds after it.
 const WAIT_MS = 4_000;
@@ -43,13 +45,13 @@ function over(to: MooseMove) {
 /// that no answer came to this try or an earlier one, so that it may have
 /// been. The app goes by the last word.
 export function sayMaking(how: "making" | "failed" | "unsure") {
-  (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage(how);
+  movingBridge()?.postMessage(how);
 }
 
 /// In that window: tells the app that the person does something there, for
 /// `moveUsed`.
 export function sayUsed() {
-  (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage("used");
+  movingBridge()?.postMessage("used");
 }
 
 /// When the person last did something in that window, which lies over this page

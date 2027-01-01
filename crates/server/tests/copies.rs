@@ -723,7 +723,7 @@ async fn a_copy_stopped_at_a_file_goes_on_with_it() {
         .await
         .unwrap();
     until("the copier stopping", || async {
-        b.app.copies.available_permits() == moose_server::moves::COPIES_AT_ONCE
+        b.app.copies.free_places() == moose_server::moves::COPIES_AT_ONCE
     })
     .await;
 

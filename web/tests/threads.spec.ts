@@ -3,8 +3,8 @@
 // root's or a pinned message's id shows no thread and no pin.
 
 import { test, expect } from "@playwright/test";
-import type { ChatMessage } from "../src/protocol";
-import { pinned, repliesOf, repliesSaid, replyCounts, takesNaming } from "../src/threads";
+import type { ChatMessage } from "../src/shared/protocol";
+import { pinned, repliesOf, repliesSaid, replyCounts, takesNaming } from "../src/shared/threads";
 import { Listing } from "../src/log/listing";
 import { watchConsole } from "./console";
 

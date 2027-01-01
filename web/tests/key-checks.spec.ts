@@ -3,7 +3,7 @@
 // (crates/core identity/held.rs); a small stand-in says it here.
 
 import { expect, test } from "@playwright/test";
-import { type Claim, type Compared, type HeldKey, KeyChecks, type KeyDoubt, type Pin } from "../src/keyChecks";
+import { type Claim, type Compared, type HeldKey, KeyChecks, type KeyDoubt, type Pin } from "../src/shared/keyChecks";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;

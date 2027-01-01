@@ -3,11 +3,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::spoiling::Spoiling;
 use super::*;
-use moose_core::address::Address;
-use moose_core::community::{Applied, sign_entry};
-use moose_core::encryption::leaf_key;
-use moose_core::identity::verify_device_certificate;
-use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use moose_identity::address::Address;
+use moose_identity::identity::verify_device_certificate;
+use moose_identity::identity::{
+    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+};
+use moose_log::community::{Applied, sign_entry};
+use moose_mls_wire::encryption::leaf_key;
 use moose_proto::v1::community_entry::Change;
 use openmls_traits::OpenMlsProvider;
 
@@ -109,7 +111,7 @@ impl Log {
         self.by(
             owner,
             Change::CreateInvite(pb::CreateInvite {
-                code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
+                code_hash: moose_log::community::invite_code_hash(&code).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
                 ..Default::default()
@@ -172,7 +174,7 @@ fn deny_everyone(channel: Id, deny: Permissions) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            moose_core::community::EVERYONE,
+            moose_log::community::EVERYONE,
         )),
         allow: 0,
         deny: deny.0,
@@ -280,8 +282,8 @@ fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certifi
     let channel = log.channel(&owner);
     let phone = SigningKey::generate().public();
     let certificate = issue_device_certificate(&bob.identity, phone, "Phone", 2);
-    let listing = moose_core::identity::next_document(&bob.identity, &bob.document(), |c| {
-        moose_core::identity::add_device(c, &certificate)
+    let listing = moose_identity::identity::next_document(&bob.identity, &bob.document(), |c| {
+        moose_identity::identity::add_device(c, &certificate)
     })
     .unwrap();
     let update = |document: &Signed| {
@@ -295,7 +297,7 @@ fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certifi
     // The revoked list alone rules: this document keeps the phone's
     // certificate, which revoking a device drops as well.
     let revoking =
-        moose_core::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone))
+        moose_identity::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone))
             .unwrap();
     log.by(&bob, update(&revoking));
     let readers = log.readers(channel);
@@ -788,8 +790,8 @@ fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
 /// at the same length, whatever it says and whatever log entry goes with it.
 #[test]
 fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
-    use moose_core::identity::{change_recovery, issue_own_certificate, verify_document};
-    use moose_core::member::{MemberKeys, bound_profile, device_key};
+    use moose_identity::identity::{change_recovery, issue_own_certificate, verify_document};
+    use moose_identity::member::{MemberKeys, bound_profile, device_key};
     let head = Head {
         sequence: 0,
         hash: [0; 32],
@@ -2681,10 +2683,10 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
         )
         .unwrap();
     let largest = Signed {
-        body: vec![7; moose_core::community::MAX_ENTRY_BYTES],
+        body: vec![7; moose_log::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
     };
-    let entries = moose_core::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
+    let entries = moose_log::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
     assert!(entries.len() > 1);
     let content = pb::Content {
         kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
@@ -2742,7 +2744,7 @@ fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_large
         })),
     };
     let largest = Signed {
-        body: vec![7; moose_core::community::MAX_ENTRY_BYTES],
+        body: vec![7; moose_log::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
     };
     device
@@ -2985,7 +2987,7 @@ impl Assigned {
         let text: Vec<Id> = state
             .channels
             .iter()
-            .filter(|(_, c)| c.kind == moose_core::community::ChannelKind::Text)
+            .filter(|(_, c)| c.kind == moose_log::community::ChannelKind::Text)
             .map(|(&id, _)| id)
             .collect();
         let before = self.shared.clone();
@@ -3148,7 +3150,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             &mut tracker,
             &owner,
             Change::CreateInvite(pb::CreateInvite {
-                code_hash: moose_core::community::invite_code_hash(&code(p)).to_vec(),
+                code_hash: moose_log::community::invite_code_hash(&code(p)).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
                 ..Default::default()
@@ -3221,7 +3223,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         device_seed: new_device.to_seed(),
         recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
     };
-    let statement = moose_core::identity::sign_rotation(
+    let statement = moose_identity::identity::sign_rotation(
         &rotated.recovery,
         carol.id(),
         rotated.id(),
@@ -3244,7 +3246,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     // the identity is disputed, and its devices read no channel.
     let thief_identity = SigningKey::generate();
     let thief_device = SigningKey::generate();
-    let statement = moose_core::identity::sign_rotation(
+    let statement = moose_identity::identity::sign_rotation(
         &rotated.recovery,
         carol.id(),
         thief_identity.public(),
@@ -3310,8 +3312,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     );
     track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
     let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
-    let listing = moose_core::identity::next_document(&erin.identity, &erin.document(), |c| {
-        moose_core::identity::add_device(c, &certificate)
+    let listing = moose_identity::identity::next_document(&erin.identity, &erin.document(), |c| {
+        moose_identity::identity::add_device(c, &certificate)
     })
     .unwrap();
     track(
@@ -3390,7 +3392,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Category(category)),
             subject: Some(pb::set_overwrite::Subject::Role(
-                moose_core::community::EVERYONE,
+                moose_log::community::EVERYONE,
             )),
             allow: 0,
             deny: Permissions::VIEW_CHANNEL.0,
@@ -3451,7 +3453,7 @@ fn the_reader_tracker_matches_a_full_recomputation_among_channels_that_are_alike
                     let person = Person::new();
                     let code = person.id().to_vec();
                     let invite = Change::CreateInvite(pb::CreateInvite {
-                        code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
+                        code_hash: moose_log::community::invite_code_hash(&code).to_vec(),
                         ..Default::default()
                     });
                     track(&mut log, &mut tracker, &owner, invite);
@@ -3504,7 +3506,7 @@ fn the_reader_tracker_matches_a_full_recomputation_among_channels_that_are_alike
                             _ => Target::Channel(channels[roll(channels.len())]),
                         }),
                         subject: Some(match roll(3) {
-                            0 => Subject::Role(moose_core::community::EVERYONE),
+                            0 => Subject::Role(moose_log::community::EVERYONE),
                             1 => Subject::Role(roles[roll(roles.len())]),
                             _ => Subject::Member(people[roll(people.len())].id().to_vec()),
                         }),
@@ -4161,7 +4163,7 @@ impl Followed {
 /// device starts in the log, each channel must have those it has by itself.
 #[test]
 fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
-    use moose_core::community::{EVERYONE, sign_card};
+    use moose_log::community::{EVERYONE, sign_card};
     use pb::set_overwrite::{Subject, Target};
     let mut done: BTreeMap<u64, u32> = BTreeMap::new();
     // States with two or more channels no rule touches: no bot, and with one.
@@ -4335,16 +4337,17 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                     let certificate =
                         issue_device_certificate(&person.identity, device, "Phone", step + 2);
                     let revoke = next(2) == 0;
-                    let listing = moose_core::identity::next_document(&person.identity, was, |c| {
-                        if revoke && c.devices.len() > 1 {
-                            let newest = c.devices.last().unwrap();
-                            let newest = verify_device_certificate(&person.id(), newest);
-                            c.revoked.push(newest.unwrap().device_key);
-                        } else {
-                            moose_core::identity::add_device(c, &certificate);
-                        }
-                    })
-                    .unwrap();
+                    let listing =
+                        moose_identity::identity::next_document(&person.identity, was, |c| {
+                            if revoke && c.devices.len() > 1 {
+                                let newest = c.devices.last().unwrap();
+                                let newest = verify_device_certificate(&person.id(), newest);
+                                c.revoked.push(newest.unwrap().device_key);
+                            } else {
+                                moose_identity::identity::add_device(c, &certificate);
+                            }
+                        })
+                        .unwrap();
                     document = Some(listing.clone());
                     Change::UpdateIdentity(pb::UpdateIdentity {
                         document: Some(listing),
@@ -4371,7 +4374,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 later = begun;
             }
             let state = &log.state;
-            let free = |c: &&moose_core::community::Channel| state.overwrites_of(c).is_empty();
+            let free = |c: &&moose_log::community::Channel| state.overwrites_of(c).is_empty();
             if state.channels.values().filter(free).count() > 1 {
                 shared[usize::from(state.members.values().any(|m| m.bot.is_some()))] += 1;
             }
@@ -4384,8 +4387,8 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
 /// The document after `was` of `person`, listing `device` too.
 fn also_listing(person: &Person, was: &Signed, device: PublicKey) -> Signed {
     let certificate = issue_device_certificate(&person.identity, device, "Mine", 2);
-    let next = moose_core::identity::next_document(&person.identity, was, |c| {
-        moose_core::identity::add_device(c, &certificate);
+    let next = moose_identity::identity::next_document(&person.identity, was, |c| {
+        moose_identity::identity::add_device(c, &certificate);
     });
     next.unwrap()
 }
@@ -4405,7 +4408,7 @@ fn a_member_without_a_device_is_no_reader() {
     let general = log.channel(&founder);
     log.admit(&founder, &bob);
     let mut followed = Followed::begun(&log);
-    let none = moose_core::identity::next_document(&bob.identity, &bob.document(), |c| {
+    let none = moose_identity::identity::next_document(&bob.identity, &bob.document(), |c| {
         c.devices.clear();
         c.revoked.push(bob.device_key());
     });
@@ -4479,7 +4482,7 @@ fn a_device_stays_with_whoever_listed_it_first() {
             let new = SigningKey::generate();
             let next_device = SigningKey::generate().public();
             let certificate = issue_device_certificate(&new, next_device, "Laptop", 3);
-            let (statement, document) = moose_core::identity::rotate_identity(
+            let (statement, document) = moose_identity::identity::rotate_identity(
                 &alice.recovery,
                 &alice.document(),
                 &new,
@@ -4527,7 +4530,7 @@ fn a_device_listed_before_its_owner_joins_is_theirs_once_the_other_is_out() {
         log.by(&mallory, lists(&listing));
         let code = alice.id().to_vec();
         let invite = Change::CreateInvite(pb::CreateInvite {
-            code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
+            code_hash: moose_log::community::invite_code_hash(&code).to_vec(),
             ..Default::default()
         });
         log.by(&founder, invite);

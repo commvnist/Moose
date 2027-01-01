@@ -3,25 +3,25 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
-import { date } from "./dates";
-import { CopyIcon } from "./icons";
+import { date } from "./shared/dates";
+import { CopyIcon } from "./icons/index";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { saveFile } from "./log/opened";
-import { act, roleName, type Community } from "./Manage";
+import { act, roleName, type Community } from "./community";
 import { useNamed } from "./memberGroups";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { useShownNotice } from "./notices";
 import { Cancelled, openWithPasskey } from "./passkey";
-import { P } from "./permissions";
-import type { Action, Member, Role, Screen } from "./protocol";
+import { P } from "./shared/permissions";
+import type { Action, Member, Role, Screen } from "./shared/protocol";
 import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
 import { client } from "./session";
-import { openSettings } from "./Settings";
-import { inPhoneApp } from "./system";
+import { openSettings } from "./settingsState";
+import { platform } from "./platform";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { ADMIN_SEEN, DATA_SEEN, SETUP } from "./storageNames";
+import { ADMIN_SEEN, DATA_SEEN, SETUP } from "./shared/storageNames";
 import { Notice, Told, say } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
 import { nameInList } from "./unnamed";
@@ -452,7 +452,7 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
           Save as a file
         </button>
         {/* Android's web view can't print. */}
-        {!inPhoneApp && (
+        {!platform.inPhoneApp && (
           <button type="button" onClick={() => printText(file())}>
             Print
           </button>

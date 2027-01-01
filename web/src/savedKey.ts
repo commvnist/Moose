@@ -2,8 +2,8 @@
 // paper, and showing that they have it. And when the app asks again for a key
 // that nobody saved.
 
-import { APP } from "./name";
-import type { Screen } from "./protocol";
+import { APP } from "./shared/name";
+import type { Screen } from "./shared/protocol";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /// How long before this device drops the recovery key it is asked for again,

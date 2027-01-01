@@ -8,7 +8,7 @@ const tree = spawnSync("cargo", [
 if (tree.error) throw tree.error;
 if (tree.status !== 0) process.exit(tree.status ?? 1);
 
-const forbidden = new Set(["moose-client", "moose-e2ee"]);
+const forbidden = new Set(["moose-client", "moose-e2ee", "moose-core"]);
 const path = [];
 let failed = false;
 for (const line of tree.stdout.trim().split(/\r?\n/)) {

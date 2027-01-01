@@ -1,8 +1,8 @@
 // The one picture of a person, conversation or group, at every size.
 
-import { useProfile } from "../profiles";
+import { useProfile } from "../profileStore";
 import { profiles } from "../session";
-import type { Choice } from "../status";
+import type { Choice } from "../shared/status";
 import { StatusMark } from "./StatusMark";
 
 /// How many fills there are: --avatar-0 and up in tokens.css.

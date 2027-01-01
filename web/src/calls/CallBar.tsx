@@ -17,7 +17,7 @@ import {
   SettingsIcon,
   VideoIcon,
   VideoOffIcon,
-} from "../icons";
+} from "../icons/index";
 import { CallAround, goOnAnyway, OpenedWords, remedyOf } from "../Opened";
 import { client } from "../session";
 import { orSay } from "../ui/Notice";

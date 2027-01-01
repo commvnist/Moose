@@ -7,7 +7,7 @@
 // scroll position is left alone: what the guesses got wrong is put right
 // once the list rests (`settle`), or when there is no room left above.
 
-import { changed, type Places } from "../sorted";
+import { changed, type Places } from "../shared/sorted";
 
 /// A hole in the list: rows not held, standing for `height` pixels before
 /// the row at `index`.

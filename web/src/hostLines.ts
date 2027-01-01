@@ -2,9 +2,9 @@
 // for each thing, with the command that changes it. What isn't known isn't
 // said, and nothing is said to work that nobody saw working.
 
-import { dayOf, when } from "./dates";
-import { BACKUP, because, certificate, COPY } from "./host";
-import type { HostState } from "./protocol";
+import { dayOf, when } from "./shared/dates";
+import { BACKUP, because, certificate, COPY } from "./shared/host";
+import type { HostState } from "./shared/protocol";
 
 export interface HostLine {
   id: "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "certificate" | "version" | "updates" | "notice";
