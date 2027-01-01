@@ -10879,6 +10879,56 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
     assert!(shown(&bob_peer) <= had + 1);
 }
 
+/// A list loads posts, not their threads: what changed a post since is
+/// fetched for all of them at once.
+#[tokio::test]
+async fn an_edited_post_is_known_from_the_list_alone() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.engine.send_text(general, "as posted", now_ms());
+    let post = owner_peer.text(general, "as posted").await;
+    let edit = pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: post.id,
+            body: "as edited".into(),
+            target_ref: post.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    owner_peer
+        .engine
+        .send_content(general, edit, Some(root_of(&post)), now_ms());
+    let sent = owner_peer.text(general, "as edited").await;
+    // It went sealed, marked all the same.
+    let stored: (bool, bool) =
+        sqlx::query_as("SELECT headline, sender_device = '' FROM messages WHERE id = $1")
+            .bind(sent.id as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (true, true));
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let listed = alongside(&mut owner_peer, bob_peer.text(general, "as posted")).await;
+    assert_eq!((listed.replies, listed.last_reply), (0, 0));
+    bob_peer.engine.load_headlines(general, vec![post.id]);
+    let edited = alongside(&mut owner_peer, bob_peer.text(general, "as edited")).await;
+    assert_eq!(edited.kind, rich::Kind::Edit { target: post.id });
+    let read = alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::HeadlinesRead { .. })),
+    )
+    .await;
+    let whole = Event::HeadlinesRead {
+        channel: general,
+        roots: vec![post.id],
+        whole: true,
+    };
+    assert_eq!(read, whole);
+}
+
 #[tokio::test]
 async fn a_server_without_the_thread_index_still_shows_replies_in_their_thread_and_the_pins() {
     let (server, _owner, mut owner_peer, general) = set_up().await;

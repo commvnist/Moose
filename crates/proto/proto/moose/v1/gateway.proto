@@ -73,6 +73,9 @@ message ClientFrame {
     AddAnew add_anew = 120;
     ClaimKeyPackages claim_key_packages = 121;
     SendCallKeys send_call_keys = 122;
+    OpenSet open_set = 130;
+    GetSets get_sets = 131;
+    DropSet drop_set = 132;
   }
 }
 
@@ -207,6 +210,11 @@ message Ready {
   // For somebody who is no member by the key they signed in with: that key was
   // changed for another, which is a member's now.
   bool keys_replaced = 27;
+  // The largest file a library channel takes, in bytes before padding; 0:
+  // the server takes no library files.
+  uint64 max_library_file = 28;
+  // The most files in one release set, which the server keeps.
+  uint32 max_release_files = 29;
 }
 
 // Where a failover's new hub goes on in the message ids of the one before.
@@ -633,6 +641,15 @@ message SendMessage {
   // knows no timers, which a channel with timed messages takes no message
   // from. Ignored on a control message, a pin list or a deletion.
   optional uint32 disappears_after = 70;
+  // This message changes what its thread's root shows in a list, such as a
+  // version, a new title or a state, so a list can ask for it alone
+  // (GetHistory.headlines_of). Only for a message in a thread, which an
+  // edit of the root is too; else MALFORMED.
+  bool headline = 53;
+  // The release set this message publishes, 16 bytes (SetOpened.set): all
+  // its files hang on the message, or none do. The server checks that the
+  // set is its sender's, for this channel and thread, and complete.
+  bytes set = 54;
 }
 
 // One message to delete, shown to be the sender's by the secret its
@@ -669,6 +686,22 @@ message Wake {
 message SetWake {
   bytes token = 1; // from the home's POST /v1/push/tokens
   WakeLevel level = 2;
+  // The channels this device chose a level of their own for, and the
+  // threads it follows or not; at most 200 of each, else MALFORMED. They
+  // replace those given before.
+  repeated ChannelWake channels = 3;
+  repeated ThreadWake threads = 4;
+}
+
+message ChannelWake {
+  uint64 channel = 1;
+  WakeLevel level = 2;
+}
+
+message ThreadWake {
+  uint64 channel = 1;
+  uint64 thread = 2; // the root's id
+  bool follow = 3;   // false: not followed, though the device would by itself
 }
 
 enum WakeLevel {
@@ -707,6 +740,7 @@ message StoredMessage {
   // Only in answers to GetHistory.deleted_roots.
   bytes deleted_hash = 61;
   uint64 last_reply = 62;    // the id of the newest of `replies`, 0 for none
+  bool headline = 54;        // as SendMessage.headline
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
@@ -741,6 +775,10 @@ message GetHistory {
   // `deleted_roots` counts. The answer may hold few or none and go on all
   // the same (Messages.next).
   bool by_activity = 71;
+  // Only the headlines (StoredMessage.headline) in the threads of these
+  // roots of the channel (at most 50, else MALFORMED); the other filters
+  // are ignored.
+  repeated uint64 headlines_of = 72;
 }
 
 // Rows with StoredMessage.control carry keys and show nothing.
@@ -914,6 +952,8 @@ message Response {
     HostState host_state = 110;
     KeyPackages key_packages = 121;
     CallKeysSent call_keys_sent = 122;
+    SetOpened set_opened = 130;
+    Sets sets = 131;
   }
 }
 
@@ -1000,6 +1040,12 @@ message CreateUpload {
   bytes read_hash = 3; // SHA-256 of the 32-byte read secret
   // Sealed only: UPLOAD tokens, one per MiB of `size` begun.
   TokenPayment payment = 30;
+  // A file of this release set (SetOpened.set), 16 bytes; signed in only.
+  // The server counts the set's files and refuses one over its limit.
+  bytes set = 40;
+  // With `set`: the sealed file that lists the set's files
+  // (LibraryFiles.list), which isn't counted as one of them.
+  bool list = 41;
 }
 
 message UploadReady {
@@ -1016,6 +1062,54 @@ message UploadReady {
 message RemoveUpload {
   bytes blob = 1;
   bytes attach_secret = 30; // sealed only
+}
+
+// -- Release sets ----------------------------------------------------------
+//
+// The files of one library version, held together until its message
+// publishes them (SendMessage.set). All signed in, by a member who may send
+// and attach files in the channel.
+
+// Opens a set for the item `thread` of the library `channel`. At most 3
+// unfinished ones for each person in a community; one left alone for 24
+// hours, or 7 days old, is cleared.
+message OpenSet {
+  uint64 channel = 1;
+  uint64 thread = 2;   // the item's root id
+  uint64 adds_to = 3;  // a version's message id, 0 for a new version
+}
+
+message SetOpened {
+  bytes set = 1;   // 16 random bytes
+  uint32 room = 2; // how many files it may still take
+}
+
+// One's own unfinished sets in the channel.
+message GetSets {
+  uint64 channel = 1;
+}
+
+message Sets {
+  repeated UnfinishedSet sets = 1;
+}
+
+message UnfinishedSet {
+  bytes set = 1;
+  uint64 thread = 2;
+  uint64 adds_to = 3;
+  uint64 opened_at = 4; // Unix seconds, by the server's clock
+  repeated SetFile files = 5;
+}
+
+message SetFile {
+  bytes blob = 1;
+  uint64 size = 2;   // sealed bytes
+  bool complete = 3; // all of it is held
+}
+
+// Gives up one's own unfinished set and its files.
+message DropSet {
+  bytes set = 1;
 }
 
 message Empty {}
@@ -1540,6 +1634,10 @@ message HostState {
   uint64 asked_nothing = 36;
   // When the certificate ends, once it should have been renewed and wasn't.
   uint64 certificate_ends = 37;
+  // What libraries' files use of the server's space, and the most they may,
+  // in bytes.
+  uint64 library_used = 38;
+  uint64 library_most = 39;
 }
 
 // In space 0, on the server itself, never through a relay, by the owner of

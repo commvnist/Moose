@@ -547,6 +547,8 @@ impl Outbox {
                 size: upload.size,
                 read_hash: upload.read_hash.clone(),
                 payment,
+                set: Vec::new(),
+                list: false,
             };
             let pending = Pending::Upload {
                 handle: upload.handle,

@@ -38,6 +38,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::GiveBack { .. } => "GiveBack",
         Pending::Groups { .. } => "Groups",
         Pending::Head { .. } => "Head",
+        Pending::Headlines { .. } => "Headlines",
         Pending::History { .. } => "History",
         Pending::HostState { .. } => "HostState",
         Pending::Idle { .. } => "Idle",
@@ -403,6 +404,16 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
+            || Pending::Headlines {
+                channel: 1,
+                roots: vec![1],
+                before: 0,
+                page: 1,
+            },
+            Some(Reply::Messages(Default::default())),
+            false,
+        ),
+        (
             || Pending::PinLists {
                 channel: 1,
                 page: 1,
@@ -548,5 +559,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 63, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 64, "a variant has no case: {seen:?}");
 }

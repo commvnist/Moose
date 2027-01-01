@@ -3933,7 +3933,7 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         check_lengths(&entry, body.len())
     };
     type Make = fn(Vec<u8>) -> PbChange;
-    let sealed: [(Field, usize, Make); 11] = [
+    let sealed: [(Field, usize, Make); 12] = [
         (Field::CommunityName, 100, |v| {
             PbChange::Found(pb::Found {
                 sealed_name: v,
@@ -3973,6 +3973,17 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         (Field::ChannelTopic, 1024, |v| {
             PbChange::EditChannel(pb::EditChannel {
                 sealed_topic: Some(v),
+                ..Default::default()
+            })
+        }),
+        (Field::TagName, 30, |v| {
+            PbChange::EditChannel(pb::EditChannel {
+                tags: Some(pb::ForumTags {
+                    tags: vec![pb::ForumTag {
+                        sealed_name: v,
+                        ..Default::default()
+                    }],
+                }),
                 ..Default::default()
             })
         }),
@@ -5186,4 +5197,110 @@ fn whoever_changed_their_keys_since_is_told_by_what_their_recovery_key_signed() 
     );
     let other = change(&alice.recovery, &alice, alice.id(), &keys[2]);
     assert_eq!(behind(&after.state, &keys[2], &[other]), None);
+}
+
+// -- Libraries and tags ------------------------------------------------------
+
+fn made(kind: pb::ChannelKind, forum: bool, library: bool) -> PbChange {
+    PbChange::CreateChannel(pb::CreateChannel {
+        kind: kind as i32,
+        name: "board".into(),
+        forum,
+        library,
+        ..Default::default()
+    })
+}
+
+fn tag(id: u32, name: &str) -> pb::ForumTag {
+    pb::ForumTag {
+        id,
+        name: name.into(),
+        sealed_name: Vec::new(),
+    }
+}
+
+fn tagged(channel: Id, tags: Vec<pb::ForumTag>) -> PbChange {
+    PbChange::EditChannel(pb::EditChannel {
+        channel,
+        tags: Some(pb::ForumTags { tags }),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_library_is_a_text_channel_and_never_a_forum_too() {
+    use pb::ChannelKind::{Text, Voice};
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let mut kept = |kind, forum, library| {
+        let id = log.by(&owner, made(kind, forum, library)).sequence;
+        let channel = &log.state.channels[&id];
+        (channel.forum, channel.library)
+    };
+    assert_eq!(kept(Text, false, true), (false, true));
+    assert_eq!(kept(Text, true, true), (true, false));
+    assert_eq!(kept(Voice, false, true), (false, false));
+}
+
+#[test]
+fn tags_belong_to_forums_and_are_bounded() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let forum = log
+        .by(&owner, made(pb::ChannelKind::Text, true, false))
+        .sequence;
+    let many = |n: u32| (1..=n).map(|id| tag(id, "bug")).collect::<Vec<_>>();
+    log.by(&owner, tagged(forum, many(20)));
+    log.by(&owner, tagged(forum, vec![tag(1, &"x".repeat(30))]));
+    let kept = log.state.channels[&forum].tags.clone();
+    let bad_id = || EntryError::Invalid("a tag needs an id of its own, not 0");
+    for (tags, refused) in [
+        (many(21), EntryError::Limit("tags")),
+        (vec![tag(1, "a"), tag(1, "b")], bad_id()),
+        (vec![tag(0, "a")], bad_id()),
+        (vec![tag(1, "")], EntryError::Limit("tag name")),
+        (vec![tag(1, &"x".repeat(31))], EntryError::Limit("tag name")),
+    ] {
+        assert_eq!(
+            log.try_by(&owner, tagged(forum, tags)).unwrap_err(),
+            refused
+        );
+        assert_eq!(log.state.channels[&forum].tags, kept);
+    }
+    let text = log.by(&owner, channel("talk", 0)).sequence;
+    let library = log
+        .by(&owner, made(pb::ChannelKind::Text, false, true))
+        .sequence;
+    for other in [text, library] {
+        assert_eq!(
+            log.try_by(&owner, tagged(other, vec![tag(1, "a")]))
+                .unwrap_err(),
+            EntryError::Invalid("only a forum has tags")
+        );
+    }
+}
+
+#[test]
+fn tags_are_kept_until_given_anew() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let forum = log
+        .by(&owner, made(pb::ChannelKind::Text, true, false))
+        .sequence;
+    log.by(&owner, tagged(forum, vec![tag(1, "bug")]));
+    log.by(
+        &owner,
+        PbChange::EditChannel(pb::EditChannel {
+            channel: forum,
+            name: Some("reports".into()),
+            ..Default::default()
+        }),
+    );
+    let tags = &log.state.channels[&forum].tags;
+    assert_eq!(
+        (tags.len(), tags[0].id, tags[0].name.as_str()),
+        (1, 1, "bug")
+    );
+    log.by(&owner, tagged(forum, Vec::new()));
+    assert!(log.state.channels[&forum].tags.is_empty());
 }

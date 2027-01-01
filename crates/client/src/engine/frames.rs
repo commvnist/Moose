@@ -420,6 +420,7 @@ impl Engine {
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }
+            | Pending::Headlines { .. }
             | Pending::Numbers { .. }
             | Pending::ControlRows { .. }
             | Pending::Deletions { .. }
@@ -482,6 +483,7 @@ impl Engine {
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }
+            | Pending::Headlines { .. }
             | Pending::Numbers { .. }
             | Pending::PinLists { .. }
             | Pending::ControlRows { .. }

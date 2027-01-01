@@ -17,7 +17,7 @@ const PROTOCOL = [
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
-    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status")
+    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status,name tag")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id")
     // Getting an account back through friends (crates/identity/src/helpers.rs).
     .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-code-mask,helper-tie,helper-set,helper-drop,helper-request")

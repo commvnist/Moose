@@ -850,6 +850,8 @@ pub(crate) async fn opened_ready(
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
         keys_replaced: !member && community.is_replaced(&session.identity).await,
+        max_library_file: 0,
+        max_release_files: 0,
     }
 }
 
@@ -1131,6 +1133,8 @@ async fn run(
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),
             keys_replaced: !member && app.community.is_replaced(&session.identity).await,
+            max_library_file: 0,
+            max_release_files: 0,
         };
         if through_door
             && member
@@ -1739,6 +1743,11 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => to.error(
+            id,
+            &ApiError::malformed(),
+            "release sets aren't kept here yet",
+        ),
         Request::SetStatus(s) => {
             let shown = s.hidden == Some(false);
             match crate::status::set(app, community, &session.identity, s).await {

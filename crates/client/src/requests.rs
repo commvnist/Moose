@@ -348,6 +348,7 @@ impl Requests {
                     | Pending::ControlRows { .. }
                     | Pending::Posts { .. }
                     | Pending::Thread { .. }
+                    | Pending::Headlines { .. }
                     | Pending::History { .. }
                     | Pending::PinLists { .. }
                     | Pending::Reports

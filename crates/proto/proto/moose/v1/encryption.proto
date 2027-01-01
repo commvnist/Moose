@@ -97,6 +97,8 @@ message Content {
     PinList pins = 20;
     KeysTold keys_told = 21;
     KeysWanted keys_wanted = 22;
+    PostState post_state = 23;
+    PollVote poll_vote = 24;
   }
 }
 
@@ -238,6 +240,17 @@ message Text {
   // didn't have it: when it was first sent, Unix seconds, by the sender's
   // clock. 0 otherwise. Apps show it beside the new time.
   uint64 first_sent_at = 111;
+  // At most one of these three, on a library channel alone; apps check it
+  // and ignore them elsewhere. An item's name, and a release's version
+  // name, is `title` (at most 100 characters).
+  LibraryItem library_item = 120;
+  LibraryVersion library_version = 121;
+  LibraryAddition library_addition = 122;
+  // The ids of a forum post's tags (community.proto ForumTag), at most 5,
+  // on its top-level message; apps ignore any other.
+  repeated uint32 tags = 130;
+  // The text is a poll: its question is `body`. Apps check its limits.
+  Poll poll = 140;
 }
 
 enum CallNote {
@@ -305,6 +318,87 @@ message Edit {
   // said and show nothing of this. `body` then says so in words, which
   // apps before 0.7 show in the message's place, as of any edit.
   bool deleted = 60;
+  // What follows an edit says in full: the newest one counts alone. Apps
+  // check their limits and ignore each where it doesn't belong.
+  string title = 70;      // a post's, item's or release's title, ≤ 100 characters
+  PostTags tags = 71;     // a forum post's tags
+  LibraryEdit library = 72; // a library version's
+}
+
+enum LibraryKind {
+  LIBRARY_KIND_UNSPECIFIED = 0;
+  LIBRARY_KIND_RELEASES = 1;
+  LIBRARY_KIND_DOCUMENT = 2;
+}
+
+// A top-level message of a library channel: what its thread holds versions
+// of.
+message LibraryItem {
+  LibraryKind kind = 1;
+}
+
+// A message in an item's thread that publishes a version.
+message LibraryVersion {
+  bool pre_release = 1;
+  uint32 number = 2;      // a document's version, from 1; 0 for a release
+  bytes made_from = 3;    // a document: the ref (as Text.reply_ref) of the version it was made from
+  LibraryFiles files = 4;
+}
+
+// Files added later to a version, beside its own list, which never changes.
+message LibraryAddition {
+  uint64 version = 1;     // the version's server id
+  bytes version_ref = 2;  // as Text.reply_ref
+  LibraryFiles files = 3;
+}
+
+// A release's files: one or the other. `list` is a sealed file holding an
+// encoded LibraryFiles, for a list too long for a message. Apps show at
+// most 1,000 files.
+message LibraryFiles {
+  repeated LibraryFile files = 1;
+  Attachment list = 2;
+}
+
+message LibraryFile {
+  Attachment file = 1;
+  bytes sha256 = 2; // 32 bytes, of the file before sealing
+}
+
+// What an edit says of a version.
+message LibraryEdit {
+  bool pre_release = 1;
+  bool withdrawn = 2;
+  string reason = 3; // why it was withdrawn, ≤ 300 characters
+}
+
+// The ids of a post's tags, at most 5.
+message PostTags {
+  repeated uint32 ids = 1;
+}
+
+// Closes a forum post or marks it solved, or takes that back: by its
+// author or whoever has Manage Messages, which apps check. The newest one
+// counts alone.
+message PostState {
+  uint64 target = 1;      // the post's server id
+  bytes target_ref = 2;   // as Text.reply_ref
+  bool closed = 3;
+  bool solved = 4;
+}
+
+message Poll {
+  repeated string options = 1; // 2 to 10, each 1 to 100 characters
+  bool several = 2;            // a member may choose more than one
+  uint64 ends_at = 3;          // Unix seconds; 0: no end
+}
+
+// A member's vote on the poll `target`, in place of any they gave before;
+// devices count them.
+message PollVote {
+  uint64 target = 1;           // the poll's server id
+  bytes target_ref = 2;        // as Text.reply_ref
+  repeated uint32 choices = 3; // indexes into Poll.options; empty takes the vote back
 }
 
 // A file sent with a text: where it is, how to fetch it and how to open

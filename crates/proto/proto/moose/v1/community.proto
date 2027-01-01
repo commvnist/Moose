@@ -222,6 +222,10 @@ message CreateChannel {
   // titles, each with its replies as its thread. Fixed at creation;
   // ignored on voice channels. Apps that predate it show a text channel.
   bool forum = 50;
+  // A text channel shown as a library: its top-level messages are items,
+  // each with its versions in its thread. Fixed at creation. The log
+  // ignores it on voice channels and on forums.
+  bool library = 60;
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 30;
@@ -239,6 +243,27 @@ message EditChannel {
   // Replace the sealed name or topic whenever `name` or `topic` is set.
   optional bytes sealed_name = 30;
   optional bytes sealed_topic = 31;
+  // The tags a forum's posts may carry. Present: replaces the whole list,
+  // which may be empty; absent: no change. The log refuses it on a channel
+  // that is no forum, and more than 20 tags.
+  ForumTags tags = 60;
+  // Until when texts here go signed in, Unix seconds; 0: off.
+  optional uint64 signed_until = 70;
+}
+
+message ForumTags {
+  repeated ForumTag tags = 1; // at most 20
+}
+
+message ForumTag {
+  // What posts name it by: not 0, and no other tag of the list. The log
+  // checks both.
+  uint32 id = 1;
+  // 1 to 30 characters, which the log checks.
+  string name = 2;
+  // Sealed under the names key (moose-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_name = 3;
 }
 
 message DeleteChannel {

@@ -130,6 +130,10 @@ pub const HISTORY_PAGE: u32 = 50;
 /// the newest shows less than [`HISTORY_PAGE`] messages.
 const BACK_PAGE: u32 = 100;
 const BACK_PAGES: u32 = 40;
+/// Roots one request asks the headlines of, as the server allows.
+const HEADLINE_ROOTS: usize = 50;
+/// Pages of headlines read for those at most.
+const HEADLINE_PAGES: u8 = 10;
 /// Names keys kept that the log doesn't name: a link's or a message's, from
 /// before the entry that names it was seen.
 const NAMES_KEYS_WAITING: usize = 8;
@@ -597,6 +601,15 @@ pub enum Event {
         next: Option<u64>,
         ids: Vec<u64>,
         had: Vec<u64>,
+    },
+    /// The answer to [`Engine::load_headlines`] for `roots`, its messages
+    /// (those that opened, and weren't shown before) shown before this.
+    /// `whole` is false where the server refused, or there were more than are
+    /// read.
+    HeadlinesRead {
+        channel: Id,
+        roots: Vec<u64>,
+        whole: bool,
     },
     /// Another server took this conversation over from a copy, after a
     /// failover, and gives the numbers of messages its copy lacks to others:
@@ -1183,6 +1196,14 @@ enum Pending {
         channel: Id,
         root: u64,
         before: u64,
+    },
+    /// A page of the headlines in the threads `roots` root, before message
+    /// `before`; `page` counts from 1.
+    Headlines {
+        channel: Id,
+        roots: Vec<u64>,
+        before: u64,
+        page: u8,
     },
     /// A page of a channel's pin lists; `page` counts from 1.
     PinLists {

@@ -60,6 +60,26 @@ fn slowmode(v: &Value) -> Result<Option<u32>, JsError> {
     }
 }
 
+/// The tags an action gives a forum, in place of those it has; none where it
+/// names none. How many and what they hold, the log checks.
+fn tags(v: &Value) -> Result<Option<pb::ForumTags>, JsError> {
+    let list = match &v["tags"] {
+        Value::Null => return Ok(None),
+        Value::Array(list) => list,
+        _ => return Err(bad("tags")),
+    };
+    let tag = |t: &Value| {
+        let id = number(t, "id")?;
+        Ok(pb::ForumTag {
+            id: u32::try_from(id).map_err(|_| bad("id"))?,
+            name: text(t, "name")?,
+            sealed_name: Default::default(),
+        })
+    };
+    let tags = list.iter().map(tag).collect::<Result<_, JsError>>()?;
+    Ok(Some(pb::ForumTags { tags }))
+}
+
 fn strings(v: &Value, key: &str) -> Result<Vec<String>, JsError> {
     match &v[key] {
         Value::Null => Ok(Vec::new()),
@@ -165,8 +185,9 @@ pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
 }
 
 /// The change an app action asks for. Actions: `{kind: "createCategory",
-/// name}`, `{kind: "createChannel", name, voice?, forum?, category?}`, `{kind:
-/// "editChannel", channel, name?, topic?, category?}`, `{kind:
+/// name}`, `{kind: "createChannel", name, voice?, forum?, library?,
+/// category?}`, `{kind:
+/// "editChannel", channel, name?, topic?, category?, tags?: [{id, name}]}`, `{kind:
 /// "deleteChannel", channel}`, `{kind: "deleteCategory", category}`,
 /// `{kind: "createRole", name, color?, permissions?, hoist?,
 /// mentionable?}`, `{kind: "editRole", role, name?, color?, permissions?,
@@ -200,6 +221,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "createChannel" => Change::CreateChannel(pb::CreateChannel {
             forum: action["forum"].as_bool() == Some(true)
                 && action["voice"].as_bool() != Some(true),
+            library: action["library"].as_bool() == Some(true)
+                && action["voice"].as_bool() != Some(true),
             sealed_name: Default::default(),
             sealed_topic: Default::default(),
             kind: if action["voice"].as_bool() == Some(true) {
@@ -223,6 +246,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             position: action["position"].as_i64(),
             synced_with_category: action["synced"].as_bool(),
             slowmode_seconds: slowmode(action)?,
+            tags: tags(action)?,
+            signed_until: None,
         }),
         "deleteChannel" => Change::DeleteChannel(pb::DeleteChannel {
             channel: number(action, "channel")?,
@@ -808,6 +833,31 @@ mod tests {
             }),
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn an_action_makes_a_library_or_gives_a_forum_tags() {
+        let made = json!({"kind": "createChannel", "name": "downloads", "library": true});
+        let Ok(Change::CreateChannel(made)) = change_of(&made) else {
+            panic!("not a channel")
+        };
+        assert!(made.library && !made.forum);
+        let voice = json!({"kind": "createChannel", "name": "v", "library": true, "voice": true});
+        let Ok(Change::CreateChannel(voice)) = change_of(&voice) else {
+            panic!("not a channel")
+        };
+        assert!(!voice.library);
+        let edit = json!({"kind": "editChannel", "channel": 3, "tags": [{"id": 1, "name": "bug"}]});
+        let Ok(Change::EditChannel(edit)) = change_of(&edit) else {
+            panic!("not an edit")
+        };
+        let tag = &edit.tags.expect("tags").tags[0];
+        assert_eq!((tag.id, tag.name.as_str()), (1, "bug"));
+        let other = json!({"kind": "editChannel", "channel": 3, "name": "n"});
+        let Ok(Change::EditChannel(other)) = change_of(&other) else {
+            panic!("not an edit")
+        };
+        assert_eq!(other.tags, None);
     }
 
     /// The page's tests show and press what stands in this file, so it has to

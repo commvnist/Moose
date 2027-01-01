@@ -469,3 +469,57 @@ fn who_came_there_since_is_not_missing() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].what, Lacked::BannedOut(b.dave.id()));
 }
+
+/// A library made at the server that went on is one here too.
+#[test]
+fn a_library_stays_one_going_onward() {
+    let b = Base::new();
+    let mut there = b.log.clone();
+    let made = PbChange::CreateChannel(pb::CreateChannel {
+        name: "downloads".into(),
+        library: true,
+        ..Default::default()
+    });
+    let library = there.by(&b.owner, made).sequence;
+    let mut onward = Onward::new(b.log.state.clone(), b.log.state.clone(), &[]);
+    for signed in after_fork(&there, &b.log) {
+        onward.take(&signed).unwrap();
+    }
+    assert!(onward.here().channels[&library].library);
+}
+
+/// Tags are names: what the server's record did to them changes none here,
+/// also where the same entry changes more.
+#[test]
+fn tags_keep_their_names_going_onward() {
+    let mut b = Base::new();
+    let made = PbChange::CreateChannel(pb::CreateChannel {
+        name: "ideas".into(),
+        forum: true,
+        ..Default::default()
+    });
+    let forum = b.log.by(&b.owner, made).sequence;
+    let tagged = |name: &str, slowmode_seconds| {
+        let tag = pb::ForumTag {
+            id: 1,
+            name: name.into(),
+            sealed_name: Vec::new(),
+        };
+        PbChange::EditChannel(pb::EditChannel {
+            channel: forum,
+            tags: Some(pb::ForumTags { tags: vec![tag] }),
+            slowmode_seconds,
+            ..Default::default()
+        })
+    };
+    b.log.by(&b.owner, tagged("bug", None));
+    let mut there = b.log.clone();
+    there.by(&b.owner, tagged("fault", Some(30)));
+    let mut onward = Onward::new(b.log.state.clone(), b.log.state.clone(), &[]);
+    for signed in after_fork(&there, &b.log) {
+        onward.take(&signed).unwrap();
+    }
+    let channel = &onward.here().channels[&forum];
+    assert_eq!(channel.slowmode_seconds, 30);
+    assert_eq!(channel.tags[0].name, "bug");
+}

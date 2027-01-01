@@ -113,6 +113,8 @@ pub enum Field {
     OlderKey,
     /// A member's status ([`crate::status`]).
     Status,
+    /// The name of one of a forum's tags.
+    TagName,
 }
 
 impl Field {
@@ -129,6 +131,7 @@ impl Field {
             Field::Profile => b"moose.v1 name profile",
             Field::OlderKey => b"moose.v1 name older-key",
             Field::Status => b"moose.v1 name status",
+            Field::TagName => b"moose.v1 name tag",
         }
     }
 
@@ -142,6 +145,7 @@ impl Field {
             }
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(32),
+            Field::TagName => Some(30),
             Field::Profile | Field::OlderKey | Field::Status => None,
         }
     }

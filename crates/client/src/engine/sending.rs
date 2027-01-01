@@ -586,6 +586,8 @@ impl Engine {
             Request::SetWake(pb::SetWake {
                 token,
                 level: level as i32,
+                channels: Vec::new(),
+                threads: Vec::new(),
             }),
         );
         self.pump();

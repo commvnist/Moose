@@ -122,6 +122,12 @@ message PeerMessage {
   // As SendMessage.disappears_after: the copy deletes it that long after
   // server_time too.
   uint32 disappears_after = 70;
+  bool headline = 52; // as SendMessage.headline
+  // The release set the message published, 16 bytes (SendMessage.set), and
+  // how many files it holds: a copy takes them from the hub
+  // (PeerReleaseFiles). Empty and 0 for any other message.
+  bytes release = 53;
+  uint32 files = 54;
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the
@@ -144,6 +150,15 @@ message PeerBlob {
   uint64 message = 6;
   uint64 attached_at = 7;
   uint64 created_at = 8;
+  bytes release = 9; // the release set it is in, empty for none
+  bool list = 10;    // as CreateUpload.list
+}
+
+// A page of the files of one release set, which are too many for a page of
+// messages.
+message PeerReleaseFiles {
+  repeated PeerBlob blobs = 1;
+  bytes next = 2; // where to go on, empty after the last
 }
 
 // GET /v1/peer/moves/{space}?from={id}: asked by the hub a copy here comes

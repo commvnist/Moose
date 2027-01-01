@@ -2898,6 +2898,7 @@ impl Delivery {
             || ((m.thread != 0 || m.pins)
                 && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
+            || (m.headline && m.thread == 0)
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
@@ -3301,8 +3302,8 @@ impl Delivery {
         let send_id =
             control_id(community, sender_device, m).or_else(|| stored_send_id(stored_device, m));
         let row: Option<(i64, String)> = sqlx::query_as(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at, headline)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id, pg_current_xact_id()::text",
         )
@@ -3319,6 +3320,7 @@ impl Delivery {
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
         .bind(stored_deletes(&m.deletes))
         .bind(expires_at)
+        .bind(m.headline)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -3383,6 +3385,7 @@ impl Delivery {
             last_reply: 0,
             deletion: !m.deletes.is_empty(),
             deleted_hash: Vec::new(),
+            headline: m.headline,
         };
         let after = After {
             events: self.events.clone(),
@@ -3545,26 +3548,31 @@ impl Delivery {
     }
 
     /// Messages before `before`, newest first: of the channel itself, one
-    /// thread, its pin lists, or the ids asked for, as `h` says; or its
-    /// deletions, in any thread, after `after`, oldest first. Each
-    /// carries the count and newest time of the replies in the thread it
-    /// roots. By activity, a page is found first ([`Self::last_answered`]).
+    /// thread, its pin lists, the ids asked for, or the headlines of several
+    /// threads, as `h` says; or its deletions, in any thread, after `after`,
+    /// oldest first. Each carries the count and newest time of the replies in
+    /// the thread it roots. By activity, a page is found first
+    /// ([`Self::last_answered`]).
     pub async fn history(
         &self,
         community: &CommunityService,
         session: &Session,
         h: &pb::GetHistory,
     ) -> Result<pb::Messages, Failure> {
-        if h.ids.len() > MAX_HISTORY_IDS {
+        if h.ids.len() > MAX_HISTORY_IDS || h.headlines_of.len() > MAX_HISTORY_IDS {
             return Err(ApiError::malformed().into());
         }
         if !community.is_reader(h.channel, &session.device) {
             return Err(ApiError::not_permitted().into());
         }
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
-        let mut ids: Vec<i64> = h.ids.iter().map(|&id| i(id)).collect();
+        // The roots of the threads whose headlines are asked for stand where
+        // the ids would: every other filter is then ignored.
+        let headlines = !h.headlines_of.is_empty();
+        let named = if headlines { &h.headlines_of } else { &h.ids };
+        let mut ids: Vec<i64> = named.iter().map(|&id| i(id)).collect();
         let mut next = 0;
-        if h.by_activity {
+        if h.by_activity && !headlines {
             (ids, next) = self
                 .last_answered(community, i(h.channel), before, page_limit(h.limit))
                 .await?;
@@ -3577,7 +3585,8 @@ impl Delivery {
         }
         // One plain filter per mode, so each reads its own index: the ids
         // asked for (`before` ignored), the deletions, the pin lists, one thread (`thread
-        // <> 0` lets the planner read the partial index), or the channel.
+        // <> 0` lets the planner read the partial index), the headlines of
+        // several (their own partial index), or the channel.
         // The rows with keys have an index of their own.
         // Replies are counted from the partial index of messages in
         // threads, which stays small however many top-level messages
@@ -3588,7 +3597,7 @@ impl Delivery {
                     "SELECT m.id, m.sender_device, m.epoch,
                             CASE WHEN m.deleted_hash IS NULL THEN m.envelope ELSE '' END,
                             m.server_time, m.control, m.thread, m.pins, r.replies, r.last_reply_at,
-                            m.deletes IS NOT NULL, m.deleted_hash, r.last_reply
+                            m.deletes IS NOT NULL, m.deleted_hash, r.last_reply, m.headline
                      FROM messages m
                      LEFT JOIN LATERAL (
                          SELECT count(*) AS replies, max(t.server_time) AS last_reply_at,
@@ -3596,7 +3605,7 @@ impl Delivery {
                          FROM messages t
                          WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
-                           AND t.deletes IS NULL AND t.deleted_hash IS NULL
+                           AND t.deletes IS NULL AND t.deleted_hash IS NULL AND NOT t.headline
                      ) r ON m.thread = 0
                      WHERE m.space = $4 AND m.channel = $1
                        AND (m.deleted_hash IS NULL OR ($7 AND r.replies > 0)) AND ",
@@ -3621,8 +3630,17 @@ impl Delivery {
             };
         }
         let mut control_apart = false;
-        let before = if h.deletions { i(h.after) } else { before };
-        let query = if h.by_activity {
+        let before = if h.deletions && !headlines {
+            i(h.after)
+        } else {
+            before
+        };
+        let query = if headlines {
+            history_sql!(
+                "m.headline AND m.thread = ANY($5) AND m.thread <> 0 AND m.id < $2
+                 ORDER BY m.id DESC"
+            )
+        } else if h.by_activity {
             history_sql!(
                 "m.id = ANY($5) AND m.thread = 0
                  ORDER BY greatest(m.id, r.last_reply) DESC"
@@ -3672,6 +3690,7 @@ impl Delivery {
                     deletion: r.get(10),
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                     last_reply: r.get::<Option<i64>, _>(12).map_or(0, u),
+                    headline: r.get(13),
                 })
                 .collect(),
             control_apart,
@@ -3681,9 +3700,9 @@ impl Delivery {
 
     /// The messages outside threads that were last answered, or sent where
     /// they weren't, before message `before`: up to `count`, the latest
-    /// first, and where to go on (0: nowhere). It looks through
-    /// [`LOOKED_THROUGH`] messages at most: a long thread lies between the
-    /// posts, whose later replies stand for all before them.
+    /// first, and where to go on (0: nowhere). Headlines answer nothing. It
+    /// looks through [`LOOKED_THROUGH`] messages at most: a long thread lies
+    /// between the posts, whose later replies stand for all before them.
     async fn last_answered(
         &self,
         community: &CommunityService,
@@ -3694,7 +3713,8 @@ impl Delivery {
         let rows = sqlx::query(
             "WITH seen AS (
                  SELECT id, CASE WHEN thread <> 0 THEN thread ELSE id END AS root,
-                        NOT control AND NOT pins AND deletes IS NULL AND deleted_hash IS NULL AS counts
+                        NOT control AND NOT pins AND NOT headline
+                            AND deletes IS NULL AND deleted_hash IS NULL AS counts
                  FROM messages
                  WHERE space = $1 AND channel = $2 AND id < $3
                  ORDER BY id DESC LIMIT $4
@@ -3703,7 +3723,8 @@ impl Delivery {
              WHERE s.counts AND NOT EXISTS (
                  SELECT 1 FROM messages n
                  WHERE n.space = $1 AND n.channel = $2 AND n.thread = s.root AND n.thread <> 0
-                   AND n.id > s.id AND n.deletes IS NULL AND n.deleted_hash IS NULL)
+                   AND n.id > s.id AND NOT n.headline
+                   AND n.deletes IS NULL AND n.deleted_hash IS NULL)
              UNION ALL
              SELECT min(id), NULL FROM seen HAVING count(*) = $4
              ORDER BY 1 DESC LIMIT $5",
@@ -3841,17 +3862,42 @@ impl Delivery {
         let mut conn = self.pool.acquire().await?;
         if likely && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
-            keep_newest(&mut conn, sp(community), "m.server_time < $2", i(cutoff)).await?;
+            let goes = "m.server_time < $2 AND NOT m.headline";
+            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
             // A thread's root stays while a reply in it is within
-            // retention, so the thread still shows.
+            // retention, so the thread still shows. Headlines are no replies.
             sqlx::query(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
                  AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
+                 AND NOT m.headline
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
                      WHERE r.space = m.space AND r.channel = m.channel
-                       AND r.thread = abs(m.id) AND r.thread <> 0 AND r.server_time >= $1))",
+                       AND r.thread = abs(m.id) AND r.thread <> 0 AND NOT r.headline
+                       AND r.server_time >= $1))",
             )
+            .bind(i(cutoff))
+            .bind(sp(community))
+            .execute(&mut *conn)
+            .await?;
+            // A headline stays as long as its root, so it goes after it. A
+            // copy may hold either of the two set aside, under the negated
+            // channel (aside.rs).
+            macro_rules! root_gone {
+                () => {
+                    "m.headline AND NOT EXISTS (
+                         SELECT 1 FROM messages r
+                         WHERE r.space = m.space AND r.id IN (m.thread, -m.thread)
+                           AND r.channel IN (m.channel, -m.channel))"
+                };
+            }
+            let goes = concat!("m.server_time < $2 AND ", root_gone!());
+            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
+            sqlx::query(concat!(
+                "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
+                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2) AND ",
+                root_gone!()
+            ))
             .bind(i(cutoff))
             .bind(sp(community))
             .execute(&mut *conn)

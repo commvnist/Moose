@@ -190,6 +190,8 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         update_asked: false,
         asked_nothing: time("asked-nothing"),
         certificate_ends: time("certificate-ends"),
+        library_used: 0,
+        library_most: 0,
     }
 }
 

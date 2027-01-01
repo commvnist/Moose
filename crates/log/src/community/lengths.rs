@@ -94,6 +94,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             position: _,
             slowmode_seconds: _,
             forum: _,
+            library: _,
             sealed_name,
             sealed_topic,
         }) => {
@@ -110,9 +111,20 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             slowmode_seconds: _,
             sealed_name,
             sealed_topic,
+            tags,
+            signed_until: _,
         }) => {
             sealed(given(sealed_name), Field::ChannelName)?;
-            sealed(given(sealed_topic), Field::ChannelTopic)
+            sealed(given(sealed_topic), Field::ChannelTopic)?;
+            for pb::ForumTag {
+                id: _,
+                name: _,
+                sealed_name,
+            } in tags.iter().flat_map(|t| &t.tags)
+            {
+                sealed(sealed_name, Field::TagName)?;
+            }
+            Ok(())
         }
         C::CreateRole(pb::CreateRole {
             name: _,

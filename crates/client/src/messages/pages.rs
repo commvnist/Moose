@@ -7,8 +7,8 @@ use moose_proto::v1::{self as pb, client_frame::Request};
 use super::{Messages, pins};
 use crate::out::Out;
 use crate::{
-    BACK_PAGE, BACK_PAGES, Back, Event, HISTORY_PAGE, Id, Keep, MAX_PINS, PIN_PAGE, PIN_PAGES,
-    PageRead, Pending, PostRead,
+    BACK_PAGE, BACK_PAGES, Back, Event, HEADLINE_ROOTS, HISTORY_PAGE, Id, Keep, MAX_PINS, PIN_PAGE,
+    PIN_PAGES, PageRead, Pending, PostRead,
 };
 
 /// What a page of a thread says of itself, found before it is read, as
@@ -217,6 +217,23 @@ impl Messages {
         );
     }
 
+    /// Asks for the headlines in the threads the messages `roots` of
+    /// `channel` root, as many together as the server takes.
+    pub(crate) fn load_headlines(&mut self, channel: Id, roots: Vec<u64>, out: &mut Out) {
+        let Some(&oldest) = roots.iter().min() else {
+            out.tell(Event::HeadlinesRead {
+                channel,
+                roots,
+                whole: true,
+            });
+            return;
+        };
+        self.ask_older_deletions(channel, oldest, out);
+        for roots in roots.chunks(HEADLINE_ROOTS) {
+            ask_headlines(out, channel, roots.to_vec(), 0, 1);
+        }
+    }
+
     /// Fetches messages `ids` of `channel` once more, which the app lost
     /// since they were shown.
     pub(crate) fn load_again(&mut self, channel: Id, ids: Vec<u64>, out: &mut Out) {
@@ -369,6 +386,25 @@ pub(crate) fn load_posts(out: &mut Out, channel: Id, before: u64) {
             ..Default::default()
         }),
     );
+}
+
+/// Asks for the `page`th page of the headlines in the threads of `roots`,
+/// those before message `before` (0: the newest).
+pub(crate) fn ask_headlines(out: &mut Out, channel: Id, roots: Vec<u64>, before: u64, page: u8) {
+    let request = Request::GetHistory(pb::GetHistory {
+        channel,
+        headlines_of: roots.clone(),
+        before,
+        limit: BACK_PAGE,
+        ..Default::default()
+    });
+    let pending = Pending::Headlines {
+        channel,
+        roots,
+        before,
+        page,
+    };
+    out.ask(pending, request);
 }
 
 /// Asks for the rows a page without them left out.

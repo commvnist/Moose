@@ -94,6 +94,8 @@ async fn messages_go_from_the_server_when_their_time_is_over_and_no_others() {
         size: 4,
         read_hash: vec![1; 32],
         payment: None,
+        set: Vec::new(),
+        list: false,
     };
     let Reply::UploadReady(ready) = a.request(Request::CreateUpload(upload)).await.unwrap() else {
         panic!("no upload")

@@ -1834,6 +1834,8 @@ impl File {
             channel,
             size: self.sealed.len() as u64,
             read_hash: Sha256::digest(self.secret).to_vec(),
+            set: Vec::new(),
+            list: false,
         }
     }
 
@@ -2129,6 +2131,8 @@ async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_
         channel,
         size,
         read_hash: read_hash.clone(),
+        set: Vec::new(),
+        list: false,
     };
     client
         .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
@@ -2405,6 +2409,8 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
         channel,
         size: 350_000_000,
         read_hash: vec![n; 32],
+        set: Vec::new(),
+        list: false,
     };
     let first = client.create_upload(big(1)).await.unwrap();
     let second = client.create_upload(big(2)).await.unwrap();
@@ -3970,6 +3976,176 @@ async fn posts_list_by_their_last_reply_a_page_at_a_time_however_many_replies_on
         (page[0].0, page[0].1 < 12, page[0].2 < last),
         (posts[0], true, true)
     );
+}
+
+impl Client {
+    /// Sends a placeholder text marked as a headline in `thread`.
+    async fn send_headline(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        thread: u64,
+    ) -> Result<u64, pb::Error> {
+        let request = Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![9; 32],
+            thread,
+            headline: true,
+            ..Default::default()
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+}
+
+#[tokio::test]
+async fn headlines_of_many_threads_come_at_once_and_count_as_no_reply() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let mut roots = vec![];
+    let mut replies = vec![];
+    let mut headlines = vec![];
+    for n in 0..2 {
+        let root = client.send(channel, epoch, vec![n; 32]).await.unwrap();
+        roots.push(root);
+        headlines.push(client.send_headline(channel, epoch, root).await.unwrap());
+        replies.push(
+            client
+                .send_placed(channel, epoch, vec![3; 32], root, false, false)
+                .await
+                .unwrap(),
+        );
+        headlines.push(client.send_headline(channel, epoch, root).await.unwrap());
+    }
+    headlines.reverse();
+    let of = |before, limit| pb::GetHistory {
+        channel,
+        headlines_of: roots.clone(),
+        before,
+        limit,
+        // Every other filter is ignored.
+        thread: roots[0],
+        pins: true,
+        by_activity: true,
+        deletions: true,
+        ..Default::default()
+    };
+    let listed = client.history_of(of(0, 0)).await.unwrap();
+    assert_eq!(ids(&listed), headlines);
+    assert!(listed.iter().all(|m| m.headline));
+    let page = client.history_of(of(headlines[1], 2)).await.unwrap();
+    assert_eq!(ids(&page), headlines[2..4]);
+
+    let top = client
+        .history_of(pb::GetHistory {
+            channel,
+            ids: roots.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&top), [roots[1], roots[0]]);
+    for (root, reply) in top.iter().zip([replies[1], replies[0]]) {
+        assert_eq!(
+            (root.replies, root.last_reply, root.headline),
+            (1, reply, false)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_headline_moves_no_post_to_the_top() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let a = client.send(channel, epoch, vec![1; 32]).await.unwrap();
+    let b = client.send(channel, epoch, vec![2; 32]).await.unwrap();
+    client.send_headline(channel, epoch, a).await.unwrap();
+    assert_eq!(
+        by_activity(&mut client, channel, 0, 50).await,
+        (vec![(b, 0, 0), (a, 0, 0)], 0)
+    );
+}
+
+#[tokio::test]
+async fn retention_keeps_a_headline_as_long_as_its_root() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let root = client.send(channel, epoch, vec![1; 32]).await.unwrap();
+    let reply = client
+        .send_placed(channel, epoch, vec![2; 32], root, false, false)
+        .await
+        .unwrap();
+    // The newest message too, whose place would stay in any case.
+    let headline = client.send_headline(channel, epoch, root).await.unwrap();
+    client
+        .submit_change(
+            &owner.identity,
+            Change::SetCommunity(pb::SetCommunity {
+                retention_days: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let age = async |ids: Vec<i64>| {
+        sqlx::query("UPDATE messages SET server_time = server_time - 3 * 86400 WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        server
+            .app
+            .delivery
+            .expire(&server.app.community)
+            .await
+            .unwrap();
+    };
+    let left = async || -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT id FROM messages WHERE id = ANY($1) AND envelope <> '' ORDER BY id",
+        )
+        .bind(vec![root as i64, reply as i64, headline as i64])
+        .fetch_all(&server.pool)
+        .await
+        .unwrap()
+    };
+    age(vec![root as i64, headline as i64]).await;
+    assert_eq!(left().await, [root as i64, reply as i64, headline as i64]);
+
+    // Without the reply both go.
+    client.send(channel, epoch, vec![3; 32]).await.unwrap();
+    age(vec![reply as i64]).await;
+    assert_eq!(left().await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_headline_outside_a_thread_is_malformed() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let err = client
+        .send_headline(channel, group.epoch(), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+}
+
+#[tokio::test]
+async fn headlines_of_51_threads_is_malformed() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let of = |n: u64| pb::GetHistory {
+        channel,
+        headlines_of: (1..=n).collect(),
+        ..Default::default()
+    };
+    assert!(client.history_of(of(50)).await.unwrap().is_empty());
+    let err = client.history_of(of(51)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
 }
 
 #[tokio::test]

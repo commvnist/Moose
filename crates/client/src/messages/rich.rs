@@ -142,6 +142,23 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
     }
 }
 
+/// Whether `content`, sent in the thread message `thread` roots (`library`:
+/// of a library channel), changes what the root shows in a list: it is then
+/// sent marked as a headline. Never outside a thread.
+pub fn is_headline(content: &pb::Content, thread: Option<u64>, library: bool) -> bool {
+    let Some(root) = thread else {
+        return false;
+    };
+    match &content.kind {
+        Some(pb::content::Kind::Edit(e)) => library || e.target == root,
+        Some(pb::content::Kind::PostState(s)) => s.target == root,
+        Some(pb::content::Kind::Text(t)) => {
+            t.library_version.is_some() || t.library_addition.is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Why `content` can't be sent as a person's message, in words for them.
 pub fn check(content: &pb::Content) -> Result<(), &'static str> {
     match &content.kind {
@@ -423,6 +440,45 @@ mod tests {
             assert!(shown(&bad).is_none());
             assert!(check(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn what_changes_a_roots_listing_is_a_headline() {
+        let edit = |target| {
+            content(pb::content::Kind::Edit(pb::Edit {
+                target,
+                ..Default::default()
+            }))
+        };
+        let state = |target| {
+            content(pb::content::Kind::PostState(pb::PostState {
+                target,
+                ..Default::default()
+            }))
+        };
+        let version = content(pb::content::Kind::Text(pb::Text {
+            library_version: Some(Default::default()),
+            ..Default::default()
+        }));
+        let addition = content(pb::content::Kind::Text(pb::Text {
+            library_addition: Some(Default::default()),
+            ..Default::default()
+        }));
+        let reply = content(pb::content::Kind::Text(text("reply")));
+        for (what, content, library, is) in [
+            ("the root's edit", edit(7), false, true),
+            ("a reply's edit", edit(8), false, false),
+            ("any edit in a library", edit(8), true, true),
+            ("the root's state", state(7), false, true),
+            ("another's state", state(8), true, false),
+            ("a version", version.clone(), false, true),
+            ("an addition", addition, false, true),
+            ("a reply", reply, true, false),
+        ] {
+            assert_eq!(is_headline(&content, Some(7), library), is, "{what}");
+        }
+        assert!(!is_headline(&edit(7), None, true));
+        assert!(!is_headline(&version, None, false));
     }
 
     #[test]

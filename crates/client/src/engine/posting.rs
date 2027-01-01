@@ -307,6 +307,13 @@ impl Engine {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
         };
+        let library = self.replay.community.as_ref().is_some_and(|c| {
+            let channel = c.channels.get(&channel);
+            channel.is_some_and(|ch| ch.library)
+        });
+        // Said of each try by what it says, so a text queued again is marked
+        // as it was.
+        let headline = rich::is_headline(&content, (thread != 0).then_some(thread), library);
         // Who stands behind a member key goes with every text, so whichever
         // of them another device opens tells it.
         let epoch = group.channel_epoch(channel).expect("checked above");
@@ -427,6 +434,8 @@ impl Engine {
                 delete_tag,
                 deletes,
                 disappears_after,
+                headline,
+                set: Vec::new(),
             }),
         );
         Ok(())

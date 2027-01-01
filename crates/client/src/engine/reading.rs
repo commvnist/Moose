@@ -73,6 +73,39 @@ impl Engine {
         });
     }
 
+    /// Fetches the headlines in the threads the messages `roots` of `channel`
+    /// root: what changed what they show in a list (a new title, a newer
+    /// version), without opening each thread. They come as
+    /// [`Event::Message`]s, unless already shown, then
+    /// [`Event::HeadlinesRead`], one for each 50 roots.
+    pub fn load_headlines(&mut self, channel: Id, roots: Vec<u64>) {
+        self.messages.load_headlines(channel, roots, &mut self.out);
+    }
+
+    pub(crate) fn headlines_page(
+        &mut self,
+        channel: Id,
+        roots: Vec<u64>,
+        before: u64,
+        page: u8,
+        messages: Vec<pb::StoredMessage>,
+    ) {
+        let full = messages.len() >= BACK_PAGE as usize;
+        let oldest = messages.iter().map(|m| m.id).min();
+        self.take_history(channel, messages);
+        // Not the same page again and again, whatever the server says.
+        match oldest.filter(|&oldest| full && (before == 0 || oldest < before)) {
+            Some(oldest) if page < HEADLINE_PAGES => {
+                pages::ask_headlines(&mut self.out, channel, roots, oldest, page + 1);
+            }
+            _ => self.out.tell(Event::HeadlinesRead {
+                channel,
+                roots,
+                whole: !full,
+            }),
+        }
+    }
+
     /// Fetches messages `ids` of `channel` once more, which the app lost
     /// since they were shown.
     pub fn load_again(&mut self, channel: Id, ids: Vec<u64>) {

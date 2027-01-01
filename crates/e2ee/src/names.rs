@@ -178,7 +178,10 @@ impl NamesKeys {
 fn names_under(log: &Community) -> Vec<(Check, Option<PublicKey>)> {
     let categories = log.categories.values().map(|c| &c.sealed_name);
     let channels = log.channels.values();
-    let channels = channels.flat_map(|c| [&c.sealed_name, &c.sealed_topic]);
+    let channels = channels.flat_map(|c| {
+        let tags = c.tags.iter().map(|t| &t.sealed_name);
+        [&c.sealed_name, &c.sealed_topic].into_iter().chain(tags)
+    });
     let shared = [&log.sealed_name].into_iter().chain(categories);
     let shared = (shared.chain(channels)).chain(log.roles.values().map(|r| &r.sealed_name));
     let members = log.members.iter();
@@ -329,6 +332,9 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
             &channel.topic,
             &channel.sealed_topic,
         );
+        for tag in &mut channel.tags {
+            tag.name = show(keys, Field::TagName, &tag.name, &tag.sealed_name);
+        }
     }
     for role in c.roles.values_mut() {
         role.name = show(keys, Field::RoleName, &role.name, &role.sealed_name);
@@ -401,6 +407,9 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
         Change::EditChannel(c) => {
             fill_edit(Field::ChannelName, &mut c.name, &mut c.sealed_name);
             fill_edit(Field::ChannelTopic, &mut c.topic, &mut c.sealed_topic);
+            for tag in c.tags.iter_mut().flat_map(|t| &mut t.tags) {
+                fill(Field::TagName, &mut tag.name, &mut tag.sealed_name);
+            }
         }
         Change::CreateRole(c) => fill(Field::RoleName, &mut c.name, &mut c.sealed_name),
         Change::EditRole(c) => fill_edit(Field::RoleName, &mut c.name, &mut c.sealed_name),
