@@ -20,6 +20,7 @@ impl Engine {
         }
     }
 
+    /// What follows from the log alone, as it stands now.
     pub(super) fn seen(&self) -> Seen<'_> {
         Seen {
             layout: &self.layout,

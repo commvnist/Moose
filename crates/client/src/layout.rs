@@ -139,6 +139,11 @@ pub(crate) struct Seen<'a> {
 }
 
 impl Seen<'_> {
+    /// Whether text channels share groups by readers here.
+    pub(crate) fn shared(&self) -> bool {
+        self.layout.shared()
+    }
+
     /// The readers of `channel` at log sequence `sequence`.
     pub(crate) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
         let entry = self.replay.log.get(usize::try_from(sequence).ok()?)?;
@@ -158,7 +163,7 @@ impl Seen<'_> {
     /// channel's own, named by it; with shared groups the one the log
     /// assigns, if any (none while the groups' names are being asked for).
     pub(crate) fn slot_of(&self, channel: Id) -> Option<Id> {
-        if !self.layout.shared() {
+        if !self.shared() {
             return Some(channel);
         }
         if self.layout.pending().is_some() {
@@ -170,7 +175,7 @@ impl Seen<'_> {
     /// The channels the group in `slot` carries now, by the log, in id
     /// order.
     pub(crate) fn slot_channels(&self, slot: Id) -> Vec<Id> {
-        if !self.layout.shared() {
+        if !self.shared() {
             return vec![slot];
         }
         if self.layout.pending().is_some() {
@@ -192,7 +197,7 @@ impl Seen<'_> {
     /// The readers of the group in `slot` at log sequence `sequence`, as
     /// those of a channel it carried then.
     pub(crate) fn slot_readers_at(&self, slot: Id, sequence: u64) -> Option<Readers> {
-        if !self.layout.shared() {
+        if !self.shared() {
             return self.readers_at(slot, sequence);
         }
         let names = self.layout.assignment.names_at(sequence);
@@ -210,7 +215,7 @@ impl Seen<'_> {
             .filter_map(|c| self.replay.tracker.newest(c))
             .max()
             .unwrap_or(0);
-        let group = if self.layout.shared() {
+        let group = if self.shared() {
             self.layout.assignment.group(slot).map_or(0, |g| g.newest)
         } else {
             0
