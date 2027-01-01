@@ -7,57 +7,48 @@ import {
 } from "react";
 import { KeyTaken, ListsFrom, NewSignIns, NoPassword, PasskeysChanged, PasswordChanged, PasswordWaiting, useLockLeft } from "./AccountNotices";
 import { appServers } from "./appServers";
-import { BlockButton, BlockedBanner } from "./Blocking";
-import { CallBar } from "./calls/CallBar";
-import { CallSide } from "./calls/CallStage";
 import { calls, useCallSounds, useInCall } from "./calls/live";
 import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
-import { seedSteps, useOnePane, usePlace } from "./steps";
-import { WentOn } from "./WentOn";
-import { stepAtStart, useBack } from "./ui/back";
+import { seedSteps } from "./steps";
+import { stepAtStart } from "./ui/back";
 import { Keyboard } from "./Keyboard";
 import { Leaving, useLeaving, useStays } from "./Leaving";
-import { useTitle } from "./title";
 import { APP } from "./shared/name";
 import { lacksNames } from "./shared/names";
 import { NewPassword } from "./NewPassword";
 import { watchUse } from "./activity";
-import { showUnreadOnIcon, unreadCount } from "./appBadge";
+import { showUnreadOnIcon } from "./appBadge";
 import { cameAnew, WorkerError } from "./client";
 import { client } from "./session";
-import { ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
-import { Avatar } from "./ui/Avatar";
+import { ErrorBoundary, Part, type Retry } from "./ErrorBoundary";
 import { ask } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { useHeldOrder } from "./ui/heldOrder";
 import { useToday } from "./ui/today";
 import { useListsHere } from "./ui/listsHere";
 import { Notice, orSay, quietly, say, wordsOf } from "./ui/Notice";
 import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import { RecoveryNotices } from "./RecoveryNotices";
-import { HelperNotices, HelpThem } from "./HelpFromFriends";
+import { HelperNotices } from "./HelpFromFriends";
 import { StrictLock, useStrict } from "./Stricter";
 import { useNotice } from "./notices";
 import { EditsWithout, MachineNotices, useChangeLost } from "./MachineNotices";
-import { HomeIcon, LockIcon, PlusIcon, SettingsIcon, ShieldCheckIcon, SpeakerIcon, TrashIcon, UsersIcon } from "./icons/index";
-import { Foot, RailFoot, StatusLine, useLine } from "./Status";
-import { stateOf, STATE_NAMES, type MemberStatus } from "./shared/status";
-import { MutedMark, PlaceMenu, placeRow } from "./PlaceMenu";
+import { HomeIcon, PlusIcon, SettingsIcon } from "./icons/index";
+import { RailFoot } from "./Status";
+import { PlaceMenu, placeRow } from "./PlaceMenu";
 import { useRestartable } from "./restart";
 import { RepairMessages } from "./RepairMessages";
 import { OwnSettings } from "./Settings";
 import { ChangeKeys } from "./changeKeys";
 import { LinkDevice } from "./devices";
 import { LOCK_CHANGED, openSettings, useRun } from "./settingsState";
-import { LastSight, SetupCard } from "./Setup";
+import { LastSight } from "./Setup";
 import { keyHere } from "./recovery";
 import { useWayIn } from "./WayIn";
-import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefriend } from "./KeyDoubts";
-import { VerifiedBadge, VerifyDialog } from "./Verify";
+import { FriendLinkHere, KeyDoubtNotices, openedLink } from "./KeyDoubts";
 import { store as storeDrafts } from "./drafts";
 import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, noteDamaged } from "./keep";
@@ -70,17 +61,7 @@ import { openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames } from "./typedName";
 import { platform } from "./platform";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
-import type {
-  Contacts,
-  ConversationTab,
-  Friend,
-  HomeScreen,
-  InitReply,
-  Opened,
-  LockState,
-  Screen,
-  ServerTab,
-} from "./shared/protocol";
+import type { HomeScreen, InitReply, Opened, LockState, Screen, ServerTab } from "./shared/protocol";
 import { route, forgetLink } from "./entry/route";
 import { SignedOut } from "./entry/SignedOut";
 import { triedAgain, noteReload, saidStays, sayStays } from "./entry/reload";
@@ -90,14 +71,10 @@ import { Unread, CopyInTheWay, CopyLeft, Lost } from "./entry/Damaged";
 import { Onboarding, MoveHere } from "./entry/Onboarding";
 import { StartFresh, StartedOver } from "./entry/StartedOver";
 import { INPUTS } from "./inputs";
-import { ConversationServer } from "./conversation/MoveConversation";
-import { StartGroup } from "./group/StartGroup";
 import { Count, plural } from "./counts";
 import { Chat } from "./conversation/Chat";
-import { outOf, ConversationPane } from "./conversation/ConversationPane";
 import { useUnreadSound } from "./conversation/arrivals";
-import { type Pane, usePaneFocus, BackButton } from "./ui/pane";
-import { ConnectionBanner } from "./shell/ConnectionBanner";
+import { Home } from "./home/Home";
 
 const { inApp, inPhoneApp } = platform;
 
@@ -956,132 +933,6 @@ function JoinDialog({
   );
 }
 
-/// The direct conversation with a friend, and their state, as known there.
-const tabOf = (home: HomeScreen, f: HomeScreen["friends"][number]) => home.conversations.find((c) => c.key === f.conversation);
-function presenceOf(home: HomeScreen, f: HomeScreen["friends"][number]) {
-  const other = tabOf(home, f)?.other;
-  return other && stateOf(other);
-}
-
-/// Whose picture stands for a conversation: the friend's it is with, or
-/// its own, by its key.
-function addressOf(home: HomeScreen, c: ConversationTab): string {
-  const friend = c.kind === "direct" ? home.friends.find((f) => f.conversation === c.key) : undefined;
-  return friend?.address ?? c.key;
-}
-
-/// A friend's name and address, with their status line where they have
-/// one, and what is still waited for; `children` (a verified mark, say)
-/// follow the name.
-function FriendName({
-  friend,
-  waiting,
-  children,
-}: {
-  friend: { hex: string; name: string; address: string; status?: MemberStatus };
-  waiting?: string;
-  children?: React.ReactNode;
-}) {
-  const line = useLine({ id: friend.hex, address: friend.address, status: friend.status });
-  return (
-    <span className="who">
-      <strong>
-        {friend.name}
-        {children}
-      </strong>
-      <small className="muted address" title={friend.address}>
-        {friend.address}
-      </small>
-      <StatusLine line={line} />
-      {waiting && <small className="muted">{waiting}</small>}
-    </span>
-  );
-}
-
-/// A conversation whose server has been out of reach for a week, or that
-/// another one replaced: what this device kept of it can be read. A gone
-/// group can be started again here with the same friends; a replaced
-/// conversation or a gone group can be removed from the list.
-function GoneBanner({
-  conversation,
-  kind,
-  gone,
-  replaced,
-  out,
-}: {
-  conversation: string;
-  kind: "direct" | "group";
-  gone: boolean;
-  replaced: boolean;
-  /// A group this account isn't in: taken out of it, or its join is yet to
-  /// be taken or was refused.
-  out: "removed" | "waiting" | "refused" | null;
-}) {
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const act = (request: Parameters<typeof client.request>[0]) => {
-    setBusy(true);
-    setError(null);
-    client
-      .request(request)
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setBusy(false));
-  };
-  const [label, about] = replaced
-    ? [
-        "This conversation was replaced",
-        "A new conversation took this one's place. You can still read the messages this device received.",
-      ]
-    : out === "removed"
-      ? [
-          "You're no longer in this group",
-          "You're no longer in this group. You can still read the messages this device received.",
-        ]
-      : out === "refused"
-        ? [
-            "You couldn't join this group",
-            "You couldn't join this group. It may be full, its owner may have taken you out, or others were changing it at the same moment. Someone in it can add you again.",
-          ]
-        : out === "waiting"
-          ? ["You haven't joined this group yet", "You haven't joined this group yet. It opens here by itself once you have."]
-          : [
-              "This conversation's server is gone",
-              "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received.",
-            ];
-  return (
-    <div className="banner" role="region" aria-label={label}>
-      <p>{about}</p>
-      {/* Until its server answers, this account may be in it already, through
-          another device. */}
-      {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
-        <div className="row">
-          <button
-            disabled={busy}
-            onClick={async () => {
-              const yes = await ask({
-                title: "Remove this conversation from your list?",
-                about: "The messages your devices kept of it are deleted.",
-                act: "Remove",
-              });
-              if (yes) act({ op: "removeConversation", key: conversation });
-            }}
-          >
-            Remove from list
-          </button>
-          {!replaced && !out && (
-            <button disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
-              Start a new group
-            </button>
-          )}
-        </div>
-      )}
-      {error && (
-        <Notice kind="error">{error}</Notice>
-      )}
-    </div>
-  );
-}
-
 const signInThere = async (host: string, closed: () => void, again: boolean) => {
   const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host, path: "/" });
   // In the apps the person goes there from the first page, where the link of
@@ -1404,364 +1255,5 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
         <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
       </form>
     </Dialog>
-  );
-}
-
-/// Friends, friend requests and conversations with friends.
-function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [grouping, setGrouping] = useState(false);
-  const [conversations, holds] = useHeldOrder(home.conversations);
-  const open = home.conversation;
-  useTitle(open?.name ?? "Home", unreadCount(screen));
-  const [pane, setPane] = useState<Pane>(open || openedLink.text ? "main" : "list");
-  const paneApp = usePaneFocus(pane);
-  // A conversation opened from elsewhere (joining a call that rings) shows.
-  const openKey = open?.key;
-  useEffect(() => {
-    if (openKey) setPane("main");
-  }, [openKey]);
-  usePlace({ conversation: openKey ?? null });
-  useBack(useOnePane() && pane === "main", () => setPane("list"));
-  const show = (conversation: string) => {
-    setPane("main");
-    orSay(client.request({ op: "home", conversation }));
-  };
-  const banners = (
-    <>
-      {/* Without its messages yet, its page says so itself. */}
-      {open?.view?.community && !screen.storageFails && <ConnectionBanner key={open.key} connection={open.connection} />}
-      {open && (open.gone || outOf(open)) && (
-        <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
-      )}
-      {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} />}
-      {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
-      {open?.reading && !open.gone && (
-        <div className="banner" role="status">
-          {open.reading} can't be reached, so this is the history{" "}
-          {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
-          {open.reading} is back.
-        </div>
-      )}
-      {open && <ConversationServer key={open.key} conversation={open} waits={screen.moveWaits} over />}
-    </>
-  );
-  return (
-    <div className="app home-view" data-pane={pane} ref={paneApp}>
-      <aside className="sidebar">
-        <Part what="the sidebar">
-          <header className="community">
-            <h2>Home</h2>
-          </header>
-          <nav aria-label="Conversations">
-            <ul>
-              <li className="channel-row">
-                <button
-                  className={open ? "channel" : "channel active"}
-                  aria-current={open ? undefined : "page"}
-                  onClick={() => show("")}
-                >
-                  <span className="sigil" aria-hidden="true">
-                    <UsersIcon size={20} />
-                  </span>
-                  <span className="channel-name">Friends</span>
-                  {home.requests.length > 0 && (
-                    <>
-                      <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
-                      <Count n={home.requests.length} />
-                    </>
-                  )}
-                </button>
-              </li>
-            </ul>
-            <h3 className="category">
-              <span>Conversations</span>
-              <span className="row-actions">
-                <button
-                  className="icon-button small"
-                  onClick={() => setGrouping(true)}
-                  aria-label="Start a group"
-                  title="Start a group"
-                >
-                  <PlusIcon size={16} />
-                </button>
-              </span>
-            </h3>
-            <ul {...holds}>
-              {conversations.map((c) => (
-                <li key={c.key} className="channel-row">
-                  <Row what="a conversation's row" reset={c}>
-                    <button
-                      className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
-                      aria-current={open?.key === c.key ? "page" : undefined}
-                      onClick={() => show(c.key)}
-                      {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
-                    >
-                      <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
-                      {/* Named by its content, not an aria-label, so the name
-                          is the one shown plus its state, without the avatar's
-                          letter. */}
-                      <span className="channel-name" aria-hidden="true">
-                        {c.name}
-                      </span>
-                      {c.other?.status?.ownText && c.other.status.emoji && (
-                        <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
-                          {c.other.status.emoji}
-                        </span>
-                      )}
-                      {c.replaced && (
-                        <span className="fine" aria-hidden="true">
-                          replaced
-                        </span>
-                      )}
-                      <span className="visually-hidden">
-                        {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
-                      </span>
-                      {c.call && (
-                        <span className="in-call" aria-hidden="true" title="Call in progress">
-                          <SpeakerIcon size={16} />
-                        </span>
-                      )}
-                      {c.unread && <Count n={c.count} />}
-                      {c.muted && <MutedMark />}
-                    </button>
-                  </Row>
-                </li>
-              ))}
-            </ul>
-          </nav>
-          <ErrorBoundary what="the setup card" fallback={() => null}>
-            <SetupCard screen={screen} />
-          </ErrorBoundary>
-          <Part what="the call's bar">
-            <CallBar />
-          </Part>
-          <Foot name={home.displayName} address={home.address} />
-        </Part>
-      </aside>
-      <main className="conversation">
-        <Part what="the call">
-          <CallSide where={open?.key ?? null} />
-        </Part>
-        <Part what="a conversation" reset={open?.key} beside={<BackButton label="Conversations" onClick={() => setPane("list")} />}>
-          {open ? (
-            <ConversationPane
-              conversation={open}
-              call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
-              unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
-              onBack={() => setPane("list")}
-              contacts={screen.contacts}
-              friends={home.friends}
-              banners={banners}
-              moveWaits={screen.moveWaits}
-            />
-          ) : (
-            <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
-          )}
-        </Part>
-      </main>
-      {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
-    </div>
-  );
-}
-
-function Friends({
-  home,
-  banners,
-  onBack,
-  contacts,
-}: {
-  home: HomeScreen;
-  banners: React.ReactNode;
-  onBack: () => void;
-  contacts: Contacts;
-}) {
-  const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
-  const [helping, setHelping] = useState<Friend | null>(null);
-  const [address, setAddress] = useState(openedLink.text ?? "");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const { befriend, asking } = useBefriend();
-  // The request being accepted goes as its friend comes, not once the server
-  // has forgotten it too: what stands below would move under a press.
-  const [accepting, setAccepting] = useState<number | null>(null);
-  const requests = home.requests.filter((r) => r.id !== accepting || !home.friends.some((f) => f.hex === r.hex));
-
-  async function run(action: () => Promise<unknown>) {
-    setError(null);
-    setBusy(true);
-    try {
-      await action();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="friends">
-      <header className="channel-header">
-        <BackButton label="Conversations" onClick={onBack} />
-        <h1>Friends</h1>
-      </header>
-      {banners}
-      <div className="friends-body">
-        <form
-          className="add-friend"
-          onSubmit={(e: FormEvent) => {
-            e.preventDefault();
-            void run(async () => {
-              if (!(await befriend({ op: "addFriend", address }))) return;
-              openedLink.text = null;
-              setAddress("");
-            });
-          }}
-        >
-          <label>
-            Add a friend by their address or friend link
-            <input
-              value={address}
-              onChange={(e) => setAddress(e.target.value)}
-              placeholder="name@chat.example"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </label>
-          <button className="primary" type="submit" disabled={busy || !address.trim()}>
-            Send request
-          </button>
-        </form>
-        {(error ?? home.notice) && (
-          <Notice kind="error">{error ?? home.notice}</Notice>
-        )}
-        <YourFriendLink />
-        {asking}
-        {requests.length > 0 && (
-          <section aria-label="Friend requests">
-            <h3>Friend requests</h3>
-            <ul className="people">
-              {requests.map((r) => (
-                <li key={r.id} className="asks">
-                  <Avatar name={r.name} of={r.address} />
-                  <span className="who">
-                    <strong>{r.name}</strong>
-                    <small className="muted">{r.address}</small>
-                  </span>
-                  <span className="row">
-                    <BlockButton person={{ identity: r.hex, name: r.name, address: r.address }} />
-                    <button
-                      disabled={busy}
-                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, identity: r.hex, accept: false }))}
-                    >
-                      Decline
-                    </button>
-                    <button
-                      disabled={busy}
-                      onClick={() => {
-                        setAccepting(r.id);
-                        void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true })).then(() => setAccepting(null));
-                      }}
-                    >
-                      Accept
-                    </button>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-        {home.asked.length > 0 && (
-          <section aria-label="Sent requests">
-            <h3>Sent requests</h3>
-            <ul className="people">
-              {home.asked.map((a) => (
-                <li key={a.identity}>
-                  <Avatar name={a.name} of={a.address} />
-                  <span className="who">
-                    <strong>{a.name}</strong>
-                    <small className="muted">{a.address}</small>
-                    <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
-                  </span>
-                  <button
-                    disabled={busy}
-                    aria-label={`Cancel the request to ${a.name}`}
-                    onClick={() => void run(() => client.request({ op: "cancelRequest", identity: a.identity }))}
-                  >
-                    Cancel
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-        <section aria-label="Your friends">
-          <h3>Your friends</h3>
-          {home.friends.length === 0 ? (
-            <p className="muted">No friends yet. Ask someone for their address, then add them above.</p>
-          ) : (
-            <ul className="people">
-              {home.friends.map((f) => (
-                <li key={f.identity}>
-                  <Avatar name={f.name} of={f.address} mark={presenceOf(home, f)} />
-                  <FriendName
-                    friend={{ ...f, status: tabOf(home, f)?.other?.status }}
-                    waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
-                  >
-                    <VerifiedBadge identity={f.hex} contacts={contacts} />
-                  </FriendName>
-                  {f.conversation && (
-                    <button onClick={() => orSay(client.request({ op: "home", conversation: f.conversation! }))}>
-                      Message
-                    </button>
-                  )}
-                  <button
-                    className="icon-button small"
-                    aria-label={`Verify ${f.name}`}
-                    title="Verify"
-                    onClick={() => setVerifying({ identity: f.hex, name: f.name })}
-                  >
-                    <ShieldCheckIcon size={16} />
-                  </button>
-                  <button
-                    className="icon-button small"
-                    aria-label={`Help ${f.name} get back in`}
-                    title="Help them get back in"
-                    onClick={() => setHelping(f)}
-                  >
-                    <LockIcon size={16} />
-                  </button>
-                  <BlockButton person={{ identity: f.hex, name: f.name, address: f.address }} />
-                  <button
-                    className="icon-button small"
-                    aria-label={`Remove ${f.name} from friends`}
-                    title="Remove friend"
-                    onClick={async () => {
-                      const yes = await ask({
-                        title: `Remove ${f.name} from your friends?`,
-                        about: "To be friends again, one of you sends a new request.",
-                        act: "Remove",
-                      });
-                      if (yes) void run(() => client.request({ op: "removeFriend", identity: f.identity }));
-                    }}
-                  >
-                    <TrashIcon size={16} />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-        {helping && <HelpThem friend={helping} home={home} onClose={() => setHelping(null)} />}
-        {verifying && (
-          <VerifyDialog
-            client={client}
-            identity={verifying.identity}
-            name={verifying.name}
-            contacts={contacts}
-            onClose={() => setVerifying(null)}
-          />
-        )}
-      </div>
-    </div>
   );
 }
