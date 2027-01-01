@@ -11,7 +11,7 @@ import { load_card, server_card } from "../wasm/moose_wasm.js";
 import { hubOf, readOnly, type Conn, type Space } from "./conn";
 import { hub as up } from "./hub";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./probe";
-import { allConns, conns, homeOfFriend, hostFor, knownHost, saved } from "./state";
+import { allConns, conns, hostFor, mayTime, saved } from "./state";
 
 /// How often the app looks whether a conversation is due a measurement or
 /// a move: often, so a device back from sleep measures within seconds.
@@ -28,14 +28,6 @@ type Load = { domain: string; at: number; cpuSparePct: number };
 const loads = new Map<string, { readAt: number; load: Load | null }>();
 /// A round of placement is under way.
 let placing = false;
-
-/// Whether this device times its round trips to `domain`'s server, which
-/// shows that server its network address: this account's own home, a
-/// friend's, or one this device deals with. A group's other members named
-/// theirs themselves.
-export function mayTime(domain: string): boolean {
-  return domain === serverName(saved!.home) || homeOfFriend(domain) || knownHost(domain) !== null;
-}
 
 /// The servers conversation `s` may move to by placement: its members'
 /// homes that `mayTime` allows, and each server whose own community, still
