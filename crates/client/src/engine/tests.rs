@@ -3625,3 +3625,91 @@ fn what_is_due_at_once_goes_out_in_one_order() {
     ];
     assert_eq!(sent, expected);
 }
+
+#[test]
+fn a_channels_group_follows_the_mode_and_waits_for_the_names_of_the_groups() {
+    use crate::names::names_keys::{Read, channel};
+
+    let mut r = Read::owned();
+    let by = r.owner_key();
+    let first = r.channel;
+    r.write(&by, channel("second"), None);
+    let second = r.log().head_sequence;
+    let mut voice = channel("voice");
+    if let Change::CreateChannel(c) = &mut voice {
+        c.kind = pb::ChannelKind::Voice.into();
+    }
+    r.write(&by, voice, None);
+    let voice = r.log().head_sequence;
+
+    // Each channel has its own group, named by it.
+    assert_eq!(r.e.slot_of(second), Some(second));
+    assert_eq!(r.e.slot_of(voice), Some(voice));
+    assert_eq!(r.e.slot_channels(second), [second]);
+    assert_eq!(r.e.lead(second), second);
+    assert_eq!(r.e.slot_newest(second), second);
+    assert_eq!(r.e.text_channel_ids(), [first, second]);
+    assert!(r.e.may_send(first) && r.e.may_send(second));
+    assert!(!r.e.may_send(999));
+
+    // Channels with the same readers share one.
+    r.e.switch_mode(true).unwrap();
+    let slot = r.e.slot_of(first).expect("a group");
+    assert_eq!(r.e.slot_of(second), Some(slot));
+    assert_eq!(r.e.slot_of(voice), None);
+    assert_eq!(r.e.slot_channels(slot), [first, second]);
+    assert_eq!(r.e.lead(slot), first);
+    assert_eq!(r.e.slot_newest(slot), second);
+    assert_eq!((r.e.slot_channels(999), r.e.lead(999)), (Vec::new(), 999));
+    assert_eq!(r.e.text_channel_ids(), [first, second]);
+    assert!(r.e.may_send(first) && r.e.may_send(second));
+
+    // While the groups' names are asked for, no channel is known to be in
+    // one; who reads and sends is as before.
+    let newest = r.e.assignment().group(slot).expect("a group").newest;
+    r.e.start_group_names(r.log().head_sequence);
+    assert_eq!(r.e.slot_of(first), None);
+    assert_eq!(r.e.slot_channels(slot), Vec::<Id>::new());
+    assert_eq!(r.e.lead(slot), slot);
+    assert_eq!(r.e.slot_newest(slot), newest);
+    assert_eq!(r.e.text_channel_ids(), [first, second]);
+    assert!(r.e.may_send(first) && r.e.may_send(second));
+}
+
+#[test]
+fn who_may_send_follows_the_time_and_the_log() {
+    use crate::names::names_keys::Read;
+
+    let mut r = Read::joined();
+    let by = r.owner_key();
+    let channel = r.channel;
+    let me = r.e.identity().to_vec();
+    assert!(r.e.may_send(channel));
+
+    let until = r.e.now() + 100;
+    let timeout = pb::Timeout {
+        member: me.clone(),
+        until,
+        ..Default::default()
+    };
+    r.write(&by, Change::Timeout(timeout), None);
+    assert!(r.e.can_read(channel) && !r.e.may_send(channel));
+    r.e.set_time((until + 1) * 1000);
+    assert!(r.e.may_send(channel));
+
+    let head = r.log().head_sequence;
+    let kick = pb::Kick {
+        member: me,
+        ..Default::default()
+    };
+    r.write(&by, Change::Kick(kick), None);
+    assert!(!r.e.can_read(channel) && !r.e.may_send(channel));
+    assert_eq!(r.e.text_channel_ids(), Vec::<Id>::new());
+    let mine = r.e.device_key();
+    assert!(r.e.readers_with_me(channel).is_none());
+    let now = r.e.current_readers(channel).expect("the channel stands");
+    let then = r.e.readers_at(channel, head).expect("it stood");
+    assert!(!now.devices.contains_key(&mine) && then.devices.contains_key(&mine));
+    assert_eq!(now.head.sequence, head + 1);
+    assert_eq!(then.head.sequence, head);
+}
