@@ -15,11 +15,11 @@ pub(crate) struct DivergenceHost<'a>(&'a mut Engine);
 
 impl<'a> DivergenceHost<'a> {
     pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
-        &mut self.0.outbox.queues
+        self.0.hosts_queues_mut()
     }
 
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        &self.0.outbox.queues
+        self.0.hosts_queues()
     }
 
     pub(super) fn key_states_mut(&mut self) -> &mut BTreeMap<Id, ChannelKeys> {
@@ -337,7 +337,7 @@ pub(crate) struct DivergenceView<'a>(&'a Engine);
 
 impl<'a> DivergenceView<'a> {
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        &self.0.outbox.queues
+        self.0.hosts_queues()
     }
 
     pub(super) fn new(engine: &'a Engine) -> Self {

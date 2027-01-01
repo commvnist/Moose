@@ -96,8 +96,7 @@ impl Engine {
                     .or_default()
                     .groups
                     .late_answers_drop_request(message);
-                self.outbox
-                    .queues
+                self.hosts_queues_mut()
                     .entry(channel)
                     .or_default()
                     .push_back(Outgoing::Control(*answer));
@@ -148,8 +147,7 @@ impl Engine {
                 let taken = code == ErrorCode::AlreadyDone;
                 if taken && unclaimed {
                     ch.groups.late_answers_drop_request(message);
-                    self.outbox
-                        .queues
+                    self.hosts_queues_mut()
                         .entry(channel)
                         .or_default()
                         .push_back(Outgoing::Control(*answer));

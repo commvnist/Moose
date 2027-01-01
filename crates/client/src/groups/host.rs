@@ -18,11 +18,11 @@ pub(super) struct GroupsHost<'a>(&'a mut Engine);
 
 impl<'a> GroupsHost<'a> {
     pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
-        &mut self.0.outbox.queues
+        self.0.hosts_queues_mut()
     }
 
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        &self.0.outbox.queues
+        self.0.hosts_queues()
     }
 
     /// The channels whose group follows the log.
@@ -268,7 +268,7 @@ pub(super) struct GroupsView<'a>(&'a Engine);
 
 impl<'a> GroupsView<'a> {
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        &self.0.outbox.queues
+        self.0.hosts_queues()
     }
 
     /// Whether the channel's group follows the log.

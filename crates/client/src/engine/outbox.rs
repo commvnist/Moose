@@ -64,6 +64,19 @@ impl Engine {
         (&mut self.outbox, around, &mut self.out)
     }
 
+    /// The queues, for the Hosts of groups and divergence and the replies of
+    /// groups, which are handed the whole engine until Phase 3 of the
+    /// modularization converts those two modules. Nothing else reads them
+    /// this way, and it goes with them.
+    pub(crate) fn hosts_queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        self.outbox.lent()
+    }
+
+    /// As [`Engine::hosts_queues`], to be changed: for the same, and as long.
+    pub(crate) fn hosts_queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
+        self.outbox.lent_mut()
+    }
+
     /// Sends texts sealed where the server allows it (decision record
     /// 0006), or stops; texts already queued follow the setting when sent.
     pub fn set_sealed_sending(&mut self, on: bool) {
