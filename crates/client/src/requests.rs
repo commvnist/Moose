@@ -15,7 +15,7 @@ use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{
-    Event, LOOKED_AT_WAIT_MS, MAX_WHOLE_FRAME_BYTES, Outgoing, PARTS_REFUSED_MAX_WAIT_MS, Pending,
+    Event, LOOKED_AT_WAIT_MS, MAX_WHOLE_FRAME_BYTES, PARTS_REFUSED_MAX_WAIT_MS, Pending,
     RATE_LIMITED_MAX_WAIT_MS, RATE_LIMITED_WAIT_MS, READING, READS_ONE_IN, REQUEST_BURST,
     REQUESTS_PER_SECOND,
 };
@@ -198,7 +198,7 @@ impl Requests {
         &mut self,
         now_ms: u64,
         looked_at: bool,
-        queues: &BTreeMap<Id, VecDeque<Outgoing>>,
+        texts_wait: impl FnOnce() -> bool,
     ) -> u64 {
         if looked_at {
             return LOOKED_AT_WAIT_MS;
@@ -206,8 +206,7 @@ impl Requests {
         let (times, until) = &mut self.too_fast;
         if now_ms >= *until {
             *times += 1;
-            let texts = |o: &Outgoing| matches!(o, Outgoing::Text(_));
-            let sends = queues.values().any(|q| q.iter().any(texts));
+            let sends = texts_wait();
             let doubled = RATE_LIMITED_WAIT_MS << (*times - 1).min(6);
             let most = if sends {
                 RATE_LIMITED_WAIT_MS
@@ -226,7 +225,7 @@ impl Requests {
         &mut self,
         now_ms: u64,
         looked_at: bool,
-        queues: &BTreeMap<Id, VecDeque<Outgoing>>,
+        texts_wait: impl FnOnce() -> bool,
         request: &Request,
     ) -> u64 {
         self.tokens = 0.0;
@@ -235,7 +234,7 @@ impl Requests {
             self.parts_refused += 1;
             doubled.min(PARTS_REFUSED_MAX_WAIT_MS)
         } else {
-            self.waits_for_its_turn(now_ms, looked_at, queues)
+            self.waits_for_its_turn(now_ms, looked_at, texts_wait)
         }
     }
 

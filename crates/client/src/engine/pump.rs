@@ -70,7 +70,10 @@ impl Engine {
         self.out.requests.rate_limited_wait(
             self.out.clock.now_ms,
             self.open_channel.is_some(),
-            &self.outbox.queues,
+            || {
+                let mut all = self.outbox.all();
+                all.any(|(_, o)| matches!(o, Outgoing::Text(_)))
+            },
             request,
         )
     }
