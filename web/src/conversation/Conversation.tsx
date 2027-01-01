@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { useBlocked } from "../Blocking";
 import { CallBack, CallButton, placeOf } from "../calls/CallStart";
 import { letBe, stillThereOf } from "../TakenOver";
@@ -42,7 +43,7 @@ import { PostStateBar } from "../log/PostStateBar";
 import { ForumTags, TagChips } from "../log/PostTags";
 import { tagsShown } from "../shared/tags";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
-import type { MadePoll } from "../log/MakePoll";
+import { pollWords, type MadePoll } from "../log/MakePoll";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
@@ -645,7 +646,7 @@ export function Conversation({
     const to = all.find((m) => m.id === p.replyTo);
     const words: Draft = {
       // Elsewhere its options stay as lines under the question.
-      text: p.poll ? [p.text, ...p.poll.options].join("\n") : p.text,
+      text: p.poll ? pollWords(p.text, p.poll.options) : p.text,
       ...(p.title ? { title: p.title } : {}),
       ...(p.tags ? { tags: p.tags } : {}),
       ...(to ? { replyTo: answered(to) } : {}),
@@ -778,14 +779,16 @@ export function Conversation({
       } else if (mine) hand(mine);
       else orSay(client.request({ op: "sendAgain", key, conversation }));
     },
+    // Shown at once each time: of several taken back, the next adds to what
+    // the field holds by then.
     takeBack: (key) => {
       const row = pending.find((p) => p.key === key);
       if (!row) return;
       const mine = ownOf(key);
       if (mine?.pending.waits) {
         forget(key);
-        backInField(row, { files: mine.request.files ?? [], adding: mine.adding });
-      } else orSay(client.request<TakenBack>({ op: "takeBack", key, clean: composer.current?.cleans() ?? true, conversation }).then((back) => backInField(row, back)));
+        flushSync(() => backInField(row, { files: mine.request.files ?? [], adding: mine.adding }));
+      } else orSay(client.request<TakenBack>({ op: "takeBack", key, clean: composer.current?.cleans() ?? true, conversation }).then((back) => flushSync(() => backInField(row, back))));
     },
     asIs: (key, files) => orSay(client.request({ op: "sendAsIs", key, files })),
     discard: (key) => {

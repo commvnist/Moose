@@ -24,6 +24,10 @@ export interface MadePoll {
   lasts: number;
 }
 
+/// A poll as words, for a field: its options as lines under the question.
+export const pollWords = (question: string, options: string[]) => [question, ...options].join("\n");
+
+/// `onSend` closes it too.
 export function MakePoll({ initial, onSend, onClose }: { initial?: MadePoll; onSend: (poll: MadePoll) => void; onClose: () => void }) {
   const [question, setQuestion] = useState(initial?.question ?? "");
   const [options, setOptions] = useState(initial?.options ?? ["", ""]);
@@ -38,7 +42,6 @@ export function MakePoll({ initial, onSend, onClose }: { initial?: MadePoll; onS
     e.preventDefault();
     if (!ready) return;
     onSend({ question: question.trim(), options: given, several, lasts });
-    onClose();
   }
 
   return (

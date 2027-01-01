@@ -166,9 +166,10 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
   const muted = own?.muted ?? null;
   const name = target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
   // Of a channel of the community shown, where signed sending can be asked for.
+  // A library's server knows who publishes anyway.
   const channel =
     target.kind === "channel" && target.where === screen.host ? screen.view?.community?.channels.find((c) => c.id === target.channel) : undefined;
-  const maySign = channel?.canManageMessages && channel.kind === "text" && (channel.signedUntil ?? 0) <= Date.now() / 1000 + (screen.view?.serverAhead ?? 0);
+  const maySign = channel?.canManageMessages && channel.kind === "text" && !channel.library && (channel.signedUntil ?? 0) <= Date.now() / 1000 + (screen.view?.serverAhead ?? 0);
   const pick = (next: WakeLevel | null) => {
     setChosen(next);
     void choose({ level: next });

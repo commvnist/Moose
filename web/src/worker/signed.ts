@@ -19,6 +19,9 @@ type ByChannel = Record<number, Unopened[]>;
 export function noteSigned(screen: { unopened?: ByChannel }, event: EngineEvent): boolean {
   // One a moderator removed is there no more.
   if (event.type === "deleted") screen.unopened = gone(screen.unopened, event.channel, [event.id]);
+  // Another server took over: a number may be another message's now, and these
+  // are removed by number.
+  if (event.type === "readAnew") screen.unopened = undefined;
   if (event.type !== "unopened") return false;
   const { channel, id, serverTime, member } = event;
   screen.unopened = { ...screen.unopened, [channel]: noteUnopened(screen.unopened?.[channel], { channel, id, serverTime, member }) };

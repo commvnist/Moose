@@ -2658,7 +2658,7 @@ async function redeemTicket(where: string, event: { channel: number; via: string
 /// What a community's session tells of the community: none comes from a
 /// session that only signs in.
 const COMMUNITY_EVENTS = new Set([
-  "message",
+  "message", "unopened",
   "readAnew",
   "postsRead",
   "threadRead",

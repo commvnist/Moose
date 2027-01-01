@@ -399,7 +399,9 @@ impl Outbox {
                 .community()
                 .filter(|c| !c.is_conversation())
                 .and_then(|c| c.channels.get(&channel))
-                .is_some_and(|ch| ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0)
+                .is_some_and(|ch| {
+                    ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0 && !ch.library
+                })
     }
 
     /// Whether texts in `channel` may go sealed now, tokens aside.

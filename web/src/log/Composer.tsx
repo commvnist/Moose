@@ -39,7 +39,7 @@ import { Notice, orSay, say, wordsOf } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import type { Adding } from "./own";
 import { tagsShown, type ForumTag } from "../shared/tags";
-import { MakePoll, type MadePoll } from "./MakePoll";
+import { MakePoll, pollWords, type MadePoll } from "./MakePoll";
 import { TagPicker } from "./PostTags";
 import { tooLong, TooLong } from "./TooLong";
 import { useMentionOptions } from "./writing";
@@ -412,7 +412,8 @@ export function Composer({
     },
     attach,
     keep: (text) => add(text),
-    poll: (initial) => setPolling({ initial }),
+    // One more than the dialog holds stays as words.
+    poll: (initial) => (polling ? add(pollWords(initial.question, initial.options)) : setPolling({ initial })),
     cleans: () => cleaning.current,
     write(words, back) {
       const { draft: now, lost } = backTo({ text: draft && mentions.sent(draft), title, tags, ...(replying ? { replyTo: replying } : {}), files: gone }, words);
@@ -626,7 +627,20 @@ export function Composer({
             <ChartColumnIcon size={20} />
           </button>
         )}
-        {polling && onPoll && <MakePoll initial={polling.initial} onSend={onPoll} onClose={() => setPolling(null)} />}
+        {polling && onPoll && (
+          <MakePoll
+            initial={polling.initial}
+            onSend={(poll) => {
+              setPolling(null);
+              onPoll(poll);
+            }}
+            onClose={() => {
+              setPolling(null);
+              // One taken back isn't lost.
+              if (polling.initial) add(pollWords(polling.initial.question, polling.initial.options));
+            }}
+          />
+        )}
         <MentionPicker mentions={mentions} id={id} input={box} />
         {maySend && (
           <>

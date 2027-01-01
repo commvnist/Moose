@@ -42,9 +42,9 @@ export type Removal = "everyone" | "here" | "moderate";
 export const removalOf = (may: number): Removal | "choose" | null =>
   may & MAY.own ? "choose" : may & MAY.remove ? "moderate" : may & MAY.here ? "here" : null;
 
-/// What a row's controls do. One object for a conversation's whole life.
 const NO_VOTES: readonly ChatMessage[] = [];
 
+/// What a row's controls do. One object for a conversation's whole life.
 export interface RowActions {
   /// Answers whether the vote was taken to be sent.
   vote(m: Shown, choices: number[]): Promise<boolean>;
