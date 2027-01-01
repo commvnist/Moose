@@ -7,15 +7,12 @@
 //! own that brought a group nearer to the log, or something the person does, is
 //! a new reason to ask.
 
-use std::collections::BTreeSet;
-
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{Id, Pending};
 
 use super::Requests;
-use super::host::RequestsHost;
 
 /// How often one question goes without a wait, and what each costs of that.
 const AT_ONCE: u64 = 10;
@@ -86,7 +83,7 @@ pub(crate) struct Lately {
 
 impl Requests {
     /// When `request` may go, having been asked before: 0 for at once.
-    pub(super) fn asks_at(&mut self, now_ms: u64, pending: &Pending, request: &Request) -> u64 {
+    pub(crate) fn asks_at(&mut self, now_ms: u64, pending: &Pending, request: &Request) -> u64 {
         let Some((question, at_once)) = question(pending, request) else {
             return 0;
         };
@@ -116,27 +113,12 @@ impl Requests {
         }
     }
 
-    /// The server took this device's change of the group `slot`. The next one
-    /// goes at once if the group follows a later entry than ever by now, or
-    /// lacks fewer of the devices that read there, or holds fewer that don't:
-    /// that comes to an end, whatever the server says.
-    pub(super) fn change_taken(&mut self, host: &mut RequestsHost<'_>, slot: Id) {
-        let now_ms = host.now_ms();
-        let left = {
-            let view = host.view();
-            let group = view.slots().get(&slot).and_then(|s| s.group.as_ref());
-            let readers = view.current_readers(view.lead(slot));
-            let (Some(group), Some(readers)) = (group, readers) else {
-                return;
-            };
-            let members: BTreeSet<_> = group.members().into_iter().map(|(_, d)| d).collect();
-            let missing = readers.devices.keys().filter(|d| !members.contains(d));
-            let too_many = members.iter().filter(|d| !readers.devices.contains_key(d));
-            let left = missing.count() + too_many.count();
-            let entry = group.head().map_or(0, |h| h.sequence);
-            (entry, left)
-        };
-        let (entry, left) = left;
+    /// The server took this device's change of the group `slot`, which by now
+    /// follows the log entry `entry` with `left` devices missing or too many.
+    /// The next one goes at once if the group follows a later entry than ever,
+    /// or lacks fewer of the devices that read there, or holds fewer that
+    /// don't: that comes to an end, whatever the server says.
+    pub(crate) fn change_taken(&mut self, now_ms: u64, slot: Id, entry: u64, left: usize) {
         let before = self.brought_to.get(&slot);
         if before.is_none_or(|&(at, n)| entry > at || entry == at && left < n) {
             self.brought_to.insert(slot, (entry, left));
@@ -146,7 +128,7 @@ impl Requests {
 
     /// Something happened that no question brought, or the person asks. A wait
     /// that the server set by refusing stays.
-    pub(super) fn news(&mut self, now_ms: u64) {
+    pub(crate) fn news(&mut self, now_ms: u64) {
         let asked = std::mem::take(&mut self.asked_lately);
         for (at, pending, request) in &mut self.queue {
             if *at <= now_ms {

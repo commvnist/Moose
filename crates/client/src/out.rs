@@ -1,6 +1,6 @@
 //! What the engine puts out, and the clock it does so by.
 
-use moose_core::community::Id;
+use moose_core::community::{Community, Id};
 use moose_proto::v1::client_frame::Request;
 
 use crate::requests::Requests;
@@ -17,6 +17,14 @@ pub(crate) struct Clock {
     pub(crate) now_ms: u64,
     /// How far that is ahead of the clock given, once that was set back.
     pub(crate) set_back_ms: u64,
+}
+
+impl Clock {
+    /// When the next change to `c` is dated. Whoever made the last one may
+    /// have a clock some minutes ahead, and none may be dated before it.
+    pub(crate) fn next_time(self, c: &Community) -> u64 {
+        self.now.max(c.head_time)
+    }
 }
 
 /// The engine's way out.

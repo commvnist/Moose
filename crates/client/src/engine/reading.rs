@@ -204,7 +204,7 @@ impl Engine {
         if late.is_empty() {
             return;
         }
-        for (pending, request) in self.outstanding_requests() {
+        for (pending, request) in self.out.requests.outstanding_requests() {
             // What only settles a failover shows nobody a message.
             if let Request::GetHistory(h) = request
                 && h.channel == channel

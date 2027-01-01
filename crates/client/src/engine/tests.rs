@@ -129,13 +129,13 @@ fn the_engine_looked_at_asks_again_first_where_a_connection_is_shared() {
             now += wait;
             e.set_now_ms(now);
             e.set_refilled_ms(now);
-            e.set_tokens(2.0);
+            e.out.requests.set_tokens(2.0);
         }
         // One that is taken ends them.
         let id = ids(&mut e)[0];
         let none = Reply::Messages(pb::Messages::default());
         e.receive(&answer(id, none), now).unwrap();
-        assert_eq!(e.too_fast(), (0, 0));
+        assert_eq!(e.out.requests.too_fast(), (0, 0));
     }
 }
 
@@ -3301,7 +3301,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
 /// The questions for deletions `e` has waiting: after which message,
 /// and how many pages it read past one it couldn't open.
 fn deletions_asked(e: &mut Engine) -> Vec<(u64, u8)> {
-    let asked = e.take_queued_requests();
+    let asked = e.out.requests.take_queued_requests();
     asked
         .into_iter()
         .filter_map(|(_, pending, _)| match pending {

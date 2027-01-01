@@ -94,8 +94,8 @@ impl Engine {
             deletions_whole: true,
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
-            unanswered: self.unanswered_saved(),
-            changes_landed: self.changes_landed_saved(),
+            unanswered: self.out.requests.unanswered_saved(self.member()),
+            changes_landed: self.out.requests.changes_landed_saved(),
             groups_noted: self.noted_saved(),
             channel_stays,
             sent: self
@@ -238,8 +238,14 @@ impl Engine {
         // Restore the remaining state against the replayed community.
         engine.set_fetching_entries(false);
         engine.statuses_were_seen(&state.statuses_seen);
-        engine.restore_unanswered(std::mem::take(&mut state.unanswered));
-        engine.restore_changes_landed(std::mem::take(&mut state.changes_landed));
+        engine
+            .out
+            .requests
+            .restore_unanswered(std::mem::take(&mut state.unanswered));
+        engine
+            .out
+            .requests
+            .restore_changes_landed(std::mem::take(&mut state.changes_landed));
         engine.measured = presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
         engine.messages.sent = std::mem::take(&mut state.sent)
             .into_iter()

@@ -613,7 +613,7 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
     let mut r = owned.beside(engine());
     r.e.set_time(owned.e.now_ms());
     r.e.set_signed_in(true);
-    r.e.set_joins_late(true);
+    r.e.out.requests.set_joins_late(true);
     r.e.hear_server_clock(r.e.now(), r.e.now());
     r.e.set_intent(Intent::Join {
         invite_code: b"welcome".to_vec(),

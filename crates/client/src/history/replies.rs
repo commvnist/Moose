@@ -18,7 +18,7 @@ impl Engine {
                 self.clear_offered();
                 self.news();
                 let plain = self.submitted_mut().take().map(|asked| asked.change);
-                self.change_landed(&entry);
+                self.out.requests.change_landed(&entry);
                 if self.took_over_a_shorter_log(&entry) {
                     return Ok(());
                 }
@@ -112,7 +112,7 @@ impl Engine {
                 // clock says, which only its members know.
                 let early = code == ErrorCode::EntryRefused
                     && tries == ADMISSION_RACES
-                    && !self.replace_joins_late(true);
+                    && !self.out.requests.replace_joins_late(true);
                 // Nor may that be late enough, for some seconds.
                 let still_early = !early
                     && code == ErrorCode::EntryRefused
@@ -207,7 +207,7 @@ impl Engine {
                 let refused = submitted.clone();
                 // A server that shows it as taken isn't sent another.
                 let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
-                let seen = made && self.is_in_the_log(&entry);
+                let seen = made && self.out.requests.is_in_the_log(&self.log, &entry);
                 let change =
                     submitted.filter(|_| self.member() && !seen && (!self.retried() || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
@@ -215,7 +215,7 @@ impl Engine {
                 {
                     // Perhaps another entry landed first: catch up, then
                     // sign it once more on top of the new head.
-                    self.signs_anew(&entry, change);
+                    self.out.requests.signs_anew(&entry, change);
                     self.fetch_entries();
                 } else if racing {
                     // Another entry landed between the head and the join.

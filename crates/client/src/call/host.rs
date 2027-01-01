@@ -93,7 +93,7 @@ impl<'a> CallHost<'a> {
     }
 
     pub(super) fn invalidate_keys(&mut self, channel: Id) {
-        for pending in self.0.pending_requests_mut() {
+        for pending in self.0.out.requests.pending_requests_mut() {
             if matches!(pending, Pending::Call(PendingCall::Keys { channel: of }) if *of == channel)
             {
                 *pending = Pending::Call(PendingCall::Gone);

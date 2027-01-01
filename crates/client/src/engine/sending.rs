@@ -499,7 +499,7 @@ impl Engine {
         if !front {
             return false;
         }
-        let Some((not_before, pending, _)) = self.take_queued_request(
+        let Some((not_before, pending, _)) = self.out.requests.take_queued_request(
             |p| matches!(p, Pending::Send { channel: c, .. } if *c == channel),
         ) else {
             return false;

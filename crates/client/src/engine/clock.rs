@@ -8,7 +8,7 @@ impl Engine {
     /// time given is one that `tick` acts on, offline too: one it left
     /// standing would have the app call it without end.
     pub fn next_wakeup(&self) -> Option<u64> {
-        let waiting = self.requests_wakeup();
+        let waiting = self.out.requests.wakeup();
         waiting
             .into_iter()
             .chain(self.catch_up_wakeup())

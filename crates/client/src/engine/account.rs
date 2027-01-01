@@ -238,7 +238,7 @@ impl Engine {
     /// which is no earlier than any change it holds; by this device's own
     /// clock no later than one some minutes behind the server's would say.
     fn joins_at(&self) -> u64 {
-        if self.joins_late() {
+        if self.out.requests.joins_late() {
             let latest = self
                 .session
                 .server_clock
@@ -322,7 +322,7 @@ impl Engine {
     }
 
     pub(super) fn key_packages(&mut self) -> Option<pb::PublishKeyPackages> {
-        if let Some(refused) = self.take_offered() {
+        if let Some(refused) = self.out.requests.take_offered() {
             return Some(refused);
         }
         let packages: Result<Vec<_>, _> = (0..KEY_PACKAGES)

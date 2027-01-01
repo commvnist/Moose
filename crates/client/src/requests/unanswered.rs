@@ -20,14 +20,14 @@
 use std::collections::BTreeMap;
 
 use moose_core::community::{EVERYONE, Hash, Subject, entry_hash, sign_entry};
-use moose_core::keys::PublicKey;
+use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
+use crate::out::{Clock, Out};
 use crate::{Community, Event, Keep, Pending, change_refused, decode_entry, open_change};
 
 use super::Requests;
-use super::host::{RequestsHost, RequestsView};
 
 /// How long after it was made a change still goes without asking, once a
 /// connection dropped: servers take an entry for five minutes, by their
@@ -39,6 +39,36 @@ const STILL_MEANT_SECONDS: u64 = 4 * 60;
 const SENT_JUST_NOW_SECONDS: u64 = 10;
 
 const CHANGED: &str = "It was changed since.";
+
+/// What a change not answered for is held against.
+pub(crate) struct Around<'a> {
+    /// Unix seconds.
+    pub(crate) now: u64,
+    /// This member's key.
+    pub(crate) me: PublicKey,
+    /// The community as the log replays, once known.
+    pub(crate) community: Option<&'a Community>,
+}
+
+/// What settling a change not answered for leaves the engine to do.
+pub(crate) enum Settled {
+    /// The log holds the entry, which makes this change.
+    Landed(Signed, Change),
+    /// It wasn't made, nor what relied on it.
+    Lost(Lost),
+    /// It goes once more as it is.
+    Again(Signed, Asked),
+}
+
+/// What a change refused for good leaves the engine to do.
+pub(crate) enum ForGood {
+    /// It goes once more, signed anew.
+    SignsAnew,
+    /// It alone is lost, for this reason.
+    Alone(String),
+    /// Those that relied on it are lost with it.
+    WithOthers(Lost),
+}
 
 /// A change to sign and submit.
 #[derive(Clone, Debug)]
@@ -87,7 +117,7 @@ pub(crate) struct Unanswered {
 /// Changes that aren't made any more: each as [`named`] calls it, with how
 /// often, in their order, and why.
 #[derive(Default)]
-struct Lost {
+pub(crate) struct Lost {
     things: Vec<Option<Vec<Thing>>>,
     named: Vec<(&'static str, usize)>,
     why: Vec<String>,
@@ -96,6 +126,22 @@ struct Lost {
 }
 
 impl Lost {
+    /// One notice for all of it.
+    pub(crate) fn tell(&self, out: &mut Out) {
+        if self.moves {
+            out.tell(Event::MoveRefused {
+                message: "The move didn't begin. Try again.".into(),
+                again: true,
+            });
+        }
+        if let Some(message) = self.message() {
+            out.tell(Event::ChangeLost { message });
+        }
+        if !self.things.is_empty() {
+            out.keep(Keep::Soon);
+        }
+    }
+
     fn add(&mut self, change: &Change, things: Option<Vec<Thing>>, why: impl Into<String>) {
         self.things.push(things);
         if let Change::HubMove(_) = change {
@@ -380,15 +426,19 @@ fn named(change: &Change) -> &'static str {
     }
 }
 
-impl Requests {
-    /// `change`, which a person makes now; or, where it is one this device
-    /// makes by itself, or the app repeats (joining, leaving, and a
-    /// conversation's invites), that alone.
-    pub(super) fn made_now(&self, view: &RequestsView<'_>, change: Change) -> Asked {
-        let Some(c) = view.community() else {
-            return change.into();
-        };
-        let by_itself = view.renews_names_key(&change)
+impl Asked {
+    /// `change`, which a person makes now on top of `c`; or, where it is one
+    /// this device makes by itself, or the app repeats (joining, leaving, and
+    /// a conversation's invites), that alone. The message a deletion is of is
+    /// left to name.
+    pub(crate) fn as_made(
+        change: Change,
+        c: &Community,
+        renews_names_key: bool,
+        now: u64,
+        signed_in: bool,
+    ) -> Self {
+        let by_itself = renews_names_key
             || crate::only_renews(&change)
             || match &change {
                 Change::Found(_)
@@ -404,19 +454,23 @@ impl Requests {
                 _ => false,
             };
         let made = (!by_itself).then_some(Made {
-            at: view.now(),
+            at: now,
             on: c.head_sequence,
             hash: c.head_hash,
-            dropped: !view.signed_in(),
+            dropped: !signed_in,
             refused: None,
         });
-        let of = crate::divergence::taken_over::deleted_by(&change);
-        let of = of.and_then(|(channel, id)| view.reference_at(channel, id, &view.here()));
-        Asked { change, made, of }
+        Self {
+            change,
+            made,
+            of: None,
+        }
     }
+}
 
+impl Requests {
     /// The person's change sent and not answered.
-    pub(super) fn unanswered(&self, view: &RequestsView<'_>) -> Option<Unanswered> {
+    pub(super) fn unanswered(&self, member: bool) -> Option<Unanswered> {
         if let Some(waiting) = &self.unanswered {
             return Some(waiting.clone());
         }
@@ -426,7 +480,7 @@ impl Requests {
             Pending::Submit(entry) => Some(entry),
             _ => None,
         })?;
-        let asked = self.submitted.as_ref().filter(|_| view.member())?;
+        let asked = self.submitted.as_ref().filter(|_| member)?;
         asked.made.is_some().then(|| Unanswered {
             entry: entry.clone(),
             asked: asked.clone(),
@@ -436,9 +490,9 @@ impl Requests {
 
     /// Takes the person's deletions as a moderator that wait, made before
     /// entry `before` or all: they name messages by numbers of the hub then.
-    pub(super) fn take_waiting_deletions(
+    pub(crate) fn take_waiting_deletions(
         &mut self,
-        view: &RequestsView<'_>,
+        log: &[Signed],
         before: Option<u64>,
     ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
         let of = |asked: &Asked| {
@@ -450,7 +504,7 @@ impl Requests {
         let mut taken = Vec::new();
         let mut deletion = None;
         if let Some(sent) = &self.unanswered
-            && !self.is_in_the_log(view, &sent.entry)
+            && !self.is_in_the_log(log, &sent.entry)
         {
             deletion = of(&sent.asked);
         }
@@ -478,7 +532,7 @@ impl Requests {
     }
 
     /// The connection dropped: what waits goes on only for so long.
-    pub(super) fn changes_outlast_the_connection(&mut self) {
+    pub(crate) fn changes_outlast_the_connection(&mut self) {
         let sent = self.unanswered.iter_mut().map(|u| &mut u.asked);
         for asked in sent.chain(&mut self.changes) {
             if let Some(made) = &mut asked.made {
@@ -490,24 +544,17 @@ impl Requests {
 
     /// The server found something else in the place of the entry sent: the
     /// log says what.
-    pub(super) fn unanswered_refused(
-        &mut self,
-        host: &mut RequestsHost<'_>,
-        entry: &Signed,
-        asked: Asked,
-    ) {
+    pub(crate) fn unanswered_refused(&mut self, entry: &Signed, asked: Asked) {
         self.unanswered = Some(Unanswered {
             entry: entry.clone(),
             asked,
             refused: true,
         });
-        host.keep(Keep::Soon);
-        host.fetch_entries(self);
     }
 
     /// `entry`, this device's own, is in the log: it is in the way of none
     /// queued behind it.
-    pub(super) fn change_landed(&mut self, entry: &Signed) {
+    pub(crate) fn change_landed(&mut self, entry: &Signed) {
         let Some(sequence) = decode_entry(entry).map(|e| e.sequence) else {
             return;
         };
@@ -520,13 +567,13 @@ impl Requests {
     }
 
     /// Whether the log holds `entry`, whatever the server says of it now.
-    pub(super) fn is_in_the_log(&self, view: &RequestsView<'_>, entry: &Signed) -> bool {
+    pub(crate) fn is_in_the_log(&self, log: &[Signed], entry: &Signed) -> bool {
         let place = decode_entry(entry).and_then(|e| usize::try_from(e.sequence).ok());
-        place.is_some_and(|n| view.log().get(n) == Some(entry))
+        place.is_some_and(|n| log.get(n) == Some(entry))
     }
 
     /// `asked` goes once more in place of `entry`, which was refused.
-    pub(super) fn signs_anew(&mut self, entry: &Signed, mut asked: Asked) {
+    pub(crate) fn signs_anew(&mut self, entry: &Signed, mut asked: Asked) {
         if let Some(made) = &mut asked.made {
             made.refused = Some(entry_hash(entry));
         }
@@ -538,15 +585,15 @@ impl Requests {
     /// those queued behind it go on, but for what touched the same. `anew`:
     /// it may only have been too old by the server's clock, which is ahead of
     /// this one.
-    pub(super) fn change_refused_for_good(
+    pub(crate) fn change_refused_for_good(
         &mut self,
-        host: &mut RequestsHost<'_>,
+        around: &Around<'_>,
         entry: &Signed,
         asked: Option<Asked>,
         anew: bool,
         why: String,
-    ) {
-        let now = host.now();
+    ) -> ForGood {
+        let &Around { now, me, community } = around;
         let sent_at = decode_entry(entry).map_or(now, |e| e.created_at);
         if anew
             && let Some(asked) = asked
@@ -555,73 +602,58 @@ impl Requests {
             && now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
         {
             self.signs_anew(entry, asked.clone());
-            host.submit_next(self);
-            return;
+            return ForGood::SignsAnew;
         }
         let mut lost = Lost::default();
-        let me = host.view().identity();
         if let Some(Asked { change, .. }) = &asked {
             lost.add(change, things(change, me.as_bytes()), why.clone());
         }
         let waiting = self.changes.len();
-        let lost = self.with_what_relied_on(&host.view(), lost);
+        let lost = self.with_what_relied_on(me, community, lost);
         if self.changes.len() == waiting {
-            host.fail(None, why);
+            ForGood::Alone(why)
         } else {
-            self.tell_lost(host, &lost);
+            ForGood::WithOthers(lost)
         }
-        host.submit_next(self);
     }
 
     /// Settles what is unanswered, the log being whole.
-    pub(super) fn settle_unanswered(&mut self, host: &mut RequestsHost<'_>) {
-        if !host.signed_in()
-            || host.view().fetching_entries()
-            || self.submitting
-            || host.is_reading()
-        {
-            return;
-        }
-        let Some(Unanswered {
+    pub(crate) fn settle_unanswered(
+        &mut self,
+        around: &Around<'_>,
+        log: &[Signed],
+    ) -> Option<Settled> {
+        let &Around {
+            now,
+            me,
+            community: c,
+        } = around;
+        let Unanswered {
             entry,
             asked,
             refused,
-        }) = self.unanswered.take()
-        else {
-            return;
-        };
-        let Some(sent) = decode_entry(&entry) else {
-            return;
-        };
-        let Some((community_head, community_hash)) = host
-            .view()
-            .community()
-            .map(|c| (c.head_sequence, c.head_hash))
-        else {
-            return;
-        };
-        if self.is_in_the_log(&host.view(), &entry) {
+        } = self.unanswered.take()?;
+        let sent = decode_entry(&entry)?;
+        let (community_head, community_hash) = c.map(|c| (c.head_sequence, c.head_hash))?;
+        if self.is_in_the_log(log, &entry) {
             self.change_landed(&entry);
-            host.named_names_key(self, &entry, Some(&asked.change));
-            return;
+            return Some(Settled::Landed(entry, asked.change));
         }
         let next = sent.sequence == community_head + 1 && sent.previous_hash == community_hash;
         if next && refused {
             // Nothing took its place, and still the server won't have it.
             let mut lost = Lost::default();
-            let about = things(&asked.change, host.view().identity().as_bytes());
+            let about = things(&asked.change, me.as_bytes());
             lost.add(&asked.change, about, "The server didn't take it.");
-            return self.drop_lost(host, lost);
+            return Some(Settled::Lost(self.with_what_relied_on(me, c, lost)));
         }
-        let now = host.now();
         let soon = now.abs_diff(sent.created_at) <= STILL_MEANT_SECONDS;
         if next && soon && self.still_meant(now, &asked) {
-            host.submit(self, entry, String::new());
-            self.submitted = Some(asked);
-            return;
+            return Some(Settled::Again(entry, asked));
         }
         self.changes_looked_at = None;
         self.changes.push_front(asked);
+        None
     }
 
     /// Whether too much time went by with no connection for `asked` to go
@@ -634,150 +666,153 @@ impl Requests {
 
     /// Holds the person's changes waiting against what came into the log
     /// since each was made, and drops those not to be made any more.
-    pub(super) fn look_at_changes(&mut self, host: &mut RequestsHost<'_>) {
-        let lost = {
-            let view = host.view();
-            let Some(c) = view.community() else { return };
-            let head = c.head_sequence;
-            if self.changes_looked_at.replace(head) == Some(head) {
-                return;
-            }
-            let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
-            // Whom one is about may have other keys by now.
-            for asked in &mut self.changes {
-                if let Some(whom) = whom(&mut asked.change)
-                    && let Ok(key) = PublicKey::from_bytes(whom)
-                    && let Some(now) = c.key_here(&key, c)
-                {
-                    *whom = now.to_vec();
-                }
-            }
-            let goes =
-                |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(view.now(), a);
-            if self.changes.iter().all(goes) {
-                return;
-            }
-            // Whose place in the log is another's now: the log was replaced.
-            let hashes: BTreeMap<u64, Option<Hash>> = self
-                .changes
-                .iter()
-                .filter_map(|a| Some(a.made?.on))
-                .map(|on| (on, None))
-                .collect();
-            let entry_at = |on: u64| view.log().get(usize::try_from(on).ok()?);
-            let hashes: BTreeMap<u64, Option<Hash>> = hashes
-                .into_keys()
-                .map(|on| (on, entry_at(on).map(entry_hash)))
-                .collect();
-            let first = hashes.keys().next().copied().unwrap_or(head);
-            let from = usize::try_from(first).unwrap_or(usize::MAX);
-            let since = view.log().iter().enumerate().skip(from.saturating_add(1));
-            let refused = |made: &Made| {
-                let mut entries = since.clone().filter(|(n, _)| *n as u64 > made.on);
-                made.refused
-                    .is_some_and(|hash| entries.any(|(_, entry)| entry_hash(entry) == hash))
-            };
-            // Refused, and yet it came.
-            let came: Vec<bool> = (self.changes.iter())
-                .map(|a| a.made.as_ref().is_some_and(refused))
-                .collect();
-            let mut gone = Vec::new();
-            let since: Vec<(u64, Option<PublicKey>, Option<Vec<Thing>>)> = since
-                .map(|(n, entry)| (n as u64, entry))
-                .filter(|(n, _)| !self.changes_landed.contains(n))
-                .map(|(n, entry)| {
-                    let entry = decode_entry(entry);
-                    let by = { entry.as_ref() }.and_then(|e| {
-                        let by = PublicKey::from_bytes(&e.author).ok()?;
-                        match e.change {
-                            // It holds what others decided.
-                            Some(Change::LostBranch(_)) => return None,
-                            Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
-                            _ => {}
-                        }
-                        Some(by)
-                    });
-                    let about = entry.and_then(|e| things(e.change.as_ref()?, &e.author));
-                    (n, by, about)
-                })
-                .collect();
-            let me = view.identity();
-            let mut after = c.clone();
-            let mut lost = Lost::default();
-            let mut left = std::collections::VecDeque::new();
-            for (asked, came) in self.changes.iter().zip(came) {
-                let Some(made) = &asked.made else {
-                    left.push_back(asked.clone());
-                    continue;
-                };
-                let change = &asked.change;
-                let about = things(change, me.as_bytes());
-                let replaced = hashes.get(&made.on).copied().flatten() != Some(made.hash);
-                let deletes = matches!(change, Change::DeleteMessage(_));
-                let from = takes_from(c, change);
-                let own = |by: &Option<PublicKey>| {
-                    let by = by.as_ref().zip(from.as_ref());
-                    by.is_some_and(|(by, from)| from.is(c, &gone, by))
-                };
-                let touched = since
-                    .iter()
-                    .filter(|(n, by, _)| *n > made.on && !own(by))
-                    .any(|(_, _, theirs)| match (deletes, theirs) {
-                        // What nobody can tell says nothing of a message.
-                        (true, None) => false,
-                        _ => meet(about.as_ref(), theirs.as_ref()),
-                    });
-                if let Change::DeleteMessage(d) = change
-                    && (touched || !c.channels.contains_key(&d.channel))
-                {
-                    // Gone already.
-                    continue;
-                }
-                if replaced || touched || came {
-                    lost.add(change, about, CHANGED);
-                    continue;
-                }
-                if !self.still_meant(view.now(), asked) {
-                    lost.add(change, about, "");
-                    continue;
-                }
-                if deletes {
-                    left.push_back(asked.clone());
-                    continue;
-                }
-                let relied = |l: &Option<Vec<Thing>>| meet(l.as_ref(), about.as_ref());
-                if from.is_none() && lost.things.iter().any(relied) {
-                    lost.add(change, about, "");
-                    continue;
-                }
-                let anew = sign_entry(
-                    view.signing_key(),
-                    after.head_sequence + 1,
-                    Some(after.head_hash),
-                    view.next_time(&after),
-                    change.clone(),
-                );
-                let taken = after.check_new(&anew);
-                match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
-                    Ok(()) => left.push_back(asked.clone()),
-                    Err(e) => lost.add(change, about, change_refused(&e)),
-                }
-            }
-            self.changes = left;
-            lost
+    /// Returns what was dropped, for the person to be told.
+    pub(crate) fn look_at_changes(
+        &mut self,
+        clock: Clock,
+        identity: &SigningKey,
+        community: Option<&Community>,
+        log: &[Signed],
+    ) -> Lost {
+        let Some(c) = community else {
+            return Lost::default();
         };
-        self.tell_lost(host, &lost);
+        let head = c.head_sequence;
+        if self.changes_looked_at.replace(head) == Some(head) {
+            return Lost::default();
+        }
+        let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
+        // Whom one is about may have other keys by now.
+        for asked in &mut self.changes {
+            if let Some(whom) = whom(&mut asked.change)
+                && let Ok(key) = PublicKey::from_bytes(whom)
+                && let Some(now) = c.key_here(&key, c)
+            {
+                *whom = now.to_vec();
+            }
+        }
+        let goes =
+            |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(clock.now, a);
+        if self.changes.iter().all(goes) {
+            return Lost::default();
+        }
+        // Whose place in the log is another's now: the log was replaced.
+        let hashes: BTreeMap<u64, Option<Hash>> = self
+            .changes
+            .iter()
+            .filter_map(|a| Some(a.made?.on))
+            .map(|on| (on, None))
+            .collect();
+        let entry_at = |on: u64| log.get(usize::try_from(on).ok()?);
+        let hashes: BTreeMap<u64, Option<Hash>> = hashes
+            .into_keys()
+            .map(|on| (on, entry_at(on).map(entry_hash)))
+            .collect();
+        let first = hashes.keys().next().copied().unwrap_or(head);
+        let from = usize::try_from(first).unwrap_or(usize::MAX);
+        let since = log.iter().enumerate().skip(from.saturating_add(1));
+        let refused = |made: &Made| {
+            let mut entries = since.clone().filter(|(n, _)| *n as u64 > made.on);
+            made.refused
+                .is_some_and(|hash| entries.any(|(_, entry)| entry_hash(entry) == hash))
+        };
+        // Refused, and yet it came.
+        let came: Vec<bool> = (self.changes.iter())
+            .map(|a| a.made.as_ref().is_some_and(refused))
+            .collect();
+        let mut gone = Vec::new();
+        let since: Vec<(u64, Option<PublicKey>, Option<Vec<Thing>>)> = since
+            .map(|(n, entry)| (n as u64, entry))
+            .filter(|(n, _)| !self.changes_landed.contains(n))
+            .map(|(n, entry)| {
+                let entry = decode_entry(entry);
+                let by = { entry.as_ref() }.and_then(|e| {
+                    let by = PublicKey::from_bytes(&e.author).ok()?;
+                    match e.change {
+                        // It holds what others decided.
+                        Some(Change::LostBranch(_)) => return None,
+                        Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
+                        _ => {}
+                    }
+                    Some(by)
+                });
+                let about = entry.and_then(|e| things(e.change.as_ref()?, &e.author));
+                (n, by, about)
+            })
+            .collect();
+        let me = identity.public();
+        let mut after = c.clone();
+        let mut lost = Lost::default();
+        let mut left = std::collections::VecDeque::new();
+        for (asked, came) in self.changes.iter().zip(came) {
+            let Some(made) = &asked.made else {
+                left.push_back(asked.clone());
+                continue;
+            };
+            let change = &asked.change;
+            let about = things(change, me.as_bytes());
+            let replaced = hashes.get(&made.on).copied().flatten() != Some(made.hash);
+            let deletes = matches!(change, Change::DeleteMessage(_));
+            let from = takes_from(c, change);
+            let own = |by: &Option<PublicKey>| {
+                let by = by.as_ref().zip(from.as_ref());
+                by.is_some_and(|(by, from)| from.is(c, &gone, by))
+            };
+            let touched = since
+                .iter()
+                .filter(|(n, by, _)| *n > made.on && !own(by))
+                .any(|(_, _, theirs)| match (deletes, theirs) {
+                    // What nobody can tell says nothing of a message.
+                    (true, None) => false,
+                    _ => meet(about.as_ref(), theirs.as_ref()),
+                });
+            if let Change::DeleteMessage(d) = change
+                && (touched || !c.channels.contains_key(&d.channel))
+            {
+                // Gone already.
+                continue;
+            }
+            if replaced || touched || came {
+                lost.add(change, about, CHANGED);
+                continue;
+            }
+            if !self.still_meant(clock.now, asked) {
+                lost.add(change, about, "");
+                continue;
+            }
+            if deletes {
+                left.push_back(asked.clone());
+                continue;
+            }
+            let relied = |l: &Option<Vec<Thing>>| meet(l.as_ref(), about.as_ref());
+            if from.is_none() && lost.things.iter().any(relied) {
+                lost.add(change, about, "");
+                continue;
+            }
+            let anew = sign_entry(
+                identity,
+                after.head_sequence + 1,
+                Some(after.head_hash),
+                clock.next_time(&after),
+                change.clone(),
+            );
+            let taken = after.check_new(&anew);
+            match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
+                Ok(()) => left.push_back(asked.clone()),
+                Err(e) => lost.add(change, about, change_refused(&e)),
+            }
+        }
+        self.changes = left;
+        lost
     }
 
-    /// Drops with `lost` whatever queued relied on it, and says so.
-    fn drop_lost(&mut self, host: &mut RequestsHost<'_>, lost: Lost) {
-        let lost = self.with_what_relied_on(&host.view(), lost);
-        self.tell_lost(host, &lost);
-    }
-
-    fn with_what_relied_on(&mut self, view: &RequestsView<'_>, mut lost: Lost) -> Lost {
-        let me = view.identity();
-        let c = view.community();
+    /// Drops with `lost` whatever queued relied on it.
+    fn with_what_relied_on(
+        &mut self,
+        me: PublicKey,
+        c: Option<&Community>,
+        mut lost: Lost,
+    ) -> Lost {
         self.changes.retain(|asked| {
             let about = things(&asked.change, me.as_bytes());
             let alone = asked.made.is_none()
@@ -792,24 +827,8 @@ impl Requests {
         lost
     }
 
-    /// One notice for all of `lost`.
-    fn tell_lost(&mut self, host: &mut RequestsHost<'_>, lost: &Lost) {
-        if lost.moves {
-            host.event(Event::MoveRefused {
-                message: "The move didn't begin. Try again.".into(),
-                again: true,
-            });
-        }
-        if let Some(message) = lost.message() {
-            host.event(Event::ChangeLost { message });
-        }
-        if !lost.things.is_empty() {
-            host.keep(Keep::Soon);
-        }
-    }
-
-    pub(super) fn unanswered_saved(&self, view: &RequestsView<'_>) -> Vec<pb::UnansweredChange> {
-        let sent = self.unanswered(view);
+    pub(crate) fn unanswered_saved(&self, member: bool) -> Vec<pb::UnansweredChange> {
+        let sent = self.unanswered(member);
         let sent = sent.map(|u| (Some(u.entry), u.asked, u.refused));
         let queued = self.changes.iter().map(|a| (None, a.clone(), false));
         let all = sent.into_iter().chain(queued);
@@ -831,7 +850,7 @@ impl Requests {
         .collect()
     }
 
-    pub(super) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
+    pub(crate) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
         for saved in saved {
             let (Some(change), Ok(hash)) = (
                 saved.change.and_then(|e| e.change),

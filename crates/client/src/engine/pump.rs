@@ -1,11 +1,12 @@
 //! The pump: asks for what is due by then, and sends the queued requests as
 //! the rate allows.
 
+use crate::requests::failed::{self, Standing};
 use crate::requests::in_parts;
 use crate::*;
 
 impl Engine {
-    /// Sends queued requests as the rate allows ([`Requests::take_next`]).
+    /// Sends queued requests as the rate allows ([`crate::requests::Requests::take_next`]).
     pub(crate) fn pump(&mut self) {
         self.statuses_due();
         self.sealing_tick();
@@ -62,5 +63,52 @@ impl Engine {
             }
             self.insert_inflight_request(id, pending, request);
         }
+    }
+
+    /// How long a request refused as too fast waits, and notes the refusal.
+    pub(crate) fn rate_limited_wait(&mut self, request: &Request) -> u64 {
+        self.out.requests.rate_limited_wait(
+            self.out.clock.now_ms,
+            self.open_channel.is_some(),
+            &self.outbox.queues,
+            request,
+        )
+    }
+
+    /// Whether `request` is sent again though nothing else would ask for it
+    /// on this connection ([`failed::goes_again`]).
+    pub(crate) fn goes_again(&self, pending: &Pending, request: &Request, e: &pb::Error) -> bool {
+        let at = Standing {
+            member: self.member(),
+            relaying: self.relaying(),
+            catches_up: self.catches_up(),
+            giving_back: self.giving_back(),
+        };
+        failed::goes_again(&at, pending, request, e)
+    }
+
+    pub(crate) fn ask_again(&mut self, pending: Pending, request: Request, message: String) {
+        let now_ms = self.out.clock.now_ms;
+        if self.out.requests.ask_again(now_ms, pending, request) {
+            self.fail(None, message);
+        }
+    }
+
+    /// The server took this device's change of the group `slot`: the next one
+    /// may go at once.
+    pub(crate) fn change_taken(&mut self, slot: Id) {
+        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let readers = self.current_readers(self.lead(slot));
+        let (Some(group), Some(readers)) = (group, readers) else {
+            return;
+        };
+        let members: BTreeSet<_> = group.members().into_iter().map(|(_, d)| d).collect();
+        let missing = readers.devices.keys().filter(|d| !members.contains(d));
+        let too_many = members.iter().filter(|d| !readers.devices.contains_key(d));
+        let left = missing.count() + too_many.count();
+        let entry = group.head().map_or(0, |h| h.sequence);
+        self.out
+            .requests
+            .change_taken(self.out.clock.now_ms, slot, entry, left);
     }
 }

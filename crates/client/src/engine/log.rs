@@ -86,10 +86,9 @@ impl Engine {
         self.changes().len() + usize::from(self.submitting() || self.has_unanswered())
     }
 
-    /// When the next change to `c` is dated. Whoever made the last one may
-    /// have a clock some minutes ahead, and none may be dated before it.
+    /// When the next change to `c` is dated ([`Clock::next_time`]).
     pub(crate) fn next_time(&self, c: &Community) -> u64 {
-        self.out.clock.now.max(c.head_time)
+        self.out.clock.next_time(c)
     }
 
     /// Submits an entry, carrying this device's key packages when the
@@ -104,8 +103,8 @@ impl Engine {
             ) => {
                 self.set_published(true);
                 let offered = self.key_packages();
-                self.set_offered(offered);
-                self.offered().cloned()
+                self.out.requests.set_offered(offered);
+                self.out.requests.offered().cloned()
             }
             _ => None,
         };
@@ -135,7 +134,7 @@ impl Engine {
         }
         self.look_at_changes();
         let Some(Asked { change, made, of }) = self.changes_mut().pop_front() else {
-            self.clear_changes_landed();
+            self.out.requests.clear_changes_landed();
             return;
         };
         if matches!(change, Change::UpdateIdentity(_)) && !self.log_needs_document() {

@@ -229,4 +229,30 @@ impl Engine {
     pub(crate) fn unclaimable_mut(&mut self) -> &mut BTreeMap<PublicKey, Unclaimable> {
         &mut self.unclaimable
     }
+
+    pub(crate) fn clear_inflight_requests(&mut self) {
+        self.out.requests.clear_inflight_requests();
+    }
+
+    pub(crate) fn clear_queued_requests(&mut self) {
+        self.out.requests.clear_queued_requests();
+    }
+
+    pub(crate) fn clear_changes_and_submitted(&mut self) {
+        self.out.requests.clear_changes_and_submitted();
+    }
+
+    pub(crate) fn spend_tokens(&mut self) {
+        self.out.requests.set_tokens(0.0);
+    }
+
+    pub(crate) fn set_refilled_ms(&mut self, refilled_ms: u64) {
+        self.out.requests.set_refilled_ms(refilled_ms);
+    }
+
+    /// When `request` may go, having been asked before: 0 for at once.
+    pub(crate) fn asks_at(&mut self, pending: &Pending, request: &Request) -> u64 {
+        let now_ms = self.out.clock.now_ms;
+        self.out.requests.asks_at(now_ms, pending, request)
+    }
 }

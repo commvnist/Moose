@@ -77,6 +77,8 @@ impl<'a> OutboxHost<'a> {
 
     pub(super) fn drop_token_pending(&mut self) {
         self.0
+            .out
+            .requests
             .retain_pending_requests(|pending| !matches!(pending, Pending::Tokens));
     }
 

@@ -20,11 +20,11 @@ impl Engine {
                 message: "The connection dropped before the upload began. Try again.".into(),
             });
         }
-        self.capture_unanswered();
-        self.changes_outlast_the_connection();
+        self.out.requests.capture_unanswered(self.member());
+        self.out.requests.changes_outlast_the_connection();
         self.renewing_disconnected();
         self.binding_disconnected();
-        self.clear_request_connection();
+        self.out.requests.clear_request_connection();
         self.clear_relay_dates();
         // The next connection takes nothing before it signed in.
         self.out.drop_frames();
@@ -144,7 +144,7 @@ impl Engine {
                         index,
                     } => {
                         if matches!(r.result, Some(Reply::Ok(_))) {
-                            self.part_succeeded();
+                            self.out.requests.part_succeeded();
                             self.send_part(whole, bytes, index + 1);
                             return Ok(());
                         }
@@ -202,7 +202,7 @@ impl Engine {
                         Ok(())
                     }
                     result => {
-                        self.request_succeeded(&request);
+                        self.out.requests.request_succeeded(&request);
                         if let (Some(Reply::Messages(came)), Request::GetHistory(asked)) =
                             (&result, &request)
                         {

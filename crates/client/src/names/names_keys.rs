@@ -218,7 +218,7 @@ impl Read {
         (slot.group, slot.busy, slot.again) = (Some(group), true, false);
         // What went before it is done with.
         let sends = |p: &Pending| matches!(p, Pending::Send { .. });
-        self.e.retain_inflight_requests(|p| !sends(p));
+        self.e.out.requests.retain_inflight_requests(|p| !sends(p));
         self.e.tell_in(channel);
         self.e.send_next(channel).unwrap();
         self.e.pump();

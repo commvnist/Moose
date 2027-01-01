@@ -10,7 +10,6 @@ use crate::Pending;
 use crate::random_below;
 
 use super::Requests;
-use super::host::{RequestsHost, RequestsView};
 
 /// How long a request the server failed at waits to go again, by how often it
 /// failed in a row, and up to half as long more, so that not every app asks a
@@ -19,64 +18,66 @@ const FAILED_WAITS_MS: [u64; 5] = [1_000, 3_000, 9_000, 27_000, 60_000];
 /// The person is told once a request failed this often in a row.
 const FAILURES_TOLD: usize = 3;
 
-impl Requests {
-    /// Whether `request` is sent again though nothing else would ask for it
-    /// on this connection: the server failed at it, not at what it asks, and
-    /// it does no harm twice. Those that a person made or that have waits of
-    /// their own aren't.
-    pub(super) fn goes_again(
-        &self,
-        view: &RequestsView<'_>,
-        pending: &Pending,
-        request: &Request,
-        e: &pb::Error,
-    ) -> bool {
-        match ErrorCode::try_from(e.code) {
-            Ok(ErrorCode::Internal | ErrorCode::Unavailable) => {}
-            // It has a wait of its own.
-            Ok(ErrorCode::SpaceMoving) if !matches!(pending, Pending::Auth) => {}
-            // A group started without that device would leave it out.
-            Ok(ErrorCode::RateLimited) if matches!(pending, Pending::Claim { .. }) => {}
-            _ => return false,
-        }
-        match pending {
-            Pending::Auth => matches!(request, Request::OpenSpace(_)) && !view.relaying(),
-            Pending::Entries => !view.catches_up() && !view.giving_back(),
-            // This device's own, which nobody asked for: its channels stay
-            // closed to it until the log has it.
-            Pending::Submit(entry) => {
-                view.member()
-                    && matches!(crate::open_change(entry), Some(Change::UpdateIdentity(_)))
-            }
-            Pending::Head
-            | Pending::Split
-            | Pending::Publish
-            | Pending::Commits { .. }
-            | Pending::Welcome { .. }
-            | Pending::Claim { .. }
-            | Pending::KeyringClaim { .. }
-            | Pending::Claims { .. }
-            | Pending::Lease { .. }
-            | Pending::ControlRows { .. }
-            | Pending::Posts { .. }
-            | Pending::Thread { .. }
-            | Pending::History { .. }
-            | Pending::Numbers { .. }
-            | Pending::PinLists { .. }
-            | Pending::Deletions { .. }
-            | Pending::Presence
-            | Pending::Voice => true,
-            _ => false,
-        }
-    }
+/// What [`goes_again`] goes by.
+pub(crate) struct Standing {
+    pub(crate) member: bool,
+    pub(crate) relaying: bool,
+    pub(crate) catches_up: bool,
+    pub(crate) giving_back: bool,
+}
 
-    pub(super) fn ask_again(
-        &mut self,
-        host: &mut RequestsHost<'_>,
-        pending: Pending,
-        request: Request,
-        message: String,
-    ) {
+/// Whether `request` is sent again though nothing else would ask for it
+/// on this connection: the server failed at it, not at what it asks, and
+/// it does no harm twice. Those that a person made or that have waits of
+/// their own aren't.
+pub(crate) fn goes_again(
+    at: &Standing,
+    pending: &Pending,
+    request: &Request,
+    e: &pb::Error,
+) -> bool {
+    match ErrorCode::try_from(e.code) {
+        Ok(ErrorCode::Internal | ErrorCode::Unavailable) => {}
+        // It has a wait of its own.
+        Ok(ErrorCode::SpaceMoving) if !matches!(pending, Pending::Auth) => {}
+        // A group started without that device would leave it out.
+        Ok(ErrorCode::RateLimited) if matches!(pending, Pending::Claim { .. }) => {}
+        _ => return false,
+    }
+    match pending {
+        Pending::Auth => matches!(request, Request::OpenSpace(_)) && !at.relaying,
+        Pending::Entries => !at.catches_up && !at.giving_back,
+        // This device's own, which nobody asked for: its channels stay
+        // closed to it until the log has it.
+        Pending::Submit(entry) => {
+            at.member && matches!(crate::open_change(entry), Some(Change::UpdateIdentity(_)))
+        }
+        Pending::Head
+        | Pending::Split
+        | Pending::Publish
+        | Pending::Commits { .. }
+        | Pending::Welcome { .. }
+        | Pending::Claim { .. }
+        | Pending::KeyringClaim { .. }
+        | Pending::Claims { .. }
+        | Pending::Lease { .. }
+        | Pending::ControlRows { .. }
+        | Pending::Posts { .. }
+        | Pending::Thread { .. }
+        | Pending::History { .. }
+        | Pending::Numbers { .. }
+        | Pending::PinLists { .. }
+        | Pending::Deletions { .. }
+        | Pending::Presence
+        | Pending::Voice => true,
+        _ => false,
+    }
+}
+
+impl Requests {
+    /// Queues `request` to go again, ever later. Returns whether the person is
+    /// to be told that it failed.
+    pub(crate) fn ask_again(&mut self, now_ms: u64, pending: Pending, request: Request) -> bool {
         let before = self.server_failed.iter().map(|(_, times)| *times).max();
         let known = self.server_failed.iter_mut().find(|(r, _)| *r == request);
         let times = match known {
@@ -89,13 +90,11 @@ impl Requests {
                 1
             }
         };
-        // Once, however many requests it fails at.
-        if times == FAILURES_TOLD && before < Some(FAILURES_TOLD) {
-            host.fail(None, message);
-        }
         let wait = FAILED_WAITS_MS[(times - 1).min(FAILED_WAITS_MS.len() - 1)];
-        let at = host.now_ms() + wait + random_below(wait / 2);
+        let at = now_ms + wait + random_below(wait / 2);
         self.queue.push_back((at, pending, request));
+        // Once, however many requests it fails at.
+        times == FAILURES_TOLD && before < Some(FAILURES_TOLD)
     }
 }
 
