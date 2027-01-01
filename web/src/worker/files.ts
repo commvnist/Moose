@@ -4,8 +4,9 @@
 // each shown message's file secrets. It reads state.ts and calls upwards
 // through the hub, and never depends on the page.
 
-import { attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
+import { FileHash, attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
+import { FileChanged, PIECE_MOST, sendInPieces } from "./pieces";
 import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo, type FileSecret } from "../fileRead";
 import { Cleanings, type CleanAnswer } from "../shared/cleaning";
 import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../shared/hidden";
@@ -59,6 +60,16 @@ export interface Upload {
   name: string;
   type: string;
   size: number;
+  /// The release set it is a file of, in a library, and whether it is the
+  /// one that lists the set's files.
+  set?: string;
+  list?: boolean;
+  /// The SHA-256 of the file as sent, once it is up; of a set's files, and of
+  /// those that went in pieces.
+  sha256?: string;
+  /// Whether anything was sealed under its key to be sent in pieces: another
+  /// try takes another key.
+  used?: boolean;
   /// What is sent (`chosen` until its hidden data is taken out) and what was
   /// chosen; null for one of an earlier run, which only its server has.
   bytes: { file: File; chosen: File } | null;
@@ -189,7 +200,8 @@ export class FilesService {
   }
 
   tooOld(u: Upload): boolean {
-    return this.atServer(u) && Date.now() - (u.uploadedAt ?? Date.now()) >= UPLOADED_FOR_MS;
+    // A release set lasts days, and the server says when it is gone.
+    return !u.set && this.atServer(u) && Date.now() - (u.uploadedAt ?? Date.now()) >= UPLOADED_FOR_MS;
   }
 
   /// An upload as the page is told of it, before a message carries it.
@@ -272,11 +284,17 @@ export class FilesService {
     const names = [...this.large.names.values()].sort((a, b) => a.nth - b.nth).map((one) => one.name);
     const last = names.pop();
     const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
-    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.viewOf(u.where)!.maxFile! / 1_000_000)} MB here.`);
+    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.mostFor(u)! / 1_000_000)} MB here.`);
+  }
+
+  /// The largest file the server takes where `u` goes.
+  private mostFor(u: Upload): number | undefined {
+    const view = this.viewOf(u.where);
+    return u.set ? view?.maxLibraryFile : view?.maxFile;
   }
 
   private tooLarge(u: Upload): boolean {
-    const most = this.viewOf(u.where)?.maxFile;
+    const most = this.mostFor(u);
     return !!most && u.total > attachment_sealed_len(paddedSize(most));
   }
 
@@ -385,7 +403,10 @@ export class FilesService {
     const target = sessionOf(u.where);
     // What is asked for now would get nowhere, and never be answered.
     if (!target || !reaches(u.where)) throw new NotReached("Not connected yet.");
-    const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
+    // What an earlier try sealed isn't known any more, so the file may have
+    // changed since: nothing of it goes under that key again.
+    if (u.used) Object.assign(u, JSON.parse(attachment_keys()), { used: false });
+    const handle = target.session.create_upload(u.channel, u.total, u.readHash, u.set, !!u.list, Date.now());
     const answered = new Promise<{ blob: string; token: string; attachSecret?: string } | { message: string; lost: boolean }>((resolve) =>
       this.uploadWaits.set(`${u.where}#${handle}`, resolve),
     );
@@ -397,18 +418,34 @@ export class FilesService {
     Object.assign(u, { blob: answer.blob, attachSecret: answer.attachSecret });
     // Removed while the server made room for it.
     if (gone()) return this.removeBlob(u);
-    const sealed = await sealFile(padFile(u.bytes!.file, paddedSize(u.size)), u.key);
-    if (gone()) return this.removeBlob(u);
-    const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
-    const put = putSealed(url, answer.token, sealed, (sent) => {
+    const file = u.bytes!.file;
+    const padded = paddedSize(u.size);
+    const progress = (sent: number) => {
       u.sent = Math.min(sent, u.total);
       this.progressTimer ??= setTimeout(() => {
         this.progressTimer = null;
         hub.push();
       }, 200);
-    });
-    u.put = put.abort;
-    await put.done;
+    };
+    const url = () => reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
+    if (u.total > PIECE_MOST) {
+      const stop = new AbortController();
+      u.put = () => stop.abort();
+      const at = await url();
+      u.used = true;
+      u.sha256 = (await sendInPieces({ url: at, token: answer.token, file, padded, key: u.key, progress, signal: stop.signal })).sha256;
+    } else {
+      const sealed = await sealFile(padFile(file, padded), u.key);
+      if (u.set) {
+        const hash = new FileHash();
+        hash.update(new Uint8Array(await file.arrayBuffer()));
+        u.sha256 = hash.finish();
+      }
+      if (gone()) return this.removeBlob(u);
+      const put = putSealed(await url(), answer.token, sealed, progress);
+      u.put = put.abort;
+      await put.done;
+    }
     u.put = null;
     u.sent = u.total;
     u.uploadedAt = Date.now();
@@ -446,7 +483,12 @@ export class FilesService {
       }
       // A failed upload says why and leaves the composer. A message that waited
       // for it doesn't go without it.
-      const why = e instanceof TooLarge ? e.message : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
+      const why =
+        e instanceof TooLarge
+          ? e.message
+          : e instanceof FileChanged
+            ? `${u.name} changed while it was uploading. Add it again.`
+            : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
       if (u.message && this.host.queued(u.message)) this.host.notGoing(u.message, new Problem(why));
       else {
         this.dropUpload(u);

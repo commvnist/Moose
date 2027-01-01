@@ -16,6 +16,8 @@ doesn't exist.
 
 ### Changed
 
+- **A large file is uploaded piece by piece.** One cut off goes on where it
+  stood, and one that changes on your device meanwhile isn't sent.
 - **A server that keeps a copy of a conversation takes large files piece by
   piece.** A copy cut off goes on where it stopped, and a slow server is waited
   for as long as it keeps sending.

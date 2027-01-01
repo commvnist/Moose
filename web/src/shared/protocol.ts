@@ -1198,6 +1198,10 @@ export interface View {
   hubClears: boolean;
   /// The largest file it takes, in bytes; none where it hasn't said.
   maxFile?: number;
+  /// The same for a library channel (0: it takes none), and the most files
+  /// in one release.
+  maxLibraryFile?: number;
+  maxReleaseFiles?: number;
   /// How far its clock is ahead of this device's, in seconds; null while
   /// that isn't known.
   serverAhead: number | null;

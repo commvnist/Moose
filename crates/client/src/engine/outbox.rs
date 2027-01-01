@@ -513,6 +513,26 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
+            (Pending::OpenSet { handle }, Reply::SetOpened(s)) => {
+                self.out.tell(Event::SetOpened {
+                    handle,
+                    set: s.set,
+                    room: s.room.min(MAX_RELEASE_FILES),
+                });
+            }
+            (Pending::Sets { channel }, Reply::Sets(mut s)) => {
+                // No more than an app would show, whatever a server sends.
+                s.sets.truncate(MAX_UNFINISHED_SETS);
+                for set in &mut s.sets {
+                    // The files and the list of them.
+                    set.files.truncate(MAX_RELEASE_FILES as usize + 1);
+                }
+                self.out.tell(Event::SetsRead {
+                    channel,
+                    sets: s.sets,
+                });
+            }
+            (Pending::DropSet, Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -536,6 +556,23 @@ impl Engine {
             }
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
+            Pending::OpenSet { handle } => self.out.tell(Event::SetRefused {
+                handle,
+                why: e.message,
+            }),
+            Pending::Sets { channel } => {
+                self.fail(Some(channel), e.message);
+                self.out.tell(Event::SetsRead {
+                    channel,
+                    sets: Vec::new(),
+                });
+            }
+            // One already gone is what was asked for.
+            Pending::DropSet => {
+                if code != ErrorCode::NotFound {
+                    self.fail(None, e.message);
+                }
+            }
             Pending::Tokens => self.tokens_refused(code),
             Pending::Send { channel, slot, .. } if self.outbox.slowed(&pending, &e) => {
                 self.groups.send_slowed(slot);

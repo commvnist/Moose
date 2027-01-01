@@ -5476,13 +5476,13 @@ mod tests {
         let by = r.owner_key();
         r.e.set_sealed_sending(true);
         let (ch, now) = (r.channel, r.e.now_ms());
-        let waiting = r.e.create_upload(ch, 10, vec![1; 32], now);
+        let waiting = r.e.create_upload(ch, 10, vec![1; 32], None, false, now);
         let side = pb::Superseded {
             entries: vec![r.signed(&by, channel("theirs"), None)],
             ..Default::default()
         };
         assert!(r.e.give_way(side));
-        let next = r.e.create_upload(ch, 10, vec![2; 32], now);
+        let next = r.e.create_upload(ch, 10, vec![2; 32], None, false, now);
         r.e.take();
         r.e.disconnected();
         let refused: Vec<u64> = (r.e.take().1.into_iter())

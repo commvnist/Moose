@@ -553,20 +553,54 @@ impl Engine {
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
-    /// `channel`; `read_hash` is the SHA-256 of the file's read secret.
-    /// Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
+    /// `channel`; `read_hash` is the SHA-256 of the file's read secret. In a
+    /// library, and nowhere else, it names the release `set` it is a file of
+    /// ([`Engine::open_set`]); `list` says it is the file that lists the
+    /// set's files. Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
     /// the handle returned.
     pub fn create_upload(
         &mut self,
         channel: Id,
         size: u64,
         read_hash: Vec<u8>,
+        set: Option<Vec<u8>>,
+        list: bool,
         now_ms: u64,
     ) -> u64 {
         self.set_time(now_ms);
-        let handle = self.outbox.new_upload(channel, size, read_hash);
+        let handle = self.outbox.new_upload(channel, size, read_hash, set, list);
         self.pump();
         handle
+    }
+
+    /// Asks for a release set in the library `channel`, for a new version of
+    /// the item `thread` roots, or, where `adds_to` names a version, for files
+    /// to add to it. Answers [`Event::SetOpened`] or [`Event::SetRefused`]
+    /// with the handle returned.
+    pub fn open_set(&mut self, channel: Id, thread: u64, adds_to: u64) -> u64 {
+        let handle = self.outbox.new_handle();
+        let request = pb::OpenSet {
+            channel,
+            thread,
+            adds_to,
+        };
+        self.request(Pending::OpenSet { handle }, Request::OpenSet(request));
+        self.pump();
+        handle
+    }
+
+    /// Asks for this member's unfinished sets in `channel`, answered by
+    /// [`Event::SetsRead`].
+    pub fn load_sets(&mut self, channel: Id) {
+        let request = pb::GetSets { channel };
+        self.request(Pending::Sets { channel }, Request::GetSets(request));
+        self.pump();
+    }
+
+    /// Gives up this member's unfinished `set` and its files.
+    pub fn drop_set(&mut self, set: Vec<u8>) {
+        self.request(Pending::DropSet, Request::DropSet(pb::DropSet { set }));
+        self.pump();
     }
 
     /// Done with a text that won't be sent. The uploads it carried are given

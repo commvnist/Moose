@@ -700,11 +700,14 @@ impl World {
         let hash = sha2::Sha256::digest(secret).to_vec();
         let d = &mut self.devices[device];
         let size = sealed.len() as u64;
-        let handle =
-            d.online_at(place)
-                .unwrap()
-                .engine
-                .create_upload(channel, size, hash, clock::now_ms());
+        let handle = d.online_at(place).unwrap().engine.create_upload(
+            channel,
+            size,
+            hash,
+            None,
+            false,
+            clock::now_ms(),
+        );
         self.uploads.insert(
             (d.number, handle),
             (place, channel, sealed, key, secret, text),

@@ -33,6 +33,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::CopyHead { .. } => "CopyHead",
         Pending::CreateSpace { .. } => "CreateSpace",
         Pending::Deletions { .. } => "Deletions",
+        Pending::DropSet { .. } => "DropSet",
         Pending::Entries { .. } => "Entries",
         Pending::GatherReports { .. } => "GatherReports",
         Pending::GiveBack { .. } => "GiveBack",
@@ -52,6 +53,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::LostJoin { .. } => "LostJoin",
         Pending::MoveSpace { .. } => "MoveSpace",
         Pending::Numbers { .. } => "Numbers",
+        Pending::OpenSet { .. } => "OpenSet",
         Pending::OwnKeys { .. } => "OwnKeys",
         Pending::OwnKeysHead { .. } => "OwnKeysHead",
         Pending::PinLists { .. } => "PinLists",
@@ -70,6 +72,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::Segments { .. } => "Segments",
         Pending::Send { .. } => "Send",
         Pending::SetWake { .. } => "SetWake",
+        Pending::Sets { .. } => "Sets",
         Pending::Split { .. } => "Split",
         Pending::Status { .. } => "Status",
         Pending::Statuses { .. } => "Statuses",
@@ -471,6 +474,21 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
+            || Pending::OpenSet { handle: 1 },
+            Some(Reply::SetOpened(Default::default())),
+            false,
+        ),
+        (
+            || Pending::Sets { channel: 1 },
+            Some(Reply::Sets(Default::default())),
+            false,
+        ),
+        (
+            || Pending::DropSet,
+            Some(Reply::Ok(Default::default())),
+            false,
+        ),
+        (
             || Pending::ReportKey,
             Some(Reply::Ok(Default::default())),
             false,
@@ -559,5 +577,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 64, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 67, "a variant has no case: {seen:?}");
 }

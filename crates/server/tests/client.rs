@@ -1056,6 +1056,8 @@ impl Peer {
             channel,
             sealed.len() as u64,
             attachment::read_hash(&secret).to_vec(),
+            None,
+            false,
             self.clock(),
         );
         let Event::UploadReady { blob, token, .. } = self
@@ -2253,6 +2255,8 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
         general,
         sealed.len() as u64,
         Sha256::digest(secret).to_vec(),
+        None,
+        false,
         now_ms(),
     );
     let Event::UploadReady { blob, token, .. } = owner_peer
@@ -2326,7 +2330,7 @@ async fn an_upload_asked_for_as_the_connection_drops_is_refused_rather_than_left
     let (_server, _owner, mut owner_peer, general) = set_up().await;
     let handle = owner_peer
         .engine
-        .create_upload(general, 100, vec![0; 32], now_ms());
+        .create_upload(general, 100, vec![0; 32], None, false, now_ms());
     owner_peer.engine.disconnected();
     owner_peer
         .until(|e| matches!(e, Event::UploadRefused { handle: h, .. } if *h == handle))
@@ -2346,6 +2350,8 @@ async fn a_refused_send_keeps_its_files_until_its_writer_gives_them_up() {
             general,
             sealed.len() as u64,
             attachment::read_hash(&secret).to_vec(),
+            None,
+            false,
             now_ms(),
         );
         let Event::UploadReady { blob, token, .. } = owner_peer
@@ -14119,7 +14125,7 @@ async fn uploaded(server: &TestServer, peer: &mut Peer, channel: u64, n: u8) -> 
     let now = peer.clock();
     let handle = peer
         .engine
-        .create_upload(channel, sealed.len() as u64, hash, now);
+        .create_upload(channel, sealed.len() as u64, hash, None, false, now);
     let Event::UploadReady { blob, token, .. } = peer
         .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
         .await

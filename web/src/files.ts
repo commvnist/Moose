@@ -107,11 +107,18 @@ export interface Put {
   abort(): void;
 }
 
-/// PUTs `body` to `url` with `token`, telling `progress` the bytes sent.
-/// XMLHttpRequest, since fetch reports no upload progress.
-export function putSealed(url: string, token: string, body: Blob, progress: (sent: number) => void): Put {
+/// What an upload's request was answered.
+export interface PutAnswer {
+  status: number;
+  body: string;
+}
+
+/// PUTs `body` to `url` with `token` and `headers`, telling `progress` the
+/// bytes sent; answers whatever the server does, and fails with PutLost where
+/// no answer came. XMLHttpRequest, since fetch reports no upload progress.
+export function putRequest(url: string, token: string, body: Blob | Uint8Array<ArrayBuffer> | null, headers: Record<string, string>, progress: (sent: number) => void): { done: Promise<PutAnswer>; abort(): void } {
   const xhr = new XMLHttpRequest();
-  const done = new Promise<void>((resolve, reject) => {
+  const done = new Promise<PutAnswer>((resolve, reject) => {
     const lost = () => reject(new PutLost("Can't reach the server. Check your connection and attach the file again."));
     // Over a connection that died without a word it would never end.
     const quiet = () => {
@@ -121,6 +128,7 @@ export function putSealed(url: string, token: string, body: Blob, progress: (sen
     let timer = setTimeout(quiet, QUIET_MS);
     xhr.open("PUT", url);
     xhr.setRequestHeader("authorization", `Bearer ${token}`);
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
     xhr.upload.onprogress = (e) => {
       clearTimeout(timer);
       timer = setTimeout(quiet, QUIET_MS);
@@ -131,15 +139,26 @@ export function putSealed(url: string, token: string, body: Blob, progress: (sen
       if (e.loaded > MOST_REFUSED) quiet();
     };
     xhr.onloadend = () => clearTimeout(timer);
-    xhr.onload = () => {
-      if (xhr.status === 204) return resolve();
-      const why = uploadFailure(xhr.status, xhr.responseText);
-      // The server's proxy, while the server itself starts again.
-      reject(xhr.status >= 502 && xhr.status <= 504 ? new PutLost(why) : new Error(why));
-    };
+    xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText });
     xhr.onerror = lost;
     xhr.onabort = () => reject(new Error("removed"));
   });
   xhr.send(body);
   return { done, abort: () => xhr.abort() };
+}
+
+/// What an answer that isn't the one hoped for comes to.
+export function refusedPut({ status, body }: PutAnswer): Error {
+  const why = uploadFailure(status, body);
+  // The server's proxy, while the server itself starts again.
+  return status >= 502 && status <= 504 ? new PutLost(why) : new Error(why);
+}
+
+/// PUTs `body`, the whole of a file, to `url` with `token`.
+export function putSealed(url: string, token: string, body: Blob, progress: (sent: number) => void): Put {
+  const put = putRequest(url, token, body, {}, progress);
+  const done = put.done.then((answer) => {
+    if (answer.status !== 204) throw refusedPut(answer);
+  });
+  return { done, abort: put.abort };
 }

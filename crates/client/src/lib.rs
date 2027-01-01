@@ -724,6 +724,20 @@ pub enum Event {
     },
     /// The server refused upload `handle`, saying why.
     UploadRefused { handle: u64, message: String },
+    /// The server opened set `handle` ([`Engine::open_set`]), which takes
+    /// `room` more files.
+    SetOpened {
+        handle: u64,
+        set: Vec<u8>,
+        room: u32,
+    },
+    /// The server refused set `handle`, or it couldn't be asked for.
+    SetRefused { handle: u64, why: String },
+    /// This member's unfinished sets in `channel` ([`Engine::load_sets`]).
+    SetsRead {
+        channel: Id,
+        sets: Vec<pb::UnfinishedSet>,
+    },
     /// The server refused this device's `SetWake`, saying why: it gives
     /// this device no wakes until it connects again, or `again`, until the
     /// space's move there has landed.
@@ -1229,6 +1243,15 @@ enum Pending {
         sealed: Option<Box<outbox::sealed::Upload>>,
     },
     RemoveUpload,
+    /// Opening a release set.
+    OpenSet {
+        handle: u64,
+    },
+    /// This member's unfinished sets in `channel`.
+    Sets {
+        channel: Id,
+    },
+    DropSet,
     SetWake,
     /// This device's report key.
     ReportKey,
@@ -1719,6 +1742,11 @@ impl SentText {
 /// Files a message may carry, as the server allows.
 pub const MAX_ATTACHMENTS: usize = 10;
 
+/// Files of one release an app gathers at most, whatever a server says.
+pub const MAX_RELEASE_FILES: u32 = 1_000;
+/// Unfinished sets one person has in a community, as a server allows.
+const MAX_UNFINISHED_SETS: usize = 3;
+
 /// Webhook posts the server gives at once (GetWebhookPosts).
 const WEBHOOK_POSTS_PAGE: usize = 20;
 
@@ -1759,6 +1787,9 @@ fn goes_by_relay(request: &Request) -> bool {
             | Request::GetVoice(_)
             | Request::CreateUpload(_)
             | Request::RemoveUpload(_)
+            | Request::OpenSet(_)
+            | Request::GetSets(_)
+            | Request::DropSet(_)
             | Request::ClaimCommit(_)
             | Request::GetSegments(_)
             | Request::GetGroups(_)

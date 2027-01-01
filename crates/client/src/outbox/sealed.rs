@@ -129,6 +129,10 @@ pub(crate) struct Upload {
     pub(crate) channel: Id,
     pub(crate) size: u64,
     pub(crate) read_hash: Vec<u8>,
+    /// The release set it is a file of, empty for none, and whether it is
+    /// the one that lists the set's files.
+    pub(crate) set: Vec<u8>,
+    pub(crate) list: bool,
     /// How often the server refused its tokens.
     pub(crate) refusals: u8,
 }
@@ -332,7 +336,9 @@ impl Outbox {
             && around
                 .community()
                 .and_then(|c| c.channels.get(&channel))
-                .is_some_and(|ch| ch.slowmode_seconds == 0)
+                // A library's server knows who publishes, and takes neither its
+                // files nor its texts sealed.
+                .is_some_and(|ch| ch.slowmode_seconds == 0 && !ch.library)
     }
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
@@ -547,8 +553,8 @@ impl Outbox {
                 size: upload.size,
                 read_hash: upload.read_hash.clone(),
                 payment,
-                set: Vec::new(),
-                list: false,
+                set: upload.set.clone(),
+                list: upload.list,
             };
             let pending = Pending::Upload {
                 handle: upload.handle,
@@ -573,15 +579,30 @@ impl Outbox {
 
     /// Queues a file of `size` sealed bytes to announce, and answers its
     /// handle.
-    pub(crate) fn new_upload(&mut self, channel: Id, size: u64, read_hash: Vec<u8>) -> u64 {
-        self.uploads += 1;
+    pub(crate) fn new_upload(
+        &mut self,
+        channel: Id,
+        size: u64,
+        read_hash: Vec<u8>,
+        set: Option<Vec<u8>>,
+        list: bool,
+    ) -> u64 {
+        let handle = self.new_handle();
         self.upload(Upload {
-            handle: self.uploads,
+            handle,
             channel,
             size,
             read_hash,
+            set: set.unwrap_or_default(),
+            list,
             refusals: 0,
         });
+        handle
+    }
+
+    /// A handle to tell an answer by: no two that wait have one.
+    pub(crate) fn new_handle(&mut self) -> u64 {
+        self.uploads += 1;
         self.uploads
     }
 
@@ -1510,6 +1531,8 @@ mod tests {
             channel: r.channel,
             size: 10,
             read_hash: vec![1; 32],
+            set: Vec::new(),
+            list: false,
             refusals: 0,
         });
         (r, hour)
@@ -1528,6 +1551,37 @@ mod tests {
         let told = r.e.events().iter();
         told.filter(|e| matches!(e, Event::UploadRefused { .. }))
             .count()
+    }
+
+    /// A sealed upload would take no set, and a text nobody could be told of.
+    #[test]
+    fn uploads_to_a_library_go_signed_in() {
+        let (mut r, hour) = sender(1800);
+        r.e.outbox_mut().sealing.hourly = Some(hour);
+        let by = r.owner_key();
+        let downloads = pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: "downloads".into(),
+            library: true,
+            ..Default::default()
+        };
+        r.write(&by, Change::CreateChannel(downloads), None);
+        let all = r.log().channels.iter();
+        let library = all.clone().find(|(_, c)| c.library);
+        let library = *library.expect("it was made").0;
+        assert!(!r.e.seals_in(library));
+        assert!(r.e.seals_in(r.channel), "text channels go on as they did");
+        r.requests();
+        let now = r.e.now_ms();
+        r.e.create_upload(library, 10, vec![1; 32], Some(vec![2; 16]), true, now);
+        assert!(r.e.take_sealed().is_empty());
+        let sent: Vec<_> = (r.requests().into_iter())
+            .filter_map(|(_, request)| match request {
+                Request::CreateUpload(c) => Some((c.payment, c.set, c.list)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(None, vec![2; 16], true)]);
     }
 
     #[test]

@@ -35,6 +35,7 @@ use opaque_ke::{
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
@@ -384,6 +385,35 @@ pub fn attachment_keys() -> String {
         "readHash": b64(&attachment::read_hash(&secret)),
     })
     .to_string()
+}
+
+/// The SHA-256 of a file read a part at a time, as a library lists it.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct FileHash(Sha256);
+
+#[wasm_bindgen]
+impl FileHash {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of all given, in hexadecimal.
+    pub fn finish(self) -> String {
+        use std::fmt::Write as _;
+        self.0
+            .finalize()
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
 }
 
 /// Plaintext bytes per chunk, and a full sealed chunk's size.
@@ -2459,18 +2489,45 @@ impl Session {
 
     /// Asks for an upload of `size` sealed bytes to `channel`; answered
     /// by an uploadReady or uploadRefused event carrying the handle
-    /// returned. `read_hash` is base64url.
+    /// returned. `read_hash` is base64url, and so is `set`: in a library, the
+    /// release set the file is one of, or with `list` the file listing them.
     pub fn create_upload(
         &mut self,
         channel: f64,
         size: f64,
         read_hash: &str,
+        set: Option<String>,
+        list: bool,
         now_ms: f64,
     ) -> Result<f64, JsError> {
-        Ok(self
-            .engine
-            .create_upload(channel as Id, size as u64, unb64(read_hash)?, now_ms as u64)
-            as f64)
+        let set = set.map(|set| unb64(&set)).transpose()?;
+        Ok(self.engine.create_upload(
+            channel as Id,
+            size as u64,
+            unb64(read_hash)?,
+            set,
+            list,
+            now_ms as u64,
+        ) as f64)
+    }
+
+    /// Asks for a release set ([`Engine::open_set`]); answered by a setOpened
+    /// or setRefused event carrying the handle returned.
+    pub fn open_set(&mut self, channel: f64, thread: f64, adds_to: f64) -> f64 {
+        self.engine
+            .open_set(channel as Id, thread as u64, adds_to as u64) as f64
+    }
+
+    /// Asks for this member's unfinished sets in `channel`; answered by a
+    /// setsRead event.
+    pub fn load_sets(&mut self, channel: f64) {
+        self.engine.load_sets(channel as Id);
+    }
+
+    /// Gives up the unfinished set (base64url) and its files.
+    pub fn drop_set(&mut self, set: &str) -> Result<(), JsError> {
+        self.engine.drop_set(unb64(set)?);
+        Ok(())
     }
 
     /// Gives up an upload (base64url blob id) not sent with a message, with
@@ -3276,6 +3333,9 @@ impl Session {
             "hubClears": self.engine.hub_clears(),
             // The largest file it takes, in bytes; 0: it hasn't said.
             "maxFile": self.engine.max_file(),
+            // A library's own limit, and the most files in one release.
+            "maxLibraryFile": self.engine.max_library_file(),
+            "maxReleaseFiles": self.engine.max_release_files(),
             // Its clock: seconds ahead of this device's (null: not heard, or
             // this device's was set anew since), and the newest time two
             // other members signed.
@@ -3787,6 +3847,27 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
+        Event::SetOpened { handle, set, room } => {
+            json!({"type": "setOpened", "handle": handle, "set": b64(set), "room": room})
+        }
+        Event::SetRefused { handle, why } => {
+            json!({"type": "setRefused", "handle": handle, "why": why})
+        }
+        Event::SetsRead { channel, sets } => json!({
+            "type": "setsRead",
+            "channel": channel,
+            "sets": sets.iter().map(|s| json!({
+                "set": b64(&s.set),
+                "thread": s.thread,
+                "addsTo": s.adds_to,
+                "openedAt": s.opened_at,
+                "files": s.files.iter().map(|f| json!({
+                    "blob": b64(&f.blob),
+                    "size": f.size,
+                    "complete": f.complete,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }),
         Event::WakeRefused { message, again } => {
             json!({"type": "wakeRefused", "message": message, "again": again})
         }

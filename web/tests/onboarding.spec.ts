@@ -1402,6 +1402,60 @@ test.describe.serial("a community from its setup link", () => {
     await expect(chips).toHaveCount(0);
   });
 
+  test("a large file goes up in pieces and comes back the same, and one that changed on the way isn't sent", async ({}, info) => {
+    const large = Buffer.alloc(40_000_000);
+    for (let at = 0; at < large.length; at += 4096) large.writeUInt32LE(at + 1, at);
+    const path = info.outputPath("large.bin");
+    writeFileSync(path, large);
+    const chips = owner.getByRole("list", { name: "Files to send" });
+    const attach = async () => {
+      const chooser = owner.waitForEvent("filechooser");
+      await owner.getByRole("button", { name: "Attach files" }).click();
+      await (await chooser).setFiles(path);
+    };
+
+    const ranges: string[] = [];
+    await owner.context().route("**/v1/media/**", async (route) => {
+      if (route.request().method() === "PUT") ranges.push(route.request().headers()["content-range"]);
+      await route.continue();
+    });
+    await attach();
+    await expect(chips.getByText("large.bin")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 60_000 });
+    expect(ranges).toHaveLength(3);
+    expect(ranges[0]).toMatch(/^bytes 0-\d+\/\d+$/);
+    await send(owner, "the large one");
+    const card = log(erin).locator(".attachment.file", { hasText: "large.bin" });
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    const download = erin.waitForEvent("download");
+    await card.getByRole("button", { name: "Download" }).click();
+    expect(readFileSync((await (await download).path())!).equals(large)).toBe(true);
+    await owner.context().unroute("**/v1/media/**");
+
+    // The second piece is lost, and the file is written to before it goes
+    // again.
+    const after: string[] = [];
+    let pieces = 0;
+    let changed = false;
+    await owner.context().route("**/v1/media/**", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      const range = route.request().headers()["content-range"];
+      if (changed) after.push(range);
+      if (range.startsWith("bytes *") || ++pieces !== 2) return route.continue();
+      large[17_000_000] ^= 1;
+      writeFileSync(path, large);
+      // Whatever the clock's grain, it is another time than it was.
+      utimesSync(path, new Date(0), new Date(0));
+      changed = true;
+      await route.abort("connectionfailed");
+    });
+    await attach();
+    await expect(owner.getByText("large.bin changed while it was uploading. Add it again.")).toBeVisible({ timeout: 60_000 });
+    await expect(chips).toHaveCount(0);
+    expect(after.filter((range) => !range.startsWith("bytes *"))).toEqual([]);
+    await owner.context().unroute("**/v1/media/**");
+  });
+
   test("members reply to, react to and edit messages, formatted and with their own emoji, all sealed", async () => {
     // Erin's own emoji: redrawn small on her device, carried in each message.
     await settingsOf(erin, "Emoji");
