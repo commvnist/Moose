@@ -5,51 +5,37 @@
 // and the shared protocol, never on the page.
 
 import { attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
-import type { Session } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
 import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo, type FileSecret } from "../fileRead";
-import { Cleanings, type CleanAnswer, type CleanCall } from "../shared/cleaning";
+import { Cleanings, type CleanAnswer } from "../shared/cleaning";
 import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../shared/hidden";
 import { roomFor } from "../pictures";
 import { legible } from "../legible";
+import { hexOf } from "../shared/bytes";
 import { originOf } from "../shared/links";
 import { reach } from "../shared/ways";
 import { refusalOf } from "../shared/refusal";
 import { numberOf } from "../shared/rich";
-import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type PendingMessage, type UploadChip } from "../shared/protocol/files";
-import type { View } from "../shared/protocol";
-import type { History, Place, Store, StoredFile } from "../shared/store";
+import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type UploadChip } from "../shared/protocol/files";
+import type { Push, View } from "../shared/protocol";
+import type { Place, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
 import type { ArrivedFile } from "./conn";
-import { conns, hostOf, spaceOf } from "./state";
+import { hub } from "./hub";
+import { strict } from "./people";
+import { conns, history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
 
-/// What an upload target gives the files service.
-export interface FileTarget {
-  session: Session;
-  host: string;
-  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
-  flush(): void;
-}
-
-/// What the files service asks of the worker around it.
+/// What the files service asks of the worker around it: what rests on the
+/// messages that wait, which the worker alone keeps, and on what it alone
+/// builds, as the system's answers and the disk's room.
 export interface FilesHost {
-  sessionOf(where: string): FileTarget | null;
-  reaches(where: string): boolean;
-  viewOf(where: string): View | null;
-  placeOf(where: string): Place | null;
   sidesOf(where: string, channel: number, place: Place): Place[];
-  history(): History | null;
-  stripMusic(): boolean;
-  push(): void;
-  tell(call: CleanCall): void;
-  hexOf(identity: string): string;
   queued(key: string): boolean;
   notGoing(key: string, error: unknown): void;
   outgoingFiles(key: string): Upload[] | undefined;
   freeBytes(): Promise<number | "none" | "later">;
   askSystem(call: KeyStoreCall): Promise<KeyStoreAnswer>;
-  store(): Store | null;
 }
 
 /// Where a conversation's or community's files live now: its host, and the
@@ -154,7 +140,7 @@ export class FilesService {
   private readonly cleanings: Cleanings;
 
   constructor(private readonly host: FilesHost) {
-    this.cleanings = new Cleanings((call) => host.tell(call));
+    this.cleanings = new Cleanings((call) => postMessage(call satisfies Push));
   }
 
   /// What the page is told of a file. The size its sender's app gave is read
@@ -180,6 +166,17 @@ export class FilesService {
     const secret = this.fileSecrets.get(where, channel, from, index);
     if (secret && to !== null) this.fileSecrets.set(where, channel, to, index, secret);
     this.fileSecrets.delete(where, channel, from, index);
+  }
+
+  /// What the community or conversation at `where` shows.
+  private viewOf(where: string): View | null {
+    return placeKnown(where)?.screen.view ?? null;
+  }
+
+  /// Where its messages are kept.
+  private placeOf(where: string): Place | null {
+    const k = placeKnown(where);
+    return k ? placeOf(where, k) : null;
   }
 
   private sealedSize(size: number): number {
@@ -233,7 +230,7 @@ export class FilesService {
     const key = `${where}#${event.handle}`;
     const answer = this.uploadWaits.get(key);
     this.uploadWaits.delete(key);
-    answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token, attachSecret: event.attachSecret } : { message: event.message, lost: !this.host.reaches(where) });
+    answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token, attachSecret: event.attachSecret } : { message: event.message, lost: !reaches(where) });
   }
 
   /// The names of the files that wait in the same field or message as `u`.
@@ -275,11 +272,11 @@ export class FilesService {
     const names = [...this.large.names.values()].sort((a, b) => a.nth - b.nth).map((one) => one.name);
     const last = names.pop();
     const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
-    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.host.viewOf(u.where)!.maxFile! / 1_000_000)} MB here.`);
+    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.viewOf(u.where)!.maxFile! / 1_000_000)} MB here.`);
   }
 
   private tooLarge(u: Upload): boolean {
-    const most = this.host.viewOf(u.where)?.maxFile;
+    const most = this.viewOf(u.where)?.maxFile;
     return !!most && u.total > attachment_sealed_len(paddedSize(most));
   }
 
@@ -291,13 +288,13 @@ export class FilesService {
   /// Starts sealing and uploading `file`, without its hidden data where `clean`;
   /// answers its id at once, `id` where the page gave it one.
   async attach(id: string | undefined, where: string, channel: number, root: number | undefined, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
-    if (!this.host.sessionOf(where)) throw new Problem("Not connected yet.");
+    if (!sessionOf(where)) throw new Problem("Not connected yet.");
     const u = { ...this.newUpload(where, channel, root, file, pixels, clean, batch), ...(id ? { id } : {}) };
     // Said at once, before minutes go into reading all of it: not of one that
     // may be small enough once its hidden data is out.
     if (this.tooLarge(u) && (!clean || !(await this.mayShrink(file)))) throw this.refused(u);
     this.uploads.set(u.id, u);
-    this.host.push();
+    hub.push();
     void this.upload(u);
     return u.id;
   }
@@ -310,7 +307,7 @@ export class FilesService {
     // Of one that only its server has, nothing can be taken out or put back.
     if (!was.bytes) {
       if (!was.hidden) was.clean = clean;
-      return this.host.push();
+      return hub.push();
     }
     const { chosen } = was.bytes;
     // Nothing can be taken out of it: the same file goes.
@@ -319,7 +316,7 @@ export class FilesService {
       if (was.hidden === "stays-camera") {
         was.name = clean ? plainName(chosen, cameraKind(chosen), this.besides(was)) : chosen.name;
       }
-      return this.host.push();
+      return hub.push();
     }
     // Its place in the message stays.
     const u = {
@@ -330,7 +327,7 @@ export class FilesService {
     };
     this.uploads.set(id, u);
     this.abandon(was);
-    this.host.push();
+    hub.push();
     void this.upload(u);
   }
 
@@ -339,7 +336,7 @@ export class FilesService {
     this.cleanUpload(id, false);
     const u = this.uploads.get(id);
     if (u) u.asIs = true;
-    this.host.push();
+    hub.push();
   }
 
   cleanAnswer(id: string, answer: CleanAnswer) {
@@ -363,10 +360,10 @@ export class FilesService {
     u.hidden = "goes";
     if (!u.clean) return true;
     u.name = plainName(chosen, found, this.besides(u));
-    this.host.push();
+    hub.push();
     let file: File;
     try {
-      const cleaning = this.cleanings.clean({ file: chosen, name: u.name, songs: !this.host.stripMusic() });
+      const cleaning = this.cleanings.clean({ file: chosen, name: u.name, songs: !strict("stripMusic") });
       u.put = cleaning.stop;
       file = await cleaning.done.finally(() => (u.put = null));
       if (await isSong(file)) {
@@ -385,9 +382,9 @@ export class FilesService {
 
   /// Seals and uploads `u`; `gone` tells that it is no longer wanted.
   private async putUpload(u: Upload, gone = () => false): Promise<void> {
-    const target = this.host.sessionOf(u.where);
+    const target = sessionOf(u.where);
     // What is asked for now would get nowhere, and never be answered.
-    if (!target || !this.host.reaches(u.where)) throw new NotReached("Not connected yet.");
+    if (!target || !reaches(u.where)) throw new NotReached("Not connected yet.");
     const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
     const answered = new Promise<{ blob: string; token: string; attachSecret?: string } | { message: string; lost: boolean }>((resolve) =>
       this.uploadWaits.set(`${u.where}#${handle}`, resolve),
@@ -402,12 +399,12 @@ export class FilesService {
     if (gone()) return this.removeBlob(u);
     const sealed = await sealFile(padFile(u.bytes!.file, paddedSize(u.size)), u.key);
     if (gone()) return this.removeBlob(u);
-    const url = await reach(`${originOf(target.host)}/v1/media/${this.host.hexOf(answer.blob)}`);
+    const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
     const put = putSealed(url, answer.token, sealed, (sent) => {
       u.sent = Math.min(sent, u.total);
       this.progressTimer ??= setTimeout(() => {
         this.progressTimer = null;
-        this.host.push();
+        hub.push();
       }, 200);
     });
     u.put = put.abort;
@@ -428,7 +425,7 @@ export class FilesService {
         if (this.tooLarge(u)) throw this.refused(u);
         await this.putUpload(u, gone);
       }
-      this.host.push();
+      hub.push();
     } catch (e) {
       // All of it may have been sent: it is there once the server says so.
       Object.assign(u, { put: null, sent: 0 });
@@ -437,15 +434,15 @@ export class FilesService {
       // loses the connection while a second file is looked for.
       if (e instanceof NotReached) {
         u.waits = true;
-        return this.host.push();
+        return hub.push();
       }
       // So does one lost on its way. The server may answer here all the while,
       // when no sign-in would send it again.
-      if (e instanceof PutLost && (u.lost = (u.lost ?? 0) + (this.host.reaches(u.where) ? 1 : 0)) < PUT_TRIES) {
+      if (e instanceof PutLost && (u.lost = (u.lost ?? 0) + (reaches(u.where) ? 1 : 0)) < PUT_TRIES) {
         this.removeBlob(u);
         Object.assign(u, { blob: null, sent: 0, waits: true });
-        setTimeout(() => !gone() && u.waits && this.host.reaches(u.where) && void this.upload(u), PUT_AGAIN_MS);
-        return this.host.push();
+        setTimeout(() => !gone() && u.waits && reaches(u.where) && void this.upload(u), PUT_AGAIN_MS);
+        return hub.push();
       }
       // A failed upload says why and leaves the composer. A message that waited
       // for it doesn't go without it.
@@ -453,10 +450,10 @@ export class FilesService {
       if (u.message && this.host.queued(u.message)) this.host.notGoing(u.message, new Problem(why));
       else {
         this.dropUpload(u);
-        const target = this.host.sessionOf(u.where);
+        const target = sessionOf(u.where);
         if (target) target.screen.notice = why;
       }
-      this.host.push();
+      hub.push();
     }
   }
 
@@ -481,7 +478,7 @@ export class FilesService {
   }
 
   removeBlob(u: Upload) {
-    const target = this.host.sessionOf(u.where);
+    const target = sessionOf(u.where);
     if (!target || !u.blob) return;
     target.session.remove_upload(u.blob, u.attachSecret, Date.now());
     target.flush();
@@ -606,11 +603,11 @@ export class FilesService {
       return cutToSize(openFile(sealed, f.key, type), f.size, type);
     };
     // Only pictures: they show by themselves, at each start.
-    const place = shownInline(f.type, f.size) ? this.host.placeOf(where) : null;
+    const place = shownInline(f.type, f.size) ? this.placeOf(where) : null;
     const keep = async (sealed: Uint8Array) => {
       if (!place || !(await this.roomForPictures())) return;
       // With the message that has this file, wherever it is kept meanwhile.
-      for (const at of [place, ...this.host.sidesOf(where, channel, place)]) await this.host.history()?.keepFile(at, channel, numberOf({ id: message }), index, f.blob, sealed);
+      for (const at of [place, ...this.host.sidesOf(where, channel, place)]) await history?.keepFile(at, channel, numberOf({ id: message }), index, f.blob, sealed);
     };
     const unkept = (error: unknown) => console.warn(`moose: a picture isn't kept: ${error instanceof Error ? error.name : typeof error}`);
     if (f.sent) {
@@ -632,7 +629,7 @@ export class FilesService {
     if (place) {
       let kept: Uint8Array | null | undefined = null;
       for (const at of [place, ...this.host.sidesOf(where, channel, place)]) {
-        kept ??= await this.host.history()?.file(at, channel, numberOf({ id: message }), index, f.blob).catch(() => null);
+        kept ??= await history?.file(at, channel, numberOf({ id: message }), index, f.blob).catch(() => null);
       }
       try {
         if (kept?.length === expected) return opens(kept);
@@ -644,7 +641,7 @@ export class FilesService {
     let began = false;
     try {
       sealed = await fetchSealed(async (from) => {
-        const response = await fetch(`${originOf(host)}/v1/media/${this.host.hexOf(f.blob)}${named}`, {
+        const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
           headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
           cache: "no-store",
         });
@@ -674,14 +671,15 @@ export class FilesService {
   /// for it. Android's browser keeps such bytes all the same, and a website
   /// can't tell how much room there is.
   async wipeTraces() {
-    const store = this.host.store();
-    if (!store || !(await store.hasTraces())) return;
+    // The store as it is now: the one this wipes, though another may follow it.
+    const kept = store;
+    if (!kept || !(await kept.hasTraces())) return;
     // Up to 100 MB of an earlier start may take the room that is asked for.
-    await store.dropFiller();
+    await kept.dropFiller();
     const { kind } = await this.host.askSystem("keyStore");
     const free = await this.host.freeBytes();
     if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
-    await store.wipeTraces();
+    await kept.wipeTraces();
   }
 
   /// Whether this device has room to spare for pictures, as far as it says.

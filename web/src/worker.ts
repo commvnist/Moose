@@ -243,7 +243,6 @@ import {
   memberConns,
   placeKnown,
   placeOf,
-  reaches,
   saved,
   sessionIn,
   sessionOf,
@@ -6565,28 +6564,15 @@ const outgoing = new Map<string, { request: SendRequest; where: string; files: U
 /// The files service: uploads, cleaning, opening, and each shown message's
 /// file secrets. Its state lives in the service, not in this router.
 const fileSvc = new FilesService({
-  sessionOf: (where) => sessionOf(where),
-  reaches: (where) => reaches(where),
-  viewOf: (where) => placeKnown(where)?.screen.view ?? null,
-  placeOf: (where) => {
-    const k = placeKnown(where);
-    return k ? placeOf(where, k) : null;
-  },
   sidesOf: (where, channel, place) => {
     const k = placeKnown(where);
     return k ? sidesOf(where, k, channel, place) : [];
   },
-  history: () => history,
-  stripMusic: () => strict("stripMusic"),
-  push,
-  tell: (call) => postMessage(call satisfies Push),
-  hexOf,
   queued: (key) => queued.has(key),
   notGoing,
   outgoingFiles: (key) => outgoing.get(key)?.files ?? undefined,
   freeBytes: () => storageSvc.freeBytes(),
   askSystem,
-  store: () => store,
 });
 
 
