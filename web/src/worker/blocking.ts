@@ -11,6 +11,7 @@ import { present } from "../shared/standing";
 import type { BlockedEntry, ConversationEntry } from "../shared/store";
 import { Problem } from "../problem";
 import { mark_entry } from "../wasm/moose_wasm.js";
+import { account } from "./friends";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
 import { pushProfiles } from "./profiles";
@@ -88,7 +89,7 @@ export async function block(identity: string, name: string, address?: string) {
   up.push();
   await kept;
   void up.syncVault("blocked");
-  for (const r of dropped) void up.account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
+  for (const r of dropped) void account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
 }
 
 export async function unblock(identity: string) {

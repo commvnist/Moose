@@ -31,7 +31,7 @@ test("a call through the hub names what was called too early, and reaches the wo
     viewOf: () => {
       throw new Error("not called");
     },
-    account: async () => new Response(),
+    authed: async () => new Response(),
     keepChoice: async () => void called.push("keepChoice"),
     syncVault: async () => true,
     settleStatuses: () => void called.push("settleStatuses"),

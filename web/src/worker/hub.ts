@@ -10,9 +10,8 @@ export interface Hub {
   tellFriends: () => Promise<unknown>;
   syncInbox: () => Promise<void>;
   viewOf: (session: Session) => View;
-  account: (method: string, path: string) => Promise<Response>;
   keepChoice: () => Promise<void>;
-  syncVault: (item: "blocked" | "verified") => Promise<boolean>;
+  syncVault: (item: "blocked" | "verified" | "friends") => Promise<boolean>;
   settleStatuses: () => void;
   wakeAnew: (key: string, s: Space) => unknown;
   api: <T>(path: string, body: unknown) => Promise<T>;
@@ -30,6 +29,7 @@ export interface Hub {
   returnCommunity: (c: Conn, s: Space) => void;
   readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
   unrelay: (home: Conn, s: Space, failed: boolean) => void;
+  authed: (token: string, method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>;
   published: (domain: string, what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response | null>;
 }
 
@@ -52,11 +52,11 @@ export const hub: Hub = {
   readFrom: early("readFrom"),
   unrelay: early("unrelay"),
   published: early("published"),
+  authed: early("authed"),
   api: early("api"),
   tellFriends: early("tellFriends"),
   syncInbox: early("syncInbox"),
   viewOf: early("viewOf"),
-  account: early("account"),
   keepChoice: early("keepChoice"),
   syncVault: early("syncVault"),
   settleStatuses: early("settleStatuses"),
