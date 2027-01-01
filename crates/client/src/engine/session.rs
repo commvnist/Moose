@@ -7,6 +7,13 @@ use crate::session::{self, Around, Session};
 use crate::*;
 
 impl Engine {
+    /// The server's clock, for the Host of groups, which is handed the whole
+    /// engine until Phase 3 of the modularization converts that module.
+    /// Nothing else reads it this way, and it goes with it.
+    pub(crate) fn hosts_server_clock(&self) -> &ServerClock {
+        self.session.server_clock()
+    }
+
     /// The session, to be changed, with what it may see and where what it asks
     /// and tells goes.
     fn session_parts(&mut self) -> (&mut Session, Around<'_>, &mut Out) {

@@ -40,7 +40,7 @@ pub struct Engine {
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
     /// Sign-in, the server and space followed, and replica/relay state.
-    pub(crate) session: crate::session::Session,
+    session: crate::session::Session,
     /// What to do when two records of the log disagree.
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
@@ -55,9 +55,9 @@ pub struct Engine {
     messages: crate::messages::Messages,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
-    pub(crate) unclaimable: BTreeMap<PublicKey, Unclaimable>,
+    unclaimable: BTreeMap<PublicKey, Unclaimable>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
-    pub(crate) open_channel: Option<Id>,
+    open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
     history: crate::history::History,
     /// The log held and what replaying it gave.

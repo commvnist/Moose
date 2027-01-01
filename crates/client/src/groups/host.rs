@@ -91,7 +91,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn server_clock(&self) -> &ServerClock {
-        self.0.session.server_clock()
+        self.0.hosts_server_clock()
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
@@ -183,7 +183,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn unclaimable_remove(&mut self, device: &PublicKey) {
-        self.0.unclaimable.remove(device);
+        self.0.hosts_unclaimable().remove(device);
     }
 
     pub(super) fn event(&mut self, event: Event) {
@@ -323,7 +323,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn server_clock(&self) -> &ServerClock {
-        self.0.session.server_clock()
+        self.0.hosts_server_clock()
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
