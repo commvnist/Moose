@@ -436,6 +436,10 @@ export function hubOf(s: Space): { host: string; space: string } {
   return s.reading ?? { host: s.host, space: s.space };
 }
 
+/// The server's time (Unix seconds), by which messages are stamped: this
+/// device's clock may be wrong.
+export const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
+
 /// Whether conversation `s` is read from a replica, and sends nothing.
 export function readOnly(s: Space): boolean {
   return s.reading !== null && !s.relayed;

@@ -245,7 +245,10 @@ import {
   knownHost,
   memberConnKey,
   memberConns,
+  placeKnown,
+  placeOf,
   saved,
+  sessionIn,
   setHistory,
   setSaved,
   setStore,
@@ -256,6 +259,7 @@ import {
 import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
   type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
+  serverNow,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
@@ -263,7 +267,7 @@ import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from ".
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, formerOf, homeAway, noteHomeAway, relayedAs, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, learnBlocked, unblock } from "./worker/blocking";
 import { memberName, isVerified, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, withKeysTold, learnChanged, isQuiet, settleDoubts, heldBack, keysShown } from "./worker/verifying";
@@ -3970,15 +3974,6 @@ function judgeHeld(k: Keeper) {
   }
 }
 
-/// Where `k`'s messages are kept: under its log's root, read from the
-/// session where the shown view has none yet.
-function placeOf(where: string, k: Keeper, kept: History | Held | null = history): Place | null {
-  const session = sessionIn(k);
-  if (!kept || !session) return null;
-  const root = k.screen.view?.community?.root ?? viewsSvc.viewOf(session).community?.root;
-  return root ? { where, root } : null;
-}
-
 /// What a note of a call says to apps that don't know it: the first is
 /// sent, and any is recognised. Keep old ones when the words change.
 const NOTE_WORDS: Record<CallNote, string[]> = { missed: ["Missed call"], declined: ["Declined your call"] };
@@ -4276,12 +4271,6 @@ function deletionEvent(
   else addMessage(k.screen, left, where);
 }
 
-/// The session `k`'s messages go through: a community's may be at another
-/// server.
-function sessionIn(k: Keeper): Session | null {
-  return "community" in k ? engineOf(k as Conn) : k.session;
-}
-
 /// Marks the messages whose deletion or edit waits to be sent, as the
 /// engine's queue has it, and those with an edit that wasn't taken: a
 /// refused deletion's message shows again. Answers whether that changed any.
@@ -4342,9 +4331,6 @@ const editsIn = (session: Session | null) => JSON.parse(session?.edits_queued() 
 /// message that `edit`, kept under `key`, is of.
 const holds = (queued: UnsentEdit[], where: string, key: string, edit: KeptEdit) =>
   queued.some((q) => editKey(where, q.channel, q.target) === key && q.targetRef === edit.ref);
-
-/// The community or conversation known by `where`, as the page names it.
-const placeKnown = (where: string) => (where.includes("/") ? findSpace(where) : conns.get(where));
 
 /// Keeps `edit` under `key`, or forgets the one there: on the device too
 /// where this tab holds none, as another tab may have kept it since. One this
@@ -6335,10 +6321,6 @@ function readSoon() {
   }, 2000);
 }
 
-/// The server's time (Unix seconds), by which messages are stamped: this
-/// device's clock may be wrong.
-const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
-
 /// Places first counted before the server's time was known, by this device's
 /// clock alone: put right once it is.
 const unclocked = new Set<string>();
@@ -6488,16 +6470,6 @@ const notices = new NoticesService({
   changePushNames,
   post: (message) => postMessage(message as Push),
 });
-
-/// Who `id` was in `k`, as last known, where they aren't a member now.
-function formerOf(k: Keeper, id: string): Former | undefined {
-  const session = sessionIn(k);
-  if (!session) return undefined;
-  return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
-}
-
-/// Someone who left, or is here, with their name as it may be shown.
-const formerly = <T extends Former>(who: T): T => ({ ...who, name: personName(who.name), nickname: visible(who.nickname) });
 
 /// Names on `c`'s screen those its messages are from or name, and whoever
 /// opened a channel to others, who are no longer members, as its log and
@@ -6699,13 +6671,6 @@ async function threadStarter(place: string, k: Keeper, channel: number, root: Th
   const who = its.find((m) => m.hash === root.hash)?.sender ?? null;
   threadStarters.set(key, who);
   return who;
-}
-
-/// The webhook whose post `m` is, by the name it is shown under; null for its
-/// sender's own words.
-function relayedAs(view: View | null, m: Pick<ChatMessage, "webhook" | "webhookGone">): string | null {
-  if (m.webhook == null && !m.webhookGone) return null;
-  return view?.community?.webhooks.find((w) => w.id === m.webhook)?.name ?? "A webhook that was removed";
 }
 
 // -- Files ----------------------------------------------------------------------

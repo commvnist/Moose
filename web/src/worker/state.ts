@@ -5,9 +5,11 @@
 import { domainOf, hostNaming, parseHost } from "../shared/links";
 import type { FriendRequest } from "../shared/protocol";
 import { present } from "../shared/standing";
-import type { History, Saved, Store } from "../shared/store";
+import type { Held, History, Place, Saved, Store } from "../shared/store";
 import { anyDoorOf } from "../shared/ways";
-import type { Conn, Space } from "./conn";
+import type { Session } from "../wasm/moose_wasm.js";
+import { engineOf, type Conn, type Keeper, type Space } from "./conn";
+import { hub } from "./hub";
 
 export let store: Store | null = null;
 export function setStore(to: Store | null) {
@@ -152,4 +154,22 @@ export function homeOfFriend(domain: string): boolean {
 
 export function homeOfAsked(domain: string): boolean {
   return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
+}
+
+/// The community or conversation known by `where`, as the page names it.
+export const placeKnown = (where: string) => (where.includes("/") ? findSpace(where) : conns.get(where));
+
+/// The session `k`'s messages go through: a community's may be at another
+/// server.
+export function sessionIn(k: Keeper): Session | null {
+  return "community" in k ? engineOf(k as Conn) : k.session;
+}
+
+/// Where `k`'s messages are kept: under its log's root, read from the
+/// session where the shown view has none yet.
+export function placeOf(where: string, k: Keeper, kept: History | Held | null = history): Place | null {
+  const session = sessionIn(k);
+  if (!kept || !session) return null;
+  const root = k.screen.view?.community?.root ?? hub.viewOf(session).community?.root;
+  return root ? { where, root } : null;
 }
