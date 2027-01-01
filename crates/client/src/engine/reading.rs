@@ -4,6 +4,7 @@
 use super::arriving::told_unopened;
 use crate::messages::deletions::{self, Answered, Waited};
 use crate::messages::pages::{self, ReadBack};
+use crate::messages::polls;
 use crate::*;
 
 impl Engine {
@@ -543,8 +544,9 @@ impl Engine {
                 if message.sender == me && message.counts_for_slow_mode(&m) {
                     self.sent_at(channel, m.server_time);
                 }
+                let words = polls::judged(&message.text, message.poll.as_ref());
                 message.held =
-                    self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
+                    self.automod_hold_post(&message.sender, channel, &message.title, &words);
                 self.seen_from(&message.sender);
                 shown += 1;
                 self.out.tell(Event::Message(Box::new(message)));

@@ -39,13 +39,14 @@ pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{mentions, rich};
-use messages::{moderation, timer};
+use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
 pub use outbox::renewing::RENEWED;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 pub use presence::{Source, Wish};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use divergence::lacking::{Again, MissingChange, WentOn};
@@ -865,6 +866,8 @@ pub struct Message {
     pub command: Option<pb::Command>,
     /// The call it stands for, if any; `text` says the same in words.
     pub call: pb::CallNote,
+    /// The poll it is, its question being `text`.
+    pub poll: Option<pb::Poll>,
     /// The server knows its sender: this device sent it signed in. Not set
     /// on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
@@ -1014,6 +1017,7 @@ impl Message {
             previews: shown.previews,
             profile_key: shown.profile_key,
             call: shown.call,
+            poll: shown.poll,
             history,
             thread: None,
             title: shown.title,
@@ -1527,6 +1531,15 @@ impl Queued {
     /// edit's new one. Automod judges these.
     fn said(&self) -> &str {
         said(&self.content)
+    }
+
+    /// [`Queued::said`], with a poll's options: all that automod judges.
+    fn judged(&self) -> Cow<'_, str> {
+        let poll = match &self.content.kind {
+            Some(pb::content::Kind::Text(t)) => t.poll.as_ref(),
+            _ => None,
+        };
+        polls::judged(self.said(), poll)
     }
 
     fn thread(&self) -> Option<ThreadRef> {

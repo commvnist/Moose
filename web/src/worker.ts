@@ -81,6 +81,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
+import { changeOf } from "./worker/changes";
 import { FilesGone, FilesService, TIDY_AFTER_MS, type Upload } from "./worker/files";
 import { personName, thingName, visible } from "./shared/clean";
 import { createPrivate, keepClosed } from "./shared/privateChannel";
@@ -709,7 +710,7 @@ class HandedAway extends Error {}
 
 /// What is refused while storing fails: it has no words to give back, and
 /// would seem done.
-const needsStoring = (request: Request) => request.op === "react" || request.op === "deleteMessage";
+const needsStoring = (request: Request) => request.op === "react" || request.op === "vote" || request.op === "deleteMessage";
 
 /// Takes back from the engines what was written here and couldn't be stored,
 /// for one entry the storage service gave up: it would be gone without a word
@@ -6849,6 +6850,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.replyTo !== null ? { replyTo: u.replyTo } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
+    ...(u.poll ? { poll: u.poll } : {}),
     failed: false,
   };
   const request: SendRequest = {
@@ -6863,6 +6865,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
+    ...(u.poll ? { poll: u.poll } : {}),
     sendId: u.sendId,
     disappearsAfter: u.disappearsAfter,
   };
@@ -7198,6 +7201,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     targetRef: request.replyTo?.ref,
     emoji: request.emoji ?? [],
     previews: request.previews ?? [],
+    poll: request.poll,
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
     tags: request.tags,
@@ -15811,6 +15815,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         ...(request.replyTo ? { replyTo: request.replyTo.id } : {}),
         ...(request.emoji?.length ? { emoji: request.emoji } : {}),
         ...(request.previews?.length ? { previews: request.previews } : {}),
+        ...(request.poll ? { poll: request.poll } : {}),
         failed: false,
       };
       // One refused before, which another tab may have had since. A new one
@@ -15911,6 +15916,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "react":
+    case "vote":
     case "edit": {
       const where = writtenAt(request);
       const target = sessionOf(where);
@@ -15920,26 +15926,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const old = request.op === "edit" && k ? withEdits(k, request.channel, request.target)[0] : undefined;
       if (old && old.sender !== k?.screen.view?.me) throw new Problem(EDIT_OLD_KEYS);
       if (old?.deleted || old?.deleting) throw new Problem("That message was deleted.");
-      const message =
-        request.op === "react"
-          ? {
-              kind: "reaction",
-              target: request.target,
-              targetRef: request.targetRef,
-              emoji: request.emoji,
-              custom: request.custom ?? null,
-              remove: request.remove,
-            }
-          : {
-              kind: "edit",
-              target: request.target,
-              targetRef: request.targetRef,
-              ...(request.title ? { title: request.title.trim() } : {}),
-              tags: request.tags,
-              text: request.text.trim(),
-              emoji: request.emoji ?? [],
-              previews: request.previews ?? [],
-            };
+      const message = changeOf(request);
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
       // It goes with its message, on every device and server.
       const its = k ? withEdits(k, request.channel, request.target)[0] : undefined;

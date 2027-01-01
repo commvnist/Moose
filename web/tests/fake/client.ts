@@ -307,7 +307,7 @@ function openThread(of: number, id: number) {
   reading(of).open(id);
   const mine = (list: ChatMessage[]) => {
     const replies = new Set(list.filter((m) => m.thread?.id === id).map((m) => m.id));
-    return (m: ChatMessage) => replies.has(m.id) || replies.has(m.reaction?.target ?? m.edit?.target ?? -1);
+    return (m: ChatMessage) => replies.has(m.id) || replies.has(m.reaction?.target ?? m.vote?.target ?? m.edit?.target ?? -1);
   };
   const shelf = shelfOf(of);
   const opened: ThreadReading = new ThreadReading({
@@ -514,7 +514,7 @@ async function serve(r: Request): Promise<unknown> {
       const uploads = screen.uploads.filter((u) => r.files?.includes(u.id));
       const files = uploads.map(({ name, type, size, room }) => ({ name, type, size, ...(room ? { room } : {}) }));
       screen.uploads = screen.uploads.filter((u) => !r.files?.includes(u.id));
-      const pending = { key: r.key, channel: of, text: r.text, at: Math.floor(Date.now() / 1000), files, ...(r.thread ? { thread: r.thread.id } : {}), ...(r.title ? { title: r.title } : {}), ...(r.replyTo ? { replyTo: r.replyTo.id } : {}), failed: false };
+      const pending = { key: r.key, channel: of, text: r.text, at: Math.floor(Date.now() / 1000), files, ...(r.thread ? { thread: r.thread.id } : {}), ...(r.title ? { title: r.title } : {}), ...(r.replyTo ? { replyTo: r.replyTo.id } : {}), ...(r.poll ? { poll: r.poll } : {}), failed: false };
       const go = () => {
         screen.pending = [...screen.pending.filter((p) => p.key !== r.key), pending];
         push();
@@ -532,6 +532,7 @@ async function serve(r: Request): Promise<unknown> {
             attachments: files.map((f) => ({ ...f, blob: "", readSecret: "", key: "" })),
             ...(r.thread ? { thread: r.thread } : {}),
             ...(r.replyTo ? { replyTo: r.replyTo.id, targetRef: r.replyTo.ref } : {}),
+            ...(r.poll ? { poll: r.poll } : {}),
           });
         }, 30);
       };
@@ -575,6 +576,9 @@ async function serve(r: Request): Promise<unknown> {
       return false;
     case "react":
       arrive({ channel: of, sender: ME, reaction: { target: r.target, emoji: r.emoji, remove: r.remove }, targetRef: r.targetRef });
+      return null;
+    case "vote":
+      arrive({ channel: of, sender: ME, vote: { target: r.target, choices: r.choices }, targetRef: r.targetRef, ...(r.thread ? { thread: r.thread } : {}) });
       return null;
     case "edit":
       arrive({ channel: of, sender: ME, text: r.text, edit: { target: r.target }, targetRef: r.targetRef } as Partial<Kept>);

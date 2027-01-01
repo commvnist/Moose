@@ -2,7 +2,7 @@
 // cleaning, and what a message carries of them. The files service owns these.
 
 import type { CleanAnswer } from "../cleaning";
-import type { CustomEmoji, LinkPreview } from "../protocol";
+import type { CustomEmoji, LinkPreview, Poll } from "../protocol";
 
 /// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
 /// other file is handed out as untyped bytes, so a file its sender labels
@@ -54,6 +54,7 @@ export interface PendingMessage {
   replyTo?: number;
   emoji?: CustomEmoji[];
   previews?: LinkPreview[];
+  poll?: Poll;
   failed: boolean;
   /// What it waits for here before it goes. Empty: for those of this person's
   /// before it, where slow mode lets one go at a time.

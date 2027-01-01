@@ -681,6 +681,69 @@ div.replied {
   font-weight: var(--strong);
 }
 
+.poll {
+  max-width: 26rem;
+  margin-top: var(--space-4);
+}
+
+.poll p {
+  margin: var(--space-4) 0;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.poll ul {
+  display: grid;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.poll-option {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  width: 100%;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.poll-option > span:first-child {
+  min-width: 0;
+}
+
+.poll-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--chosen);
+}
+
+.poll-bar {
+  flex-basis: 100%;
+  max-width: 100%;
+  height: var(--space-4);
+  border-radius: var(--corner-full);
+  background: var(--accent);
+}
+
+.poll-voters {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.poll-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.poll-field > input {
+  flex: 1;
+  min-width: 0;
+}
+
 .link-preview {
   display: flex;
   gap: var(--space-8);

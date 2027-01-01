@@ -2277,7 +2277,7 @@ impl Session {
         let target = || -> Result<u64, JsError> {
             m["target"]
                 .as_u64()
-                .ok_or_else(|| JsError::new("a reaction or edit names its target"))
+                .ok_or_else(|| JsError::new("a reaction, edit or vote names its target"))
         };
         let target_ref = || unb64(m["targetRef"].as_str().unwrap_or_default());
         let thread = match &m["thread"] {
@@ -2305,7 +2305,14 @@ impl Session {
                     _ => pb::CallNote::None,
                 }
                 .into(),
+                poll: poll_of(&m["poll"])?,
                 ..Default::default()
+            }),
+            Some("vote") => pb::content::Kind::PollVote(pb::PollVote {
+                target: target()?,
+                target_ref: target_ref()?,
+                choices: serde_json::from_value(m["choices"].clone())
+                    .map_err(|_| JsError::new("a vote's choices are a JSON array of numbers"))?,
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
                 target: target()?,
@@ -2328,7 +2335,11 @@ impl Session {
                 target_ref: target_ref()?,
                 ..Default::default()
             }),
-            _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
+            _ => {
+                return Err(JsError::new(
+                    "a message's kind is text, reaction, edit or vote",
+                ));
+            }
         };
         for a in list_of(&m["attachments"], "attachments")? {
             if let (Some(blob), Some(secret)) = (a["blob"].as_str(), a["attachSecret"].as_str()) {
@@ -3507,6 +3518,30 @@ fn list_of<'a>(list: &'a Value, what: &str) -> Result<&'a [Value], JsError> {
     }
 }
 
+/// A text's poll, `{options, several?, endsAt?}`; the engine checks its
+/// bounds.
+fn poll_of(poll: &Value) -> Result<Option<pb::Poll>, JsError> {
+    if poll.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(pb::Poll {
+        options: list_of(&poll["options"], "options")?
+            .iter()
+            .map(|o| o.as_str().unwrap_or_default().to_owned())
+            .collect(),
+        several: poll["several"].as_bool().unwrap_or_default(),
+        ends_at: poll["endsAt"].as_u64().unwrap_or_default(),
+    }))
+}
+
+fn poll_json(poll: &pb::Poll) -> Value {
+    json!({
+        "options": poll.options,
+        "several": poll.several,
+        "endsAt": (poll.ends_at != 0).then_some(poll.ends_at),
+    })
+}
+
 fn one_emoji(e: &Value) -> Result<pb::CustomEmoji, JsError> {
     Ok(pb::CustomEmoji {
         name: e["name"].as_str().unwrap_or_default().to_owned(),
@@ -3603,6 +3638,7 @@ fn unsent_json(u: &Unsent) -> Value {
         "targetRef": (!t.reply_ref.is_empty()).then(|| b64(&t.reply_ref)),
         "emoji": t.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
         "previews": t.previews.iter().map(preview_json).collect::<Vec<_>>(),
+        "poll": t.poll.as_ref().map(poll_json),
     })
 }
 
@@ -3827,6 +3863,13 @@ fn event_json(event: &Event) -> Value {
                     "custom": m.emoji.first().map(emoji_json),
                     "remove": remove,
                 }),
+                _ => Value::Null,
+            },
+            "poll": m.poll.as_ref().map(poll_json),
+            "vote": match &m.kind {
+                rich::Kind::Vote { target, choices } => {
+                    json!({"target": target, "choices": choices})
+                }
                 _ => Value::Null,
             },
             "edit": match &m.kind {

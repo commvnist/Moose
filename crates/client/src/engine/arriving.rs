@@ -2,6 +2,7 @@
 
 use crate::groups::keyring::Keyring;
 use crate::messages::pins;
+use crate::messages::polls;
 use crate::*;
 
 impl Engine {
@@ -296,12 +297,9 @@ impl Engine {
                     if message.sender == self.identity() && message.counts_for_slow_mode(&m) {
                         self.sent_at(channel, m.server_time);
                     }
-                    message.held = self.automod_hold_post(
-                        &message.sender,
-                        channel,
-                        &message.title,
-                        &message.text,
-                    );
+                    let words = polls::judged(&message.text, message.poll.as_ref());
+                    message.held =
+                        self.automod_hold_post(&message.sender, channel, &message.title, &words);
                     self.seen_from(&message.sender);
                     self.out.tell(Event::Message(Box::new(message)));
                 }

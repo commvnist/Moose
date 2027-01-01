@@ -544,7 +544,7 @@ impl Engine {
             None
         } else {
             self.automod_refusal(channel, text.title())
-                .or_else(|| self.automod_refusal(channel, text.said()))
+                .or_else(|| self.automod_refusal(channel, &text.judged()))
         };
         if let Some(why) = refused {
             return self.give_up_text(channel, &text, why);

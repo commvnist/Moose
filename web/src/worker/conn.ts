@@ -9,6 +9,7 @@ import type {
   CustomEmoji,
   HostState,
   LinkPreview,
+  Poll,
   Report,
   Screen,
   ThreadRef,
@@ -312,6 +313,7 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   targetRef: string | null;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
+  poll: Poll | null;
   /// Where slow mode alone refused it: seconds until it may go.
   wait?: number;
   /// Whether it was refused as its server has not all of its files, or no
@@ -434,7 +436,9 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "poll" | "vote"> & {
+  poll: Poll | null;
+  vote: NonNullable<ChatMessage["vote"]> | null;
   tags?: number[] | null;
   firstSentAt?: number | null;
   attachments: ArrivedFile[];

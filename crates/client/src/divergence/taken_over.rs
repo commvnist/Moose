@@ -85,7 +85,7 @@ const LOST: &str =
 const UNSURE: &str = "The server this was sent to failed, and it can't be told here whether the one that took over has it.";
 const EDIT_LOST: &str = "The server failed, and the one that took over doesn't have it. Save it again if the message should say this.";
 const EDIT_OLDER: &str = "The server failed, and the message was changed since. Look at what it says now before you save this again.";
-const REACTIONS_LOST: &str = "Reactions you added or took away just before the server failed may be lost. Look whether they are as you want them.";
+const REACTIONS_LOST: &str = "Reactions and votes of yours from just before the server failed may be lost. Look whether they are as you want them.";
 const QUOTE_LOST: &str = "The server that took over doesn't have the message you replied to, or it can't be told here. Your reply goes without it.";
 const PINS_LOST: &str =
     "The server failed before your change to the pinned messages reached it. Make it again.";
@@ -792,11 +792,16 @@ impl Unsettled {
     }
 }
 
-/// The message an edit or reaction is of, by its ref, and the emoji.
+/// Stands for the emoji of a vote, so that it counts as a reaction does and
+/// never as an edit. No emoji is like it.
+const VOTE: &str = "\u{1}vote";
+
+/// The message an edit, reaction or vote is of, by its ref, and the emoji.
 pub(crate) fn names(content: &pb::Content) -> Option<Named> {
     let (of, emoji) = match content.kind.as_ref()? {
         pb::content::Kind::Edit(e) if !e.deleted => (&e.target_ref, String::new()),
         pb::content::Kind::Reaction(r) => (&r.target_ref, r.emoji.clone()),
+        pb::content::Kind::PollVote(v) => (&v.target_ref, VOTE.into()),
         _ => return None,
     };
     Some((of.as_slice().try_into().ok()?, emoji))
@@ -807,6 +812,7 @@ pub(crate) fn target(content: &pb::Content) -> Option<u64> {
     match &content.kind {
         Some(pb::content::Kind::Edit(e)) => Some(e.target),
         Some(pb::content::Kind::Reaction(r)) => Some(r.target),
+        Some(pb::content::Kind::PollVote(v)) => Some(v.target),
         _ => None,
     }
 }
@@ -1229,6 +1235,7 @@ fn named_by(text: &Queued) -> Vec<(u64, Name)> {
     let other = match &text.content.kind {
         Some(pb::content::Kind::Edit(e)) if !e.deleted => of(e.target, &e.target_ref),
         Some(pb::content::Kind::Reaction(r)) => of(r.target, &r.target_ref),
+        Some(pb::content::Kind::PollVote(v)) => of(v.target, &v.target_ref),
         Some(pb::content::Kind::PostState(s)) => of(s.target, &s.target_ref),
         _ => rich::shown(&text.content)
             .and_then(|s| s.reply_to)
@@ -4141,7 +4148,8 @@ impl Divergence {
         why: &str,
         told: &mut Told,
     ) {
-        if let Some(pb::content::Kind::Reaction(_)) = &text.content.kind {
+        use pb::content::Kind;
+        if let Some(Kind::Reaction(_) | Kind::PollVote(_)) = &text.content.kind {
             told.reactions = true;
         } else {
             host.unsent(self, channel, text, why);
@@ -4299,6 +4307,7 @@ impl Divergence {
             match &mut text.content.kind {
                 Some(pb::content::Kind::Edit(e)) => e.target = id,
                 Some(pb::content::Kind::Reaction(r)) => r.target = id,
+                Some(pb::content::Kind::PollVote(v)) => v.target = id,
                 Some(pb::content::Kind::PostState(s)) => s.target = id,
                 Some(pb::content::Kind::Text(t)) => t.reply_to = id.to_be_bytes().to_vec(),
                 _ => {}

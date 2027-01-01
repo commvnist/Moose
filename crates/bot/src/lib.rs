@@ -1040,7 +1040,11 @@ impl Session<'_> {
             | Event::EditRefused { message, .. }
             | Event::ChangeLost { message } => self.tell(message),
             // Nothing said: a program would take it for a text.
-            Event::Message(m) if matches!(m.kind, rich::Kind::Deletion { .. }) => {}
+            Event::Message(m)
+                if matches!(
+                    m.kind,
+                    rich::Kind::Deletion { .. } | rich::Kind::Vote { .. }
+                ) => {}
             Event::Message(m) if m.sender != self.me => {
                 let (channel, id) = (m.channel, m.id);
                 if m.history && !before.get(&channel).is_some_and(|g| g.lacks(id)) {
@@ -1433,6 +1437,7 @@ mod tests {
             webhook_gone: false,
             command: None,
             call: Default::default(),
+            poll: None,
             server_knows: true,
             by_moderator: false,
             tags: None,

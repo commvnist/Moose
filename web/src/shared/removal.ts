@@ -4,7 +4,7 @@
 import { changes } from "./expiry";
 import type { Action, ChatMessage, Invite, RecentMessages, Removal, Removed, View } from "./protocol";
 
-type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "webhook" | "ref">;
+type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "vote" | "webhook" | "ref">;
 
 /// What the steps are taken with.
 export interface Hands {

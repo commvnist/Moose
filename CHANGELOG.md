@@ -29,6 +29,9 @@ doesn't exist.
   are also told when many messages there can't be opened, and can then remove
   them and time out whom the server says sent them. Servers need the update for
   this.
+- **Polls,** in channels, threads and conversations: a question with 2 to 10
+  options, one choice or several, and an end if you like. Everyone there sees
+  who voted for what. The server can read neither the poll nor the votes.
 
 ### Changed
 

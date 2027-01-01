@@ -51,6 +51,7 @@ export class Folding {
   private shown: Shown[] = [];
   private edits = new Naming<number>();
   private reactions = new Naming<number>();
+  private votes = new Naming<number>();
   private states = new Naming<number>();
   private answers = new Naming<number>();
   /// Replies that aren't deleted, by the root they name.
@@ -105,7 +106,7 @@ export class Folding {
   repliesTo(root: ChatMessage): Replies {
     if (!this.ordered) return replyCounts(this.list).get(root.id) ?? { count: 0, more: false };
     const replies = root.hash ? this.replies.get(threadKey(numberOf(root), root.hash)) : [];
-    return countReplies(root, replies, (r) => [...this.edits.get(numberOf(r)), ...this.reactions.get(numberOf(r))]);
+    return countReplies(root, replies, (r) => [...this.edits.get(numberOf(r)), ...this.reactions.get(numberOf(r)), ...this.votes.get(numberOf(r))]);
   }
 
   /// The newest reply here in the thread under `m`.
@@ -137,6 +138,7 @@ export class Folding {
     this.list = [];
     this.edits = new Naming();
     this.reactions = new Naming();
+    this.votes = new Naming();
     this.states = new Naming();
     this.answers = new Naming();
     this.replies = new Naming();
@@ -174,6 +176,10 @@ export class Folding {
       this.reactions[how](m.reaction.target, m);
       touched.add(m.reaction.target);
       this.touchRoot(m.reaction.target, touched);
+    } else if (m.vote) {
+      this.votes[how](m.vote.target, m);
+      touched.add(m.vote.target);
+      this.touchRoot(m.vote.target, touched);
     } else if (m.postState) {
       this.states[how](m.postState.target, m);
       touched.add(m.postState.target);
@@ -235,6 +241,7 @@ export class Folding {
       },
       edit: (of) => this.edits.get(numberOf(of)).findLast((e) => editsMessage(e, of)),
       reactions: (of) => this.reactions.get(numberOf(of)),
+      votes: (of) => this.votes.get(numberOf(of)),
       states: (of) => this.states.get(numberOf(of)),
     });
   }

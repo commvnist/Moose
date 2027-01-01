@@ -42,6 +42,7 @@ import { PostStateBar } from "../log/PostStateBar";
 import { ForumTags, TagChips } from "../log/PostTags";
 import { tagsShown } from "../shared/tags";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
+import type { MadePoll } from "../log/MakePoll";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
@@ -584,6 +585,12 @@ export function Conversation({
 
   // -- Writing --------------------------------------------------------------------------------
 
+  /// A poll goes as a message of its own, and leaves what is in the field.
+  function sendPoll({ question, options, several, lasts }: MadePoll) {
+    const endsAt = lasts ? Math.floor(Date.now() / 1000 + (screen.view?.serverAhead ?? 0)) + lasts : null;
+    send({ text: question, title: "", tags: [], files: [], clean: true, adding: [], emoji: [], previews: [], replyTo: null, poll: { options, several, endsAt } });
+  }
+
   function send(w: Written) {
     play("messageOut");
     const key = crypto.randomUUID();
@@ -603,6 +610,7 @@ export function Conversation({
         at: Math.floor(Date.now() / 1000),
         files: w.files.map((f) => ({ name: f.name, type: f.type, size: f.size, ...(f.room ? { room: f.room } : {}) })),
         ...(replyTo ? { replyTo: replyTo.id } : {}),
+        ...(w.poll ? { poll: w.poll } : {}),
         emoji: w.emoji,
         previews: w.previews,
         failed: false,
@@ -618,6 +626,7 @@ export function Conversation({
         ...(w.title ? { title: w.title } : {}),
         ...(w.tags.length ? { tags: w.tags } : {}),
         ...(replyTo ? { replyTo } : {}),
+        ...(w.poll ? { poll: w.poll } : {}),
         ...(w.emoji.length ? { emoji: w.emoji } : {}),
         ...(w.previews.length ? { previews: w.previews } : {}),
       },
@@ -628,9 +637,15 @@ export function Conversation({
   /// Puts a message back in the field it was written in, with those of its
   /// files that are here still.
   function backInField(p: PendingMessage, back: TakenBack & { adding?: Adding[] }) {
+    // A poll goes back to its dialog, where that field is shown.
+    if (p.poll && composer.current && (p.thread ?? null) === rootId) {
+      const { options, several, endsAt } = p.poll;
+      return composer.current.poll({ question: p.text, options, several, lasts: endsAt === null ? 0 : endsAt - p.at });
+    }
     const to = all.find((m) => m.id === p.replyTo);
     const words: Draft = {
-      text: p.text,
+      // Elsewhere its options stay as lines under the question.
+      text: p.poll ? [p.text, ...p.poll.options].join("\n") : p.text,
       ...(p.title ? { title: p.title } : {}),
       ...(p.tags ? { tags: p.tags } : {}),
       ...(to ? { replyTo: answered(to) } : {}),
@@ -662,6 +677,17 @@ export function Conversation({
         remove,
         ...(m.message.thread ? { thread: m.message.thread } : {}),
       }),
+    );
+  }
+
+  function vote(m: Shown, choices: number[]): Promise<boolean> {
+    const { id, ref, thread: its } = m.message;
+    if (!ref) return Promise.resolve(false);
+    const sent = client.request({ op: "vote", ...place, target: id, targetRef: ref, choices, ...(its ? { thread: its } : {}) });
+    orSay(sent);
+    return sent.then(
+      () => true,
+      () => false,
     );
   }
 
@@ -700,7 +726,7 @@ export function Conversation({
   }
 
   function editLast(): boolean {
-    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call);
+    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call && !m.message.poll);
     if (!mine) return false;
     setEditing(rowKey(mine.message));
     list.current?.reveal(mine.message.id, "least");
@@ -712,6 +738,7 @@ export function Conversation({
   const latest = useRef<RowActions>(null!);
   latest.current = {
     react,
+    vote,
     reply: (m) => composer.current?.reply(m),
     openThread: (id) => {
       setShowPins(false);
@@ -770,13 +797,16 @@ export function Conversation({
   };
   const actions = useMemo(() => {
     const call = (name: keyof RowActions) => (...args: unknown[]) =>
-      (latest.current[name] as (...a: unknown[]) => void)(...args);
+      (latest.current[name] as (...a: unknown[]) => unknown)(...args);
     return Object.fromEntries(Object.keys(latest.current).map((n) => [n, call(n as keyof RowActions)])) as unknown as RowActions;
   }, []);
   const mayThread = threaded && !root && !readOnly;
   const people = !!onPerson;
   const canDelete = channel.canManageMessages;
   const stillThere = canDelete && !conversation ? screen.view?.stillThere : undefined;
+  const serverAhead = screen.view?.serverAhead ?? 0;
+  // A list that stops short of the newest may lack a poll's votes.
+  const partialBelow = inThread && (lacks.more || lacks.breaks.length > 0) ? Infinity : (span?.gap?.before ?? 0);
   const common = useMemo<Common>(
     () => ({
       members,
@@ -796,9 +826,11 @@ export function Conversation({
       pinned: threaded ? pinnedIds : undefined,
       counts,
       blocked,
+      ahead: serverAhead,
+      partialBelow,
       actions,
     }),
-    [blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [serverAhead, partialBelow, blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -1114,6 +1146,7 @@ export function Conversation({
             label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
             nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
             onSend={send}
+            onPoll={forum && rootId === null ? undefined : sendPoll}
             onCommand={(c, args) => {
               list.current?.toEnd();
               play("messageOut");

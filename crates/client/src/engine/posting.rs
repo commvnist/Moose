@@ -161,7 +161,7 @@ impl Engine {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
                 self.automod_refusal(channel, text.title())
-                    .or_else(|| self.automod_refusal(channel, text.said()))
+                    .or_else(|| self.automod_refusal(channel, &text.judged()))
             }
             _ => None,
         };
