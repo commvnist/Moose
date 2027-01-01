@@ -172,9 +172,9 @@ pub(crate) mod tests {
         let mut r = Read::joined();
         let (channel, head) = (r.channel, r.log().head_sequence);
         let of_keys = pb::Content::default;
-        let waits = |r: &Read| r.e.outbox.queue(channel).len();
+        let waits = |r: &Read| r.e.outbox().queue(channel).len();
         for code in [ErrorCode::Internal, ErrorCode::Unavailable] {
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Control(of_keys()));
             for _ in 0..KEYS_TRIES {
@@ -188,7 +188,7 @@ pub(crate) mod tests {
             r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
             assert_eq!(waits(&r), 0, "the texts behind it go");
         }
-        r.e.outbox
+        r.e.outbox_mut()
             .queue_mut(channel)
             .push_back(Outgoing::Control(of_keys()));
         assert!(r.send_queued(head).is_some());

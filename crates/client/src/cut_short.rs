@@ -198,7 +198,7 @@ fn texts_waiting_in_a_channel_that_went_away_are_given_back() {
         r.e.caught_up();
         let told = told(&mut r);
         assert_eq!(told, [(Some("are you there".into()), UNREADABLE.into())]);
-        assert!(r.e.outbox.queue(general).is_empty());
+        assert!(r.e.outbox().queue(general).is_empty());
     }
 }
 
@@ -386,7 +386,7 @@ fn a_text_taken_over_for_a_channel_that_closed_is_given_back() {
     assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
     let told = told(&mut r);
     assert_eq!(told, [(Some("are you there".into()), UNREADABLE.into())]);
-    assert!(r.e.outbox.queue(general).is_empty());
+    assert!(r.e.outbox().queue(general).is_empty());
 }
 
 /// What this device holds of the log may be from before it opened again.

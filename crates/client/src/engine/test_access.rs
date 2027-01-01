@@ -7,6 +7,14 @@ use crate::*;
 /// these instead of reaching into fields; when a field moves into a module,
 /// its accessor delegates to that module's interface so tests stay put.
 impl Engine {
+    pub(crate) fn outbox(&self) -> &crate::outbox::Outbox {
+        &self.outbox
+    }
+
+    pub(crate) fn outbox_mut(&mut self) -> &mut crate::outbox::Outbox {
+        &mut self.outbox
+    }
+
     pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
         self.outbox.sealing_secret(blob, secret);
     }

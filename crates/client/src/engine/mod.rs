@@ -48,7 +48,7 @@ pub struct Engine {
     presence: crate::presence::Presence,
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
-    pub(crate) outbox: crate::outbox::Outbox,
+    outbox: crate::outbox::Outbox,
     /// Which group each channel is in.
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.

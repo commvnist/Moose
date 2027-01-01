@@ -1166,7 +1166,7 @@ mod tests {
 
     /// Answers the fetch under way with tokens for `period`.
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
-        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|(channel, class, blinded)| {
             let info = tokens::info(r.e.space(), *class, *channel, rights, period);
             let issued = key.issue(&info, &blinded.blinded).unwrap();
@@ -1187,7 +1187,7 @@ mod tests {
     /// Someone who sends sealed, at `seconds` past the hour this gives too.
     fn sender(seconds: u64) -> (Read, u64) {
         let mut r = Read::joined();
-        r.e.outbox.sealing.on = true;
+        r.e.outbox_mut().sealing.on = true;
         let hour = tokens::period(r.e.now()) + 1;
         at(&mut r, hour, seconds);
         (r, hour)
@@ -1210,19 +1210,19 @@ mod tests {
         let empty = pb::SetCommunity::default();
         r.write(&by, Change::SetCommunity(empty), None);
         let (wallet, asks) = (
-            r.e.outbox.sealing.wallet.clone(),
-            r.e.outbox.sealing.fetch_at,
+            r.e.outbox().sealing.wallet.clone(),
+            r.e.outbox().sealing.fetch_at,
         );
         let mut a_minute = [0; 5];
         for _ in 0..5_000 {
-            r.e.outbox.sealing.hourly = Some(hour);
-            r.e.outbox.sealing.wallet = wallet.clone();
+            r.e.outbox_mut().sealing.hourly = Some(hour);
+            r.e.outbox_mut().sealing.wallet = wallet.clone();
             (
-                r.e.outbox.sealing.fetch_at,
-                r.e.outbox.sealing.rights_fetch_ms,
+                r.e.outbox_mut().sealing.fetch_at,
+                r.e.outbox_mut().sealing.rights_fetch_ms,
             ) = (None, None);
             r.e.sealing_tick();
-            let after = r.e.outbox.sealing.fetch_at.unwrap() - r.e.now_ms();
+            let after = r.e.outbox().sealing.fetch_at.unwrap() - r.e.now_ms();
             a_minute[usize::try_from(after / 60_000).unwrap()] += 1;
         }
         let even = |n: &i32| (850..1150).contains(n);
@@ -1237,7 +1237,7 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour - 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(false));
-        assert!(r.e.outbox.sealing.fetching.is_none(), "it asks later");
+        assert!(r.e.outbox().sealing.fetching.is_none(), "it asks later");
 
         // The next hour starts anew.
         at(&mut r, hour + 1, 0);
@@ -1279,8 +1279,8 @@ mod tests {
         assert_eq!(r.e.sealed_plan(r.channel), None);
         answer(&mut r, key, hour, rights);
         at(&mut r, hour + 1, 0);
-        r.e.outbox.sealing.hourly = Some(hour + 1);
-        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms() + 100_000);
+        r.e.outbox_mut().sealing.hourly = Some(hour + 1);
+        r.e.outbox_mut().sealing.fetch_at = Some(r.e.now_ms() + 100_000);
         (r, hour + 1)
     }
 
@@ -1292,7 +1292,7 @@ mod tests {
         r.e.tick((hour * tokens::PERIOD_SECONDS + 99) * 1000);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
         r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
-        assert!(r.e.outbox.sealing.fetching.is_some());
+        assert!(r.e.outbox().sealing.fetching.is_some());
         // The server doesn't answer this one.
         for seconds in [100, 298] {
             at(&mut r, hour, seconds);
@@ -1322,8 +1322,8 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), None);
         // Those of the new hour are due before they come.
         at(&mut r, hour + 1, 2);
-        r.e.outbox.sealing.hourly = Some(hour + 1);
-        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms());
+        r.e.outbox_mut().sealing.hourly = Some(hour + 1);
+        r.e.outbox_mut().sealing.fetch_at = Some(r.e.now_ms());
         answer(&mut r, &key, hour, rights);
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour + 1, rights);
@@ -1338,7 +1338,7 @@ mod tests {
         let now = r.e.now();
         r.e.hear_server_clock(now + 200, now);
         assert_eq!(r.e.sealed_plan(r.channel), Some(false));
-        assert!(r.e.outbox.sealing.fetching.is_none());
+        assert!(r.e.outbox().sealing.fetching.is_none());
         assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms() + 100_000));
         // A clock that is behind: at the server's hour.
         r.e.hear_server_clock(now - 3550, now);
@@ -1395,7 +1395,7 @@ mod tests {
         let random = r.log().head_sequence;
         let (ch, rights) = (r.channel, r.log().rights);
         // Nothing else is due.
-        r.e.outbox.sealing.hourly = Some(hour);
+        r.e.outbox_mut().sealing.hourly = Some(hour);
         assert_eq!(r.e.sealed_plan(ch), None);
         r.e.tick(r.e.now_ms());
         let asked = r.e.now_ms();
@@ -1424,24 +1424,24 @@ mod tests {
         assert_eq!(r.e.sealed_plan(random), Some(false), "an hour on");
         r.e.tick(r.e.now_ms());
         r.e.tick(r.e.now_ms() + WINDOW_MS);
-        assert!(r.e.outbox.sealing.fetching.is_some());
+        assert!(r.e.outbox().sealing.fetching.is_some());
         assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
 
         // Once tokens come it sends sealed, and waits for them again.
         answer(&mut r, &key, hour + 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
-        r.e.outbox.sealing.wallet.clear();
+        r.e.outbox_mut().sealing.wallet.clear();
         assert_eq!(r.e.sealed_plan(random), None);
 
         // What one connection left out says nothing of the next.
-        r.e.outbox.sealing.withheld = true;
-        r.e.outbox.sealing_disconnected();
+        r.e.outbox_mut().sealing.withheld = true;
+        r.e.outbox_mut().sealing_disconnected();
         assert_eq!(r.e.sealed_plan(random), None);
     }
 
     /// The batches of the fetch under way: channel, class and count.
     fn fetched(r: &Read) -> Vec<(Id, Class, usize)> {
-        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
         let batch =
             |(channel, class, b): &(Id, Class, Blinded)| (*channel, *class, b.blinded.len());
         asked.iter().map(batch).collect()
@@ -1449,7 +1449,7 @@ mod tests {
 
     /// Answers the fetch under way with no token in any batch.
     fn answer_with_none(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
-        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|_| pb::IssuedTokens::default()).collect();
         r.e.tokens_came(pb::SendTokens {
             key: key.public().to_vec(),
@@ -1467,16 +1467,16 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour, rights);
         assert!(
-            r.e.outbox.pay(ch, Class::Send, TOP_UP).is_some(),
+            r.e.outbox_mut().pay(ch, Class::Send, TOP_UP).is_some(),
             "all it holds"
         );
-        assert!(r.e.outbox.pay(ch, Class::Send, 1).is_none());
+        assert!(r.e.outbox_mut().pay(ch, Class::Send, 1).is_none());
 
         assert_eq!(r.e.sealed_plan(ch), None);
         assert_eq!(fetched(&r), [(ch, Class::Send, TOP_UP)]);
         answer_with_none(&mut r, &key, hour, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(false));
-        assert!(r.e.outbox.sealing.fetching.is_none(), "not asked again");
+        assert!(r.e.outbox().sealing.fetching.is_none(), "not asked again");
     }
 
     /// The files announced since the last call, and whether each goes sealed.
@@ -1498,8 +1498,8 @@ mod tests {
     /// done with.
     fn file_waiting(seconds: u64) -> (Read, u64) {
         let (mut r, hour) = sender(seconds);
-        r.e.outbox.sealing.hourly = Some(hour);
-        r.e.outbox.upload(Upload {
+        r.e.outbox_mut().sealing.hourly = Some(hour);
+        r.e.outbox_mut().upload(Upload {
             handle: 1,
             channel: r.channel,
             size: 10,
@@ -1567,7 +1567,7 @@ mod tests {
         refuse_upload(&mut r, ErrorCode::NotFound);
         assert_eq!(refused_uploads(&r), 1);
         assert_eq!(announced(&mut r), [] as [bool; 0]);
-        assert!(!r.e.outbox.sealing.wallet.is_empty());
+        assert!(!r.e.outbox().sealing.wallet.is_empty());
     }
 
     /// A file announced sealed: the request id it was posted under.
@@ -1657,19 +1657,21 @@ mod tests {
         // An edit whose words are gone says nothing any more.
         let mut text = Queued::text("gone");
         text.content.kind = None;
-        r.e.outbox.queue_mut(ch).push_back(Outgoing::Text(text));
+        r.e.outbox_mut()
+            .queue_mut(ch)
+            .push_back(Outgoing::Text(text));
         r.e.slots_mut().entry(ch).or_default().busy = true;
         let id = in_flight(&mut r, ch, false);
         r.e.take();
         r.e.clear_queued_requests();
         r.e.sealed_unposted(id, r.e.now_ms());
-        assert!(r.e.outbox.sealing.tries.is_empty(), "not tried again");
+        assert!(r.e.outbox().sealing.tries.is_empty(), "not tried again");
         assert_eq!(asked_of_slots(&mut r), (0, 1), "its slot is synced");
 
         // One already emptied goes again.
         let id = in_flight(&mut r, ch, true);
         r.e.sealed_unposted(id, r.e.now_ms());
-        assert_eq!(r.e.outbox.sealing.tries.get(&vec![7; 16]), Some(&1));
+        assert_eq!(r.e.outbox().sealing.tries.get(&vec![7; 16]), Some(&1));
         assert_eq!(asked_of_slots(&mut r), (0, 1), "nothing more is asked");
     }
 
@@ -1684,7 +1686,7 @@ mod tests {
         let id = in_flight(&mut r, ch, false);
         r.e.clear_queued_requests();
         r.e.sealed_not_served(id, r.e.now_ms());
-        assert!(r.e.outbox.sealing.wallet.is_empty());
+        assert!(r.e.outbox().sealing.wallet.is_empty());
         assert_eq!(r.e.sealed_plan(ch), Some(false));
         assert!(!r.e.inflight_requests().contains_key(&id));
         assert_eq!(asked_of_slots(&mut r), (0, 1), "its slot is synced");
@@ -1750,8 +1752,8 @@ mod tests {
                 r.e.tokens_refused(ErrorCode::Unavailable);
             }),
             ("never", |r, _, _, _| {
-                r.e.outbox.sealing.overdue = true;
-                r.e.tokens_unanswered(r.e.outbox.sealing.asked_ms);
+                r.e.outbox_mut().sealing.overdue = true;
+                r.e.tokens_unanswered(r.e.outbox().sealing.asked_ms);
             }),
         ];
         let key = TokenKey::generate();
@@ -1766,9 +1768,9 @@ mod tests {
 
         // No fetch was under way, or one that isn't overdue: nothing goes on.
         let (mut r, hour, _, _) = slots_waiting();
-        r.e.tokens_unanswered(r.e.outbox.sealing.asked_ms);
+        r.e.tokens_unanswered(r.e.outbox().sealing.asked_ms);
         assert_eq!(synced(&r), [] as [Id; 0]);
-        r.e.outbox.sealing.fetching = None;
+        r.e.outbox_mut().sealing.fetching = None;
         let rights = r.log().rights;
         r.e.tokens_came(pb::SendTokens {
             key: key.public().to_vec(),
@@ -1815,21 +1817,21 @@ mod tests {
     #[test]
     fn a_token_fetch_is_due_only_while_one_can_be_made() {
         let mut e = engine();
-        e.outbox.sealing.on = true;
+        e.outbox_mut().sealing.on = true;
         e.set_signed_in(true);
         e.set_member(true);
         e.set_time(T0);
-        e.outbox.sealing.fetch_at = Some(T0);
+        e.outbox_mut().sealing.fetch_at = Some(T0);
         assert_eq!(e.sealing_wakeup(), Some(T0));
 
         // The rest follows the answer awaited.
-        e.outbox.sealing.fetching = Some(Vec::new());
-        e.outbox.sealing.asked_ms = T0;
+        e.outbox_mut().sealing.fetching = Some(Vec::new());
+        e.outbox_mut().sealing.asked_ms = T0;
         let next = e.sealing_wakeup();
         assert!(next.is_some_and(|at| at > T0), "{next:?}");
 
         // A conversation's device fetches none.
-        e.outbox.sealing.fetching = None;
+        e.outbox_mut().sealing.fetching = None;
         e.set_space(5);
         assert_eq!(e.sealing_wakeup(), None);
     }

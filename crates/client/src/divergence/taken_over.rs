@@ -5250,12 +5250,16 @@ mod tests {
     }
 
     fn waiting(r: &Read) -> Vec<String> {
-        let texts = r.e.outbox.queue(r.channel).iter().filter_map(|o| match o {
-            Outgoing::Text(t) if !t.deletes.is_empty() => Some("a deletion".to_owned()),
-            Outgoing::Text(t) if !t.said().is_empty() => Some(t.said().to_owned()),
-            Outgoing::Text(_) => Some("a reaction".to_owned()),
-            _ => None,
-        });
+        let texts =
+            r.e.outbox()
+                .queue(r.channel)
+                .iter()
+                .filter_map(|o| match o {
+                    Outgoing::Text(t) if !t.deletes.is_empty() => Some("a deletion".to_owned()),
+                    Outgoing::Text(t) if !t.said().is_empty() => Some(t.said().to_owned()),
+                    Outgoing::Text(_) => Some("a reaction".to_owned()),
+                    _ => None,
+                });
         texts.collect()
     }
 
@@ -5428,7 +5432,7 @@ mod tests {
         let says = |r: &mut Read, id: u64| {
             r.e.slots_mut().entry(r.channel).or_default().busy = true;
             let text = Queued::text("hello");
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(r.channel)
                 .push_back(Outgoing::Text(text));
             let head = r.log().head_sequence;
@@ -5569,7 +5573,7 @@ mod tests {
         assert!(!r.e.divergence.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
         assert!(
             r.e.messages.channels[&channel].seen.contains(&9)
-                && r.e.outbox.queue(channel).is_empty()
+                && r.e.outbox().queue(channel).is_empty()
         );
         let t = &r.e.sent()[0];
         assert_eq!((t.id, t.hub.as_str(), t.space), (9, "b.example", 7));
@@ -8115,7 +8119,7 @@ mod tests {
             content: "build failed".into(),
             received_at: 0,
         }]);
-        assert_eq!(e.outbox.queue(channel).len(), 1);
+        assert_eq!(e.outbox().queue(channel).len(), 1);
     }
 
     /// Each of many things lost is told of, and stays until it is read.
@@ -8151,7 +8155,7 @@ mod tests {
         for to in [HOME, B] {
             fails_over(&mut r, to);
             Hub::default().read(&mut r);
-            let Some(Outgoing::Text(t)) = r.e.outbox.queue(r.channel).front() else {
+            let Some(Outgoing::Text(t)) = r.e.outbox().queue(r.channel).front() else {
                 panic!("it goes again");
             };
             let Some(pb::content::Kind::Text(text)) = &t.content.kind else {
@@ -8171,7 +8175,7 @@ mod tests {
                 _ => None,
             });
             assert_eq!(shown, Some(first));
-            r.e.outbox.queue_mut(r.channel).clear();
+            r.e.outbox_mut().queue_mut(r.channel).clear();
             note(&mut r, 160, again, now);
         }
     }
@@ -8406,7 +8410,7 @@ mod tests {
             let mut hub = Hub::default();
             hub.takes_as(&mut r, 95, text("waits"), now, id);
             hub.read(&mut r);
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Text(queued));
             if with_server {
@@ -8446,7 +8450,7 @@ mod tests {
         Hub::default().read(&mut r);
         assert_eq!(waiting(&r), ["last words"]);
         restarts(&mut r);
-        let send_id = match r.e.outbox.queue(channel).front() {
+        let send_id = match r.e.outbox().queue(channel).front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8462,7 +8466,7 @@ mod tests {
                 }
                 r.send_queued(r.log().head_sequence).unwrap();
                 r.accept(400, now + if told { 60 } else { 5 });
-                assert!(r.e.outbox.queue(channel).is_empty());
+                assert!(r.e.outbox().queue(channel).is_empty());
                 let mut hub = Hub::default();
                 hub.takes_as(&mut r, 400, text(words), now - 5, send_id);
                 if closes {
@@ -8503,7 +8507,7 @@ mod tests {
         note(&mut r, 101, edited, now - 4);
         fails_over(&mut r, B);
         Hub::default().read(&mut r);
-        let send_id = match r.e.outbox.queue(r.channel).front() {
+        let send_id = match r.e.outbox().queue(r.channel).front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8538,7 +8542,7 @@ mod tests {
                 let mut mine = Queued::placed(change_of(kind, 90, of, 1), None);
                 (mine.tried, mine.queued_at) = (true, now - 50);
                 let change = mine.send_id;
-                r.e.outbox
+                r.e.outbox_mut()
                     .queue_mut(channel)
                     .push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
@@ -8760,7 +8764,7 @@ mod tests {
         let of = message_ref(&r.e.identity(), &send_id);
         let mut mine = Queued::placed(change_of(0, 90, of, 1), None);
         mine.queued_at = now - 50;
-        r.e.outbox
+        r.e.outbox_mut()
             .queue_mut(channel)
             .push_back(Outgoing::Text(mine));
         let hub_name = r.e.hub_name().to_owned();
@@ -8927,7 +8931,7 @@ mod tests {
             }
             let mut mine = Queued::text("unanswered");
             (mine.tried, mine.tried_at) = (true, r.log().head_sequence);
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Text(mine));
             let old = r.e.hub_name().to_owned();
@@ -8937,7 +8941,7 @@ mod tests {
                 r.write(&by, deletes(85, channel), None);
             }
             assert!(r.log().head_sequence <= base.head_sequence + 4);
-            let Some(Outgoing::Text(mine)) = r.e.outbox.queue(channel).front() else {
+            let Some(Outgoing::Text(mine)) = r.e.outbox().queue(channel).front() else {
                 panic!("it waits");
             };
             assert_eq!(r.e.deleted_unanswered(channel, mine), deleted);
@@ -8982,7 +8986,7 @@ mod tests {
             if deleted == Some("before") {
                 r.write(&by, deletes(70, channel), None);
             }
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Text(Queued::text("unanswered")));
             r.send_queued(r.log().head_sequence).unwrap();
@@ -8999,7 +9003,7 @@ mod tests {
             r.e.take();
             let sent = r.send_queued(r.log().head_sequence);
             assert_eq!(sent.is_some(), goes, "{deleted:?} {moves}");
-            assert_eq!(r.e.outbox.queue(channel).is_empty(), !goes);
+            assert_eq!(r.e.outbox().queue(channel).is_empty(), !goes);
         }
     }
 
@@ -9021,7 +9025,7 @@ mod tests {
         r.e.take();
         fails_over(&mut r, HOME);
         assert_eq!(shown(&hub.read(&mut r)), ["root"]);
-        let queued = r.e.outbox.queue(channel).iter();
+        let queued = r.e.outbox().queue(channel).iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9045,7 +9049,7 @@ mod tests {
         let mut hub = Hub::default();
         hub.takes_as(&mut r, 2_000, text("deleted"), now - HOUR, id);
         assert!(shown(&hub.read(&mut r)).is_empty());
-        let queued = r.e.outbox.queue(channel).iter();
+        let queued = r.e.outbox().queue(channel).iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9089,7 +9093,7 @@ mod tests {
                 ..Default::default()
             });
             let waits = |r: &Read| {
-                let all = r.e.outbox.queue(channel).iter();
+                let all = r.e.outbox().queue(channel).iter();
                 all.filter(|o| matches!(o, Outgoing::Text(t) if !t.deletes.is_empty()))
                     .count()
             };
@@ -9109,7 +9113,7 @@ mod tests {
                 // It asks the log first whether that says why.
                 for _ in 0..2 {
                     r.e.set_fetching_entries(false);
-                    let queued = r.e.outbox.queue(channel).front();
+                    let queued = r.e.outbox().queue(channel).front();
                     let Some(Outgoing::Text(t)) = queued else {
                         panic!("no deletion waits")
                     };
@@ -9174,7 +9178,7 @@ mod tests {
         fails_over(&mut r, HOME);
         for start in 0..4 {
             assert!(shown(&hub.read(&mut r)).is_empty());
-            let queued = r.e.outbox.queue(channel).iter();
+            let queued = r.e.outbox().queue(channel).iter();
             let deletes = queued.filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.deletes.clone()),
                 _ => None,
@@ -9713,12 +9717,12 @@ mod tests {
                 t.reply_to = 95u64.to_be_bytes().to_vec();
                 t.reply_ref = vec![5; 16];
             }
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Text(reply));
             let pins = pb::content::Kind::Pins(pb::PinList::default());
             let pins = pb::Content { kind: Some(pins) };
-            r.e.outbox
+            r.e.outbox_mut()
                 .queue_mut(channel)
                 .push_back(Outgoing::Pins(pins));
             fails_over(&mut r, HOME);
@@ -9726,8 +9730,8 @@ mod tests {
             hub.takes(&mut r, 90, text("there"), now - HOUR);
             let events = hub.read(&mut r);
             assert_eq!(told(&events), [QUOTE_LOST]);
-            assert_eq!(r.e.outbox.queue(channel).len(), 1);
-            let Some(Outgoing::Text(t)) = r.e.outbox.queue(channel).front() else {
+            assert_eq!(r.e.outbox().queue(channel).len(), 1);
+            let Some(Outgoing::Text(t)) = r.e.outbox().queue(channel).front() else {
                 panic!("it waits");
             };
             assert!(rich::shown(&t.content).unwrap().reply_to.is_none());
@@ -9809,7 +9813,7 @@ mod tests {
             let (channel, now) = (r.channel, r.e.now());
             for content in [edit(95, [5; 16], "edited"), reaction(95, [5; 16])] {
                 let queued = Queued::placed(content, None);
-                r.e.outbox
+                r.e.outbox_mut()
                     .queue_mut(channel)
                     .push_back(Outgoing::Text(queued));
             }
@@ -9909,12 +9913,12 @@ mod tests {
         let mut r = with_copies();
         let (channel, now) = (r.channel, r.e.now());
         sent(&mut r, 95, "lost", now - 60);
-        r.e.outbox
+        r.e.outbox_mut()
             .queue_mut(channel)
             .push_back(Outgoing::Text(Queued::text("queued")));
         fails_over(&mut r, HOME);
         let nothing = pb::Content::default();
-        r.e.outbox
+        r.e.outbox_mut()
             .queue_mut(channel)
             .push_back(Outgoing::Control(nothing));
         r.e.set_signed_in(true);
@@ -10023,7 +10027,7 @@ mod tests {
                 assert_eq!(Vec::from_iter(open), expected, "{way}");
                 // The text sent there isn't dropped without a word.
                 let back = given_back(&events).contains(&"of old".to_owned());
-                let waits = r.e.outbox.queue(plans).len() == 1;
+                let waits = r.e.outbox().queue(plans).len() == 1;
                 assert!(back || waits, "{way}");
             }
         }
@@ -10264,7 +10268,7 @@ mod tests {
                 let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
                 r.answer(asks, Reply::WebhookPosts(posts));
                 id += 20;
-                passed_on += std::mem::take(r.e.outbox.queue_mut(channel)).len();
+                passed_on += std::mem::take(r.e.outbox_mut().queue_mut(channel)).len();
                 r.e.news();
                 r.e.relayed_one();
             }
@@ -10434,7 +10438,7 @@ mod tests {
                     hub.live(&mut r, 90);
                 }
                 if own.is_none() {
-                    r.e.outbox
+                    r.e.outbox_mut()
                         .queue_mut(channel)
                         .push_back(Outgoing::Text(mine));
                 }
@@ -10461,7 +10465,7 @@ mod tests {
                 hub.takes_as(&mut r, 80, text("first"), now - 100, send_id);
                 let of = message_ref(&r.e.identity(), &send_id);
                 let mine = Queued::placed(change_of(kind, 80, of, 1), None);
-                r.e.outbox
+                r.e.outbox_mut()
                     .queue_mut(channel)
                     .push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
@@ -11171,7 +11175,7 @@ mod tests {
             }
             // Taken without an answer, never taken, or not sent yet, as behind
             // one of those.
-            let behind = mine && !self.r.e.outbox.queue(channel).is_empty();
+            let behind = mine && !self.r.e.outbox().queue(channel).is_empty();
             let waits = match self.any(8) {
                 _ if behind => 2,
                 waits if mine => waits,
@@ -11214,7 +11218,7 @@ mod tests {
                 self.story.push(line);
                 self.r
                     .e
-                    .outbox
+                    .outbox_mut()
                     .queue_mut(channel)
                     .push_back(Outgoing::Text(queued));
                 return;
@@ -11299,7 +11303,7 @@ mod tests {
                     return;
                 }
             }
-            let waits = self.r.e.outbox.queue(channel).iter();
+            let waits = self.r.e.outbox().queue(channel).iter();
             let waits = waits
                 .filter(|o| matches!(o, Outgoing::Text(t) if t.send_id == of))
                 .count();
@@ -11677,7 +11681,7 @@ mod tests {
                 if self.r.e.divergence.unsettled.holds(channel) {
                     continue;
                 }
-                let texts = std::mem::take(self.r.e.outbox.queue_mut(channel)).into_iter();
+                let texts = std::mem::take(self.r.e.outbox_mut().queue_mut(channel)).into_iter();
                 let texts: Vec<Queued> = texts
                     .filter_map(|o| match o {
                         Outgoing::Text(t) => Some(t),

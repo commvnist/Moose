@@ -301,11 +301,11 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     let key = r.step("plans");
     assert_eq!(r.e.names_key(), Some(key));
     let nothing = || Outgoing::Control(pb::Content::default());
-    r.e.outbox
+    r.e.outbox_mut()
         .queue_mut(r.channel)
         .extend([nothing(), nothing()]);
     assert_eq!(r.sent_at(with_bob), (Some(r.first), None));
-    r.e.outbox.queue_mut(r.channel).pop_front();
+    r.e.outbox_mut().queue_mut(r.channel).pop_front();
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
 }
 
@@ -327,7 +327,7 @@ fn a_message_carries_the_newest_names_key_its_sender_holds() {
     names::seal_change(&mut nickname, &theirs, true);
     r.write(&bob, nickname, Some(step));
     assert_eq!(r.e.names_key(), None);
-    r.e.outbox
+    r.e.outbox_mut()
         .queue_mut(r.channel)
         .push_back(Outgoing::Control(pb::Content::default()));
     let head = r.log().head_sequence;
@@ -430,7 +430,7 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     r.e.set_signed_in(false);
     r.e.send_text(r.channel, "hello", now);
     restart(&mut r);
-    assert!(!r.e.outbox.queue(r.channel).is_empty());
+    assert!(!r.e.outbox().queue(r.channel).is_empty());
     assert_eq!(r.e.channels()[&r.channel].empty, noted);
 }
 
@@ -598,7 +598,7 @@ fn those_who_heard_a_key_wait_a_turn_more_once_a_group_can_take_it() {
     r.channel = chat;
     r.e.telling_tick();
     let telling = |r: &Read| {
-        r.e.outbox
+        r.e.outbox()
             .queue(chat)
             .iter()
             .any(|o| matches!(o, Outgoing::NamesKey))
@@ -1078,7 +1078,7 @@ fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
         r.requests();
     };
     let telling = |r: &Read| {
-        let outbox = &r.e.outbox.queue(r.channel);
+        let outbox = &r.e.outbox().queue(r.channel);
         outbox
             .iter()
             .filter(|o| matches!(o, Outgoing::NamesKey))
@@ -1089,7 +1089,7 @@ fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
     }
     let first = r.log().names_ids[1];
     assert_ne!(r.log().names_key_newest, Some(first));
-    assert!(r.e.outbox.queue(r.channel).is_empty());
+    assert!(r.e.outbox().queue(r.channel).is_empty());
     // Connecting again and again adds none.
     for _ in 0..3 {
         r.e.plan_telling(0);
@@ -1569,7 +1569,7 @@ fn profile_of(who: &SigningKey, version: u64, member: &PublicKey) -> Vec<u8> {
 /// profile `changes` while it is on its way.
 fn says(r: &mut Read, id: u64, text: Queued, changes: Option<Vec<u8>>) -> Option<PublicKey> {
     r.e.slots_mut().entry(r.channel).or_default().busy = true;
-    r.e.outbox
+    r.e.outbox_mut()
         .queue_mut(r.channel)
         .push_back(Outgoing::Text(text));
     let head = r.log().head_sequence;
@@ -1644,7 +1644,7 @@ fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
         r.e.slots_mut().entry(r.channel).or_default().busy = true;
         let text = Queued::text(&"a".repeat(letters));
         let reckoned = r.e.sealed_bytes(&text.content);
-        r.e.outbox
+        r.e.outbox_mut()
             .queue_mut(r.channel)
             .push_back(Outgoing::Text(text));
         let (sent, _) = r.send_queued(head).expect("a message");

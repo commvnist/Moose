@@ -7,9 +7,10 @@
 //! what the server holds it back for; and verification pacing says when the
 //! wait level lets this member write.
 //!
-//! The token wallet and what is in flight, the renewal it asked for, and the
-//! slow-mode records are private here. The engine reaches them through its
-//! own methods. The outbox logic reads what is lent it ([`Around`]), asks and
+//! The queues of what waits to be sent ([`queues`]), with what the app is to
+//! keep of them, the token wallet and what is in flight, the renewal it asked
+//! for, and the slow-mode records are private here. The engine reaches them
+//! through the outbox's methods. The outbox logic reads what is lent it ([`Around`]), asks and
 //! tells through [`crate::out::Out`], and leaves what other modules are to do
 //! to the engine (`engine/outbox.rs`).
 
@@ -61,12 +62,12 @@ impl<'a> Around<'a> {
 pub(crate) struct Outbox {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first, by channel.
-    pub(crate) queues: BTreeMap<Id, VecDeque<Outgoing>>,
+    queues: BTreeMap<Id, VecDeque<Outgoing>>,
     /// The texts queued, and those done with, since
     /// [`crate::Engine::take_queued`].
-    pub(crate) queued: Vec<pb::QueuedSince>,
+    queued: Vec<pb::QueuedSince>,
     /// The handle of the newest file asked to be uploaded.
-    pub(crate) uploads: u64,
+    uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
     /// The entry this app is to write that ends tokens ([`renewing`]).

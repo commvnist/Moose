@@ -169,7 +169,7 @@ fn a_lost_key_is_asked_for_once_it_is_time() {
     let _ = taken(&mut r);
 
     let asks = |r: &Read| {
-        let queued = r.e.outbox.queue(r.channel).iter().filter(|o| {
+        let queued = r.e.outbox().queue(r.channel).iter().filter(|o| {
             let Outgoing::Control(content) = o else {
                 return false;
             };

@@ -81,7 +81,7 @@ fn group(r: &mut Read, channel: Id) {
 }
 
 fn queued(r: &Read, channel: Id) -> bool {
-    let queue = r.e.outbox.queue(channel);
+    let queue = r.e.outbox().queue(channel);
     queue.iter().any(|o| matches!(o, Outgoing::NamesKey))
 }
 
