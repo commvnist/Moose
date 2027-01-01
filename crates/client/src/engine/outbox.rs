@@ -351,7 +351,7 @@ impl Engine {
                 let sealed = !paid.is_empty();
                 let s = self.groups.slots.entry(slot).or_default();
                 (s.busy, s.left, s.moving) = (false, 0, 0);
-                if self.answered_before(channel, &send_id) {
+                if self.outbox.answered_before(channel, &send_id) {
                     self.sync_slot(slot);
                     return Ok(());
                 }
@@ -388,7 +388,16 @@ impl Engine {
                         self.outbox.secret_done(&file.blob);
                     }
                     if !a.deleted.contains(&a.id) {
-                        self.name_in_deletion(channel, text, a.id, sealed, !repeat);
+                        let me = self.keys.identity.public();
+                        self.outbox.name_in_deletion(
+                            &mut self.out,
+                            &me,
+                            channel,
+                            text,
+                            a.id,
+                            sealed,
+                            !repeat,
+                        );
                     }
                 }
                 let ch = self.messages.channels.entry(channel).or_default();
@@ -539,11 +548,11 @@ impl Engine {
                 send_id,
                 ..
             } => {
-                if self.answered_before(channel, &send_id) {
+                if self.outbox.answered_before(channel, &send_id) {
                     self.idle(slot);
                     return Ok(());
                 }
-                if let Some(content) = self.take_telling(channel) {
+                if let Some(content) = self.outbox.take_telling(channel) {
                     // Made anew for each try.
                     let moving = matches!(code, ErrorCode::SpaceMoving | ErrorCode::SpaceMoved);
                     let behind = matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind);

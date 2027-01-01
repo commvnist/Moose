@@ -2692,7 +2692,7 @@ fn an_edit_with_the_server_as_its_message_goes_says_nothing_should_it_go_again()
         ..Default::default()
     };
     e.receive(&busy.encode_to_vec(), T0).unwrap();
-    assert!(!e.with_server(1));
+    assert!(!e.outbox.with_server(&e.out, 1));
 }
 
 #[test]

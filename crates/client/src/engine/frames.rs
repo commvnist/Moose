@@ -65,10 +65,7 @@ impl Engine {
             channel.deletions_caught_up = false;
             channel.asking_deletions = false;
         }
-        for queue in self.outbox.queues.values_mut() {
-            // A pin change goes as made: the whole list, sent again.
-            queue.retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
-        }
+        self.outbox.queues_disconnected();
         for channel in self.groups.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
             // view; history is asked for again on the next one, which

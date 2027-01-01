@@ -30,14 +30,7 @@ impl Engine {
                     return None;
                 }
                 let (epoch_keys, more_keys) = saved_keys(kept);
-                let queued = (self.outbox.in_channel(channel))
-                    .filter_map(|o| match o {
-                        Outgoing::Text(text) => Some(text.saved()),
-                        // A pin change still queued isn't kept across a
-                        // restart: the moderator makes it again.
-                        Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
-                    })
-                    .collect();
+                let queued = self.outbox.saved_texts(channel);
                 Some(pb::ChannelGroup {
                     channel,
                     epoch_keys,
@@ -310,7 +303,7 @@ impl Engine {
         // from what the replay above did to it; the others keep that.
         for g in &state.groups {
             engine.messages.channels.remove(&g.channel);
-            engine.outbox.queues.remove(&g.channel);
+            engine.outbox.remove_channel(g.channel);
         }
         engine.messages.restore_saved(&state);
         for g in &state.groups {
@@ -321,15 +314,7 @@ impl Engine {
             engine.groups.channels.entry(channel).or_default();
         }
         engine.out.drop_events();
-        let mut outbox = outbox;
-        for (channel, queue) in std::mem::take(&mut engine.outbox.queues) {
-            outbox.queues.entry(channel).or_insert(queue);
-        }
-        // What the replay above left for the app to keep goes on, and the
-        // handles count on.
-        outbox.queued.append(&mut engine.outbox.queued);
-        outbox.uploads = engine.outbox.uploads;
-        engine.outbox = outbox;
+        engine.outbox.give_way_to(outbox);
         engine.restore_unsettled(unsettled);
         Ok(engine)
     }

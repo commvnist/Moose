@@ -27,7 +27,7 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::{Outgoing, Queued};
 
-mod queues;
+pub(crate) mod queues;
 pub(crate) mod renewing;
 pub(crate) mod sealed;
 
@@ -97,6 +97,18 @@ impl Outbox {
     /// sending goes on.
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
         self.sealing = std::mem::take(&mut before.sealing);
+    }
+
+    /// Gives way to `saved`, restored from the state. Of a channel `saved` has
+    /// no queue for, what waits here goes on, as does what the app is yet to
+    /// keep; the handles count on.
+    pub(crate) fn give_way_to(&mut self, mut saved: Self) {
+        for (channel, queue) in std::mem::take(&mut self.queues) {
+            saved.queues.entry(channel).or_insert(queue);
+        }
+        saved.queued.append(&mut self.queued);
+        saved.uploads = self.uploads;
+        *self = saved;
     }
 
     /// What slow mode may still count at `now`, by the server's clock.

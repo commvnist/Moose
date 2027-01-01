@@ -569,7 +569,20 @@ impl Outbox {
         true
     }
 
-    /// Queues a file to announce.
+    /// Queues a file of `size` sealed bytes to announce, and answers its
+    /// handle.
+    pub(crate) fn new_upload(&mut self, channel: Id, size: u64, read_hash: Vec<u8>) -> u64 {
+        self.uploads += 1;
+        self.upload(Upload {
+            handle: self.uploads,
+            channel,
+            size,
+            read_hash,
+            refusals: 0,
+        });
+        self.uploads
+    }
+
     pub(crate) fn upload(&mut self, upload: Upload) {
         self.sealing.uploads.push_back(upload);
     }

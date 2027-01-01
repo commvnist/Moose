@@ -697,15 +697,7 @@ impl Engine {
     /// Whether something waits because the log doesn't list this device: the
     /// person is told, once, after [`UNLISTED_MS`].
     pub(crate) fn look_unlisted(&mut self) {
-        let waits = |o: &Outgoing| match o {
-            Outgoing::Text(t) => Some(t.queued_at.saturating_mul(1_000)),
-            _ => None,
-        };
-        let waiting = |(id, queue): (&Id, &VecDeque<Outgoing>)| {
-            let first = queue.iter().filter_map(waits).min()?;
-            self.reads_texts(*id).then_some(first)
-        };
-        let first = self.outbox.queues.iter().filter_map(waiting).min();
+        let first = self.outbox.oldest_text_at(|id| self.reads_texts(id));
         match first.filter(|_| self.member() && !self.log_lists_this_device()) {
             None => self.session.forget_unlisted(),
             // Its own document may be on its way.
@@ -727,19 +719,13 @@ impl Engine {
         if self.fetching_entries() {
             return;
         }
-        let waits = |(id, queue): (&Id, &VecDeque<Outgoing>)| (!queue.is_empty()).then_some(*id);
-        let waiting: Vec<Id> = self.outbox.queues.iter().filter_map(waits).collect();
+        let waiting: Vec<Id> = self.outbox.waiting_channels().collect();
         for channel in waiting {
             if self.reads_texts(channel) {
                 continue;
             }
-            let from = usize::from(self.with_server(channel));
-            let queue = self.outbox.queues.get_mut(&channel).expect("listed");
-            let from = from.min(queue.len());
-            for item in queue.split_off(from) {
-                if let Outgoing::Text(text) = item {
-                    self.give_up_text(channel, &text, UNREADABLE);
-                }
+            for text in self.outbox.take_unsent(&self.out, channel) {
+                self.give_up_text(channel, &text, UNREADABLE);
             }
         }
         self.look_unlisted();
@@ -753,16 +739,7 @@ impl Engine {
         self.clear_changes();
         self.clear_unanswered();
         self.all_outside_ended();
-        let mut written = Vec::new();
-        for (&id, queue) in &mut self.outbox.queues {
-            for item in queue.drain(..) {
-                if let Outgoing::Text(text) = item
-                    && text.relay.is_none()
-                {
-                    written.push((id, text));
-                }
-            }
-        }
+        let written = self.outbox.take_all_written();
         for (id, text) in written {
             self.unsent(id, &text, REMOVED);
         }
