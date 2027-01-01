@@ -11,6 +11,7 @@ mod frames;
 mod history;
 mod joining;
 mod log;
+mod messages;
 mod names;
 mod outbox;
 mod presence;
@@ -51,7 +52,7 @@ pub struct Engine {
     /// Which group each channel is in.
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.
-    pub(crate) messages: messages::Messages,
+    pub(crate) messages: crate::messages::Messages,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
     pub(crate) unclaimable: BTreeMap<PublicKey, Unclaimable>,

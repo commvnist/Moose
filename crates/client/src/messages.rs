@@ -13,15 +13,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
 use moose_proto::v1 as pb;
 
+use crate::layout::Seen;
+use crate::session::Session;
 use crate::{Engine, Id, Queued, SentText};
 use channel::ChannelMessages;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
-use host::{MessagesHost, MessagesView};
-use moderation::{Filing, Moderation};
+use host::MessagesHost;
+use moderation::Moderation;
 
 pub(crate) mod channel;
 mod host;
@@ -33,6 +34,12 @@ pub mod rich;
 #[cfg(test)]
 mod tests;
 pub mod timer;
+
+/// What messages may see of the engine.
+pub(crate) struct Around<'a> {
+    pub(crate) session: &'a Session,
+    pub(crate) seen: Seen<'a>,
+}
 
 /// The messages work that spans several of the engine's states: what this
 /// device sent and what came back of it, each channel's message state, and
@@ -65,7 +72,7 @@ pub(crate) struct Messages {
     /// `SENT_KEPT`: sent again if a split drops them.
     pub(crate) sent: VecDeque<SentText>,
     /// What this connection asked of reports.
-    pub(crate) moderation: Moderation,
+    moderation: Moderation,
 }
 
 impl Messages {
@@ -146,119 +153,6 @@ impl Messages {
 }
 
 impl Engine {
-    // Moderation callbacks can enqueue requests and events. MessagesHost swaps
-    // no state back and never enters Moderation, so a callback cannot re-enter
-    // it; still never call this while Moderation is already borrowed.
-    fn with_moderation<T>(
-        &mut self,
-        f: impl FnOnce(&mut Moderation, &mut MessagesHost<'_>) -> T,
-    ) -> T {
-        let mut moderation = std::mem::take(&mut self.messages.moderation);
-        let result = f(&mut moderation, &mut MessagesHost::new(self));
-        self.messages.moderation = moderation;
-        result
-    }
-
-    /// Why `text` may not be sent in `channel` under the automod rules
-    /// now, if it may not. Checked again before a queued text is sealed,
-    /// since a rule may have come meanwhile; slow mode is not, because a
-    /// text resent after a lost answer may already be stored, and the
-    /// server takes that one again by its send id before judging slow mode.
-    pub(crate) fn automod_refusal(&self, channel: Id, text: &str) -> Option<String> {
-        self.messages
-            .moderation
-            .automod_refusal(&MessagesView::new(self), channel, text)
-    }
-
-    /// The automod rule a text from `sender` in `channel` matches, if any:
-    /// such a text is hidden until someone chooses to show it.
-    pub fn automod_hold(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<String> {
-        self.messages
-            .moderation
-            .automod_hold(&MessagesView::new(self), sender, channel, text)
-    }
-
-    /// The automod rule a message matches, if any: its forum post title
-    /// (empty for none) judged apart from its body, so no term matches
-    /// across the two.
-    pub fn automod_hold_post(
-        &self,
-        sender: &PublicKey,
-        channel: Id,
-        title: &str,
-        body: &str,
-    ) -> Option<String> {
-        self.messages.moderation.automod_hold_post(
-            &MessagesView::new(self),
-            sender,
-            channel,
-            title,
-            body,
-        )
-    }
-
-    /// Publishes this device's report key, once per connection.
-    pub(crate) fn publish_report_key(&mut self) {
-        self.with_moderation(|moderation, host| moderation.publish_report_key(host));
-    }
-
-    /// Whether this member holds Manage Messages in any channel now.
-    pub fn moderates(&self) -> bool {
-        self.messages.moderation.moderates(&MessagesView::new(self))
-    }
-
-    /// Asks for the open reports this device holds a copy of, once per
-    /// connection unless `again`; they come as [`crate::Event::Reports`].
-    pub fn fetch_reports(&mut self, again: bool) {
-        self.with_moderation(|moderation, host| moderation.fetch_reports(host, again));
-    }
-
-    /// Closes a report for every moderator.
-    pub fn close_report(&mut self, id: u64, now_ms: u64) {
-        self.with_moderation(|moderation, host| moderation.close_report(host, id, now_ms));
-    }
-
-    /// Reports message `message` of `channel` to the channel's moderators.
-    /// Answers [`crate::Event::Reported`], or a failure for the channel.
-    pub fn report(
-        &mut self,
-        channel: Id,
-        message: u64,
-        reason: pb::ReportReason,
-        comment: &str,
-        now_ms: u64,
-    ) {
-        self.with_moderation(|moderation, host| {
-            moderation.report(host, channel, message, reason, comment, now_ms);
-        });
-    }
-
-    /// The reported message came: its sealed bytes are opened with the
-    /// channel's keys, then the moderators' keys asked for.
-    pub(crate) fn report_message(&mut self, filing: Filing, messages: Vec<pb::StoredMessage>) {
-        self.with_moderation(|moderation, host| {
-            moderation.report_message(host, filing, messages);
-        });
-    }
-
-    /// The moderators' report keys came: the report is sealed to those
-    /// this device's own replay shows are moderators' devices here, one
-    /// device per moderator first (their newest), then more up to 50.
-    /// Who wrote the message isn't one of them.
-    pub(crate) fn report_to(&mut self, filing: Filing, sealed: Vec<u8>, keys: Vec<pb::Signed>) {
-        self.with_moderation(|moderation, host| {
-            moderation.report_to(host, filing, sealed, keys);
-        });
-    }
-
-    /// The open reports came: each is opened with this device's key and
-    /// checked against the server's record of the message it names. One of
-    /// this member's own message is left out: an older app may have sealed
-    /// a copy to them all the same.
-    pub(crate) fn reports(&mut self, listed: Vec<pb::Report>) {
-        self.with_moderation(|moderation, host| moderation.reports(host, listed));
-    }
-
     /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
     /// this device or another.
     pub(crate) fn own_change_heard(&mut self, m: &pb::StoredMessage, o: &Opened) {
