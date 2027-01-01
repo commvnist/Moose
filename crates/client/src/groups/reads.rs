@@ -24,6 +24,15 @@ impl Groups {
         s.group.as_ref()
     }
 
+    /// [`Groups::wants_sync`] and [`Groups::ordered_group`], looked up once:
+    /// for each message that arrives.
+    pub(crate) fn standing(&self, slot: Id) -> (bool, Option<&Group>) {
+        let Some(s) = self.slots.get(&slot) else {
+            return (false, None);
+        };
+        (s.again, s.group.as_ref().filter(|_| !s.unordered))
+    }
+
     /// The group in `slot`, and the one it is to replace.
     pub(crate) fn groups_of(&self, slot: Id) -> impl Iterator<Item = &Group> {
         let s = self.slots.get(&slot);

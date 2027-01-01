@@ -155,13 +155,11 @@ impl Engine {
         // group's commit after the move hasn't come) opens nothing of it.
         // Nor does one of this device's own that the server hasn't ordered:
         // at its epoch others still seal in the group it is to replace.
-        let again = slot.is_some_and(|s| self.groups.wants_sync(s));
+        let (again, standing) = slot.map_or((false, None), |s| self.groups.standing(s));
         let may_fork = slot.is_some_and(|s| self.stood_before_a_failover(s));
         let stay = self.stay_since().unwrap_or(0);
         let me = self.identity();
-        let group = slot
-            .and_then(|s| self.groups.ordered_group(s))
-            .and_then(|g| Some((g, g.channel_epoch(channel)?)));
+        let group = standing.and_then(|g| Some((g, g.channel_epoch(channel)?)));
         let mut ch = self.messages.reading(channel);
         ch.written(written_at(&m));
         if ch.seen(m.id) {
