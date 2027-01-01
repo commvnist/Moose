@@ -6,7 +6,7 @@
 // a channel's numbers and times: which thread each reply is in, what each
 // edit and reaction changes, and when each post was last written in. It
 // changes in the transaction that changes the messages. What was kept before
-// there was one is taken in from the newest back (store.ts, `takePart`), and
+// there was one is taken in from the newest back (store/history.ts, `takePart`), and
 // a post is listed right as soon as everything since it was last written in
 // has been.
 

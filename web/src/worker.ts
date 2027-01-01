@@ -3638,7 +3638,7 @@ function keysCame(where: string, k: Keeper, channel: number, lacks: boolean) {
 // The server that takes a place over from a copy that lagged gives the numbers
 // of messages the copy lacked to others. What this device holds from before may
 // be the only copy, so it stays, shown and kept, while its numbers count for
-// nothing. What comes since is kept beside it (store.ts `sideOf`). Once the
+// nothing. What comes since is kept beside it (store/history.ts `sideOf`). Once the
 // engine says how far the copy went, what was up to there counts again, and
 // the new server's messages take the place of the rest.
 
@@ -5123,7 +5123,7 @@ function wentFromDisk(where: string, k: Sweeping, { root, channel, gone, left }:
 setInterval(sweepIfTime, SWEEP_LOOK_MS);
 
 /// The search service: which kept places may be searched and what each
-/// match may show. Its query matches the kept-message index store.ts holds.
+/// match may show. Its query matches the kept-message index store/searchIndex.ts holds.
 const searchSvc = new SearchService({
   sidesOf: (where, k, channel, place) => sidesOf(where, k, channel, place),
   wentAs: (k, byLog, channel, id, m) => wentAs(k, byLog, channel, id, m),
@@ -5909,7 +5909,7 @@ function showOnceKept(kept: Promise<void>) {
   void all.then(over, over);
 }
 
-/// What changes of what is written here (store.ts `Written`), set by a
+/// What changes of what is written here (store/account.ts `Written`), set by a
 /// request or an event and not yet kept. The save that takes what the engine
 /// was asked or told in the same step takes these with it, so that whenever
 /// the app ends, the engine's record and what is kept of a message agree.
@@ -5921,7 +5921,7 @@ let carried = nothing();
 /// (takeNewKeys), until it is saved under that.
 let writtenAs: string | null = null;
 /// Messages removed or arrived that another tab's account, or the texts
-/// beside it, may hold still (store.ts `Written`), by their send ids.
+/// beside it, may hold still (store/account.ts `Written`), by their send ids.
 const gone = new Map<string, Gone>();
 /// Whether every place has started without those: what this tab saves from
 /// then on no longer holds them. Only then does it take over what tabs that

@@ -3,7 +3,7 @@
 // A list of messages by number, as other channels have (reading.ts), would
 // lose posts among replies: fifty of those in one thread are as many messages
 // as fifty posts. So a forum is read by posts, a page at a time: first those
-// this device kept (store.ts, `History.posts`), and at their end those its
+// this device kept (store/history.ts, `History.posts`), and at their end those its
 // server still has. The server is asked for what is shown of the kept ones
 // too, once each time this device connects: it knows of replies that never
 // came here.

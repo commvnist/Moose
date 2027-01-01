@@ -52,7 +52,7 @@ export class SearchService {
     return {
       places: [place, ...this.host.sidesOf(where, k, null, place)].map((at): SearchPlace => ({ ...at, channels })),
       /// One's own messages on screen here that the server hasn't taken
-      /// yet, by the same words as kept ones (store.ts `messageWords`),
+      /// yet, by the same words as kept ones (store/searchIndex.ts `messageWords`),
       /// newest first.
       pending: (wanted: string[]): SearchHit[] =>
         k.screen.pending

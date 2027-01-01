@@ -2,7 +2,7 @@
 // it is used; a fresh signature by this device's key gets the next one, so a
 // token somebody copied ends while the device in use stays signed in.
 
-/// Kept with the account (store.ts `Saved.signIn`): when the person last
+/// Kept with the account (store/account.ts `Saved.signIn`): when the person last
 /// signed in here, and when `token` was given.
 export interface SignInKept {
   token: string;
