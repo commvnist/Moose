@@ -53,7 +53,7 @@ const KEPT = {
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
     // In the account's vault, which every device of it reads.
     .concat(`"device-key/"`),
-  "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
+  "web/src/entry/Onboarding.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/shared/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`],

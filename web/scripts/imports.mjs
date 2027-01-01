@@ -577,7 +577,7 @@ const PINS = {
     "worker/transport.ts -> shared/ways.ts": 1
   },
   "platformReads": {
-    "App.tsx": 14,
+    "App.tsx": 12,
     "HelpFromFriends.tsx": 1,
     "HomeScreen.tsx": 1,
     "Passkeys.tsx": 1,
@@ -590,6 +590,7 @@ const PINS = {
     "deviceLock.tsx": 2,
     "devices.tsx": 2,
     "entry/Damaged.tsx": 2,
+    "entry/Onboarding.tsx": 3,
     "keep.ts": 2,
     "noPasskeys.ts": 1,
     "notify.tsx": 1,
