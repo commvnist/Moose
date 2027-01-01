@@ -2559,8 +2559,8 @@ test("one of 5,000 members is found by a search to give them a channel's permiss
   await expect(menu).toHaveValue(`m${last.id}`);
 });
 
-test("3,000 banned people: the ends, their places, a search and the focus", async ({ page }) => {
-  test.slow();
+/// The community's settings, open at 3,000 banned people.
+async function openBans(page: Page) {
   await open(page, "n=30&members=6");
   await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
@@ -2570,6 +2570,11 @@ test("3,000 banned people: the ends, their places, a search and the focus", asyn
   });
   await page.getByRole("button", { name: "Community settings" }).click();
   await page.getByRole("dialog").getByText("Bans", { exact: true }).click();
+}
+
+test("3,000 banned people: the ends, their places, a search and the focus", async ({ page }) => {
+  test.slow();
+  await openBans(page);
   const list = page.locator(".long-list");
   const row = (n: number) => list.getByRole("listitem").filter({ hasText: new RegExp(`Banned ${n}\\b`) });
   await expect(row(0)).toHaveAttribute("aria-setsize", "3000");
@@ -2617,6 +2622,43 @@ test("3,000 banned people: the ends, their places, a search and the focus", asyn
   });
   await expect(row(0)).toHaveCount(0);
   await expect(last).toBeFocused();
+});
+
+test("banned people walked by keyboard: the focus goes on to the next row, also after scrolling away and faster than the list is told what is near", async ({ page }) => {
+  // What the list is told of what is near the screen can be held back, as on a busy machine.
+  await page.addInitScript(() => {
+    const Watcher = IntersectionObserver;
+    window.IntersectionObserver = class extends Watcher {
+      constructor(tell: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((seen, watcher) => (window as unknown as { untold?: boolean }).untold || tell(seen, watcher), options);
+      }
+    };
+  });
+  await openBans(page);
+  const list = page.locator(".long-list");
+  const runs = list.locator(":scope > .run");
+  const far = /\bfar\b/;
+  // The focus on the first button of a run in the middle, and the list scrolled a long way off. Runs are left one
+  // after another in the order they went out of sight: once a later one is, those beside the focus had their turn.
+  await runs.nth(100).scrollIntoViewIfNeeded();
+  await expect(runs.nth(99)).not.toHaveClass(far);
+  await runs.nth(100).getByRole("button").first().focus();
+  await runs.nth(120).scrollIntoViewIfNeeded();
+  await expect(runs.nth(120)).not.toHaveClass(far);
+  await list.evaluate((el) => (el.closest(".surface-section")!.scrollTop = 0));
+  await expect(runs.nth(120)).toHaveClass(far);
+  await page.keyboard.press("Shift+Tab");
+  await expect(runs.nth(99).getByRole("button").last()).toBeFocused();
+  // From below, through several runs, while the list hears nothing more.
+  await expect(list.getByRole("button", { name: "Unban Banned 2999" })).toBeAttached();
+  await page.evaluate(() => ((window as unknown as { untold?: boolean }).untold = true));
+  await list.getByRole("button", { name: "Unban Banned 2999" }).focus();
+  await page.keyboard.press("Shift+Tab");
+  for (let n = 2998; n > 2960; n--) {
+    await page.keyboard.press("Shift+Tab");
+    await expect(list.getByRole("button", { name: `Unban Banned ${n}` })).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+  }
 });
 
 test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {

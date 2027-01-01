@@ -10,6 +10,9 @@ doesn't exist.
 
 ### Fixed
 
+- **Tab no longer throws you out of a long list,** such as its banned people:
+  going through it quickly, on a slow device or after scrolling away, the next
+  press could land at the other end of the list.
 - **A photo taken back can no longer look as if it will go with its hidden
   data.** Where only the server still has it, without that data, unticking
   "Remove hidden data" now says under the photo that it is already removed.
