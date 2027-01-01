@@ -159,7 +159,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn group_names_pending(&self) -> bool {
-        self.0.group_names.pending().is_some()
+        self.0.group_names_pending()
     }
 
     pub(super) fn set_posts_wait_for_log(&mut self) {

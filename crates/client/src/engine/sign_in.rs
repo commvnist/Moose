@@ -184,7 +184,7 @@ impl Engine {
             if self.replay.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
                 // device is listed stays.
-                self.assignment = Assignment::new(if ready.shared_groups {
+                self.layout.set_mode(if ready.shared_groups {
                     GroupMode::Shared
                 } else {
                     GroupMode::PerChannel
@@ -226,7 +226,7 @@ impl Engine {
             self.fetch_entries();
             // A pause left from before the connection dropped would ask a
             // second time.
-            self.group_names.signed_in();
+            self.layout.signed_in();
             self.ask_names();
             self.messages.asking_posts = false;
             self.messages.posts_wait_for_log = true;

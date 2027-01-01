@@ -304,7 +304,7 @@ impl Engine {
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
             Pending::Groups => {
-                if self.group_names.refused(self.out.clock.now_ms) {
+                if self.group_names_refused() {
                     self.fail(
                                     None,
                                     format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),

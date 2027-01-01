@@ -20,19 +20,19 @@ impl Engine {
         }
     }
 
-    /// The readers of `channel` at log sequence `sequence`.
+    pub(super) fn seen(&self) -> Seen<'_> {
+        Seen {
+            layout: &self.layout,
+            replay: &self.replay,
+        }
+    }
+
     pub(crate) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
-        let entry = self.replay.log.get(usize::try_from(sequence).ok()?)?;
-        let mut readers = self.replay.tracker.readers_at(channel, sequence)?;
-        readers.head = Head {
-            sequence,
-            hash: entry_hash(entry),
-        };
-        Some(readers)
+        self.seen().readers_at(channel, sequence)
     }
 
     pub(crate) fn current_readers(&self, channel: Id) -> Option<Readers> {
-        self.readers_at(channel, self.replay.community.as_ref()?.head_sequence)
+        self.seen().current_readers(channel)
     }
 
     /// The readers of `channel` at the log's head, if this device is one.
@@ -51,67 +51,24 @@ impl Engine {
         })
     }
 
-    /// The group slot that carries `channel`: in per-channel mode the
-    /// channel's own, named by it; with shared groups the one the log
-    /// assigns, if any (none while the groups' names are being asked for).
     pub(crate) fn slot_of(&self, channel: Id) -> Option<Id> {
-        if !self.shared() {
-            return Some(channel);
-        }
-        if self.group_names.pending().is_some() {
-            return None;
-        }
-        self.assignment.group_of(channel)
+        self.seen().slot_of(channel)
     }
 
-    /// The channels the group in `slot` carries now, by the log, in id
-    /// order.
     pub(crate) fn slot_channels(&self, slot: Id) -> Vec<Id> {
-        if !self.shared() {
-            return vec![slot];
-        }
-        if self.group_names.pending().is_some() {
-            return Vec::new();
-        }
-        self.assignment
-            .group(slot)
-            .map(|g| g.channels.iter().copied().collect())
-            .unwrap_or_default()
+        self.seen().slot_channels(slot)
     }
 
-    /// The channel whose readers stand for the slot's: every channel a
-    /// group carries has the same readers.
     pub(crate) fn lead(&self, slot: Id) -> Id {
-        self.slot_channels(slot).first().copied().unwrap_or(slot)
+        self.seen().lead(slot)
     }
 
-    /// The readers of the group in `slot` at log sequence `sequence`, as
-    /// those of a channel it carried then.
     pub(crate) fn slot_readers_at(&self, slot: Id, sequence: u64) -> Option<Readers> {
-        if !self.shared() {
-            return self.readers_at(slot, sequence);
-        }
-        let names = self.assignment.names_at(sequence);
-        let channel = *names.get(&slot)?.first()?;
-        self.readers_at(channel, sequence)
+        self.seen().slot_readers_at(slot, sequence)
     }
 
-    /// The sequence the slot's group must be committed at, at least,
-    /// before its channels open: the newest entry that changed the readers
-    /// of a channel it carries, moved one into it or started it.
     pub(crate) fn slot_newest(&self, slot: Id) -> u64 {
-        let readers = self
-            .slot_channels(slot)
-            .into_iter()
-            .filter_map(|c| self.replay.tracker.newest(c))
-            .max()
-            .unwrap_or(0);
-        let group = if self.shared() {
-            self.assignment.group(slot).map_or(0, |g| g.newest)
-        } else {
-            0
-        };
-        readers.max(group)
+        self.seen().slot_newest(slot)
     }
 
     /// Whether this device may send in a channel the slot carries, and so

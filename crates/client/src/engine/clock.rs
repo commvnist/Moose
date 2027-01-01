@@ -20,7 +20,7 @@ impl Engine {
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
             .chain(self.calls.calls_wakeup(self.out.clock.now_ms))
-            .chain(self.group_names.retry_at())
+            .chain(self.layout.retry_at())
             .chain(self.messages.posts_at)
             .chain(self.session.unlisted_due_at())
             .chain(self.telling_wakeup())
@@ -58,7 +58,7 @@ impl Engine {
             self.ask_posts();
         }
         self.calls_tick();
-        if self.group_names.retry_due(self.out.clock.now_ms) {
+        if self.layout.retry_due(self.out.clock.now_ms) {
             self.ask_names();
         }
         self.telling_tick();

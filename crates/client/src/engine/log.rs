@@ -126,7 +126,7 @@ impl Engine {
             || self.fetching_entries()
             || self.giving_back()
             || self.log_differs()
-            || self.group_names.pending().is_some()
+            || self.layout.pending().is_some()
             || self.has_unanswered()
             || (self.is_reading() && !self.changes().is_empty())
         {
@@ -319,7 +319,7 @@ impl Engine {
             return self.fetch_entries();
         }
         // Fetched again once the groups have their names.
-        if behind && self.group_names.pending().is_some() {
+        if behind && self.layout.pending().is_some() {
             return;
         }
         if let Some(side) = self.take_pending_side()
@@ -470,7 +470,7 @@ impl Engine {
     /// Returns the channels whose readers it changed.
     pub(crate) fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
         // Set aside until the groups' names come, then fetched again.
-        if self.group_names.pending().is_some() {
+        if self.layout.pending().is_some() {
             return Vec::new();
         }
         let sequence = self.replay.log.len() as u64;
@@ -618,7 +618,7 @@ impl Engine {
         let was_waiting = self.replay.tracker.waiting();
         let mut changed = self.replay.tracker.observe(c, &effect, &|_| None);
         if !self.replay.tracker.waiting() {
-            let change = self.assignment.update(c, &self.replay.tracker, &changed);
+            let change = self.layout.update(c, &self.replay.tracker, &changed);
             if self.shared() {
                 if was_waiting && sequence > 0 {
                     // Started part way: the groups found here are named
@@ -843,15 +843,25 @@ impl Engine {
     /// names of its own: they are renamed by the names saved at that entry,
     /// else by the server's.
     fn name_groups(&mut self, sequence: u64) {
-        self.group_names.start(sequence, &mut self.assignment);
+        self.layout.start(sequence);
         self.ask_names();
+    }
+
+    pub(crate) fn group_names_pending(&self) -> bool {
+        self.layout.pending().is_some()
+    }
+
+    /// Returns whether the person is to be told ([`Layout::refused`]).
+    #[must_use = "the person may have to be told"]
+    pub(crate) fn group_names_refused(&mut self) -> bool {
+        self.layout.refused(self.out.clock.now_ms)
     }
 
     pub(crate) fn ask_names(&mut self) {
         if !self.signed_in() {
             return;
         }
-        if let Some(at) = self.group_names.pending() {
+        if let Some(at) = self.layout.pending() {
             self.request(Pending::Groups, Request::GetGroups(pb::GetGroups { at }));
         }
     }
@@ -859,7 +869,7 @@ impl Engine {
     /// The server's names for the groups standing where the tracker
     /// started: taken only if they name exactly this device's own groups.
     pub(crate) fn named(&mut self, groups: pb::Groups) {
-        match self.group_names.accept(groups, &mut self.assignment) {
+        match self.layout.accept(groups) {
             Ok(true) => {}
             Ok(false) => return,
             Err(_) => return self.fail(
@@ -898,8 +908,7 @@ impl Engine {
         self.replay.community = None;
         self.reset_names_keys_named();
         self.replay.tracker = ReaderTracker::with_history();
-        self.assignment = Assignment::new(mode);
-        self.group_names.reset_checkpoint();
+        self.layout.reset(mode);
         self.groups.replay_openings();
         for entry in &log {
             let _ = self.take_entry(entry);

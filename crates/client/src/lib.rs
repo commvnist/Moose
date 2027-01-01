@@ -17,9 +17,11 @@ mod divergence;
 mod engine;
 pub use engine::Engine;
 mod group_names;
-use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
+use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
 mod groups;
 mod history;
+mod layout;
+use layout::{Layout, Seen};
 mod messages;
 mod names;
 mod out;
@@ -70,10 +72,11 @@ use moose_core::names as core_names;
 use moose_core::names::{KeyId, NamesKey};
 use moose_core::permissions::Permissions;
 use moose_core::tokens::Class;
+#[cfg(test)]
+use moose_e2ee::encryption::Assignment;
 use moose_e2ee::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
-    LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    parse_group_id,
+    AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey, LeavingChannel,
+    Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame, parse_group_id,
 };
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;

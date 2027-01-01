@@ -471,7 +471,7 @@ impl Engine {
         let mut group = self.new_group(slot, at, readers.head)?;
         let s = self.groups.slots.get_mut(&slot).expect("synced slot");
         let previous = s.group.take().expect("a group to replace");
-        if self.assignment.mode() == GroupMode::Shared {
+        if self.layout.shared() {
             for c in previous.carried() {
                 let epoch = c.channel_start + at.saturating_sub(c.group_start);
                 group.carry(c.channel, epoch + 1, at + 1, c.keys);

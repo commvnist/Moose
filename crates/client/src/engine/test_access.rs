@@ -1,5 +1,6 @@
 //! Narrow test accessors for the engine.
 
+use crate::group_names::GroupNames;
 use crate::*;
 
 /// Narrow test accessors for state `Engine` still owns directly. Tests use
@@ -161,11 +162,11 @@ impl Engine {
     }
 
     pub(crate) fn assignment(&self) -> &Assignment {
-        &self.assignment
+        self.layout.assignment()
     }
 
     pub(crate) fn set_assignment(&mut self, assignment: Assignment) {
-        self.assignment = assignment;
+        self.layout.set_assignment(assignment);
     }
 
     pub(crate) fn online_mut(&mut self) -> &mut BTreeSet<PublicKey> {
@@ -202,11 +203,11 @@ impl Engine {
     }
 
     pub(crate) fn group_names(&self) -> &GroupNames {
-        &self.group_names
+        self.layout.group_names()
     }
 
     pub(crate) fn start_group_names(&mut self, at: u64) {
-        self.group_names.start(at, &mut self.assignment);
+        self.layout.start(at);
     }
 
     pub(crate) fn tracker(&self) -> &ReaderTracker {

@@ -48,9 +48,8 @@ pub struct Engine {
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     pub(crate) outbox: outbox::Outbox,
-    /// Each text channel's group, as the log replays.
-    pub(crate) assignment: Assignment,
-    pub(crate) group_names: GroupNames,
+    /// Which group each channel is in.
+    layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.
     pub(crate) messages: messages::Messages,
     pub(crate) uploads: u64,
@@ -89,8 +88,7 @@ impl Engine {
             presence: Default::default(),
             moderation: Default::default(),
             outbox: Default::default(),
-            assignment: Assignment::new(GroupMode::PerChannel),
-            group_names: GroupNames::default(),
+            layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),
             uploads: 0,
             unclaimable: BTreeMap::new(),
@@ -253,6 +251,6 @@ impl Engine {
 
     /// Whether text channels share groups by readers here.
     pub(crate) fn shared(&self) -> bool {
-        self.assignment.mode() == GroupMode::Shared
+        self.layout.shared()
     }
 }

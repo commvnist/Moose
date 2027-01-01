@@ -253,12 +253,12 @@ impl Engine {
             return Vec::new();
         };
         let ordered = s.group.as_ref().filter(|_| !s.unordered);
-        let Some(group) = ordered.filter(|_| self.group_names.pending().is_none()) else {
+        let Some(group) = ordered.filter(|_| self.layout.pending().is_none()) else {
             return Vec::new();
         };
         let head = group.head().map_or(0, |h| h.sequence);
         let me = self.device.device_key();
-        let mut stays = self.assignment.stays_in(slot, head);
+        let mut stays = self.layout.stays_in(slot, head);
         stays.retain(|&(channel, until)| {
             let known = match until {
                 None => group.channel_epoch(channel).is_some(),

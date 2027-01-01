@@ -63,7 +63,7 @@ impl Engine {
             self.replay.tracker.reads_from(&self.device.device_key())
         };
         let names = if self.shared() {
-            self.group_names.snapshot(&self.assignment, names_at)
+            self.layout.snapshot(names_at)
         } else {
             Vec::new()
         };
@@ -214,8 +214,7 @@ impl Engine {
         );
         engine.session.set_space(state.space);
         if let Some(group_names) = plan.naming.shared() {
-            engine.assignment = Assignment::new(GroupMode::Shared);
-            engine.group_names = group_names;
+            engine.layout = Layout::restored(group_names);
         }
         // Load the state that take_entry consults before replaying the log.
         if !state.pinned_root.is_empty() {
