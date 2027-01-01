@@ -257,14 +257,13 @@ import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
   type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
   serverNow,
-  sessionsOf,
   keptAs,
   awaitsMuch,
 } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
-import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
+import { askForCopies, backToHub, closeIfIdle, copyAnswered, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, formerly, homeAway, noteHomeAway, peopleOf, shownFriends, title, type Found } from "./worker/people";
@@ -17743,14 +17742,10 @@ function plainly(error: unknown): string {
 /// the private server's door probe. Its state lives in the service, not in
 /// this router.
 const transport = new TransportService({
-  push,
   storageOffline: () => storageSvc.warning !== null,
   keysUnsettled: () => keysUnsettled,
-  sessionsOf: (c) => sessionsOf(c),
   apart: (place, session, act) => apart(place, session, act),
   beginStatus: (session) => statuses.begin(session),
-  awaitsMuch: (c) => awaitsMuch(c),
-  after: (c) => after(c),
   afterKept,
   noticeMessage: (conn, frame) => {
     if (tellsOfMessage(frame) && wokenOver(conn)) {
@@ -17763,18 +17758,6 @@ const transport = new TransportService({
     doubt(conn.host);
   },
   endWaits: (c) => endWaits(c),
-  savedHome: () => saved?.home ?? null,
-  isOut: (c) => !!(c.screen.view?.removed || saved?.servers[c.host]?.banned),
-  unreachable: (conn, offline) => {
-    if (saved && !saved.unreachable?.[conn.host]) {
-      (saved.unreachable ??= {})[conn.host] = Date.now();
-      const shows = () => {
-        if (!conn.socket) offline();
-      };
-      void persist().then(shows, shows);
-    } else offline();
-  },
-  copyUnreached: (c) => copyUnreached(c),
   readReplicasLater: (c) => readReplicasLater(c, hostCommunity),
   fail: (c, message, code) => fail(c, message, code),
 });

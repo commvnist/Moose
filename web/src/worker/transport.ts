@@ -10,7 +10,8 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { ShutOut, afterFailing, asksFirst, doorOf, enter, fetch, shutOut, socketAt } from "../shared/ways";
 import { originOf, serverName } from "../shared/links";
 import { StaleKey, storageFailed } from "../shared/store";
-import { keptAs, type Conn } from "./conn";
+import { awaitsMuch, keptAs, sessionsOf, type Conn } from "./conn";
+import { copyUnreached } from "./copies";
 import { hub } from "./hub";
 import { CALL_SERVER_TIMEOUT_MS } from "./probe";
 import { READ_REPLICA_AFTER_MS } from "./replicas";
@@ -43,24 +44,18 @@ async function isThere(host: string): Promise<boolean> {
   }
 }
 
-/// What the transport service asks of the worker around it.
+/// What the transport service asks of the worker around it: what the engines,
+/// the waits and the state of the start and of storage that the worker alone
+/// keeps make of a connection.
 export interface TransportHost {
-  push(): void;
   storageOffline(): boolean;
   keysUnsettled(): boolean;
-  sessionsOf(c: Conn): Session[];
   apart(place: string, session: Session, act: (session: Session) => void): boolean;
   beginStatus(session: Session): void;
-  awaitsMuch(c: Conn): boolean;
-  after(c: Conn): void;
   afterKept(act: () => void): void;
   noticeMessage(c: Conn, frame: Uint8Array): void;
   connectionEnded(c: Conn, wasSignedIn: boolean): void;
   endWaits(c: Conn): void;
-  savedHome(): string | null;
-  isOut(c: Conn): boolean;
-  unreachable(c: Conn, offline: () => void): void;
-  copyUnreached(c: Conn): void;
   readReplicasLater(c: Conn): void;
   fail(c: Conn, message: string, code?: string): void;
 }
@@ -82,7 +77,7 @@ export class TransportService {
   /// Sets the connection state shown and tells the page.
   setConnection(c: Conn, connection: Connection) {
     c.screen.connection = connection;
-    this.host.push();
+    hub.push();
   }
 
   /// Closes `ws` and takes it as ended at once: the browser waits for the other
@@ -100,10 +95,22 @@ export class TransportService {
     this.hangUp(ws);
   }
 
+  /// Notes that `conn`'s server couldn't be reached, and since when, before
+  /// `offline` shows it.
+  private unreachable(conn: Conn, offline: () => void) {
+    if (saved && !saved.unreachable?.[conn.host]) {
+      (saved.unreachable ??= {})[conn.host] = Date.now();
+      const shows = () => {
+        if (!conn.socket) offline();
+      };
+      void hub.persist().then(shows, shows);
+    } else offline();
+  }
+
   /// Connects `c` again at once where a door was found that lets this device in.
   private async lookForDoor(c: Conn) {
     const found = await afterFailing(c.host);
-    if (found === "out") this.host.push();
+    if (found === "out") hub.push();
     if (found !== "in" || c.socket || c.closed || c.halted) return;
     if (c.retryTimer) clearTimeout(c.retryTimer);
     this.connect(c);
@@ -114,7 +121,7 @@ export class TransportService {
   /// private. The home says its own (`askHomesDoor`).
   hearDoorSoon(c: Conn) {
     const { socket } = c;
-    if (!socket || c.community || c.host === this.host.savedHome() || doorOf(c.host)) return;
+    if (!socket || c.community || c.host === (saved?.home ?? null) || doorOf(c.host)) return;
     setTimeout(() => {
       if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
       this.closedForDoor.add(socket);
@@ -140,7 +147,7 @@ export class TransportService {
       });
       return;
     }
-    for (const session of this.host.sessionsOf(c)) this.host.apart(c.host, session, (session) => this.host.beginStatus(session));
+    for (const session of sessionsOf(c)) this.host.apart(c.host, session, (session) => this.host.beginStatus(session));
     const ws = new WebSocket(socketAt(c.host));
     ws.binaryType = "arraybuffer";
     const take = (data: ArrayBuffer) => {
@@ -150,7 +157,7 @@ export class TransportService {
       // Each conversation's session takes only its own space's frames. One
       // that refuses a frame, or breaks on it, keeps it from no other.
       let bad = false;
-      for (const session of this.host.sessionsOf(c)) {
+      for (const session of sessionsOf(c)) {
         try {
           session.receive(frame, Date.now());
         } catch (error) {
@@ -160,7 +167,7 @@ export class TransportService {
       }
       // Also after a bad one: what another session took of it is in its state,
       // and a save due now would count it as handled.
-      this.host.after(c);
+      hub.after(c);
       if (bad) this.hangUp(ws);
     };
     // One that says nothing before this device is signed in is closed: the
@@ -177,7 +184,7 @@ export class TransportService {
       if (c.signedIn) {
         for (const goOn of c.waiting.splice(0)) goOn();
         // It works, unless something large is still to come over it.
-        if (c.gaveUpAfter > 0 && !this.host.awaitsMuch(c)) c.gaveUpAfter = 0;
+        if (c.gaveUpAfter > 0 && !awaitsMuch(c)) c.gaveUpAfter = 0;
       }
       clearTimeout(signingIn);
       if (!c.signedIn) signingIn = setTimeout(quiet, SIGN_IN_MS);
@@ -206,8 +213,8 @@ export class TransportService {
         return;
       }
       c.failedAt = Date.now();
-      this.host.unreachable(c, () => this.setConnection(c, "offline"));
-      if (!wasSignedIn) this.host.copyUnreached(c);
+      this.unreachable(c, () => this.setConnection(c, "offline"));
+      if (!wasSignedIn) copyUnreached(c);
       if (c.closed || c.halted) return;
       this.host.readReplicasLater(c);
       this.unrelayLater(c);
@@ -221,8 +228,8 @@ export class TransportService {
       // Out of the only thing it is connected for, and told so: it needs no
       // place that others wait for, and looks now and then for a return by
       // another of the account's devices.
-      const out = this.host.isOut(c);
-      if (out && (c.turnedAway || closed.code === 1013) && c.host !== this.host.savedHome() && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
+      const out = !!(c.screen.view?.removed || saved?.servers[c.host]?.banned);
+      if (out && (c.turnedAway || closed.code === 1013) && c.host !== (saved?.home ?? null) && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
       c.backoff = Math.min(c.backoff * 2, 30_000);
       c.awayUntil = floor > 0 || wait >= OUT_WAITS_MS ? Date.now() + wait : 0;
       c.retryTimer = setTimeout(() => this.connect(c), wait);
@@ -265,7 +272,7 @@ export class TransportService {
     if (!anew) c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
     c.retryTimer = setTimeout(() => this.connect(c), c.backoff * (0.5 + Math.random()));
     c.backoff = Math.min(c.backoff * 1.5, 10_000);
-    this.host.push();
+    hub.push();
   }
 
   /// Sending without a saved state could lock this device out of a channel
@@ -287,7 +294,7 @@ export class TransportService {
     c.wakeTimer = setTimeout(
       () => {
         if (c.session) this.host.apart(c.host, c.session, (session) => session.tick(Date.now()));
-        this.host.after(c);
+        hub.after(c);
       },
       Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
     );
