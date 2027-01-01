@@ -668,15 +668,13 @@ fn calls_ask_and_tell_by_what_they_are_lent_alone() {
     };
 
     // The way in is asked for once, however often the call goes on.
-    calls.join_call(&around, &mut out, 7, "here.example");
-    calls.sync_call(&around, &mut out, 7);
+    let _ = calls.join_call(&around, &mut out, 7, "here.example");
+    let _ = calls.sync_call(&around, &mut out, 7);
     assert_eq!(asked(&mut out), [join(7, "here.example")]);
     // A ticket to a server that nobody here calls home is not used.
-    calls.join_call(&around, &mut out, 8, "else.example");
-    assert_eq!(
-        calls.answered(&around, &mut out, ticket(8, "else.example")),
-        None
-    );
+    let _ = calls.join_call(&around, &mut out, 8, "else.example");
+    let to_step = calls.answered(&around, &mut out, ticket(8, "else.example"));
+    assert!(to_step.is_none());
     assert!(matches!(
         out.events().last(),
         Some(Event::CallLeft { channel: 8, .. })
@@ -685,12 +683,13 @@ fn calls_ask_and_tell_by_what_they_are_lent_alone() {
     let _ = asked(&mut out);
 
     // One held elsewhere hears from this device who is in its room.
-    calls.answered(&around, &mut out, ticket(7, "here.example"));
+    let _ = calls.answered(&around, &mut out, ticket(7, "here.example"));
     assert!(matches!(
         out.events().last(),
         Some(Event::CallTicket { channel: 7, .. })
     ));
-    assert!(calls.call_room(&around, &mut out, 7, &[device.public()]));
+    let to_step = calls.call_room(&around, &mut out, 7, &[device.public()]);
+    assert!(to_step.is_some());
     assert_eq!(asked(&mut out), [presence(true)]);
     assert_eq!(calls.calls_wakeup(now_ms), Some(now_ms + PRESENCE_EVERY_MS));
     // Without a log there is nothing to step.

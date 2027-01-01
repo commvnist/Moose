@@ -1,7 +1,7 @@
 //! The engine's part in calls: what it lends them, the order of what they do
 //! together with other modules, and the server's answers.
 
-use crate::call::{Around, CallReply, Calls, PendingCall};
+use crate::call::{Around, CallReply, Calls, PendingCall, ToStep};
 use crate::*;
 
 impl Engine {
@@ -41,8 +41,8 @@ impl Engine {
         // The person wants it, however often they were in and out just now.
         self.news();
         let (calls, around, out) = self.calls_parts();
-        calls.join_call(&around, out, channel, via);
-        self.step_call(channel);
+        let to_step = calls.join_call(&around, out, channel, via);
+        self.step_call(to_step);
         self.pump();
     }
 
@@ -51,8 +51,8 @@ impl Engine {
     pub fn call_room(&mut self, channel: Id, devices: &[PublicKey], now_ms: u64) {
         self.set_time(now_ms);
         let (calls, around, out) = self.calls_parts();
-        if calls.call_room(&around, out, channel, devices) {
-            self.step_call(channel);
+        if let Some(to_step) = calls.call_room(&around, out, channel, devices) {
+            self.step_call(to_step);
             self.pump();
         }
     }
@@ -60,8 +60,8 @@ impl Engine {
     /// The app has no connection to `channel`'s room for now: it doesn't see
     /// who leaves and who comes back, until it says anew who is there.
     pub fn call_room_unseen(&mut self, channel: Id) {
-        if self.calls.call_room_unseen(channel) {
-            self.step_call(channel);
+        if let Some(to_step) = self.calls.call_room_unseen(channel) {
+            self.step_call(to_step);
         }
     }
 
@@ -70,8 +70,8 @@ impl Engine {
     pub fn call_blind(&mut self, channel: Id, device: &PublicKey, blind: bool, now_ms: u64) {
         self.set_time(now_ms);
         let now = self.out.clock.now_ms;
-        if self.calls.call_blind(channel, device, blind, now) {
-            self.step_call(channel);
+        if let Some(to_step) = self.calls.call_blind(channel, device, blind, now) {
+            self.step_call(to_step);
             self.pump();
         }
     }
@@ -86,7 +86,7 @@ impl Engine {
     }
 
     /// Does what `channel`'s call needs now.
-    fn step_call(&mut self, channel: Id) {
+    fn step_call(&mut self, ToStep(channel): ToStep) {
         let (calls, around, out) = self.calls_parts();
         let Some(stepped) = calls.step_call(&around, out, channel) else {
             return;
@@ -107,22 +107,22 @@ impl Engine {
     pub(crate) fn sync_calls(&mut self) {
         for channel in self.calls.channels() {
             let (calls, around, out) = self.calls_parts();
-            calls.sync_call(&around, out, channel);
-            self.step_call(channel);
+            let to_step = calls.sync_call(&around, out, channel);
+            self.step_call(to_step);
         }
     }
 
     /// The connection dropped: nothing in flight will be answered.
     pub(super) fn calls_disconnected(&mut self) {
         for channel in self.calls.channels() {
-            self.step_call(channel);
+            self.step_call(ToStep(channel));
         }
     }
 
     /// Lets time pass for calls: those with something due go on.
     pub(crate) fn calls_tick(&mut self) {
-        for channel in self.calls.calls_due(self.out.clock.now_ms) {
-            self.step_call(channel);
+        for to_step in self.calls.calls_due(self.out.clock.now_ms) {
+            self.step_call(to_step);
         }
         let (calls, around, out) = self.calls_parts();
         calls.tell_presences(&around, out);
@@ -130,8 +130,8 @@ impl Engine {
 
     pub(super) fn call_keys_came(&mut self, from: pb::CallKeysFrom) {
         let now_ms = self.out.clock.now_ms;
-        if let Some(channel) = self.calls.call_keys_came(from, now_ms) {
-            self.step_call(channel);
+        if let Some(to_step) = self.calls.call_keys_came(from, now_ms) {
+            self.step_call(to_step);
         }
     }
 
@@ -139,8 +139,8 @@ impl Engine {
 
     fn call_reply(&mut self, reply: CallReply) {
         let (calls, around, out) = self.calls_parts();
-        if let Some(channel) = calls.answered(&around, out, reply) {
-            self.step_call(channel);
+        if let Some(to_step) = calls.answered(&around, out, reply) {
+            self.step_call(to_step);
         }
     }
 

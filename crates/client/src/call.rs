@@ -14,8 +14,10 @@
 //! is in the call, every [`PRESENCE_EVERY_MS`] while LiveKit lists it.
 //!
 //! What a call is decided by is lent to the calls ([`Around`]), and what they
-//! ask and tell goes to [`Out`]. A step of a call stops where the log is to be
-//! fetched ([`Stepped`]). The engine's part is in `engine/calls.rs`.
+//! ask and tell goes to [`Out`]. What leaves a call with something to do is
+//! answered by which one it is ([`ToStep`]), and a step of a call stops where
+//! the log is to be fetched ([`Stepped`]). The engine's part is in
+//! `engine/calls.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,8 +194,14 @@ impl Around<'_> {
     }
 }
 
+/// A call that is to be stepped next ([`Calls::step_call`]): the channel it is
+/// in.
+#[must_use = "the call is to be stepped"]
+pub(crate) struct ToStep(pub(crate) Id);
+
 /// What a step of a call leaves to be done: the keys to be passed on, and
 /// whether the log is to be fetched before they go.
+#[must_use = "the keys are still to be sent, and the log may be to fetch"]
 pub(crate) struct Stepped {
     /// Somebody holds entries that this device's log lacks.
     pub(crate) lacks: bool,
@@ -341,9 +349,14 @@ impl Calls {
         }
     }
 
-    /// Wishes to be in `channel`'s call, held at `via`. The call is to be
-    /// stepped next.
-    pub(crate) fn join_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id, via: &str) {
+    /// Wishes to be in `channel`'s call, held at `via`.
+    pub(crate) fn join_call(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        via: &str,
+    ) -> ToStep {
         // Joined again, it comes in anew: the app holds none of the keys that
         // it was given before.
         out.requests.forget_call_keys(channel);
@@ -357,6 +370,7 @@ impl Calls {
         if around.session.signed_in() {
             self.ask_into_call(out, channel);
         }
+        ToStep(channel)
     }
 
     fn ask_into_call(&mut self, out: &mut Out, channel: Id) {
@@ -372,19 +386,17 @@ impl Calls {
     }
 
     /// The devices LiveKit lists in `channel`'s room now (this device's
-    /// own included or not), as the app reads them from LiveKit. Returns
-    /// whether the call is to be stepped.
+    /// own included or not), as the app reads them from LiveKit.
+    #[must_use]
     pub(crate) fn call_room(
         &mut self,
         around: &Around<'_>,
         out: &mut Out,
         channel: Id,
         devices: &[PublicKey],
-    ) -> bool {
+    ) -> Option<ToStep> {
         let me = around.device.public();
-        let Some(call) = self.calls.get_mut(&channel) else {
-            return false;
-        };
+        let call = self.calls.get_mut(&channel)?;
         call.room = devices.iter().copied().filter(|d| *d != me).collect();
         call.in_room = devices.contains(&me);
         // Held elsewhere: this server hears of the room only from its
@@ -393,37 +405,33 @@ impl Calls {
             let here = call.in_room;
             self.tell_presence(around, out, channel, here);
         }
-        true
+        Some(ToStep(channel))
     }
 
     /// The app has no connection to `channel`'s room for now: it doesn't see
-    /// who leaves and who comes back, until it says anew who is there. Returns
-    /// whether the call is to be stepped.
-    pub(crate) fn call_room_unseen(&mut self, channel: Id) -> bool {
-        let Some(call) = self.calls.get_mut(&channel) else {
-            return false;
-        };
+    /// who leaves and who comes back, until it says anew who is there.
+    #[must_use]
+    pub(crate) fn call_room_unseen(&mut self, channel: Id) -> Option<ToStep> {
+        let call = self.calls.get_mut(&channel)?;
         call.in_room = false;
-        true
+        Some(ToStep(channel))
     }
 
     /// Frames of `device` have come for a second and none opened (`blind`), or
     /// they open again. The app says the first each second while it is so.
-    /// Returns whether the call is to be stepped.
+    #[must_use]
     pub(crate) fn call_blind(
         &mut self,
         channel: Id,
         device: &PublicKey,
         blind: bool,
         now_ms: u64,
-    ) -> bool {
+    ) -> Option<ToStep> {
         let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
-        if let Some(keys) = keys {
+        keys.map(|keys| {
             keys.blind_to(device, blind, now_ms);
-            true
-        } else {
-            false
-        }
+            ToStep(channel)
+        })
     }
 
     /// Tells the server this device is (`here`) or isn't in `channel`'s
@@ -479,8 +487,8 @@ impl Calls {
     }
 
     /// After reconnecting, or after the log moved: `channel`'s call, which
-    /// this device is in, goes on. It is to be stepped next.
-    pub(crate) fn sync_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) {
+    /// this device is in, goes on.
+    pub(crate) fn sync_call(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) -> ToStep {
         let call = self.calls.get_mut(&channel).expect("listed above");
         call.allowed = None;
         // A server reached again may have taken the silence as leaving.
@@ -492,6 +500,7 @@ impl Calls {
         if present {
             self.tell_presence(around, out, channel, true);
         }
+        ToStep(channel)
     }
 
     /// When a call next has something to do on its own (Unix ms).
@@ -508,14 +517,15 @@ impl Calls {
     }
 
     /// The calls with something due by `now` (ms), to be stepped.
-    pub(crate) fn calls_due(&self, now: u64) -> Vec<Id> {
+    #[must_use]
+    pub(crate) fn calls_due(&self, now: u64) -> Vec<ToStep> {
         let due = |call: &Call| {
             let wakes = call.keys.as_ref().and_then(|keys| keys.wakes);
             wakes.is_some_and(|t| t <= now)
         };
         (self.calls.iter())
             .filter(|(_, call)| due(call))
-            .map(|(id, _)| *id)
+            .map(|(id, _)| ToStep(*id))
             .collect()
     }
 
@@ -537,9 +547,9 @@ impl Calls {
         }
     }
 
-    /// Somebody's device in a call says something about keys. Returns the
-    /// channel whose call is to be stepped.
-    pub(crate) fn call_keys_came(&mut self, from: pb::CallKeysFrom, now: u64) -> Option<Id> {
+    /// Somebody's device in a call says something about keys.
+    #[must_use]
+    pub(crate) fn call_keys_came(&mut self, from: pb::CallKeysFrom, now: u64) -> Option<ToStep> {
         let channel = from.channel;
         let party = PublicKey::from_bytes(&from.identity)
             .and_then(|identity| Ok((identity, PublicKey::from_bytes(&from.device)?)));
@@ -547,13 +557,14 @@ impl Calls {
         let message = pb::CallKeyMessage::decode(from.message.as_slice());
         if let (Ok((identity, device)), Ok(message), Some(keys)) = (party, message, keys) {
             keys.got(Party { identity, device }, message, now);
-            return Some(channel);
+            return Some(ToStep(channel));
         }
         None
     }
 
     /// Does what `channel`'s call needs now ([`CallKeys::step`]), but for
     /// what it returns.
+    #[must_use]
     pub(crate) fn step_call(
         &mut self,
         around: &Around<'_>,
@@ -630,14 +641,14 @@ impl Calls {
         Some(Stepped { lacks, channel, to })
     }
 
-    /// Takes what the server answered. Returns the channel whose call is to
-    /// be stepped.
+    /// Takes what the server answered.
+    #[must_use]
     pub(crate) fn answered(
         &mut self,
         around: &Around<'_>,
         out: &mut Out,
         reply: CallReply,
-    ) -> Option<Id> {
+    ) -> Option<ToStep> {
         match reply {
             CallReply::Token { channel, token: t } => {
                 if let Some(call) = self.calls.get_mut(&channel) {
@@ -689,7 +700,7 @@ impl Calls {
                 let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
                 if let Some(keys) = keys {
                     keys.passed_on(&later, u64::from(sent.wait_ms).max(1), now);
-                    return Some(channel);
+                    return Some(ToStep(channel));
                 }
             }
             CallReply::JoinRefused { channel, error } => {
@@ -710,7 +721,7 @@ impl Calls {
                 let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
                 if let Some(keys) = keys {
                     keys.refused(wait, now);
-                    return Some(channel);
+                    return Some(ToStep(channel));
                 }
             }
         }
