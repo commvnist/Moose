@@ -20,7 +20,6 @@ import { allConns, allSpaces, findSpace, me, saved } from "./state";
 interface Doors {
   answerOf: (address: string, fresh?: boolean) => Promise<Found>;
   noteFriend: (identity: string, fields: Pick<Pin, "held">) => void;
-  keepChoice: () => unknown;
 }
 let answerOf: Doors["answerOf"];
 export let keyChecks: KeyChecks;
@@ -49,7 +48,7 @@ export function startKeyChecks(from: Doors) {
     keep(doubts) {
       if (!saved) return;
       saved.keyDoubts = doubts;
-      void from.keepChoice();
+      void up.keepChoice();
       up.push();
     },
   });

@@ -6,6 +6,11 @@ import type { View } from "../shared/protocol";
 import type { Conn, Space } from "./conn";
 
 export interface Hub {
+  account: (method: string, path: string) => Promise<Response>;
+  keepChoice: () => Promise<void>;
+  syncVault: (item: "blocked" | "verified") => Promise<boolean>;
+  settleStatuses: () => void;
+  wakeAnew: (key: string, s: Space) => unknown;
   api: <T>(path: string, body: unknown) => Promise<T>;
   admissionBody: (admission: { claimToken: string }, name: string) => object;
   persist: () => Promise<void>;
@@ -44,6 +49,11 @@ export const hub: Hub = {
   unrelay: early("unrelay"),
   published: early("published"),
   api: early("api"),
+  account: early("account"),
+  keepChoice: early("keepChoice"),
+  syncVault: early("syncVault"),
+  settleStatuses: early("settleStatuses"),
+  wakeAnew: early("wakeAnew"),
   admissionBody: early("admissionBody"),
 };
 

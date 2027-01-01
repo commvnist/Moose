@@ -26,6 +26,11 @@ test("a call through the hub names what was called too early, and reaches the wo
     readFrom: () => void called.push("readFrom"),
     unrelay: () => void called.push("unrelay"),
     published: async () => null,
+    account: async () => new Response(),
+    keepChoice: async () => void called.push("keepChoice"),
+    syncVault: async () => true,
+    settleStatuses: () => void called.push("settleStatuses"),
+    wakeAnew: () => void called.push("wakeAnew"),
     api: async () => {
       throw new Error("not called");
     },

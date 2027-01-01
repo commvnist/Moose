@@ -164,7 +164,7 @@ import { judgeStarts, risen } from "./shared/starts";
 import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
-import { blockedPeople, entriesOf, learnKeys } from "./blocked";
+import { blockedPeople, entriesOf } from "./blocked";
 import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
 import { type HeldKey } from "./shared/keyChecks";
@@ -276,7 +276,8 @@ import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, need
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { ASK_AGAIN_MS, blocked, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
-import { learnProfileKey, wantProfiles, readProfileAnew, pushProfiles, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
+import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
+import { block, blockedChanged, blockedIn, describeBlocked, learnBlocked, unblock } from "./worker/blocking";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { devices, homeName, info, keysOf, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
@@ -313,7 +314,7 @@ import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 
 // Before anything else runs: what features call upwards.
-join({ api, admissionBody, published, persist, push, after, afterSpace, flush, moveConversation, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
+join({ account, keepChoice, syncVault, settleStatuses: () => statuses.settle(), wakeAnew: (key, s) => notices.wake(key, s, true), api, admissionBody, published, persist, push, after, afterSpace, flush, moveConversation, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -9306,98 +9307,6 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   void syncVault("friends");
 }
 
-// -- Blocking people -------------------------------------------------------------
-//
-// What someone blocked sends still arrives, as a shared place gives every
-// member what is sent there; this account's apps then keep it out of sight.
-// Nothing is asked of any server, whose refusal would tell them.
-
-/// The key of the person blocked that direct conversation `entry` is with,
-/// hex, or null.
-function blockedIn(entry: ConversationEntry): string | null {
-  if (entry.kind !== "direct" || blocked().size === 0) return null;
-  const people = [
-    ...saved!.friends.filter((f) => f.dm === entry.conversation).map((f) => hexOf(f.identity)),
-    ...(findSpace(entry.conversation)?.screen.view?.community?.members ?? []).map((m) => m.id),
-  ];
-  return people.find((id) => blocked().has(id)) ?? null;
-}
-
-type BlockedFields = Pick<BlockedEntry, "name" | "address" | "also">;
-
-function markBlocked(identity: string, on: boolean, fields: BlockedFields | null, at = Date.now()) {
-  if (!saved) return;
-  saved.blocked = JSON.parse(
-    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, at, JSON.stringify(fields ?? {})),
-  ) as BlockedEntry[];
-}
-
-/// Changes what is known of someone blocked, stamped just past their entry
-/// (`mark_entry` never stamps earlier): nobody chose anything now, so an
-/// unblock made on another device since they were blocked still stands.
-function describeBlocked(identity: string, fields: BlockedFields) {
-  markBlocked(identity, true, fields, 0);
-}
-
-/// Keeps the keys `view` shows someone blocked to have besides those known.
-function learnBlocked(view: View) {
-  if (blocked().size === 0 || !view.community) return;
-  const learnt = learnKeys(present(saved!.blocked), view.community.members);
-  if (learnt.length === 0) return;
-  for (const { identity, name, address, also } of learnt) describeBlocked(identity, { name, address, also });
-  void persist();
-  void syncVault("blocked");
-}
-
-/// After who is blocked changed from `before`: what they share shows or
-/// hides, and their direct conversations wake this device or no longer do.
-function blockedChanged(before: Set<string>) {
-  const now = blocked();
-  if (before.size === now.size && [...now].every((k) => before.has(k))) return;
-  for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
-  for (const c of allConns()) if (c.screen.view?.community) learnBlocked(c.screen.view);
-  pushProfiles();
-  statuses.settle();
-  for (const e of present(saved!.conversations)) {
-    const s = e.kind === "direct" ? findSpace(e.conversation) : null;
-    if (s?.screen.view?.member) void notices.wake(s.key, s, true);
-  }
-}
-
-async function block(identity: string, name: string, address?: string) {
-  if (!saved || !me) throw new Problem("Make an account first.");
-  if (!/^[0-9a-f]{64}$/.test(identity)) throw new Problem("That person can't be blocked.");
-  const own = [me.hex, ...allConns().map((c) => c.screen.view?.me)];
-  if (own.includes(identity)) throw new Problem("That's you.");
-  const before = blocked();
-  const also = saved.blocked.find((e) => e.identity === identity)?.also;
-  markBlocked(identity, true, { name, address, ...(also ? { also } : {}) });
-  blockedChanged(before);
-  // What was asked of them, or by them, is over: an answer of theirs that
-  // comes later finds nothing asked.
-  const theirs = (key: string) => blocked().has(hexOf(key));
-  for (const asked of Object.keys(saved.asked)) if (theirs(asked)) delete saved.asked[asked];
-  saved.outbox = saved.outbox.filter((o) => !theirs(o.recipient));
-  const dropped = requests.filter((r) => theirs(r.identity));
-  setRequests(requests.filter((r) => !dropped.includes(r)));
-  const kept = keepChoice();
-  push();
-  await kept;
-  void syncVault("blocked");
-  for (const r of dropped) void account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
-}
-
-async function unblock(identity: string) {
-  if (!saved) return;
-  const before = blocked();
-  for (const e of entriesOf(present(saved.blocked), [identity])) markBlocked(e.identity, false, null);
-  blockedChanged(before);
-  const kept = keepChoice();
-  push();
-  await kept;
-  void syncVault("blocked");
-}
-
 // -- Verifying contacts --------------------------------------------------------
 
 /// The name a community view shows for whichever of `identities`
@@ -9684,7 +9593,7 @@ function settleDoubts(session: Session, view: View) {
 
 // -- Friends whose keys or homes change ------------------------------------------
 
-startKeyChecks({ answerOf, noteFriend, keepChoice });
+startKeyChecks({ answerOf, noteFriend });
 
 /// The person a friend link names. It holds their key, so no other will do.
 async function friendAt({ host, name, key, door }: FriendLink): Promise<Found> {

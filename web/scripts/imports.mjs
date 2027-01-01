@@ -515,11 +515,11 @@ function cyclePath(component) {
 // or a pinned entry that is gone, passes.
 const PINS = {
   "worker": {
-    "lines": 18507,
-    "let": 109,
+    "lines": 18415,
+    "let": 108,
     "var": 0,
     "Map": 36,
-    "Set": 27,
+    "Set": 26,
     "asUnknownAs": 2
   },
   "platformGlobals": {
