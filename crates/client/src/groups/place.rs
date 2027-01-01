@@ -364,8 +364,22 @@ impl OutAt {
     }
 }
 
+/// What a page of a look through the commits leads to
+/// ([`Groups::looked_at`]).
+#[must_use]
+pub(crate) enum Looking {
+    /// It goes on with the commits from this epoch.
+    On(u64),
+    /// It found no way in, and may start the group
+    /// ([`crate::Engine::start_again`]).
+    Start,
+    /// It joins by one of these welcomes.
+    Join(Vec<Candidate>),
+}
+
 /// A look through the commits for one that lets this device in
 /// ([`Engine::look_through`]).
+#[must_use = "the engine looks through the commits"]
 pub(crate) struct Seek {
     /// Where it began, and goes on.
     pub(crate) from: u64,

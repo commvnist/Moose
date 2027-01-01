@@ -30,6 +30,7 @@ use slot::Slot;
 pub(crate) mod apart;
 mod changes;
 mod keys;
+mod look;
 pub(crate) mod missing_keys;
 pub(crate) mod opened;
 pub(crate) mod place;

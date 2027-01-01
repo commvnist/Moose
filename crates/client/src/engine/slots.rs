@@ -185,11 +185,7 @@ impl Engine {
     /// the log: brings both in step and tries again, ever later while that
     /// brings nothing new.
     pub(crate) fn refused_as_behind(&mut self, slot: Id) {
-        let now = self.out.clock.now_ms;
-        let s = self.groups.slots.entry(slot).or_default();
-        let wait = REFUSED_WAITS_MS[s.refusals.min(REFUSED_WAITS_MS.len() - 1)];
-        s.refusals += 1;
-        s.retry_at = (wait > 0).then_some(now + wait);
+        self.groups.refused_as_behind(slot, self.out.clock.now_ms);
         self.sync_slot(slot);
     }
 
@@ -206,12 +202,8 @@ impl Engine {
     /// still being given the conversation. Where that goes on, the person is
     /// told what it waits for.
     pub(crate) fn offer_later(&mut self, slot: Id) {
-        let s = self.groups.slots.entry(slot).or_default();
-        s.turn_at = Some(self.out.clock.now_ms + MOVING_RETRY_MS);
-        s.moving = s.moving.saturating_add(1);
-        if s.moving == LEFT_TRIES {
-            self.fail(Some(self.lead(slot)), STILL_MOVING);
-        }
+        let (groups, around, out) = self.groups_parts();
+        groups.offer_later(&around, out, slot);
         self.idle(slot);
     }
 

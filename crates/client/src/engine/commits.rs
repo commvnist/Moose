@@ -1,6 +1,7 @@
 //! The channels' groups: which there are, their commits, and keeping in
 //! step with them.
 
+use crate::groups::place::Looking;
 use crate::*;
 
 impl Engine {
@@ -465,31 +466,19 @@ impl Engine {
         self.follow_log(slot)
     }
 
-    /// Another device replaced the slot's group, which ended for this device
-    /// at `commit`, one of the page's: it leaves the group, keeps its keys, and
-    /// joins the newest one that lets it in, by its welcome (or waits to be
-    /// added). The very newest may be one that nobody can join.
+    /// Another device replaced the slot's group at `commit`, one of the
+    /// page's ([`Groups::group_replaced`](crate::groups::Groups::group_replaced)):
+    /// this device looks for its way into the group that stands.
     pub(crate) fn group_replaced(
         &mut self,
         slot: Id,
         commit: &pb::GroupCommit,
         page: &pb::Commits,
     ) -> Result<(), ClientError> {
-        let (now, log) = (self.out.clock.now_ms, self.log_head());
-        let s = self.groups.slots.get_mut(&slot).expect("synced slot");
-        s.rounds.over(now);
-        s.out_at = Some(OutAt::of(commit));
-        s.outside.replaced_at = Some(commit.epoch);
-        s.outside.started_by.clear();
-        if let Some(group) = s.group.take() {
-            let before = group.head().map_or(0, |h| h.sequence);
-            s.outside.stood_at = Some((before, commit.epoch));
-            crate::groups::Groups::keep_keys(&mut self.groups.channels, &group);
-            group.delete(&self.device)?;
-            self.keep(Keep::Now);
-        }
+        let (groups, around, out) = self.groups_parts();
+        let seek = groups.group_replaced(&around, out, slot, commit)?;
         self.unready(slot);
-        self.looked_at(slot, Seek::new(commit.epoch, log, false), page)
+        self.looked_at(slot, seek, page)
     }
 
     /// Looks through the commits of the slot's group for one that lets this
@@ -525,53 +514,14 @@ impl Engine {
         self.get_commits(slot, next, 0, false);
     }
 
-    /// One page of such a look.
-    fn looked_at(
-        &mut self,
-        slot: Id,
-        mut seek: Seek,
-        page: &pb::Commits,
-    ) -> Result<(), ClientError> {
-        let there = page.commits.iter().filter(|c| c.epoch >= seek.next);
-        let there: Vec<_> = there.cloned().collect();
-        seek.found.extend(Candidate::among(&there));
-        // Each that began while this device is out, not only the first.
-        let out = &mut self.groups.slots.entry(slot).or_default().outside;
-        if let Some((before, noted)) = &mut out.stood_at {
-            let starts = there.iter().filter(|c| c.epoch >= *noted);
-            let starts = starts.filter(|c| replaces(slot, c));
-            let starts = starts.filter_map(|c| Started::of(c, *before));
-            out.started_by.extend(starts);
-            let more = out.started_by.len().saturating_sub(STARTS_NOTED);
-            out.started_by.drain(..more);
-            *noted = there.last().map_or(*noted, |c| c.epoch + 1).max(*noted);
+    /// One page of such a look, and what it leads to
+    /// ([`Groups::looked_at`](crate::groups::Groups::looked_at)).
+    fn looked_at(&mut self, slot: Id, seek: Seek, page: &pb::Commits) -> Result<(), ClientError> {
+        match self.groups.looked_at(slot, seek, page) {
+            Looking::On(next) => self.get_commits(slot, next, 0, false),
+            Looking::Start => return self.start_again(slot, page.epoch),
+            Looking::Join(found) => self.try_welcomes(slot, found),
         }
-        let s = self.groups.slots.entry(slot).or_default();
-        let last = there.last().map(|c| c.epoch + 1);
-        // The server may order one while it puts the page together, which
-        // then lacks it. Lacking it twice, it is gone.
-        let lacks = last.is_none() && seek.next < page.epoch && !seek.asked_again;
-        if lacks || last.is_some_and(|last| last < page.epoch) {
-            seek.next = last.unwrap_or(seek.next);
-            seek.asked_again = lacks;
-            let next = seek.next;
-            s.seek = Some(seek);
-            self.get_commits(slot, next, 0, false);
-            return Ok(());
-        }
-        // What it went on from was looked through before.
-        let before = s
-            .looked
-            .filter(|l| l.log == seek.log && l.until >= seek.from);
-        s.looked = Some(Looked {
-            from: before.map_or(seek.from, |l| l.from.min(seek.from)),
-            until: page.epoch,
-            log: seek.log,
-        });
-        if seek.starts && seek.found.is_empty() {
-            return self.start_again(slot, page.epoch);
-        }
-        self.try_welcomes(slot, seek.found);
         Ok(())
     }
 
