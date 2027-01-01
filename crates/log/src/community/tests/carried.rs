@@ -1606,6 +1606,45 @@ fn a_ban_there_ends_only_by_an_unban_here() {
     }
 }
 
+/// Banned here again after the lost side's ban was carried: its unban, carried
+/// after that, lifts that no more, by whichever key the ban here names.
+#[test]
+fn a_ban_made_here_since_outlasts_an_unban_there() {
+    let s = scene();
+    let (owner, dave) = (&s.people[0], &s.people[4]);
+    let lost = s.side(vec![(1, ban(dave)), (1, unban(dave))]);
+    for own in [false, true] {
+        let mut new = s.taken_over();
+        new.by(owner, carries(&lost[..1]));
+        if own {
+            new.by(owner, ban(dave));
+        }
+        new.by(owner, carries(&lost[1..]));
+        assert_eq!(new.state.bans.contains_key(&dave.id()), own);
+    }
+    let mut old = Way {
+        log: s.at_split.clone(),
+        scene: s.clone(),
+    };
+    assert!(old.changes_keys(4, 90));
+    let keys = [dave.clone(), old.scene.people[4].clone()];
+    old.log.by(&s.people[1], ban(&keys[1]));
+    old.log.by(&s.people[1], unban(&keys[1]));
+    let lost = after_fork(&old.log, &s.at_split);
+    for own in [None, Some(0), Some(1)] {
+        let mut new = s.taken_over();
+        new.by(owner, carries(&lost[..2]));
+        if let Some(named) = own {
+            new.by(owner, ban(&keys[named]));
+        }
+        new.by(owner, carries(&lost[2..]));
+        let banned = keys
+            .each_ref()
+            .map(|who| new.state.bans.contains_key(&who.id()));
+        assert_eq!(banned, [own.is_some(); 2], "{own:?}");
+    }
+}
+
 /// An invite that is over here lets nobody back, and one that does is used.
 #[test]
 fn coming_back_there_uses_the_invite_here() {

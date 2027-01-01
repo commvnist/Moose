@@ -38,6 +38,9 @@ doesn't exist.
 - **A copy kept by a server of several processes is up to date at all of them
   at once.** For up to five seconds after a change, some could show it as it
   was before and refuse to take over for a server that fails.
+- **A ban made after a takeover now stays.** Where somebody banned during the
+  takeover was banned again since, an unban from the other side, brought over
+  later, lifted the new ban too.
 
 ## [0.18.0] - 2026-12-28
 

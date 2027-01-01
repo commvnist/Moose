@@ -2597,6 +2597,7 @@ impl Community {
                         self.bans_key_too(&member, more);
                     }
                 }
+                self.banned_anew(&member);
                 Ok(effect)
             }
             PbChange::Unban(c) => {
