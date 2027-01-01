@@ -26,6 +26,10 @@ test("a call through the hub names what was called too early, and reaches the wo
     readFrom: () => void called.push("readFrom"),
     unrelay: () => void called.push("unrelay"),
     published: async () => null,
+    api: async () => {
+      throw new Error("not called");
+    },
+    admissionBody: () => ({}),
   };
   join(parts);
   void hub.persist();

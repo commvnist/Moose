@@ -276,6 +276,7 @@ import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replica
 import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
 import { ASK_AGAIN_MS, blocked, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, pushProfiles, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
+import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { devices, homeName, info, keysOf, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -311,7 +312,7 @@ import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 
 // Before anything else runs: what features call upwards.
-join({ published, persist, push, after, afterSpace, flush, moveConversation, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
+join({ api, admissionBody, published, persist, push, after, afterSpace, flush, moveConversation, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -15890,37 +15891,6 @@ async function changeRecovery(typed: string) {
   if (signedWith && Date.now() - signedWith.at < GIVEN_MS) await tookSignIn(signedWith.key);
   push();
   await sealedAgain();
-}
-
-// -- Open sign-up --------------------------------------------------------------
-
-async function signupOpen(): Promise<boolean> {
-  try {
-    const response = await fetch("/v1/signup", { cache: "no-store" });
-    return response.ok && ((await response.json()) as { open?: boolean }).open === true;
-  } catch {
-    return false;
-  }
-}
-
-/// Whether the setup link with `token` still works, asked by starting an
-/// account with it and leaving it there: a start uses nothing up, and the
-/// server forgets it after some minutes. True where the server doesn't say.
-async function setupLinkWorks(token: string, unsure = true): Promise<boolean> {
-  // Never used after: it only has to be of the right form.
-  const registration = new PasswordRegistration("setup");
-  try {
-    await api("/v1/account/password/register/start", {
-      name: "setup",
-      request: registration.request,
-      ...admissionBody({ claimToken: token }, "setup"),
-    });
-    return true;
-  } catch (error) {
-    return unsure && !(error instanceof Problem && error.code === "NOT_PERMITTED");
-  } finally {
-    registration.free();
-  }
 }
 
 // -- Moving home -------------------------------------------------------------

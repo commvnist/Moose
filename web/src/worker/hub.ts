@@ -6,6 +6,8 @@ import type { View } from "../shared/protocol";
 import type { Conn, Space } from "./conn";
 
 export interface Hub {
+  api: <T>(path: string, body: unknown) => Promise<T>;
+  admissionBody: (admission: { claimToken: string }, name: string) => object;
   persist: () => Promise<void>;
   push: () => void;
   after: (c: Conn) => void;
@@ -41,6 +43,8 @@ export const hub: Hub = {
   readFrom: early("readFrom"),
   unrelay: early("unrelay"),
   published: early("published"),
+  api: early("api"),
+  admissionBody: early("admissionBody"),
 };
 
 let joined = false;
