@@ -21,6 +21,8 @@ use crate::{
 };
 use unanswered::{Asked, Unanswered};
 
+use crate::call::PendingCall;
+
 pub(crate) mod asking;
 pub(crate) mod failed;
 pub(crate) mod unanswered;
@@ -350,6 +352,26 @@ impl Requests {
         let sent = self.requests.values_mut().map(|(pending, _)| pending);
         let queued = self.queue.iter_mut().map(|(_, pending, _)| pending);
         sent.chain(queued)
+    }
+
+    /// Whether a token for `channel`'s call is asked for.
+    pub(crate) fn asks_for_call_token(&self, channel: Id) -> bool {
+        self.pending_requests().any(|p| {
+            matches!(
+                p, Pending::Call(PendingCall::Token { channel: of }) if *of == channel
+            )
+        })
+    }
+
+    /// What asks to send keys in `channel`'s call counts for nothing any
+    /// more: its answer is let go, though it still goes.
+    pub(crate) fn forget_call_keys(&mut self, channel: Id) {
+        for pending in self.pending_requests_mut() {
+            if matches!(pending, Pending::Call(PendingCall::Keys { channel: of }) if *of == channel)
+            {
+                *pending = Pending::Call(PendingCall::Gone);
+            }
+        }
     }
 
     pub(crate) fn outstanding_requests(&self) -> impl Iterator<Item = (&Pending, &Request)> {
