@@ -331,6 +331,10 @@ impl Session {
         self.signed_in
     }
 
+    pub(crate) fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
     pub(crate) fn member(&self) -> bool {
         self.member
     }

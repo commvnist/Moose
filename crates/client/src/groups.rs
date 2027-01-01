@@ -596,10 +596,6 @@ impl Engine {
         self.groups.opening(channel)
     }
 
-    pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
-        self.groups.let_in(channel, member)
-    }
-
     pub(crate) fn gets_no_keys(&self, channel: Id, member: &PublicKey) -> bool {
         self.groups
             .gets_no_keys(&GroupsView::new(self), channel, member)

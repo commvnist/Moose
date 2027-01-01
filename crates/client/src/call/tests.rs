@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::tests::engine;
 use crate::groups::opened::tests::{member, private, sight};
+use crate::*;
 use moose_core::call_keys::{self, Party, Place};
 use moose_core::community::invite_code_hash;
 use moose_core::keys::SigningKey;
@@ -494,7 +495,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     let mine = r.e.call_readers_with_me(channel).unwrap();
     assert!(!mine.devices.contains_key(&device));
 
-    r.e.calls.calls.insert(channel, Call::default());
+    r.e.seed_call(channel);
     let me = r.e.device().device_key();
     let _ = r.e.take();
     let now = r.e.now_ms();
@@ -511,7 +512,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     assert!(eve_there.shut_out && eve_there.device == device);
     assert_eq!(eve_there.identity, Some(eve.public()));
     let left = |e: &Event| matches!(e, Event::CallLeft { .. });
-    assert!(!told.iter().any(left) && r.e.calls.calls.contains_key(&channel));
+    assert!(!told.iter().any(left) && r.e.calls().calls.contains_key(&channel));
     assert!(!(called(&r.e).iter()).any(|p| matches!(p, Pending::Call(PendingCall::Keys { .. }))));
 }
 
@@ -563,7 +564,7 @@ fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
         };
         let pending = Pending::Call(PendingCall::Keys { channel: 7 });
         e.failed(pending, refusal).unwrap();
-        assert!(e.calls.calls.is_empty(), "{code:?}");
+        assert!(e.calls().calls.is_empty(), "{code:?}");
         assert_eq!(e.calls_wakeup(), None);
         let left = |event: &Event| matches!(event, Event::CallLeft { channel: 7, .. });
         assert!(e.events().iter().any(left));

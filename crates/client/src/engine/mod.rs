@@ -3,6 +3,7 @@
 
 mod account;
 mod arriving;
+mod calls;
 mod changes;
 mod clock;
 mod commits;
@@ -30,7 +31,7 @@ pub struct Engine {
     pub(crate) keys: Keys,
     pub(crate) device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
-    pub(crate) calls: call::Calls,
+    calls: call::Calls,
     /// Sign-in, the server and space followed, and replica/relay state.
     pub(crate) session: session::Session,
     /// What to do when two records of the log disagree.
@@ -180,14 +181,14 @@ impl Engine {
     /// Who is in each channel's call now, as (identity, device) pairs, by
     /// the server's word. In a call, [`Event::CallPeople`] says who hears.
     pub fn voice(&self) -> &BTreeMap<Id, Vec<(PublicKey, PublicKey)>> {
-        &self.calls.voice
+        self.calls.voice()
     }
 
     /// When (Unix ms) each channel's call began, for calls seen starting
     /// while this engine was connected and already knew the calls under
     /// way. A call found on connecting has no entry.
     pub fn call_started(&self) -> &BTreeMap<Id, u64> {
-        &self.calls.call_started
+        self.calls.call_started()
     }
 
     /// Members with a device connected now.

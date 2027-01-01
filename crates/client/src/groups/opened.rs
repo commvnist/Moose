@@ -395,7 +395,7 @@ impl Groups {
     }
 
     /// Whether `member` is in `channel` only as it was opened so.
-    pub(super) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
+    pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
         let opening = self.opening(channel);
         opening.is_some_and(|o| o.let_in.people.contains(member))
     }

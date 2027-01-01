@@ -19,7 +19,7 @@ impl Engine {
             .chain(self.names_ask_wakeup())
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
-            .chain(self.calls_wakeup())
+            .chain(self.calls.calls_wakeup(self.out.clock.now_ms))
             .chain(self.group_names.retry_at())
             .chain(self.messages.posts_at)
             .chain(self.session.unlisted_at.filter(|&at| at != 0))
@@ -108,7 +108,8 @@ impl Engine {
         self.out.clock.set_back_ms = self.out.clock.now_ms - now_ms;
         self.out.clock.now = now_ms / 1000;
         self.history.not_after(self.out.clock.now);
-        self.calls_slept(self.out.clock.now_ms - before);
+        self.calls
+            .calls_slept(self.out.clock.now_ms - before, self.out.clock.now_ms);
         self.time_passed(self.out.clock.now_ms - before);
     }
 

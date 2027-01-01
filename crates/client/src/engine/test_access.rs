@@ -114,6 +114,31 @@ impl Engine {
         self.presence.online_mut()
     }
 
+    pub(crate) fn calls(&self) -> &crate::call::Calls {
+        &self.calls
+    }
+
+    /// A call of `channel`'s with nothing known of it yet.
+    pub(crate) fn seed_call(&mut self, channel: Id) {
+        self.calls.seed(channel);
+    }
+
+    pub(crate) fn calls_wakeup(&self) -> Option<u64> {
+        self.calls.calls_wakeup(self.out.clock.now_ms)
+    }
+
+    pub(crate) fn is_call_channel(&mut self, channel: Id) -> bool {
+        self.calls_parts().1.is_call_channel(channel)
+    }
+
+    pub(crate) fn call_readers_with_me(&mut self, channel: Id) -> Option<Readers> {
+        self.calls_parts().1.call_readers_with_me(channel)
+    }
+
+    pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
+        self.groups.let_in(channel, member)
+    }
+
     pub(crate) fn set_online(&mut self, online: BTreeSet<PublicKey>) {
         *self.presence.online_mut() = online;
     }
