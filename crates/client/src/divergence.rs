@@ -158,6 +158,12 @@ impl Engine {
         self.divergence.lost_branch.push(entry);
     }
 
+    /// As while changes are given back to a server that lacks them.
+    #[cfg(test)]
+    pub(crate) fn seem_giving_back(&mut self) {
+        self.divergence.seem_giving();
+    }
+
     pub(crate) fn take_pending_side(&mut self) -> Option<pb::Superseded> {
         self.divergence.pending_side.take()
     }

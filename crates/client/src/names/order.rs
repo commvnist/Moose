@@ -3,7 +3,7 @@
 
 use moose_core::community::open_entry;
 
-use crate::names::names_keys::Read;
+use crate::names::names_keys::{Read, lost_in_a_group};
 use crate::*;
 use moose_core::names::{self, NamesKeys};
 
@@ -191,4 +191,49 @@ fn a_lost_key_is_asked_for_once_it_is_time() {
             .and_then(|a| a.wakeup())
             .expect("again, later");
     assert!(next - at >= 300_000, "{}", next - at);
+}
+
+/// Has the server refuse the entry it was asked to store.
+fn refuse(r: &mut Read, code: ErrorCode) {
+    let refused = pb::Error {
+        code: code.into(),
+        ..Default::default()
+    };
+    r.answer(|p| matches!(p, Pending::Submit(_)), Reply::Error(refused));
+}
+
+fn not_named() -> Event {
+    Event::Failed {
+        channel: None,
+        message: "The names couldn't be named anew just now. Try again in a moment.".into(),
+        unsent: None,
+    }
+}
+
+#[test]
+fn naming_anew_goes_at_once_and_a_stale_one_reads_the_log_first() {
+    let (mut r, _) = lost_in_a_group();
+    let at = r.e.may_name_anew_at().expect("they may, later");
+    r.e.set_time(at);
+    let _ = taken(&mut r);
+    assert!(r.e.name_anew(at));
+    assert_eq!(taken(&mut r), only("nickname naming a key alone"));
+    refuse(&mut r, ErrorCode::StaleHead);
+    // Whether they may is another thing while the log is read.
+    let moved = vec![Event::CommunityChanged];
+    assert_eq!(taken(&mut r), (vec!["GetEntries".to_owned()], moved));
+    r.e.set_fetching_entries(false);
+    r.e.submit_next();
+    r.e.pump();
+    let moved = vec![Event::CommunityChanged];
+    let again = vec!["nickname naming a key alone".to_owned()];
+    assert_eq!(taken(&mut r), (again, moved));
+    refuse(&mut r, ErrorCode::StaleHead);
+    assert_eq!(taken(&mut r), (vec![], vec![not_named()]));
+
+    // Refused for itself, it goes no second time.
+    assert!(r.e.name_anew(at));
+    let _ = taken(&mut r);
+    refuse(&mut r, ErrorCode::NotPermitted);
+    assert_eq!(taken(&mut r), (vec![], vec![not_named()]));
 }

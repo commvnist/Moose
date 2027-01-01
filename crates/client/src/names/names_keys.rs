@@ -1316,6 +1316,112 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
     assert!(!r.e.names_lost() && !r.e.may_name_anew());
 }
 
+/// What else says that this device may be behind, or that an answer is due.
+#[test]
+fn names_are_not_given_up_while_this_device_may_be_behind() {
+    type Case = (&'static str, bool, fn(&mut Read));
+    // Each with whether the person may say that names go anew.
+    let cases: [Case; 4] = [
+        ("reading a replica", false, |r| {
+            r.e.set_reading(Some(("home.example".into(), 0)))
+        }),
+        ("changes being given back", false, |r| {
+            r.e.seem_giving_back()
+        }),
+        ("a side of a split on offer", false, |r| {
+            r.e.offered_lost_branch(pb::LostBranch {
+                entries: vec![Signed::default()],
+            })
+        }),
+        ("segments to come", true, |r| {
+            let (slot, asked) = (r.channel, pb::GetSegments::default());
+            let pending = Pending::Segments {
+                slot,
+                of: None,
+                page: None,
+            };
+            r.e.request(pending, Request::GetSegments(asked));
+        }),
+    ];
+    for (what, may, make) in cases {
+        let mut r = lost();
+        make(&mut r);
+        assert!(!r.e.names_lost(), "{what}");
+        assert_eq!(r.e.may_name_anew(), may, "{what}");
+    }
+}
+
+/// Who manages nothing waits three days for a key, and only while this device
+/// is in step and has read the newest messages.
+#[test]
+fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
+    type Case = (&'static str, bool, fn(&mut Read));
+    // Each with whether they still may.
+    let cases: [Case; 19] = [
+        ("nothing", true, |_| {}),
+        ("commits to come", true, |r| {
+            let (slot, asked) = (r.channel, pb::GetCommits::default());
+            let pending = Pending::Commits {
+                slot,
+                searching: false,
+            };
+            r.e.request(pending, Request::GetCommits(asked));
+        }),
+        ("no group", false, |r| {
+            r.e.slots_mut().get_mut(&r.channel).unwrap().group = None
+        }),
+        ("a group not ordered", false, |r| {
+            r.e.slots_mut().get_mut(&r.channel).unwrap().unordered = true;
+        }),
+        ("a commit past the log", false, |r| {
+            r.e.slots_mut().get_mut(&r.channel).unwrap().beyond = Some((99, 0, 0));
+        }),
+        ("a channel not ready", false, |r| {
+            r.e.channels_mut().get_mut(&r.channel).unwrap().ready = false;
+        }),
+        ("history to come", false, |r| {
+            r.e.channels_mut().get_mut(&r.channel).unwrap().newest_read = false;
+        }),
+        ("keys told to come", false, |r| {
+            r.e.ask_control_rows(r.channel)
+        }),
+        ("a message to open", false, |r| {
+            let ch = r.e.channels_mut().get_mut(&r.channel).unwrap();
+            ch.early.push(pb::StoredMessage::default());
+        }),
+        ("a channel nothing is known of", false, |r| {
+            let owner = r.owner_key();
+            r.write(&owner, channel("plans"), None);
+        }),
+        ("entries to come", false, |r| r.e.set_fetching_entries(true)),
+        ("not signed in", false, |r| r.e.set_signed_in(false)),
+        ("reading a replica", false, |r| {
+            r.e.set_reading(Some(("home.example".into(), 0)))
+        }),
+        ("a server that hides changes", false, |r| {
+            r.e.set_hiding_changes(true)
+        }),
+        ("another log", false, |r| r.e.found_to_differ()),
+        ("changes being given back", false, |r| {
+            r.e.seem_giving_back()
+        }),
+        ("a side of a split to carry", false, |r| {
+            r.e.push_lost_branch(Signed::default());
+        }),
+        ("a side of a split on offer", false, |r| {
+            r.e.offered_lost_branch(pb::LostBranch {
+                entries: vec![Signed::default()],
+            })
+        }),
+        ("no member", false, |r| r.e.set_member(false)),
+    ];
+    for (what, may, make) in cases {
+        let (mut r, _) = lost_in_a_group();
+        make(&mut r);
+        assert_eq!(r.e.may_name_anew_at().is_some(), may, "{what}");
+    }
+}
+
 /// A message brings a key and, as its sender's head, an entry this device
 /// hasn't got: it may be the one that names it.
 #[test]
@@ -1631,7 +1737,7 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
 
 /// A group conversation whose names nobody can read, to `r`'s member, who
 /// manages nothing there.
-fn lost_in_a_group() -> (Read, SigningKey) {
+pub(crate) fn lost_in_a_group() -> (Read, SigningKey) {
     let (mut r, bob) = (lost(), SigningKey::generate());
     r.admit(&bob);
     r.e.community_mut().as_mut().unwrap().kind = pb::SpaceKind::Group;

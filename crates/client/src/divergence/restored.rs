@@ -287,6 +287,17 @@ impl Divergence {
         host.entries(self, e);
     }
 
+    #[cfg(test)]
+    pub(crate) fn seem_giving(&mut self) {
+        self.restoring.giving = Some(Giving {
+            next: 1,
+            end: 2,
+            at: None,
+            put_off: 0,
+            left: false,
+        });
+    }
+
     /// Whether changes are being given back: until that is done, the server
     /// takes no group and no change built on this log.
     pub(crate) fn giving_back(&self) -> bool {
