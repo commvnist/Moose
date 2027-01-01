@@ -145,7 +145,7 @@ impl Read {
     }
 
     /// The owner names a new key with a channel's name.
-    fn step(&mut self, name: &str) -> NamesKey {
+    pub(crate) fn step(&mut self, name: &str) -> NamesKey {
         let by = self.owner_key();
         let held = NamesKeys::of(self.log(), [self.first]);
         let (key, step) = names::next_step(&by, self.log(), &held);
