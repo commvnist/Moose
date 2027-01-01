@@ -584,47 +584,6 @@ impl Engine {
         result
     }
 
-    pub(crate) fn ask_keyring(
-        &mut self,
-        channel: Id,
-        missing_older: bool,
-        wrong_key: Option<u64>,
-        failed_from: BTreeSet<PublicKey>,
-    ) {
-        self.with_groups(|groups, host| {
-            groups.ask_keyring(host, channel, missing_older, wrong_key, failed_from);
-        });
-    }
-
-    pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
-        self.with_groups(|groups, host| groups.no_longer_there(host, channel, ids, came));
-    }
-
-    pub(crate) fn ask_for_keyring(
-        &mut self,
-        channel: Id,
-        below: Option<u64>,
-        epochs: &[u64],
-        not_from: &[PublicKey],
-        for_names: bool,
-    ) {
-        self.with_groups(|groups, host| {
-            groups.ask_for_keyring(host, channel, below, epochs, not_from, for_names);
-        });
-    }
-
-    pub(crate) fn tell_lacking(&mut self) {
-        self.with_groups(|groups, host| groups.tell_lacking(host));
-    }
-
-    pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
-        self.groups.missing_keys_wakeup(&GroupsView::new(self))
-    }
-
-    pub(crate) fn missing_keys_tick(&mut self) {
-        self.with_groups(|groups, host| groups.missing_keys_tick(host));
-    }
-
     pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
         self.with_groups(|groups, host| groups.replace_in_turn(host, slot, at))
     }

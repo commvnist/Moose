@@ -4,9 +4,9 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Device;
 
-use super::{Around, Groups};
+use super::Groups;
 use crate::{
-    ChannelKeys, ClientError, Engine, Event, Id, Keep, Keys, Outgoing, Pending, Readers, Request,
+    ChannelKeys, ClientError, Engine, Event, Id, Keep, Outgoing, Pending, Readers, Request,
     ServerClock, Signed, Slot,
 };
 
@@ -16,27 +16,6 @@ use crate::{
 pub(super) struct GroupsHost<'a>(&'a mut Engine);
 
 impl<'a> GroupsHost<'a> {
-    pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
-        self.0.hosts_queues_mut()
-    }
-
-    /// The channels whose group follows the log.
-    pub(super) fn ready_channels(&self) -> BTreeSet<Id> {
-        let channels = self.0.hosts_channels().iter();
-        channels
-            .filter(|(_, c)| c.ready())
-            .map(|(&id, _)| id)
-            .collect()
-    }
-
-    /// Whether the channel's group follows the log.
-    pub(super) fn ready(&self, channel: Id) -> bool {
-        self.0
-            .hosts_channels()
-            .get(&channel)
-            .is_some_and(|c| c.ready())
-    }
-
     pub(super) fn new(engine: &'a mut Engine) -> Self {
         Self(engine)
     }
@@ -73,10 +52,6 @@ impl<'a> GroupsHost<'a> {
         self.0.out.clock.now_ms
     }
 
-    pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in()
-    }
-
     pub(super) fn identity(&self) -> PublicKey {
         self.0.identity()
     }
@@ -89,16 +64,8 @@ impl<'a> GroupsHost<'a> {
         &self.0.device
     }
 
-    pub(super) fn keys(&self) -> &Keys {
-        &self.0.keys
-    }
-
     pub(super) fn server_clock(&self) -> &ServerClock {
         self.0.hosts_server_clock()
-    }
-
-    pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
-        &self.0.groups.channels
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelKeys> {
@@ -113,18 +80,8 @@ impl<'a> GroupsHost<'a> {
         &mut self.0.groups.slots
     }
 
-    pub(super) fn channels_mut_and_slots(
-        &mut self,
-    ) -> (&mut BTreeMap<Id, ChannelKeys>, &BTreeMap<Id, Slot>) {
-        (&mut self.0.groups.channels, &self.0.groups.slots)
-    }
-
     pub(super) fn is_reading(&self) -> bool {
         self.0.is_reading()
-    }
-
-    pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {
-        self.0.slot_of(channel)
     }
 
     pub(super) fn slot_channels(&self, slot: Id) -> Vec<Id> {
@@ -145,10 +102,6 @@ impl<'a> GroupsHost<'a> {
 
     pub(super) fn readers_with_me(&self, channel: Id) -> Option<Readers> {
         self.0.readers_with_me(channel)
-    }
-
-    pub(super) fn slot_newest(&self, slot: Id) -> u64 {
-        self.0.slot_newest(slot)
     }
 
     pub(super) fn can_read(&self, channel: Id) -> bool {
@@ -187,16 +140,8 @@ impl<'a> GroupsHost<'a> {
         self.0.keep(what);
     }
 
-    pub(super) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
-        self.0.fail(channel, message);
-    }
-
     pub(super) fn request(&mut self, pending: Pending, request: Request) {
         self.0.request(pending, request);
-    }
-
-    pub(super) fn sync_channel(&mut self, state: &mut Groups, channel: Id) {
-        self.with_state(state, |engine| engine.sync_channel(channel));
     }
 
     pub(super) fn sync_slot(&mut self, state: &mut Groups, slot: Id) {
@@ -236,10 +181,6 @@ impl<'a> GroupsHost<'a> {
     pub(super) fn unready(&mut self, slot: Id) {
         self.0.unready(slot);
     }
-
-    pub(super) fn load_messages(&mut self, channel: Id, ids: Vec<u64>) {
-        self.0.load_messages(channel, ids);
-    }
 }
 
 /// Engine's inputs for the groups methods that only read it: an engine method
@@ -247,20 +188,8 @@ impl<'a> GroupsHost<'a> {
 pub(super) struct GroupsView<'a>(&'a Engine);
 
 impl<'a> GroupsView<'a> {
-    pub(super) fn around(&self) -> Around<'a> {
-        self.0.groups_around()
-    }
-
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
         self.0.hosts_queues()
-    }
-
-    /// Whether the channel's group follows the log.
-    pub(super) fn ready(&self, channel: Id) -> bool {
-        self.0
-            .hosts_channels()
-            .get(&channel)
-            .is_some_and(|c| c.ready())
     }
 
     pub(super) fn new(engine: &'a Engine) -> Self {
@@ -315,10 +244,6 @@ impl<'a> GroupsView<'a> {
         &self.0.groups.slots
     }
 
-    pub(super) fn is_reading(&self) -> bool {
-        self.0.is_reading()
-    }
-
     pub(super) fn shared(&self) -> bool {
         self.0.shared()
     }
@@ -337,10 +262,6 @@ impl<'a> GroupsView<'a> {
 
     pub(super) fn slot_readers_at(&self, slot: Id, sequence: u64) -> Option<Readers> {
         self.0.slot_readers_at(slot, sequence)
-    }
-
-    pub(super) fn reads_history(&self, channel: Id) -> bool {
-        self.0.reads_history(channel)
     }
 
     pub(super) fn current_readers(&self, channel: Id) -> Option<Readers> {

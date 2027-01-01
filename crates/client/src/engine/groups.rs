@@ -6,6 +6,7 @@ use moose_e2ee::encryption::Group;
 
 use crate::divergence::Divergence;
 use crate::groups::apart::Now;
+use crate::groups::missing_keys::Ask;
 use crate::groups::opened::{Judged, Opening};
 use crate::groups::{Around, Groups, Online};
 use crate::layout::Seen;
@@ -160,6 +161,113 @@ impl Engine {
         self.out.tell(Event::CommunityChanged);
         self.sync_channel(channel);
         self.pump();
+    }
+
+    pub(crate) fn ask_keyring(
+        &mut self,
+        channel: Id,
+        missing_older: bool,
+        wrong_key: Option<u64>,
+        failed_from: BTreeSet<PublicKey>,
+    ) {
+        let (groups, around, out) = self.groups_parts();
+        let ask = groups.ask_keyring(&around, out, channel, missing_older, wrong_key, failed_from);
+        self.send_ask(channel, ask);
+    }
+
+    /// Sends what [`Groups::ask_keyring`] chose to ask for in `channel`.
+    fn send_ask(&mut self, channel: Id, ask: Option<Ask>) {
+        let Some(ask) = ask else {
+            return;
+        };
+        let not_from: Vec<_> = ask.not_from.into_iter().collect();
+        self.ask_for_keyring(channel, ask.below, &ask.epochs, &not_from, false);
+    }
+
+    /// Asks `channel`'s readers but `not_from` for its keys of `epochs` and
+    /// those below `below`, or for the newest; or (`for_names`) for the names
+    /// keys that come with them.
+    pub(crate) fn ask_for_keyring(
+        &mut self,
+        channel: Id,
+        below: Option<u64>,
+        epochs: &[u64],
+        not_from: &[PublicKey],
+        for_names: bool,
+    ) {
+        let (groups, around, _) = self.groups_parts();
+        let request = groups.ask_for_keyring(&around, channel, below, epochs, not_from, for_names);
+        self.outbox.push(channel, Outgoing::Control(request));
+        self.sync_channel(channel);
+    }
+
+    pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
+        let (groups, around, _) = self.groups_parts();
+        groups.no_longer_there(&around, channel, ids, came);
+    }
+
+    pub(crate) fn tell_lacking(&mut self) {
+        let (groups, around, out) = self.groups_parts();
+        groups.tell_lacking(&around, out);
+    }
+
+    pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
+        let ready = |channel| self.messages.ready(channel);
+        self.groups
+            .missing_keys_wakeup(&self.groups_around(), ready)
+    }
+
+    pub(crate) fn missing_keys_tick(&mut self) {
+        self.answer_late();
+        let now = self.out.clock.now_ms;
+        let ready = |channel| self.messages.ready(channel);
+        for channel in self.groups.due_to_ask(now, ready) {
+            let (groups, around, out) = self.groups_parts();
+            let ask = groups.ask_again(&around, out, channel);
+            self.send_ask(channel, ask);
+        }
+        self.look_for_messages();
+    }
+
+    /// Answers the requests nobody else answered in time, if this device
+    /// still may.
+    fn answer_late(&mut self) {
+        let now = self.out.clock.now_ms;
+        let ready = |channel| self.messages.ready(channel);
+        for (channel, late) in self.groups.take_late(now, ready) {
+            let (groups, around, _) = self.groups_parts();
+            if let Some(answer) = groups.answer_late(&around, channel, late) {
+                self.outbox.push(channel, Outgoing::Control(answer));
+                self.sync_channel(channel);
+            }
+        }
+    }
+
+    /// Looks whether the server still has the messages that wait for a key.
+    fn look_for_messages(&mut self) {
+        let messages = &self.messages;
+        let seen = Seen {
+            layout: &self.layout,
+            replay: &self.replay,
+            me: self.keys.identity.public(),
+            device: self.device.device_key(),
+            now: self.out.clock.now,
+        };
+        let around = around(
+            &self.keys,
+            &self.device,
+            &self.session,
+            seen,
+            &self.presence,
+            &self.divergence,
+            self.out.clock,
+        );
+        let ready = |channel| messages.ready(channel);
+        for (channel, all) in self.groups.look_for_messages(&around, ready) {
+            for ids in all.chunks(MAX_PINS) {
+                self.load_messages(channel, ids.to_vec());
+            }
+        }
     }
 
     pub(crate) fn stands_in_another(&mut self, slot: Id, channel: Id) {
