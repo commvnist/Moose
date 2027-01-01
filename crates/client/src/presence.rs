@@ -2363,6 +2363,54 @@ mod tests {
         assert!(r.requests().is_empty());
     }
 
+    /// One look at what is due, with all of it due at once. A names key that
+    /// the log names and this device lacks is looked for before the post,
+    /// which then waits for it and only says that the member isn't offline.
+    #[test]
+    fn what_is_due_tells_idleness_looks_for_the_names_key_then_reads_then_posts() {
+        for lacked in [false, true] {
+            let mut r = Read::owned();
+            let me = r.e.identity();
+            connect(&mut r, false);
+            r.e.statuses.idle = true;
+            r.e.statuses.hidden = Some(true);
+            r.e.statuses.reading = Reading::Rest {
+                after: Vec::new(),
+                at: 0,
+                asked: false,
+            };
+            r.e.statuses.ends_at = Some(0);
+            let chosen = wish(State::DoNotDisturb, "busy");
+            r.e.statuses.wish = Some((chosen.clone(), Source::Chosen));
+            if lacked {
+                r.e.community_mut().as_mut().unwrap().names_key_newest = Some([7; 16]);
+            }
+            r.e.clear_queued_requests();
+            r.e.out.drop_events();
+
+            r.e.statuses_due();
+
+            assert_eq!(r.e.out.events(), &[Event::StatusesChanged]);
+            let queued = r.e.out.requests.queued_requests().iter();
+            let queued: Vec<&Request> = queued.map(|(_, _, request)| request).collect();
+            let [idle, read, Request::SetStatus(post)] = queued[..] else {
+                panic!("{queued:?}");
+            };
+            assert_eq!(idle, &Request::SetIdle(pb::SetIdle { idle: true }));
+            let all_the_rest = pb::GetStatuses::default();
+            assert_eq!(read, &Request::GetStatuses(all_the_rest));
+            assert_eq!((post.replaces.len(), post.hidden), (0, Some(false)));
+            let posted = post.sealed.as_ref().map(|sealed| {
+                status::open(r.log(), r.e.names_keys(), &me, sealed).expect("it opens")
+            });
+            assert_eq!(
+                posted,
+                chosen.status.filter(|_| !lacked),
+                "lacked: {lacked}"
+            );
+        }
+    }
+
     #[test]
     fn the_home_is_told_whether_this_device_is_used() {
         let mut r = Read::owned();
