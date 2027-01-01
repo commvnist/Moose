@@ -222,6 +222,11 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
         self.add(key, now, 1.0);
     }
 
+    /// Puts `amount` taken from `key`'s bucket back.
+    pub fn give_back_amount(&self, key: &K, now: Instant, amount: f64) {
+        self.add(key, now, amount);
+    }
+
     fn add(&self, key: &K, now: Instant, amount: f64) {
         let mut buckets = self.buckets.lock().expect("limiter lock");
         let bucket = buckets.bucket(key, || Bucket::new(self.per_second, self.burst));

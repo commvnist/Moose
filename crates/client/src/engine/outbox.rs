@@ -156,18 +156,18 @@ impl Engine {
         self.outbox.sealed_bytes(&self.outbox_around(), content)
     }
 
-    /// How a text of about `bytes` sealed goes out in `channel`, before it is
-    /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
+    /// How a text that takes `count` tokens goes out in `channel`, before it
+    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
     pub(crate) fn text_plan(
         &mut self,
         channel: Id,
         files: bool,
         wake: Option<&pb::Wake>,
-        bytes: usize,
+        count: usize,
     ) -> TextPlan {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.text_plan(&around, out, channel, files, wake, bytes)
+        outbox.text_plan(&around, out, channel, files, wake, count)
     }
 
     /// Announces the files waiting, each sealed where the wallet pays for it.
@@ -542,6 +542,26 @@ impl Engine {
                 self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
                 if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                     self.give_back_slowed(channel, &text, e.message);
+                }
+                self.sync_slot(slot);
+            }
+            Pending::Send {
+                channel,
+                slot,
+                repeat,
+                ..
+            } if self.outbox.over_allowance(&pending, &e) => {
+                self.groups.send_slowed(slot);
+                // This try isn't stored; one before it may be.
+                if let Some(text) = self.outbox.front_text_mut(channel) {
+                    text.tried = repeat;
+                }
+                let now = self.out.clock.now_ms;
+                if self
+                    .outbox
+                    .hold_texts(channel, now, now + u64::from(e.wait_ms))
+                {
+                    self.fail(Some(channel), e.message);
                 }
                 self.sync_slot(slot);
             }

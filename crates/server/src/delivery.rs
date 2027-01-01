@@ -19,6 +19,7 @@
 //! it has already taken in.
 
 pub mod expiry;
+pub mod fair_use;
 pub mod sealed;
 pub mod senders;
 pub mod webhooks;
@@ -356,6 +357,8 @@ pub struct Delivery {
     storing: Semaphore,
     /// Bytes (commits and messages) each member may still store.
     stored_bytes: Limiter<PublicKey>,
+    /// Texts and mentions each member may still send.
+    pub fair_use: fair_use::FairUse,
     /// What members' devices tell others about their keys in a call
     /// ([`Delivery::pass_call_keys`]): each to one device, all to one, and in all.
     call_keys_of: Limiter<(PublicKey, PublicKey)>,
@@ -1231,6 +1234,7 @@ impl Delivery {
             shares,
             storing: Semaphore::new(STORED_AT_ONCE),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
+            fair_use: fair_use::FairUse::new(),
             call_keys_of: Limiter::new(CALL_KEYS_OF_ONE.1, CALL_KEYS_OF_ONE.0),
             call_keys_to: Limiter::new(CALL_KEYS_TO_ONE.1, CALL_KEYS_TO_ONE.0),
             call_keys: Limiter::new(CALL_KEYS_TO_ALL.1, CALL_KEYS_TO_ALL.0),
@@ -2707,6 +2711,73 @@ impl Delivery {
             .is_ok()
     }
 
+    /// Charges what `units` of sending tokens for texts stand for to both of
+    /// `member`'s allowances in `space`, the bytes and the number; neither
+    /// where one of them lacks it.
+    pub(crate) fn charge_texts(
+        &self,
+        space: u64,
+        member: &PublicKey,
+        new: bool,
+        units: u32,
+    ) -> bool {
+        let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;
+        let stored = self.charge_bytes(member, bytes);
+        let counted = self.fair_use.take_texts(space, member, new, units).is_ok();
+        if stored && !counted {
+            self.give_back_bytes(member, bytes);
+        }
+        if counted && !stored {
+            self.fair_use.give_back_texts(space, member, new, units);
+        }
+        stored && counted
+    }
+
+    fn give_back_bytes(&self, member: &PublicKey, bytes: usize) {
+        self.stored_bytes
+            .give_back_amount(member, std::time::Instant::now(), bytes as f64);
+    }
+
+    /// Charges a text of `session`'s sent signed in, stored as `m`: its bytes,
+    /// and its number of units where `counted`. Neither where one of them is
+    /// refused.
+    async fn charge_text(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+        counted: bool,
+        now: u64,
+    ) -> Result<(), Failure> {
+        if !counted {
+            return self.charge(session, m.envelope.len());
+        }
+        let (space, member) = (community.space(), &session.identity);
+        let new = community.is_new(member, now).await;
+        let units = moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline);
+        let units = u32::try_from(units).unwrap_or(u32::MAX);
+        let numbered = self.fair_use.take_texts(space, member, new, units);
+        let stored = self.charge(session, m.envelope.len());
+        let Err(wait) = numbered else {
+            if stored.is_err() {
+                self.fair_use.give_back_texts(space, member, new, units);
+            }
+            return stored;
+        };
+        if stored.is_ok() {
+            self.give_back_bytes(member, m.envelope.len());
+        }
+        let mut refused = ApiError::new(
+            ErrorCode::RateLimited,
+            format!(
+                "You're sending a lot. Your message goes {}.",
+                wait::after(wait)
+            ),
+        );
+        refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
+        Err(refused.into())
+    }
+
     /// Charges a control message of `bytes` to what a member may store
     /// while timed out. Nobody sees one, so without this they could go on
     /// filling a channel.
@@ -2898,7 +2969,10 @@ impl Delivery {
             || ((m.thread != 0 || m.pins)
                 && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
-            || (m.headline && m.thread == 0)
+            // Only a person's text or edit changes what a list shows: as
+            // anything else a headline would cost nothing.
+            || (m.headline
+                && (m.thread == 0 || m.control || !m.deletes.is_empty() || m.webhook_post != 0))
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
@@ -2958,7 +3032,7 @@ impl Delivery {
                     m.payment.as_ref(),
                     class,
                     m.channel,
-                    moose_crypto::tokens::tokens_for_message(m.envelope.len()),
+                    moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline),
                     now,
                 )
                 .await?;
@@ -3015,7 +3089,7 @@ impl Delivery {
                 m.payment.as_ref(),
                 class,
                 m.channel,
-                moose_crypto::tokens::tokens_for_message(m.envelope.len()),
+                moose_crypto::tokens::tokens_for_message(m.envelope.len(), false),
                 now,
             )
         };
@@ -3217,7 +3291,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
-        let (mut freed, mut lost) = (Vec::new(), false);
+        let (mut freed, mut lost, mut takes_back) = (Vec::new(), false, false);
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -3243,6 +3317,7 @@ impl Delivery {
             };
             let gone = delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?;
             lost = gone.lost;
+            takes_back = gone.now > 0 || lost;
             // One of what a failover lost shows as little as a control
             // message, for which reading is enough too.
             if gone.now == 0 && !lost {
@@ -3361,7 +3436,12 @@ impl Delivery {
                 if (m.control || lost) && community.timed_out(&session.identity, now).await {
                     self.charge_timed_out(session, m.envelope.len())?;
                 }
-                self.charge(session, m.envelope.len())?;
+                // A deletion that takes nothing back is stored as a text is.
+                let counted = !(m.control || m.pins || takes_back || m.webhook_post != 0)
+                    && !community.is_conversation()
+                    && !community.is_bot(&session.identity).await;
+                self.charge_text(community, session, m, counted, now)
+                    .await?;
             }
             (Sender::Sealed(_), Some(paid)) => paid.spend(&mut tx).await?,
             (Sender::Sealed(_), None) => {

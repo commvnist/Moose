@@ -520,6 +520,9 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
                 channel: general,
                 epoch: 1,
                 envelope: envelope(0, number, sent),
+                // More come than the owner may send as texts in an hour. A
+                // key message is stored and sent out as a text is.
+                control: true,
                 ..Default::default()
             });
             let frame = pb::ClientFrame {

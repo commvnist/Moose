@@ -93,10 +93,12 @@ fn batches_are_bounded_and_counted_by_size() {
             .is_err()
     );
     assert!(key.issue(&issued, &[vec![1; 32]]).is_err());
-    assert_eq!(tokens_for_message(0), 1);
-    assert_eq!(tokens_for_message(4096), 1);
-    assert_eq!(tokens_for_message(4097), 2);
-    assert_eq!(tokens_for_message(65536), 16);
+    assert_eq!(tokens_for_message(0, false), 1);
+    assert_eq!(tokens_for_message(4096, false), 1);
+    assert_eq!(tokens_for_message(4097, false), 2);
+    assert_eq!(tokens_for_message(65536, false), 16);
+    assert_eq!(tokens_for_message(0, true), 5);
+    assert_eq!(tokens_for_message(4097, true), 6);
     assert_eq!(tokens_for_upload(1), 1);
     assert_eq!(tokens_for_upload(3 << 20), 3);
     assert!(period_open(10, 10 * 3600 + 5));

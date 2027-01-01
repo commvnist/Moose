@@ -8,6 +8,15 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **A member may send 600 texts an hour in a community, and a new one 200:**
+  one who joined less than a day ago and has no role. A long text counts as
+  several, and one that changes how a post is listed as five. A new member may
+  send 5 messages with mentions an hour beyond the first few. A text over the
+  limit waits and goes by itself. Bots, webhooks and conversations have no such
+  limit. The server learns nothing new from it about who writes.
+
 ### Fixed
 
 - **A message written while its sender was cut off can now be read by those who

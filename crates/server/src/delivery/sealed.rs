@@ -29,7 +29,6 @@ use crate::community::{CommunityService, Failure, MayMention, Mentioner};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{To, client_ip, now_seconds};
 use crate::identity::Session;
-use crate::limits::Limiter;
 use moose_proto::v1::response::Result as Reply;
 
 /// Batches one `GetSendTokens` may ask for.
@@ -45,10 +44,6 @@ pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 102
 /// sent it.
 const PER_SECOND: f64 = 10.0;
 const BURST: f64 = 200.0;
-/// Mention tokens a member gets an hour beyond the free ones. A sealed
-/// message that wakes people names nobody the server could stop, so this
-/// bounds how many one member can send.
-const MENTIONS_PER_HOUR: f64 = 30.0;
 
 /// How far into an hour apps still spend tokens of the hour before, before
 /// they fetch new ones (seconds). Later ones are taken too, for apps whose
@@ -69,8 +64,6 @@ pub struct Tokens {
     free: Mutex<HashMap<FreeKey, (u64, u32)>>,
     /// Sealed requests per client network.
     pub limits: crate::limits::ClientLimiter,
-    /// Mention tokens each member may still have, of both classes.
-    mentions: Limiter<PublicKey>,
 }
 
 impl Tokens {
@@ -96,18 +89,7 @@ impl Tokens {
             public,
             free: Mutex::new(HashMap::new()),
             limits: crate::limits::ClientLimiter::new(PER_SECOND, BURST),
-            mentions: Limiter::new(MENTIONS_PER_HOUR / 3600.0, MENTIONS_PER_HOUR),
         })
-    }
-
-    /// Charges `count` mention tokens to `member`, if they may have them.
-    fn charge_mentions(&self, member: &PublicKey, count: u32) -> bool {
-        let count = f64::from(count);
-        count <= MENTIONS_PER_HOUR
-            && self
-                .mentions
-                .take_amount(member, Instant::now(), count)
-                .is_ok()
     }
 
     /// How many of `count` tokens for `member`, `channel` and `class` in
@@ -254,10 +236,20 @@ pub async fn issue(
                     let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
                     app.media.charge(&session.identity, bytes).await?
                 }
+                // Both kinds of mention come from one allowance.
                 Class::Mention | Class::MentionAll => {
-                    app.tokens.charge_mentions(&session.identity, charged)
+                    let new = community.is_new(&session.identity, now).await;
+                    app.delivery
+                        .fair_use
+                        .take_mentions(space, &session.identity, new, charged)
+                        .is_ok()
                 }
-                _ => app
+                Class::Send | Class::SendFiles => {
+                    let new = community.is_new(&session.identity, now).await;
+                    app.delivery
+                        .charge_texts(space, &session.identity, new, charged)
+                }
+                Class::Control => app
                     .delivery
                     .charge_bytes(&session.identity, charged as usize * token::TOKEN_BYTES),
             };

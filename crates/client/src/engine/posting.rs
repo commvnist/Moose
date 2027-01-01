@@ -87,13 +87,18 @@ impl Engine {
                 self.unsaid(channel, &content, true);
             }
         }
+        let now_ms = self.out.clock.now_ms;
+        for channel in self.slot_channels(slot) {
+            if let Some(until) = self.outbox.held_until(channel, now_ms) {
+                self.groups.look_by(slot, until);
+            }
+        }
         let group = self.groups.group_of(slot);
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
-                && self
-                    .outbox
-                    .front(*c)
-                    .is_some_and(|next| !self.waits(*c, next))
+                && self.outbox.front(*c).is_some_and(|next| {
+                    !self.waits(*c, next) && !self.outbox.over_limit(*c, next, now_ms)
+                })
         });
         if self.groups.wants_sync(slot) {
             self.idle(slot);
@@ -162,6 +167,19 @@ impl Engine {
             }
             return self.send_next(slot);
         }
+        let library = self.replay.community.as_ref().is_some_and(|c| {
+            let channel = c.channels.get(&channel);
+            channel.is_some_and(|ch| ch.library)
+        });
+        // Said of each try by what it says, so a text queued again is marked
+        // as it was. A headline takes more tokens.
+        let headline = match self.outbox.front(channel) {
+            Some(Outgoing::Text(t)) if !taken_back => {
+                let thread = t.thread().map(|t| t.id).filter(|&id| id != 0);
+                rich::is_headline(&t.content, thread, library)
+            }
+            _ => false,
+        };
         // A text goes sealed where the wallet pays for it; one waiting for
         // tokens goes once they come. A relayed webhook post goes signed in:
         // the server checks who may relay it. So does one with a file that
@@ -171,7 +189,8 @@ impl Engine {
                 let files = t.files().len();
                 let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
                 let bytes = self.sealed_bytes(&t.content);
-                (sealed == files).then(|| (files > 0, mentions::wake_hints(t.body()), bytes))
+                let count = moose_core::tokens::tokens_for_message(bytes, headline);
+                (sealed == files).then(|| (files > 0, mentions::wake_hints(t.body()), count))
             }
             _ => None,
         };
@@ -206,8 +225,8 @@ impl Engine {
                     return self.send_next(slot);
                 }
             }
-        } else if let Some((files, wake, bytes)) = plain {
-            match self.text_plan(channel, files, wake.as_ref(), bytes) {
+        } else if let Some((files, wake, count)) = plain {
+            match self.text_plan(channel, files, wake.as_ref(), count) {
                 TextPlan::Sealed { class, mention: of } => {
                     mention = of;
                     Some(class)
@@ -307,13 +326,6 @@ impl Engine {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
         };
-        let library = self.replay.community.as_ref().is_some_and(|c| {
-            let channel = c.channels.get(&channel);
-            channel.is_some_and(|ch| ch.library)
-        });
-        // Said of each try by what it says, so a text queued again is marked
-        // as it was.
-        let headline = rich::is_headline(&content, (thread != 0).then_some(thread), library);
         // Who stands behind a member key goes with every text, so whichever
         // of them another device opens tells it.
         let epoch = group.channel_epoch(channel).expect("checked above");
@@ -372,7 +384,7 @@ impl Engine {
         };
         let hash = moose_e2ee::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
-        let count = moose_core::tokens::tokens_for_message(envelope.len());
+        let count = moose_core::tokens::tokens_for_message(envelope.len(), headline);
         let payment = seal.and_then(|class| self.outbox.pay(channel, class, count));
         if deletion.is_some() && seal.is_some() && payment.is_none() {
             // Not one that deletes: it would tell who sent the messages.
