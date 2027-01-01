@@ -122,6 +122,22 @@ pub fn entries() -> Seeds {
                     slowmode_seconds: Some(0),
                     ..Default::default()
                 })),
+                owner(Change::CreateChannel(pb::CreateChannel {
+                    name: "downloads".into(),
+                    library: true,
+                    ..Default::default()
+                })),
+                owner(Change::EditChannel(pb::EditChannel {
+                    channel: next + 1,
+                    tags: Some(pb::ForumTags {
+                        tags: vec![pb::ForumTag {
+                            id: 1,
+                            name: "bug".into(),
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                })),
                 owner(Change::EditCategory(pb::EditCategory {
                     category: next,
                     name: Some("newer".into()),

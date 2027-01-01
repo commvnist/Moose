@@ -155,6 +155,7 @@ pub fn join(person: &Person, code: &[u8]) -> PbChange {
 pub fn channel(name: &str, category: Id) -> PbChange {
     PbChange::CreateChannel(pb::CreateChannel {
         forum: false,
+        library: false,
         sealed_name: Default::default(),
         sealed_topic: Default::default(),
         kind: pb::ChannelKind::Text as i32,

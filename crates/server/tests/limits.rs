@@ -56,6 +56,8 @@ fn upload(channel: u64, size: u64) -> pb::CreateUpload {
         size,
         read_hash: vec![1; 32],
         payment: None,
+        set: Vec::new(),
+        list: false,
     }
 }
 

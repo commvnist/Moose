@@ -428,6 +428,8 @@ const PINNED_IMPORTED = {
     [20, "singular PinList pins"],
     [21, "singular KeysTold keys_told"],
     [22, "singular KeysWanted keys_wanted"],
+    [23, "singular PostState post_state"],
+    [24, "singular PollVote poll_vote"],
   ],
   "CreateCategory": [[1, "singular string name"], [2, "singular int64 position"], [30, "singular bytes sealed_name"]],
   "CreateChannel": [
@@ -440,6 +442,7 @@ const PINNED_IMPORTED = {
     [30, "singular bytes sealed_name"],
     [31, "singular bytes sealed_topic"],
     [50, "singular bool forum"],
+    [60, "singular bool library"],
   ],
   "CreateInvite": [
     [1, "singular bytes code_hash"],
@@ -475,6 +478,9 @@ const PINNED_IMPORTED = {
     [4, "repeated LinkPreview previews"],
     [5, "singular bytes target_ref"],
     [60, "singular bool deleted"],
+    [70, "singular string title"],
+    [71, "singular PostTags tags"],
+    [72, "singular LibraryEdit library"],
   ],
   "EditBot": [[1, "singular bytes bot"], [2, "repeated ChannelGrant grants"], [3, "singular Signed card"]],
   "EditCategory": [
@@ -493,6 +499,8 @@ const PINNED_IMPORTED = {
     [20, "optional uint32 slowmode_seconds"],
     [30, "optional bytes sealed_name"],
     [31, "optional bytes sealed_topic"],
+    [60, "singular ForumTags tags"],
+    [70, "optional uint64 signed_until"],
   ],
   "EditRole": [
     [1, "singular uint64 role"],
@@ -506,6 +514,8 @@ const PINNED_IMPORTED = {
   "EntriesDelivery": [[1, "repeated Signed entries"]],
   "EntriesRequest": [[1, "singular uint64 after"], [2, "singular uint64 through"], [3, "singular bytes device"]],
   "EpochKey": [[1, "singular uint64 epoch"], [2, "singular bytes key"]],
+  "ForumTag": [[1, "singular uint32 id"], [2, "singular string name"], [3, "singular bytes sealed_name"]],
+  "ForumTags": [[1, "repeated ForumTag tags"]],
   "Found": [
     [1, "singular string name"],
     [2, "singular Signed owner_document"],
@@ -539,6 +549,17 @@ const PINNED_IMPORTED = {
   "Keywords": [[1, "repeated string terms"], [2, "repeated string allow"]],
   "Kick": [[1, "singular bytes member"], [2, "singular string reason"], [30, "singular bytes sealed_reason"]],
   "Leave": [],
+  "LibraryAddition": [[1, "singular uint64 version"], [2, "singular bytes version_ref"], [3, "singular LibraryFiles files"]],
+  "LibraryEdit": [[1, "singular bool pre_release"], [2, "singular bool withdrawn"], [3, "singular string reason"]],
+  "LibraryFile": [[1, "singular Attachment file"], [2, "singular bytes sha256"]],
+  "LibraryFiles": [[1, "repeated LibraryFile files"], [2, "singular Attachment list"]],
+  "LibraryItem": [[1, "singular LibraryKind kind"]],
+  "LibraryVersion": [
+    [1, "singular bool pre_release"],
+    [2, "singular uint32 number"],
+    [3, "singular bytes made_from"],
+    [4, "singular LibraryFiles files"],
+  ],
   "LinkPreview": [
     [1, "singular string url"],
     [2, "singular string title"],
@@ -556,6 +577,15 @@ const PINNED_IMPORTED = {
   "OlderKey": [[1, "singular bytes key_id"], [2, "singular bytes sealed"]],
   "PinList": [[1, "repeated PinnedMessage messages"]],
   "PinnedMessage": [[1, "singular uint64 id"], [2, "singular bytes hash"]],
+  "Poll": [[1, "repeated string options"], [2, "singular bool several"], [3, "singular uint64 ends_at"]],
+  "PollVote": [[1, "singular uint64 target"], [2, "singular bytes target_ref"], [3, "repeated uint32 choices"]],
+  "PostState": [
+    [1, "singular uint64 target"],
+    [2, "singular bytes target_ref"],
+    [3, "singular bool closed"],
+    [4, "singular bool solved"],
+  ],
+  "PostTags": [[1, "repeated uint32 ids"]],
   "Reaction": [
     [1, "singular uint64 target"],
     [2, "singular string emoji"],
@@ -617,6 +647,11 @@ const PINNED_IMPORTED = {
     [41, "singular Command command"],
     [110, "singular CallNote call"],
     [111, "singular uint64 first_sent_at"],
+    [120, "singular LibraryItem library_item"],
+    [121, "singular LibraryVersion library_version"],
+    [122, "singular LibraryAddition library_addition"],
+    [130, "repeated uint32 tags"],
+    [140, "singular Poll poll"],
   ],
   "Timeout": [
     [1, "singular bytes member"],
@@ -635,6 +670,7 @@ const PINNED_ENUMS = {
   "CallNote": [["CALL_NOTE_NONE", 0], ["CALL_NOTE_MISSED", 1], ["CALL_NOTE_DECLINED", 2]],
   "ChannelKind": [["CHANNEL_KIND_TEXT", 0], ["CHANNEL_KIND_VOICE", 1]],
   "JoinPolicy": [["JOIN_POLICY_INVITE_ONLY", 0], ["JOIN_POLICY_OPEN", 1]],
+  "LibraryKind": [["LIBRARY_KIND_UNSPECIFIED", 0], ["LIBRARY_KIND_RELEASES", 1], ["LIBRARY_KIND_DOCUMENT", 2]],
   "MoveReason": [["MOVE_REASON_MANUAL", 0], ["MOVE_REASON_PLACEMENT", 1], ["MOVE_REASON_FAILOVER", 2]],
   "ReplicaHomes": [["REPLICA_HOMES_UNSPECIFIED", 0], ["REPLICA_HOMES_ON", 1], ["REPLICA_HOMES_OFF", 2]],
   "SpaceKind": [["SPACE_KIND_COMMUNITY", 0], ["SPACE_KIND_DIRECT", 1], ["SPACE_KIND_GROUP", 2]],

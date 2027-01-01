@@ -714,7 +714,7 @@ export type Request =
 /// identity keys and permissions bit sets.
 export type Action =
   | { kind: "createCategory"; name: string }
-  | { kind: "createChannel"; name: string; voice?: boolean; forum?: boolean; category?: number; slowmode?: number }
+  | { kind: "createChannel"; name: string; voice?: boolean; forum?: boolean; library?: boolean; category?: number; slowmode?: number }
   | {
       kind: "editChannel";
       channel: number;
@@ -724,6 +724,8 @@ export type Action =
       position?: number;
       synced?: boolean;
       slowmode?: number;
+      /// A forum's tags, in place of those it has.
+      tags?: { id: number; name: string }[];
     }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   /// `ref`: the message's own, so that no other is deleted that has its
@@ -972,6 +974,12 @@ export interface Channel {
   /// A text channel whose top-level messages are titled posts, each read
   /// with its thread.
   forum: boolean;
+  /// A text channel whose top-level messages are items with versions.
+  library?: boolean;
+  /// The tags a forum's posts may carry.
+  tags?: { id: number; name: string }[];
+  /// Until when texts here go signed in, Unix seconds; 0: off.
+  signedUntil?: number;
   category: number | null;
   position: number;
   canView: boolean;

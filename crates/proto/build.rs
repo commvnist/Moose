@@ -46,6 +46,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".moose.v1.ServerFrame.frame",
             "#[allow(clippy::large_enum_variant)]",
         )
+        // Nearly every content is a text, by far the largest: likewise.
+        .enum_attribute(
+            ".moose.v1.Content.kind",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         .compile_fds(descriptors)?;
     Ok(())
 }

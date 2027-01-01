@@ -50,9 +50,12 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_TOPIC: usize = 1024;
 const MAX_NICKNAME: usize = 32;
+const MAX_TAG_NAME: usize = 30;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
+/// The most tags a forum has.
+pub const MAX_TAGS: usize = 20;
 /// The longest slow mode: one text per member every 6 hours.
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
 /// How long a message that disappears may stay, in seconds: a day to a year.
@@ -177,6 +180,16 @@ pub struct Category {
     pub overwrites: BTreeMap<Subject, Overwrite>,
 }
 
+/// One of a forum's tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    /// What posts name it by: not 0, and no other tag of the channel.
+    pub id: u32,
+    pub name: String,
+    /// The name sealed under the log's names key (crate::names), or empty.
+    pub sealed_name: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Channel {
     pub kind: ChannelKind,
@@ -189,6 +202,13 @@ pub struct Channel {
     /// A text channel shown as a forum: its top-level messages are posts
     /// with titles, each with its replies as its thread.
     pub forum: bool,
+    /// A text channel shown as a library: its top-level messages are items,
+    /// each with its versions in its thread. Never a forum as well.
+    pub library: bool,
+    /// The tags a forum's posts may carry, at most [`MAX_TAGS`].
+    pub tags: Vec<Tag>,
+    /// Until when texts here go signed in, Unix seconds; 0: off.
+    pub signed_until: u64,
     /// When true, the channel uses its category's overwrites.
     pub synced: bool,
     pub overwrites: BTreeMap<Subject, Overwrite>,
@@ -582,6 +602,24 @@ fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<
     let length = text.chars().count();
     if length < min || length > max || text.chars().any(char::is_control) {
         return Err(EntryError::Limit(what));
+    }
+    Ok(())
+}
+
+/// Whether `channel` may be given `tags` in place of its own.
+fn check_tags(channel: &Channel, tags: &[pb::ForumTag]) -> Result<(), EntryError> {
+    if !channel.forum {
+        return Err(EntryError::Invalid("only a forum has tags"));
+    }
+    if tags.len() > MAX_TAGS {
+        return Err(EntryError::Limit("tags"));
+    }
+    let mut ids = BTreeSet::new();
+    for tag in tags {
+        if tag.id == 0 || !ids.insert(tag.id) {
+            return Err(EntryError::Invalid("a tag needs an id of its own, not 0"));
+        }
+        check_text(&tag.name, 1, MAX_TAG_NAME, "tag name")?;
     }
     Ok(())
 }
@@ -2110,6 +2148,9 @@ impl Community {
                     cx.sequence,
                     Channel {
                         forum: c.forum && kind == ChannelKind::Text,
+                        library: c.library && !c.forum && kind == ChannelKind::Text,
+                        tags: Vec::new(),
+                        signed_until: 0,
                         kind,
                         name: c.name,
                         topic: c.topic,
@@ -2146,6 +2187,9 @@ impl Community {
                     .channels
                     .get_mut(&c.channel)
                     .ok_or(EntryError::NotFound("channel"))?;
+                if let Some(tags) = &c.tags {
+                    check_tags(channel, &tags.tags)?;
+                }
                 let access_before = (channel.category, channel.synced);
                 if let Some(name) = c.name {
                     channel.name = name;
@@ -2154,6 +2198,17 @@ impl Community {
                 if let Some(topic) = c.topic {
                     channel.topic = topic;
                     channel.sealed_topic = c.sealed_topic.unwrap_or_default();
+                }
+                if let Some(tags) = c.tags {
+                    channel.tags = tags
+                        .tags
+                        .into_iter()
+                        .map(|t| Tag {
+                            id: t.id,
+                            name: t.name,
+                            sealed_name: t.sealed_name,
+                        })
+                        .collect();
                 }
                 if let Some(position) = c.position {
                     channel.position = position;

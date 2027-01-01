@@ -386,9 +386,10 @@ fn describe(
             }
             let name = text(Field::ChannelName, &c.name, &c.sealed_name);
             then.name_channel(sequence, name);
-            let kind = match (voice, c.forum) {
-                (true, _) => "made the voice channel ",
-                (_, true) => "made the forum ",
+            let kind = match (voice, c.forum, c.library) {
+                (true, ..) => "made the voice channel ",
+                (_, true, _) => "made the forum ",
+                (_, _, true) => "created the library ",
                 _ => "made the channel ",
             };
             line("channels", vec![say(kind), then.name(sequence, "")])
@@ -439,11 +440,20 @@ fn describe(
                 Some(false) => said.push(vec![say("gave it permissions of its own")]),
                 None => {}
             }
-            if c.position.is_some() && said.is_empty() {
+            let tags_alone = c.tags.is_some() && said.is_empty();
+            if c.tags.is_some() && !tags_alone {
+                said.push(vec![say("changed its tags")]);
+            }
+            if c.position.is_some() && said.is_empty() && !tags_alone {
                 said.push(vec![say("moved it in the list")]);
             }
-            let mut parts = vec![say("changed "), was, say(": ")];
-            parts.append(&mut all_of(said, vec![say("nothing")]));
+            let parts = if tags_alone {
+                vec![say("changed the tags of "), was]
+            } else {
+                let mut parts = vec![say("changed "), was, say(": ")];
+                parts.append(&mut all_of(said, vec![say("nothing")]));
+                parts
+            };
             line("channels", parts)
         }
         Change::DeleteChannel(c) => line(
@@ -912,6 +922,46 @@ mod tests {
             limit: 1,
         };
         assert_eq!(sentences(changes, &bens), ["people: left"]);
+    }
+
+    #[test]
+    fn a_library_and_new_tags_are_told() {
+        let library = pb::CreateChannel {
+            name: "downloads".into(),
+            library: true,
+            ..Default::default()
+        };
+        let forum = pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        };
+        let tags = |channel, name: Option<&str>| pb::EditChannel {
+            channel,
+            name: name.map(str::to_owned),
+            tags: Some(pb::ForumTags::default()),
+            ..Default::default()
+        };
+        let changes = vec![
+            (ANA, Change::CreateChannel(library)),
+            (ANA, Change::CreateChannel(forum)),
+            (ANA, Change::EditChannel(tags(1, None))),
+            (ANA, Change::EditChannel(tags(1, Some("plans")))),
+        ];
+        let all = Query {
+            person: vec![],
+            kind: None,
+            limit: 10,
+        };
+        assert_eq!(
+            sentences(changes, &all),
+            [
+                "channels: changed #ideas: renamed it to #plans and changed its tags",
+                "channels: changed the tags of #ideas",
+                "channels: made the forum #ideas",
+                "channels: created the library #downloads",
+            ]
+        );
     }
 
     #[test]

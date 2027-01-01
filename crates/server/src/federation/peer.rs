@@ -852,6 +852,9 @@ pub async fn messages(
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
             disappears_after: crate::expiry::lifetime(server_time, expires_at),
+            headline: false,
+            release: Vec::new(),
+            files: 0,
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -889,6 +892,8 @@ pub async fn messages(
                         message: u(message),
                         attached_at: u(attached_at),
                         created_at: u(created_at),
+                        release: Vec::new(),
+                        list: false,
                     }
                 },
             )
@@ -1211,6 +1216,9 @@ mod tests {
             deletes: vec![deletion; moose_log::deletion::MAX_DELETIONS],
             deleted_hash: vec![1; 32],
             disappears_after: u32::MAX,
+            headline: true,
+            release: vec![1; 16],
+            files: u32::MAX,
         };
         let blob = pb::PeerBlob {
             id: vec![1; 16],
@@ -1221,6 +1229,8 @@ mod tests {
             message: u64::MAX,
             attached_at: u64::MAX,
             created_at: u64::MAX,
+            release: vec![1; 16],
+            list: true,
         };
         let messages = MESSAGES_PAGE as usize;
         page(&pb::PeerMessages {

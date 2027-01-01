@@ -757,6 +757,8 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
         size: 4,
         read_hash: vec![1; 32],
         payment: None,
+        set: Vec::new(),
+        list: false,
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")
@@ -812,6 +814,8 @@ async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
         size: 4,
         read_hash: vec![1; 32],
         payment: None,
+        set: Vec::new(),
+        list: false,
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")

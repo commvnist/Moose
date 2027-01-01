@@ -150,6 +150,8 @@ async fn set_wake(
         .request(Request::SetWake(pb::SetWake {
             token: token.to_vec(),
             level: level as i32,
+            channels: Vec::new(),
+            threads: Vec::new(),
         }))
         .await
         .map(|_| ())
@@ -572,6 +574,8 @@ async fn a_relayed_conversation_wakes_its_member_through_the_hub_and_home() {
         Request::SetWake(pb::SetWake {
             token,
             level: pb::WakeLevel::Mentions as i32,
+            channels: Vec::new(),
+            threads: Vec::new(),
         }),
     )
     .await
@@ -1115,6 +1119,8 @@ async fn relayed(a: &TestServer, b: &TestServer) -> Relayed {
     let set = Request::SetWake(pb::SetWake {
         token,
         level: pb::WakeLevel::Mentions as i32,
+        channels: Vec::new(),
+        threads: Vec::new(),
     });
     for request in [Request::OpenSpace(pb::OpenSpace::default()), set] {
         through_home(&mut at_b_bob, &chat.bob, chat.space, request)

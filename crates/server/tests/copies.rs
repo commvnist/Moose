@@ -584,6 +584,8 @@ async fn no_hub_can_tell_the_id_a_file_is_kept_under_beside_anothers() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     let mut learnt = Vec::new();
     for server in [&all[1], &all[0]] {
@@ -648,6 +650,8 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     for space in [21, 22] {
         note(a, space, &listed).await;
@@ -926,6 +930,8 @@ async fn a_file_is_read_from_the_conversation_the_app_names() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     for space in [21u8, 22] {
         sqlx::query(

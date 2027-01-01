@@ -3383,6 +3383,7 @@ impl Delivery {
             last_reply: 0,
             deletion: !m.deletes.is_empty(),
             deleted_hash: Vec::new(),
+            headline: false,
         };
         let after = After {
             events: self.events.clone(),
@@ -3672,6 +3673,7 @@ impl Delivery {
                     deletion: r.get(10),
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                     last_reply: r.get::<Option<i64>, _>(12).map_or(0, u),
+                    headline: false,
                 })
                 .collect(),
             control_apart,

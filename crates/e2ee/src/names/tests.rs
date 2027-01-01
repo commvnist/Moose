@@ -731,3 +731,52 @@ fn measure_10_000_names_keys() {
         started.elapsed()
     );
 }
+
+#[test]
+fn tag_names_are_sealed_and_open_again() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let forum = log
+        .by(
+            &owner,
+            PbChange::CreateChannel(pb::CreateChannel {
+                name: "ideas".into(),
+                forum: true,
+                ..Default::default()
+            }),
+        )
+        .sequence;
+    let tag = |id, name: &str| pb::ForumTag {
+        id,
+        name: name.into(),
+        sealed_name: Vec::new(),
+    };
+    let mut change = Change::EditChannel(pb::EditChannel {
+        channel: forum,
+        tags: Some(pb::ForumTags {
+            tags: vec![tag(1, "bug"), tag(2, "question")],
+        }),
+        ..Default::default()
+    });
+    assert!(writes_name(&change, true));
+    seal_change(&mut change, &KEY, true);
+    let Change::EditChannel(edit) = &change else {
+        unreachable!()
+    };
+    for tag in &edit.tags.as_ref().unwrap().tags {
+        assert_eq!(tag.name, PLACEHOLDER);
+        assert_eq!(open_text(&KEY, Field::ChannelName, &tag.sealed_name), None);
+    }
+    log.by(&owner, change);
+    assert_eq!(names_under(&log.state).len(), 2);
+    let names = |keys: &NamesKeys| {
+        let channel = &shown(&log.state, keys).channels[&forum];
+        channel
+            .tags
+            .iter()
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&held(KEY)), ["bug", "question"]);
+    assert_eq!(names(&NamesKeys::default()), [PLACEHOLDER; 2]);
+}

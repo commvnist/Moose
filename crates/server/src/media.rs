@@ -1109,6 +1109,8 @@ impl Media {
                         message: u(message),
                         attached_at: u(attached_at),
                         created_at: u(created_at),
+                        release: Vec::new(),
+                        list: false,
                     }
                 },
             )

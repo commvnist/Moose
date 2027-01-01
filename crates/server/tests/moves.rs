@@ -614,6 +614,8 @@ async fn a_copy_takes_no_file_of_another_conversation() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     bring(a, other, &listed, &[1; 4]).await;
     let holder: i64 =
@@ -1586,6 +1588,8 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     bring(a, other, &listed, &[1; 4]).await;
     let file: (i64, Option<i64>) = sqlx::query_as(
@@ -1671,6 +1675,8 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
+        release: Vec::new(),
+        list: false,
     };
     let media = &a.app.media;
     let noted = media.note_missing(&mut tx, other, &listed).await;

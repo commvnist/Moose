@@ -1834,6 +1834,8 @@ impl File {
             channel,
             size: self.sealed.len() as u64,
             read_hash: Sha256::digest(self.secret).to_vec(),
+            set: Vec::new(),
+            list: false,
         }
     }
 
@@ -2129,6 +2131,8 @@ async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_
         channel,
         size,
         read_hash: read_hash.clone(),
+        set: Vec::new(),
+        list: false,
     };
     client
         .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
@@ -2405,6 +2409,8 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
         channel,
         size: 350_000_000,
         read_hash: vec![n; 32],
+        set: Vec::new(),
+        list: false,
     };
     let first = client.create_upload(big(1)).await.unwrap();
     let second = client.create_upload(big(2)).await.unwrap();

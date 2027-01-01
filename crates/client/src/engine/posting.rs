@@ -427,6 +427,8 @@ impl Engine {
                 delete_tag,
                 deletes,
                 disappears_after,
+                headline: false,
+                set: Vec::new(),
             }),
         );
         Ok(())
