@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+// What these do on loading runs in this order, and their stylesheets stand in
+// it (`calls.css` before `status.css`): keep them first.
+import "./AccountNotices";
 import { appServers } from "./appServers";
-import { calls, useInCall } from "./calls/live";
+import "./Blocking";
+import "./calls/CallStage";
+import "./calls/Ringing";
 import { seedSteps } from "./steps";
+import "./HelpFromFriends";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { calls, useInCall } from "./calls/live";
 import { stepAtStart } from "./ui/back";
 import { Leaving, useLeaving, useStays } from "./Leaving";
 import { APP } from "./shared/name";
