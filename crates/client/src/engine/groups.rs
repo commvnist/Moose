@@ -1,6 +1,8 @@
 //! The engine's part in the channels' groups: what it lends them, the order of
 //! what they do together with other modules, and what the app asks of them.
 
+use moose_e2ee::encryption::Group;
+
 use crate::divergence::Divergence;
 use crate::groups::apart::Now;
 use crate::groups::{Around, Groups, Online};
@@ -75,6 +77,34 @@ impl Engine {
 
     pub(crate) fn now_in(&self, channel: Id) -> Now {
         self.groups.now_in(&self.groups_around(), channel)
+    }
+
+    pub(crate) fn stands_in_another(&mut self, slot: Id, channel: Id) {
+        let (groups, around, _) = self.groups_parts();
+        let Some((now, ids)) = groups.stands_in_another(&around, slot, channel) else {
+            return;
+        };
+        self.load_told(channel, ids);
+        self.groups.ask_soon(channel, now);
+    }
+
+    /// The slot's group took a step.
+    pub(crate) fn stepped(&mut self, slot: Id) {
+        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let channels = group.map(Group::channels).unwrap_or_default();
+        for channel in channels {
+            let (groups, around, _) = self.groups_parts();
+            let ids = groups.stepped_in(&around, slot, channel);
+            self.load_told(channel, ids);
+        }
+    }
+
+    pub(crate) fn stays_saved(&self) -> Vec<pb::ChannelStay> {
+        self.groups.stays_saved()
+    }
+
+    pub(crate) fn restore_stays(&mut self, stays: &[pb::ChannelStay]) {
+        self.groups.restore_stays(stays);
     }
 
     pub(crate) fn told_keys_wakeup(&self) -> Option<u64> {

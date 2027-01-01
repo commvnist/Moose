@@ -1014,10 +1014,10 @@ impl Groups {
         if started {
             host.slots_mut().entry(slot).or_default().alone_with = None;
             for channel in host.slot_carries(slot) {
-                self.stands_in_another(host, slot, channel);
+                host.stands_in_another(self, slot, channel);
             }
         } else {
-            self.stepped(host, slot);
+            host.stepped(self, slot);
         }
     }
 

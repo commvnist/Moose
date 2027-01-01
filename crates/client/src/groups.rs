@@ -584,22 +584,6 @@ impl Engine {
         result
     }
 
-    pub(crate) fn stands_in_another(&mut self, slot: Id, channel: Id) {
-        self.with_groups(|groups, host| groups.stands_in_another(host, slot, channel));
-    }
-
-    pub(crate) fn stepped(&mut self, slot: Id) {
-        self.with_groups(|groups, host| groups.stepped(host, slot));
-    }
-
-    pub(crate) fn stays_saved(&self) -> Vec<pb::ChannelStay> {
-        self.groups.stays_saved(&GroupsView::new(self))
-    }
-
-    pub(crate) fn restore_stays(&mut self, stays: &[pb::ChannelStay]) {
-        self.with_groups(|groups, host| groups.restore_stays(host, stays));
-    }
-
     pub(crate) fn judge_opening(
         &self,
         signed: &Signed,

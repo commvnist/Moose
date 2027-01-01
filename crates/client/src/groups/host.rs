@@ -4,9 +4,8 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Device;
 
-use super::{Around, Groups};
+use super::Groups;
 use crate::divergence::taken_over::Unsettled;
-use crate::out::Out;
 use crate::{
     ChannelKeys, ClientError, Engine, Event, Id, Keep, Keys, Outgoing, Pending, Readers, Request,
     ServerClock, Signed, Slot,
@@ -63,20 +62,12 @@ impl<'a> GroupsHost<'a> {
         result
     }
 
-    /// Runs a method that no longer takes the host.
-    pub(super) fn turned<T>(
-        &mut self,
-        state: &mut Groups,
-        f: impl FnOnce(&mut Groups, &Around<'_>, &mut Out) -> T,
-    ) -> T {
-        self.with_state(state, |engine| {
-            let (groups, around, out) = engine.groups_parts();
-            f(groups, &around, out)
-        })
+    pub(super) fn stands_in_another(&mut self, state: &mut Groups, slot: Id, channel: Id) {
+        self.with_state(state, |engine| engine.stands_in_another(slot, channel));
     }
 
-    pub(super) fn load_told(&mut self, state: &mut Groups, channel: Id, ids: Vec<u64>) {
-        self.with_state(state, |engine| engine.load_told(channel, ids));
+    pub(super) fn stepped(&mut self, state: &mut Groups, slot: Id) {
+        self.with_state(state, |engine| engine.stepped(slot));
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -125,12 +116,6 @@ impl<'a> GroupsHost<'a> {
 
     pub(super) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
         &mut self.0.groups.slots
-    }
-
-    pub(super) fn channels_and_slots_mut(
-        &mut self,
-    ) -> (&mut BTreeMap<Id, ChannelKeys>, &mut BTreeMap<Id, Slot>) {
-        (&mut self.0.groups.channels, &mut self.0.groups.slots)
     }
 
     pub(super) fn channels_mut_and_slots(
