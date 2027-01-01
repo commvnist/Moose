@@ -251,7 +251,105 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
+    use moose_core::community::{ChannelKind, benchmark_log};
+    use moose_core::keys::SigningKey;
+    use moose_e2ee::encryption::{GroupMode, ReaderTracker};
+
+    use super::sealed::{DeletionPlan, Pay, Signing, TextPlan};
+    use super::*;
+    use crate::history::Replay;
+    use crate::layout::Layout;
     use crate::names::names_keys::Read;
+    use crate::out::Out;
+    use crate::{Intent, Pending};
+
+    /// In slow mode only what deletes goes sealed, and no deletion goes
+    /// signed in unless the person agreed.
+    #[test]
+    fn a_slow_mode_channel_takes_texts_signed_in_and_deletions_sealed() {
+        let built = benchmark_log(3, 10).unwrap();
+        let mut community = built.state.clone();
+        let (&channel, _) = (community.channels.iter())
+            .find(|(_, c)| c.kind == ChannelKind::Text)
+            .expect("a text channel");
+        community
+            .channels
+            .get_mut(&channel)
+            .unwrap()
+            .slowmode_seconds = 0;
+        let mut replay = Replay {
+            log: built.log.clone(),
+            community: Some(community),
+            tracker: ReaderTracker::with_history(),
+            log_moved: false,
+        };
+        let layout = Layout::new(GroupMode::PerChannel);
+        let session = Session::new("chat.example", Intent::SignIn);
+        let me = SigningKey::from_seed(&built.newcomer.to_seed()).public();
+        let device = SigningKey::from_seed(&built.newcomer_device.to_seed()).public();
+        let mut out = Out::default();
+        let now = 1_800_000_000;
+        (out.clock.now, out.clock.now_ms) = (now, now * 1000);
+        fn around<'a>(
+            session: &'a Session,
+            layout: &'a Layout,
+            replay: &'a Replay,
+            (me, device): (moose_core::keys::PublicKey, moose_core::keys::PublicKey),
+            clock: Clock,
+        ) -> Around<'a> {
+            let seen = Seen {
+                layout,
+                replay,
+                me,
+                device,
+                now: clock.now,
+            };
+            Around {
+                session,
+                seen,
+                clock,
+            }
+        }
+        let mut outbox = Outbox::default();
+        outbox.set_sealed_sending(true);
+
+        // With no slow mode a text waits for the tokens it then fetches.
+        let lent = around(&session, &layout, &replay, (me, device), out.clock);
+        let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
+        assert_eq!(plan, TextPlan::Wait);
+        let fetches = |out: &Out| {
+            let asked = out.requests.pending_requests();
+            asked.filter(|p| matches!(p, Pending::Tokens)).count()
+        };
+        assert_eq!(fetches(&out), 1);
+
+        let community = replay.community.as_mut().unwrap();
+        community
+            .channels
+            .get_mut(&channel)
+            .unwrap()
+            .slowmode_seconds = 60;
+        let lent = around(&session, &layout, &replay, (me, device), out.clock);
+        let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
+        assert_eq!(plan, TextPlan::Signed);
+        let mut deletion = |mut pay, signing| {
+            let plan = outbox.deletion_plan(&lent, &mut out, channel, &mut pay, signing);
+            (plan, pay)
+        };
+        assert!(matches!(
+            deletion(Pay::Control, Signing::Never),
+            (DeletionPlan::Wait, Pay::Control)
+        ));
+        assert!(matches!(
+            deletion(Pay::Send, Signing::Never),
+            (DeletionPlan::Ask, Pay::Signed)
+        ));
+        assert!(matches!(
+            deletion(Pay::Send, Signing::IfNeeded),
+            (DeletionPlan::Signed, Pay::Signed)
+        ));
+        assert_eq!(fetches(&out), 1, "one fetch at a time");
+    }
 
     #[test]
     fn a_wait_the_server_says_counts_whether_the_log_says_more_or_less() {
