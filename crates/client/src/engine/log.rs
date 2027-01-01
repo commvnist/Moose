@@ -417,8 +417,8 @@ impl Engine {
             self.ask_posts();
         }
         self.names_caught_up(unnamed);
-        if !self.online.asked && self.signed_in() {
-            self.online.asked = true;
+        if !self.presence.online.asked && self.signed_in() {
+            self.presence.online.asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }

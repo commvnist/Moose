@@ -42,7 +42,6 @@ pub use moose_core::status::Status;
 pub use outbox::renewing::RENEWED;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
-use presence::Statuses;
 pub use presence::{Source, Wish};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

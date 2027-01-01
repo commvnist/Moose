@@ -9,7 +9,9 @@ impl Engine {
     /// Whether this device is due to share its round trips at `now_ms`:
     /// it hasn't in the hour before.
     pub fn measure_due(&self, now_ms: u64) -> bool {
-        self.measured.due(&self.device.device_key(), now_ms / 1000)
+        self.presence
+            .measured
+            .due(&self.device.device_key(), now_ms / 1000)
     }
 
     /// Shares this device's round trips to the hub and the servers the
@@ -23,7 +25,7 @@ impl Engine {
         let Some(&channel) = self.text_channel_ids().first() else {
             return;
         };
-        if !self.measured.due(&device, at) {
+        if !self.presence.measured.due(&device, at) {
             return;
         }
         self.set_time(now_ms);
@@ -36,9 +38,13 @@ impl Engine {
                     ms: *ms,
                 })
                 .collect(),
-            activity_weight: self.measured.weight(&device, at),
+            activity_weight: self.presence.measured.weight(&device, at),
         };
-        if !self.measured.take(device, &m, at, self.out.clock.now) {
+        if !self
+            .presence
+            .measured
+            .take(device, &m, at, self.out.clock.now)
+        {
             return;
         }
         let content = pb::Content {
@@ -77,7 +83,7 @@ impl Engine {
         Some(then(&moose_core::placement::Placement {
             hub: &hub,
             candidates: &candidates,
-            measurements: self.measured.list(),
+            measurements: self.presence.measured.list(),
             last_moved_at,
         }))
     }
@@ -105,7 +111,7 @@ impl Engine {
     ) -> Option<String> {
         let now = now_ms / 1000;
         let me = self.device.device_key();
-        if moose_core::placement::signer(self.measured.list(), now) != Some(me) {
+        if moose_core::placement::signer(self.presence.measured.list(), now) != Some(me) {
             return None;
         }
         let loads = loads

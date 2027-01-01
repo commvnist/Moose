@@ -38,7 +38,8 @@ pub struct Engine {
     pub(crate) names: names::Names,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     pub(crate) queued: Vec<pb::QueuedSince>,
-    pub(crate) online: presence::Online,
+    /// Who is online, their statuses, and the round trips they shared.
+    pub(crate) presence: presence::Presence,
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     pub(crate) outbox: outbox::Outbox,
@@ -61,10 +62,7 @@ pub struct Engine {
     pub(crate) open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
     pub(crate) history: history::History,
-    /// The round trips the member devices shared, to place the hub by.
-    pub(crate) measured: presence::Measured,
     pub(crate) groups: groups::Groups,
-    pub(crate) statuses: Box<Statuses>,
     /// The clock, the requests, and what goes out.
     pub(crate) out: Out,
     /// An entry joined the log since [`Engine::take_log_moved`] last
@@ -91,7 +89,7 @@ impl Engine {
             divergence: Default::default(),
             names: Default::default(),
             queued: Vec::new(),
-            online: Default::default(),
+            presence: Default::default(),
             moderation: Default::default(),
             outbox: Default::default(),
             log: Vec::new(),
@@ -106,9 +104,7 @@ impl Engine {
             unclaimable: BTreeMap::new(),
             open_channel: None,
             history: Default::default(),
-            measured: presence::Measured::default(),
             groups: Default::default(),
-            statuses: Box::default(),
             out: Default::default(),
             log_moved: false,
         })
@@ -195,7 +191,7 @@ impl Engine {
 
     /// Members with a device connected now.
     pub fn online(&self) -> &BTreeSet<PublicKey> {
-        &self.online.members
+        &self.presence.online.members
     }
 
     /// The text channels this identity may view, by position then id, with

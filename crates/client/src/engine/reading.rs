@@ -756,8 +756,12 @@ impl Engine {
                             answered.push((d.clone(), o.identity));
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
-                            self.measured
-                                .take(o.device, r, m.server_time, self.out.clock.now);
+                            self.presence.measured.take(
+                                o.device,
+                                r,
+                                m.server_time,
+                                self.out.clock.now,
+                            );
                         }
                         Some(
                             kind @ (pb::content::Kind::KeysTold(_)

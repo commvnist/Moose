@@ -111,11 +111,11 @@ impl Engine {
     }
 
     pub(crate) fn online_mut(&mut self) -> &mut BTreeSet<PublicKey> {
-        &mut self.online.members
+        &mut self.presence.online.members
     }
 
     pub(crate) fn set_online(&mut self, online: BTreeSet<PublicKey>) {
-        self.online.members = online;
+        self.presence.online.members = online;
     }
 
     pub(crate) fn group_names(&self) -> &GroupNames {
@@ -203,7 +203,7 @@ impl Engine {
     }
 
     pub(crate) fn set_presence_known(&mut self, known: bool) {
-        self.online.known = known;
+        self.presence.online.known = known;
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {

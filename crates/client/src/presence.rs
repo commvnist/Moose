@@ -104,6 +104,15 @@ pub(crate) struct Online {
     pub(crate) known: bool,
 }
 
+/// Who is there, what the members say of themselves, and the round trips
+/// their devices shared.
+#[derive(Default)]
+pub(crate) struct Presence {
+    pub(crate) online: Online,
+    pub(crate) measured: Measured,
+    pub(crate) statuses: Box<Statuses>,
+}
+
 #[derive(Default)]
 pub(crate) struct Statuses {
     /// The app shows and sets statuses ([`Engine::use_statuses`]).
@@ -1032,9 +1041,9 @@ impl Engine {
     // state back and never enters Statuses, so a callback cannot re-enter it;
     // still never call this while Statuses is already borrowed.
     fn with_statuses<T>(&mut self, f: impl FnOnce(&mut Statuses, &mut PresenceHost<'_>) -> T) -> T {
-        let mut statuses = std::mem::take(&mut self.statuses);
+        let mut statuses = std::mem::take(&mut self.presence.statuses);
         let result = f(&mut statuses, &mut PresenceHost::new(self));
-        self.statuses = statuses;
+        self.presence.statuses = statuses;
         result
     }
 
@@ -1042,7 +1051,7 @@ impl Engine {
     /// told when it isn't known yet whether this member appears offline.
     /// Call it before connecting.
     pub fn use_statuses(&mut self) {
-        self.statuses.use_statuses();
+        self.presence.statuses.use_statuses();
     }
 
     /// What this member shows here, and where the app has it from. Before a
@@ -1064,29 +1073,31 @@ impl Engine {
 
     /// Whether this server keeps statuses; false before signing in.
     pub fn statuses_served(&self) -> bool {
-        self.statuses.statuses_served()
+        self.presence.statuses.statuses_served()
     }
 
     /// Whether the server tells others this member is offline; `None`
     /// before it said.
     pub fn status_hidden(&self) -> Option<bool> {
-        self.statuses.status_hidden()
+        self.presence.statuses.status_hidden()
     }
 
     /// What `member` says of themselves now; `None` where they said
     /// nothing, or nothing that counts.
     pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
-        self.statuses.status_of(&PresenceView::new(self), member)
+        self.presence
+            .statuses
+            .status_of(&PresenceView::new(self), member)
     }
 
     /// What the server is told at sign-in.
     pub(crate) fn hidden_said(&self) -> pb::Hidden {
-        self.statuses.hidden_said()
+        self.presence.statuses.hidden_said()
     }
 
     #[cfg(test)]
     pub(crate) fn seem_offline(&mut self) {
-        self.statuses.seem_offline();
+        self.presence.statuses.seem_offline();
     }
 
     /// As right after signing in, before the app said whether they do.
@@ -1098,12 +1109,15 @@ impl Engine {
     /// Whether this member appears offline; `None` while that isn't known
     /// and still may be.
     pub(crate) fn appears_offline(&self) -> Option<bool> {
-        self.statuses.appears_offline(&PresenceView::new(self))
+        self.presence
+            .statuses
+            .appears_offline(&PresenceView::new(self))
     }
 
     /// When [`Engine::appears_offline`] stops waiting for the app (ms).
     pub(crate) fn statuses_undecided_until(&self) -> Option<u64> {
-        self.statuses
+        self.presence
+            .statuses
             .statuses_undecided_until(&PresenceView::new(self))
     }
 
@@ -1141,7 +1155,7 @@ impl Engine {
 
     /// The newest one seen of each member, for the saved state.
     pub(crate) fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
-        self.statuses.statuses_seen()
+        self.presence.statuses.statuses_seen()
     }
 
     /// Takes in what was saved of that, for whoever the log has now.
@@ -1176,14 +1190,16 @@ impl Engine {
 
     /// When there is something to do next (ms).
     pub(crate) fn statuses_wakeup(&self) -> Option<u64> {
-        self.statuses.statuses_wakeup(&PresenceView::new(self))
+        self.presence
+            .statuses
+            .statuses_wakeup(&PresenceView::new(self))
     }
 
     /// Sets what the server last said of this member's hidden status, for
     /// tests that need to start from a known appearance.
     #[cfg(test)]
     pub(crate) fn set_statuses_hidden(&mut self, hidden: Option<bool>) {
-        self.statuses.hidden = hidden;
+        self.presence.statuses.hidden = hidden;
     }
 }
 #[cfg(test)]
@@ -1461,7 +1477,7 @@ mod tests {
         server.put(me.as_bytes(), newer.clone());
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
-        assert_eq!(r.e.statuses.rows.len(), 6);
+        assert_eq!(r.e.presence.statuses.rows.len(), 6);
         assert_eq!(r.e.status_of(&me).unwrap().text, "newer");
         assert_eq!(r.e.status_of(&others[0].public()), None);
 
@@ -1472,8 +1488,8 @@ mod tests {
         connect(&mut r, false);
         server.seen.clear();
         server.serve(&mut [&mut r]);
-        assert_eq!(r.e.statuses.rows.len(), 5);
-        assert_eq!(r.e.statuses.rows[&others[2].public()].tag, tag);
+        assert_eq!(r.e.presence.statuses.rows.len(), 5);
+        assert_eq!(r.e.presence.statuses.rows[&others[2].public()].tag, tag);
         let have = server.seen.iter().map(|q| match q {
             Request::GetStatuses(g) => g.have.len(),
             _ => 0,
@@ -1494,7 +1510,7 @@ mod tests {
             ..Default::default()
         };
         r.write(&by, Change::Kick(kick), None);
-        assert!(!r.e.statuses.rows.contains_key(&others[0].public()));
+        assert!(!r.e.presence.statuses.rows.contains_key(&others[0].public()));
     }
 
     #[test]
@@ -1531,7 +1547,7 @@ mod tests {
         // One of somebody who isn't in the community isn't kept.
         let stranger = SigningKey::generate().public();
         told(&mut r, &stranger);
-        assert!(!r.e.statuses.rows.contains_key(&stranger));
+        assert!(!r.e.presence.statuses.rows.contains_key(&stranger));
     }
 
     #[test]
@@ -1549,8 +1565,8 @@ mod tests {
         r.e.disconnected();
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
-        r.e.statuses.wish = Some((wish(State::Away, "lunch"), Source::Read));
-        r.e.statuses.turn_at = r.e.now_ms() + 1_000;
+        r.e.presence.statuses.wish = Some((wish(State::Away, "lunch"), Source::Read));
+        r.e.presence.statuses.turn_at = r.e.now_ms() + 1_000;
         pass(&mut r, 999);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 0);
@@ -1615,7 +1631,16 @@ mod tests {
         old.hidden = true;
         old.status.as_mut().unwrap().changed_at -= 9_000;
         give(&mut laptop, old, false);
-        let raised = laptop.e.statuses.wish.as_ref().unwrap().0.status.as_ref();
+        let raised = laptop
+            .e
+            .presence
+            .statuses
+            .wish
+            .as_ref()
+            .unwrap()
+            .0
+            .status
+            .as_ref();
         assert_eq!(raised.unwrap().changed_at, 1_750_000_000_000 - 9_000);
 
         // Hidden, it is told at once.
@@ -1994,7 +2019,7 @@ mod tests {
             assert_eq!(keeps(&mut r, 1_000), POSTS - 1, "takes: {takes}");
             assert_eq!(
                 r.e.statuses_wakeup(),
-                Some(r.e.statuses.rests_until),
+                Some(r.e.presence.statuses.rests_until),
                 "nothing before"
             );
             // Given again by the app, it is still the same.
@@ -2043,12 +2068,12 @@ mod tests {
         let mut hidden = wish(State::Online, "back at two");
         hidden.hidden = true;
         hidden.status.as_mut().unwrap().text_until = r.e.now() + 60;
-        r.e.statuses.posting = true;
+        r.e.presence.statuses.posting = true;
         give(&mut r, hidden, true);
         // The server had refused what was under way.
         pass(&mut r, 59_000);
         r.e.status_refused(ErrorCode::Unavailable);
-        assert!(r.e.statuses.owed.is_some());
+        assert!(r.e.presence.statuses.owed.is_some());
         pass(&mut r, AGAIN_MS);
         server.serve(&mut [&mut r]);
         assert_eq!(r.e.status_hidden(), Some(true));
@@ -2173,7 +2198,7 @@ mod tests {
         connect(&mut r, false);
         // Its own status isn't read yet, so it doesn't come back into view.
         give(&mut r, wish(State::Online, ""), false);
-        r.e.statuses.hidden = Some(true);
+        r.e.presence.statuses.hidden = Some(true);
         r.requests();
         let now = r.e.now_ms();
         r.e.tick(now);
@@ -2266,7 +2291,7 @@ mod tests {
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 2);
         // Its app closed: it ends though nobody says so.
-        r.e.statuses.wish = None;
+        r.e.presence.statuses.wish = None;
         let end = r.e.statuses_wakeup().unwrap();
         assert_eq!(r.e.status_of(&me).unwrap().state, State::Away);
         r.e.take();
@@ -2300,7 +2325,7 @@ mod tests {
         r.e.seen_from(&me);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 1);
-        assert!(twin(&r).e.statuses.introduced);
+        assert!(twin(&r).e.presence.statuses.introduced);
         // Someone they blocked came: it goes, and stays gone.
         give(&mut r, Wish::default(), false);
         pass(&mut r, TURN_MS);
@@ -2372,16 +2397,16 @@ mod tests {
             let mut r = Read::owned();
             let me = r.e.identity();
             connect(&mut r, false);
-            r.e.statuses.idle = true;
-            r.e.statuses.hidden = Some(true);
-            r.e.statuses.reading = Reading::Rest {
+            r.e.presence.statuses.idle = true;
+            r.e.presence.statuses.hidden = Some(true);
+            r.e.presence.statuses.reading = Reading::Rest {
                 after: Vec::new(),
                 at: 0,
                 asked: false,
             };
-            r.e.statuses.ends_at = Some(0);
+            r.e.presence.statuses.ends_at = Some(0);
             let chosen = wish(State::DoNotDisturb, "busy");
-            r.e.statuses.wish = Some((chosen.clone(), Source::Chosen));
+            r.e.presence.statuses.wish = Some((chosen.clone(), Source::Chosen));
             if lacked {
                 r.e.community_mut().as_mut().unwrap().names_key_newest = Some([7; 16]);
             }

@@ -35,10 +35,10 @@ impl Engine {
         self.set_signed_in(false);
         self.names_disconnected();
         self.clear_door();
-        self.online.members.clear();
+        self.presence.online.members.clear();
         self.calls.voice_disconnected();
-        self.online.asked = false;
-        self.online.known = false;
+        self.presence.online.asked = false;
+        self.presence.online.known = false;
         self.moderation.disconnected();
         self.sealing_disconnected();
         self.set_submitting(false);
@@ -47,7 +47,7 @@ impl Engine {
         self.history.disconnected();
         self.clear_published();
         self.set_packages_dated(None);
-        self.statuses.disconnected();
+        self.presence.statuses.disconnected();
         self.calls_disconnected();
         self.divergence_disconnected();
         for slot in self.groups.slots.values_mut() {

@@ -69,9 +69,9 @@ impl Engine {
             Some(E::Presence(p)) => {
                 if let Ok(who) = PublicKey::from_bytes(&p.identity) {
                     let changed = if p.online {
-                        self.online.members.insert(who)
+                        self.presence.online.members.insert(who)
                     } else {
-                        self.online.members.remove(&who)
+                        self.presence.online.members.remove(&who)
                     };
                     if changed {
                         if p.online {
@@ -397,7 +397,8 @@ impl Engine {
             }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
             Some(pb::content::Kind::Measurements(m)) => {
-                self.measured
+                self.presence
+                    .measured
                     .take(opened.device, &m, server_time, self.out.clock.now);
             }
             Some(kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_))) => {

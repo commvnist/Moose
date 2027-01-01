@@ -12,12 +12,12 @@ impl Engine {
             (Pending::Presence, Reply::Online(o)) => {
                 // The server answers between events on this connection:
                 // those before the answer are in it, later ones follow it.
-                self.online.members = o
+                self.presence.online.members = o
                     .identities
                     .iter()
                     .filter_map(|k| PublicKey::from_bytes(k).ok())
                     .collect();
-                self.online.known = true;
+                self.presence.online.known = true;
                 self.online_changed();
                 self.out.tell(Event::CommunityChanged);
             }

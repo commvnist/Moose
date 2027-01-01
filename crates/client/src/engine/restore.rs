@@ -89,10 +89,10 @@ impl Engine {
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
-            measurements: self.measured.saved(),
+            measurements: self.presence.measured.saved(),
             deletions_kept: !self.messages.deletions_missed,
             deletions_whole: true,
-            introduced: self.statuses.introduced,
+            introduced: self.presence.statuses.introduced,
             statuses_seen: self.statuses_seen(),
             unanswered: self.out.requests.unanswered_saved(self.member()),
             changes_landed: self.out.requests.changes_landed_saved(),
@@ -224,7 +224,7 @@ impl Engine {
                 .map(|e| (e.key, e.value))
                 .collect(),
         );
-        engine.statuses.introduced = state.introduced;
+        engine.presence.statuses.introduced = state.introduced;
         engine.groups = groups;
         engine.history = history;
         engine.groups.replay_openings();
@@ -246,7 +246,8 @@ impl Engine {
             .out
             .requests
             .restore_changes_landed(std::mem::take(&mut state.changes_landed));
-        engine.measured = presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
+        engine.presence.measured =
+            presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
         engine.messages.sent = std::mem::take(&mut state.sent)
             .into_iter()
             .filter_map(|t| {

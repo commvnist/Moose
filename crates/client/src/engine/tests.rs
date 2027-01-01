@@ -5,9 +5,9 @@ use crate::*;
 #[test]
 fn a_names_key_has_reopened_the_statuses_by_the_time_it_is_taken() {
     let (mut e, log) = member();
-    assert!(!e.statuses.is_reopened());
+    assert!(!e.presence.statuses.is_reopened());
     e.offer_names_key(moose_core::names::new_key(&log.newcomer).0);
-    assert!(e.statuses.is_reopened());
+    assert!(e.presence.statuses.is_reopened());
 }
 
 /// `cargo test --release -p moose-client engine_benchmark -- --ignored --nocapture`
