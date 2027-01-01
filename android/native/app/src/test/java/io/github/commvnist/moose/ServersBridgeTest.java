@@ -11,7 +11,7 @@ public class ServersBridgeTest {
     private String shown;
     private final List<String> done = new ArrayList<>();
     private final ServersBridge bridge = new ServersBridge(
-            () -> shown, origin -> done.add("remember " + origin), origin -> done.add("forget " + origin), to -> done.add("setup " + to), Runnable::run);
+            () -> shown, "https://chat.example"::equals, origin -> done.add("remember " + origin), origin -> done.add("forget " + origin), to -> done.add("setup " + to), Runnable::run);
 
     private List<String> all(String at) {
         shown = at;
@@ -26,6 +26,11 @@ public class ServersBridgeTest {
     public void anAppPageIsRememberedByItsOwnOriginAndTakesNoServerOff() {
         assertEquals(List.of("remember https://chat.example", "setup b.example"), all("https://chat.example/"));
         assertEquals(List.of("remember https://chat.example", "setup b.example"), all("https://chat.example/invite#code"));
+    }
+
+    @Test
+    public void aServerTheViewWasNotOpenedForIsNotRemembered() {
+        assertEquals(List.of("setup b.example"), all("https://other.example/"));
     }
 
     @Test

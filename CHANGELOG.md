@@ -10,6 +10,9 @@ doesn't exist.
 
 ### Fixed
 
+- **An Android link can no longer open a stranger's page inside the app.** One
+  with a server's address written in an unusual way could do that. The app now
+  never shows a page that comes from the network.
 - **Tab no longer throws you out of a long list,** such as its banned people:
   going through it quickly, on a slow device or after scrolling away, the next
   press could land at the other end of the list.

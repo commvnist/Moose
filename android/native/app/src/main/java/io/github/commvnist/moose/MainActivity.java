@@ -108,7 +108,7 @@ public class MainActivity extends BridgeActivity {
             // The page learns from its view what the phone's own is, once it goes by that again.
             if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> getWindow().getDecorView().dispatchConfigurationChanged(getResources().getConfiguration()));
         })), "mooseTheme");
-        view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
+        view.addJavascriptInterface(new ServersBridge(view::getUrl, client::opened, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.
         String signingIn = savedInstanceState == null ? null : savedInstanceState.getString(SIGNING_IN);

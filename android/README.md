@@ -12,7 +12,8 @@ you built from source or got from someone you trust to have done so. A
 debug build is one that anyone with the phone and a USB cable can read the
 app's data from.
 `AppWebViewClient` answers the app's pages and files on those servers; the
-API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
+API, other servers and the WebSocket go to the network unchanged, but no page is
+loaded from there. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
 type a server's name to sign in to an account there, paste an invite link, a private server's link or your server's setup link, or
