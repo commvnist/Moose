@@ -3784,6 +3784,9 @@ const MAX_LATER: Duration = Duration::from_secs(60);
 const _: () = assert!(MAX_LATER.as_secs() < LEASE_SECONDS as u64);
 /// How often [`fetch_lacking`] goes round in its hour.
 const FETCH_ROUNDS: usize = 10;
+/// How long [`fetch_lacking`] goes on with files still coming: the next hour's
+/// begins with all that lack some.
+const FETCH_WITHIN: Duration = Duration::from_secs(50 * 60);
 
 impl Lack {
     /// What a copy comes to that its move doesn't name yet: its hub still
@@ -4184,7 +4187,7 @@ async fn given_way(
 pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
     let mut ids = app.media.hosted_lacking().await?;
     let (mut going_on, mut later, mut wait) = (Vec::new(), Vec::new(), LATER);
-    let mut rounds = 0;
+    let (mut rounds, began) = (0, Instant::now());
     loop {
         for id in std::mem::take(&mut ids) {
             if !going_on.is_empty() {
@@ -4205,7 +4208,15 @@ pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
                 None => {}
             }
         }
-        // Each turn brought more of a file, so this ends.
+        // Each turn brought more of a file, but maybe a byte: those asked for
+        // later, and those new since, don't wait for the end of it.
+        if !going_on.is_empty() && began.elapsed() >= FETCH_WITHIN {
+            sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = ANY($1)")
+                .bind(&going_on)
+                .execute(&app.pool)
+                .await?;
+            return Ok(());
+        }
         if !going_on.is_empty() {
             ids = going_on.clone();
             continue;
