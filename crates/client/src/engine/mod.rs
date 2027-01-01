@@ -40,7 +40,7 @@ use crate::*;
 /// it is given, and [`Engine::take`] gives what to send and show.
 pub struct Engine {
     pub(crate) keys: Keys,
-    pub(crate) device: Device,
+    device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
     /// Sign-in, the server and space followed, and replica/relay state.
