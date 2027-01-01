@@ -268,18 +268,18 @@ import {
   spaceOf,
   store,
 } from "./worker/state";
-import { hubOf, onItsOwn, readOnly } from "./worker/conn";
+import { engineOf, hubOf, onItsOwn, readOnly } from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, copyUnreached, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, READ_REPLICA_AFTER_MS, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkKeysSoon, checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
-import { ASK_AGAIN_MS, blocked, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
+import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, forgetHomeAway, homeAway, noteHomeAway, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, moveProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, describeBlocked, learnBlocked, unblock } from "./worker/blocking";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
-import { devices, homeName, info, keysOf, type DocumentInfo, type Keys } from "./worker/document";
+import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -296,7 +296,7 @@ import {
 } from "./worker/storage";
 import { type Presence, type StatusEntry } from "./shared/status";
 import { Helpers, type HelperEntry } from "./shared/helpers";
-import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
+import { STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { unsentWords } from "./shared/unsentWords";
 import { queuedText } from "./queuedText";
@@ -5653,12 +5653,6 @@ function forget(host: string) {
 
 // -- Communities hosted at another server ------------------------------------------
 
-/// The session following `c`'s community: where it is hosted elsewhere
-/// (`Conn.community`), that one's; else `c`'s own.
-function engineOf(c: Conn): Session | null {
-  return c.community ? c.community.session : c.session;
-}
-
 /// Sends and shows what `c`'s community session produced.
 function flush(c: Conn) {
   const s = c.community;
@@ -6634,9 +6628,6 @@ async function choosePlace(place: string, change: Pick<PlaceEntry, "level" | "un
   await persist();
   void syncVault("places");
 }
-
-/// Whether the person chose this under "Make this stricter" (strict.ts).
-const strict = (choice: StrictChoice) => isStrict(saved?.strict, choice);
 
 /// Makes `choices` of that, or takes them back.
 function chooseStrict(choices: StrictChoice[], on: boolean) {
@@ -9045,18 +9036,6 @@ function isGone(e: ConversationEntry): boolean {
   );
 }
 
-/// Where this account moved, when its newest document names another
-/// server than this device's home, with the host this device reaches that
-/// server at.
-function movedTo(): { address: string; host: string } | null {
-  if (!saved) return null;
-  const address = info(keysOf(saved).document).address;
-  const domain = domainOf(address);
-  if (!domain || domain === serverName(saved.home)) return null;
-  const host = hostNaming(present(saved.list).map((e) => e.server), domain) ?? domain;
-  return { address, host };
-}
-
 function movedScreen(): HomeScreen["moved"] {
   const moved = movedTo();
   return moved && { ...moved, untold: homeUntold };
@@ -9609,8 +9588,6 @@ async function friendAt({ host, name, key, door }: FriendLink): Promise<Found> {
   return found;
 }
 
-/// How long a key change heard of is checked with the friend's home.
-const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 let followTimer: ReturnType<typeof setTimeout> | null = null;
 
 /// The address a place open here shows for `identity`, if another than

@@ -6,6 +6,7 @@ import { hexOf } from "../shared/bytes";
 import { unnamedGroup } from "../shared/names";
 import { present } from "../shared/standing";
 import type { HeldKey } from "../shared/keyChecks";
+import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Space } from "./conn";
 import { me, saved } from "./state";
@@ -41,6 +42,12 @@ export function title(entry: ConversationEntry, s: Space | null): string {
   if (entry.name) return entry.name;
   return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
 }
+
+/// How long a key change heard of is checked with the friend's home.
+export const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
+
+/// Whether the person chose this under "Make this stricter" (strict.ts).
+export const strict = (choice: StrictChoice) => isStrict(saved?.strict, choice);
 
 /// How long a home that gave no answer isn't asked again.
 export const ASK_AGAIN_MS = 5 * 60 * 1000;

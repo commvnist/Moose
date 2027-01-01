@@ -447,3 +447,9 @@ export function readOnly(s: Space): boolean {
 export function onItsOwn(c: Conn, s: Space): boolean {
   return c.community === s && s.host === c.host && s.space === "0";
 }
+
+/// The session following `c`'s community: where it is hosted elsewhere
+/// (`Conn.community`), that one's; else `c`'s own.
+export function engineOf(c: Conn): Session | null {
+  return c.community ? c.community.session : c.session;
+}
