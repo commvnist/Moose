@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::kept::*;
 use common::*;
@@ -1148,6 +1148,50 @@ async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
     assert_eq!(code(&e), ErrorCode::RateLimited);
     drop(waiting);
     ask().await.unwrap();
+}
+
+/// A home's network and each of its devices may send so many relayed
+/// requests at once, and so many more each second.
+#[tokio::test]
+async fn relayed_requests_are_limited_per_network_and_per_device() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let commits = Request::GetCommits(pb::GetCommits {
+        channel: chat.channel,
+        ..Default::default()
+    });
+    let mut ask =
+        async || through_home(&mut at_b_bob, &chat.bob, chat.space, commits.clone()).await;
+    // Taken at a moment far off, so nothing comes back while they are
+    // counted, nor before the next request.
+    let later = Instant::now() + Duration::from_secs(3600);
+    let second_on = later + Duration::from_secs(1);
+
+    let device = chat.bob.device.public();
+    let takes = |at| {
+        let one = || a.app.relay_limits.take(&device, at);
+        std::iter::from_fn(|| one().ok()).count()
+    };
+    assert_eq!((takes(later), takes(second_on)), (60, 20));
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
+
+    let network = moose_server::community::prefix("127.0.0.1".parse().unwrap());
+    let takes = |at| {
+        let one = || a.app.relay_ip_limits.take(&network, at);
+        std::iter::from_fn(|| one().ok()).count()
+    };
+    assert_eq!((takes(later), takes(second_on)), (1000, 500));
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
 }
 
 /// A home's requests to join calls that wait for LiveKit are few.
