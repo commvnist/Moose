@@ -78,6 +78,7 @@ import {
   transaction,
   readAll,
 } from "./store/connection";
+import { type Sealed, seal, unseal, openEither, bound, sameBytes } from "./store/seal";
 
 export {
   StaleKey,
@@ -93,6 +94,8 @@ export {
   NoRoom,
 } from "./store/connection";
 export type { Damage } from "./store/connection";
+export { sameBytes } from "./store/seal";
+export type { Sealed } from "./store/seal";
 
 /// How many bytes of sealed messages a device keeps before the oldest go.
 export const HISTORY_LIMIT = 2 * 1024 ** 3;
@@ -3204,11 +3207,6 @@ export class Store {
   }
 }
 
-export interface Sealed {
-  iv: Uint8Array;
-  data: ArrayBuffer;
-}
-
 /// Texts queued after the account was saved with the mark `after`.
 interface Beside {
   after: string;
@@ -3297,39 +3295,6 @@ interface Unopened {
 /// What goes with the account whose mark is `of`.
 interface Unkept extends Sealed {
   of: string;
-}
-
-/// Seals `value`, bound to `place` when given (what it is stored under),
-/// so a sealed value moved to another place no longer opens.
-export async function seal(key: CryptoKey, value: unknown, place?: unknown): Promise<Sealed> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const data = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, ...bound(place) },
-    key,
-    new TextEncoder().encode(JSON.stringify(value)),
-  );
-  return { iv, data };
-}
-
-export async function unseal<T>(key: CryptoKey, sealed: Sealed, place?: unknown): Promise<T> {
-  const plain = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: sealed.iv as BufferSource, ...bound(place) },
-    key,
-    sealed.data,
-  );
-  return JSON.parse(new TextDecoder().decode(plain)) as T;
-}
-
-/// Opens `sealed` with `key`, or with `old` where there is one still.
-export async function openEither<T>(key: CryptoKey, old: CryptoKey | null, sealed: Sealed, place?: unknown): Promise<T> {
-  return unseal<T>(key, sealed, place).catch((error: unknown) => {
-    if (!old) throw error;
-    return unseal<T>(old, sealed, place);
-  });
-}
-
-export function bound(place: unknown): { additionalData?: BufferSource } {
-  return place === undefined ? {} : { additionalData: new TextEncoder().encode(JSON.stringify(place)) };
 }
 
 /// A message as this device received it: what it showed, and what opens
@@ -3625,10 +3590,6 @@ const LOOKED = 250;
 const TAKEN = 1000;
 /// How often some that changed meanwhile are tried again at once.
 const SWEEP_TRIES = 3;
-
-export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((x, i) => x === b[i]);
-}
 
 /// How a write is to end that takes the place of what was there. A browser
 /// puts a large value in a file of its own, which reaches the disk with
