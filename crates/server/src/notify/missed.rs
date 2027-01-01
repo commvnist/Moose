@@ -264,8 +264,8 @@ impl Drop for Held {
 }
 
 /// What a device is to be woken for in one space: messages of these
-/// channels, the newest of each kind stored then.
-type Places = Vec<(Instant, u64, Why)>;
+/// channels and threads, the newest of each kind stored then.
+type Places = Vec<(Instant, u64, u64, Why)>;
 
 /// Leaves out what came until `then`; whether anything is left.
 fn left_after(places: &mut Places, then: Instant) -> bool {
@@ -275,7 +275,8 @@ fn left_after(places: &mut Places, then: Instant) -> bool {
 
 fn join(places: &mut Places, more: Places) {
     for new in more {
-        places.retain(|(_, channel, why)| (*channel, *why) != (new.1, new.2));
+        places
+            .retain(|(_, channel, thread, why)| (*channel, *thread, *why) != (new.1, new.2, new.3));
         places.push(new);
     }
     // The oldest first.
@@ -395,8 +396,15 @@ impl Missed {
     }
 
     /// Notes that `device`, connected, is to be woken in `space` for a
-    /// message of `channel` unless it shows that it has it.
-    pub(crate) fn waits(&self, space: u64, device: &PublicKey, channel: u64, why: Why) {
+    /// message of `thread` in `channel` unless it shows that it has it.
+    pub(crate) fn waits(
+        &self,
+        space: u64,
+        device: &PublicKey,
+        channel: u64,
+        thread: u64,
+        why: Why,
+    ) {
         let now = Instant::now();
         let mut inner = self.inner();
         let lines = inner.lines.get(device).cloned().unwrap_or_default();
@@ -411,7 +419,7 @@ impl Missed {
         let silent = lines.iter().all(|l| l.is_silent(now));
         let due = if silent { now } else { now + lines[0].within };
         let waiting = Waiting {
-            places: vec![(now, channel, why)],
+            places: vec![(now, channel, thread, why)],
             since: alive,
             due,
         };
@@ -517,7 +525,7 @@ mod tests {
         let first = device();
         let line = missed.open(first, Duration::ZERO, true);
         for channel in 0..100 {
-            missed.waits(1, &first, channel, Why::Direct);
+            missed.waits(1, &first, channel, 0, Why::Direct);
         }
         let found = missed.look(Instant::now());
         let [Miss { places, .. }] = found.as_slice() else {
@@ -528,7 +536,7 @@ mod tests {
         assert_eq!(missed.inner().count, 0);
         // Many conversations of one device, as no key need be made for each.
         for space in 0..MOST as u64 + 10 {
-            missed.waits(space, &first, 1, Why::Direct);
+            missed.waits(space, &first, 1, 0, Why::Direct);
         }
         assert_eq!(missed.inner().count, MOST);
         // Closed for it, as it answered nothing.
