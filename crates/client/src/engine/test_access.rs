@@ -371,6 +371,18 @@ impl Engine {
         self.messages.posts.set_asking(asking);
     }
 
+    pub(crate) fn ask_late(&mut self, channel: Id) {
+        self.messages.ask_late(channel, &mut self.out);
+    }
+
+    pub(crate) fn ask_pins(&mut self, channel: Id, before: u64, page: u8) {
+        crate::messages::pins::ask_pins(&mut self.out, channel, before, page);
+    }
+
+    pub(crate) fn ask_control_rows(&mut self, channel: Id) {
+        crate::messages::pages::ask_control_rows(&mut self.out, channel);
+    }
+
     /// As one the server sends.
     pub(crate) fn arrives(&mut self, m: pb::StoredMessage) {
         self.arrived(m, false);

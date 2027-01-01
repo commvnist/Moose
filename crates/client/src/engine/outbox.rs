@@ -466,7 +466,7 @@ impl Engine {
                     }
                     if repeat && !deleted {
                         ch.late.insert(a.id);
-                        self.ask_late(channel);
+                        self.messages.ask_late(channel, &mut self.out);
                     } else if let Some(shown) = rich::shown(&queued.content) {
                         let at = Sent {
                             channel,

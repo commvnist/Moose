@@ -23,9 +23,12 @@ use moderation::Moderation;
 use posts::Posts;
 
 pub(crate) mod channel;
+pub(crate) mod deletions;
 pub mod mentions;
 pub mod moderation;
 pub(crate) mod own_changes;
+pub(crate) mod pages;
+pub(crate) mod pins;
 pub(crate) mod posts;
 pub mod rich;
 #[cfg(test)]

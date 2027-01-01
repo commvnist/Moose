@@ -1,5 +1,6 @@
 //! What arrives by itself: events, messages and the keys they carry.
 
+use crate::messages::pins;
 use crate::*;
 
 impl Engine {
@@ -92,7 +93,7 @@ impl Engine {
                     .heard(m.server_time, self.out.clock.now);
                 let channel = m.channel;
                 self.arrived(m, true);
-                self.ask_late(channel);
+                self.messages.ask_late(channel, &mut self.out);
             }
             Some(E::InboxChanged(_)) => self.out.tell(Event::InboxChanged),
             Some(E::StatusChanged(s)) => {
@@ -542,7 +543,7 @@ impl Engine {
         self.ask_newest(channel);
         // Pin lists and deletions sealed before this device's keys open now
         // too.
-        self.ask_pins(channel, 0, 1);
+        pins::ask_pins(&mut self.out, channel, 0, 1);
         self.ask_deletions(channel);
     }
 }

@@ -1,6 +1,7 @@
 //! Reading what the server keeps: history, deletions and pins, and opening
 //! what comes back.
 
+use crate::messages::{deletions::ask_deletions_after, pages};
 use crate::*;
 
 impl Engine {
@@ -48,22 +49,8 @@ impl Engine {
     /// messages before message `before` (0: the newest). They come as
     /// [`Event::Message`]s naming the thread, then [`Event::ThreadRead`].
     pub fn load_thread(&mut self, channel: Id, root: u64, before: u64) {
-        self.ask_older_deletions(channel, root);
-        self.request(
-            Pending::Thread {
-                channel,
-                root,
-                before,
-            },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                thread: root,
-                before,
-                limit: BACK_PAGE,
-                deleted_roots: true,
-                ..Default::default()
-            }),
-        );
+        self.messages
+            .load_thread(channel, root, before, &mut self.out);
     }
 
     pub(crate) fn thread_page(
@@ -103,30 +90,13 @@ impl Engine {
     /// Fetches messages `ids` of `channel` once more, which the app lost
     /// since they were shown.
     pub fn load_again(&mut self, channel: Id, ids: Vec<u64>) {
-        if let Some(ch) = self.messages.channels.get_mut(&channel) {
-            for id in &ids {
-                ch.seen.remove(id);
-            }
-        }
-        for ids in ids.chunks(MAX_PINS) {
-            self.load_messages(channel, ids.to_vec());
-        }
+        self.messages.load_again(channel, ids, &mut self.out);
     }
 
     /// Fetches the posts of forum `channel` last answered before message
     /// `before` (0: the first), answered by [`Event::PostsRead`].
     pub fn load_posts(&mut self, channel: Id, before: u64) {
-        self.request(
-            Pending::Posts { channel, before },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                before,
-                limit: HISTORY_PAGE,
-                deleted_roots: true,
-                by_activity: true,
-                ..Default::default()
-            }),
-        );
+        pages::load_posts(&mut self.out, channel, before);
     }
 
     pub(crate) fn posts_page(&mut self, channel: Id, before: u64, page: pb::Messages) {
@@ -156,80 +126,26 @@ impl Engine {
             posts,
         });
         if let Some(oldest) = oldest {
-            self.ask_older_deletions(channel, oldest);
+            self.messages
+                .ask_older_deletions(channel, oldest, &mut self.out);
         }
     }
 
     /// Whether `channel`'s newest messages were read since this connection let
     /// this device in.
     pub fn has_newest(&self, channel: Id) -> bool {
-        let channel = self.messages.channels.get(&channel);
-        channel.is_some_and(|c| c.ready && c.newest_read)
+        self.messages.has_newest(channel)
     }
 
     /// Fetches messages of `channel` by id, at most 50 (pinned messages
     /// and thread roots outside the loaded page); each comes as an
     /// [`Event::Message`], unless already shown.
     pub fn load_messages(&mut self, channel: Id, ids: Vec<u64>) {
-        let ids: Vec<u64> = ids.into_iter().take(MAX_PINS).collect();
-        let Some(&oldest) = ids.iter().min() else {
-            return;
-        };
-        self.ask_older_deletions(channel, oldest);
-        self.request(
-            Pending::History {
-                channel,
-                back: None,
-            },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                ids,
-                deleted_roots: true,
-                ..Default::default()
-            }),
-        );
+        self.messages.load_messages(channel, ids, &mut self.out);
     }
 
-    /// Reads the messages of `channel` that came late from the server's
-    /// history, each once and as many together as it gives.
-    pub(crate) fn ask_late(&mut self, channel: Id) {
-        let Some(ch) = self.messages.channels.get_mut(&channel) else {
-            return;
-        };
-        let mut late = std::mem::take(&mut ch.late);
-        if late.is_empty() {
-            return;
-        }
-        for (pending, request) in self.out.requests.outstanding_requests() {
-            // What only settles a failover shows nobody a message.
-            if let Request::GetHistory(h) = request
-                && h.channel == channel
-                && !matches!(pending, Pending::Numbers { .. })
-            {
-                h.ids.iter().for_each(|id| {
-                    late.remove(id);
-                });
-            }
-        }
-        for ids in late.into_iter().collect::<Vec<_>>().chunks(MAX_PINS) {
-            self.load_messages(channel, ids.to_vec());
-        }
-    }
-
-    /// Asks for the deletions in `channel`, in any thread, since the last
-    /// this device heard of: what it keeps of older messages, or of a
-    /// thread it hasn't opened, is deleted too.
     pub(crate) fn ask_deletions(&mut self, channel: Id) {
-        let ch = self.messages.channels.entry(channel).or_default();
-        ch.deletions_caught_up = false;
-        if self.messages.deletions_missed {
-            ch.heard_deletions.get_or_insert(0);
-        }
-        if let Some(heard) = ch.heard_deletions {
-            ch.asking_deletions = true;
-            let after = heard.saturating_sub(DELETIONS_OVERLAP);
-            self.ask_deletions_after(channel, after, 0, None);
-        }
+        self.messages.ask_deletions(channel, &mut self.out);
     }
 
     /// Asks for every deletion in `channel` after message `after` once more,
@@ -237,53 +153,8 @@ impl Engine {
     /// are back on this device that may have been deleted while it had none
     /// of them.
     pub fn hear_deletions_again(&mut self, channel: Id, after: u64) {
-        let ch = self.messages.channels.entry(channel).or_default();
-        ch.deletions_from = match ch.heard_deletions {
-            Some(_) => ch.deletions_from.min(after),
-            None => after,
-        };
-        ch.heard_deletions = Some(ch.heard_deletions.map_or(after, |heard| heard.min(after)));
-        ch.deletions_caught_up = false;
-        let ready = ch.ready;
-        self.keep(Keep::Soon);
-        if ready {
-            self.ask_deletions(channel);
-        }
-    }
-
-    /// Asks for the deletions after message `id` of `channel`, about to be
-    /// fetched, that this device never heard of: it has read the newest
-    /// messages only, and the server may still hold one deleted since.
-    fn ask_older_deletions(&mut self, channel: Id, id: u64) {
-        let ch = self.messages.channels.entry(channel).or_default();
-        if ch.heard_deletions.is_none() && self.messages.deletions_missed {
-            // It keeps messages from before `id`, so it asks for them all.
-            self.ask_deletions(channel);
-        } else if ch.heard_deletions.is_none() {
-            ch.heard_deletions = Some(id);
-            ch.deletions_from = id;
-            self.ask_deletions(channel);
-        } else if id < ch.deletions_from {
-            self.ask_deletions_after(channel, id, 0, Some(id));
-        }
-    }
-
-    fn ask_deletions_after(&mut self, channel: Id, after: u64, stuck: u8, from: Option<u64>) {
-        self.request(
-            Pending::Deletions {
-                channel,
-                after,
-                stuck,
-                from,
-            },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                after,
-                deletions: true,
-                limit: DELETIONS_PAGE,
-                ..Default::default()
-            }),
-        );
+        self.messages
+            .hear_deletions_again(channel, after, &mut self.out);
     }
 
     /// Takes in the page of deletions after message `after`, and asks for
@@ -315,7 +186,7 @@ impl Engine {
         if let Some(from) = from {
             match last {
                 Some(last) if full && last < ch.deletions_from => {
-                    self.ask_deletions_after(channel, last, stuck, Some(from));
+                    ask_deletions_after(&mut self.out, channel, last, stuck, Some(from));
                 }
                 _ if stuck == 0 => {
                     ch.deletions_from = ch.deletions_from.min(from);
@@ -340,7 +211,7 @@ impl Engine {
         }
         let ch = self.messages.channels.entry(channel).or_default();
         match last {
-            Some(last) if full => self.ask_deletions_after(channel, last, stuck, None),
+            Some(last) if full => ask_deletions_after(&mut self.out, channel, last, stuck, None),
             _ => {
                 ch.deletions_caught_up = stuck == 0;
                 self.deletions_answered(channel);
@@ -361,21 +232,6 @@ impl Engine {
             self.send_waiting(channel);
         }
         self.settle_taken_over();
-    }
-
-    /// Asks for a page of `channel`'s pin lists before message `before`
-    /// (0 for the newest).
-    pub(crate) fn ask_pins(&mut self, channel: Id, before: u64, page: u8) {
-        self.request(
-            Pending::PinLists { channel, page },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                before,
-                limit: PIN_PAGE,
-                pins: true,
-                ..Default::default()
-            }),
-        );
     }
 
     /// Whether this device relays webhook posts (on by default); a device
@@ -415,37 +271,7 @@ impl Engine {
     /// shows less than a page ([`Engine::read_back`]).
     pub(crate) fn ask_newest(&mut self, channel: Id) {
         self.read_what_was_there(channel);
-        self.ask_back(channel, 0, HISTORY_PAGE, Back::default());
-    }
-
-    /// Asks for the rows a page without them left out.
-    pub(crate) fn ask_control_rows(&mut self, channel: Id) {
-        self.request(
-            Pending::ControlRows { channel },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                limit: BACK_PAGE,
-                control: pb::ControlRows::Only.into(),
-                ..Default::default()
-            }),
-        );
-    }
-
-    fn ask_back(&mut self, channel: Id, before: u64, limit: u32, back: Back) {
-        self.request(
-            Pending::History {
-                channel,
-                back: Some(back),
-            },
-            Request::GetHistory(pb::GetHistory {
-                channel,
-                before,
-                limit,
-                deleted_roots: true,
-                control: pb::ControlRows::Without.into(),
-                ..Default::default()
-            }),
-        );
+        pages::ask_back(&mut self.out, channel, 0, HISTORY_PAGE, Back::default());
     }
 
     /// Reads a page of `channel` on the way back from its newest message:
@@ -472,7 +298,7 @@ impl Engine {
         // device knows by now.
         let empty = messages.iter().all(|m| m.control || m.deletion);
         if control_apart && back.pages == 0 {
-            self.ask_control_rows(channel);
+            pages::ask_control_rows(&mut self.out, channel);
         }
         let limit = if back.pages == 0 {
             HISTORY_PAGE
@@ -509,7 +335,9 @@ impl Engine {
         }
         let short = back.shown < HISTORY_PAGE as usize && back.pages < BACK_PAGES;
         match next {
-            Some(before) if full && short => self.ask_back(channel, before, BACK_PAGE, back),
+            Some(before) if full && short => {
+                pages::ask_back(&mut self.out, channel, before, BACK_PAGE, back);
+            }
             _ => {
                 self.messages
                     .channels
@@ -993,47 +821,5 @@ impl Engine {
             );
         }
         left
-    }
-
-    /// Takes in pin list `id` from `sender`: shown when its sender may
-    /// manage messages in the channel by the log as replayed now, it is
-    /// well formed, and it is newer than the list shown. True when it
-    /// counted (shown, or older than the one shown).
-    pub(crate) fn pins_seen(
-        &mut self,
-        channel: Id,
-        id: u64,
-        sender: PublicKey,
-        list: &pb::PinList,
-    ) -> bool {
-        let may = self.replay.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&sender, channel, self.out.clock.now)
-                .contains(Permissions::MANAGE_MESSAGES)
-        });
-        let pins: Option<Vec<ThreadRef>> = list
-            .messages
-            .iter()
-            .map(|p| {
-                Some(ThreadRef {
-                    id: p.id,
-                    hash: p.hash.as_slice().try_into().ok()?,
-                })
-            })
-            .collect();
-        let (true, Some(pins)) = (may && list.messages.len() <= MAX_PINS, pins) else {
-            return false;
-        };
-        let ch = self.messages.channels.entry(channel).or_default();
-        if ch.pins.as_ref().is_some_and(|(shown, _)| *shown >= id) {
-            return true;
-        }
-        ch.pins = Some((id, pins.clone()));
-        self.out.tell(Event::Pins {
-            channel,
-            pins,
-            by: Some(sender),
-            id,
-        });
-        true
     }
 }

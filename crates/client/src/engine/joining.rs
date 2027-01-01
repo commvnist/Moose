@@ -1,6 +1,7 @@
 //! Following the log with the groups: welcomes, placing, and who is
 //! claimed, handed on or returned.
 
+use crate::messages::pins;
 use crate::*;
 
 impl Engine {
@@ -495,7 +496,7 @@ impl Engine {
                 (ch.ready, ch.newest_read, ch.whole) = (true, false, None);
                 self.out.tell(Event::ChannelReady { channel });
                 self.ask_newest(channel);
-                self.ask_pins(channel, 0, 1);
+                pins::ask_pins(&mut self.out, channel, 0, 1);
                 self.forget_old_packages();
                 self.ask_deletions(channel);
             }
@@ -504,7 +505,7 @@ impl Engine {
             for m in early {
                 self.arrived(m, false);
             }
-            self.ask_late(channel);
+            self.messages.ask_late(channel, &mut self.out);
         }
         self.tell_in(slot);
         self.send_next(slot)

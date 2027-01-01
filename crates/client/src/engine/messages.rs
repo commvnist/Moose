@@ -13,7 +13,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::messages::moderation::{self, Filing};
 use crate::messages::own_changes::{self, Compared, Late};
-use crate::messages::{Around, Messages};
+use crate::messages::{Around, Messages, pins};
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::*;
@@ -195,6 +195,19 @@ impl Engine {
         );
     }
 
+    /// Takes in pin list `id` of `channel` from `sender`, and answers
+    /// whether it counted.
+    pub(crate) fn pins_seen(
+        &mut self,
+        channel: Id,
+        id: u64,
+        sender: PublicKey,
+        list: &pb::PinList,
+    ) -> bool {
+        let (messages, around, out) = self.messages_parts();
+        messages.pins_seen(&around.seen, out, channel, id, sender, list)
+    }
+
     /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
     /// this device or another. What is compared comes first, what that lost is
     /// told, and only then is the rest taken in.
@@ -220,7 +233,7 @@ impl Engine {
             .messages
             .was_there(channel, id, text, &here, &mut self.out);
         if let Late::Ask = late {
-            self.ask_late(channel);
+            self.messages.ask_late(channel, &mut self.out);
         }
     }
 
@@ -228,7 +241,7 @@ impl Engine {
     pub(crate) fn read_what_was_there(&mut self, channel: Id) {
         let here = self.here();
         if let Late::Ask = self.messages.read_what_was_there(channel, &here) {
-            self.ask_late(channel);
+            self.messages.ask_late(channel, &mut self.out);
         }
     }
 
@@ -381,7 +394,7 @@ impl Engine {
                     && page < PIN_PAGES
                     && let Some(before) = oldest
                 {
-                    self.ask_pins(channel, before, page + 1);
+                    pins::ask_pins(&mut self.out, channel, before, page + 1);
                 } else {
                     // Read back as far as lists are read, and none counts:
                     // the channel pins nothing yet.

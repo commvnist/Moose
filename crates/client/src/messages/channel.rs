@@ -21,7 +21,7 @@ pub(crate) struct ChannelMessages {
     /// Messages that arrived before the group could open them.
     pub(crate) early: Vec<pb::StoredMessage>,
     /// Messages that came after a change they were written before, to be read
-    /// from the server's history ([`crate::Engine::ask_late`]).
+    /// from the server's history ([`super::Messages::ask_late`]).
     pub(crate) late: BTreeSet<u64>,
     /// The group carrying the channel follows the log; its history was
     /// asked for.
