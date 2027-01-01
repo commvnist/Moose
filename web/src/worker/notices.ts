@@ -1,18 +1,22 @@
 // Notifications: levels by place, what notifies a device, unread and mention
 // badges' source levels, and the push subscription each place asks its server
 // for. It owns the place-choice cache, the set of wakes refused and the push
-// names it keeps for the service worker. It may depend on the pure level rules
-// and the shared protocol, never on the page.
+// names it keeps for the service worker, with the threads written in or looked
+// up. It may depend on the pure level rules and the shared protocol, never on
+// the page.
 
 import { APP } from "../shared/name";
 import { b64, unb64 } from "../shared/bytes";
 import { plain } from "../shared/markdown";
+import { numberOf } from "../shared/rich";
 import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../shared/levels";
 import { type Former, type Member, type Screen, type ThreadRef, type View, type WakeLevel } from "../shared/protocol";
 import type { Saved, SavedNotify, Store, KeptMessage, ConversationEntry } from "../shared/store";
 import type { StrictChoice } from "../shared/strict";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Conn, Keeper, Space } from "./conn";
+import { hub } from "./hub";
+import { history, placeOf, saved } from "./state";
 
 /// What the notices service asks of the worker around it.
 export interface NoticesHost {
@@ -23,11 +27,6 @@ export interface NoticesHost {
   blocked(): Set<string>;
   serverNow(k: Keeper): number;
   sessionIn(k: Keeper): Session | null;
-  follows(place: string, k: Keeper, channel: number, root: ThreadRef): boolean;
-  threadStarter(place: string, k: Keeper, channel: number, root: ThreadRef): Promise<string | null>;
-  hasThreadStarter(key: string): boolean;
-  startingThread(key: string): boolean;
-  wroteIn(place: string, m: KeptMessage): void;
   formerOf(k: Keeper, id: string): Former | undefined;
   formerly<T extends Former>(who: T): T;
   relayedAs(view: View | null, m: KeptMessage): string | null;
@@ -52,6 +51,13 @@ const NOTIFY_FRESH_SECONDS = 120;
 /// How often a wake refused for a move that hasn't landed yet is asked again.
 const WAKE_TRIES = 7;
 
+/// Threads remembered as written in.
+const IN_THREADS = 500;
+
+/// How many messages of one number are looked through for the one a thread is
+/// under.
+const STARTS_LOOKED = 20;
+
 /// What a push calls the place `token` is for.
 export const pushId = (token: string) => b64(unb64(token).slice(0, 8));
 
@@ -60,6 +66,9 @@ export class NoticesService {
   /// Places whose server refused this device's latest wake (an older
   /// server, say): they push nothing, and Settings says so.
   private readonly wakeRefused = new Set<string>();
+  /// Who started threads whose root isn't loaded, once looked up among the
+  /// kept messages; undefined while that is under way.
+  readonly threadStarters = new Map<string, string | null | undefined>();
 
   constructor(private readonly host: NoticesHost) {}
 
@@ -98,6 +107,43 @@ export class NoticesService {
     );
   }
 
+  /// Keeps that this account wrote in `m`'s thread: the reply itself may be
+  /// too far back to be loaded when the next one comes.
+  private wroteIn(place: string, m: KeptMessage) {
+    const key = threadPlace(place, m.channel, m.thread!.id);
+    const list = saved!.inThreads ?? [];
+    if (!list.includes(key)) saved!.inThreads = [...list, key].slice(-IN_THREADS);
+  }
+
+  /// Whether replies in the thread `root` count as mentions: as chosen for
+  /// it, else where this account started it or wrote in it. Not known at
+  /// once for one whose start isn't loaded: that shows once it is.
+  follows(place: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, root: ThreadRef): boolean {
+    const me = k.screen.view?.me;
+    const key = threadPlace(place, channel, root.id);
+    const chosen = this.placesNow().get(key)?.level;
+    if (chosen) return chosen !== "none";
+    if (saved?.inThreads?.includes(key)) return true;
+    const loaded = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
+    // Another may have its number since a failover, and it one beside that.
+    const start = loaded.find((m) => numberOf(m) === root.id && m.hash === root.hash);
+    if (start) return start.sender === me;
+    if (!this.threadStarters.has(key)) void this.threadStarter(place, k, channel, root).then((who) => who === me && hub.push());
+    return this.threadStarters.get(key) === me;
+  }
+
+  private async threadStarter(place: string, k: Keeper, channel: number, root: ThreadRef): Promise<string | null> {
+    const key = threadPlace(place, channel, root.id);
+    const known = this.threadStarters.get(key);
+    if (known !== undefined) return known;
+    this.threadStarters.set(key, undefined);
+    const kept = placeOf(place, k);
+    const its = (kept && (await history!.between(kept, channel, root.id, root.id + 1, STARTS_LOOKED).catch(() => null))) || [];
+    const who = its.find((m) => m.hash === root.hash)?.sender ?? null;
+    this.threadStarters.set(key, who);
+    return who;
+  }
+
   /// Asks the page to show a notification for message `m` at `place`, when
   /// notifications are on, the message is new and from someone else, and
   /// the place's level asks for it (`levelOf`). A message automod holds back,
@@ -107,20 +153,20 @@ export class NoticesService {
     const saved = this.host.saved();
     const notify = saved?.notify;
     const view = k.screen.view;
-    if (view && m.sender === view.me && m.thread) this.host.wroteIn(place, m);
+    if (view && m.sender === view.me && m.thread) this.wroteIn(place, m);
     if (this.host.dnd()) return;
     if (!notify?.on || !view || m.sender === view.me || m.held || this.host.blocked().has(m.sender)) return;
     if (this.host.serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
     const level = levelIn((p) => this.placesNow().get(p), place, m.channel, this.levelOf(place, conversation), Date.now());
     if (level === "none") return;
     const mention = this.host.sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
-    const answer = !mention && !!m.thread && this.host.follows(place, k, m.channel, m.thread);
+    const answer = !mention && !!m.thread && this.follows(place, k, m.channel, m.thread);
     if (!mention && !answer && m.thread) {
       const key = threadPlace(place, m.channel, m.thread.id);
       // Turned off in this thread, its replies notify of nothing more.
       if (this.placesNow().get(key)?.level === "none") return;
-      if (this.host.hasThreadStarter(key) && this.host.startingThread(key)) {
-        void this.host.threadStarter(place, k, m.channel, m.thread).then(() => this.notifyOf(place, k, m, conversation));
+      if (this.threadStarters.has(key) && this.threadStarters.get(key) === undefined) {
+        void this.threadStarter(place, k, m.channel, m.thread).then(() => this.notifyOf(place, k, m, conversation));
         return;
       }
     }

@@ -128,7 +128,6 @@ import type {
   Deleted,
   PendingMessage,
   PushTaken,
-  ThreadRef,
   ReplyEnvelope,
   Request,
   Screen,
@@ -3336,7 +3335,7 @@ function wasRead(where: string, k: Keeper, m: ChatMessage): boolean {
 function moveThread(where: string, channel: number, from: number, to: number) {
   const [old, now] = [from, to].map((id) => threadPlace(where, channel, id));
   if (saved?.inThreads?.includes(old)) saved.inThreads = [...new Set(saved.inThreads.map((place) => (place === old ? now : place)))];
-  threadStarters.delete(old);
+  notices.threadStarters.delete(old);
   const chosen = notices.placesNow().get(old);
   if (!saved || !chosen) return;
   let list = JSON.stringify(saved.places);
@@ -3940,7 +3939,7 @@ function forgetThreads(where: string, channel: number, went: (id: number) => boo
     return place.startsWith(start) && went(Number(place.slice(start.length)));
   };
   if (saved!.inThreads) saved!.inThreads = saved!.inThreads.filter((place) => !its(place));
-  for (const place of [...threadStarters.keys()]) if (its(place)) threadStarters.delete(place);
+  for (const place of [...notices.threadStarters.keys()]) if (its(place)) notices.threadStarters.delete(place);
   const chosen = [...notices.placesNow().values()].filter((e) => its(e.place) && e.addedAt < until);
   if (chosen.length === 0) return;
   let list = JSON.stringify(saved!.places);
@@ -6413,7 +6412,7 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
       if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
       badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
       badge.count += 1;
-      if (m.mention || (m.thread && !muted && follows(place, k, channel, m.thread))) badge.mentions += 1;
+      if (m.mention || (m.thread && !muted && notices.follows(place, k, channel, m.thread))) badge.mentions += 1;
     }
     if (badge) {
       if (!muted) out.count += badge.count;
@@ -6446,11 +6445,6 @@ const notices = new NoticesService({
   blocked,
   serverNow: (k) => serverNow(k),
   sessionIn: (k) => sessionIn(k),
-  follows: (place, k, channel, root) => follows(place, k as Keeper & { screen: { loaded?: Screen["loaded"] } }, channel, root),
-  threadStarter: (place, k, channel, root) => threadStarter(place, k, channel, root),
-  hasThreadStarter: (key) => threadStarters.has(key),
-  startingThread: (key) => threadStarters.has(key) && threadStarters.get(key) === undefined,
-  wroteIn,
   formerOf: (k, id) => formerOf(k, id),
   formerly: <T extends Former>(who: T) => formerly(who),
   relayedAs: (view, m) => relayedAs(view, m),
@@ -6624,53 +6618,6 @@ function strictChanged(before: Strict) {
     }
   }
   push();
-}
-
-/// Threads remembered as written in.
-const IN_THREADS = 500;
-
-/// Keeps that this account wrote in `m`'s thread: the reply itself may be
-/// too far back to be loaded when the next one comes.
-function wroteIn(place: string, m: KeptMessage) {
-  const key = threadPlace(place, m.channel, m.thread!.id);
-  const list = saved!.inThreads ?? [];
-  if (!list.includes(key)) saved!.inThreads = [...list, key].slice(-IN_THREADS);
-}
-
-/// Who started threads whose root isn't loaded, once looked up among the
-/// kept messages; undefined while that is under way.
-const threadStarters = new Map<string, string | null | undefined>();
-
-/// Whether replies in the thread `root` count as mentions: as chosen for
-/// it, else where this account started it or wrote in it. Not known at
-/// once for one whose start isn't loaded: that shows once it is.
-function follows(place: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, root: ThreadRef): boolean {
-  const me = k.screen.view?.me;
-  const key = threadPlace(place, channel, root.id);
-  const chosen = notices.placesNow().get(key)?.level;
-  if (chosen) return chosen !== "none";
-  if (saved?.inThreads?.includes(key)) return true;
-  const loaded = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
-  // Another may have its number since a failover, and it one beside that.
-  const start = loaded.find((m) => numberOf(m) === root.id && m.hash === root.hash);
-  if (start) return start.sender === me;
-  if (!threadStarters.has(key)) void threadStarter(place, k, channel, root).then((who) => who === me && push());
-  return threadStarters.get(key) === me;
-}
-
-/// How many messages of one number are looked through for the one a thread is
-/// under.
-const STARTS_LOOKED = 20;
-async function threadStarter(place: string, k: Keeper, channel: number, root: ThreadRef): Promise<string | null> {
-  const key = threadPlace(place, channel, root.id);
-  const known = threadStarters.get(key);
-  if (known !== undefined) return known;
-  threadStarters.set(key, undefined);
-  const kept = placeOf(place, k);
-  const its = (kept && (await history!.between(kept, channel, root.id, root.id + 1, STARTS_LOOKED).catch(() => null))) || [];
-  const who = its.find((m) => m.hash === root.hash)?.sender ?? null;
-  threadStarters.set(key, who);
-  return who;
 }
 
 // -- Files ----------------------------------------------------------------------
