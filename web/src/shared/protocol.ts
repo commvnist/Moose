@@ -16,6 +16,8 @@ import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
+import type { LibraryRequest } from "./protocol/library";
+import type { LibraryNote, Publication } from "./library";
 import type { NotifyState, PlaceChoice, NoticesRequest } from "./protocol/notices";
 
 export {
@@ -87,6 +89,7 @@ export interface Handover {
 }
 
 export type Request =
+  | LibraryRequest
   | FilesRequest
   | SearchRequest
   | NoticesRequest
@@ -280,6 +283,8 @@ export type Request =
       title?: string;
       /// Its tags, likewise: none takes them off, and without this they stay.
       tags?: number[];
+      /// Of a version of a library: what it says of it from now on.
+      library?: LibraryNote;
     }
   /// Forgets this member's edit of message `id` that wasn't taken
   /// (`ChatMessage.unsaved`).
@@ -1369,6 +1374,8 @@ export interface ChatMessage {
   /// Not shown as a message: forum post `target` is now closed or not, and
   /// solved or not. It counts from the post's author, or with `byModerator`.
   postState?: { target: number; closed: boolean; solved: boolean; byModerator: boolean };
+  /// What it says of a library (library.ts).
+  library?: LibraryNote;
   /// Its sender had Manage Messages in this forum as it arrived.
   byModerator?: boolean;
   /// Not shown: its sender deletes message `target` for everyone, which
@@ -1390,7 +1397,7 @@ export interface ChatMessage {
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.
-  saving?: { text: string; title?: string; tags?: number[]; emoji: CustomEmoji[]; previews: LinkPreview[] };
+  saving?: { text: string; title?: string; tags?: number[]; emoji: CustomEmoji[]; previews: LinkPreview[]; library?: LibraryNote };
   /// This member's edit of it that wasn't taken, and why: its editor stands
   /// open with these words until they are saved or given up.
   unsaved?: { text: string; title?: string; tags?: number[]; why: string };
@@ -1566,6 +1573,8 @@ export interface Screen {
   pending: PendingMessage[];
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
+  /// Publications under way in this tab, in the community shown.
+  publishing?: Publication[];
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];

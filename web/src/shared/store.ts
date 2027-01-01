@@ -78,6 +78,7 @@ export type {
   ReadMarks,
   KeptKeyChange,
   KeptUnsent,
+  KeptPublication,
   StoredFile,
   Written,
   Waits,

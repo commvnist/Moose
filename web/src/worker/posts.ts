@@ -35,7 +35,8 @@ export function rich(m: {
   disappearsAfter?: number;
   received?: number;
   disappeared?: boolean;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "byModerator" | "tags" | "disappearsAfter" | "received" | "disappeared">> {
+  library?: ChatMessage["library"] | null;
+}): Partial<Pick<ChatMessage, "library" | "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "byModerator" | "tags" | "disappearsAfter" | "received" | "disappeared">> {
   const out: ReturnType<typeof rich> = {};
   if (m.ref) out.ref = m.ref;
   if (m.replyTo != null) out.replyTo = m.replyTo;
@@ -52,6 +53,7 @@ export function rich(m: {
     out.postState = { target, closed, solved, byModerator: !!m.byModerator };
   }
   if (m.byModerator) out.byModerator = true;
+  if (m.library) out.library = m.library;
   // `[]` is an edit that takes them off.
   if (m.tags) out.tags = m.tags;
   if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;

@@ -502,6 +502,35 @@ export class FilesService {
     }
   }
 
+  /// Uploads `file` as it is into the release set `set`, as a file of it or,
+  /// with `list`, as the one that lists its files. Answers the upload once all
+  /// of it is there. It shows in no composer; `watch` hears of it, for what is
+  /// sent and to stop it, which `stopped` then says.
+  async putInSet(where: string, channel: number, set: string, file: File, list: boolean, watch: (u: Upload) => void, stopped: () => boolean): Promise<Upload> {
+    const u: Upload = { ...this.newUpload(where, channel, undefined, file), set, list, message: "" };
+    watch(u);
+    if (this.tooLarge(u)) throw this.refused(u);
+    for (let tries = 1; ; tries++) {
+      try {
+        await this.putUpload(u, stopped);
+        if (stopped()) throw new Problem("It was given up.");
+        return u;
+      } catch (e) {
+        Object.assign(u, { put: null, sent: 0 });
+        // Lost on its way, or asked for faster than the server answers.
+        const again = e instanceof PutLost ? PUT_AGAIN_MS : e instanceof Error && e.message.startsWith("Slow down") ? 1_000 : 0;
+        if (stopped() || !again || tries >= PUT_TRIES) {
+          this.removeBlob(u);
+          if (e instanceof FileChanged) throw new Problem(`${u.name} changed while it was uploading. Add it again.`);
+          throw e instanceof Problem ? e : new Problem(`${u.name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        this.removeBlob(u);
+        u.blob = null;
+        await new Promise((resolve) => setTimeout(resolve, again));
+      }
+    }
+  }
+
   /// Has `u` go on without this tab's doing: nothing here waits for it, and its
   /// room at the server stays.
   letGoOf(u: Upload) {

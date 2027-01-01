@@ -144,6 +144,7 @@ import {
 } from "./shared/protocol";
 import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
 import { rich, setPostState } from "./worker/posts";
+import { Publishing } from "./worker/publishing";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
@@ -2249,7 +2250,7 @@ function screenNow(): Screen {
     changing: !!c && changesWaiting(c) > 0,
     host: active,
     servers,
-    uploads: fileSvc.uploadsFor(active),
+    uploads: fileSvc.uploadsFor(active), ...publishingSvc.progress(active),
     goneThread: c ? goneThread(c) : null,
     inviteLink: standing && namesRoot(standing) ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
@@ -2673,7 +2674,7 @@ const COMMUNITY_EVENTS = new Set([
   "failed",
   "admissionRefused",
   "uploadReady",
-  "uploadRefused",
+  "uploadRefused", "setOpened", "setRefused", "setsRead",
   "memberKeysChanged",
   "statusesChanged",
 ]);
@@ -2900,6 +2901,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "uploadRefused":
         fileSvc.uploadAnswered(c.host, event);
         break;
+      case "setOpened": case "setRefused": case "setsRead": publishingSvc.heard(c.host, event); break;
       case "message":
         {
           const kept = received(c.host, c, event);
@@ -3021,7 +3023,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           c.hostWish(event.message);
           break;
         }
-        if (event.unsent && waitsAgain(c.host, screen, event.unsent)) {
+        if (event.unsent && (publishingSvc.failed(c.host, event.unsent, event.message) || waitsAgain(c.host, screen, event.unsent))) {
           changed = true;
           break;
         }
@@ -3334,6 +3336,7 @@ function addMessage(
   // An edit of a deleted message would show what it said.
   if (m.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return false;
   m = asLeft(m);
+  const noted = publishingSvc.seen(where, m);
   // Kept by the message that carries them, so another message naming the
   // same file with other secrets changes nothing of this one's. A message
   // shown from what this device kept takes them again as it arrives.
@@ -3415,7 +3418,7 @@ function addMessage(
     attachments: m.attachments.map((a) => fileSvc.shownFile(a)),
     ...(m.invalidState ? { invalidState: true } : {}),
     ...placement(m),
-    ...rich(m),
+    ...rich(m), ...noted,
     ...(m.was ? { was: m.was } : {}),
     // Kept with it, so keeping it again (marked, say) keeps it too.
     ...(m.shown ? { shown: m.shown } : {}),
@@ -3587,7 +3590,7 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
       paddedSize: a.paddedSize ?? 0,
     }),
   );
-  extra.push({ ...m, ...(m.title ? { title: legible(m.title) } : {}), attachments: m.attachments.map((a) => fileSvc.shownFile(a)) });
+  extra.push({ ...m, ...publishingSvc.seen(where, m), ...(m.title ? { title: legible(m.title) } : {}), attachments: m.attachments.map((a) => fileSvc.shownFile(a)) });
   return true;
 }
 
@@ -4246,7 +4249,7 @@ function markQueued(where: string, k: Emptying): boolean {
         const deleting = deletions.some(([c, id]) => c === channel && id === numberOf(m) && !(Number.isInteger(m.id) && list[at + 1] && numberOf(list[at + 1]) === m.id));
         // Of several, the last to go is the one that will show.
         const edit = edits.findLast((e) => e.channel === channel && e.target === numberOf(m) && e.targetRef === m.ref);
-        const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), ...(edit.tags ? { tags: edit.tags } : {}), emoji: edit.emoji, previews: edit.previews };
+        const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), ...(edit.tags ? { tags: edit.tags } : {}), emoji: edit.emoji, previews: edit.previews, ...(edit.library ? { library: edit.library } : {}) };
         const key = editKey(where, channel, numberOf(m));
         // By its ref too: a server may answer the id with another message.
         const refused = keptEdits.get(key);
@@ -4520,7 +4523,7 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
   const { sentKey: _, saving: _s, unsaved: _u, ...kept } = m;
-  into!.keep(place, { ...kept, id: numberOf(m), attachments, ...(fresh ? { era: anew.era } : {}) });
+  into!.keep(place, { ...kept, ...publishingSvc.keeping(where, channel, id, kept), id: numberOf(m), attachments, ...(fresh ? { era: anew.era } : {}) });
 }
 
 /// Shows what this device kept for `k`'s current session, once its root
@@ -4692,7 +4695,8 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
   let all = readings.get(messages);
   if (!all) readings.set(messages, (all = new Map()));
   const made = all.get(channel);
-  const isForum = !!k.screen.view?.community?.channels.find((c) => c.id === channel)?.forum;
+  // A library is listed as a forum is: its items, and what changes them.
+  const isForum = !!k.screen.view?.community?.channels.some((c) => c.id === channel && (c.forum || c.library));
   if (made && made instanceof ForumReading === isForum) return made;
   const place = placeOf(where, k);
   const list = messages[channel];
@@ -6349,8 +6353,17 @@ const fileSvc = new FilesService({
   freeBytes: () => storageSvc.freeBytes(),
   askSystem,
 });
-
-
+const publishingSvc = new Publishing({
+  files: fileSvc,
+  ask: (request) => serve(request),
+  reading: (where, channel) => readingOf(where, placeKnown(where)!, channel) as ForumReading | null,
+  noted: (where, channel, id, library) => {
+    const k = placeKnown(where)!;
+    change(k.screen.messages[channel] ?? [], id, { library });
+    keepAgain(where, k, channel, id);
+    push();
+  },
+});
 
 
 /// Messages not sent, or not yet, as this device keeps them.
@@ -6956,7 +6969,7 @@ const queuedIn = (session: Session) => JSON.parse(session.queued()) as Unsent[];
 /// account another tab saved over this one's.
 function showUnsent(where: string, screen: { pending: PendingMessage[] }, session: Session) {
   const was = screen.pending;
-  const rows = queuedIn(session).map((u) => {
+  const rows = queuedIn(session).filter((u) => !u.library).map((u) => {
     const row = was.find((p) => p.ref === u.ref) ?? rowOf(where, u);
     row.failed = false;
     // Where another tab sends it, it says so until that one ends (`ended`).
@@ -15931,7 +15944,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
               tags: request.tags,
               text: request.text.trim(),
               emoji: request.emoji ?? [],
-              previews: request.previews ?? [],
+              previews: request.previews ?? [], library: request.library,
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
       // It goes with its message, on every device and server.
@@ -15981,6 +15994,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       target.flush();
       return null;
     }
+    case "createItem": case "publishVersion": case "addFiles": case "editVersion": case "deleteVersion":
+    case "loadItems": case "unfinished": case "dropUnfinished": case "versionFiles":
+      return publishingSvc.asked(writtenAt(request), request);
     case "openThread": {
       const c = shown(on, "reads");
       leaveThread(c);

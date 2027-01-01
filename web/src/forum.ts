@@ -181,7 +181,8 @@ export class ForumReading {
       const stays = new Set<number>(this.shelf.pins?.());
       for (const m of list) {
         const post = !m.thread && changes(m) === undefined;
-        const here = post ? isBefore(this.cursorOf(m), next) : m.thread?.id === this.thread;
+        // A library's versions show in the list, with their item.
+        const here = post ? isBefore(this.cursorOf(m), next) : m.thread?.id === this.thread || (!!m.library && stays.has(m.thread?.id ?? 0));
         if (here || m.id > read || m.id === this.thread) stays.add(m.id);
       }
       this.shelf.setList(list.filter((m) => stays.has(m.id) || stays.has(changes(m) ?? -1)));

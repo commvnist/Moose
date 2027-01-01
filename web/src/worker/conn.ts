@@ -15,6 +15,7 @@ import type {
   View,
   WakeLevel,
 } from "../shared/protocol";
+import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
 import { serverName } from "../shared/links";
 import { numberOf } from "../shared/rich";
@@ -315,6 +316,9 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   /// Whether it was refused as its server has not all of its files, or no
   /// longer. Else it has them still.
   filesMissing?: boolean;
+  /// The release set it publishes, and what it says of a library.
+  set?: string | null;
+  library?: LibraryNote | null;
 };
 
 /// An edit the engine has not sent, as it gives it: of message `target`,
@@ -333,6 +337,7 @@ export interface UnsentEdit {
   queuedAt: number;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
+  library?: LibraryNote | null;
 }
 
 export type EngineEvent =
@@ -390,6 +395,9 @@ export type EngineEvent =
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string; attachSecret?: string }
   | { type: "uploadRefused"; handle: number; message: string }
+  | { type: "setOpened"; handle: number; set: string; room: number }
+  | { type: "setRefused"; handle: number; why: string }
+  | { type: "setsRead"; channel: number; sets: { set: string; thread: number; addsTo: number; openedAt: number; files: { blob: string; size: number; complete: boolean }[] }[] }
   /// `unsent`: the message given up, where one was.
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
@@ -428,7 +436,8 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library"> & {
+  library?: LibraryNote | null;
   tags?: number[] | null;
   firstSentAt?: number | null;
   attachments: ArrivedFile[];

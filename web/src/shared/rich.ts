@@ -51,20 +51,24 @@ export interface Shown {
 
 /// `m` with what it names, where that is `old`, naming the same message as it
 /// is now, with another number: by ref, or in a thread by hash.
-export function namingNow<M extends Pick<ChatMessage, "edit" | "reaction" | "postState" | "replyTo" | "targetRef" | "thread">>(m: M, old: { id: number; ref?: string; hash?: string }, now: ChatMessage): M {
+export function namingNow<M extends Pick<ChatMessage, "edit" | "reaction" | "postState" | "replyTo" | "targetRef" | "thread" | "library">>(m: M, old: { id: number; ref?: string; hash?: string }, now: ChatMessage): M {
   const names = old.ref !== undefined && m.targetRef === old.ref;
   const inIt = !!m.thread && !!old.hash && !!now.hash && m.thread.id === old.id && m.thread.hash === old.hash;
   const edit = names && m.edit?.target === old.id;
   const reaction = names && m.reaction?.target === old.id;
   const answers = names && m.replyTo === old.id;
   const state = names && m.postState?.target === old.id;
-  if (!inIt && !edit && !reaction && !answers && !state) return m;
+  // Files added to a version name it by number and ref.
+  const added = m.library?.addsTo;
+  const adds = added?.version === old.id && added.ref === old.ref;
+  if (!inIt && !edit && !reaction && !answers && !state && !adds) return m;
   return {
     ...m,
     ...(edit ? { edit: { target: now.id } } : {}),
     ...(reaction ? { reaction: { ...m.reaction!, target: now.id } } : {}),
     ...(answers ? { replyTo: now.id } : {}),
     ...(state ? { postState: { ...m.postState!, target: now.id } } : {}),
+    ...(adds ? { library: { ...m.library, addsTo: { version: now.id, ref: added.ref } } } : {}),
     ...(inIt ? { thread: { id: now.id, hash: now.hash! } } : {}),
   };
 }
@@ -88,9 +92,13 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
       m.attachments.map(({ blob, name, type, size }) => [blob, name, type, size]),
       !!m.edit,
       m.postState ? [m.postState.closed, m.postState.solved] : null,
+      m.library ? [m.library.item, m.library.version?.number, m.library.addsTo?.ref] : null,
       m.reaction ? [m.reaction.emoji, m.reaction.remove, m.reaction.custom?.image ?? null] : null,
     ]);
   const drawn = (m: ChatMessage) => JSON.stringify([m.emoji ?? [], m.previews ?? []]);
+  // A library's files too, where both have them at hand.
+  const listed = (m: ChatMessage) => (m.library?.files?.length ? JSON.stringify(m.library.files.map((f) => [f.name, f.size, f.sha256])) : null);
+  if (listed(old) && listed(now) && listed(old) !== listed(now)) return false;
   // With what is left of its time: never more.
   if (carried(old) !== carried(now) || (now.disappearsAfter ?? 0) > (old.disappearsAfter ?? 0)) return false;
   // A title too may be the one the earlier was edited to.
