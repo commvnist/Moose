@@ -58,7 +58,7 @@ export function replyCounts(list: ChatMessage[]): Map<number, Replies> {
     else to.set(key, [m]);
   };
   for (const m of list) {
-    const target = m.edit?.target ?? m.reaction?.target;
+    const target = m.edit?.target ?? m.reaction?.target ?? m.vote?.target;
     if (target !== undefined) note(changed, target, m);
     if (m.thread && !m.deleted) note(arrived, `${m.thread.id}:${m.thread.hash}`, m);
   }

@@ -153,6 +153,23 @@ impl Outbox {
         matches!(front, Some(Outgoing::Text(t)) if self.says_nothing(channel, t))
     }
 
+    /// The person agreed that the texts `send_ids` of `channel` tell who
+    /// wrote them.
+    pub(crate) fn agreed_to_sign(&mut self, out: &mut Out, channel: Id, send_ids: &[[u8; 16]]) {
+        let mut agreed = Vec::new();
+        for item in self.queues.get_mut(&channel).into_iter().flatten() {
+            if let Outgoing::Text(text) = item
+                && send_ids.contains(&text.send_id)
+            {
+                text.saw_signed = Some(true);
+                agreed.push(text.saved());
+            }
+        }
+        for text in agreed {
+            self.keep_queued(out, channel, text);
+        }
+    }
+
     /// The texts queued, and those done with, since the last call, encoded.
     pub(crate) fn take_queued(&mut self) -> Vec<Vec<u8>> {
         self.queued

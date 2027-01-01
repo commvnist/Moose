@@ -85,7 +85,21 @@
   flex: 1 1 16rem;
 }
 
+/* One line of it for each whom it is about. */
+.notice.answered > .by {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
+.notice.answered > .by > span {
+  flex: 1 1 16rem;
+}
+
 .notice.answered > button,
+.notice.answered > .by > button,
 .left-open > .notice button {
   color: var(--text);
 }

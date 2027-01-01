@@ -35,6 +35,16 @@ doesn't exist.
 - **Two settings for libraries:** `MOOSE_MAX_LIBRARY_FILE_MB` (2,000) and
   `MOOSE_MAX_RELEASE_FILES` (100). Libraries may fill half of the room for
   files, and **Settings › Your server** shows how much of it they use.
+- **Signed sending for a while,** for when a channel is misused. Somebody with
+  Manage Messages can require it in one channel for 1, 8 or 24 hours. Until
+  then the server sees who writes there. Everybody who reads the channel sees
+  that it is on, and what was written before asks before it goes. Moderators
+  are also told when many messages there can't be opened, and can then remove
+  them and time out whom the server says sent them. Servers need the update for
+  this.
+- **Polls,** in channels, threads and conversations: a question with 2 to 10
+  options, one choice or several, and an end if you like. Everyone there sees
+  who voted for what. The server can read neither the poll nor the votes.
 
 ### Changed
 

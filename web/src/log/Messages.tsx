@@ -35,6 +35,7 @@ import { changes, Made, patched, placeOf, Places } from "../shared/sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { stillThereOf } from "../TakenOver";
+import { countVotes } from "../shared/polls";
 import { useToday } from "../ui/today";
 import { nameOf } from "../unnamed";
 import { dayOf, groupedWith, rowKey } from "./rows";
@@ -181,6 +182,10 @@ export interface Common {
   stillThere?: StillThere[];
   /// Who is blocked; unset where no one can be from here.
   blocked?: ReadonlySet<string>;
+  /// Seconds the server's clock is ahead of this one.
+  ahead: number;
+  /// Polls with a number below this may have votes that aren't loaded.
+  partialBelow: number;
   actions: RowActions;
 }
 
@@ -219,7 +224,7 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     if (common.threads && message.hash && !message.thread) may |= MAY.thread;
   } else if (!state) {
     if (canAct) may |= MAY.react | MAY.reply;
-    if (canAct && mine && ownWords(message) && shown.text) may |= MAY.edit;
+    if (canAct && mine && ownWords(message) && shown.text && !message.poll) may |= MAY.edit;
     if (common.threads && message.hash && !message.thread && !message.call) may |= MAY.thread;
     if (common.pins && message.hash && !message.call) may |= MAY.pin;
     if (common.reportAs !== undefined && !mine) may |= MAY.report;
@@ -244,6 +249,10 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     repliedName: replied ? (webhookName(replied, webhooks) ?? nameIn(members, replied.sender)) : undefined,
     who: joined(shown.reactions.map((r) => reactors(r.who, members))),
     mentioned: joined(mentionNames(shown.text, members, common.roles)),
+    voters: shown.votes ? joined(countVotes(message, shown.votes, common.me, 0).voters.map((who) => reactors(who, members))) : "",
+    me: message.poll ? common.me : undefined,
+    ahead: common.ahead,
+    partial: !!message.poll && message.id < common.partialBelow,
     callMine: mine,
     where: common.where,
     may,

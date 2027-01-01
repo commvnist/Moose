@@ -27,7 +27,7 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 #[cfg(doc)]
 use crate::Message;
 use crate::messages::mentions;
-use crate::{Event, Notice, Outgoing, Pending, random_below};
+use crate::{Event, Notice, Outgoing, Pending, Queued, random_below};
 
 use super::{Around, Outbox};
 use crate::out::Out;
@@ -338,6 +338,74 @@ impl Outbox {
             _ => {}
         }
         NotServed::Pump
+    }
+
+    /// Whether texts in `channel` go signed in for signed sending: it is on,
+    /// or the server still asks and it ended too lately here to say it isn't.
+    pub(crate) fn signed_asked(&self, around: &Around<'_>, channel: Id) -> bool {
+        self.signed_until(around, channel)
+            .is_some_and(|until| server_now(around) < until)
+    }
+
+    /// Until when, by the server's clock, [`Outbox::signed_asked`] holds.
+    pub(crate) fn signed_until(&self, around: &Around<'_>, channel: Id) -> Option<u64> {
+        let ch = around.community()?.channels.get(&channel)?;
+        let held = self.sealing.signed_only.get(&channel);
+        match ch.signed_until {
+            0 => None,
+            until if until > server_now(around) => Some(until),
+            until => {
+                let late = until.saturating_add(ENDED_GRACE_SECONDS);
+                held.map(|&held| held.min(late))
+            }
+        }
+    }
+
+    /// The milliseconds until [`Outbox::signed_asked`] ends.
+    pub(crate) fn signed_ms_left(&self, around: &Around<'_>, channel: Id) -> Option<u64> {
+        let until = self.signed_until(around, channel)?;
+        let left = until.saturating_sub(server_now(around));
+        (left > 0).then(|| left.saturating_mul(1000))
+    }
+
+    /// Whether `text`, queued in `channel`, waits for the person: it was
+    /// written to go sealed, and sending it signed in tells the server who
+    /// wrote it. Not where it would go signed in for another reason, nor one
+    /// an earlier try went so.
+    pub(crate) fn asks_before_signing(
+        &self,
+        around: &Around<'_>,
+        channel: Id,
+        text: &Queued,
+    ) -> bool {
+        self.goes_by_consent(around, channel, text) && self.signed_asked(around, channel)
+    }
+
+    /// As [`Outbox::asks_before_signing`], where the server has just asked for
+    /// it and the log, being fetched, may say that somebody turned it on.
+    pub(crate) fn asks_the_log_before_signing(
+        &self,
+        around: &Around<'_>,
+        channel: Id,
+        text: &Queued,
+    ) -> bool {
+        self.goes_by_consent(around, channel, text) && self.sealing.asked_who.contains(&channel)
+    }
+
+    /// Whether only signed sending would make `text` tell who wrote it.
+    fn goes_by_consent(&self, around: &Around<'_>, channel: Id, text: &Queued) -> bool {
+        !text.signed
+            && text.saw_signed != Some(true)
+            && text.relay.is_none()
+            && text.deletes.is_empty()
+            && self.sealing.on
+            && around
+                .community()
+                .filter(|c| !c.is_conversation())
+                .and_then(|c| c.channels.get(&channel))
+                .is_some_and(|ch| {
+                    ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0 && !ch.library
+                })
     }
 
     /// Whether texts in `channel` may go sealed now, tokens aside.
@@ -1327,6 +1395,15 @@ mod tests {
         };
         let sends = |p: &Pending| matches!(p, Pending::Send { .. });
         r.answer(sends, Reply::Error(refusal));
+        // It waits until the log has been read, which may explain this.
+        assert!(r.send_queued(head).is_none(), "it went before the log");
+        read_no_entries(r);
+    }
+
+    /// The server's log holds nothing this device hasn't read.
+    fn read_no_entries(r: &mut Read) {
+        let fetch = |p: &Pending| matches!(p, Pending::Entries);
+        r.answer(fetch, Reply::Entries(pb::Entries::default()));
     }
 
     /// Takes the text that waits as message `id`, sent signed in: how often
@@ -1391,8 +1468,128 @@ mod tests {
             };
             let sends = |p: &Pending| matches!(p, Pending::Send { .. });
             r.answer(sends, Reply::Error(refusal));
+            read_no_entries(&mut r);
+            // Somebody turned it on, so the writer is asked first.
+            assert!(r.send_queued(head).is_none(), "ends in {ends_in}");
+            let now = r.e.now_ms();
+            r.e.send_signed(ch, now);
             assert_eq!(taken_signed(&mut r, 100), 0, "ends in {ends_in}");
         }
+    }
+
+    /// Queues `text` to go sealed, and gives its channel with the log's head.
+    fn queued_sealed(r: &mut Read, key: &TokenKey, hour: u64, text: &str) -> (Id, u64) {
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(r, key, hour, rights);
+        let head = r.log().head_sequence;
+        r.e.queue_text(ch, Queued::text(text));
+        assert!(r.send_queued(head).is_none(), "it goes sealed");
+        (ch, head)
+    }
+
+    /// A text written before signed sending came on goes signed in only as
+    /// its writer says so, also after a restart. One written since goes.
+    #[test]
+    fn a_text_waiting_as_signed_sending_comes_on_asks_first() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, _) = queued_sealed(&mut r, &key, hour, "before");
+        r.e.take_sealed();
+        let until = r.e.now() + 3600;
+        signed_sending(&mut r, until);
+        // The one on its way is the server's to answer.
+        assert!(r.e.held_for_signed(ch).is_empty());
+        let refusal = pb::Error {
+            code: ErrorCode::SendSignedIn.into(),
+            ..Default::default()
+        };
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.answer(sends, Reply::Error(refusal));
+        read_no_entries(&mut r);
+        let head = r.log().head_sequence;
+        assert!(r.send_queued(head).is_none(), "it asks");
+        let held = r.e.held_for_signed(ch);
+        assert_eq!(held.len(), 1);
+
+        // One written since doesn't wait behind it.
+        r.e.queue_text(ch, Queued::text("since"));
+        let (_, opened) = r.send_queued(head).unwrap();
+        assert!(matches!(
+            opened.content.kind,
+            Some(pb::content::Kind::Text(t)) if t.body == "since"
+        ));
+        r.accept(100, r.e.now());
+        assert!(r.send_queued(head).is_none(), "it still asks");
+
+        let now = r.e.now_ms();
+        r.e.send_signed(ch, now);
+        assert!(r.e.held_for_signed(ch).is_empty());
+        assert!(r.send_queued(head).is_some());
+    }
+
+    #[test]
+    fn keeping_what_waits_gives_the_messages_back_and_sends_nothing() {
+        let (mut r, _) = sender(1800);
+        let ch = r.channel;
+        let until = r.e.now() + 3600;
+        signed_sending(&mut r, until);
+        let head = r.log().head_sequence;
+        let text = Queued {
+            saw_signed: Some(false),
+            ..Queued::text("before")
+        };
+        let send_id = text.send_id;
+        r.e.queue_text(ch, text);
+        assert!(r.send_queued(head).is_none(), "it asks");
+        let now = r.e.now_ms();
+        assert_eq!(r.e.keep_for_signed(ch, now), [send_id]);
+        // The app takes it into a field.
+        assert!(r.e.take_back(&send_id).is_some());
+        assert!(r.e.held_for_signed(ch).is_empty());
+        assert!(r.send_queued(head).is_none());
+    }
+
+    #[test]
+    fn a_text_kept_back_is_still_kept_back_when_restored() {
+        let text = Queued {
+            saw_signed: Some(false),
+            ..Queued::text("later")
+        };
+        let restored = Queued::restored(text.saved(), text.send_id);
+        assert_eq!(restored.saw_signed, Some(false));
+        let agreed = Queued {
+            saw_signed: Some(true),
+            ..Queued::text("later")
+        };
+        let restored = Queued::restored(agreed.saved(), agreed.send_id);
+        assert_eq!(restored.saw_signed, Some(true));
+    }
+
+    #[test]
+    fn what_waits_for_signed_sending_goes_sealed_once_it_ends() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let ch = r.channel;
+        let until = r.e.now() + 60;
+        signed_sending(&mut r, until);
+        let head = r.log().head_sequence;
+        r.e.queue_text(
+            ch,
+            Queued {
+                saw_signed: Some(false),
+                ..Queued::text("before")
+            },
+        );
+        assert!(r.send_queued(head).is_none(), "it asks");
+        assert_eq!(r.e.held_for_signed(ch).len(), 1);
+        at(&mut r, hour, 1800 + 61);
+        assert!(r.e.held_for_signed(ch).is_empty());
+        let rights = r.log().rights;
+        assert!(r.send_queued(head).is_none(), "it goes sealed");
+        answer(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none());
+        assert_eq!(r.e.take_sealed().len(), 1);
     }
 
     /// While signed sending is on, by the server's clock, texts don't go

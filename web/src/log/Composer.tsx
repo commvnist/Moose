@@ -14,7 +14,7 @@ import {
 import { fileName } from "../shared/clean";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft, onDraftSent, sentDraft } from "../drafts";
 import { named } from "../emoji";
-import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons/index";
+import { ChartColumnIcon, CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons/index";
 import { useMentions } from "../mentions";
 import { EmojiPicker } from "../EmojiPicker";
 import { useEmojiLibrary } from "../MessageParts";
@@ -28,6 +28,7 @@ import {
   type CustomEmoji,
   type Draft,
   type LinkPreview,
+  type Poll,
   type TakenBack,
   type UploadChip,
 } from "../shared/protocol";
@@ -38,6 +39,7 @@ import { Notice, orSay, say, wordsOf } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import type { Adding } from "./own";
 import { tagsShown, type ForumTag } from "../shared/tags";
+import { MakePoll, pollWords, type MadePoll } from "./MakePoll";
 import { TagPicker } from "./PostTags";
 import { tooLong, TooLong } from "./TooLong";
 import { useMentionOptions } from "./writing";
@@ -46,8 +48,8 @@ import { useMentionOptions } from "./writing";
 export type Answered = NonNullable<Draft["replyTo"]>;
 
 export interface Written {
-  /// The key of the draft it was (drafts.ts).
-  draft: string;
+  /// The key of the draft it was (drafts.ts); a poll ends none.
+  draft?: string;
   /// With its mentions as the text carries them.
   text: string;
   title: string;
@@ -61,6 +63,7 @@ export interface Written {
   emoji: CustomEmoji[];
   previews: LinkPreview[];
   replyTo: Answered | null;
+  poll?: Poll;
 }
 
 export interface Command {
@@ -80,6 +83,8 @@ export interface ComposerHandle {
   write(words: Draft, back?: TakenBack & { adding?: Adding[] }): void;
   /// Whether hidden data is taken out of the files here.
   cleans(): boolean;
+  /// Opens the poll dialog with `poll` in it, to send it again.
+  poll(poll: MadePoll): void;
   /// The same, where the person is somewhere else and stays there.
   keep(text: string): void;
 }
@@ -147,6 +152,7 @@ export function Composer({
   label,
   nameOf,
   onSend,
+  onPoll,
   onCommand,
   onEditLast,
 }: {
@@ -169,6 +175,8 @@ export function Composer({
   label: string;
   nameOf: (m: Answered) => string;
   onSend: (written: Written) => void;
+  /// Unset where no poll can be written.
+  onPoll?: (poll: MadePoll) => void;
   /// Rejects where the command didn't go.
   onCommand: (command: Command, args: string) => Promise<unknown>;
   /// Edits the newest of one's own; false where there is none.
@@ -182,6 +190,7 @@ export function Composer({
   const [tags, setTags] = useState(() => keptDraft(keptAt)?.tags ?? []);
   const [replying, setReplying] = useState<Answered | null>(() => keptDraft(keptAt)?.replyTo ?? null);
   const [picking, setPicking] = useState(false);
+  const [polling, setPolling] = useState<{ initial?: MadePoll } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   /// Whether hidden data is taken out of this message's files: for each
   /// message anew, unless the person says otherwise. One that goes as it is
@@ -403,6 +412,8 @@ export function Composer({
     },
     attach,
     keep: (text) => add(text),
+    // One more than the dialog holds stays as words.
+    poll: (initial) => (polling ? add(pollWords(initial.question, initial.options)) : setPolling({ initial })),
     cleans: () => cleaning.current,
     write(words, back) {
       const { draft: now, lost } = backTo({ text: draft && mentions.sent(draft), title, tags, ...(replying ? { replyTo: replying } : {}), files: gone }, words);
@@ -610,6 +621,25 @@ export function Composer({
               }}
             />
           </>
+        )}
+        {maySend && onPoll && (
+          <button type="button" className="icon-button" aria-label="Add a poll" title="Add a poll" disabled={wait > 0} onClick={() => setPolling({})}>
+            <ChartColumnIcon size={20} />
+          </button>
+        )}
+        {polling && onPoll && (
+          <MakePoll
+            initial={polling.initial}
+            onSend={(poll) => {
+              setPolling(null);
+              onPoll(poll);
+            }}
+            onClose={() => {
+              setPolling(null);
+              // One taken back isn't lost.
+              if (polling.initial) add(pollWords(polling.initial.question, polling.initial.options));
+            }}
+          />
         )}
         <MentionPicker mentions={mentions} id={id} input={box} />
         {maySend && (

@@ -712,3 +712,45 @@ fn once_in_again_the_places_and_the_wait_end_before_the_app_is_told_who_took_it_
         ]
     );
 }
+
+/// The app hears of what opens with nothing, to tell whoever moderates. Not
+/// of what is marked with a key that may yet be told.
+#[test]
+fn a_message_whose_key_is_on_its_way_isnt_counted_and_one_nothing_opens_is() {
+    let (mut r, them, channels, slots, _) = two_channels(false);
+    let channel = channels[0];
+    said(&mut r);
+    let unopened = |events: Vec<String>| {
+        let all = events.into_iter();
+        all.filter(|e| e.starts_with("Unopened"))
+            .collect::<Vec<_>>()
+    };
+
+    let head = r.e.current_readers(channel).unwrap().head;
+    let elsewhere = them[0].device().create_group(channel, 0, head).unwrap();
+    let marked = sealed(&r, &them[0], &elsewhere, channel, 901);
+    r.e.arrived(marked, false);
+    assert_eq!(unopened(said(&mut r)), <[String; 0]>::default());
+
+    let group = r.e.slots()[&slots[0]].group().as_ref().unwrap();
+    let device = them[0].device().device_key();
+    let junk = pb::StoredMessage {
+        id: 900,
+        channel,
+        server_time: r.e.now(),
+        epoch: group.channel_epoch(channel).unwrap(),
+        envelope: vec![1, 2, 3],
+        sender_device: device.to_vec(),
+        ..Default::default()
+    };
+    r.e.arrived(junk.clone(), false);
+    let told = Event::Unopened {
+        channel,
+        message: 900,
+        server_time: junk.server_time,
+        device: Some(device),
+    };
+    assert_eq!(unopened(said(&mut r)), [format!("{told:?}")]);
+    r.e.arrived(junk, false);
+    assert_eq!(unopened(said(&mut r)), <[String; 0]>::default());
+}

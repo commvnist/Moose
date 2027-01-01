@@ -31,6 +31,7 @@ import { CopyButton, useCopy } from "../ui/Copy";
 import { EditBox } from "./EditBox";
 import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
+import { Poll } from "./Poll";
 
 /// What a member may do with a message, as bits.
 export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128, own: 256, here: 512, block: 1024 } as const;
@@ -41,8 +42,12 @@ export type Removal = "everyone" | "here" | "moderate";
 export const removalOf = (may: number): Removal | "choose" | null =>
   may & MAY.own ? "choose" : may & MAY.remove ? "moderate" : may & MAY.here ? "here" : null;
 
+const NO_VOTES: readonly ChatMessage[] = [];
+
 /// What a row's controls do. One object for a conversation's whole life.
 export interface RowActions {
+  /// Answers whether the vote was taken to be sent.
+  vote(m: Shown, choices: number[]): Promise<boolean>;
   react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean): void;
   reply(m: Shown): void;
   openThread(id: number): void;
@@ -100,6 +105,13 @@ export interface RowProps {
   who: string;
   /// The names its mentions show, likewise.
   mentioned: string;
+  /// Of a poll: who chose each option, likewise, and this member.
+  voters: string;
+  me?: string;
+  /// Seconds the server's clock is ahead of this one.
+  ahead: number;
+  /// Of a poll: messages after it aren't all here.
+  partial: boolean;
   /// Goes on from the message above, so shows no name or picture of its own.
   grouped: boolean;
   /// Of a message that stands for a call: whether it is this member's, and
@@ -315,6 +327,17 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
                     }
                   />
                 </div>
+              )}
+              {!hidden && !shown.gone && message.poll && (
+                <Poll
+                  message={message}
+                  votes={shown.votes ?? NO_VOTES}
+                  names={apart(props.voters)}
+                  me={props.me}
+                  ahead={props.ahead}
+                  partial={props.partial}
+                  onVote={may & MAY.react ? (choices) => actions.vote(shown, choices) : undefined}
+                />
               )}
             </>
           )}

@@ -37,7 +37,7 @@ fn around<'a>(
 
 impl Engine {
     /// What the outbox is read by.
-    fn outbox_around(&self) -> Around<'_> {
+    pub(super) fn outbox_around(&self) -> Around<'_> {
         around(
             &self.keys,
             &self.session,
@@ -662,6 +662,12 @@ impl Engine {
                 let now = self.out.clock.now_ms;
                 match code {
                     _ if again => {
+                        // The log may say that somebody turned signed
+                        // sending on, and then the text waits to be asked
+                        // about rather than going signed in at once.
+                        if code == ErrorCode::SendSignedIn && !deletion {
+                            self.fetch_entries();
+                        }
                         self.groups.sync_again(slot);
                         self.sync_slot(slot);
                     }

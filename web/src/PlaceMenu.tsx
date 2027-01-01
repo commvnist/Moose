@@ -4,6 +4,7 @@
 // The worker keeps the choices with the account (worker.ts, `choosePlace`).
 
 import { useId, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent } from "react";
+import { askSignedSending, SignedDialog } from "./conversation/SignedSending";
 import { time } from "./shared/dates";
 import { BellIcon, BellOffIcon } from "./icons/index";
 import { channelPlace, FOR_GOOD, threadPlace } from "./shared/levels";
@@ -136,8 +137,12 @@ const HOUR = 3_600_000;
 /// The one panel open, once beside the app's pages.
 export function PlaceMenu({ screen }: { screen: Screen }) {
   const shown = useSyncExternalStore(subscribe, () => open);
-  if (!shown) return null;
-  return <Panel key={placeOf(shown.target)} {...shown} screen={screen} />;
+  return (
+    <>
+      {shown && <Panel key={placeOf(shown.target)} {...shown} screen={screen} />}
+      <SignedDialog view={screen.view} />
+    </>
+  );
 }
 
 function Panel({ target, from, screen }: { target: Target; from: HTMLElement; screen: Screen }) {
@@ -163,6 +168,11 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
   const muted = own?.muted ?? null;
   const item = target.kind === "thread" && !!target.library;
   const name = item ? "This item" : target.kind === "thread" ? "This thread" : target.kind === "channel" ? `#${target.name}` : target.name;
+  // Of a channel of the community shown, where signed sending can be asked for.
+  // A library's server knows who publishes anyway.
+  const channel =
+    target.kind === "channel" && target.where === screen.host ? screen.view?.community?.channels.find((c) => c.id === target.channel) : undefined;
+  const maySign = channel?.canManageMessages && channel.kind === "text" && !channel.library && (channel.signedUntil ?? 0) <= Date.now() / 1000 + (screen.view?.serverAhead ?? 0);
   const pick = (next: WakeLevel | null) => {
     setChosen(next);
     void choose({ level: next });
@@ -252,6 +262,17 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
               : !platform.inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
           </p>
         </>
+      )}
+      {maySign && (
+        <button
+          type="button"
+          onClick={() => {
+            close();
+            askSignedSending(channel.id);
+          }}
+        >
+          Require signed sending…
+        </button>
       )}
       {!screen.notify?.on && (
         <p className="fine">

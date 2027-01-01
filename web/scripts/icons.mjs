@@ -22,6 +22,7 @@ const names = {
   Reply: "reply", SmilePlus: "smile-plus", Smile: "smile", Pencil: "pencil",
   PhoneMissed: "phone-missed", Minimize: "minimize", ChevronUp: "chevron-up", ChevronDown: "chevron-down",
   Clock: "clock", Play: "play", Ellipsis: "ellipsis", ArrowDown: "arrow-down",
+  ChartColumn: "chart-column",
 };
 let src = `// Icons from Lucide ${JSON.parse(readFileSync(dir + "/package.json", "utf8")).version} (https://lucide.dev),
 // copied as drawn. Lucide is under the ISC License; the icons it took from

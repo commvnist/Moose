@@ -9,6 +9,7 @@ import type {
   CustomEmoji,
   HostState,
   LinkPreview,
+  Poll,
   Report,
   Screen,
   ThreadRef,
@@ -313,6 +314,7 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   targetRef: string | null;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
+  poll: Poll | null;
   /// Where slow mode alone refused it: seconds until it may go.
   wait?: number;
   /// Whether it was refused as its server has not all of its files, or no
@@ -406,6 +408,9 @@ export type EngineEvent =
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
+  /// A message that can't be opened; `member`, whose device the server says
+  /// sent it, by the log.
+  | { type: "unopened"; channel: number; id: number; serverTime: number; member: string | null }
   /// Another server took over from a copy that may have lagged: the numbers
   /// of what was kept here count for nothing until `copiedThrough` says up to
   /// which its copy went. Null where that isn't known.
@@ -441,8 +446,10 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library" | "poll" | "vote"> & {
   library?: LibraryNote | null;
+  poll: Poll | null;
+  vote: NonNullable<ChatMessage["vote"]> | null;
   tags?: number[] | null;
   firstSentAt?: number | null;
   attachments: ArrivedFile[];

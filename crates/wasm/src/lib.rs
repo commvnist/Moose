@@ -1591,6 +1591,20 @@ impl Session {
         self.changed = true;
         &mut self.engine
     }
+
+    /// [`event_json`], saying whose device the log holds an unopened
+    /// message's to be, where it knows one.
+    fn with_member(&self, event: &Event) -> Value {
+        let mut json = event_json(event);
+        if let Event::Unopened { device, .. } = event {
+            let member = device.as_ref().and_then(|device| {
+                let mut members = self.engine.community()?.members.iter();
+                members.find(|(_, m)| m.identity.document().device(device).is_ok())
+            });
+            json["member"] = json!(member.map(|(id, _)| hex(id)));
+        }
+        json
+    }
 }
 
 #[wasm_bindgen]
@@ -2295,7 +2309,7 @@ impl Session {
         let target = || -> Result<u64, JsError> {
             m["target"]
                 .as_u64()
-                .ok_or_else(|| JsError::new("a reaction or edit names its target"))
+                .ok_or_else(|| JsError::new("a reaction, edit or vote names its target"))
         };
         let target_ref = || unb64(m["targetRef"].as_str().unwrap_or_default());
         let thread = match &m["thread"] {
@@ -2323,7 +2337,14 @@ impl Session {
                     _ => pb::CallNote::None,
                 }
                 .into(),
+                poll: poll_of(&m["poll"])?,
                 ..text_library(&m["library"])?
+            }),
+            Some("vote") => pb::content::Kind::PollVote(pb::PollVote {
+                target: target()?,
+                target_ref: target_ref()?,
+                choices: serde_json::from_value(m["choices"].clone())
+                    .map_err(|_| JsError::new("a vote's choices are a JSON array of numbers"))?,
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
                 target: target()?,
@@ -2347,7 +2368,11 @@ impl Session {
                 library: edit_library(&m["library"]),
                 ..Default::default()
             }),
-            _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
+            _ => {
+                return Err(JsError::new(
+                    "a message's kind is text, reaction, edit or vote",
+                ));
+            }
         };
         for a in list_of(&m["attachments"], "attachments")? {
             if let (Some(blob), Some(secret)) = (a["blob"].as_str(), a["attachSecret"].as_str()) {
@@ -2378,6 +2403,7 @@ impl Session {
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
             set: m["set"].as_str().map(unb64).transpose()?,
+            saw_signed: m["sawSigned"].as_bool(),
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -2452,6 +2478,22 @@ impl Session {
     pub fn answer_away(&mut self, channel: f64, since: f64, send: bool, now_ms: f64) {
         self.changing()
             .answer_away(channel as Id, since as u64, send, now_ms as u64);
+    }
+
+    /// The person's answer where [`Session::view`] showed the channel's
+    /// `signedAsks`: what waits there goes, signed in.
+    pub fn send_signed(&mut self, channel: f64, now_ms: f64) {
+        self.changing().send_signed(channel as Id, now_ms as u64);
+    }
+
+    /// The other answer to it: nothing that waits there goes. Gives the send
+    /// ids of the messages among it as a JSON array of base64, for the app to
+    /// take into a field ([`Session::take_back`]); edits and reactions are
+    /// given up.
+    pub fn keep_for_signed(&mut self, channel: f64, now_ms: f64) -> String {
+        let (channel, now_ms) = (channel as Id, now_ms as u64);
+        let held = self.changing().keep_for_signed(channel, now_ms);
+        Value::from(held.iter().map(|id| b64(id)).collect::<Vec<_>>()).to_string()
     }
 
     /// Whether nothing goes out, and nobody is asked, while nobody in charge
@@ -3030,7 +3072,8 @@ impl Session {
                 JsValue::from(item)
             })
             .collect();
-        let events = Value::Array(events.iter().map(event_json).collect()).to_string();
+        let events = events.iter().map(|event| self.with_member(event));
+        let events = Value::Array(events.collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
             .map_err(|_| JsError::new("frames"))?;
@@ -3176,6 +3219,8 @@ impl Session {
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
                         "signedUntil": ch.signed_until,
+                        // Something written before waits to be asked about.
+                        "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
                         "category": ch.category,
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
@@ -3735,6 +3780,30 @@ pub fn read_library_list(bytes: &[u8]) -> Result<String, JsError> {
     Ok(Value::from_iter(files.iter().map(library_file_json)).to_string())
 }
 
+/// A text's poll, `{options, several?, endsAt?}`; the engine checks its
+/// bounds.
+fn poll_of(poll: &Value) -> Result<Option<pb::Poll>, JsError> {
+    if poll.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(pb::Poll {
+        options: list_of(&poll["options"], "options")?
+            .iter()
+            .map(|o| o.as_str().unwrap_or_default().to_owned())
+            .collect(),
+        several: poll["several"].as_bool().unwrap_or_default(),
+        ends_at: poll["endsAt"].as_u64().unwrap_or_default(),
+    }))
+}
+
+fn poll_json(poll: &pb::Poll) -> Value {
+    json!({
+        "options": poll.options,
+        "several": poll.several,
+        "endsAt": (poll.ends_at != 0).then_some(poll.ends_at),
+    })
+}
+
 fn one_emoji(e: &Value) -> Result<pb::CustomEmoji, JsError> {
     Ok(pb::CustomEmoji {
         name: e["name"].as_str().unwrap_or_default().to_owned(),
@@ -3833,6 +3902,7 @@ fn unsent_json(u: &Unsent) -> Value {
         "targetRef": (!t.reply_ref.is_empty()).then(|| b64(&t.reply_ref)),
         "emoji": t.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
         "previews": t.previews.iter().map(preview_json).collect::<Vec<_>>(),
+        "poll": t.poll.as_ref().map(poll_json),
     })
 }
 
@@ -4063,6 +4133,13 @@ fn event_json(event: &Event) -> Value {
                 }),
                 _ => Value::Null,
             },
+            "poll": m.poll.as_ref().map(poll_json),
+            "vote": match &m.kind {
+                rich::Kind::Vote { target, choices } => {
+                    json!({"target": target, "choices": choices})
+                }
+                _ => Value::Null,
+            },
             "edit": match &m.kind {
                 rich::Kind::Edit { target } => json!({"target": target}),
                 _ => Value::Null,
@@ -4233,6 +4310,17 @@ fn event_json(event: &Event) -> Value {
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
+        Event::Unopened {
+            channel,
+            message,
+            server_time,
+            ..
+        } => json!({
+            "type": "unopened",
+            "channel": channel,
+            "id": message,
+            "serverTime": server_time,
+        }),
         Event::Failed {
             channel,
             message,

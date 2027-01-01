@@ -2243,6 +2243,36 @@ async fn text_for_a_voice_channel_is_refused() {
 }
 
 #[tokio::test]
+async fn a_poll_of_11_options_is_refused_and_not_shown() {
+    let (_server, _owner, mut owner_peer, general) = set_up().await;
+    let poll = |question: &str, options: usize| pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: question.into(),
+            poll: Some(pb::Poll {
+                options: (1..=options).map(|n| n.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    owner_peer
+        .engine
+        .send_content(general, poll("too many", 11), None, now_ms());
+    owner_peer
+        .engine
+        .send_content(general, poll("ten of them", 10), None, now_ms());
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
+        .await;
+    // The one sent after it arrives with its poll; the refused one never does.
+    let taken = owner_peer.text(general, "ten of them").await;
+    assert_eq!(taken.poll.unwrap().options.len(), 10);
+    let shown = |e: &Event| matches!(e, Event::Message(m) if m.text == "too many");
+    assert!(!owner_peer.events.iter().any(shown));
+    assert!(owner_peer.engine.queued().is_empty());
+}
+
+#[tokio::test]
 async fn files_sent_with_a_message_reach_another_member_sealed() {
     use moose_core::attachment;
     use sha2::{Digest, Sha256};
@@ -13332,12 +13362,20 @@ async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
     alice_peer.send(general, "before").await;
     owner_peer.text(general, "before").await;
 
-    // Turned on for an hour. She may hear of it before or after her text
-    // leaves: it goes signed in either way, once.
+    // Turned on for an hour, which she hasn't heard of as she writes. She
+    // may read it before or after her text leaves: it asks either way.
     let next = owner_peer.engine.community().unwrap().head_sequence + 1;
     assert!(owner_peer.engine.signed_sending(general, 1, now_ms()));
     owner_peer.at_head(next).await;
     alice_peer.engine.send_text(general, "meanwhile", now_ms());
+    let from = tokio::time::Instant::now();
+    while alice_peer.engine.held_for_signed(general).is_empty() {
+        assert!(from.elapsed() < Duration::from_secs(60), "it didn't ask");
+        alice_peer.run_for(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sealed_texts(&server).await, 1);
+    assert_eq!(signed_texts(&server).await, 0);
+    alice_peer.engine.send_signed(general, now_ms());
     alongside(&mut owner_peer, alice_peer.text(general, "meanwhile")).await;
     owner_peer.text(general, "meanwhile").await;
     assert_eq!(sealed_texts(&server).await, 1);

@@ -3,6 +3,7 @@
 // system's key store keeps for this device, which only the page can obtain
 // and which it hands straight to the worker.
 
+import type { Unopened } from "./unopened";
 import type { Range } from "./ranges";
 import type { Change } from "./changes";
 import type { CleanCall } from "./cleaning";
@@ -224,8 +225,13 @@ export type Request =
       replyTo?: { id: number; ref: string };
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
+      /// The poll it is, its question being `text`.
+      poll?: Poll;
       /// The key of the draft it was written as, which ends with it.
       draft?: string;
+      /// Set by the worker: whether signed sending was on as it was written.
+      /// One written before asks before it goes signed in.
+      sawSigned?: boolean;
       /// Set by the worker as it first goes: 16 random bytes (base64url)
       /// that make every try of it one message to its server.
       sendId?: string;
@@ -254,6 +260,17 @@ export type Request =
   /// Adds this member's reaction `emoji` to message `target`, or takes it
   /// away (`remove`). `thread`, here and in `edit`: the thread `target` is
   /// in, whose pages then carry the reaction or edit.
+  | {
+      op: "vote";
+      channel: number;
+      community?: string;
+      conversation?: string;
+      /// The poll, and this member's choices on it; none takes the vote back.
+      target: number;
+      targetRef: string;
+      choices: number[];
+      thread?: ThreadRef;
+    }
   | {
       op: "react";
       channel: number;
@@ -310,6 +327,7 @@ export type Request =
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
+  | SignedRequest
   /// The person leaves what `leftOpen` or `stillThere` of the community on
   /// `host` names `id` as it is: this device shows it no more.
   | { op: "letBe"; host: string; id: string }
@@ -904,6 +922,15 @@ export interface Report {
   closedByName: string | null;
 }
 
+/// What is asked where signed sending is, or may be, required.
+export type SignedRequest =
+  /// The person's answer where a channel's view says `signedAsks`: what waits
+  /// goes signed in, or nothing of it does, which answers `{ keys }`, those of
+  /// the messages to take back (`takeBack`).
+  | { op: "answerSigned"; channel: number; send: boolean }
+  /// A moderator removes messages that can't be opened.
+  | { op: "removeUnopened"; channel: number; messages: number[] };
+
 export interface ChannelGrant {
   channel: number;
   permissions: number;
@@ -1004,6 +1031,9 @@ export interface Channel {
   tags?: { id: number; name: string }[];
   /// Until when texts here go signed in, Unix seconds; 0: off.
   signedUntil?: number;
+  /// Something written here before that came on waits for the person's answer
+  /// (`answerSigned`).
+  signedAsks?: boolean;
   category: number | null;
   position: number;
   canView: boolean;
@@ -1374,6 +1404,11 @@ export interface ChatMessage {
   /// Not shown as a message: a reaction to message `target`, or its
   /// removal.
   reaction?: { target: number; emoji: string; custom?: CustomEmoji; remove: boolean };
+  /// The poll it is, its question being `text`.
+  poll?: Poll;
+  /// Not shown as a message: its sender's choices on poll `target`, in
+  /// place of any before.
+  vote?: { target: number; choices: number[] };
   /// Not shown as a message: new text for message `target`, which counts
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
@@ -1421,6 +1456,14 @@ export interface ChatMessage {
   /// A conversation's call it stands for, from its sender: shown as a
   /// line of its own in place of `text`, which says the same in words.
   call?: CallNote | null;
+}
+
+/// A poll's options, whether more than one may be chosen, and when it ends
+/// (server time, Unix seconds).
+export interface Poll {
+  options: string[];
+  several: boolean;
+  endsAt: number | null;
 }
 
 /// What became of a call: no one answered its sender, or its sender
@@ -1580,6 +1623,8 @@ export interface Screen {
   /// list of a member who may manage messages has them.
   pins: Record<number, ThreadRef[]>;
   pending: PendingMessage[];
+  /// Messages that couldn't be opened, by channel, for whoever moderates.
+  unopened?: Record<number, Unopened[]>;
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   /// Publications under way in this tab, in the community shown.

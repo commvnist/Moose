@@ -114,6 +114,14 @@ impl Engine {
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         self.names_checked_for_take();
         self.tell_lacking();
+        for (channel, text) in self.groups.take_given_up() {
+            self.out.tell(Event::Unopened {
+                channel,
+                message: text.id,
+                server_time: text.server_time,
+                device: text.device,
+            });
+        }
         self.out.take()
     }
 

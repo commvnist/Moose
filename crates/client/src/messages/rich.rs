@@ -10,6 +10,7 @@
 use moose_proto::v1 as pb;
 
 use super::library::{self, Library};
+use super::polls;
 
 /// Custom emoji one message carries at most.
 pub const MAX_EMOJI: usize = 10;
@@ -55,6 +56,9 @@ pub enum Kind {
         closed: bool,
         solved: bool,
     },
+    /// This sender's vote on the poll `target`, in place of any before; no
+    /// choices take it back. Devices count it ([`Shown::poll`]).
+    Vote { target: u64, choices: Vec<u32> },
 }
 
 /// What a deletion says in the message's place to apps that know none and
@@ -91,6 +95,8 @@ pub struct Shown {
     /// What it says of a library: an item, a version, files added, or an
     /// edit of a version.
     pub library: Option<Library>,
+    /// The poll a text is, its question being the text; bounded.
+    pub poll: Option<pb::Poll>,
 }
 
 /// The message `content` shows, if it is a person's message. Malformed
@@ -122,6 +128,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             },
             call: pb::CallNote::try_from(t.call).unwrap_or_default(),
             library: library::of_text(t),
+            poll: polls::kept_poll(t.poll.as_ref()),
         }),
         pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
             kind: Kind::Deletion { target: e.target },
@@ -136,6 +143,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             profile_key: Vec::new(),
             call: pb::CallNote::None,
             library: None,
+            poll: None,
         }),
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },
@@ -150,6 +158,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             profile_key: Vec::new(),
             call: pb::CallNote::None,
             library: e.library.as_ref().map(library::of_edit),
+            poll: None,
         }),
         pb::content::Kind::Reaction(r) => reaction_problem(r).is_none().then(|| Shown {
             kind: Kind::Reaction {
@@ -167,6 +176,25 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            poll: None,
+            library: None,
+        }),
+        pb::content::Kind::PollVote(v) => Some(Shown {
+            kind: Kind::Vote {
+                target: v.target,
+                choices: polls::kept_choices(&v.choices),
+            },
+            text: String::new(),
+            title: String::new(),
+            tags: None,
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&v.target_ref)?),
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
+            poll: None,
             library: None,
         }),
         pb::content::Kind::PostState(s) => Some(Shown {
@@ -186,6 +214,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             profile_key: Vec::new(),
             call: pb::CallNote::None,
             library: None,
+            poll: None,
         }),
         _ => None,
     }
@@ -241,6 +270,7 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             if !(none || (t.reply_to.len() == 8 && t.reply_ref.len() == 16)) {
                 return Err("That reply names no message.");
             }
+            polls::check_poll(t)?;
             check_tags(&t.tags)?;
             library::check(t)?;
             check_emoji(&t.emoji)?;
@@ -268,6 +298,7 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             Err("That names no post.")
         }
         Some(pb::content::Kind::PostState(_)) => Ok(()),
+        Some(pb::content::Kind::PollVote(v)) => polls::vote_problem(v).map_or(Ok(()), Err),
         _ => Err("That isn't a message."),
     }
 }
