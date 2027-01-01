@@ -8,7 +8,7 @@ import { NotPainted, useRoomToPaint, type Painted } from "../paint";
 import { UNKNOWN } from "../pictures";
 import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../shared/protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
-import { NoCopies, saveLarge } from "./save";
+import { NoCopies, isPublished, saveLarge } from "./save";
 import { say, wordsOf } from "../ui/Notice";
 
 /// Over this a file goes to the disk a little at a time, as one of a library
@@ -152,8 +152,8 @@ const watch = (changed: () => void) => {
 };
 
 /// Saves the file at `at`, and says how far it is. With `expect`, its SHA-256,
-/// it always goes to the disk a little at a time, and is kept only if it is the
-/// one published.
+/// it goes to the disk a little at a time where it can, and is kept only if it
+/// is the one published.
 export function useDownload(file: Pick<FileInfo, "name" | "size">, at: FileRef, expect?: string) {
   const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
   const { busy, failed, done, stop } = useSyncExternalStore(watch, () => saving.get(key) ?? IDLE);
@@ -167,11 +167,12 @@ export function useDownload(file: Pick<FileInfo, "name" | "size">, at: FileRef, 
         try {
           await saveLarge(at, file.name, { expect, signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
         } catch (e) {
-          // Held in memory, nothing would check it.
-          if (!(e instanceof NoCopies) || expect !== undefined) throw e;
+          if (!(e instanceof NoCopies)) throw e;
           // Held in memory then, as smaller ones are.
           savingIs(key, (now = { ...now, stop: null }));
-          await saveFile(await fetchFile(at), file.name);
+          const held = await fetchFile(at);
+          if (expect !== undefined) await isPublished(held, expect);
+          await saveFile(held, file.name);
         }
       } else await saveFile(await fetchFile(at), file.name);
       savingIs(key, null);

@@ -25,7 +25,7 @@ Not part of this: download links for people outside the community, editing docum
 
 It comes first here because it decides what part 1 must do.
 
-**Create channel** offers **Library** beside Text, Forum and Voice, and asks who can publish. Nobody but administrators can until roles are picked.
+**Create channel** offers **Library** beside Text, Forum and Voice, and asks who can publish. Nobody but administrators can until roles are picked. Making one takes Manage roles too, as without it nobody could be kept from publishing.
 
 ```
  downloads                                  [ New item ]
@@ -61,7 +61,7 @@ No new permission is added.
 | See and download | View channels; for older versions also Read message history |
 | Create items, publish versions | Send messages and Attach files in that channel |
 | Change notes, withdraw, delete | being its publisher |
-| Delete anyone's version or item | Manage messages |
+| Delete anyone's version, or item once it has no versions | Manage messages |
 
 Someone else's notes can't be edited, as no one's messages can. A former publisher's versions stay.
 
@@ -146,7 +146,7 @@ Limits that follow from encryption:
 
 Levels for each channel, mutes and followed threads exist, and hold while the app is connected. With the app closed the server sends the wake-ups, and it knows the community's level alone. The channel menu says so today: "While the app is closed, you are notified as in {community}."
 
-So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** The notification settings say so.
+So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** A thread followed only because somebody wrote in it is not told: coming just after a sealed message, that would say who sent it. Its replies notify with the app closed once the person turned that on for the thread. In a library, whose server knows who publishes, such items are told. The notification settings say so.
 
 ## Part 5, polls and events
 
@@ -162,7 +162,10 @@ Who writes in a community is hidden from its server (record 0006). That stays th
 
 **Signed sending for a while.** Somebody with Manage messages can require it in one channel for 1, 8 or 24 hours. Texts there then go over the signed-in connection, as in slow mode. Messages that can't be opened then have a sender the moderators can act on.
 
-- **The server learns who writes in that channel, when, for that time alone.** It doesn't learn what they write, nor who wrote anything before. It forgets who sent a message 7 days later, and other servers are never told.
+- **The server learns who writes in that channel, when, for that time alone.** It doesn't learn what they write, nor who wrote anything before. It forgets who sent a message 7 days later, and other servers are never told. Whoever runs it can have noted the sender meanwhile, and can often tell more by the time and the network address, as for any message.
+- The same 7 days holds for every other text an app sends signed in to a channel with neither slow mode nor a library: one over the limit, or one the server gave no token for. Before, the server kept that sender for good. Slow mode, libraries, pins, bots and webhook posts keep it as before.
+- While it is on the server takes sealed only deletions of one's own, and gives out no tokens for texts there. A text sent sealed and refused goes signed in, and is stored once.
+- A takeover, or a server that goes onward, doesn't turn it on again: it is off until somebody asks.
 - Everybody in the channel sees that it is on, until when, and who turned it on. A message already waiting asks before it goes.
 - Only a member's signed entry turns it on. A server can't, and an app that is asked for it without one says so.
 - What the server says about a sender is its word alone, and the app puts it that way.

@@ -5,6 +5,7 @@
 
 import { filesBridge, type SaveBridge } from "../platform/androidBridges";
 import { client } from "../session";
+import { b64, b64OfHex } from "../shared/bytes";
 import { copiesFolder } from "../shared/copies";
 import { say } from "../ui/Notice";
 
@@ -19,6 +20,12 @@ export interface FileAt {
 export const NO_ROOM = "This browser has no room for a file this large. Use the desktop app, or Chrome or Edge.";
 const DISK_FULL = "There isn't room for this file on the disk.";
 const NOT_PUBLISHED = "This file isn't the one that was published, so it wasn't saved.";
+
+/// Throws where `file`, held in memory, hasn't the SHA-256 `expect` (hex).
+export async function isPublished(file: Blob, expect: string) {
+  const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  if (b64(new Uint8Array(hash)) !== b64OfHex(expect.toLowerCase())) throw new Error(NOT_PUBLISHED);
+}
 /// How long a private copy stays after it was written: long enough for the
 /// browser to have copied it to the downloads.
 const KEPT_MS = 60 * 60 * 1000;
