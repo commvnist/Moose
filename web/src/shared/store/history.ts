@@ -63,9 +63,9 @@ const SHUT_AGAIN_MS = 1_000;
 
 /// Whether `edit` gives `target` the text it shows (web/src/shared/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
-type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "postState" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {
-  return !target.edit && !target.reaction && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
+  return changes(target) === undefined && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
 }
 
 /// What `now` takes over from `old`, the same message before it was sent
@@ -157,7 +157,7 @@ export class Held {
     const here = (each: Unwritten): each is Keeping =>
       "keep" in each && each.place.where === place.where && each.place.root === place.root && each.keep.channel === channel;
     const its = this.all.find((each): each is Keeping => here(each) && each.keep.id === id && each.keep.sender === sender && each.keep.ref === ref);
-    const naming = (m: KeptMessage) => (m.edit?.target ?? m.reaction?.target) === id && m.targetRef === ref;
+    const naming = (m: KeptMessage) => changes(m) === id && m.targetRef === ref;
     if (its) this.all = this.all.map((each) => (each === its ? { place: its.place, keep: emptied(its.keep, hidden) } : each));
     this.keepOnly((each) => !here(each) || !naming(each.keep));
     this.add({ place, channel, empty: id, sender, ref, hidden });
@@ -174,7 +174,7 @@ export class Held {
       "keep" in each && each.place.where === d.place.where && each.place.root === d.place.root && each.keep.channel === d.channel;
     const ref = this.all.find((each): each is Keeping => here(each) && each.keep.id === d.drop)?.keep.ref;
     const naming = (m: KeptMessage) =>
-      d.answers && (m.edit?.target === d.drop || m.reaction?.target === d.drop) && (ref === undefined || m.targetRef === ref);
+      d.answers && changes(m) === d.drop && (ref === undefined || m.targetRef === ref);
     this.keepOnly((each) => !here(each) || (each.keep.id !== d.drop && !naming(each.keep)));
     this.add(d);
   }
@@ -1229,7 +1229,7 @@ export class History {
             replies.push(m.id);
             continue;
           }
-          const target = m.edit?.target ?? m.reaction?.target;
+          const target = changes(m);
           if (target === undefined || !naming.has(target)) continue;
           const ref = naming.get(target);
           if (ref === undefined || m.targetRef === ref) going.add(m.id);

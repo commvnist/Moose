@@ -474,6 +474,8 @@ impl Engine {
                         };
                         let mut message = Message::new(at, shown, false);
                         message.server_knows = !sealed;
+                        let me = self.identity();
+                        message.by_moderator = self.is_moderator(channel, &me);
                         if matches!(message.kind, rich::Kind::Text) {
                             message.profile_key = self.session.profile_key().clone();
                             message.thread = queued.thread();

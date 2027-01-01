@@ -16,6 +16,9 @@ doesn't exist.
 - **Pinned posts show at the top of a forum,** whatever is answered below them.
 - **A forum can be sorted by newest posts** instead of by latest activity. Each
   device remembers the choice for each forum.
+- **A forum post can be closed and marked solved** by whoever wrote it, or with
+  Manage Messages. The list says so. In a closed post only moderators write, and
+  what others write after it was closed is folded away.
 
 ### Changed
 

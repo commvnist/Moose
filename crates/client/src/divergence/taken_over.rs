@@ -1229,6 +1229,7 @@ fn named_by(text: &Queued) -> Vec<(u64, Name)> {
     let other = match &text.content.kind {
         Some(pb::content::Kind::Edit(e)) if !e.deleted => of(e.target, &e.target_ref),
         Some(pb::content::Kind::Reaction(r)) => of(r.target, &r.target_ref),
+        Some(pb::content::Kind::PostState(s)) => of(s.target, &s.target_ref),
         _ => rich::shown(&text.content)
             .and_then(|s| s.reply_to)
             .filter(|_| text.deletes.is_empty())
@@ -4298,6 +4299,7 @@ impl Divergence {
             match &mut text.content.kind {
                 Some(pb::content::Kind::Edit(e)) => e.target = id,
                 Some(pb::content::Kind::Reaction(r)) => r.target = id,
+                Some(pb::content::Kind::PostState(s)) => s.target = id,
                 Some(pb::content::Kind::Text(t)) => t.reply_to = id.to_be_bytes().to_vec(),
                 _ => {}
             }

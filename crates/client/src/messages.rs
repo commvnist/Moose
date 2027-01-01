@@ -34,6 +34,7 @@ pub mod moderation;
 pub(crate) mod own_changes;
 pub(crate) mod pages;
 pub(crate) mod pins;
+pub(crate) mod post_state;
 pub(crate) mod posts;
 pub mod rich;
 #[cfg(test)]

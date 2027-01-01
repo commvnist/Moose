@@ -11,6 +11,7 @@
 // too, once each time this device connects: it knows of replies that never
 // came here.
 
+import { changes } from "./shared/expiry";
 import { Given, lacksAmong, NEWEST } from "./shared/ranges";
 import { isBefore, type Cursor, type Told } from "./shared/postIndex";
 import type { Asking, ChatMessage, Span, ThreadHere } from "./shared/protocol";
@@ -179,11 +180,11 @@ export class ForumReading {
       // The pinned ones show however old.
       const stays = new Set<number>(this.shelf.pins?.());
       for (const m of list) {
-        const post = !m.thread && !m.edit && !m.reaction;
+        const post = !m.thread && changes(m) === undefined;
         const here = post ? isBefore(this.cursorOf(m), next) : m.thread?.id === this.thread;
         if (here || m.id > read || m.id === this.thread) stays.add(m.id);
       }
-      this.shelf.setList(list.filter((m) => stays.has(m.id) || stays.has(m.reaction?.target ?? m.edit?.target ?? -1)));
+      this.shelf.setList(list.filter((m) => stays.has(m.id) || stays.has(changes(m) ?? -1)));
       this.until = next;
       this.total = total;
       this.state = null;
@@ -193,7 +194,7 @@ export class ForumReading {
 
   /// A message that arrived: a reply moves its post to the top.
   arrived(m: ChatMessage) {
-    if (m.edit || m.reaction) return;
+    if (changes(m) !== undefined) return;
     if (!m.thread) this.known.add(m.id);
     else this.posted.set(m.id, m.thread.id);
     if (m.thread && !this.shelf.history) return this.oneMore(m, m.thread.id);
@@ -343,7 +344,7 @@ export class ForumReading {
     const shown = new Set(here.map((p) => p.id));
     const list = new Set(this.shelf.list().map((m) => m.id));
     // What is shown is counted anew, wherever it belongs.
-    this.take({ ...found, posts: [...here, ...found.posts.filter((p) => !shown.has(p.id) && list.has(p.id))], changes: found.changes.filter((m) => shown.has(m.edit?.target ?? m.reaction?.target ?? -1)) });
+    this.take({ ...found, posts: [...here, ...found.posts.filter((p) => !shown.has(p.id) && list.has(p.id))], changes: found.changes.filter((m) => shown.has(changes(m) ?? -1)) });
     const kept = new Set(found.posts.map((p) => p.id));
     for (const id of fetch ? ids : []) {
       if (kept.has(id) || list.has(id) || this.fetched.has(id) || this.known.has(id)) continue;

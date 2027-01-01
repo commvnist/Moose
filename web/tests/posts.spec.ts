@@ -83,7 +83,7 @@ async function share() {
         add,
         asked,
         list: () => list.now,
-        posts: () => list.now.filter((m) => !m.thread && !m.reaction && !m.edit).sort((a, b) => moved(b) - moved(a) || b.id - a.id).map((m) => [m.id, m.replies ?? 0]),
+        posts: () => list.now.filter((m) => !m.thread && !m.reaction && !m.edit && !m.postState).sort((a, b) => moved(b) - moved(a) || b.id - a.id).map((m) => [m.id, m.replies ?? 0]),
         told,
         more: () => moreOf(r.span().posts),
       };
@@ -1550,4 +1550,38 @@ test("sorting by newest goes on past 50 posts", async ({ tab }) => {
     return pages;
   });
   expect(seen).toEqual([[50, 71, 120], [100, 21, 120], [120, 1, 120]]);
+});
+
+test("a new member sees in the list that a post is closed", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    const { fold } = await import("/src/shared/rich.ts" as string);
+    // The state lies in the post's thread, and comes as one of its headlines.
+    const w: any = is.reading(
+      () => {
+        w.add(is.post(1));
+        return { next: 0, posts: [{ id: 1, at: 10, replies: 0, lastReplyAt: 0, lastReply: 0 }] };
+      },
+      true,
+      () => w.add(is.post(2, { title: undefined, text: "", postState: { target: 1, closed: true, solved: true, byModerator: false }, targetRef: "ref1" })),
+    );
+    await w.r.count();
+    await w.r.up();
+    return { shown: fold(w.list(), "b", true).map((s: any) => [s.message.id, s.state?.closed, s.state?.solved]), posts: w.posts() };
+  });
+  // Nor is it a post or a reply of the list.
+  expect(seen).toEqual({ shown: [[1, true, true]], posts: [[1, 0]] });
+});
+
+test("a kept state comes with its post, and is neither a post nor a reply", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    is.keep(is.post(1), is.post(2, { title: undefined, text: "", postState: { target: 1, closed: true, solved: false, byModerator: false }, targetRef: "ref1" }));
+    await is.written();
+    const listed = await is.posts();
+    const w = is.reading();
+    await w.r.count();
+    return { listed, held: w.list().map((m: any) => m.id) };
+  });
+  expect(seen).toEqual({ listed: { all: [[1, 0, 0]], total: 1 }, held: [1, 2] });
 });

@@ -537,7 +537,7 @@ function Waiting({ place, p, online, held, unanswered, actions }: { place: objec
 }
 
 const Post = memo(function Post({
-  shown: { message: m, text, title, held, gone },
+  shown: { message: m, text, title, held, gone, state },
   replies,
   when,
   fresh,
@@ -593,6 +593,8 @@ const Post = memo(function Post({
           </>
         )}
         <span>{replies}</span> · {when} {!gone && <TimerMark message={m} />}
+        {state?.closed && <span className="post-mark">Closed</span>}
+        {state?.solved && <span className="post-mark">Solved</span>}
       </small>
       {undone && <small className="undone">Its deletion was lost</small>}
     </button>

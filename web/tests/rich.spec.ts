@@ -3,6 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { deletionKey, emptied } from "../src/shared/deletions";
+import { foldLater, stateOf } from "../src/shared/postState";
 import { fold } from "../src/shared/rich";
 import { onlyEmoji, parse, plain } from "../src/shared/markdown";
 import type { ChatMessage } from "../src/shared/protocol";
@@ -12,6 +13,7 @@ watchConsole();
 
 const ALICE = "a1";
 const BOB = "b2";
+const CAROL = "c3";
 
 function message(id: number, sender: string, text: string, extra: Partial<ChatMessage> = {}): ChatMessage {
   return { id, channel: 1, sender, sentAt: id, serverTime: id, text, attachments: [], ref: `r${id}`, ...extra };
@@ -201,4 +203,43 @@ test("a reply to a message that disappeared or was removed unseen says so, and o
 
 test("a deletion by one person never stands for another's message", () => {
   expect(deletionKey("a".repeat(64), "r1")).not.toBe(deletionKey("b".repeat(64), "r1"));
+});
+
+/// A message that says post 1 is closed or not, solved or not.
+const state = (id: number, sender: string, closed: boolean, solved = false, byModerator = false) =>
+  message(id, sender, "", { postState: { target: 1, closed, solved, byModerator }, targetRef: "r1" });
+const post = () => message(1, ALICE, "body", { title: "Dark mode" });
+const reply = (id: number, sender: string, more: Partial<ChatMessage> = {}) => message(id, sender, `reply ${id}`, { thread: { id: 1, hash: "h" }, ...more });
+
+test("the author and a moderator can close, others can't", () => {
+  // A member's forged state changes nothing.
+  const forged = fold([post(), state(2, BOB, true)], BOB, true);
+  expect(forged.map((s) => s.message.id)).toEqual([1]);
+  expect(forged[0].state).toMatchObject({ closed: false, solved: false });
+  expect(fold([post(), state(2, ALICE, true)], BOB, true)[0].state).toMatchObject({ closed: true, by: ALICE });
+  expect(fold([post(), state(2, BOB, true, true, true)], ALICE, true)[0].state).toMatchObject({ closed: true, solved: true, by: BOB });
+  // Nor does one that names another message under the post's number.
+  expect(fold([post(), { ...state(2, ALICE, true), targetRef: "r9" }], BOB, true)[0].state).toMatchObject({ closed: false });
+});
+
+test("the newest state counts, by number and not by arrival", () => {
+  const [closing, reopening, solving] = [state(2, ALICE, true), state(3, ALICE, false), state(4, ALICE, false, true)];
+  expect(stateOf(post(), [reopening, closing])).toMatchObject({ closed: false, solved: false });
+  expect(stateOf(post(), [solving, reopening, closing])).toMatchObject({ closed: false, solved: true });
+  // Marked solved while closed, it has been closed since it first was.
+  expect(stateOf(post(), [state(8, CAROL, true, true, true), closing])).toMatchObject({ closed: true, solved: true, since: 2, by: ALICE });
+});
+
+test("later replies fold away, a moderator's don't", () => {
+  const list = [post(), reply(2, BOB), state(3, ALICE, true), reply(4, BOB), reply(5, CAROL, { byModerator: true }), reply(6, ALICE)];
+  const [root, ...replies] = fold(list, BOB, true);
+  const { listed, hidden } = foldLater([root, ...replies], root.state!.since);
+  expect(listed.map((s) => s.message.id)).toEqual([1, 2, 5]);
+  expect(hidden).toBe(2);
+});
+
+test("reopening shows them", () => {
+  const shown = fold([post(), state(2, ALICE, true), reply(3, BOB), state(4, ALICE, false)], BOB, true);
+  expect(shown[0].state).toMatchObject({ closed: false, since: null });
+  expect(foldLater(shown, shown[0].state!.since)).toEqual({ listed: shown, hidden: 0 });
 });

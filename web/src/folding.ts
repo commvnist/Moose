@@ -3,6 +3,7 @@
 // out again, and those that show something of it. What comes out is what
 // `fold` makes of the whole list.
 
+import { changes as named } from "./shared/expiry";
 import type { ChatMessage } from "./shared/protocol";
 import { editsMessage, fold, names, numberOf, shownOf, type Shown } from "./shared/rich";
 import { keepSame, sameShown } from "./log/rows";
@@ -50,6 +51,7 @@ export class Folding {
   private shown: Shown[] = [];
   private edits = new Naming<number>();
   private reactions = new Naming<number>();
+  private states = new Naming<number>();
   private answers = new Naming<number>();
   /// Replies that aren't deleted, by the root they name.
   private replies = new Naming<string>();
@@ -135,6 +137,7 @@ export class Folding {
     this.list = [];
     this.edits = new Naming();
     this.reactions = new Naming();
+    this.states = new Naming();
     this.answers = new Naming();
     this.replies = new Naming();
     this.latest = new Map();
@@ -171,6 +174,9 @@ export class Folding {
       this.reactions[how](m.reaction.target, m);
       touched.add(m.reaction.target);
       this.touchRoot(m.reaction.target, touched);
+    } else if (m.postState) {
+      this.states[how](m.postState.target, m);
+      touched.add(m.postState.target);
     } else {
       if (m.replyTo !== undefined) this.answers[how](m.replyTo, m);
       touch(m.id);
@@ -218,17 +224,18 @@ export class Folding {
 
   /// `m` as shown; null where it is no row.
   private one(m: ChatMessage): Shown | null {
-    if (m.edit || m.reaction) return null;
+    if (named(m) !== undefined) return null;
     return shownOf(m, {
       me: this.me,
       online: this.online,
       blocked: this.blocked,
       hasReplies: (id) => this.counted.has(id),
       message: (id, ref) => {
-        for (const target of this.having(id)) if (!target.edit && !target.reaction && names(ref, target)) return target;
+        for (const target of this.having(id)) if (named(target) === undefined && names(ref, target)) return target;
       },
       edit: (of) => this.edits.get(numberOf(of)).findLast((e) => editsMessage(e, of)),
       reactions: (of) => this.reactions.get(numberOf(of)),
+      states: (of) => this.states.get(numberOf(of)),
     });
   }
 

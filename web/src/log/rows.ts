@@ -25,6 +25,9 @@ export function sameShown(a: Shown, b: Shown): boolean {
   for (const key of Object.keys(b) as (keyof Shown)[]) {
     if (key === "reactions") {
       if (!same(a.reactions, b.reactions, sameReaction)) return false;
+    } else if (key === "state") {
+      // Made anew each time: what it says is what counts.
+      if (JSON.stringify(a.state) !== JSON.stringify(b.state)) return false;
     } else if (key === "replied") {
       const x = a.replied;
       const y = b.replied;
@@ -34,7 +37,8 @@ export function sameShown(a: Shown, b: Shown): boolean {
       if (!same(a[key] as unknown[], b[key] as unknown[], Object.is)) return false;
     } else if (a[key] !== b[key]) return false;
   }
-  return true;
+  // One that has a state no more.
+  return !a.state || !!b.state;
 }
 
 /// `next` with each message that shows as it did in `was` as the object it

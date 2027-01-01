@@ -852,6 +852,9 @@ pub struct Message {
     /// on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
     pub server_knows: bool,
+    /// Its sender has Manage Messages in this forum channel, judged as it
+    /// arrived; false outside forums.
+    pub by_moderator: bool,
 }
 
 /// A text a person wrote here that its server hasn't taken: one queued
@@ -1001,6 +1004,7 @@ impl Message {
             webhook_gone: false,
             command: None,
             server_knows: false,
+            by_moderator: false,
         }
     }
 }

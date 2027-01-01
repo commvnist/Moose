@@ -101,8 +101,6 @@ import type {
   Push,
   ChatMessage,
   Draft,
-  CustomEmoji,
-  LinkPreview,
   ConversationScreen,
   Envelope,
   Handover,
@@ -145,11 +143,12 @@ import {
   REPORTED,
 } from "./shared/protocol";
 import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
+import { rich, setPostState } from "./worker/posts";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
 import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
-import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
+import { changes, clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
 import { editsMessage, isSentAgain, namingNow, numberOf } from "./shared/rich";
 import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayStore, saysFull, setApp } from "./shared/disk";
 import { dayOf } from "./shared/dates";
@@ -3271,7 +3270,7 @@ const beforeJumps = new WeakMap<object, Map<number, Promise<Map<string, KeptMess
 /// back only in what is kept.
 function arrived(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, m: KeptMessage, conversation: boolean) {
   const notify = () => {
-    if (!m.reaction && !m.edit) notices.notifyOf(where, k, m, conversation);
+    if (changes(m) === undefined) notices.notifyOf(where, k, m, conversation);
   };
   const place = placeOf(where, k);
   const { messages } = k.screen;
@@ -4173,7 +4172,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
       if (list[root]?.replies) changeAt(list, root, oneLess(list[root], m));
     }
     lists[channel] = list
-      .filter((m) => !((m.edit || m.reaction) && m.targetRef === ref))
+      .filter((m) => !(changes(m) !== undefined && m.targetRef === ref))
       .map((m) => (found.has(m) ? emptied(m, hidden) : m));
   }
 }
@@ -4447,37 +4446,6 @@ function tellDeleting(keys: string[]) {
   }
 }
 
-/// What a message carries beyond its text and files, leaving out what it
-/// lacks.
-function rich(m: {
-  ref?: string;
-  replyTo?: number | null;
-  targetRef?: string | null;
-  emoji?: CustomEmoji[];
-  previews?: LinkPreview[];
-  reaction?: ChatMessage["reaction"] | null;
-  edit?: ChatMessage["edit"] | null;
-  disappearsAfter?: number;
-  received?: number;
-  disappeared?: boolean;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "disappearsAfter" | "received" | "disappeared">> {
-  const out: ReturnType<typeof rich> = {};
-  if (m.ref) out.ref = m.ref;
-  if (m.replyTo != null) out.replyTo = m.replyTo;
-  if (m.targetRef) out.targetRef = m.targetRef;
-  if (m.emoji?.length) out.emoji = m.emoji;
-  if (m.previews?.length) out.previews = m.previews;
-  if (m.reaction) {
-    const { target, emoji, custom, remove } = m.reaction;
-    out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
-  }
-  if (m.edit) out.edit = { target: m.edit.target };
-  if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;
-  if (m.received !== undefined) out.received = m.received;
-  if (m.disappeared) out.disappeared = true;
-  return out;
-}
-
 /// A message deleted for everyone, as the log says: it goes from the
 /// screen and from what this device kept. One deleted while this device
 /// heard nothing stays as last seen.
@@ -4496,7 +4464,7 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const removed = list.filter((m) => m.id === id || (m.thread?.id === id && (!of || of.has(m.id))));
   const named = (m: ChatMessage) =>
     removed.some(
-      (r) => r.ref !== undefined && m.targetRef === r.ref && (m.edit?.target === r.id || m.reaction?.target === r.id),
+      (r) => r.ref !== undefined && m.targetRef === r.ref && changes(m) === r.id,
     );
   const gone = [...new Set([id, ...removed.map((m) => m.id), ...list.filter(named).map((m) => m.id)])];
   // Dropped here before it leaves the screen, so that what goes wrong there
@@ -4799,7 +4767,7 @@ function threadReading(c: Conn): ThreadReading | null {
   };
   const isIn = (list: ChatMessage[]) => {
     const replies = new Set(list.filter((m) => m.thread?.id === its.id && m.thread.hash === its.hash).map((m) => m.id));
-    return (m: ChatMessage) => replies.has(m.id) || replies.has(m.reaction?.target ?? m.edit?.target ?? -1);
+    return (m: ChatMessage) => replies.has(m.id) || replies.has(changes(m) ?? -1);
   };
   const all = () => messages[channel] ?? [];
   const reading: ThreadReading = new ThreadReading({
@@ -5079,7 +5047,7 @@ function sweepShown(where: string, k: Sweeping, until: number, hidden: number): 
         if (!gone.has(m.id) && !places.has(m.id)) continue;
         m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
         forgotten(k.screen.messages, channel, m.id);
-        if (m.reaction || m.edit) continue;
+        if (changes(m) !== undefined) continue;
         postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
         if (!isDue(m, until)) continue;
         keepEdit(editKey(where, channel, m.id), null);
@@ -16039,6 +16007,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The list names messages by number alone.
       if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
       session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
+      c.screen.notice = null;
+      flush(c);
+      return null;
+    }
+    case "setPostState": {
+      const c = shown(on);
+      if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
+      setPostState(engineOf(c)!, [...(c.screen.messages[request.channel] ?? []), ...(c.screen.loaded?.[request.channel] ?? [])], request);
       c.screen.notice = null;
       flush(c);
       return null;

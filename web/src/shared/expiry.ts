@@ -63,10 +63,11 @@ export const isDue = (m: Timed, until: number) => (dueAt(m) ?? Infinity) <= unti
 
 /// What finding out what goes needs of a message.
 export type Sweepable = Timed &
-  Pick<ChatMessage, "id" | "ref" | "hash" | "targetRef" | "replyTo" | "edit" | "reaction" | "thread" | "deleted" | "disappeared" | "replies" | "lastReplyAt">;
+  Pick<ChatMessage, "id" | "ref" | "hash" | "targetRef" | "replyTo" | "edit" | "reaction" | "postState" | "thread" | "deleted" | "disappeared" | "replies" | "lastReplyAt">;
 
-/// The message `m` edits or reacts to.
-export const changes = (m: Pick<ChatMessage, "edit" | "reaction">) => m.edit?.target ?? m.reaction?.target;
+/// The message `m` edits, reacts to, or says the state of: such a one is no
+/// message of its own.
+export const changes = (m: Pick<ChatMessage, "edit" | "reaction" | "postState">) => m.edit?.target ?? m.reaction?.target ?? m.postState?.target;
 
 /// What goes of `list`, messages of one channel, when those due by `until`
 /// do: their ids, and those of which the place stays. Edits and reactions go

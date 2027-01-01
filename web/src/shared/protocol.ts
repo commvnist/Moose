@@ -243,6 +243,9 @@ export type Request =
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
+  /// Closes the forum post `post` of `channel`, or marks it solved, or takes
+  /// that back: for its author, or with Manage Messages.
+  | { op: "setPostState"; channel: number; post: number; closed: boolean; solved: boolean }
   /// Adds this member's reaction `emoji` to message `target`, or takes it
   /// away (`remove`). `thread`, here and in `edit`: the thread `target` is
   /// in, whose pages then carry the reaction or edit.
@@ -1352,6 +1355,11 @@ export interface ChatMessage {
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
   edit?: { target: number };
+  /// Not shown as a message: forum post `target` is now closed or not, and
+  /// solved or not. It counts from the post's author, or with `byModerator`.
+  postState?: { target: number; closed: boolean; solved: boolean; byModerator: boolean };
+  /// Its sender had Manage Messages in this forum as it arrived.
+  byModerator?: boolean;
   /// Not shown: its sender deletes message `target` for everyone, which
   /// `targetRef` names.
   deletion?: { target: number };

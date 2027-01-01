@@ -645,6 +645,11 @@ impl Engine {
         if !self.is_forum(m.channel) || message.thread.is_some() {
             message.title.clear();
         }
+        // Only a forum's posts have a state.
+        if matches!(message.kind, rich::Kind::PostState { .. }) && !self.is_forum(m.channel) {
+            return None;
+        }
+        message.by_moderator = self.is_moderator(m.channel, &o.identity);
         Some(message)
     }
 

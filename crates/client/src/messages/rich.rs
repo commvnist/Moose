@@ -45,6 +45,14 @@ pub enum Kind {
     /// Message `target` is deleted for everyone; as an edit, it counts
     /// only from the identity that sent it.
     Deletion { target: u64 },
+    /// The forum post `target` is now closed or not, and solved or not: it
+    /// counts only from the post's author or a moderator, which readers
+    /// check.
+    PostState {
+        target: u64,
+        closed: bool,
+        solved: bool,
+    },
 }
 
 /// What a deletion says in the message's place to apps that know none and
@@ -145,6 +153,22 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             profile_key: Vec::new(),
             call: pb::CallNote::None,
         }),
+        pb::content::Kind::PostState(s) => Some(Shown {
+            kind: Kind::PostState {
+                target: s.target,
+                closed: s.closed,
+                solved: s.solved,
+            },
+            text: String::new(),
+            title: String::new(),
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&s.target_ref)?),
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
+        }),
         _ => None,
     }
 }
@@ -198,6 +222,10 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             check_previews(&e.previews, &e.body)
         }
         Some(pb::content::Kind::Reaction(r)) => reaction_problem(r).map_or(Ok(()), Err),
+        Some(pb::content::Kind::PostState(s)) if s.target_ref.len() != 16 => {
+            Err("That names no post.")
+        }
+        Some(pb::content::Kind::PostState(_)) => Ok(()),
         _ => Err("That isn't a message."),
     }
 }
@@ -496,6 +524,31 @@ mod tests {
         }
         assert!(!is_headline(&edit(7), None, true));
         assert!(!is_headline(&version, None, false));
+    }
+
+    #[test]
+    fn a_state_names_its_post_and_says_both_things() {
+        let mut s = pb::PostState {
+            target: 7,
+            target_ref: vec![4; 16],
+            closed: true,
+            solved: false,
+        };
+        let state = |s: &pb::PostState| content(pb::content::Kind::PostState(s.clone()));
+        let read = shown(&state(&s)).unwrap();
+        assert_eq!(
+            read.kind,
+            Kind::PostState {
+                target: 7,
+                closed: true,
+                solved: false
+            }
+        );
+        assert_eq!(read.target_ref, Some([4; 16]));
+        assert!(check(&state(&s)).is_ok());
+        s.target_ref.clear();
+        assert!(shown(&state(&s)).is_none());
+        assert!(check(&state(&s)).is_err());
     }
 
     #[test]

@@ -2084,6 +2084,39 @@ impl Session {
         Ok(())
     }
 
+    /// Closes a forum post or marks it solved, or takes that back
+    /// ([`Engine::set_post_state`]). `post` is JSON: `{id, hash, ref,
+    /// disappearsAfter, targetTime}`, as its message event gave them, the
+    /// last two for how long it stays.
+    pub fn set_post_state(
+        &mut self,
+        channel: f64,
+        post: &str,
+        closed: bool,
+        solved: bool,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let post: Value =
+            serde_json::from_str(post).map_err(|_| JsError::new("a post is a JSON object"))?;
+        let reference = unb64(post["ref"].as_str().unwrap_or_default())?
+            .try_into()
+            .map_err(|_| JsError::new("a message's ref is 16 bytes"))?;
+        let lasting = Lasting {
+            after: u32::try_from(post["disappearsAfter"].as_u64().unwrap_or(0)).unwrap_or(0),
+            since: post["targetTime"].as_u64().unwrap_or(0),
+        };
+        self.changing().set_post_state(
+            channel as Id,
+            thread_ref(&post)?,
+            reference,
+            closed,
+            solved,
+            lasting,
+            now_ms as u64,
+        );
+        Ok(())
+    }
+
     /// Fetches the posts of forum `channel` last answered before message
     /// `before` (0: the first), or with `newest` sent before it; answered by
     /// a postsRead event.
@@ -3703,6 +3736,13 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::Deletion { target } => json!({"target": target}),
                 _ => Value::Null,
             },
+            "postState": match &m.kind {
+                rich::Kind::PostState { target, closed, solved } => {
+                    json!({"target": target, "closed": closed, "solved": solved})
+                }
+                _ => Value::Null,
+            },
+            "byModerator": m.by_moderator,
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),

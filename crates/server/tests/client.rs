@@ -16729,3 +16729,100 @@ async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_
         }
     }
 }
+
+/// A forum of `owner`'s, ready for them.
+async fn forum_of(owner: &mut Peer, name: &str, known: &[u64]) -> u64 {
+    assert!(owner.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: name.into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let ready = owner
+        .until(|e| matches!(e, Event::ChannelReady { channel } if !known.contains(channel)))
+        .await;
+    let Event::ChannelReady { channel } = ready else {
+        unreachable!()
+    };
+    channel
+}
+
+/// A state names a post of its own forum channel: one sealed elsewhere is
+/// never taken for it.
+#[tokio::test]
+async fn a_state_of_another_channels_post_is_ignored() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let other = forum_of(&mut owner_peer, "other", &[general, ideas]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    alongside(&mut owner_peer, alice_peer.ready(other)).await;
+    owner_peer
+        .engine
+        .send_placed(ideas, None, "Dark mode", "please", vec![], now_ms());
+    let post = alongside(&mut owner_peer, alice_peer.text(ideas, "please")).await;
+    let state = |target: &Text| pb::Content {
+        kind: Some(pb::content::Kind::PostState(pb::PostState {
+            target: target.id,
+            target_ref: target.reference.to_vec(),
+            closed: true,
+            solved: false,
+        })),
+    };
+    let stated = |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::PostState { .. }));
+
+    // Outside a forum there is no post to close.
+    owner_peer
+        .engine
+        .send_content(general, state(&post), None, now_ms());
+    owner_peer.engine.send_text(general, "after", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "after")).await;
+    assert!(!alice_peer.events.iter().any(stated));
+
+    // In another forum it arrives as that channel's, and so names no post
+    // there.
+    owner_peer
+        .engine
+        .send_content(other, state(&post), None, now_ms());
+    let heard = alongside(&mut owner_peer, alice_peer.until(stated)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(heard.channel, other);
+
+    // The real one goes in the post's thread, as what the list loads, and
+    // says who moderates.
+    owner_peer.engine.set_post_state(
+        ideas,
+        root_of(&post),
+        post.reference,
+        true,
+        true,
+        Default::default(),
+        now_ms(),
+    );
+    let of_ideas = |e: &Event| matches!(e, Event::Message(m) if m.channel == ideas && matches!(m.kind, rich::Kind::PostState { .. }));
+    let heard = alongside(&mut owner_peer, alice_peer.until(of_ideas)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(
+        heard.kind,
+        rich::Kind::PostState {
+            target: post.id,
+            closed: true,
+            solved: true
+        }
+    );
+    assert!(heard.by_moderator);
+    let stored: bool = sqlx::query_scalar("SELECT headline FROM messages WHERE id = $1")
+        .bind(heard.id as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(stored);
+}

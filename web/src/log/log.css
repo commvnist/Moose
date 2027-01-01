@@ -1337,3 +1337,16 @@ div.replied {
     border: 1px solid CanvasText;
   }
 }
+
+/* A post's state, in words: above the field, and beside each post listed. */
+.post-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-16);
+}
+.post-mark {
+  margin-inline-start: var(--space-8);
+  font-weight: var(--strong);
+}

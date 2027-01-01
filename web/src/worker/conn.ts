@@ -425,13 +425,14 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion" | "received"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "deletion" | "received"> & {
   firstSentAt?: number | null;
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
   reaction: NonNullable<ChatMessage["reaction"]> | null;
   edit: NonNullable<ChatMessage["edit"]> | null;
+  postState: Omit<NonNullable<ChatMessage["postState"]>, "byModerator"> | null;
   deletion: NonNullable<ChatMessage["deletion"]> | null;
 };
 

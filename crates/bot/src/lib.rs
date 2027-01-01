@@ -1434,6 +1434,7 @@ mod tests {
             command: None,
             call: Default::default(),
             server_knows: true,
+            by_moderator: false,
         }
     }
 

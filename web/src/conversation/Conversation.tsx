@@ -35,6 +35,9 @@ import { numberOf, type Shown } from "../shared/rich";
 import { byId } from "../shared/sorted";
 import { library, named } from "../emoji";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft } from "../drafts";
+import { changes } from "../shared/expiry";
+import { foldLater } from "../shared/postState";
+import { PostStateBar } from "../log/PostStateBar";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
@@ -288,6 +291,16 @@ export function Conversation({
   );
   const gap = span?.gap;
   const inThread = !!root && messages[0]?.message.id === root.id;
+  /// Of an open forum post: closed or not, solved or not.
+  const isPost = !!channel.forum && !!root && !root.thread;
+  const state = isPost ? (byId(shownAll, root.id, shownId)?.state ?? null) : null;
+  /// The post whose later replies were asked to be shown.
+  const [unfolded, setUnfolded] = useState<string | null>(null);
+  const postKey = `${channelKey}#${rootId}`;
+  const since = state && unfolded !== postKey ? state.since : null;
+  const later = useMemo(() => foldLater(messages, since), [messages, since]);
+  /// Nobody but moderators writes in a closed post.
+  const shut = !!state?.closed && !channel.canManageMessages;
   /// Where replies may be missing that the server has, by what it gave.
   const lacks = useMemo(() => {
     if (!inThread) return { older: false, breaks: [], more: false, all: false };
@@ -311,7 +324,7 @@ export function Conversation({
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...listing.rows(
-        messages,
+        later.listed,
         [waitsHere, online],
         (shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) }),
         hidden,
@@ -325,7 +338,7 @@ export function Conversation({
         state: p.failed ? failureOf(p) : p.waits ? ("queued" as const) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [listing, messages, shownAll, pending, me, online, hidden, inThread, gap, lacks.breaks.join(), waitsHere, unanswered]);
+  }, [listing, later, shownAll, pending, me, online, hidden, inThread, gap, lacks.breaks.join(), waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -353,7 +366,8 @@ export function Conversation({
   const held = peer?.keyChange?.hold === true;
   // A thread whose first message isn't here yet, or can't be named, takes
   // nothing: it would go to the channel.
-  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
+  const writes = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
+  const maySend = writes && !shut;
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -455,6 +469,8 @@ export function Conversation({
   const going = useRef<number | null>(null);
   const goTo = (id: number) => {
     going.current = null;
+    // One folded away since its post was closed shows.
+    if (later.hidden > 0 && !later.listed.some((m) => m.message.id === id)) setUnfolded(postKey);
     // What a thread lists as it opens isn't settled yet.
     if ((!root || inSpan) && messages.some((m) => m.message.id === id)) {
       setFocused(id);
@@ -504,7 +520,7 @@ export function Conversation({
   const opened = useRef(false);
   /// The newest message read, where those after it weren't all held.
   const [readTo, setReadTo] = useState<number | null>(null);
-  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit && !m.deleted && !m.was?.read && !blocked.has(m.sender);
+  const others = (m: ChatMessage) => m.sender !== me && changes(m) === undefined && !m.deleted && !m.was?.read && !blocked.has(m.sender);
   const markNew = (from: number) => {
     const id = messages.find((s) => s.message.id >= from && others(s.message))?.message.id;
     if (id === undefined) return;
@@ -1017,7 +1033,18 @@ export function Conversation({
       )}
       <TimerLine place={screen} />
       <NoticeWhileWriting />
-      <MentionOptions value={options}>
+      {isPost && (
+        <PostStateBar
+          closed={!!state?.closed}
+          solved={!!state?.solved}
+          by={label(members.get(state?.by ?? ""))}
+          may={writes && !!root.hash && !!root.ref && (root.sender === me || channel.canManageMessages)}
+          hidden={later.hidden}
+          onShow={() => setUnfolded(postKey)}
+          onSet={(closed, solved) => orSay(client.request({ op: "setPostState", channel: channel.id, post: numberOf(root), closed, solved }))}
+        />
+      )}
+      {!shut && <MentionOptions value={options}>
         <Part what="the message field">
           <Composer
             ref={composer}
@@ -1073,7 +1100,7 @@ export function Conversation({
             onEditLast={editLast}
           />
         </Part>
-      </MentionOptions>
+      </MentionOptions>}
       {showPins && community && (
         <Dialog title={`Pinned in #${channel.name}`} onClose={() => setShowPins(false)}>
           {pins.length === 0 ? (

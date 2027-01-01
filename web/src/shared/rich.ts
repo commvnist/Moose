@@ -1,6 +1,8 @@
 // How a channel's messages are shown: reactions and edits arrive as
 // messages of their own, and are folded into the messages they name.
 
+import { changes } from "./expiry";
+import { stateOf, type PostStated } from "./postState";
 import type { ChatMessage, CustomEmoji, LinkPreview } from "./protocol";
 import { numberOf } from "./sorted";
 import { isEmoji } from "./status";
@@ -35,6 +37,8 @@ export interface Shown {
   /// it has one, or its title does: shown hidden until asked for.
   held: string | null;
   reactions: Reacted[];
+  /// Of a forum post that was closed or marked solved at any time.
+  state?: PostStated;
   /// The message it replies to as now shown; `null` when that message
   /// isn't loaded, "deleted" when it was deleted, "disappeared" when its
   /// time was over.
@@ -45,18 +49,20 @@ export interface Shown {
 
 /// `m` with what it names, where that is `old`, naming the same message as it
 /// is now, with another number: by ref, or in a thread by hash.
-export function namingNow<M extends Pick<ChatMessage, "edit" | "reaction" | "replyTo" | "targetRef" | "thread">>(m: M, old: { id: number; ref?: string; hash?: string }, now: ChatMessage): M {
+export function namingNow<M extends Pick<ChatMessage, "edit" | "reaction" | "postState" | "replyTo" | "targetRef" | "thread">>(m: M, old: { id: number; ref?: string; hash?: string }, now: ChatMessage): M {
   const names = old.ref !== undefined && m.targetRef === old.ref;
   const inIt = !!m.thread && !!old.hash && !!now.hash && m.thread.id === old.id && m.thread.hash === old.hash;
   const edit = names && m.edit?.target === old.id;
   const reaction = names && m.reaction?.target === old.id;
   const answers = names && m.replyTo === old.id;
-  if (!inIt && !edit && !reaction && !answers) return m;
+  const state = names && m.postState?.target === old.id;
+  if (!inIt && !edit && !reaction && !answers && !state) return m;
   return {
     ...m,
     ...(edit ? { edit: { target: now.id } } : {}),
     ...(reaction ? { reaction: { ...m.reaction!, target: now.id } } : {}),
     ...(answers ? { replyTo: now.id } : {}),
+    ...(state ? { postState: { ...m.postState!, target: now.id } } : {}),
     ...(inIt ? { thread: { id: now.id, hash: now.hash! } } : {}),
   };
 }
@@ -79,6 +85,7 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
       !!m.disappearsAfter,
       m.attachments.map(({ blob, name, type, size }) => [blob, name, type, size]),
       !!m.edit,
+      m.postState ? [m.postState.closed, m.postState.solved] : null,
       m.reaction ? [m.reaction.emoji, m.reaction.remove, m.reaction.custom?.image ?? null] : null,
     ]);
   const drawn = (m: ChatMessage) => JSON.stringify([m.emoji ?? [], m.previews ?? []]);
@@ -119,6 +126,8 @@ export interface Around {
   edit(of: ChatMessage): ChatMessage | undefined;
   /// The reactions that name the number of `of`, oldest first.
   reactions(of: ChatMessage): readonly ChatMessage[];
+  /// The state messages that name the number of `of`.
+  states(of: ChatMessage): readonly ChatMessage[];
   /// Whether message `id` has replies in its thread.
   hasReplies(id: number): boolean;
 }
@@ -180,6 +189,8 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
     reactions: reacted(m, around),
     gone: false,
   };
+  const states = m.title ? around.states(m) : [];
+  if (states.length > 0) shown.state = stateOf(m, states);
   if (m.replyTo !== undefined) {
     const target = around.message(m.replyTo, m.targetRef);
     if (!target) shown.replied = null;
@@ -201,12 +212,13 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
 /// `blocked` react with and what they said in a quote stay out.
 export function fold(list: ChatMessage[], me: string | undefined, online: boolean, blocked: ReadonlySet<string> = NOBODY): Shown[] {
   const byId = new Map<number, ChatMessage>();
-  for (const m of list) if (!m.reaction && !m.edit) byId.set(m.id, m);
+  for (const m of list) if (changes(m) === undefined) byId.set(m.id, m);
   const edits = new Map<number, ChatMessage>();
   const reactions = new Map<number, ChatMessage[]>();
+  const states = new Map<number, ChatMessage[]>();
   const beside = list.filter((m) => !Number.isInteger(m.id));
   const named = (id: number, ref: string | undefined) =>
-    [byId.get(id), ...beside.filter((m) => numberOf(m) === id)].find((m) => m && !m.reaction && !m.edit && names(ref, m));
+    [byId.get(id), ...beside.filter((m) => numberOf(m) === id)].find((m) => m && changes(m) === undefined && names(ref, m));
   for (const m of list) {
     if (m.edit) {
       const target = named(m.edit.target, m.targetRef);
@@ -216,6 +228,9 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
       const on = reactions.get(target);
       if (on) on.push(m);
       else reactions.set(target, [m]);
+    } else if (m.postState) {
+      const { target } = m.postState;
+      states.set(target, [...(states.get(target) ?? []), m]);
     }
   }
   let counts: Map<number, Replies> | undefined;
@@ -224,6 +239,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
     message: named,
     edit: (of) => edits.get(of.id),
     reactions: (of) => reactions.get(numberOf(of)) ?? [],
+    states: (of) => states.get(numberOf(of)) ?? [],
     hasReplies: (id) => (counts ??= replyCounts(list)).has(id),
   };
   return [...byId.values()].flatMap((m) => shownOf(m, around) ?? []);
