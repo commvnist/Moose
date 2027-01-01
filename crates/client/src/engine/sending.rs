@@ -296,6 +296,9 @@ impl Engine {
             if !forum_post && !t.title.is_empty() {
                 return Some("Only forum posts have titles.".into());
             }
+            if !forum_post && !t.tags.is_empty() {
+                return Some("Only forum posts have tags.".into());
+            }
             if t.attachments.len() > MAX_ATTACHMENTS {
                 return Some("Send up to 10 files at once.".into());
             }

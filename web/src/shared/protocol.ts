@@ -216,6 +216,8 @@ export type Request =
       files?: string[];
       thread?: ThreadRef;
       title?: string;
+      /// A forum post's tags, by id.
+      tags?: number[];
       replyTo?: { id: number; ref: string };
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
@@ -276,6 +278,8 @@ export type Request =
       /// A forum post's title, changed or not: every edit of a post names it,
       /// in the post's own thread.
       title?: string;
+      /// Its tags, likewise: none takes them off, and without this they stay.
+      tags?: number[];
     }
   /// Forgets this member's edit of message `id` that wasn't taken
   /// (`ChatMessage.unsaved`).
@@ -1315,6 +1319,9 @@ export interface ChatMessage {
   thread?: ThreadRef | null;
   /// A forum post's title, or on an edit of one the title it gives.
   title?: string;
+  /// A forum post's tags, or on an edit of one the tags it gives: absent
+  /// there, it leaves them, and `[]` takes them off.
+  tags?: number[];
   /// Its envelope's hash, base64url: what a reply or pin names it by.
   hash?: string;
   /// Replies to it as the server counted them, and the newest one's
@@ -1379,10 +1386,10 @@ export interface ChatMessage {
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.
-  saving?: { text: string; title?: string; emoji: CustomEmoji[]; previews: LinkPreview[] };
+  saving?: { text: string; title?: string; tags?: number[]; emoji: CustomEmoji[]; previews: LinkPreview[] };
   /// This member's edit of it that wasn't taken, and why: its editor stands
   /// open with these words until they are saved or given up.
-  unsaved?: { text: string; title?: string; why: string };
+  unsaved?: { text: string; title?: string; tags?: number[]; why: string };
   /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
@@ -2083,6 +2090,7 @@ export interface Draft {
   text: string;
   /// A forum post's.
   title?: string;
+  tags?: number[];
   replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook" | "webhookGone">;
   files?: number;
   /// Of an edit under way: `saying` (drafts.ts) of what the message said as

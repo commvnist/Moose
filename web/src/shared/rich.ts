@@ -30,6 +30,8 @@ export interface Shown {
   text: string;
   /// A post's title as last edited; empty for anything else.
   title: string;
+  /// A post's tags as last edited, by id.
+  tags: number[];
   emoji: CustomEmoji[];
   previews: LinkPreview[];
   edited: boolean;
@@ -93,6 +95,8 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
   if (carried(old) !== carried(now) || (now.disappearsAfter ?? 0) > (old.disappearsAfter ?? 0)) return false;
   // A title too may be the one the earlier was edited to.
   if ((now.title ?? "") !== (old.title ?? "") && now.title !== (old as { shown?: { title?: string } }).shown?.title) return false;
+  const tags = (of: { tags?: number[] } | undefined) => JSON.stringify(of?.tags ?? []);
+  if (tags(now) !== tags(old) && tags(now) !== tags((old as { shown?: { tags?: number[] } }).shown)) return false;
   return (old.text === now.text && drawn(old) === drawn(now)) || (old as { shown?: { text: string } }).shown?.text === now.text;
 }
 
@@ -114,6 +118,8 @@ export function editsMessage(
 }
 
 const NOBODY: ReadonlySet<string> = new Set();
+/// One list for all without any, so that a message unchanged stays the same.
+const NO_TAGS: number[] = [];
 
 /// What a message is shown with.
 export interface Around {
@@ -167,7 +173,7 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
   const gone = (x: ChatMessage) => !!x.deleted || (!!x.deleting && online);
   if (gone(m)) {
     if (m.hidden || m.thread || !around.hasReplies(m.id)) return null;
-    return { message: m, current: m, text: "", title: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
+    return { message: m, current: m, text: "", title: "", tags: NO_TAGS, emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
   }
   const now = around.edit(m) ?? m;
   // One's own edit shows before it is sent, as a message does.
@@ -180,6 +186,8 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
     current: now,
     text: says.text,
     title: edited || (m.title ?? ""),
+    // `[]` of an edit is none; without any it leaves them.
+    tags: (m.title && says !== m ? says.tags : undefined) ?? m.tags ?? NO_TAGS,
     emoji: says.emoji ?? [],
     previews: says.previews ?? [],
     edited: says !== m,

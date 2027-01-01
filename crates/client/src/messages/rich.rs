@@ -68,6 +68,9 @@ pub struct Shown {
     /// A post's title, as its text or an edit of it names it, bounded; empty
     /// for none, and in an edit then the first one stands.
     pub title: String,
+    /// A post's tag ids, bounded. `None` in an edit leaves them as they are,
+    /// and an edit with none takes them off; a text without any has `None`.
+    pub tags: Option<Vec<u32>>,
     pub attachments: Vec<pb::Attachment>,
     /// The server id of the message replied to.
     pub reply_to: Option<u64>,
@@ -95,6 +98,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             kind: Kind::Text,
             text: t.body.clone(),
             title: titled(&t.title),
+            tags: Some(kept_tags(&t.tags)).filter(|tags| !tags.is_empty()),
             attachments: t
                 .attachments
                 .iter()
@@ -117,6 +121,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             kind: Kind::Deletion { target: e.target },
             text: String::new(),
             title: String::new(),
+            tags: None,
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -129,6 +134,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             kind: Kind::Edit { target: e.target },
             text: e.body.clone(),
             title: titled(&e.title),
+            tags: e.tags.as_ref().map(|t| kept_tags(&t.ids)),
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -145,6 +151,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             },
             text: String::new(),
             title: String::new(),
+            tags: None,
             attachments: Vec::new(),
             reply_to: None,
             target_ref: reference(&r.target_ref),
@@ -161,6 +168,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             },
             text: String::new(),
             title: String::new(),
+            tags: None,
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&s.target_ref)?),
@@ -177,6 +185,25 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
 /// than one may be.
 pub(crate) fn titled(title: &str) -> String {
     title.trim().chars().take(crate::MAX_TITLE).collect()
+}
+
+/// The tags of a post that another app sent, as they may be shown: no id
+/// twice or 0, and at most [`crate::MAX_POST_TAGS`].
+fn kept_tags(ids: &[u32]) -> Vec<u32> {
+    let mut kept = Vec::new();
+    for &id in ids {
+        if kept.len() < crate::MAX_POST_TAGS && id != 0 && !kept.contains(&id) {
+            kept.push(id);
+        }
+    }
+    kept
+}
+
+fn check_tags(ids: &[u32]) -> Result<(), &'static str> {
+    if kept_tags(ids).len() != ids.len() {
+        return Err("A post has up to 5 tags, each once.");
+    }
+    Ok(())
 }
 
 /// Whether `content`, sent in the thread message `thread` roots (`library`:
@@ -204,6 +231,7 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             if !(none || (t.reply_to.len() == 8 && t.reply_ref.len() == 16)) {
                 return Err("That reply names no message.");
             }
+            check_tags(&t.tags)?;
             check_emoji(&t.emoji)?;
             check_previews(&t.previews, &t.body)
         }
@@ -218,6 +246,7 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             if e.target_ref.len() != 16 {
                 return Err("That edit names no message.");
             }
+            check_tags(e.tags.as_ref().map_or(&[], |t| &t.ids))?;
             check_emoji(&e.emoji)?;
             check_previews(&e.previews, &e.body)
         }
@@ -549,6 +578,35 @@ mod tests {
         s.target_ref.clear();
         assert!(shown(&state(&s)).is_none());
         assert!(check(&state(&s)).is_err());
+    }
+
+    #[test]
+    fn a_post_shows_five_tags_at_most() {
+        let mut t = pb::Text {
+            body: "body".into(),
+            tags: vec![3, 0, 3, 1, 2, 4, 5, 6],
+            ..Default::default()
+        };
+        let text = |t: &pb::Text| content(pb::content::Kind::Text(t.clone()));
+        assert_eq!(shown(&text(&t)).unwrap().tags, Some(vec![3, 1, 2, 4, 5]));
+        assert!(check(&text(&t)).is_err());
+        t.tags = vec![1, 2, 3, 4, 5];
+        assert!(check(&text(&t)).is_ok());
+        t.tags = vec![1, 1];
+        assert!(check(&text(&t)).is_err());
+        // An edit that names no tags isn't one that takes them off.
+        let mut e = pb::Edit {
+            body: "body".into(),
+            target_ref: vec![4; 16],
+            ..Default::default()
+        };
+        let edit = |e: &pb::Edit| content(pb::content::Kind::Edit(e.clone()));
+        assert_eq!(shown(&edit(&e)).unwrap().tags, None);
+        e.tags = Some(pb::PostTags { ids: Vec::new() });
+        assert_eq!(shown(&edit(&e)).unwrap().tags, Some(Vec::new()));
+        e.tags = Some(pb::PostTags { ids: vec![9; 6] });
+        assert_eq!(shown(&edit(&e)).unwrap().tags, Some(vec![9]));
+        assert!(check(&edit(&e)).is_err());
     }
 
     #[test]

@@ -1350,3 +1350,29 @@ div.replied {
   margin-inline-start: var(--space-8);
   font-weight: var(--strong);
 }
+
+.post-tag {
+  display: inline-block;
+  margin-inline-start: var(--space-8);
+  padding: 0 var(--space-4);
+  border: 1px solid currentcolor;
+  border-radius: var(--corner-6);
+}
+.tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-12);
+  width: 100%;
+  border: 0;
+  padding: 0;
+}
+.tag-picker label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}

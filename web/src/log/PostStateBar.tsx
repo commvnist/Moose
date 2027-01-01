@@ -1,4 +1,6 @@
-// What an open post says of its state, and what may be done about it.
+// What an open post says of its tags and state, and what may be done about it.
+
+import type { ReactNode } from "react";
 
 export function PostStateBar({
   closed,
@@ -8,7 +10,12 @@ export function PostStateBar({
   hidden,
   onShow,
   onSet,
+  tags,
+  tagged,
 }: {
+  /// The post's tags as shown, and whether it has any.
+  tags: ReactNode;
+  tagged: boolean;
   closed: boolean;
   solved: boolean;
   /// Who closed it, by name.
@@ -20,9 +27,10 @@ export function PostStateBar({
   onShow: () => void;
   onSet: (closed: boolean, solved: boolean) => void;
 }) {
-  if (!closed && !solved && !may) return null;
+  if (!closed && !solved && !may && !tagged) return null;
   return (
     <div className="post-state">
+      {tags}
       {closed && <span role="status">Closed by <bdi>{by}</bdi>.</span>}
       {solved && <span role="status">Solved.</span>}
       {hidden > 0 && (

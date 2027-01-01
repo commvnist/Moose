@@ -4030,7 +4030,7 @@ function received(
   // and where it is kept (History.keep does the same for one kept only
   // there), so it is found by what it says now.
   const list: (ChatMessage & Pick<KeptMessage, "shown">)[] = k.screen.messages[m.channel] ?? [];
-  for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id, ...(e.title ? { title: e.title } : {}) };
+  for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id, ...(e.title ? { title: e.title } : {}), ...(e.tags ? { tags: e.tags } : {}) };
   const there = list.find((x) => x.id === m.id);
   const unnamed = there && !there.hash ? there : undefined;
   // Kept before it is shown, so that what goes wrong there loses nothing.
@@ -4044,7 +4044,7 @@ function received(
     return null;
   }
   const target = m.edit && list.find((x) => edits(m, x));
-  if (target) change(list, target.id, { shown: { text: m.text, by: m.id, ...(m.title ? { title: m.title } : {}) } });
+  if (target) change(list, target.id, { shown: { text: m.text, by: m.id, ...(m.title ? { title: m.title } : {}), ...(m.tags ? { tags: m.tags } : {}) } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
   threadIn(k, m.channel)?.arrived(m);
   return m.deleted || m.disappeared || had ? null : m;
@@ -4246,11 +4246,11 @@ function markQueued(where: string, k: Emptying): boolean {
         const deleting = deletions.some(([c, id]) => c === channel && id === numberOf(m) && !(Number.isInteger(m.id) && list[at + 1] && numberOf(list[at + 1]) === m.id));
         // Of several, the last to go is the one that will show.
         const edit = edits.findLast((e) => e.channel === channel && e.target === numberOf(m) && e.targetRef === m.ref);
-        const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), emoji: edit.emoji, previews: edit.previews };
+        const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), ...(edit.tags ? { tags: edit.tags } : {}), emoji: edit.emoji, previews: edit.previews };
         const key = editKey(where, channel, numberOf(m));
         // By its ref too: a server may answer the id with another message.
         const refused = keptEdits.get(key);
-        const its = refused?.why && refused.ref === m.ref ? { text: refused.text, ...(refused.title ? { title: refused.title } : {}), why: refused.why } : undefined;
+        const its = refused?.why && refused.ref === m.ref ? { text: refused.text, ...(refused.title ? { title: refused.title } : {}), ...(refused.tags ? { tags: refused.tags } : {}), why: refused.why } : undefined;
         // Its words went with the message, but for one that is only not shown.
         if (its && m.deleted && !m.disappeared) keepEdit(key, null);
         const kept = its && !saving && !m.deleted ? its : undefined;
@@ -4297,7 +4297,7 @@ function keepEdit(key: string, edit: KeptEdit | null) {
 function editRefused(
   where: string,
   k: Emptying & { screen: { notice: string | null; failures: number } },
-  { channel, target, targetRef, title, text }: UnsentEdit,
+  { channel, target, targetRef, title, tags, text }: UnsentEdit,
   message: string,
 ) {
   // The engine says so of any text.
@@ -4306,7 +4306,7 @@ function editRefused(
   k.screen.failures += 1;
   const key = editKey(where, channel, target);
   if (editedGone(where, key, targetRef)) keepEdit(key, null);
-  else if (!holds(editsIn(sessionIn(k)), where, key, { text, ref: targetRef })) keepEdit(key, { text, ...(title ? { title } : {}), why, ref: targetRef });
+  else if (!holds(editsIn(sessionIn(k)), where, key, { text, ref: targetRef })) keepEdit(key, { text, ...(title ? { title } : {}), ...(tags ? { tags } : {}), why, ref: targetRef });
 }
 
 /// Whether the message with ref `ref` that the edit under `key` is of was
@@ -6834,6 +6834,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     channel: u.channel,
     ...(u.thread ? { thread: u.thread.id } : {}),
     ...(u.title ? { title: u.title } : {}),
+    ...(u.tags.length ? { tags: u.tags } : {}),
     text: u.text,
     at: u.queuedAt || Math.floor(Date.now() / 1000),
     files: u.attachments.map((a) => {
@@ -6853,6 +6854,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     text: u.text,
     ...(u.thread ? { thread: u.thread } : {}),
     ...(u.title ? { title: u.title } : {}),
+    ...(u.tags.length ? { tags: u.tags } : {}),
     ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
@@ -7193,6 +7195,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     previews: request.previews ?? [],
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
+    tags: request.tags,
     disappearsAfter: request.disappearsAfter,
   };
   // Tried again, it stays as long as it was to at first.
@@ -7323,7 +7326,7 @@ function restore(place: string, snapshot: string, host: string, document = keysO
     saver.found([{ place, text: b64(done) }]);
     keepUnsent(where, { ...pending, failed: true }, request);
   }
-  for (const { channel, target, targetRef, title, text, sendId, queuedAt } of editsIn(session)) {
+  for (const { channel, target, targetRef, title, tags, text, sendId, queuedAt } of editsIn(session)) {
     if (!waitedLong(queuedAt)) continue;
     const done = session.forget_queued(unb64(sendId));
     if (!done) continue;
@@ -7331,7 +7334,7 @@ function restore(place: string, snapshot: string, host: string, document = keysO
     const key = editKey(place, channel, target);
     const kept = keptEdits.get(key);
     // Not in place of a later one.
-    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ...(title ? { title } : {}), ref: targetRef }));
+    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ...(title ? { title } : {}), ...(tags ? { tags } : {}), ref: targetRef }));
   }
   session.set_document(document, Date.now());
   return session;
@@ -15795,6 +15798,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         channel: request.channel,
         ...(request.thread ? { thread: request.thread.id } : {}),
         ...(request.title ? { title: request.title } : {}),
+        ...(request.tags?.length ? { tags: request.tags } : {}),
         text,
         at: Math.floor(Date.now() / 1000),
         files: files.map((u) => fileSvc.unplaced(u)),
@@ -15924,6 +15928,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
               target: request.target,
               targetRef: request.targetRef,
               ...(request.title ? { title: request.title.trim() } : {}),
+              tags: request.tags,
               text: request.text.trim(),
               emoji: request.emoji ?? [],
               previews: request.previews ?? [],
@@ -15938,7 +15943,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // In place of one that wasn't taken before.
         if (request.op === "edit") {
           const key = editKey(where, request.channel, request.target);
-          keepEdit(key, { text: request.text.trim(), ...(request.title ? { title: request.title.trim() } : {}), ref: request.targetRef, sent, sendId, tab: TAB });
+          keepEdit(key, { text: request.text.trim(), ...(request.title ? { title: request.title.trim() } : {}), ...(request.tags ? { tags: request.tags } : {}), ref: request.targetRef, sent, sendId, tab: TAB });
           storageSvc.rememberUnstored(key, keptEdits.get(key)!);
         }
         target.flush();

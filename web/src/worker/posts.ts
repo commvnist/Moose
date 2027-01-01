@@ -31,10 +31,11 @@ export function rich(m: {
   edit?: ChatMessage["edit"] | null;
   postState?: Omit<NonNullable<ChatMessage["postState"]>, "byModerator"> | null;
   byModerator?: boolean;
+  tags?: number[] | null;
   disappearsAfter?: number;
   received?: number;
   disappeared?: boolean;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "byModerator" | "disappearsAfter" | "received" | "disappeared">> {
+}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "postState" | "byModerator" | "tags" | "disappearsAfter" | "received" | "disappeared">> {
   const out: ReturnType<typeof rich> = {};
   if (m.ref) out.ref = m.ref;
   if (m.replyTo != null) out.replyTo = m.replyTo;
@@ -51,6 +52,8 @@ export function rich(m: {
     out.postState = { target, closed, solved, byModerator: !!m.byModerator };
   }
   if (m.byModerator) out.byModerator = true;
+  // `[]` is an edit that takes them off.
+  if (m.tags) out.tags = m.tags;
   if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;
   if (m.received !== undefined) out.received = m.received;
   if (m.disappeared) out.disappeared = true;

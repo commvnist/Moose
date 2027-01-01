@@ -37,6 +37,8 @@ import { useHint } from "../ui/hint";
 import { Notice, orSay, say, wordsOf } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import type { Adding } from "./own";
+import { tagsShown, type ForumTag } from "../shared/tags";
+import { TagPicker } from "./PostTags";
 import { tooLong, TooLong } from "./TooLong";
 import { useMentionOptions } from "./writing";
 
@@ -49,6 +51,8 @@ export interface Written {
   /// With its mentions as the text carries them.
   text: string;
   title: string;
+  /// A post's tags, by id.
+  tags: number[];
   files: Pick<UploadChip, "id" | "name" | "type" | "size" | "room">[];
   /// Whether their hidden data is taken out.
   clean: boolean;
@@ -133,6 +137,7 @@ export function Composer({
   conversation,
   root,
   forum,
+  tags: offered,
   files,
   commands,
   maySend,
@@ -152,6 +157,8 @@ export function Composer({
   /// The thread written in, by its root.
   root: number | null;
   forum: boolean;
+  /// The tags a post of this forum may have.
+  tags: ForumTag[] | undefined;
   files: UploadChip[];
   commands: Command[];
   maySend: boolean;
@@ -172,6 +179,7 @@ export function Composer({
   const custom = useEmojiLibrary();
   const [draft, setDraft] = useState("");
   const [title, setTitle] = useState(() => keptDraft(keptAt)?.title ?? "");
+  const [tags, setTags] = useState(() => keptDraft(keptAt)?.tags ?? []);
   const [replying, setReplying] = useState<Answered | null>(() => keptDraft(keptAt)?.replyTo ?? null);
   const [picking, setPicking] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -214,10 +222,11 @@ export function Composer({
     keepDraft(keptAt, {
       text: draft ? mentions.sent(draft) : "",
       ...(title ? { title } : {}),
+      ...(tags.length ? { tags } : {}),
       ...(replying ? { replyTo: replying } : {}),
       ...(chosen || gone ? { files: chosen || gone } : {}),
     });
-  }, [keptAt, draft, title, replying, chosen, gone]);
+  }, [keptAt, draft, title, tags, replying, chosen, gone]);
 
   // A file is added once it was among `files`, also when removed since.
   const added = useRef(new Set<string>());
@@ -238,6 +247,7 @@ export function Composer({
     setDraft("");
     mentions.reset();
     setTitle("");
+    setTags([]);
     setReplying(null);
   };
   useEffect(() => onDraftSent((sent) => sent.key === keptAt && cleared.current(sent.text)), [keptAt]);
@@ -294,6 +304,7 @@ export function Composer({
       draft: keptAt,
       text: sent,
       title: forum ? title.trim() : "",
+      tags: forum ? tagsShown(tags, offered).map((tag) => tag.id) : [],
       files: [...files, ...coming],
       clean,
       adding: [...asked.current],
@@ -305,6 +316,7 @@ export function Composer({
     setClean(true);
     setReplying(null);
     setTitle("");
+    setTags([]);
   }
 
   // As it is when a file is added, which can be after its size was read.
@@ -393,7 +405,7 @@ export function Composer({
     keep: (text) => add(text),
     cleans: () => cleaning.current,
     write(words, back) {
-      const { draft: now, lost } = backTo({ text: draft && mentions.sent(draft), title, ...(replying ? { replyTo: replying } : {}), files: gone }, words);
+      const { draft: now, lost } = backTo({ text: draft && mentions.sent(draft), title, tags, ...(replying ? { replyTo: replying } : {}), files: gone }, words);
       setDraft(mentions.restore(now.text));
       if (back?.files.length) {
         // They go clean where the field says so, however they were to go, and
@@ -408,6 +420,7 @@ export function Composer({
       }
       if (words.files) setGone(now.files ?? 0);
       if (now.title) setTitle(now.title);
+      if (now.tags) setTags(now.tags);
       if (now.replyTo) setReplying(now.replyTo);
       if (lost) say(ANSWERS_ANOTHER);
       box.current?.focus();
@@ -574,6 +587,7 @@ export function Composer({
             dir="auto"
           />
         )}
+        {forum && maySend && !!offered?.length && <TagPicker of={offered} chosen={tags} onChange={setTags} />}
         {mayAttach && (
           <>
             <button

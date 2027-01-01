@@ -304,6 +304,7 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   disappearsAfter: number;
   thread: ThreadRef | null;
   title: string;
+  tags: number[];
   attachments: (ArrivedFile & { attachSecret?: string })[];
   replyTo: number | null;
   targetRef: string | null;
@@ -324,6 +325,8 @@ export interface UnsentEdit {
   targetRef: string;
   /// A forum post's; empty for anything else.
   title: string;
+  /// Null where the edit leaves the post's tags.
+  tags: number[] | null;
   text: string;
   sendId: string;
   /// Unix seconds; 0 where an older version queued it.
@@ -425,7 +428,8 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "deletion" | "received"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received"> & {
+  tags?: number[] | null;
   firstSentAt?: number | null;
   attachments: ArrivedFile[];
   replyTo: number | null;

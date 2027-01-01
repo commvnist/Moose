@@ -1,6 +1,6 @@
 // A message being edited, where it stands.
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Shown } from "../shared/rich";
 import { saying } from "../drafts";
 import { useMentions } from "../mentions";
@@ -10,6 +10,8 @@ import { FormEnd } from "../ui/FormEnd";
 import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
+import { tagsShown } from "../shared/tags";
+import { ForumTags, TagPicker } from "./PostTags";
 import { tooLong, TooLong } from "./TooLong";
 
 /// Opens with the edit that wasn't taken, where there is one, and why, or with
@@ -36,15 +38,19 @@ export function EditBox({
   leftTitle: string | undefined;
   began: number | undefined;
   onTyped: (text: string | null, began: number, title?: string) => void;
-  onSave: (text: string, previews: LinkPreview[], title?: string) => Promise<void>;
+  onSave: (text: string, previews: LinkPreview[], title?: string, tags?: number[]) => Promise<void>;
   onDone: () => void;
   onCancel: () => void;
 }) {
   const { unsaved } = shown.message;
+  const offered = useContext(ForumTags);
   const options = useMentionOptions();
   const [draft, setDraft] = useState("");
   const titled = !!shown.title;
   const [title, setTitle] = useState(() => leftTitle ?? unsaved?.title ?? shown.title);
+  const [tags, setTags] = useState(() => unsaved?.tags ?? shown.tags);
+  /// Those picked that the forum still has.
+  const picked = tagsShown(tags, offered).map((tag) => tag.id);
   /// What the message says, title and all.
   const says = titled ? `${shown.title}\n${shown.text}` : shown.text;
   const [from] = useState(() => (left === undefined ? undefined : began) ?? saying(says));
@@ -85,7 +91,7 @@ export function EditBox({
     if (empty || saving || over > 0) return;
     setSaving(true);
     setProblem(null);
-    onSave(mentions.sent(text), previewsFor(text), titled ? title.trim() : undefined)
+    onSave(mentions.sent(text), previewsFor(text), titled ? title.trim() : undefined, titled ? picked : undefined)
       // Closed meanwhile, the person may be anywhere else by now.
       .then(() => {
         if (box.current || document.activeElement === document.body) onDone();
@@ -124,6 +130,7 @@ export function EditBox({
           dir="auto"
         />
       )}
+      {titled && !!offered?.length && <TagPicker of={offered} chosen={tags} onChange={setTags} />}
       <MentionPicker mentions={mentions} id="edit" input={box} />
       <textarea
         ref={box}

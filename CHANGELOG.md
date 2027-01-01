@@ -19,6 +19,9 @@ doesn't exist.
 - **A forum post can be closed and marked solved** by whoever wrote it, or with
   Manage Messages. The list says so. In a closed post only moderators write, and
   what others write after it was closed is folded away.
+- **Forum posts can have tags,** up to five of the twenty a forum may have,
+  made in its settings. The list shows them and can be filtered by one. Like
+  other names, the server can't read them.
 
 ### Changed
 

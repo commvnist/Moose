@@ -644,6 +644,7 @@ impl Engine {
         // Only a forum's posts and the edits of them have titles.
         if !self.is_forum(m.channel) || message.thread.is_some() {
             message.title.clear();
+            message.tags = None;
         }
         // Only a forum's posts have a state.
         if matches!(message.kind, rich::Kind::PostState { .. }) && !self.is_forum(m.channel) {

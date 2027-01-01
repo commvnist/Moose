@@ -5,6 +5,7 @@ import { test, expect } from "@playwright/test";
 import { deletionKey, emptied } from "../src/shared/deletions";
 import { foldLater, stateOf } from "../src/shared/postState";
 import { fold } from "../src/shared/rich";
+import { tagsShown } from "../src/shared/tags";
 import { onlyEmoji, parse, plain } from "../src/shared/markdown";
 import type { ChatMessage } from "../src/shared/protocol";
 import { watchConsole } from "./console";
@@ -242,4 +243,16 @@ test("reopening shows them", () => {
   const shown = fold([post(), state(2, ALICE, true), reply(3, BOB), state(4, ALICE, false)], BOB, true);
   expect(shown[0].state).toMatchObject({ closed: false, since: null });
   expect(foldLater(shown, shown[0].state!.since)).toEqual({ listed: shown, hidden: 0 });
+});
+
+test("an edit of a post names its tags, and an empty list takes them off", () => {
+  const tagged = { ...post(), tags: [5, 7] };
+  const edit = (id: number, tags?: number[]) => message(id, ALICE, "body", { edit: { target: 1 }, targetRef: "r1", title: "Dark mode", ...(tags ? { tags } : {}) });
+  const shown = (...edits: ChatMessage[]) => fold([tagged, ...edits], BOB, true)[0].tags;
+  expect(shown()).toEqual([5, 7]);
+  expect(shown(edit(2, [7]))).toEqual([7]);
+  expect(shown(edit(2, []))).toEqual([]);
+  // One that names none leaves them.
+  expect(shown(edit(2))).toEqual([5, 7]);
+  expect(tagsShown([7, 5, 7, 9], [{ id: 5, name: "bug" }, { id: 7, name: "idea" }])).toEqual([{ id: 7, name: "idea" }, { id: 5, name: "bug" }]);
 });

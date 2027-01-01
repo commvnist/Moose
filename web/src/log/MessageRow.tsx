@@ -54,7 +54,7 @@ export interface RowActions {
   typed(key: string, text: string | null, message: ChatMessage, began: number, title?: string): void;
   /// Gives up an edit that wasn't taken.
   dropEdit(m: ChatMessage): void;
-  saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string): Promise<void>;
+  saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string, tags?: number[]): Promise<void>;
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
   remove(m: Shown, name: string, how: Removal): void;
@@ -273,7 +273,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               leftTitle={leftTitle(where, message)}
               began={leftBegan(where, message)}
               onTyped={(text, began, title) => actions.typed(k, text, message, began, title)}
-              onSave={(text, previews, title) => actions.saveEdit(shown, text, previews, title)}
+              onSave={(text, previews, title, tags) => actions.saveEdit(shown, text, previews, title, tags)}
               onDone={() => actions.stopEdit(k)}
               onCancel={() => {
                 if (message.unsaved) actions.dropEdit(message);

@@ -38,6 +38,8 @@ import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft } fro
 import { changes } from "../shared/expiry";
 import { foldLater } from "../shared/postState";
 import { PostStateBar } from "../log/PostStateBar";
+import { ForumTags, TagChips } from "../log/PostTags";
+import { tagsShown } from "../shared/tags";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
@@ -595,6 +597,7 @@ export function Conversation({
         channel: channel.id,
         ...(root ? { thread: numberOf(root) } : {}),
         ...(w.title ? { title: w.title } : {}),
+        ...(w.tags.length ? { tags: w.tags } : {}),
         text: w.text,
         at: Math.floor(Date.now() / 1000),
         files: w.files.map((f) => ({ name: f.name, type: f.type, size: f.size, ...(f.room ? { room: f.room } : {}) })),
@@ -612,6 +615,7 @@ export function Conversation({
         files: w.files.map((f) => f.id),
         ...(thread ? { thread } : {}),
         ...(w.title ? { title: w.title } : {}),
+        ...(w.tags.length ? { tags: w.tags } : {}),
         ...(replyTo ? { replyTo } : {}),
         ...(w.emoji.length ? { emoji: w.emoji } : {}),
         ...(w.previews.length ? { previews: w.previews } : {}),
@@ -627,6 +631,7 @@ export function Conversation({
     const words: Draft = {
       text: p.text,
       ...(p.title ? { title: p.title } : {}),
+      ...(p.tags ? { tags: p.tags } : {}),
       ...(to ? { replyTo: answered(to) } : {}),
       ...(back.files.length < p.files.length ? { files: p.files.length } : {}),
     };
@@ -658,14 +663,17 @@ export function Conversation({
   }
 
   /// Its editor stays open, with the words, until the edit is taken.
-  async function saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string) {
+  async function saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string, tags?: number[]) {
     const ref = m.message.ref;
-    // A post's edit always names its title and goes in the post's own thread,
+    // A post's edit always names its title and tags, and goes in the post's own thread,
     // where the server counts it as no reply.
     const post = !!channel.forum && !m.message.thread;
     const thread = m.message.thread ?? (post && m.message.hash ? { id: m.message.id, hash: m.message.hash } : null);
     const retitled = post ? (title ?? m.title) : "";
-    if (ref && (text !== m.text || (post && retitled !== m.title))) {
+    const had = tagsShown(m.tags, channel.tags).map((tag) => tag.id);
+    const tagged = tags ?? had;
+    const retagged = tagged.length !== had.length || tagged.some((id) => !had.includes(id));
+    if (ref && (text !== m.text || (post && (retitled !== m.title || retagged)))) {
       // Emoji the message already carried stay usable in its new text.
       const custom = library();
       const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
@@ -679,6 +687,7 @@ export function Conversation({
         previews,
         ...(thread ? { thread } : {}),
         ...(retitled ? { title: retitled } : {}),
+        ...(post ? { tags: tagged } : {}),
       });
     } else if (m.message.unsaved) dropEdit(m.message);
   }
@@ -732,6 +741,7 @@ export function Conversation({
         composer.current?.write({
           text: lost.text,
           ...(lost.title ? { title: lost.title } : {}),
+          ...(lost.tags ? { tags: lost.tags } : {}),
           ...(to ? { replyTo: answered(to) } : {}),
         });
         actions.discard(key);
@@ -937,6 +947,7 @@ export function Conversation({
         <Posts
           key={posts?.sort ?? "activity"}
           forum={channelKey}
+          tags={channel.tags}
           name={title ?? channel.name}
           messages={messages}
           pinned={pinnedHere}
@@ -965,6 +976,7 @@ export function Conversation({
       ) : (
         <CallBack value={callPlace}>
           <MentionOptions value={options}>
+            <ForumTags value={channel.tags}>
             <Messages
               ref={list}
               entries={entries}
@@ -993,6 +1005,7 @@ export function Conversation({
               }}
               onOpenBlocked={openBlocked}
             />
+            </ForumTags>
           </MentionOptions>
         </CallBack>
       )}
@@ -1037,6 +1050,8 @@ export function Conversation({
         <PostStateBar
           closed={!!state?.closed}
           solved={!!state?.solved}
+          tags={<TagChips ids={byId(shownAll, root.id, shownId)?.tags ?? []} of={channel.tags} />}
+          tagged={tagsShown(byId(shownAll, root.id, shownId)?.tags ?? [], channel.tags).length > 0}
           by={label(members.get(state?.by ?? ""))}
           may={writes && !!root.hash && !!root.ref && (root.sender === me || channel.canManageMessages)}
           hidden={later.hidden}
@@ -1053,6 +1068,7 @@ export function Conversation({
             conversation={conversation}
             root={rootId}
             forum={forum}
+            tags={channel.tags}
             files={files}
             commands={commands}
             maySend={maySend}

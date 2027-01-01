@@ -1585,3 +1585,25 @@ test("a kept state comes with its post, and is neither a post nor a reply", asyn
   });
   expect(seen).toEqual({ listed: { all: [[1, 0, 0]], total: 1 }, held: [1, 2] });
 });
+
+test("filtering finds a post on the third page", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    const { fold } = await import("/src/shared/rich.ts" as string);
+    const { LOOK, looksOn } = await import("/src/shared/tags.ts" as string);
+    is.keep(...Array.from({ length: 150 }, (_, i) => is.post(i + 1, i + 1 === 20 ? { tags: [5] } : {})));
+    await is.written();
+    while ((await is.history.posts(is.place, 1, null, 1)).partial);
+    const w = is.reading();
+    await w.r.count();
+    const found = () => fold(w.list(), "b", true).filter((s: any) => s.tags.includes(5)).length;
+    const first = found();
+    let pages = 0;
+    while (w.more() === "more" && looksOn(found(), pages, LOOK)) {
+      pages++;
+      await w.r.up();
+    }
+    return { first, found: found(), third: pages >= 2 };
+  });
+  expect(seen).toEqual({ first: 0, found: 1, third: true });
+});

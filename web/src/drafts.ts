@@ -32,9 +32,10 @@ export function backTo(now: Draft | undefined, words: Draft): { draft: Draft; lo
   const title = now?.title || words.title;
   const replyTo = now?.replyTo ?? words.replyTo;
   const files = (now?.files ?? 0) + (words.files ?? 0);
+  const tags = now?.tags?.length ? now.tags : words.tags;
   const text = [now?.text, words.title !== title && words.title, words.text].filter(Boolean).join("\n");
   return {
-    draft: { text, ...(title ? { title } : {}), ...(replyTo ? { replyTo } : {}), ...(files ? { files } : {}) },
+    draft: { text, ...(title ? { title } : {}), ...(tags?.length ? { tags } : {}), ...(replyTo ? { replyTo } : {}), ...(files ? { files } : {}) },
     lost: !!words.replyTo && replyTo?.id !== words.replyTo.id,
   };
 }

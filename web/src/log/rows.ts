@@ -77,6 +77,7 @@ export function pendingShown(p: PendingMessage, me: string, quoted: Shown | unde
     current: message,
     text: p.text,
     title: p.title ?? "",
+    tags: p.tags ?? [],
     emoji: p.emoji ?? [],
     previews: p.previews ?? [],
     edited: false,

@@ -44,6 +44,8 @@ export interface PendingMessage {
   thread?: number;
   /// A forum post's.
   title?: string;
+  /// A forum post's.
+  tags?: number[];
   text: string;
   /// When it was written, in Unix seconds.
   at: number;
