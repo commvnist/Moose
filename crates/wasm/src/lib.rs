@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored,
-    Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, rich,
+    Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
@@ -2231,7 +2231,9 @@ impl Session {
     /// imageType, image}`, bytes base64url. A forum post and an edit of one take
     /// `tags`, its tag ids: absent, an edit leaves them. `quiet: true` is for one that
     /// shows nothing, which wakes no device. A message the engine refuses
-    /// gets a failed event. `sendId` (16 random bytes, base64url) makes
+    /// gets a failed event. A library's messages take `library`, as their
+    /// message events give it, and one that publishes a release set names it
+    /// in `set` (base64url). `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
     /// `disappearsAfter` is what the message a reaction or edit names has,
     /// with its `serverTime` as `targetTime`, or what the first try of a text
@@ -2278,7 +2280,7 @@ impl Session {
                     _ => pb::CallNote::None,
                 }
                 .into(),
-                ..Default::default()
+                ..text_library(&m["library"])?
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
                 target: target()?,
@@ -2299,6 +2301,7 @@ impl Session {
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
                 target_ref: target_ref()?,
+                library: edit_library(&m["library"]),
                 ..Default::default()
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
@@ -2331,6 +2334,7 @@ impl Session {
             send_id,
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
+            set: m["set"].as_str().map(unb64).transpose()?,
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -3482,6 +3486,158 @@ fn list_of<'a>(list: &'a Value, what: &str) -> Result<&'a [Value], JsError> {
     }
 }
 
+/// The library fields of a text from `{item}`, `{version, files?, list?}` or
+/// `{addsTo: {version, ref}, files?, list?}`, as a message event gives them.
+fn text_library(said: &Value) -> Result<pb::Text, JsError> {
+    let mut text = pb::Text::default();
+    if let Some(kind) = said["item"].as_str() {
+        let kind = match kind {
+            "releases" => pb::LibraryKind::Releases,
+            "document" => pb::LibraryKind::Document,
+            _ => return Err(JsError::new("an item is releases or a document")),
+        };
+        text.library_item = Some(pb::LibraryItem { kind: kind.into() });
+        return Ok(text);
+    }
+    let files = || -> Result<pb::LibraryFiles, JsError> {
+        Ok(pb::LibraryFiles {
+            files: library_files_of(&said["files"])?,
+            list: attachments_of(&match &said["list"] {
+                Value::Null => Value::Null,
+                list => json!([list]),
+            })?
+            .pop(),
+        })
+    };
+    if let v @ Value::Object(_) = &said["version"] {
+        let state = edit_library(&json!({ "state": v })).unwrap_or_default();
+        text.library_version = Some(pb::LibraryVersion {
+            pre_release: state.pre_release,
+            number: u32::try_from(v["number"].as_u64().unwrap_or(0)).unwrap_or(0),
+            made_from: unb64(v["madeFrom"].as_str().unwrap_or_default())?,
+            files: Some(files()?),
+            withdrawn: state.withdrawn,
+            reason: state.reason,
+        });
+    } else if let a @ Value::Object(_) = &said["addsTo"] {
+        text.library_addition = Some(pb::LibraryAddition {
+            version: a["version"].as_u64().unwrap_or(0),
+            version_ref: unb64(a["ref"].as_str().unwrap_or_default())?,
+            files: Some(files()?),
+        });
+    }
+    Ok(text)
+}
+
+/// What an edit says of a version, from `{state: {preRelease, withdrawn}}`,
+/// where `withdrawn` is the reason or null.
+fn edit_library(said: &Value) -> Option<pb::LibraryEdit> {
+    let state = said["state"].as_object()?;
+    let reason = state.get("withdrawn").and_then(Value::as_str);
+    Some(pb::LibraryEdit {
+        pre_release: state.get("preRelease") == Some(&json!(true)),
+        withdrawn: reason.is_some(),
+        reason: reason.unwrap_or_default().to_owned(),
+    })
+}
+
+/// A library's files from JSON: attachments, each with `sha256` in
+/// hexadecimal.
+fn library_files_of(list: &Value) -> Result<Vec<pb::LibraryFile>, JsError> {
+    let attachments = attachments_of(list)?;
+    let files = list_of(list, "files")?.iter().zip(attachments);
+    files
+        .map(|(f, a)| {
+            Ok(pb::LibraryFile {
+                file: Some(a),
+                sha256: unhex(f["sha256"].as_str().unwrap_or_default())
+                    .ok_or_else(|| JsError::new("a file's hash is hexadecimal"))?,
+            })
+        })
+        .collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    let pairs = text.as_bytes().chunks(2);
+    pairs
+        .map(|p| match p {
+            &[high, low] => Some(digit(high)? << 4 | digit(low)?),
+            _ => None,
+        })
+        .collect()
+}
+
+fn library_file_json(f: &pb::LibraryFile) -> Value {
+    let mut file = attachment_json(&f.file.clone().unwrap_or_default());
+    file["sha256"] = json!(hex_of(&f.sha256));
+    file
+}
+
+fn library_files_json(said: &mut Value, files: &library::Files) {
+    said["files"] = files.files.iter().map(library_file_json).collect();
+    if let Some(list) = &files.list {
+        said["list"] = attachment_json(list);
+    }
+    if files.unopened {
+        said["unopened"] = json!(true);
+    }
+}
+
+/// What a message says of a library; null for nothing.
+fn library_json(said: Option<&library::Library>) -> Value {
+    let state = |s: &library::State| json!({"preRelease": s.pre_release, "withdrawn": s.withdrawn});
+    match said {
+        None => Value::Null,
+        Some(library::Library::Item(kind)) => json!({
+            "item": match kind {
+                pb::LibraryKind::Document => "document",
+                _ => "releases",
+            },
+        }),
+        Some(library::Library::Version {
+            number,
+            made_from,
+            state: s,
+            files,
+        }) => {
+            let mut version = state(s);
+            version["number"] = json!(number);
+            version["madeFrom"] = json!(made_from.map(|r| b64(&r)));
+            let mut said = json!({ "version": version });
+            library_files_json(&mut said, files);
+            said
+        }
+        Some(library::Library::Addition {
+            version,
+            version_ref,
+            files,
+        }) => {
+            let mut said = json!({"addsTo": {"version": version, "ref": b64(version_ref)}});
+            library_files_json(&mut said, files);
+            said
+        }
+        Some(library::Library::Edit(s)) => json!({ "state": state(s) }),
+    }
+}
+
+/// The list of a release's files (a JSON array, each an attachment with its
+/// `sha256`), as it goes in the message or, where it is longer than one takes,
+/// in a file of the set.
+#[wasm_bindgen]
+pub fn library_list(files: &str) -> Result<Vec<u8>, JsError> {
+    let files: Value = serde_json::from_str(files).map_err(|_| JsError::new("not JSON"))?;
+    Ok(library::write_list(library_files_of(&files)?))
+}
+
+/// The files a list that was opened names, as `library_list` takes them;
+/// fails where it is no list.
+#[wasm_bindgen]
+pub fn read_library_list(bytes: &[u8]) -> Result<String, JsError> {
+    let files = library::read_list(bytes).ok_or_else(|| JsError::new("not a list of files"))?;
+    Ok(Value::from_iter(files.iter().map(library_file_json)).to_string())
+}
+
 fn one_emoji(e: &Value) -> Result<pb::CustomEmoji, JsError> {
     Ok(pb::CustomEmoji {
         name: e["name"].as_str().unwrap_or_default().to_owned(),
@@ -3564,6 +3720,8 @@ fn unsent_json(u: &Unsent) -> Value {
     json!({
         "ref": b64(&u.reference),
         "sendId": b64(&u.send_id),
+        "set": u.set.as_ref().map(|s| b64(s)),
+        "library": library_json(library::of_text(t).as_ref()),
         "channel": u.channel,
         "queuedAt": u.queued_at,
         "disappearsAfter": u.disappears_after,
@@ -3586,6 +3744,7 @@ fn edit_json(u: &UnsentEdit) -> Value {
     let e = &u.edit;
     json!({
         "channel": u.channel,
+        "library": library_json(e.library.as_ref().map(library::of_edit).as_ref()),
         "target": e.target,
         "targetRef": b64(&e.target_ref),
         "title": e.title,
@@ -3827,6 +3986,7 @@ fn event_json(event: &Event) -> Value {
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
             "tags": m.tags,
+            "library": library_json(m.library.as_ref()),
             // Set on one sent again after the server failed: when it was
             // first sent.
             "firstSentAt": (m.first_sent_at != 0).then_some(m.first_sent_at),

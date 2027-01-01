@@ -167,10 +167,7 @@ impl Engine {
             }
             return self.send_next(slot);
         }
-        let library = self.replay.community.as_ref().is_some_and(|c| {
-            let channel = c.channels.get(&channel);
-            channel.is_some_and(|ch| ch.library)
-        });
+        let library = self.is_library(channel);
         // Said of each try by what it says, so a text queued again is marked
         // as it was. A headline takes more tokens.
         let headline = match self.outbox.front(channel) {
@@ -274,6 +271,11 @@ impl Engine {
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
+        };
+        // One deleted since says nothing, and publishes nothing.
+        let set = match next {
+            Outgoing::Text(text) if !taken_back => text.set.clone(),
+            _ => Vec::new(),
         };
         let (content, send_id, webhook_post) = match next {
             Outgoing::Text(text) => {
@@ -447,7 +449,7 @@ impl Engine {
                 deletes,
                 disappears_after,
                 headline,
-                set: Vec::new(),
+                set,
             }),
         );
         Ok(())

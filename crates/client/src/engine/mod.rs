@@ -222,6 +222,15 @@ impl Engine {
             .is_some_and(|ch| ch.forum)
     }
 
+    /// Whether `channel` is a library in the log as replayed so far.
+    pub fn is_library(&self, channel: Id) -> bool {
+        self.replay
+            .community
+            .as_ref()
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|ch| ch.library)
+    }
+
     // -- Channel groups -------------------------------------------------------
 
     /// Whether text channels share groups by readers here.

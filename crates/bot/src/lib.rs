@@ -1436,6 +1436,7 @@ mod tests {
             server_knows: true,
             by_moderator: false,
             tags: None,
+            library: None,
         }
     }
 

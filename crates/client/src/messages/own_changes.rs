@@ -25,12 +25,14 @@ pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
             t.tags.clone(),
             t.body.clone(),
             t.emoji.clone(),
+            t.library_version.as_ref().map(state_of),
         )),
         Some(pb::content::Kind::Edit(e)) => Some((
             e.title.clone(),
             e.tags.as_ref().map(|t| t.ids.clone()).unwrap_or_default(),
             e.body.clone(),
             e.emoji.clone(),
+            e.library.clone(),
         )),
         _ => None,
     };
@@ -39,6 +41,15 @@ pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
             (a.remove, &a.emoji) == (b.remove, &b.emoji)
         }
         _ => words(one).is_some_and(|said| words(other) == Some(said)),
+    }
+}
+
+/// What a version says of itself, as an edit says it.
+fn state_of(version: &pb::LibraryVersion) -> pb::LibraryEdit {
+    pb::LibraryEdit {
+        pre_release: version.pre_release,
+        withdrawn: version.withdrawn,
+        reason: version.reason.clone(),
     }
 }
 
@@ -85,6 +96,7 @@ fn words_of(content: &pb::Content) -> Option<pb::Edit> {
         body: text.body.clone(),
         emoji: text.emoji.clone(),
         previews: text.previews.clone(),
+        library: text.library_version.as_ref().map(state_of),
         ..Default::default()
     })
 }
@@ -145,6 +157,12 @@ impl Queued {
             // Likewise tags: one that names none of them takes them off.
             if let Some(tags) = &edit.tags {
                 text.tags.clone_from(&tags.ids);
+            }
+            // What it says of a version, on a version alone.
+            if let (Some(said), Some(version)) = (&edit.library, &mut text.library_version) {
+                version.pre_release = said.pre_release;
+                version.withdrawn = said.withdrawn;
+                version.reason.clone_from(&said.reason);
             }
         }
     }
@@ -326,6 +344,33 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(words_of(&post.content).unwrap().title, "Second");
+    }
+
+    /// A version keeps its notes, its mark and its withdrawal.
+    #[test]
+    fn a_versions_words_keep_what_an_edit_said_of_it() {
+        let mut version = Queued::text("notes");
+        if let Some(pb::content::Kind::Text(t)) = &mut version.content.kind {
+            t.library_version = Some(pb::LibraryVersion::default());
+        }
+        let withdrawn = pb::Edit {
+            library: Some(pb::LibraryEdit {
+                pre_release: true,
+                withdrawn: true,
+                reason: "crashes".into(),
+            }),
+            ..Default::default()
+        };
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(withdrawn.clone())),
+        };
+        assert!(!says_the_same(&edit, &version.content));
+        version.says(&withdrawn);
+        assert!(says_the_same(&edit, &version.content));
+        let words = words_of(&version.content).unwrap();
+        assert_eq!(words.library, withdrawn.library);
+        // Notes that were cleared stay so.
+        assert_eq!(words.body, "");
     }
 
     /// Tags go as the title does; only an edit that names them changes them.

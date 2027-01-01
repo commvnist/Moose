@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use moose_client::{mentions, rich};
+use moose_client::{library, mentions, rich};
 use moose_log::gossip::Heard;
 use moose_crypto::keys::Purpose;
 use moose_identity::member::read_profile;
@@ -96,6 +96,8 @@ pub fn message(data: &[u8]) {
                 PLAIN => envelope(place, &key, bytes),
                 _ => bytes.to_vec(),
             };
+            // A release's list of files, as it is fetched.
+            let _ = library::read_list(&bytes);
             let opened = small.seconds.open_live(&bytes, 1);
             if let Ok(live) = &opened {
                 assert_eq!((live.channel, live.epoch), place);

@@ -56,6 +56,7 @@ impl Outbox {
                 text.secrets.clone()
             },
             files_missing: false,
+            set: (!text.set.is_empty()).then(|| text.set.clone()),
         })
     }
 

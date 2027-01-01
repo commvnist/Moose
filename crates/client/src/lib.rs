@@ -38,7 +38,7 @@ mod session;
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use messages::timer::{Lasting, ServerClock};
-pub use messages::{mentions, rich};
+pub use messages::{library, mentions, rich};
 use messages::{moderation, timer};
 pub use moose_core::status::Status;
 pub use outbox::renewing::RENEWED;
@@ -841,6 +841,8 @@ pub struct Message {
     pub title: String,
     /// As [`rich::Shown::tags`], of a forum post or an edit of one.
     pub tags: Option<Vec<u32>>,
+    /// What it says of a library, in a library channel alone.
+    pub library: Option<library::Library>,
     /// The SHA-256 of its envelope, which replies and pin lists name it by.
     pub hash: [u8; 32],
     /// From history: the server's count of replies in the thread it roots,
@@ -898,6 +900,8 @@ pub struct Unsent {
     /// no longer. Else they are still there, for [`Engine::send_again`] or
     /// until [`Engine::remove_upload`].
     pub files_missing: bool,
+    /// The release set it publishes, to be named again by [`Sending::set`].
+    pub set: Option<Vec<u8>>,
 }
 
 /// A message to send ([`Engine::send`]).
@@ -914,6 +918,9 @@ pub struct Sending {
     /// for a text sent again, what its first try said. `None`: a text stays
     /// as the community's timer says now, anything else for good.
     pub lasting: Option<Lasting>,
+    /// The release set it publishes ([`Engine::open_set`]): a version of a
+    /// library, or files added to one.
+    pub set: Option<Vec<u8>>,
 }
 
 impl Sending {
@@ -924,6 +931,7 @@ impl Sending {
             send_id: None,
             again: false,
             lasting: None,
+            set: None,
         }
     }
 }
@@ -1013,6 +1021,7 @@ impl Message {
             thread: None,
             title: shown.title,
             tags: shown.tags,
+            library: shown.library,
             first_sent_at: 0,
             hash: at.hash,
             replies: 0,
@@ -1354,6 +1363,8 @@ struct PageRead {
 }
 
 /// Something to seal and send in a channel.
+// Nearly all that waits is a person's text, so a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
     Text(Queued),
@@ -1412,6 +1423,8 @@ struct Queued {
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
+    /// The release set it publishes; empty for none.
+    set: Vec<u8>,
 }
 
 impl Queued {
@@ -1437,6 +1450,7 @@ impl Queued {
             quiet: false,
             lasting: Lasting::default(),
             secrets: Vec::new(),
+            set: Vec::new(),
         }
     }
 
@@ -1476,6 +1490,7 @@ impl Queued {
             quiet: false,
             lasting: Lasting::default(),
             secrets: Vec::new(),
+            set: Vec::new(),
         }
     }
 
@@ -1580,6 +1595,7 @@ impl Queued {
             edit: self.edit.as_deref().cloned(),
             edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
+            set: self.set.clone(),
         }
     }
 
@@ -1614,6 +1630,7 @@ impl Queued {
                 since: q.target_time,
             },
             secrets: q.attach_secrets,
+            set: q.set,
         }
     }
 }

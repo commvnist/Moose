@@ -641,9 +641,21 @@ impl Engine {
                 message.first_sent_at = t.first_sent_at;
             }
         }
-        // Only a forum's posts and the edits of them have titles.
-        if !self.is_forum(m.channel) || message.thread.is_some() {
-            message.title.clear();
+        // Only a library's messages say anything of one, each in its place.
+        let library = self.is_library(m.channel);
+        let threaded = message.thread.is_some();
+        message.library = message
+            .library
+            .take()
+            .filter(|said| library && said.stands(threaded));
+        // Only a forum's posts and the edits of them have titles and tags; in
+        // a library, items, versions and edits have titles.
+        if !self.is_forum(m.channel) || threaded {
+            let named =
+                message.library.is_some() || matches!(message.kind, rich::Kind::Edit { .. });
+            if !(library && named) {
+                message.title.clear();
+            }
             message.tags = None;
         }
         // Only a forum's posts have a state.

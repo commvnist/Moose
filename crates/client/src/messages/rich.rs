@@ -9,6 +9,8 @@
 
 use moose_proto::v1 as pb;
 
+use super::library::{self, Library};
+
 /// Custom emoji one message carries at most.
 pub const MAX_EMOJI: usize = 10;
 /// The largest image of a custom emoji, in bytes.
@@ -86,6 +88,9 @@ pub struct Shown {
     /// The call a text stands for; `None` on an ordinary text and for a
     /// value this app doesn't know, which shows as its words.
     pub call: pb::CallNote,
+    /// What it says of a library: an item, a version, files added, or an
+    /// edit of a version.
+    pub library: Option<Library>,
 }
 
 /// The message `content` shows, if it is a person's message. Malformed
@@ -116,6 +121,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
                 Vec::new()
             },
             call: pb::CallNote::try_from(t.call).unwrap_or_default(),
+            library: library::of_text(t),
         }),
         pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
             kind: Kind::Deletion { target: e.target },
@@ -129,6 +135,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: None,
         }),
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },
@@ -142,6 +149,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: kept_previews(&e.previews, &e.body),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: e.library.as_ref().map(library::of_edit),
         }),
         pb::content::Kind::Reaction(r) => reaction_problem(r).is_none().then(|| Shown {
             kind: Kind::Reaction {
@@ -159,6 +167,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: None,
         }),
         pb::content::Kind::PostState(s) => Some(Shown {
             kind: Kind::PostState {
@@ -176,6 +185,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: None,
         }),
         _ => None,
     }
@@ -232,12 +242,14 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
                 return Err("That reply names no message.");
             }
             check_tags(&t.tags)?;
+            library::check(t)?;
             check_emoji(&t.emoji)?;
             check_previews(&t.previews, &t.body)
         }
         Some(pb::content::Kind::Edit(e)) => {
             // A post of files alone has no text, and may still be retitled.
-            if e.body.trim().is_empty() && e.title.is_empty() {
+            // So may a version with no notes, of which it says something.
+            if e.body.trim().is_empty() && e.title.is_empty() && e.library.is_none() {
                 return Err("An edited message needs some text.");
             }
             if e.title.chars().count() > crate::MAX_TITLE {
@@ -247,6 +259,7 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
                 return Err("That edit names no message.");
             }
             check_tags(e.tags.as_ref().map_or(&[], |t| &t.ids))?;
+            library::check_reason(e.library.as_ref().map_or("", |l| &l.reason))?;
             check_emoji(&e.emoji)?;
             check_previews(&e.previews, &e.body)
         }

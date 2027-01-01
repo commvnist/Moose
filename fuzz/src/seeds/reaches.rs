@@ -145,6 +145,58 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("mls_in", "raw", &[]),
     (
         "message_open",
+        "item",
+        &[
+            "Text",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
+        "version",
+        &[
+            "Text",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
+        "addition",
+        &[
+            "Text",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
+        "withdrawal",
+        &[
+            "Edit",
+            "checked",
+            "opened",
+            "opened live",
+            "opened older",
+            "shown",
+            "verified",
+        ],
+    ),
+    (
+        "message_open",
         "text",
         &[
             "Text",

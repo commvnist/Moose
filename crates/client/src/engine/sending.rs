@@ -1,6 +1,6 @@
 //! What the person writes: queued, sent, deleted and given back.
 
-use crate::messages::post_state;
+use crate::messages::{library, post_state};
 use crate::outbox::Outbox;
 use crate::outbox::queues::{Dropped, Recalled, Silenced};
 use crate::*;
@@ -198,12 +198,13 @@ impl Engine {
         }
         queued.tried = sending.again;
         queued.signed = sending.again;
+        queued.set = sending.set.unwrap_or_default();
         queued.lasting = match (&queued.content.kind, sending.lasting) {
             (_, Some(lasting)) => Lasting {
                 after: timer::counted(lasting.after),
                 ..lasting
             },
-            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(),
+            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(channel),
             _ => Lasting::default(),
         };
         let thread = queued.thread;
@@ -269,8 +270,12 @@ impl Engine {
         self.queue_text(channel, queued);
     }
 
-    /// How long a text written here now stays.
-    fn text_lasting(&self) -> Lasting {
+    /// How long a text written here now stays: in a library, which keeps
+    /// what is published, for good.
+    fn text_lasting(&self, channel: Id) -> Lasting {
+        if self.is_library(channel) {
+            return Lasting::default();
+        }
         Lasting::text(
             self.replay
                 .community
@@ -286,7 +291,13 @@ impl Engine {
         content: &pb::Content,
         threaded: bool,
     ) -> Option<String> {
-        if let Some(pb::content::Kind::Text(t)) = &content.kind {
+        if self.is_library(channel) {
+            if !library_takes(content, threaded) {
+                return Some("A library takes items, their versions and added files.".into());
+            }
+        } else if of_a_library(content) {
+            return Some("Only libraries take releases and documents.".into());
+        } else if let Some(pb::content::Kind::Text(t)) = &content.kind {
             let forum_post = !threaded && self.is_forum(channel);
             if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
                 return Some(format!(
@@ -337,7 +348,7 @@ impl Engine {
         self.set_time(now_ms);
         let mut queued = Queued::new(content);
         queued.quiet = true;
-        queued.lasting = self.text_lasting();
+        queued.lasting = self.text_lasting(channel);
         let reference = self.reference_of(&queued);
         match rich::check(&queued.content) {
             Ok(()) => self.queue_text(channel, queued),
@@ -694,5 +705,31 @@ impl Engine {
     pub(crate) fn stop_sending(&mut self) {
         let me = self.identity();
         self.outbox.stop_sending(me, &mut self.out);
+    }
+}
+
+/// Whether `content` says something of a library.
+fn of_a_library(content: &pb::Content) -> bool {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => {
+            t.library_item.is_some() || t.library_version.is_some() || t.library_addition.is_some()
+        }
+        Some(pb::content::Kind::Edit(e)) => e.library.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a library takes `content` where it goes: at its top level an item
+/// with a title, in a thread a version or added files, and edits of each.
+fn library_takes(content: &pb::Content, threaded: bool) -> bool {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => {
+            let titled = t.title.chars().count() <= MAX_TITLE;
+            let place = library::of_text(t).is_some_and(|l| l.stands(threaded));
+            let named = threaded || !t.title.is_empty();
+            place && titled && named && t.tags.is_empty() && t.attachments.is_empty()
+        }
+        Some(pb::content::Kind::Edit(_)) => true,
+        _ => false,
     }
 }
