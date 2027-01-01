@@ -10,6 +10,9 @@ doesn't exist.
 
 ### Fixed
 
+- **A message written while its sender was cut off can now be read by those who
+  were away,** also after everybody else has restarted the app. In a channel
+  where newcomers can't read the past, it could stay unreadable to them for good.
 - **An Android link can no longer open a stranger's page inside the app.** One
   with a server's address written in an unusual way could do that. The app now
   never shows a page that comes from the network.
