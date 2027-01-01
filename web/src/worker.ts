@@ -252,6 +252,9 @@ import {
   spaceConn,
   spaceOf,
   store,
+  lost,
+  LOST,
+  lostIn,
 } from "./worker/state";
 import {
   type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
@@ -5943,19 +5946,6 @@ const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Req
 });
 
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
-
-/// The changes that weren't made as the connection dropped, by the key each
-/// is kept under with the drafts, sealed as they are, until it was read. The
-/// key ends in the text, so that tabs told of one change keep it once.
-const lost = new Map<string, { text: string; at: number }>();
-const LOST = "\u0000lost ";
-
-/// Those of the community or conversation `place`, the oldest first.
-const lostIn = (place: string) =>
-  [...lost]
-    .filter(([key]) => key.startsWith(place + LOST))
-    .sort(([, a], [, b]) => a.at - b.at)
-    .map(([, { text }]) => text);
 
 /// Kept in the write that takes what the engine now holds of it: nothing.
 function keepLost(place: string, text: string) {

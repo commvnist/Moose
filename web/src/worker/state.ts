@@ -202,3 +202,16 @@ export function sessionOf(where: string): {
   const conn = (c.community && connOf(c.community)) ?? c;
   return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => hub.flush(c) };
 }
+
+/// The changes that weren't made as the connection dropped, by the key each
+/// is kept under with the drafts, sealed as they are, until it was read. The
+/// key ends in the text, so that tabs told of one change keep it once.
+export const lost = new Map<string, { text: string; at: number }>();
+export const LOST = "\u0000lost ";
+
+/// Those of the community or conversation `place`, the oldest first.
+export const lostIn = (place: string) =>
+  [...lost]
+    .filter(([key]) => key.startsWith(place + LOST))
+    .sort(([, a], [, b]) => a.at - b.at)
+    .map(([, { text }]) => text);
