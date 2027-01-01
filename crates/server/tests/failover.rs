@@ -7088,3 +7088,53 @@ async fn a_later_takeover_does_not_move_the_old_hub_while_the_one_it_follows_sta
     assert_eq!(superseded_by(a, t.chat.space).await, None);
     assert_eq!(superseded_by(b, t.at_b).await, None);
 }
+
+/// The old hub's side wins, and whoever answers so names a server the log
+/// never did: the failover's server follows the hub the side's entries name.
+#[tokio::test]
+async fn a_server_giving_way_follows_the_hub_the_winning_entries_name() {
+    let (mut all, cut) = three().await;
+    let Split {
+        mut chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    cut.send_replace(true);
+    // Alice kicks Bob, whose failover at his home hasn't seen that: void.
+    let kicked = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, kick(&chat.bob))
+        .await;
+    chat.at_a_alice.submit(kicked).await.unwrap();
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(&all[1], at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+
+    let to_a = Recorder::start().await;
+    let b = all.remove(1);
+    let b = b.restart_with(|c| to_a.between(c, A)).await;
+    to_a.change(|path, body| {
+        if path != "/v1/peer/failover" {
+            return body;
+        }
+        let mut answer = pb::PeerFailoverAnswer::decode(&body[..]).unwrap();
+        answer.domain = "elsewhere.example".into();
+        answer.space = 77;
+        answer.encode_to_vec()
+    });
+    cut.send_replace(false);
+    tell_now(&b).await;
+    until("the failover's server to give way", || async {
+        superseded_by(&b, at_b).await.is_some()
+    })
+    .await;
+    let side: Vec<u8> = sqlx::query_scalar("SELECT superseded FROM spaces WHERE id = $1")
+        .bind(at_b as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    let side = pb::Superseded::decode(side.as_slice()).unwrap();
+    assert_eq!((side.domain.as_str(), side.space), (A, chat.space));
+}

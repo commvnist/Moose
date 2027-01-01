@@ -264,7 +264,8 @@ message PeerFailover {
 
 // The receiver's answer. `lost`: the receiver's side won, hosted at
 // `domain` as `space`; `entries` are its entries after the split (the
-// sender checks them by the same rule, then gives way). Not `lost`, from
+// sender checks them by the same rule, then gives way, to the hub they name,
+// not to `domain` unchecked). Not `lost`, from
 // an old hub that gave way: `entries` are its own entries after the split
 // (the losing side), which the sender holds its members to until carried
 // (Ready.lost_branch). `refused`, from the old hub the failover left: it

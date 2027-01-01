@@ -44,6 +44,8 @@ doesn't exist.
 - **After a restore, an invite that was used up is named among what is
   missing,** once everybody who came by one since is back. Where the server
   still had it open, it let somebody new in, and nothing said so.
+- **A server that takes over now gives way only to the server the
+  conversation's own record names,** not to whatever another server answers.
 
 ## [0.18.0] - 2026-12-28
 
