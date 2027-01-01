@@ -81,7 +81,12 @@ pub enum ReportedNote {
         /// Its files are listed in a file of their own, which the report
         /// doesn't open.
         listed: bool,
+        /// Set in a version sent again that was withdrawn by then.
+        state: State,
     },
+    /// An edit of one of them, which says its words now and names no files:
+    /// what it says of a version, or `None` for an item.
+    Edit(Option<State>),
 }
 
 /// A file as a report names it.
@@ -97,8 +102,14 @@ pub struct ReportedFile {
 pub(crate) fn reported(t: &pb::Text) -> Option<ReportedNote> {
     match of_text(t).filter(|said| said.stands(t.thread != 0))? {
         Library::Item(kind) => Some(ReportedNote::Item(kind)),
-        Library::Version { number, files, .. } => Some(ReportedNote::Version {
+        Library::Version {
+            number,
+            files,
+            state,
+            ..
+        } => Some(ReportedNote::Version {
             item: t.thread,
+            state,
             number,
             listed: files.list.is_some() || files.unopened,
             files: files
@@ -116,6 +127,18 @@ pub(crate) fn reported(t: &pb::Text) -> Option<ReportedNote> {
         }),
         _ => None,
     }
+}
+
+/// What a report shows of the edit `e`; `None` for a deletion, or one that
+/// names no message.
+pub(crate) fn reported_edit(e: &pb::Edit) -> Option<ReportedNote> {
+    if e.deleted || e.target == 0 || e.target_ref.len() != 16 {
+        return None;
+    }
+    let of_version = e.library.as_ref();
+    Some(ReportedNote::Edit(
+        of_version.map(|l| state(l.pre_release, l.withdrawn, &l.reason)),
+    ))
 }
 
 impl Library {
@@ -385,6 +408,7 @@ mod tests {
                 number: 2,
                 files: vec![said("a"), said("b")],
                 listed: false,
+                state: State::default(),
             })
         );
         // No more than an app shows of any version.
@@ -424,6 +448,44 @@ mod tests {
         t.thread = 7;
         assert_eq!(reported(&t), None);
         assert_eq!(reported(&pb::Text::default()), None);
+    }
+
+    #[test]
+    fn a_report_of_an_edit_says_whether_it_is_of_an_item_or_a_version() {
+        let mut e = pb::Edit {
+            target: 7,
+            target_ref: vec![1; 16],
+            title: "Kit".into(),
+            ..Default::default()
+        };
+        assert_eq!(reported_edit(&e), Some(ReportedNote::Edit(None)));
+        e.library = Some(pb::LibraryEdit {
+            pre_release: true,
+            withdrawn: true,
+            reason: "r".repeat(MAX_REASON + 1),
+        });
+        let state = State {
+            pre_release: true,
+            withdrawn: Some("r".repeat(MAX_REASON)),
+        };
+        assert_eq!(reported_edit(&e), Some(ReportedNote::Edit(Some(state))));
+        // One that names no message, and a deletion, are shown as any edit.
+        for bad in [
+            pb::Edit {
+                target: 0,
+                ..e.clone()
+            },
+            pb::Edit {
+                target_ref: vec![1; 15],
+                ..e.clone()
+            },
+            pb::Edit {
+                deleted: true,
+                ..e.clone()
+            },
+        ] {
+            assert_eq!(reported_edit(&bad), None);
+        }
     }
 
     #[test]

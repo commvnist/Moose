@@ -9,11 +9,13 @@ import { act, can, memberWith, type Community } from "./community";
 import { P } from "./shared/permissions";
 import { nameOf } from "./unnamed";
 import { ReportedLibrary, reportedName } from "./library/Reported";
+import { mayDeleteReported } from "./shared/library";
+import { visible } from "./shared/clean";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, orSay, Told, wordsOf } from "./ui/Notice";
+import { Notice, orSay, say, Told, wordsOf } from "./ui/Notice";
 import type { ChatMessage, Member, Report, ReportReason, Screen } from "./shared/protocol";
 
 const REASONS: [ReportReason, string][] = [
@@ -31,6 +33,8 @@ export function ReportDialog({ message, name, what, onClose }: { message: ChatMe
   const [problem, setProblem] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const noun = what ? (what === "item" ? "item" : "version") : "message";
+  // A version's reason for being withdrawn is among its words.
+  const withdrawn = (message.library?.state ?? message.library?.version)?.withdrawn;
   async function send() {
     setSending(true);
     setProblem(null);
@@ -60,6 +64,7 @@ export function ReportDialog({ message, name, what, onClose }: { message: ChatMe
               {message.title}
             </p>
           )}
+          {!!withdrawn && <p dir="auto">Withdrawn: {visible(withdrawn)}</p>}
           <p dir="auto">{message.text || (what ? "" : "(files only)")}</p>
         </blockquote>
         <p className="muted">
@@ -154,6 +159,7 @@ export function ReportsDialog({
                 sender={memberWith(community, r.sender)}
                 edited={editedBy(r, screen)}
                 onMember={onMember}
+                ofLibrary={community.channels.some((c) => c.id === r.channel && c.library)}
                 onOpen={community.channels.some((c) => c.id === r.channel && c.library && c.canView) ? onOpen : undefined}
               />
             ))}
@@ -172,7 +178,7 @@ export function ReportsDialog({
                   <li key={r.id}>
                     <p>
                       <strong dir="auto">{senderOf(r, community)}</strong>{" "}
-                      <span dir="auto">{r.library ? `${reportedName(r)}${"item" in r.library ? `: ${r.title}` : ""}` : r.text || r.title || "(files only)"}</span>
+                      <span dir="auto">{r.library ? `${reportedName(r)}${reportedName(r) === "item" ? `: ${r.title}` : ""}` : r.text || r.title || "(files only)"}</span>
                     </p>
                     <small className="muted">
                       {reasonOf(r)} in #{channelOf(r)} · closed by {by ? nameOf(by) : (r.closedByName ?? "a moderator")},{" "}
@@ -199,6 +205,7 @@ function ReportItem({
   sender,
   edited,
   onMember,
+  ofLibrary,
   onOpen,
 }: {
   screen: Screen;
@@ -211,7 +218,9 @@ function ReportItem({
   /// The message a reported edit changes: deleted with it.
   edited: ChatMessage | null | undefined;
   onMember: (id: string) => void;
-  /// Set where the report's channel is a library this member views.
+  /// The report's channel is a library.
+  ofLibrary: boolean;
+  /// Set where it is one this member views.
   onOpen?: (channel: number, root: number, message: number) => void;
 }) {
   const p = community.permissions;
@@ -224,15 +233,34 @@ function ReportItem({
   const timedOut = sender && sender.timeoutUntil * 1000 > Date.now();
   const close = () => orSay(client.request({ op: "closeReport", id: report.id }));
   const note = report.library;
+  const libraryEdit = !!report.edits && (ofLibrary || (!!note && "edit" in note));
   // An item with versions can't be deleted, and they aren't all known here:
   // its own page offers it once it has none.
-  const item = !!note && "item" in note;
+  const item = !!edited?.library?.item || (!!note && ("item" in note || ("edit" in note && !note.edit.version)));
+  const mayDelete = mayDeleteReported(note, libraryEdit, edited);
   const remove = async () => {
-    const version = note && !item ? reportedName(report) : null;
-    const asks = version ? { title: `Delete ${version}?`, about: "Its files go with it, for good. You can't undo this.", act: "Delete" } : deleting(who);
+    const asks = note ? { title: `Delete ${reportedName(report)}?`, about: "Its files go with it, for good. You can't undo this.", act: "Delete" } : deleting(who);
     if (!(await ask(asks))) return;
-    void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message, ref: refOf(report, screen) ?? undefined });
-    if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id, ref: edited.ref });
+    const drop = (id: number, ref: string | undefined) => act(client, { kind: "deleteMessage", channel: report.channel, id, ref });
+    const its = () => drop(report.message, refOf(report, screen) ?? undefined);
+    // A version first: its edit gone alone would bring the old words back.
+    if (libraryEdit) {
+      if (await drop(edited!.id, edited!.ref)) void its();
+      return;
+    }
+    void its();
+    if (edited) void drop(edited.id, edited.ref);
+  };
+  const openItem = async () => {
+    // An edit names its message, whose thread is the item's.
+    const message = note && "edit" in note ? report.edits!.id : report.message;
+    let root: number | null = message;
+    if (note && "version" in note) root = note.version.item;
+    else if (note && "edit" in note) {
+      root = edited?.thread?.id ?? (note.edit.version ? await client.request<number | null>({ op: "threadOf", channel: report.channel, id: message }) : message);
+    }
+    if (root === null) say("This device doesn't have that message. It may have been deleted.");
+    else onOpen!(report.channel, root, message);
   };
   return (
     <li className="report">
@@ -262,7 +290,7 @@ function ReportItem({
           )}
         </blockquote>
       )}
-      {edited !== undefined && (
+      {edited !== undefined && !libraryEdit && (
         <p className="muted">
           {edited
             ? "This is an edit: deleting it deletes the message it changed too."
@@ -271,10 +299,11 @@ function ReportItem({
       )}
       {report.comment && <p dir="auto">“{report.comment}”</p>}
       {item && <p className="muted">An item with versions can't be deleted. Open it to delete one that has none.</p>}
+      {libraryEdit && !item && !mayDelete && !!note && <p className="muted">The version it changed isn't on this device, or was deleted. Open the item to delete it there, or close this report.</p>}
       {timedOut && <p className="muted">Timed out until {time(sender.timeoutUntil)}.</p>}
       <div className="actions">
-        {note && onOpen && <button onClick={() => onOpen(report.channel, "version" in note ? note.version.item : report.message, report.message)}>Open item</button>}
-        {!report.problem && !item && <button onClick={() => void remove()}>{note ? "Delete version" : "Delete message"}</button>}
+        {note && onOpen && <button onClick={() => orSay(openItem())}>Open item</button>}
+        {!report.problem && mayDelete && <button onClick={() => void remove()}>{note ? "Delete version" : "Delete message"}</button>}
         {mayTimeout && !timedOut && <button onClick={() => setTiming(true)}>Time out…</button>}
         {mayRemove && <button onClick={() => setRemoving(sender)}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
         <button onClick={() => close()}>Close report</button>

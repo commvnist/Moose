@@ -52,7 +52,22 @@ export type ReportedNote =
   | { item: ItemKind }
   /// `item`: the root of its item's thread. `listed`: its files are named in
   /// a file of their own, which a report doesn't open.
-  | { version: { item: number; number: number; files: NotedFile[]; listed: boolean } };
+  | { version: VersionState & { item: number; number: number; files: NotedFile[]; listed: boolean } }
+  /// An edit, which says the words now and names no files: what it says of a
+  /// version, or null for an item.
+  | { edit: { version: VersionState | null } };
+
+/// Whether a report offers to delete what it is of. Never an item: its
+/// server takes all its versions with it. `libraryEdit`: the report is of an
+/// edit in a library, and `edited` the message it changed, where it is here;
+/// then only a version, which is deleted along with the edit.
+export function mayDeleteReported(note: ReportedNote | null, libraryEdit: boolean, edited: Pick<ChatMessage, "library" | "thread" | "deleted"> | null | undefined): boolean {
+  if (edited?.library?.item || (note && ("item" in note || ("edit" in note && !note.edit.version)))) return false;
+  if (!libraryEdit) return true;
+  // By the message itself too: a changed app could mark an item's edit as a
+  // version's.
+  return !!note && "edit" in note && !!edited?.library?.version && !!edited.thread && !edited.deleted;
+}
 
 export interface LibraryFile {
   name: string;
@@ -135,6 +150,10 @@ export function filesOf(sources: readonly Pick<ChatMessage, "id" | "library">[])
   }
   return out;
 }
+
+/// Whether any message here is a version in the item `root`'s thread, listed
+/// or not: one whose deletion is on its way, say.
+export const holdsVersion = (all: readonly Pick<ChatMessage, "thread" | "library" | "deleted">[], root: number) => all.some((m) => m.thread?.id === root && !!m.library?.version && !m.deleted);
 
 /// Whether `m` is in the thread of the message `root`.
 const isIn = (m: ChatMessage, root: ChatMessage) => m.thread?.id === numberOf(root) && m.thread.hash === root.hash;

@@ -382,12 +382,15 @@ impl Around<'_> {
                             _ => None,
                         };
                         // Only a library's messages are read as one.
+                        let of_library = c
+                            .and_then(|c| c.channels.get(&r.channel))
+                            .is_some_and(|ch| ch.library);
                         let library = match &checked.content.kind {
-                            Some(pb::content::Kind::Text(t))
-                                if c.and_then(|c| c.channels.get(&r.channel))
-                                    .is_some_and(|ch| ch.library) =>
-                            {
+                            Some(pb::content::Kind::Text(t)) if of_library => {
                                 super::library::reported(t)
+                            }
+                            Some(pb::content::Kind::Edit(e)) if of_library => {
+                                super::library::reported_edit(e)
                             }
                             _ => None,
                         };

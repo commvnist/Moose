@@ -4,7 +4,7 @@
 
 import { Markdown } from "../MessageParts";
 import { sizeText } from "../shared/bytes";
-import { fileName } from "../shared/clean";
+import { fileName, visible } from "../shared/clean";
 import type { Report } from "../shared/protocol";
 
 const NO_EMOJI = new Map<string, string>();
@@ -13,33 +13,58 @@ const SHOWN = 20;
 
 /// The words for what a report is of: "item", "version 1.0".
 export function reportedName(r: Report): string {
-  if (!r.library || !("version" in r.library)) return "item";
-  const { number } = r.library.version;
+  const said = r.library;
+  if (said && "edit" in said && said.edit.version) return r.title ? `version ${r.title}` : "version";
+  if (!said || !("version" in said)) return "item";
+  const { number } = said.version;
   return number > 0 ? `version ${number}` : `version ${r.title || "Unnamed"}`;
 }
 
+const CHANGED = "Changed since it was published: these are its words now.";
+
 export function ReportedLibrary({ report }: { report: Report }) {
   const said = report.library!;
-  const version = "version" in said ? said.version : null;
   const text = report.text && <Markdown text={report.text} emoji={NO_EMOJI} message={`report|${report.id}`} />;
-  if (!version) {
+  const titled = (words: string) => (
+    <p className="report-title" dir="auto">
+      {words}
+    </p>
+  );
+  if ("item" in said) {
     return (
       <>
-        <p className="report-title" dir="auto">
-          {report.title || "Unnamed"}
-        </p>
-        <p className="muted">{"item" in said && said.item === "document" ? "Document" : "Releases"}</p>
+        {titled(report.title || "Unnamed")}
+        <p className="muted">{said.item === "document" ? "Document" : "Releases"}</p>
         {text}
-        <p className="muted">As first made. Later changes show on the item's page.</p>
       </>
     );
   }
+  const state = "version" in said ? said.version : said.edit.version;
+  const standing = state && (
+    <>
+      {state.preRelease && <p className="muted">Pre-release</p>}
+      {state.withdrawn !== null && <p dir="auto">Withdrawn{visible(state.withdrawn) ? `: ${visible(state.withdrawn)}` : ""}</p>}
+    </>
+  );
+  if ("edit" in said) {
+    return (
+      <>
+        {report.title && titled(state ? `Release ${report.title}` : report.title)}
+        {standing}
+        {text}
+        <p className="muted">
+          {CHANGED}
+          {state && " Its files show on the item's page."}
+        </p>
+      </>
+    );
+  }
+  const { version } = said;
   const more = version.files.length - SHOWN;
   return (
     <>
-      <p className="report-title" dir="auto">
-        {version.number > 0 ? `Document, version ${version.number}` : `Release ${report.title || "Unnamed"}`}
-      </p>
+      {titled(version.number > 0 ? `Document, version ${version.number}` : `Release ${report.title || "Unnamed"}`)}
+      {standing}
       {text}
       <ul className="library-files" aria-label="Reported files">
         {version.files.slice(0, SHOWN).map((f) => (
@@ -56,7 +81,7 @@ export function ReportedLibrary({ report }: { report: Report }) {
       </ul>
       {more > 0 && <p className="muted">and {more.toLocaleString("en")} more</p>}
       {version.listed && <p className="muted">Its files are listed on the item's page.</p>}
-      <p className="muted">As first published. Later changes and added files show on the item's page.</p>
+      {version.number === 0 && <p className="muted">Files added later show on the item's page.</p>}
     </>
   );
 }

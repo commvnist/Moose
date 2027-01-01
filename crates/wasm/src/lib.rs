@@ -3696,7 +3696,10 @@ fn reported_library_json(said: Option<&library::ReportedNote>) -> Value {
             number,
             files,
             listed,
+            state,
         }) => json!({"version": {
+            "preRelease": state.pre_release,
+            "withdrawn": state.withdrawn,
             "item": item,
             "number": number,
             "files": files.iter().map(|f| json!({
@@ -3705,6 +3708,12 @@ fn reported_library_json(said: Option<&library::ReportedNote>) -> Value {
                 "sha256": hex_of(&f.sha256),
             })).collect::<Vec<_>>(),
             "listed": listed,
+        }}),
+        Some(library::ReportedNote::Edit(version)) => json!({"edit": {
+            "version": version.as_ref().map(|s| json!({
+                "preRelease": s.pre_release,
+                "withdrawn": s.withdrawn,
+            })),
         }}),
     }
 }
@@ -4584,6 +4593,7 @@ mod tests {
                 sha256: vec![0xab; 32],
             }],
             listed: false,
+            state: library::State::default(),
         };
         let key = SigningKey::generate().public();
         let report = moose_client::Report {
@@ -4609,6 +4619,8 @@ mod tests {
         assert_eq!(
             json["reports"][0]["library"],
             json!({"version": {
+                "preRelease": false,
+                "withdrawn": null,
                 "item": 7,
                 "number": 0,
                 "files": [{"name": "a.bin", "size": 5, "sha256": "ab".repeat(32)}],

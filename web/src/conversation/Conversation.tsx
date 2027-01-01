@@ -46,7 +46,7 @@ import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
 import { ItemView } from "../library/ItemView";
 import { Library } from "../library/Library";
-import { itemsOf } from "../shared/library";
+import { holdsVersion, itemsOf } from "../shared/library";
 import { pinnedPosts } from "../log/postList";
 import { setForumSort, useForumSort } from "../forumSort";
 import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
@@ -385,10 +385,10 @@ export function Conversation({
     return itemsOf(shownAll, root?.sender ?? me ?? "", publishes).filter((i) => !blocked.has(i.by));
   }, [isLibrary, shownAll, root?.sender, me, channel.publishers, blocked]);
   const item = root && isLibrary ? items.find((i) => i.root === numberOf(root)) : undefined;
-  /// Reports an item's or a version's message, as one in a chat is.
+  /// Reports an item or a version as it shows now, as a message in a chat is.
   const reportItem = (id: number, what: string) => {
-    const m = shownAll.find((s) => numberOf(s.message) === id)?.message;
-    if (m) reportMessage(m, label(members.get(m.sender)), what);
+    const s = shownAll.find((s) => numberOf(s.message) === id);
+    if (s) reportMessage(s.current, label(members.get(s.message.sender)), what);
   };
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -988,6 +988,7 @@ export function Conversation({
             moderates={canDelete}
             loading={!ready || !inSpan || inSpan.asking === "asking" || (!online && item.versions.length === 0)}
             more={lacks.older || lacks.more}
+            unseen={lacks.breaks.length > 0 || holdsVersion(all, item.root)}
             focus={focus?.id}
             first={!items.some((i) => i.versions.some((v) => v.by === me))}
             onMore={() => ask(lacks.older ? "earlier" : "later", { from: 0, to: 0 })}

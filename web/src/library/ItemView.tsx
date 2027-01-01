@@ -31,6 +31,7 @@ export function ItemView({
   moderates,
   loading,
   more,
+  unseen,
   focus,
   first,
   onMore,
@@ -47,6 +48,8 @@ export function ItemView({
   loading: boolean;
   /// Its thread has more than is listed.
   more: boolean;
+  /// Versions may be here or at the server that aren't listed.
+  unseen: boolean;
   /// A version to bring into view: a search's match.
   focus?: number;
   /// This member hasn't published in the library yet.
@@ -132,7 +135,7 @@ export function ItemView({
             Report…
           </button>
         )}
-        {ready && !loading && item.versions.length === 0 && (item.by === me || moderates) && (
+        {ready && !loading && !more && !unseen && item.versions.length === 0 && (item.by === me || moderates) && (
           <button type="button" onClick={onDelete} disabled={!online}>
             Delete item
           </button>

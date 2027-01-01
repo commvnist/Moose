@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { PEERS, PORT, originsOf } from "../playwright.config";
-import { itemsOf, type LibraryNote, type NotedFile } from "../src/shared/library";
+import { holdsVersion, itemsOf, mayDeleteReported, type LibraryNote, type NotedFile, type ReportedNote } from "../src/shared/library";
 import type { ChatMessage } from "../src/shared/protocol";
 import { fold } from "../src/shared/rich";
 import { watchConsole } from "./console";
@@ -143,6 +143,29 @@ test("a withdrawal undone makes the version the latest again", () => {
   const [back] = items([...list, edit(5, 3, { preRelease: false, withdrawn: null })]);
   expect(back.latest?.message).toBe(3);
   expect(back.latest?.withdrawn).toBe(null);
+});
+
+test("a report of an item's edit offers no delete", () => {
+  const state = { preRelease: false, withdrawn: null };
+  const ofItem: ReportedNote = { edit: { version: null } };
+  const ofVersion: ReportedNote = { edit: { version: state } };
+  expect(mayDeleteReported(ofItem, true, item())).toBe(false);
+  expect(mayDeleteReported(ofItem, true, null)).toBe(false);
+  // Marked as a version's by a changed app.
+  expect(mayDeleteReported(ofVersion, true, item())).toBe(false);
+  expect(mayDeleteReported(ofVersion, true, version(2, ["a"]))).toBe(true);
+  // The version isn't here, so its edit doesn't go alone.
+  expect(mayDeleteReported(ofVersion, true, null)).toBe(false);
+  expect(mayDeleteReported(ofVersion, true, version(2, ["a"], { deleted: true }))).toBe(false);
+  expect(mayDeleteReported(null, true, version(2, ["a"]))).toBe(false);
+  // A chat's edit is deleted as before.
+  expect(mayDeleteReported(null, false, null)).toBe(true);
+});
+
+test("a version not listed still counts against deleting its item", () => {
+  expect(holdsVersion([item(), version(2, ["a"], { deleting: true })], ROOT)).toBe(true);
+  expect(holdsVersion([item(), version(2, ["a"], { deleted: true })], ROOT)).toBe(false);
+  expect(holdsVersion([item()], ROOT)).toBe(false);
 });
 
 // -- The pages ------------------------------------------------------------------
@@ -666,14 +689,15 @@ test.describe.serial("a library's pages", () => {
     await enters(rob, invite, "Rob");
     await openItem(rob, "Plugins");
 
-    const report = async (button: Locator, title: string) => {
+    const report = async (button: Locator, title: string, quoted: string) => {
       await button.click({ timeout: 60_000 });
       const dialog = rob.getByRole("dialog", { name: title });
+      await expect(dialog.getByRole("blockquote")).toContainText(quoted);
       await dialog.getByLabel("Anything moderators should know (optional)").fill("it wipes the disk");
       await dialog.getByRole("button", { name: "Send report" }).click();
       await expect(dialog).toHaveCount(0, { timeout: 30_000 });
     };
-    await report(versionOf(rob, "5.0").getByRole("button", { name: "Report…" }), "Report version 5.0");
+    await report(versionOf(rob, "5.0").getByRole("button", { name: "Report…" }), "Report version 5.0", "does something odd");
 
     const reports = ada.getByRole("dialog", { name: "Reports" });
     const open = () => ada.getByRole("button", { name: "Reports (1)" }).click({ timeout: 60_000 });
@@ -691,15 +715,39 @@ test.describe.serial("a library's pages", () => {
     await expect(ada.getByRole("heading", { name: "Plugins", level: 1 })).toBeVisible({ timeout: 30_000 });
     await expect(versionOf(ada, "5.0")).toBeVisible({ timeout: 60_000 });
     await open();
+    await reports.getByRole("button", { name: "Close report" }).click();
+    await expect(reports.getByText("No open reports.")).toBeVisible({ timeout: 60_000 });
+    await reports.getByRole("button", { name: "Close", exact: true }).click();
+
+    // The notes are changed: a report shows them as they are now.
+    await versionOf(erin, "5.0").getByRole("button", { name: "Edit" }).click();
+    await erin.getByRole("dialog", { name: "Edit 5.0" }).getByLabel("What's new").fill("now much worse");
+    await erin.getByRole("dialog", { name: "Edit 5.0" }).getByRole("button", { name: "Save" }).click();
+    await expect(versionOf(rob, "5.0")).toContainText("now much worse", { timeout: 60_000 });
+    await report(versionOf(rob, "5.0").getByRole("button", { name: "Report…" }), "Report version 5.0", "now much worse");
+    await open();
+    await expect(reports).toContainText("now much worse", { timeout: 60_000 });
+    await expect(reports).toContainText("Changed since it was published");
+    await expect(reports.getByRole("list", { name: "Reported files" })).toHaveCount(0);
+    await reports.getByRole("button", { name: "Open item" }).click();
+    await expect(ada.getByRole("heading", { name: "Plugins", level: 1 })).toBeVisible({ timeout: 30_000 });
+    await expect(versionOf(ada, "5.0")).toContainText("now much worse", { timeout: 60_000 });
+    await open();
     await reports.getByRole("button", { name: "Delete version" }).click();
     await agree(ada);
     await expect(versionOf(erin, "5.0")).toHaveCount(0, { timeout: 60_000 });
     await reports.getByRole("button", { name: "Close", exact: true }).click();
     await gone();
 
-    await report(rob.locator(".library-tools").getByRole("button", { name: "Report…" }), "Report item");
+    // A renamed item is reported by its new name.
+    await erin.locator(".library-tools").getByRole("button", { name: "Edit" }).click();
+    await erin.getByRole("dialog", { name: "Edit item" }).getByLabel("Name", { exact: true }).fill("Rude name");
+    await erin.getByRole("dialog", { name: "Edit item" }).getByRole("button", { name: "Save" }).click();
+    await expect(rob.getByRole("heading", { name: "Rude name", level: 1 })).toBeVisible({ timeout: 60_000 });
+    await report(rob.locator(".library-tools").getByRole("button", { name: "Report…" }), "Report item", "Rude name");
     await open();
-    await expect(reports).toContainText("Plugins", { timeout: 60_000 });
+    await expect(reports).toContainText("Rude name", { timeout: 60_000 });
+    await expect(reports).toContainText("Changed since it was published");
     await expect(reports).toContainText("An item with versions can't be deleted.");
     await expect(reports.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
     await reports.getByRole("button", { name: "Open item" }).click();

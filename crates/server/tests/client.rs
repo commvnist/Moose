@@ -17463,6 +17463,7 @@ async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
             number: 0,
             files: named,
             listed: false,
+            state: Default::default(),
         })
     );
 
