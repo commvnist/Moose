@@ -204,6 +204,35 @@ fn a_split_is_placed_only_where_a_log_can_reach() {
 }
 
 #[test]
+fn entries_asked_for_twice_are_asked_for_once_until_the_connection_drops() {
+    let (mut e, built) = member();
+    let wanted = Request::GetEntries(pb::GetEntries {
+        after: built.state.head_sequence,
+        from_start: false,
+        limit: ENTRIES_PAGE,
+        reads_take_over: true,
+    });
+    let requests = |e: &mut Engine| {
+        e.pump();
+        let frames = asked(&e.take().0).into_iter();
+        frames.map(|(_, request)| request).collect::<Vec<_>>()
+    };
+
+    e.fetch_entries();
+    e.fetch_entries();
+    assert_eq!(requests(&mut e), std::slice::from_ref(&wanted));
+    e.fetch_entries();
+    assert_eq!(requests(&mut e), [], "its answer is awaited");
+
+    e.disconnected();
+    e.take();
+    e.set_signed_in(true);
+    assert_eq!(requests(&mut e), [], "nothing is asked again by itself");
+    e.fetch_entries();
+    assert_eq!(requests(&mut e), [wanted]);
+}
+
+#[test]
 fn entries_that_bring_the_log_no_further_are_not_asked_for_again() {
     let (mut e, built) = member();
     let head = pb::Head {
