@@ -19,7 +19,10 @@ use moose_e2ee::encryption::{
 };
 use moose_proto::v1 as pb;
 
-use crate::{ClientError, Engine, Outgoing, Readers, Signed};
+use crate::layout::Seen;
+use crate::out::Clock;
+use crate::session::Session;
+use crate::{ClientError, Engine, Keys, Outgoing, Readers, Signed};
 use apart::{Stays, TextKey, Unopened};
 use host::{GroupsHost, GroupsView};
 use missing_keys::{Answered, LateAnswers, MissingKeys};
@@ -35,6 +38,45 @@ pub(crate) mod place;
 mod replies;
 pub(crate) mod slot;
 pub(crate) mod told_keys;
+
+/// What groups may see of the engine. Made anew each time it is lent: nothing
+/// in it changes while a method of the groups runs, as that calls nobody.
+#[expect(dead_code, reason = "read as the methods are turned around")]
+pub(crate) struct Around<'a> {
+    pub(crate) keys: &'a Keys,
+    pub(crate) device: &'a Device,
+    pub(crate) session: &'a Session,
+    pub(crate) seen: Seen<'a>,
+    pub(crate) clock: Clock,
+    pub(crate) online: Online<'a>,
+    /// This device's log isn't the one the server keeps.
+    pub(crate) log_differs: bool,
+}
+
+/// What presence knows of who is online, as groups may see it.
+#[expect(dead_code, reason = "read as the methods are turned around")]
+pub(crate) struct Online<'a> {
+    pub(crate) who: &'a BTreeSet<PublicKey>,
+    /// This connection has heard who is online.
+    pub(crate) known: bool,
+    /// Whether this member appears offline; `None` while that isn't known
+    /// and still may be.
+    pub(crate) appears_offline: Option<bool>,
+    /// When that stops waiting for the app (ms).
+    pub(crate) undecided_until: Option<u64>,
+}
+
+impl Around<'_> {
+    /// Whether this device may send in a channel the slot carries, and so
+    /// move its group; a replica's it never moves, nor one whose followers
+    /// go by another log.
+    pub(crate) fn may_commit(&self, slot: Id) -> bool {
+        let may_send = |c| self.seen.may_send(c);
+        !self.session.is_reading()
+            && !self.log_differs
+            && self.seen.slot_channels(slot).into_iter().any(may_send)
+    }
+}
 
 /// One engine's groups: the openings judged, the keys told, the answers
 /// given to others' keyring requests, each channel's place in its group, and

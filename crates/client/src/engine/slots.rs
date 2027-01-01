@@ -85,13 +85,9 @@ impl Engine {
         self.seen().slot_newest(slot)
     }
 
-    /// Whether this device may send in a channel the slot carries, and so
-    /// move its group; a replica's it never moves, nor one whose followers
-    /// go by another log.
+    /// [`Around::may_commit`](crate::groups::Around::may_commit).
     pub(crate) fn may_commit(&self, slot: Id) -> bool {
-        let channels = self.slot_channels(slot);
-        let seen = self.seen();
-        !self.is_reading() && !self.log_differs() && channels.into_iter().any(|c| seen.may_send(c))
+        self.groups_around().may_commit(slot)
     }
 
     /// The `group` a request about the slot names: 0 (the channel's own)

@@ -8,6 +8,7 @@ mod changes;
 mod clock;
 mod commits;
 mod frames;
+mod groups;
 #[cfg(test)]
 mod groups_tests;
 mod history;
@@ -65,7 +66,7 @@ pub struct Engine {
     history: crate::history::History,
     /// The log held and what replaying it gave.
     pub(crate) replay: crate::history::Replay,
-    pub(crate) groups: groups::Groups,
+    pub(crate) groups: crate::groups::Groups,
     /// The clock, the requests, and what goes out.
     pub(crate) out: Out,
 }
