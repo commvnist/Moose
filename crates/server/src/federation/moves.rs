@@ -59,7 +59,7 @@ use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::App;
 use crate::community::Failure;
@@ -70,6 +70,7 @@ use crate::limits::{Episodes, Place, Places};
 use crate::media::{CopiedFile, Noted, lacked};
 use crate::network::Shared;
 use crate::peer::{self, PullError};
+use crate::replicas;
 use crate::shares::Taken;
 use crate::told::Stamp;
 
@@ -206,7 +207,77 @@ fn refused(code: ErrorCode, message: &str) -> Failure {
     ApiError::new(code, message).into()
 }
 
-/// The places for copies (`App::copies`) by who holds them.
+/// What copying from other servers shares, for conversations moving here and
+/// for replicas (`App::copies`).
+pub struct Copies {
+    /// Places for copying conversations moving here.
+    places: Arc<Semaphore>,
+    /// Who holds those places.
+    copying: CopyPlaces,
+    /// Places for what replicas here read from their hubs.
+    pulls: Pulls,
+    /// The hubs replicas here wait for.
+    waited: replicas::Waited,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(COPIES_AT_ONCE)),
+            copying: CopyPlaces::default(),
+            pulls: Pulls::default(),
+            waited: replicas::Waited::default(),
+        }
+    }
+}
+
+impl Copies {
+    /// Whether no place for copying a conversation is free.
+    pub(crate) fn all_places_taken(&self) -> bool {
+        self.places.available_permits() == 0
+    }
+
+    /// Notes whether `hub` answered a copy or a visit quickly.
+    pub(crate) fn prove(&self, hub: &Host, quickly: bool) {
+        self.pulls.prove(hub, quickly);
+    }
+
+    /// Whether `hub` answered its last copy or visit quickly.
+    pub(crate) fn proven(&self, hub: &Host) -> bool {
+        self.pulls.proven(hub)
+    }
+
+    /// Notes that `hub` may be back.
+    pub(crate) fn heard_of(&self, hub: &Host) {
+        self.waited.heard_of(hub);
+    }
+
+    /// The hubs replicas here wait for, which the follower sets.
+    pub(crate) fn awaited(&self) -> &replicas::Waited {
+        &self.waited
+    }
+
+    /// How many places for copying a conversation are free.
+    #[doc(hidden)]
+    pub fn free_places(&self) -> usize {
+        self.places.available_permits()
+    }
+
+    /// Takes `count` places for copying, if as many are free.
+    #[doc(hidden)]
+    pub fn try_hold_places(&self, count: u32) -> Option<OwnedSemaphorePermit> {
+        self.places.clone().try_acquire_many_owned(count).ok()
+    }
+
+    /// Takes a place for copying, once one is free.
+    #[doc(hidden)]
+    pub async fn hold_place(&self) -> OwnedSemaphorePermit {
+        let place = self.places.clone().acquire_owned().await;
+        place.expect("never closed")
+    }
+}
+
+/// The places for copies (`Copies::places`) by who holds them.
 pub struct CopyPlaces {
     /// By the identity that asked, or the network peer's server key.
     askers: Arc<Places<Vec<u8>>>,
@@ -445,7 +516,7 @@ impl Default for Pulls {
 
 /// What [`Visit::pull`] goes by.
 fn of(app: &App) -> (&Pulls, u64) {
-    (&app.pulls, app.config.slowest_link_bytes_per_second)
+    (&app.copies.pulls, app.config.slowest_link_bytes_per_second)
 }
 
 /// Which places a visit's answers take.
@@ -781,7 +852,7 @@ pub(crate) async fn start(
     let stranger = if known {
         None
     } else {
-        let Some(place) = app.copying.strangers.take(from.clone()) else {
+        let Some(place) = app.copies.copying.strangers.take(from.clone()) else {
             return Ok(waits);
         };
         Some(place)
@@ -878,7 +949,7 @@ async fn charge_to_member(
         return Ok(());
     }
     // Its log is read whole: one at a time for each who asks.
-    let Some(_one) = app.copying.askers.take(key.to_vec()) else {
+    let Some(_one) = app.copies.copying.askers.take(key.to_vec()) else {
         return Ok(());
     };
     let log = replay(app, u(id), i64::MAX).await?;
@@ -1102,17 +1173,17 @@ fn still_there(state: &Community, source: &Source) -> Result<(), Failure> {
 /// only while nobody else wants it.
 fn copy_place(app: &App, asker: &[u8], from: &Host, known: bool) -> Option<CopyPlace> {
     let now = Instant::now();
-    let copying = &app.copying;
+    let copying = &app.copies.copying;
     let held = copying.askers.take(asker.to_vec())?;
     let server = copying.servers.take(from.clone())?;
     let place = {
         let mut line = copying.line.lock().expect("line lock");
         let turn = if known {
-            line.turn(asker, app.copies.available_permits(), now)
+            line.turn(asker, app.copies.places.available_permits(), now)
         } else {
             !line.waits(now)
         };
-        turn.then(|| app.copies.clone().try_acquire_owned().ok())
+        turn.then(|| app.copies.places.clone().try_acquire_owned().ok())
             .flatten()
     };
     let Some(place) = place else {
@@ -1132,7 +1203,7 @@ fn copy_place(app: &App, asker: &[u8], from: &Host, known: bool) -> Option<CopyP
 
 /// Whether others wait for a copy place.
 fn others_wait(app: &App) -> bool {
-    let mut line = app.copying.line.lock().expect("line lock");
+    let mut line = app.copies.copying.line.lock().expect("line lock");
     line.waits(Instant::now())
 }
 
@@ -1324,7 +1395,7 @@ async fn current(
     let stage = if landed {
         Stage::Landed
     } else {
-        app.waited.heard_of(from);
+        app.copies.heard_of(from);
         resume(app, id).await?;
         if copied && (replica || !lacks_now(app, id, from).await?) {
             Stage::Ready
@@ -2202,7 +2273,7 @@ async fn copy_on(
             .as_ref()
             .is_some_and(|v| v.waited() < SLOW_AFTER)
         {
-            app.pulls.prove(&source.from, true);
+            app.copies.prove(&source.from, true);
         }
     } else {
         // No bound of an incomplete copy applies to it.
@@ -2303,11 +2374,11 @@ async fn finish_in_turn(
     copied: &mut Copied,
     checked: u64,
 ) -> Result<(), Copying> {
-    let last = source.landing(&app.pulls);
+    let last = source.landing(&app.copies.pulls);
     let landed = finish(app, &last, copied, checked).await;
     let over = last.visit.as_ref().is_some_and(|v| v.over());
     if landed.is_ok() || over {
-        app.pulls.landings.note(&source.from, over);
+        app.copies.pulls.landings.note(&source.from, over);
     }
     landed
 }
@@ -4683,7 +4754,7 @@ async fn who(app: &App, id: u64, head: i64) -> Result<Arc<Who>, ServerError> {
         }
     }
     let known = {
-        let mut copies = app.copying.who.lock().expect("known copies lock");
+        let mut copies = app.copies.copying.who.lock().expect("known copies lock");
         if copies.len() >= KNOWN_COPIES && !copies.contains_key(&id) {
             copies.retain(|_, known| Arc::strong_count(known) > 1);
         }

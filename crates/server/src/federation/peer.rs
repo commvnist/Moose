@@ -306,7 +306,7 @@ impl PeerHeader {
         {
             doors::store(app, &self.from, door).await;
         }
-        app.waited.heard_of(&self.from);
+        app.copies.heard_of(&self.from);
         self.tell_the_time(app).await;
         Ok(self.from.clone())
     }

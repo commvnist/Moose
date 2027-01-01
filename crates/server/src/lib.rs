@@ -319,14 +319,8 @@ pub struct App {
     pub server: servers::ServerIdentity,
     /// Other servers' keys, from their cards.
     pub peers: servers::Peers,
-    /// Places for copying conversations moving here (moves.rs).
-    pub copies: Arc<tokio::sync::Semaphore>,
-    /// Who holds those places.
-    pub copying: moves::CopyPlaces,
-    /// Places for what replicas here read from their hubs.
-    pub pulls: moves::Pulls,
-    /// The hubs replicas here wait for.
-    pub waited: replicas::Waited,
+    /// Places for copying from other servers, and what is known of them.
+    pub copies: moves::Copies,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Who was told this server's door, and who may ask for others'.
@@ -481,10 +475,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         reports,
         server,
         peers,
-        copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
-        copying: moves::CopyPlaces::default(),
-        pulls: moves::Pulls::default(),
-        waited: replicas::Waited::default(),
+        copies: moves::Copies::default(),
         network,
         doors: doors::Doors::default(),
         push,

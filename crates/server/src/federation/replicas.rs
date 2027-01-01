@@ -314,7 +314,7 @@ impl Hub {
             );
         }
         self.slow_since = Some(Instant::now());
-        app.pulls.prove(name, false);
+        app.copies.prove(name, false);
     }
 }
 
@@ -568,7 +568,8 @@ impl Follower {
         // What each hub holds now, asked once for up to 100 of its spaces.
         let waiting = self.followed.values().filter(|f| f.retry_at.is_some());
         let back = app
-            .waited
+            .copies
+            .awaited()
             .wait_for(waiting.map(|f| f.source.from.clone()).collect());
         for f in self.followed.values_mut() {
             if back.contains(&f.source.from) {
@@ -746,7 +747,7 @@ impl Follower {
                 hub.waited(&app, &name, waited);
                 if let Some(f) = kept {
                     if waited < moves::SLOW_AFTER && f.failures == 0 && !hub.slow() {
-                        app.pulls.prove(&name, true);
+                        app.copies.prove(&name, true);
                     }
                     self.followed.insert(f.source.id, *f);
                 }
@@ -854,7 +855,7 @@ impl Follower {
         };
         let (pace, places) = if hub.slow() {
             (Pace::Slow, FROM_SLOW)
-        } else if self.app.pulls.proven(name) {
+        } else if self.app.copies.proven(name) {
             (Pace::Quick, FROM_ONE)
         } else {
             (Pace::New, FROM_SLOW)

@@ -441,7 +441,7 @@ async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
         return;
     }
     for r in lacked {
-        if app.copies.available_permits() == 0 || began.elapsed() > FROM_ONE_FOR {
+        if app.copies.all_places_taken() || began.elapsed() > FROM_ONE_FOR {
             return;
         }
         let Ok(root) = <[u8; 32]>::try_from(r.root_hash.as_slice()) else {
