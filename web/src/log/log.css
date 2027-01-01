@@ -859,6 +859,32 @@ div.replied {
   margin-block: var(--space-2);
 }
 
+.posts-sort {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-16) 0;
+}
+
+/* Never so high that the list below is lost, however many are pinned. */
+.posts-pinned {
+  flex: none;
+  max-block-size: 35%;
+  overflow-y: auto;
+  padding-inline: var(--space-16);
+  border-block-end: 1px solid var(--line);
+}
+
+.posts-pinned h3 {
+  margin: var(--space-4) 0;
+}
+
+.edit-box .edit-title {
+  inline-size: 100%;
+  margin-block-end: var(--space-4);
+}
+
 .edit-box textarea {
   resize: none;
   field-sizing: content;
@@ -1310,4 +1336,43 @@ div.replied {
   .attachment.picture {
     border: 1px solid CanvasText;
   }
+}
+
+/* A post's state, in words: above the field, and beside each post listed. */
+.post-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-16);
+}
+.post-mark {
+  margin-inline-start: var(--space-8);
+  font-weight: var(--strong);
+}
+
+.post-tag {
+  display: inline-block;
+  margin-inline-start: var(--space-8);
+  padding: 0 var(--space-4);
+  border: 1px solid currentcolor;
+  border-radius: var(--corner-6);
+}
+.tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-12);
+  width: 100%;
+  border: 0;
+  padding: 0;
+}
+.tag-picker label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
 }

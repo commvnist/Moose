@@ -10,6 +10,7 @@
 // they belong to. What names a message is remembered by id, and read again
 // when that message is shown.
 
+import { changes } from "./expiry";
 import type { ChatMessage, Span } from "./protocol";
 import type { Kept, KeptMessage, Page, Place } from "./store";
 import { hereOf } from "./threads";
@@ -59,7 +60,7 @@ export interface Shelf {
 const rootKey = (id: number, hash: string) => `${id}:${hash}`;
 
 /// Whether the page draws a row for `m` in its channel (rich.ts `fold`).
-export const isRow = (m: ChatMessage) => !m.thread && !m.edit && !m.reaction && (!m.deleted || (!m.hidden && !!m.replies));
+export const isRow = (m: ChatMessage) => !m.thread && changes(m) === undefined && (!m.deleted || (!m.hidden && !!m.replies));
 
 export class Reading {
   /// The list is whole from this message on, but for the hole.
@@ -429,7 +430,7 @@ export class Reading {
     const list = this.shelf.list();
     const stays = new Set<number>();
     for (const m of list) if (!gone(m) || m.id === this.thread || (m.thread && m.thread.id === this.thread)) stays.add(m.id);
-    return list.filter((m) => stays.has(m.id) || stays.has(m.reaction?.target ?? m.edit?.target ?? -1));
+    return list.filter((m) => stays.has(m.id) || stays.has(changes(m) ?? -1));
   }
 
   /// Shows `messages`, with what names them wherever it lies: `changes`, where
@@ -453,10 +454,10 @@ export class Reading {
     return found.length > 0;
   }
 
-  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "thread" | "serverTime" | "deleted">[]) {
+  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "postState" | "thread" | "serverTime" | "deleted">[]) {
     for (const m of messages) {
       if (m.deleted) continue;
-      const target = m.reaction?.target ?? m.edit?.target;
+      const target = changes(m);
       if (target !== undefined) {
         const ids = this.naming.get(target);
         if (ids) ids.add(m.id);

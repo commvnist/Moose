@@ -1684,7 +1684,7 @@ fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
             .push_back(Outgoing::Text(text));
         let (sent, _) = r.send_queued(head).expect("a message");
         let size = sent.envelope.len();
-        let tokens = moose_core::tokens::tokens_for_message;
+        let tokens = |bytes| moose_core::tokens::tokens_for_message(bytes, false);
         (size, tokens(reckoned), tokens(size))
     };
     for letters in [1, 100, 200, 500, 906, 1_155, 1_500, 3_000] {

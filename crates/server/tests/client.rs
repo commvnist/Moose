@@ -10810,7 +10810,7 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .engine
         .send_placed(forum, Some(dark), "", "seconded", vec![], now_ms());
     let reply = alongside(&mut owner_peer, alice_peer.text(forum, "seconded")).await;
-    alice_peer.engine.load_posts(forum, 0);
+    alice_peer.engine.load_posts(forum, 0, false);
     let read = alongside(
         &mut owner_peer,
         alice_peer.until(|e| matches!(e, Event::PostsRead { .. })),
@@ -10825,6 +10825,19 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .map(|p| (p.id, p.replies, p.last_reply))
         .collect();
     assert_eq!(posts, [(post.id, 1, reply.id), (light.id, 0, 0)]);
+
+    // By when they were sent, the reply moves nothing.
+    alice_peer.engine.load_posts(forum, 0, true);
+    let read = alongside(
+        &mut owner_peer,
+        alice_peer.until(|e| matches!(e, Event::PostsRead { newest: true, .. })),
+    )
+    .await;
+    let Event::PostsRead { posts, .. } = read else {
+        unreachable!()
+    };
+    let posts: Vec<_> = posts.iter().map(|p| (p.id, p.replies)).collect();
+    assert_eq!(posts, [(light.id, 0), (post.id, 1)]);
 
     // A thread longer than a page comes a page at a time, each going on where
     // the one before ended, and says what was shown before.
@@ -10933,6 +10946,66 @@ async fn an_edited_post_is_known_from_the_list_alone() {
         whole: true,
     };
     assert_eq!(read, whole);
+}
+
+#[tokio::test]
+async fn an_edited_title_over_100_characters_is_refused_before_it_goes() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let forum = owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { channel } if *channel != general))
+        .await;
+    let Event::ChannelReady { channel: forum } = forum else {
+        unreachable!()
+    };
+    owner_peer
+        .engine
+        .send_placed(forum, None, "Dark mode", "please", vec![], now_ms());
+    let post = owner_peer.text(forum, "please").await;
+    let retitled = |title: String, body: &str| pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: post.id,
+            title,
+            body: body.into(),
+            target_ref: post.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    let thread = Some(root_of(&post));
+    owner_peer.engine.send_content(
+        forum,
+        retitled("a".repeat(101), "too long"),
+        thread,
+        now_ms(),
+    );
+    owner_peer
+        .until(|e| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "too long"))
+        .await;
+    // A hundred, the spaces around them not counted, is taken.
+    let longest = "b".repeat(100);
+    owner_peer.engine.send_content(
+        forum,
+        retitled(format!("  {longest}  "), "as long as may be"),
+        thread,
+        now_ms(),
+    );
+    let edit = owner_peer.text(forum, "as long as may be").await;
+    assert_eq!(edit.title, longest);
+    // The refused one never reached the server.
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1 AND headline")
+            .bind(forum as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
 }
 
 #[tokio::test]
@@ -16660,5 +16733,197 @@ async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_
             );
             assert_eq!(again.engine.changes_waiting(), 0, "{what}");
         }
+    }
+}
+
+/// A forum of `owner`'s, ready for them.
+async fn forum_of(owner: &mut Peer, name: &str, known: &[u64]) -> u64 {
+    assert!(owner.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: name.into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let ready = owner
+        .until(|e| matches!(e, Event::ChannelReady { channel } if !known.contains(channel)))
+        .await;
+    let Event::ChannelReady { channel } = ready else {
+        unreachable!()
+    };
+    channel
+}
+
+/// A state names a post of its own forum channel: one sealed elsewhere is
+/// never taken for it.
+#[tokio::test]
+async fn a_state_of_another_channels_post_is_ignored() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let other = forum_of(&mut owner_peer, "other", &[general, ideas]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    alongside(&mut owner_peer, alice_peer.ready(other)).await;
+    owner_peer
+        .engine
+        .send_placed(ideas, None, "Dark mode", "please", vec![], now_ms());
+    let post = alongside(&mut owner_peer, alice_peer.text(ideas, "please")).await;
+    let state = |target: &Text| pb::Content {
+        kind: Some(pb::content::Kind::PostState(pb::PostState {
+            target: target.id,
+            target_ref: target.reference.to_vec(),
+            closed: true,
+            solved: false,
+        })),
+    };
+    let stated = |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::PostState { .. }));
+
+    // Outside a forum there is no post to close.
+    owner_peer
+        .engine
+        .send_content(general, state(&post), None, now_ms());
+    owner_peer.engine.send_text(general, "after", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "after")).await;
+    assert!(!alice_peer.events.iter().any(stated));
+
+    // In another forum it arrives as that channel's, and so names no post
+    // there.
+    owner_peer
+        .engine
+        .send_content(other, state(&post), None, now_ms());
+    let heard = alongside(&mut owner_peer, alice_peer.until(stated)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(heard.channel, other);
+
+    // The real one goes in the post's thread, as what the list loads, and
+    // says who moderates.
+    owner_peer.engine.set_post_state(
+        ideas,
+        root_of(&post),
+        post.reference,
+        true,
+        true,
+        Default::default(),
+        now_ms(),
+    );
+    let of_ideas = |e: &Event| matches!(e, Event::Message(m) if m.channel == ideas && matches!(m.kind, rich::Kind::PostState { .. }));
+    let heard = alongside(&mut owner_peer, alice_peer.until(of_ideas)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(
+        heard.kind,
+        rich::Kind::PostState {
+            target: post.id,
+            closed: true,
+            solved: true
+        }
+    );
+    assert!(heard.by_moderator);
+    let stored: bool = sqlx::query_scalar("SELECT headline FROM messages WHERE id = $1")
+        .bind(heard.id as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(stored);
+}
+
+/// The names of a forum's tags are sealed: the server keeps their ids alone,
+/// and members read them.
+#[tokio::test]
+async fn the_servers_log_holds_no_tag_name() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    let name = "tag-nobody-else-reads";
+    assert!(owner_peer.engine.change(
+        Change::EditChannel(pb::EditChannel {
+            channel: ideas,
+            tags: Some(pb::ForumTags {
+                tags: vec![pb::ForumTag {
+                    id: 7,
+                    name: name.into(),
+                    sealed_name: Default::default(),
+                }],
+            }),
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let read = |peer: &Peer| {
+        let community = peer.engine.shown_community()?;
+        let tag = community.channels.get(&ideas)?.tags.first()?.clone();
+        Some((tag.id, tag.name))
+    };
+    alongside(&mut owner_peer, async {
+        while read(&alice_peer).is_none() {
+            alice_peer.until(|e| *e == Event::CommunityChanged).await;
+        }
+    })
+    .await;
+    assert_eq!(read(&alice_peer), Some((7, name.to_owned())));
+    let entries: Vec<Vec<u8>> = sqlx::query_scalar("SELECT entry FROM governance_log")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(!entries.is_empty());
+    let holds = |entry: &Vec<u8>| entry.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(!entries.iter().any(holds));
+}
+
+/// A post's tags travel sealed in it, and an edit says whether it changes
+/// them.
+#[tokio::test]
+async fn an_edit_says_whether_it_changes_a_posts_tags() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    owner_peer.engine.send_content(
+        ideas,
+        pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: "please".into(),
+                title: "Dark mode".into(),
+                tags: vec![2, 7],
+                ..Default::default()
+            })),
+        },
+        None,
+        now_ms(),
+    );
+    let post = alongside(&mut owner_peer, alice_peer.text(ideas, "please")).await;
+    assert_eq!(post.tags, Some(vec![2, 7]));
+    let edited =
+        |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::Edit { .. }));
+    for tags in [None, Some(pb::PostTags { ids: Vec::new() })] {
+        let named = tags.as_ref().map(|t| t.ids.clone());
+        owner_peer.engine.send_content(
+            ideas,
+            pb::Content {
+                kind: Some(pb::content::Kind::Edit(pb::Edit {
+                    target: post.id,
+                    target_ref: post.reference.to_vec(),
+                    body: "please".into(),
+                    tags,
+                    ..Default::default()
+                })),
+            },
+            Some(root_of(&post)),
+            now_ms(),
+        );
+        let heard = alongside(&mut owner_peer, alice_peer.until(edited)).await;
+        let Event::Message(heard) = heard else {
+            unreachable!()
+        };
+        assert_eq!(heard.tags, named);
     }
 }

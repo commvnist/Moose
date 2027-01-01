@@ -163,6 +163,9 @@ impl Engine {
                             // There may be newer keys by then.
                             && !matches!(pending, Pending::Call(call::PendingCall::Keys { .. }))
                             && !self.outbox.slowed(&pending, &e)
+                            // Its channel's texts wait as long as it says,
+                            // and what costs nothing goes on meanwhile.
+                            && !self.outbox.over_allowance(&pending, &e)
                             // Every other change would wait behind it.
                             && !carries_lost(&pending)
                             // Any answer to it will do.

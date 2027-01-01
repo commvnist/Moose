@@ -20,8 +20,18 @@ use crate::{Id, Keep, Queued, SentText};
 /// message, whatever number they give it.
 pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
     let words = |content: &pb::Content| match &content.kind {
-        Some(pb::content::Kind::Text(t)) => Some((t.body.clone(), t.emoji.clone())),
-        Some(pb::content::Kind::Edit(e)) => Some((e.body.clone(), e.emoji.clone())),
+        Some(pb::content::Kind::Text(t)) => Some((
+            t.title.clone(),
+            t.tags.clone(),
+            t.body.clone(),
+            t.emoji.clone(),
+        )),
+        Some(pb::content::Kind::Edit(e)) => Some((
+            e.title.clone(),
+            e.tags.as_ref().map(|t| t.ids.clone()).unwrap_or_default(),
+            e.body.clone(),
+            e.emoji.clone(),
+        )),
         _ => None,
     };
     match (&one.kind, &other.kind) {
@@ -67,6 +77,11 @@ fn words_of(content: &pb::Content) -> Option<pb::Edit> {
         return None;
     };
     Some(pb::Edit {
+        title: text.title.clone(),
+        // Also where there are none: taken back, it takes any off.
+        tags: Some(pb::PostTags {
+            ids: text.tags.clone(),
+        }),
         body: text.body.clone(),
         emoji: text.emoji.clone(),
         previews: text.previews.clone(),
@@ -123,6 +138,14 @@ impl Queued {
             text.body.clone_from(&edit.body);
             text.emoji.clone_from(&edit.emoji);
             text.previews.clone_from(&edit.previews);
+            // An edit that names no title leaves the one there is.
+            if !edit.title.is_empty() {
+                text.title.clone_from(&edit.title);
+            }
+            // Likewise tags: one that names none of them takes them off.
+            if let Some(tags) = &edit.tags {
+                text.tags.clone_from(&tags.ids);
+            }
         }
     }
 
@@ -270,5 +293,61 @@ impl Messages {
             return Compared::Stands;
         }
         Compared::Lost(Box::new(lost))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is taken back after a failover keeps the title a post had then.
+    #[test]
+    fn a_texts_words_keep_the_title_an_edit_gave_it() {
+        let mut post = Queued::text("body");
+        if let Some(pb::content::Kind::Text(t)) = &mut post.content.kind {
+            t.title = "First".into();
+        }
+        let first = words_of(&post.content).unwrap();
+        assert_eq!(first.title, "First");
+        let retitled = pb::Edit {
+            title: "Second".into(),
+            body: "body".into(),
+            ..Default::default()
+        };
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(retitled.clone())),
+        };
+        assert!(!says_the_same(&edit, &post.content));
+        post.says(&retitled);
+        assert!(says_the_same(&edit, &post.content));
+        // One that names no title leaves it.
+        post.says(&pb::Edit {
+            body: "other".into(),
+            ..Default::default()
+        });
+        assert_eq!(words_of(&post.content).unwrap().title, "Second");
+    }
+
+    /// Tags go as the title does; only an edit that names them changes them.
+    #[test]
+    fn a_texts_words_keep_the_tags_an_edit_gave_it() {
+        let mut post = Queued::text("body");
+        let tagged = |tags| pb::Edit {
+            body: "body".into(),
+            tags,
+            ..Default::default()
+        };
+        post.says(&tagged(Some(pb::PostTags { ids: vec![2, 7] })));
+        let words = words_of(&post.content).unwrap();
+        assert_eq!(words.tags, Some(pb::PostTags { ids: vec![2, 7] }));
+        post.says(&tagged(None));
+        assert_eq!(words_of(&post.content).unwrap().tags, words.tags);
+        let none = tagged(Some(pb::PostTags { ids: Vec::new() }));
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(none.clone())),
+        };
+        assert!(!says_the_same(&edit, &post.content));
+        post.says(&none);
+        assert!(says_the_same(&edit, &post.content));
     }
 }

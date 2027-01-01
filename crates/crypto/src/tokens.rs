@@ -108,10 +108,16 @@ pub fn period_open(issued: u64, now: u64) -> bool {
     issued == current || issued + 1 == current
 }
 
+/// What a headline costs beyond its bytes: it counts as no reply and lasts
+/// as long as the message its thread hangs from, so each is dear.
+pub const HEADLINE_UNITS: usize = 4;
+
 /// How many SEND, SEND_FILES or CONTROL tokens a message of `bytes` takes:
-/// one for each 4 KiB begun, at least one.
-pub fn tokens_for_message(bytes: usize) -> usize {
-    bytes.div_ceil(TOKEN_BYTES).max(1)
+/// one for each 4 KiB begun, at least one, and [`HEADLINE_UNITS`] more for a
+/// `headline`.
+pub fn tokens_for_message(bytes: usize, headline: bool) -> usize {
+    let more = if headline { HEADLINE_UNITS } else { 0 };
+    bytes.div_ceil(TOKEN_BYTES).max(1) + more
 }
 
 /// How many UPLOAD tokens an upload of `bytes` takes: one for each MiB

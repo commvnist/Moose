@@ -340,12 +340,19 @@ impl Engine {
         )
     }
 
-    /// Whether `next` waits for the person, or until it is known what a
-    /// failover left of the messages it may name. Asking for keys doesn't:
-    /// they tell that.
+    /// Whether `next` waits for the person, until it is known what a
+    /// failover left of the messages it may name, or for the member's
+    /// allowance. Asking for keys doesn't: they tell that. Nor does what
+    /// costs nothing wait for the allowance.
     pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
         let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
-        (names_others && self.unsettled().holds(channel)) || self.waits_for_person(channel, next)
+        // An edit that says nothing any more stays before the deletion that
+        // names it ([`Engine::send_next`] holds it back).
+        let over = self.outbox.over_limit(channel, next, self.out.clock.now_ms)
+            && !matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text));
+        (names_others && self.unsettled().holds(channel))
+            || self.waits_for_person(channel, next)
+            || over
     }
 
     /// Puts what doesn't wait before what does in `channel`'s queue, each in

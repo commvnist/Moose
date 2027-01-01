@@ -1630,6 +1630,27 @@ impl CommunityService {
         permissions
     }
 
+    /// Whether `member` is new here at `now`, and so may send less: they
+    /// joined within the last day, by their entry's time and by when this
+    /// server stored it, which a joiner can't backdate, and hold no role.
+    /// The owner and bots never are.
+    pub async fn is_new(&self, member: &PublicKey, now: u64) -> bool {
+        let new_since = now.saturating_sub(crate::delivery::fair_use::NEW_SECONDS);
+        let joined = self
+            .inspect(|c| {
+                let m = c.members.get(member)?;
+                (!c.acts_as_owner(member) && m.roles.is_empty() && m.bot.is_none())
+                    .then_some((m.joined_at, m.joined_sequence))
+            })
+            .await
+            .flatten();
+        let Some((joined_at, sequence)) = joined else {
+            return false;
+        };
+        // One whose storing can't be read counts as new.
+        joined_at > new_since || self.stored_at(sequence).await.unwrap_or(u64::MAX) > new_since
+    }
+
     /// When the entry that last moved [`Self::rights`] was stored, but no
     /// earlier than `least`, in Unix seconds and parts of them.
     pub(crate) async fn rights_moved_at(&self, least: u64) -> Result<f64, ServerError> {

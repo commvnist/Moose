@@ -1365,9 +1365,18 @@ accounts' devices only. The server holding a community learns which members
 each message mentions, so it can wake them; it stores none of it. In a
 community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each
-member may send some 30 such messages an hour without their name; the app
-sends any more signed in. The server wakes nobody for a mention that comes
-with neither.
+member may send some 30 such messages an hour without their name, and a new
+member 5; the app sends any more signed in. The server wakes nobody for a
+mention that comes with neither.
+
+Each member may also send 600 texts an hour in a community, and a new member
+200: one who joined less than 24 hours ago and has no role. A text counts as
+one for each 4 KiB begun, and one that changes how a post is listed as four
+more. One over the limit waits in the app and goes by itself. Bots, webhooks,
+deletions and conversations are not counted. Like the other allowances, this
+is counted in memory: a restart gives it anew, and a server of several
+processes counts in each. After a community has moved to another server,
+everybody in it without a role counts as new there for a day.
 
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or

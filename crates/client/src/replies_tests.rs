@@ -393,6 +393,7 @@ fn cases() -> Vec<Case> {
             || Pending::Posts {
                 channel: 1,
                 before: 0,
+                newest: false,
             },
             Some(Reply::Messages(Default::default())),
             false,

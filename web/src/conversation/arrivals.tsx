@@ -8,6 +8,7 @@ import { quietly } from "../ui/Notice";
 import { play } from "../sounds";
 import { isDndNow } from "../Status";
 import { isQuiet } from "../PlaceMenu";
+import { changes } from "../shared/expiry";
 import type { ChatMessage, Screen, View } from "../shared/protocol";
 
 /// The chime of a message arriving, unless this device is deafened in a
@@ -37,7 +38,7 @@ export function useIncomingSound(where: string, messages: Record<number, ChatMes
       if (!m) continue;
       const channel = Number(key);
       now.set(channel, m.id);
-      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit || m.deleted || blocked.has(m.sender) || isQuiet(where, channel)) continue;
+      if (!before || before.get(channel) === m.id || m.sender === me || changes(m) !== undefined || m.deleted || blocked.has(m.sender) || isQuiet(where, channel)) continue;
       // By the server's clock, as this device's may be wrong.
       if (Date.now() / 1000 + (view?.serverAhead ?? 0) - m.serverTime > FRESH_SECONDS) continue;
       if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;

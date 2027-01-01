@@ -1,6 +1,7 @@
 // Read and unread: what the page shows and whether it is seen, how far each
 // place was read, and the badges that follow from it.
 
+import { changes } from "../shared/expiry";
 import type { Badge, ChatMessage, HomeScreen } from "../shared/protocol";
 import { numberOf } from "../shared/rich";
 import { channelPlace, isMuted } from "../shared/levels";
@@ -144,7 +145,7 @@ export function badges(place: string, k: Keeper): { channels: Record<number, Bad
       } else if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
       // Reactions and edits change messages already counted; a call
       // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
+      if (m.sender === me || changes(m) !== undefined || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
       badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
       badge.count += 1;
       if (m.mention || (m.thread && !muted && doors.notices.follows(place, k, channel, m.thread))) badge.mentions += 1;

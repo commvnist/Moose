@@ -114,16 +114,23 @@ impl Engine {
 
     /// Fetches the posts of forum `channel` last answered before message
     /// `before` (0: the first), answered by [`Event::PostsRead`].
-    pub fn load_posts(&mut self, channel: Id, before: u64) {
-        pages::load_posts(&mut self.out, channel, before);
+    pub fn load_posts(&mut self, channel: Id, before: u64, newest: bool) {
+        pages::load_posts(&mut self.out, channel, before, newest);
     }
 
-    pub(crate) fn posts_page(&mut self, channel: Id, before: u64, page: pb::Messages) {
-        let read = pages::posts_page(before, &page);
+    pub(crate) fn posts_page(
+        &mut self,
+        channel: Id,
+        before: u64,
+        newest: bool,
+        page: pb::Messages,
+    ) {
+        let read = pages::posts_page(before, newest, &page);
         self.take_history(channel, page.messages);
         self.out.tell(Event::PostsRead {
             channel,
             before,
+            newest,
             next: Some(read.next),
             posts: read.posts,
         });
@@ -626,9 +633,6 @@ impl Engine {
                     hash: t.thread_hash.as_slice().try_into().ok()?,
                 }),
             };
-            if message.thread.is_none() && self.is_forum(m.channel) {
-                message.title = t.title.chars().take(MAX_TITLE).collect();
-            }
             message.webhook = self.webhook_shown(m.channel, &o.identity, t, m.server_time);
             message.webhook_gone = t.webhook.is_some() && message.webhook.is_none();
             message.command.clone_from(&t.command);
@@ -637,6 +641,16 @@ impl Engine {
                 message.first_sent_at = t.first_sent_at;
             }
         }
+        // Only a forum's posts and the edits of them have titles.
+        if !self.is_forum(m.channel) || message.thread.is_some() {
+            message.title.clear();
+            message.tags = None;
+        }
+        // Only a forum's posts have a state.
+        if matches!(message.kind, rich::Kind::PostState { .. }) && !self.is_forum(m.channel) {
+            return None;
+        }
+        message.by_moderator = self.is_moderator(m.channel, &o.identity);
         Some(message)
     }
 

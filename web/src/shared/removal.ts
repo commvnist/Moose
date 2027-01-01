@@ -1,6 +1,7 @@
 // Removing or banning someone, with what they leave behind: the steps, in
 // the order they are taken, and what each needs from the worker.
 
+import { changes } from "./expiry";
 import type { Action, ChatMessage, Invite, RecentMessages, Removal, Removed, View } from "./protocol";
 
 type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "webhook" | "ref">;
@@ -55,7 +56,7 @@ async function sentBy(hands: Hands, member: string, since: number): Promise<Kept
 
 /// How many messages of `member` could be deleted, by age.
 export async function recentOf(hands: Hands, member: string, now: number): Promise<RecentMessages> {
-  const messages = (await sentBy(hands, member, now - WEEK)).filter((m) => !m.reaction && !m.edit);
+  const messages = (await sentBy(hands, member, now - WEEK)).filter((m) => changes(m) === undefined);
   const since = (age: number) => messages.filter((m) => m.serverTime >= now - age).length;
   return { hour: since(HOUR), day: since(DAY), week: messages.length };
 }
@@ -114,8 +115,8 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   attempt(links.map((i) => ({ kind: "revokeInvite", invite: i.id })));
   attempt(webhooks.map((w) => ({ kind: "deleteWebhook", webhook: w.id })));
   // Messages before the edits and reactions that only show with one.
-  const messages = sent.filter((m) => !m.reaction && !m.edit);
-  const others = sent.filter((m) => m.reaction || m.edit);
+  const messages = sent.filter((m) => changes(m) === undefined);
+  const others = sent.filter((m) => changes(m) !== undefined);
   attempt([...messages, ...others].slice(0, MOST_DELETED).map((m) => ({ kind: "deleteMessage", channel: m.channel, id: m.id, ...(m.ref ? { ref: m.ref } : {}) })));
   const { refused, waiting } = await hands.settled();
 

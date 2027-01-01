@@ -2114,10 +2114,44 @@ impl Session {
         Ok(())
     }
 
+    /// Closes a forum post or marks it solved, or takes that back
+    /// ([`Engine::set_post_state`]). `post` is JSON: `{id, hash, ref,
+    /// disappearsAfter, targetTime}`, as its message event gave them, the
+    /// last two for how long it stays.
+    pub fn set_post_state(
+        &mut self,
+        channel: f64,
+        post: &str,
+        closed: bool,
+        solved: bool,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let post: Value =
+            serde_json::from_str(post).map_err(|_| JsError::new("a post is a JSON object"))?;
+        let reference = unb64(post["ref"].as_str().unwrap_or_default())?
+            .try_into()
+            .map_err(|_| JsError::new("a message's ref is 16 bytes"))?;
+        let lasting = Lasting {
+            after: u32::try_from(post["disappearsAfter"].as_u64().unwrap_or(0)).unwrap_or(0),
+            since: post["targetTime"].as_u64().unwrap_or(0),
+        };
+        self.changing().set_post_state(
+            channel as Id,
+            thread_ref(&post)?,
+            reference,
+            closed,
+            solved,
+            lasting,
+            now_ms as u64,
+        );
+        Ok(())
+    }
+
     /// Fetches the posts of forum `channel` last answered before message
-    /// `before` (0: the first); answered by a postsRead event.
-    pub fn load_posts(&mut self, channel: f64, before: f64) {
-        self.engine.load_posts(channel as Id, before as u64);
+    /// `before` (0: the first), or with `newest` sent before it; answered by
+    /// a postsRead event.
+    pub fn load_posts(&mut self, channel: f64, before: f64, newest: bool) {
+        self.engine.load_posts(channel as Id, before as u64, newest);
     }
 
     /// Fetches the replies before message `before` (0: the newest) in the
@@ -2194,7 +2228,8 @@ impl Session {
     /// send_placed takes them (`thread` as `{id, hash}`; for a reaction or
     /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
-    /// imageType, image}`, bytes base64url. `quiet: true` is for one that
+    /// imageType, image}`, bytes base64url. A forum post and an edit of one take
+    /// `tags`, its tag ids: absent, an edit leaves them. `quiet: true` is for one that
     /// shows nothing, which wakes no device. A message the engine refuses
     /// gets a failed event. `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
@@ -2236,6 +2271,7 @@ impl Session {
                 // The engine puts the profile key on as it seals.
                 profile_key: Vec::new(),
                 title: m["title"].as_str().unwrap_or_default().to_owned(),
+                tags: tag_ids(&m["tags"])?.unwrap_or_default(),
                 call: match m["call"].as_str() {
                     Some("missed") => pb::CallNote::Missed,
                     Some("declined") => pb::CallNote::Declined,
@@ -2256,6 +2292,9 @@ impl Session {
             }),
             Some("edit") => pb::content::Kind::Edit(pb::Edit {
                 target: target()?,
+                title: m["title"].as_str().unwrap_or_default().to_owned(),
+                // Absent leaves the post's tags; `[]` takes them off.
+                tags: tag_ids(&m["tags"])?.map(|ids| pb::PostTags { ids }),
                 body: text(),
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
@@ -3472,6 +3511,16 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
         .collect()
 }
 
+/// A post's tag ids, where the message names any.
+fn tag_ids(list: &Value) -> Result<Option<Vec<u32>>, JsError> {
+    match list {
+        Value::Null => Ok(None),
+        list => serde_json::from_value(list.clone())
+            .map(Some)
+            .map_err(|_| JsError::new("tags are a JSON array of numbers")),
+    }
+}
+
 fn attachment_json(a: &pb::Attachment) -> Value {
     json!({
         "blob": b64(&a.blob),
@@ -3522,6 +3571,7 @@ fn unsent_json(u: &Unsent) -> Value {
         "filesMissing": u.files_missing,
         "thread": u.thread.as_ref().map(thread_json),
         "title": t.title,
+        "tags": t.tags,
         "text": t.body,
         "attachments": attachments,
         "replyTo": <[u8; 8]>::try_from(t.reply_to.as_slice()).ok().map(u64::from_be_bytes),
@@ -3538,6 +3588,8 @@ fn edit_json(u: &UnsentEdit) -> Value {
         "channel": u.channel,
         "target": e.target,
         "targetRef": b64(&e.target_ref),
+        "title": e.title,
+        "tags": e.tags.as_ref().map(|t| &t.ids),
         "text": e.body,
         "sendId": b64(&u.send_id),
         "queuedAt": u.queued_at,
@@ -3678,12 +3730,14 @@ fn event_json(event: &Event) -> Value {
         Event::PostsRead {
             channel,
             before,
+            newest,
             next,
             posts,
         } => json!({
             "type": "postsRead",
             "channel": channel,
             "before": before,
+            "newest": newest,
             "next": next,
             "posts": posts.iter().map(|p| json!({
                 "id": p.id,
@@ -3761,10 +3815,18 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::Deletion { target } => json!({"target": target}),
                 _ => Value::Null,
             },
+            "postState": match &m.kind {
+                rich::Kind::PostState { target, closed, solved } => {
+                    json!({"target": target, "closed": closed, "solved": solved})
+                }
+                _ => Value::Null,
+            },
+            "byModerator": m.by_moderator,
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
+            "tags": m.tags,
             // Set on one sent again after the server failed: when it was
             // first sent.
             "firstSentAt": (m.first_sent_at != 0).then_some(m.first_sent_at),
@@ -4210,6 +4272,29 @@ pub fn bot_card(code: &str) -> Result<String, JsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaving a post's tags and taking them all off are two things.
+    #[test]
+    fn no_tags_and_none_named_differ() {
+        assert_eq!(tag_ids(&Value::Null).ok().unwrap(), None);
+        assert_eq!(tag_ids(&json!([])).ok().unwrap(), Some(Vec::new()));
+        assert_eq!(tag_ids(&json!([3, 1])).ok().unwrap(), Some(vec![3, 1]));
+        let edit = |tags| {
+            let u = UnsentEdit {
+                channel: 1,
+                edit: pb::Edit {
+                    tags,
+                    ..Default::default()
+                },
+                lasting: Lasting::default(),
+                send_id: [0; 16],
+                queued_at: 0,
+            };
+            edit_json(&u)["tags"].clone()
+        };
+        assert_eq!(edit(None), Value::Null);
+        assert_eq!(edit(Some(pb::PostTags { ids: Vec::new() })), json!([]));
+    }
 
     #[test]
     fn a_code_seen_by_the_camera_is_read_and_anything_else_is_nothing() {

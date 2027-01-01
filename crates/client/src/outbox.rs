@@ -29,6 +29,7 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::{Outgoing, Queued};
 
+mod allowance;
 mod handed_back;
 pub(crate) mod queues;
 pub(crate) mod renewing;
@@ -81,6 +82,9 @@ pub(crate) struct Outbox {
     /// the log here says: since when and until when, by the server's clock, and
     /// as of which entry. The next one may say it too.
     held: BTreeMap<Id, (Range<u64>, u64)>,
+    /// Texts over the member's allowance ([`allowance`]): the refused one's
+    /// send id by channel, and until when it waits, ms.
+    over_limit: BTreeMap<Id, ([u8; 16], u64)>,
 }
 
 impl Outbox {

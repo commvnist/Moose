@@ -10,12 +10,31 @@ doesn't exist.
 
 ### Added
 
+- **The title of a forum post can be changed** by whoever wrote it, as they edit
+  the post. The list shows the new title to everyone, also to those who haven't
+  opened the post, and search finds the post by it.
+- **Pinned posts show at the top of a forum,** whatever is answered below them.
+- **A forum can be sorted by newest posts** instead of by latest activity. Each
+  device remembers the choice for each forum.
+- **A forum post can be closed and marked solved** by whoever wrote it, or with
+  Manage Messages. The list says so. In a closed post only moderators write, and
+  what others write after it was closed is folded away.
+- **Forum posts can have tags,** up to five of the twenty a forum may have,
+  made in its settings. The list shows them and can be filtered by one. Like
+  other names, the server can't read them.
 - **Two settings for libraries:** `MOOSE_MAX_LIBRARY_FILE_MB` (2,000) and
   `MOOSE_MAX_RELEASE_FILES` (100). Libraries may fill half of the room for
   files, and **Settings › Your server** shows how much of it they use.
 
 ### Changed
 
+- **A member may send 600 texts an hour in a community, and a new one 200:**
+  one who joined less than a day ago and has no role. A long text counts as
+  several, and one that changes how a post is listed as five. A new member may
+  send 5 messages with mentions an hour beyond the first few. A text over the
+  limit waits and goes by itself. Bots, webhooks and conversations have no such
+  limit. Counting tells the server nothing about who writes, but it sees who
+  sent a text that is over the limit.
 - **A file over 50 MB is saved straight to the disk**, without being held in
   memory first, with its progress shown and a button to cancel.
 - **A large file is uploaded piece by piece.** One cut off goes on where it

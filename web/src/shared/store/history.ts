@@ -63,9 +63,9 @@ const SHUT_AGAIN_MS = 1_000;
 
 /// Whether `edit` gives `target` the text it shows (web/src/shared/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
-type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "postState" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {
-  return !target.edit && !target.reaction && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
+  return changes(target) === undefined && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
 }
 
 /// What `now` takes over from `old`, the same message before it was sent
@@ -157,7 +157,7 @@ export class Held {
     const here = (each: Unwritten): each is Keeping =>
       "keep" in each && each.place.where === place.where && each.place.root === place.root && each.keep.channel === channel;
     const its = this.all.find((each): each is Keeping => here(each) && each.keep.id === id && each.keep.sender === sender && each.keep.ref === ref);
-    const naming = (m: KeptMessage) => (m.edit?.target ?? m.reaction?.target) === id && m.targetRef === ref;
+    const naming = (m: KeptMessage) => changes(m) === id && m.targetRef === ref;
     if (its) this.all = this.all.map((each) => (each === its ? { place: its.place, keep: emptied(its.keep, hidden) } : each));
     this.keepOnly((each) => !here(each) || !naming(each.keep));
     this.add({ place, channel, empty: id, sender, ref, hidden });
@@ -174,7 +174,7 @@ export class Held {
       "keep" in each && each.place.where === d.place.where && each.place.root === d.place.root && each.keep.channel === d.channel;
     const ref = this.all.find((each): each is Keeping => here(each) && each.keep.id === d.drop)?.keep.ref;
     const naming = (m: KeptMessage) =>
-      d.answers && (m.edit?.target === d.drop || m.reaction?.target === d.drop) && (ref === undefined || m.targetRef === ref);
+      d.answers && changes(m) === d.drop && (ref === undefined || m.targetRef === ref);
     this.keepOnly((each) => !here(each) || (each.keep.id !== d.drop && !naming(each.keep)));
     this.add(d);
   }
@@ -963,7 +963,7 @@ export class History {
       const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
       const target = same?.message ?? (await openRows(this.key, stored, this.older))[0];
       if (!target || !edits(message, target)) continue;
-      const shown = { text: message.text, by: message.id };
+      const shown = { text: message.text, by: message.id, ...(message.title ? { title: message.title } : {}), ...(message.tags ? { tags: message.tags } : {}) };
       if (same) same.message = { ...same.message, shown };
       else batch.push({ from: undefined, row: { k, t: filedAt(target.serverTime) }, message: { ...target, shown } });
     }
@@ -1229,7 +1229,7 @@ export class History {
             replies.push(m.id);
             continue;
           }
-          const target = m.edit?.target ?? m.reaction?.target;
+          const target = changes(m);
           if (target === undefined || !naming.has(target)) continue;
           const ref = naming.get(target);
           if (ref === undefined || m.targetRef === ref) going.add(m.id);
@@ -1781,17 +1781,19 @@ export class History {
   /// written in first, and from where to go on; null where there are no more.
   /// While older messages are still to be looked through, the posts that surely
   /// come next, maybe none, after one part of those.
-  async posts(place: Place, channel: number, after: Cursor | null, count: number): Promise<SomePosts & { next: Cursor | null; partial: boolean }> {
+  async posts(place: Place, channel: number, after: Cursor | null, count: number, newest = false): Promise<SomePosts & { next: Cursor | null; partial: boolean }> {
     for (let took = false; ; took = true) {
       const page = await this.run("read posts", async () => {
         await this.linkOver(place, channel);
         return this.readIndex(place, channel, async (index, tx, { from, time }) => {
-          const { posts, more } = await index.page(after, count);
+          const { posts, more } = await index.page(after, count, newest);
           const partial = from !== null;
-          // One written in before all that was taken in may still be missing.
-          const sure = partial ? posts.filter(([at]) => at > time) : posts;
+          // One written in before all that was taken in may still be missing,
+          // and by number one sent before it.
+          const reached = newest ? (from ?? 0) - 1 : time;
+          const sure = partial ? posts.filter(([at]) => at > reached) : posts;
           if (sure.length < count && partial && !took) return null;
-          const read: Cursor = [time, Infinity];
+          const read: Cursor = newest ? [from ?? 0, from ?? 0] : [time, Infinity];
           const last = sure.at(-1) ?? null;
           let next = more ? last : null;
           if (partial) next = sure.length === count ? last : after && isBefore(read, after) ? after : read;

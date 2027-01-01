@@ -786,7 +786,7 @@ fn a_page_of_posts_is_told_before_the_deletions_of_what_is_older_are_asked() {
     gone(&mut r);
     let posts = |p: &Pending| matches!(p, Pending::Posts { .. });
     for (before, given, next) in [(0, 40, 40), (40, 40, 0)] {
-        r.e.load_posts(ch, before);
+        r.e.load_posts(ch, before, false);
         let mut request = "limit 50 roots activity".to_owned();
         if before > 0 {
             request = format!("before {before} {request}");
@@ -1000,4 +1000,26 @@ fn headlines_are_read_fifty_roots_and_ten_pages_at_most() {
         (asked, told),
         (none, vec!["headlines of 0 roots, whole true".to_owned()])
     );
+}
+
+#[test]
+fn posts_by_when_they_were_sent_go_on_before_the_oldest_until_a_page_is_empty() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    gone(&mut r);
+    let posts = |p: &Pending| matches!(p, Pending::Posts { .. });
+    for (before, ids, next) in [(0, vec![50, 40], 40), (40, vec![], 0)] {
+        r.e.load_posts(ch, before, true);
+        assert!(!gone(&mut r).0[0].ends_with("activity"));
+        r.answer(
+            posts,
+            Reply::Messages(pb::Messages {
+                messages: ids.into_iter().map(|id| root(ch, id)).collect(),
+                ..Default::default()
+            }),
+        );
+        let told = r.e.take().1;
+        assert!(told.iter().any(|e| matches!(e,
+            Event::PostsRead { newest: true, next: Some(n), .. } if *n == next)));
+    }
 }

@@ -438,8 +438,8 @@ impl Outbox {
         padded_len(whole).unwrap_or(MAX_CIPHERTEXT_BYTES) + 64
     }
 
-    /// How a text of about `bytes` sealed goes out in `channel`, before it is
-    /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
+    /// How a text that takes `count` tokens goes out in `channel`, before it
+    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
     pub(crate) fn text_plan(
         &mut self,
@@ -448,7 +448,7 @@ impl Outbox {
         channel: Id,
         files: bool,
         wake: Option<&pb::Wake>,
-        bytes: usize,
+        count: usize,
     ) -> TextPlan {
         if !self.seals_in(around, channel) {
             return TextPlan::Signed;
@@ -465,7 +465,7 @@ impl Outbox {
                 (0, Class::Mention)
             }
         });
-        let texts = (channel, class, tokens::tokens_for_message(bytes));
+        let texts = (channel, class, count);
         let names = mention.map(|(channel, class)| (channel, class, 1));
         for (channel, class, count) in [Some(texts), names].into_iter().flatten() {
             match self.held_plan(around, out, channel, class, count) {
@@ -1174,7 +1174,7 @@ mod tests {
     use super::*;
     use crate::engine::tests::{T0, engine};
     use crate::names::names_keys::Read;
-    use crate::{Engine, Frame, Queued, Reply};
+    use crate::{Engine, Event, Frame, Queued, Reply};
 
     impl Engine {
         /// How a short text goes out.
@@ -1185,6 +1185,87 @@ mod tests {
                 TextPlan::Wait => None,
             }
         }
+    }
+
+    /// A text the server refuses for now is neither given back nor sent at
+    /// once: it goes when the wait the server named is over.
+    #[test]
+    fn a_text_over_the_limit_waits_and_goes_by_itself() {
+        let mut r = Read::joined();
+        let ch = r.channel;
+        let head = r.log().head_sequence;
+        r.e.queue_text(ch, Queued::text("hello"));
+        let (first, _) = r.send_queued(head).expect("it is sent");
+        r.e.events_mut().clear();
+        let why = "You're sending a lot. Your message goes in about 1 minute.";
+        let refusal = pb::Error {
+            code: ErrorCode::RateLimited.into(),
+            message: why.into(),
+            wait_ms: 60_000,
+            ..Default::default()
+        };
+        let until = r.e.now_ms() + 60_000;
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.answer(sends, Reply::Error(refusal));
+        let (_, events) = r.e.take();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Failed { message, unsent: None, .. } if message == why
+            )),
+            "{events:?}"
+        );
+        assert!(r.e.outbox().front(ch).is_some(), "it stays queued");
+
+        // Only what costs nothing may go meanwhile.
+        r.e.set_time(until - 1);
+        assert!(r.send_queued(head).is_none_or(|(m, _)| m.control));
+        assert_eq!(r.e.slots()[&ch].turn_at(), Some(until));
+
+        r.e.tick(until);
+        let (again, _) = r.send_queued(head).expect("it goes by itself");
+        assert_eq!(again.send_id, first.send_id);
+    }
+
+    /// A headline costs more than its bytes, and the app asks for that many.
+    #[test]
+    fn a_headline_asks_for_the_tokens_it_needs() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        let head = r.log().head_sequence;
+        let closed = pb::Content {
+            kind: Some(pb::content::Kind::PostState(pb::PostState {
+                target: 7,
+                ..Default::default()
+            })),
+        };
+        let post = crate::ThreadRef {
+            id: 7,
+            hash: [0; 32],
+        };
+        let bytes = r.e.sealed_bytes(&closed);
+        r.e.outbox_mut()
+            .queue_mut(ch)
+            .push_back(Outgoing::Text(Queued::placed(closed, Some(post))));
+        assert!(r.send_queued(head).is_none(), "it waits for tokens");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
+        let [(of, Class::Send, blinded)] = &asked[..] else {
+            panic!("one batch for its texts");
+        };
+        let needs = tokens::tokens_for_message(bytes, true);
+        assert_eq!((*of, blinded.blinded.len()), (ch, needs));
+
+        answer(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none(), "nothing goes signed in");
+        let posted = r.e.take_sealed().pop().expect("it goes sealed").1;
+        let frame = pb::ClientFrame::decode(posted.as_slice()).unwrap();
+        let Some(Request::SendMessage(sent)) = frame.request else {
+            panic!("no text");
+        };
+        assert!(sent.headline);
+        let takes = tokens::tokens_for_message(sent.envelope.len(), true);
+        assert_eq!(sent.payment.map(|p| p.tokens.len()), Some(takes));
     }
 
     /// Answers the fetch under way with tokens for `period`.

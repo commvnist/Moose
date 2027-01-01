@@ -304,7 +304,7 @@ impl Messages {
 
 /// Looks at `page`, a page of a forum's posts before message `before`, which
 /// isn't read yet.
-pub(crate) fn posts_page(before: u64, page: &pb::Messages) -> PostsPage {
+pub(crate) fn posts_page(before: u64, newest: bool, page: &pb::Messages) -> PostsPage {
     let posts = page
         .messages
         .iter()
@@ -317,9 +317,16 @@ pub(crate) fn posts_page(before: u64, page: &pb::Messages) -> PostsPage {
         })
         .collect();
     let oldest = page.messages.iter().map(|m| m.id).min();
-    // Not the same page again and again, whatever the server says.
-    let next = if before == 0 || page.next < before {
+    // A plain page says nothing of where to go on: before its oldest, until
+    // one is empty.
+    let next = if newest {
+        oldest.unwrap_or(0)
+    } else {
         page.next
+    };
+    // Not the same page again and again, whatever the server says.
+    let next = if before == 0 || next < before {
+        next
     } else {
         0
     };
@@ -373,19 +380,27 @@ pub(crate) fn pin_page(messages: &[pb::StoredMessage]) -> PinPage {
 }
 
 /// Asks for a page of the posts of forum `channel` last answered before
-/// message `before` (0: the first).
-pub(crate) fn load_posts(out: &mut Out, channel: Id, before: u64) {
-    out.ask(
-        Pending::Posts { channel, before },
-        Request::GetHistory(pb::GetHistory {
-            channel,
-            before,
-            limit: HISTORY_PAGE,
-            deleted_roots: true,
-            by_activity: true,
-            ..Default::default()
-        }),
-    );
+/// message `before` (0: the first), or with `newest` of those sent before it:
+/// a plain page of the messages outside threads.
+pub(crate) fn load_posts(out: &mut Out, channel: Id, before: u64, newest: bool) {
+    let mut history = pb::GetHistory {
+        channel,
+        before,
+        limit: HISTORY_PAGE,
+        deleted_roots: true,
+        by_activity: !newest,
+        ..Default::default()
+    };
+    // The rows that carry keys are read with the channel, and are no posts.
+    if newest {
+        history.set_control(pb::ControlRows::Without);
+    }
+    let pending = Pending::Posts {
+        channel,
+        before,
+        newest,
+    };
+    out.ask(pending, Request::GetHistory(history));
 }
 
 /// Asks for the `page`th page of the headlines in the threads of `roots`,

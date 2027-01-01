@@ -588,6 +588,8 @@ pub enum Event {
     PostsRead {
         channel: Id,
         before: u64,
+        /// As it was asked: by when posts were sent.
+        newest: bool,
         next: Option<u64>,
         posts: Vec<PostRead>,
     },
@@ -834,8 +836,11 @@ pub struct Message {
     /// The thread its sender put it in, as sealed: the app shows it there
     /// only under a root whose `hash` is this one's.
     pub thread: Option<ThreadRef>,
-    /// A forum post's title, as sealed; empty for none.
+    /// A forum post's title, or on an edit of one the new title, as sealed;
+    /// empty for none.
     pub title: String,
+    /// As [`rich::Shown::tags`], of a forum post or an edit of one.
+    pub tags: Option<Vec<u32>>,
     /// The SHA-256 of its envelope, which replies and pin lists name it by.
     pub hash: [u8; 32],
     /// From history: the server's count of replies in the thread it roots,
@@ -863,6 +868,9 @@ pub struct Message {
     /// on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
     pub server_knows: bool,
+    /// Its sender has Manage Messages in this forum channel, judged as it
+    /// arrived; false outside forums.
+    pub by_moderator: bool,
 }
 
 /// A text a person wrote here that its server hasn't taken: one queued
@@ -945,6 +953,8 @@ pub struct ThreadRef {
 pub const MAX_PINS: usize = 50;
 /// A forum post title's most characters.
 pub const MAX_TITLE: usize = 100;
+/// Tags a forum post may have.
+pub const MAX_POST_TAGS: usize = 5;
 /// Pages of pin lists read back for one that counts.
 const PIN_PAGES: u8 = 5;
 const PIN_PAGE: u32 = 20;
@@ -1001,7 +1011,8 @@ impl Message {
             call: shown.call,
             history,
             thread: None,
-            title: String::new(),
+            title: shown.title,
+            tags: shown.tags,
             first_sent_at: 0,
             hash: at.hash,
             replies: 0,
@@ -1012,6 +1023,7 @@ impl Message {
             webhook_gone: false,
             command: None,
             server_knows: false,
+            by_moderator: false,
         }
     }
 }
@@ -1204,6 +1216,7 @@ enum Pending {
     Posts {
         channel: Id,
         before: u64,
+        newest: bool,
     },
     /// A page of the thread message `root` roots.
     Thread {
@@ -1518,10 +1531,12 @@ impl Queued {
         self.thread
     }
 
-    /// A forum post's title; empty for anything else.
+    /// A forum post's title, or the one an edit gives it; empty for anything
+    /// else.
     fn title(&self) -> &str {
         match &self.content.kind {
             Some(pb::content::Kind::Text(t)) => &t.title,
+            Some(pb::content::Kind::Edit(e)) => &e.title,
             _ => "",
         }
     }

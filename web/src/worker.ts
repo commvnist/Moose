@@ -101,8 +101,6 @@ import type {
   Push,
   ChatMessage,
   Draft,
-  CustomEmoji,
-  LinkPreview,
   ConversationScreen,
   Envelope,
   Handover,
@@ -144,12 +142,13 @@ import {
   shownInline,
   REPORTED,
 } from "./shared/protocol";
-import { ForumReading, type Answer as PostsAnswer } from "./forum";
+import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
+import { rich, setPostState } from "./worker/posts";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
 import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
-import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
+import { changes, clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
 import { editsMessage, isSentAgain, namingNow, numberOf } from "./shared/rich";
 import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayStore, saysFull, setApp } from "./shared/disk";
 import { dayOf } from "./shared/dates";
@@ -2909,7 +2908,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "postsRead":
-        pageCame(postsAsked, `${c.host}#${event.channel}:${event.before}`, event.next === null ? null : { next: event.next, posts: event.posts });
+        pageCame(postsAsked, `${c.host}#${event.channel}:${event.before}:${event.newest}`, event.next === null ? null : { next: event.next, posts: event.posts });
         break;
       case "threadRead":
         pageCame(threadAsked, `${c.host}#${event.channel}/${event.root}:${event.before}`, event.next === null ? null : { next: event.next, ids: event.ids, had: event.had });
@@ -3271,7 +3270,7 @@ const beforeJumps = new WeakMap<object, Map<number, Promise<Map<string, KeptMess
 /// back only in what is kept.
 function arrived(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, m: KeptMessage, conversation: boolean) {
   const notify = () => {
-    if (!m.reaction && !m.edit) notices.notifyOf(where, k, m, conversation);
+    if (changes(m) === undefined) notices.notifyOf(where, k, m, conversation);
   };
   const place = placeOf(where, k);
   const { messages } = k.screen;
@@ -3456,6 +3455,7 @@ const wanted = new Set<string>();
 /// from the server, once the channel's first page is here, so none of that
 /// page is taken for one asked for.
 async function fetchPinned(c: Conn, channel: number) {
+  (readings.get(c.screen.messages)?.get(channel) as Partial<ForumReading> | undefined)?.headline?.();
   const session = engineOf(c);
   if (!session) return;
   const missing = () => {
@@ -4030,7 +4030,7 @@ function received(
   // and where it is kept (History.keep does the same for one kept only
   // there), so it is found by what it says now.
   const list: (ChatMessage & Pick<KeptMessage, "shown">)[] = k.screen.messages[m.channel] ?? [];
-  for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id };
+  for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id, ...(e.title ? { title: e.title } : {}), ...(e.tags ? { tags: e.tags } : {}) };
   const there = list.find((x) => x.id === m.id);
   const unnamed = there && !there.hash ? there : undefined;
   // Kept before it is shown, so that what goes wrong there loses nothing.
@@ -4044,7 +4044,7 @@ function received(
     return null;
   }
   const target = m.edit && list.find((x) => edits(m, x));
-  if (target) change(list, target.id, { shown: { text: m.text, by: m.id } });
+  if (target) change(list, target.id, { shown: { text: m.text, by: m.id, ...(m.title ? { title: m.title } : {}), ...(m.tags ? { tags: m.tags } : {}) } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
   threadIn(k, m.channel)?.arrived(m);
   return m.deleted || m.disappeared || had ? null : m;
@@ -4172,7 +4172,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
       if (list[root]?.replies) changeAt(list, root, oneLess(list[root], m));
     }
     lists[channel] = list
-      .filter((m) => !((m.edit || m.reaction) && m.targetRef === ref))
+      .filter((m) => !(changes(m) !== undefined && m.targetRef === ref))
       .map((m) => (found.has(m) ? emptied(m, hidden) : m));
   }
 }
@@ -4246,11 +4246,11 @@ function markQueued(where: string, k: Emptying): boolean {
         const deleting = deletions.some(([c, id]) => c === channel && id === numberOf(m) && !(Number.isInteger(m.id) && list[at + 1] && numberOf(list[at + 1]) === m.id));
         // Of several, the last to go is the one that will show.
         const edit = edits.findLast((e) => e.channel === channel && e.target === numberOf(m) && e.targetRef === m.ref);
-        const saving = edit && { text: edit.text, emoji: edit.emoji, previews: edit.previews };
+        const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), ...(edit.tags ? { tags: edit.tags } : {}), emoji: edit.emoji, previews: edit.previews };
         const key = editKey(where, channel, numberOf(m));
         // By its ref too: a server may answer the id with another message.
         const refused = keptEdits.get(key);
-        const its = refused?.why && refused.ref === m.ref ? { text: refused.text, why: refused.why } : undefined;
+        const its = refused?.why && refused.ref === m.ref ? { text: refused.text, ...(refused.title ? { title: refused.title } : {}), ...(refused.tags ? { tags: refused.tags } : {}), why: refused.why } : undefined;
         // Its words went with the message, but for one that is only not shown.
         if (its && m.deleted && !m.disappeared) keepEdit(key, null);
         const kept = its && !saving && !m.deleted ? its : undefined;
@@ -4297,7 +4297,7 @@ function keepEdit(key: string, edit: KeptEdit | null) {
 function editRefused(
   where: string,
   k: Emptying & { screen: { notice: string | null; failures: number } },
-  { channel, target, targetRef, text }: UnsentEdit,
+  { channel, target, targetRef, title, tags, text }: UnsentEdit,
   message: string,
 ) {
   // The engine says so of any text.
@@ -4306,7 +4306,7 @@ function editRefused(
   k.screen.failures += 1;
   const key = editKey(where, channel, target);
   if (editedGone(where, key, targetRef)) keepEdit(key, null);
-  else if (!holds(editsIn(sessionIn(k)), where, key, { text, ref: targetRef })) keepEdit(key, { text, why, ref: targetRef });
+  else if (!holds(editsIn(sessionIn(k)), where, key, { text, ref: targetRef })) keepEdit(key, { text, ...(title ? { title } : {}), ...(tags ? { tags } : {}), why, ref: targetRef });
 }
 
 /// Whether the message with ref `ref` that the edit under `key` is of was
@@ -4446,37 +4446,6 @@ function tellDeleting(keys: string[]) {
   }
 }
 
-/// What a message carries beyond its text and files, leaving out what it
-/// lacks.
-function rich(m: {
-  ref?: string;
-  replyTo?: number | null;
-  targetRef?: string | null;
-  emoji?: CustomEmoji[];
-  previews?: LinkPreview[];
-  reaction?: ChatMessage["reaction"] | null;
-  edit?: ChatMessage["edit"] | null;
-  disappearsAfter?: number;
-  received?: number;
-  disappeared?: boolean;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "disappearsAfter" | "received" | "disappeared">> {
-  const out: ReturnType<typeof rich> = {};
-  if (m.ref) out.ref = m.ref;
-  if (m.replyTo != null) out.replyTo = m.replyTo;
-  if (m.targetRef) out.targetRef = m.targetRef;
-  if (m.emoji?.length) out.emoji = m.emoji;
-  if (m.previews?.length) out.previews = m.previews;
-  if (m.reaction) {
-    const { target, emoji, custom, remove } = m.reaction;
-    out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
-  }
-  if (m.edit) out.edit = { target: m.edit.target };
-  if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;
-  if (m.received !== undefined) out.received = m.received;
-  if (m.disappeared) out.disappeared = true;
-  return out;
-}
-
 /// A message deleted for everyone, as the log says: it goes from the
 /// screen and from what this device kept. One deleted while this device
 /// heard nothing stays as last seen.
@@ -4495,7 +4464,7 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const removed = list.filter((m) => m.id === id || (m.thread?.id === id && (!of || of.has(m.id))));
   const named = (m: ChatMessage) =>
     removed.some(
-      (r) => r.ref !== undefined && m.targetRef === r.ref && (m.edit?.target === r.id || m.reaction?.target === r.id),
+      (r) => r.ref !== undefined && m.targetRef === r.ref && changes(m) === r.id,
     );
   const gone = [...new Set([id, ...removed.map((m) => m.id), ...list.filter(named).map((m) => m.id)])];
   // Dropped here before it leaves the screen, so that what goes wrong there
@@ -4753,12 +4722,8 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
       ...shelf,
       history,
       place: place ?? { where, root: "" },
-      ask: (before) => askPosts(where, k, channel, before),
-      fetch: (id) => {
-        if (unsettledIn(where, k, channel)) return;
-        sessionIn(k)?.load_messages(channel, JSON.stringify([id]));
-        sessionOf(where)?.flush();
-      },
+      ask: (before, newest) => askPosts(where, k, channel, before, newest),
+      ...forumAsks(channel, () => (unsettledIn(where, k, channel) ? null : sessionIn(k)), () => sessionOf(where)?.flush(), () => (k.screen as Screen).pins?.[channel] ?? []),
     });
   } else {
     if (!history || !place || !(first || bare)) return null;
@@ -4802,7 +4767,7 @@ function threadReading(c: Conn): ThreadReading | null {
   };
   const isIn = (list: ChatMessage[]) => {
     const replies = new Set(list.filter((m) => m.thread?.id === its.id && m.thread.hash === its.hash).map((m) => m.id));
-    return (m: ChatMessage) => replies.has(m.id) || replies.has(m.reaction?.target ?? m.edit?.target ?? -1);
+    return (m: ChatMessage) => replies.has(m.id) || replies.has(changes(m) ?? -1);
   };
   const all = () => messages[channel] ?? [];
   const reading: ThreadReading = new ThreadReading({
@@ -4860,8 +4825,8 @@ function endWaits(conn: Conn) {
 
 /// Asks the server of `k` for the posts of `channel` last written in before
 /// message `before`.
-const askPosts = (where: string, k: Keeper, channel: number, before: number) =>
-  askPage(postsAsked, `${where}#${channel}:${before}`, where, k, channel, (session) => session.load_posts(channel, before));
+const askPosts = (where: string, k: Keeper, channel: number, before: number, newest: boolean) =>
+  askPage(postsAsked, `${where}#${channel}:${before}:${newest}`, where, k, channel, (session) => session.load_posts(channel, before, newest));
 
 /// Asks the server of `c` for the messages before message `before` in the
 /// thread message `root` of `channel` begins.
@@ -5082,7 +5047,7 @@ function sweepShown(where: string, k: Sweeping, until: number, hidden: number): 
         if (!gone.has(m.id) && !places.has(m.id)) continue;
         m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
         forgotten(k.screen.messages, channel, m.id);
-        if (m.reaction || m.edit) continue;
+        if (changes(m) !== undefined) continue;
         postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
         if (!isDue(m, until)) continue;
         keepEdit(editKey(where, channel, m.id), null);
@@ -6869,6 +6834,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     channel: u.channel,
     ...(u.thread ? { thread: u.thread.id } : {}),
     ...(u.title ? { title: u.title } : {}),
+    ...(u.tags.length ? { tags: u.tags } : {}),
     text: u.text,
     at: u.queuedAt || Math.floor(Date.now() / 1000),
     files: u.attachments.map((a) => {
@@ -6888,6 +6854,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     text: u.text,
     ...(u.thread ? { thread: u.thread } : {}),
     ...(u.title ? { title: u.title } : {}),
+    ...(u.tags.length ? { tags: u.tags } : {}),
     ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
@@ -7228,6 +7195,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     previews: request.previews ?? [],
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
+    tags: request.tags,
     disappearsAfter: request.disappearsAfter,
   };
   // Tried again, it stays as long as it was to at first.
@@ -7358,7 +7326,7 @@ function restore(place: string, snapshot: string, host: string, document = keysO
     saver.found([{ place, text: b64(done) }]);
     keepUnsent(where, { ...pending, failed: true }, request);
   }
-  for (const { channel, target, targetRef, text, sendId, queuedAt } of editsIn(session)) {
+  for (const { channel, target, targetRef, title, tags, text, sendId, queuedAt } of editsIn(session)) {
     if (!waitedLong(queuedAt)) continue;
     const done = session.forget_queued(unb64(sendId));
     if (!done) continue;
@@ -7366,7 +7334,7 @@ function restore(place: string, snapshot: string, host: string, document = keysO
     const key = editKey(place, channel, target);
     const kept = keptEdits.get(key);
     // Not in place of a later one.
-    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ref: targetRef }));
+    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ...(title ? { title } : {}), ...(tags ? { tags } : {}), ref: targetRef }));
   }
   session.set_document(document, Date.now());
   return session;
@@ -15830,6 +15798,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         channel: request.channel,
         ...(request.thread ? { thread: request.thread.id } : {}),
         ...(request.title ? { title: request.title } : {}),
+        ...(request.tags?.length ? { tags: request.tags } : {}),
         text,
         at: Math.floor(Date.now() / 1000),
         files: files.map((u) => fileSvc.unplaced(u)),
@@ -15958,6 +15927,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
               kind: "edit",
               target: request.target,
               targetRef: request.targetRef,
+              ...(request.title ? { title: request.title.trim() } : {}),
+              tags: request.tags,
               text: request.text.trim(),
               emoji: request.emoji ?? [],
               previews: request.previews ?? [],
@@ -15972,7 +15943,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // In place of one that wasn't taken before.
         if (request.op === "edit") {
           const key = editKey(where, request.channel, request.target);
-          keepEdit(key, { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+          keepEdit(key, { text: request.text.trim(), ...(request.title ? { title: request.title.trim() } : {}), ...(request.tags ? { tags: request.tags } : {}), ref: request.targetRef, sent, sendId, tab: TAB });
           storageSvc.rememberUnstored(key, keptEdits.get(key)!);
         }
         target.flush();
@@ -16041,6 +16012,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The list names messages by number alone.
       if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
       session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
+      c.screen.notice = null;
+      flush(c);
+      return null;
+    }
+    case "setPostState": {
+      const c = shown(on);
+      if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
+      setPostState(engineOf(c)!, [...(c.screen.messages[request.channel] ?? []), ...(c.screen.loaded?.[request.channel] ?? [])], request);
       c.screen.notice = null;
       flush(c);
       return null;
@@ -16168,6 +16147,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const left = viewing.place !== place || viewing.channel !== request.channel;
       return opened === undefined || left ? readUpTo(place, placeKnown(place), request.channel) : opened;
     }
+    case "sortPosts":
+      return ((await reading(request)) as ForumReading | null)?.sort(request.by === "newest") ?? null;
     case "latest":
       await (await reading(request))?.rest();
       return null;

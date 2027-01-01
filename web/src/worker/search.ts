@@ -56,7 +56,7 @@ export class SearchService {
       /// newest first.
       pending: (wanted: string[]): SearchHit[] =>
         k.screen.pending
-          .filter((p) => channels.includes(p.channel) && matches(wanted, [plain(p.text), ...p.files.map((f) => f.name)].flatMap(words)))
+          .filter((p) => channels.includes(p.channel) && matches(wanted, [p.title ?? "", plain(p.text), ...p.files.map((f) => f.name)].flatMap(words)))
           .map((p) => ({
             where,
             channel: p.channel,

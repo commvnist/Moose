@@ -1,5 +1,6 @@
 //! What the person writes: queued, sent, deleted and given back.
 
+use crate::messages::post_state;
 use crate::outbox::Outbox;
 use crate::outbox::queues::{Dropped, Recalled, Silenced};
 use crate::*;
@@ -211,6 +212,9 @@ impl Engine {
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
         }
+        if let Some(pb::content::Kind::Edit(e)) = &mut queued.content.kind {
+            e.title = e.title.trim().to_owned();
+        }
         let reference = self.reference_of(&queued);
         // Still on its way: that try goes on.
         if self.is_queued(&queued.send_id) {
@@ -222,6 +226,47 @@ impl Engine {
             None => self.queue_text(channel, queued),
         }
         reference
+    }
+
+    /// Whether `sender` moderates the forum `channel`, as what they wrote
+    /// arrives.
+    pub(crate) fn is_moderator(&self, channel: Id, sender: &PublicKey) -> bool {
+        self.is_forum(channel)
+            && post_state::by_moderator(
+                self.replay.community.as_ref(),
+                sender,
+                channel,
+                self.out.clock.now,
+            )
+    }
+
+    /// Closes the forum post `post`, with ref `reference`, or marks it
+    /// solved, or takes that back: both said at once, quietly, in the post's
+    /// own thread. `lasting` is the post's ([`Sending::lasting`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_post_state(
+        &mut self,
+        channel: Id,
+        post: ThreadRef,
+        reference: [u8; 16],
+        closed: bool,
+        solved: bool,
+        lasting: Lasting,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        self.news();
+        if !self.is_forum(channel) {
+            return self.fail(Some(channel), "Only forum posts can be closed or solved.");
+        }
+        let content = post_state::content(post.id, &reference, closed, solved);
+        let mut queued = Queued::placed(content, Some(post));
+        queued.quiet = true;
+        queued.lasting = Lasting {
+            after: timer::counted(lasting.after),
+            ..lasting
+        };
+        self.queue_text(channel, queued);
     }
 
     /// How long a text written here now stays.
@@ -250,6 +295,9 @@ impl Engine {
             }
             if !forum_post && !t.title.is_empty() {
                 return Some("Only forum posts have titles.".into());
+            }
+            if !forum_post && !t.tags.is_empty() {
+                return Some("Only forum posts have tags.".into());
             }
             if t.attachments.len() > MAX_ATTACHMENTS {
                 return Some("Send up to 10 files at once.".into());
