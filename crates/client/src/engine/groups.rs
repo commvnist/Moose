@@ -99,11 +99,6 @@ impl Engine {
         self.groups_around().new_group(slot, at, head)
     }
 
-    /// [`Groups::may_be_claimed`].
-    pub(crate) fn may_be_claimed(&self, device: &PublicKey) -> bool {
-        self.groups.may_be_claimed(device, self.out.clock.now_ms)
-    }
-
     /// [`Groups::found_unclaimable`].
     pub(crate) fn found_unclaimable(&mut self, device: PublicKey, none: bool) {
         let now = self.out.clock.now_ms;
@@ -176,7 +171,7 @@ impl Engine {
     /// group or not.
     pub(crate) fn own_change_ordered(&mut self, slot: Id, started: bool) {
         if started {
-            self.groups.slots.entry(slot).or_default().alone_with = None;
+            self.groups.no_longer_alone(slot);
             for channel in self.groups.slot_carries(slot) {
                 self.stands_in_another(slot, channel);
             }
@@ -526,8 +521,7 @@ impl Engine {
 
     /// The slot's group took a step.
     pub(crate) fn stepped(&mut self, slot: Id) {
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let channels = group.map(Group::channels).unwrap_or_default();
+        let channels = self.groups.slot_carries(slot);
         for channel in channels {
             let (groups, around, _) = self.groups_parts();
             let ids = groups.stepped_in(&around, slot, channel);
@@ -655,15 +649,7 @@ impl Engine {
                 }
             }
             (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
-                let s = self.groups.slots.entry(slot).or_default();
-                if let Some(group) = &mut s.group {
-                    group.merge_own_commit(&self.device)?;
-                }
-                if let Some(previous) = s.previous.take() {
-                    previous.delete(&self.device)?;
-                }
-                s.sent_commit = None;
-                let started = std::mem::take(&mut s.unordered);
+                let started = self.groups.commit_accepted(&self.device, slot)?;
                 self.own_change_ordered(slot, started);
                 self.added_anew(slot);
                 self.change_taken(slot);
@@ -672,26 +658,22 @@ impl Engine {
                 if started && self.is_bounded(slot) && self.sending(slot) {
                     // What waits goes at once: a member who ends each new
                     // group has heard of this one by now.
-                    self.groups.slots.entry(slot).or_default().again = false;
+                    self.groups.sync_covered(slot);
                     self.follow_log(slot)?;
                     self.sync_slot(slot);
                 } else {
-                    self.groups.slots.entry(slot).or_default().busy = false;
+                    self.groups.step_over(slot);
                     self.sync_slot(slot);
                 }
             }
             (Pending::Segments { slot, page, .. }, Reply::Segments(list)) => {
-                if let Some(s) = self.groups.slots.get_mut(&slot) {
-                    s.segments_failed = 0;
-                }
+                self.groups.segments_came(slot);
                 self.segments(slot, &list.segments, page)?;
             }
             (Pending::Lease { slot, head }, Reply::CommitLease(_)) => {
                 // Synced again from the start: the group and log may have
                 // moved while the claim was under way.
-                let s = self.groups.slots.entry(slot).or_default();
-                s.lease = Some(head);
-                s.again = true;
+                self.groups.claim_granted(slot, head);
                 self.idle(slot);
             }
             (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
@@ -738,8 +720,8 @@ impl Engine {
                 rest,
             } => {
                 if code == ErrorCode::NotFound {
-                    let s = self.groups.slots.entry(slot).or_default();
-                    s.no_welcome.insert((candidate.group, candidate.epoch));
+                    self.groups
+                        .no_welcome(slot, candidate.group, candidate.epoch);
                 }
                 self.try_welcomes(slot, rest);
             }
@@ -771,14 +753,8 @@ impl Engine {
             // Refused for what it asks, so one by one they would be too: all
             // are asked for together again.
             Pending::Claims { slot, .. } => {
-                if let Some(s) = self.groups.slots.get_mut(&slot) {
-                    s.claims.clear();
-                }
-                if self.groups.slots.get(&slot).is_some_and(|s| s.unordered) {
-                    self.drop_unordered(slot)?;
-                }
-                let s = self.groups.slots.entry(slot).or_default();
-                s.turn_at = Some(self.out.clock.now_ms + CLAIMS_AGAIN_MS);
+                let again = self.out.clock.now_ms + CLAIMS_AGAIN_MS;
+                self.groups.claims_refused(&self.device, slot, again)?;
                 self.idle(slot);
             }
             // It may have been ordered all the same: the group's commits say,
@@ -786,24 +762,13 @@ impl Engine {
             Pending::Commit { slot }
                 if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable) =>
             {
-                self.groups.slots.entry(slot).or_default().busy = false;
+                self.groups.step_over(slot);
                 self.refused_as_behind(slot);
             }
             Pending::Commit { slot } => {
-                let s = self.groups.slots.entry(slot).or_default();
-                s.sent_commit = None;
-                let head = s.group.as_ref().and_then(Group::head);
-                let follows = head.filter(|_| !s.unordered).map(|h| h.sequence);
-                if let Some(group) = &mut s.group {
-                    group.discard_own_commit(&self.device)?;
-                    self.keep(Keep::Now);
-                }
-                let s = self.groups.slots.entry(slot).or_default();
-                if s.unordered {
-                    // Another commit was ordered first.
-                    self.drop_unordered(slot)?;
-                }
-                self.groups.slots.entry(slot).or_default().busy = false;
+                let follows = self
+                    .groups
+                    .commit_refused(&self.device, &mut self.out, slot)?;
                 match code {
                     ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
                         if code == ErrorCode::StaleHead {
@@ -822,9 +787,7 @@ impl Engine {
                         } else {
                             newest
                         };
-                        let s = self.groups.slots.entry(slot).or_default();
-                        s.not_before = Some((at, until));
-                        s.turn_at = Some(at);
+                        self.groups.held_back(slot, at, until);
                         self.idle(slot);
                     }
                     // Looked at again once the move is through.
@@ -839,16 +802,10 @@ impl Engine {
             // the group without an answer loses the keys it would bring.
             Pending::Segments { slot, of, page }
                 if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable)
-                    && self
-                        .groups
-                        .slots
-                        .get(&slot)
-                        .is_some_and(|s| s.segments_failed < SEGMENTS_FAILED_WAITS_MS.len()) =>
+                    && self.groups.asks_segments_again(slot) =>
             {
                 let (channel, group) = of.map_or_else(|| (self.lead(slot), slot), |c| (c, 0));
-                let s = self.groups.slots.get_mut(&slot).expect("checked above");
-                let at = self.out.clock.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
-                s.segments_failed += 1;
+                let at = self.groups.segments_failed(slot, self.out.clock.now_ms);
                 self.queue_request_at(
                     at,
                     Pending::Segments { slot, of, page },
@@ -873,9 +830,7 @@ impl Engine {
                 // fetches a commit made, and the claim is tried for again.
                 ErrorCode::AlreadyDone => {
                     let until = self.out.clock.now_ms + LEASE_AGAIN_MS;
-                    let s = self.groups.slots.entry(slot).or_default();
-                    s.lease_held_until = Some(until);
-                    s.again = true;
+                    self.groups.claim_held_elsewhere(slot, until);
                     self.idle(slot);
                 }
                 // Newer entries came while the claim was under way. The server
@@ -883,9 +838,7 @@ impl Engine {
                 // it is made without the claim, or whoever joins would wait
                 // for as long as others keep joining.
                 ErrorCode::StaleHead => {
-                    let s = self.groups.slots.entry(slot).or_default();
-                    s.lease = Some(head);
-                    s.again = true;
+                    self.groups.claim_granted(slot, head);
                     self.idle(slot);
                     self.fetch_entries();
                 }

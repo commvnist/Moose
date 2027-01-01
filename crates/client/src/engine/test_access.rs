@@ -467,6 +467,11 @@ impl Engine {
         self.groups.unclaimable_mut()
     }
 
+    /// [`crate::groups::Groups::may_be_claimed`].
+    pub(crate) fn may_be_claimed(&self, device: &PublicKey) -> bool {
+        self.groups.may_be_claimed(device, self.out.clock.now_ms)
+    }
+
     pub(crate) fn clear_inflight_requests(&mut self) {
         self.out.requests.clear_inflight_requests();
     }

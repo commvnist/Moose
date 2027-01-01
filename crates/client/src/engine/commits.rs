@@ -1,6 +1,7 @@
 //! The channels' groups: which there are, their commits, and keeping in
 //! step with them.
 
+use crate::groups::commit::{CommitWith, Made};
 use crate::groups::place::Looking;
 use crate::*;
 
@@ -473,7 +474,7 @@ impl Engine {
             .find(|&c| self.may_send(c))
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
-        let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let group = self.groups.group_of(slot);
         let renew = group.map(|g| moose_e2ee::encryption::Renew {
             regardless: self.groups_around().returned(g, readers),
             if_added: self.asked_anew(slot, g),
@@ -483,125 +484,36 @@ impl Engine {
         let wrong = wrong.then(|| (self.server_ahead(), self.slot_newest(slot)));
         let server_now = self.session.server_clock().at(self.out.clock.now);
         let names_key = names_key.and_then(|id| self.names.names_keys().get(&id));
-        // A group that ended while an answer was out commits nothing.
-        let Some(s) = self
-            .groups
-            .slots
-            .get_mut(&slot)
-            .filter(|s| s.group.is_some())
-        else {
-            return Ok(());
-        };
-        let claims = std::mem::take(&mut s.claims);
-        let group = s.group.as_mut().expect("checked above");
-        let epoch = group.epoch();
-        // By a wrong clock others' packages aren't valid yet, or no more: a
-        // group started so would leave them out, and is left to others. So
-        // while the server is yet to say its time again.
-        if let Some((ahead, newest)) = wrong
-            && s.unordered
-            && group.start() > 0
-            && (claims.values().flatten()).any(|p| match ahead {
-                Some(_) => moose_e2ee::encryption::addable_by(p, server_now),
-                None => moose_e2ee::encryption::is_misdated(p),
-            })
-        {
-            let wait = match (ahead, s.time_unheard) {
-                (None, 0 | 1) => CLOCK_UNHEARD_WAIT_MS,
-                _ => WRONG_CLOCK_WAIT_MS,
-            };
-            let at = self.out.clock.now_ms + wait;
-            (s.not_before, s.turn_at) = (Some((at, newest)), Some(at));
-            self.drop_unordered(slot)?;
-            self.idle(slot);
-            if ahead.is_none() {
-                let waits = &mut self
-                    .groups
-                    .slots
-                    .get_mut(&slot)
-                    .expect("present")
-                    .time_unheard;
-                *waits += 1;
-                match *waits {
-                    1 => self.out.tell(Event::TimeUnheard),
-                    2 => {
-                        let message = "Your device's clock was changed, and this server hasn't said what time it is since. This channel's encryption can't be repaired until it does. Check your clock, then close Moose and open it again.";
-                        self.fail(Some(channel), message.to_owned());
-                    }
-                    _ => {}
-                }
-                return Ok(());
-            }
-            let message = "Your device's clock is more than 5 minutes off, so it can't repair this channel's encryption. Set it to update automatically.";
-            self.fail(Some(channel), message.to_owned());
-            return Ok(());
-        }
-        let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
-        // A group started here is committed even alone, so the server
-        // orders it.
-        self.device.carry_newest_names_key(names_key);
-        let made = (self.device).reconcile_renewing(
-            group,
+        let with = CommitWith {
             readers,
-            &renew.unwrap_or_default(),
-            &packages,
-            s.unordered,
-        );
-        self.device.carry_newest_names_key(None);
-        let made = match made {
-            Ok(made) => made,
-            // What a member's own commit put into the group keeps anyone from
-            // changing it: another takes its place.
-            Err(_) if !s.unordered => return self.replace_in_turn(slot, epoch),
-            Err(e) => {
-                self.drop_unordered(slot)?;
-                self.idle(slot);
-                self.fail(
-                    Some(channel),
-                    format!("This channel's encryption couldn't be changed ({e})."),
-                );
-                return Ok(());
-            }
+            channel,
+            request_group,
+            renew,
+            names_key,
+            wrong_clock: wrong,
+            server_now,
         };
-        s.time_unheard = 0;
-        match made {
-            Some(commit) => {
-                s.sent_commit = Some(commit.commit.clone());
-                let unreadable_at = s.unreadable_at.filter(|_| s.unordered);
-                let had = |d: &PublicKey| {
-                    claims
-                        .get(d)
-                        .is_some_and(|c| c.as_ref().is_some_and(|p| !p.is_empty()))
-                };
-                self.groups.had_packages(had);
-                // Sealing it used a secret up, and it may wait its turn.
-                self.keep(Keep::Now);
-                self.request(
-                    Pending::Commit { slot },
-                    Request::SubmitCommit(pb::SubmitCommit {
-                        group: request_group,
-                        channel,
-                        epoch,
-                        commit: commit.commit,
-                        welcome: commit.welcome.unwrap_or_default(),
-                        tree: commit.tree.unwrap_or_default(),
-                        head_sequence: readers.head.sequence,
-                        unreadable_at,
-                    }),
-                );
+        match self
+            .groups
+            .make_commit(&mut self.device, &mut self.out, slot, with)?
+        {
+            Made::Done => Ok(()),
+            Made::InStep => self.in_step(slot),
+            Made::Replace(epoch) => self.replace_in_turn(slot, epoch),
+            Made::Failed(message) => {
+                self.idle(slot);
+                self.fail(Some(channel), message);
                 Ok(())
             }
-            // Nothing changes: the devices to add have no packages (a
-            // listed device that never connected here), or none that can be
-            // used; they are asked for again later, not with every message.
-            None => {
-                for device in claims.into_keys() {
-                    // Counted already where the server had none.
-                    if self.may_be_claimed(&device) {
-                        self.found_unclaimable(device, false);
-                    }
+            Made::Misdated { time_unheard } => {
+                self.idle(slot);
+                if time_unheard {
+                    self.groups.time_unheard(&mut self.out, slot, channel);
+                } else {
+                    let message = "Your device's clock is more than 5 minutes off, so it can't repair this channel's encryption. Set it to update automatically.";
+                    self.fail(Some(channel), message.to_owned());
                 }
-                self.in_step(slot)
+                Ok(())
             }
         }
     }

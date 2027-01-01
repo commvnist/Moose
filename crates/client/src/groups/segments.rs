@@ -6,7 +6,7 @@ use moose_e2ee::encryption::LeavingChannel;
 use moose_proto::v1 as pb;
 
 use super::{Around, Groups};
-use crate::Request;
+use crate::{Request, SEGMENTS_FAILED_WAITS_MS};
 
 impl Groups {
     /// With shared groups: the channels the slot's group ran for where it
@@ -138,5 +138,27 @@ impl Groups {
                 (Some(channel), pb::GetSegments { channel, group: 0 })
             };
         Some((of, Request::GetSegments(request)))
+    }
+
+    /// The server answered about the slot's segments.
+    pub(crate) fn segments_came(&mut self, slot: Id) {
+        if let Some(s) = self.slots.get_mut(&slot) {
+            s.segments_failed = 0;
+        }
+    }
+
+    /// Whether a question the server failed at is asked again.
+    pub(crate) fn asks_segments_again(&self, slot: Id) -> bool {
+        let failed = self.slots.get(&slot).map(|s| s.segments_failed);
+        failed.is_some_and(|n| n < SEGMENTS_FAILED_WAITS_MS.len())
+    }
+
+    /// The server failed at a question about the slot's segments: when it is
+    /// asked again ([`Groups::asks_segments_again`]).
+    pub(crate) fn segments_failed(&mut self, slot: Id, now: u64) -> u64 {
+        let s = self.slots.get_mut(&slot).expect("checked above");
+        let at = now + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
+        s.segments_failed += 1;
+        at
     }
 }

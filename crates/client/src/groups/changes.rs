@@ -185,6 +185,19 @@ impl Groups {
         }
     }
 
+    /// The server has no welcome for this device from the change to `group`
+    /// at `epoch`: not asked about at each newer one.
+    pub(crate) fn no_welcome(&mut self, slot: Id, group: Vec<u8>, epoch: u64) {
+        let s = self.slots.entry(slot).or_default();
+        s.no_welcome.insert((group, epoch));
+    }
+
+    /// The group in `slot` stands where this device started it: it may be
+    /// nobody else's no longer.
+    pub(crate) fn no_longer_alone(&mut self, slot: Id) {
+        self.slots.entry(slot).or_default().alone_with = None;
+    }
+
     /// A member was taken out, who may have been the one that spoiled groups:
     /// one that waits to be replaced is now.
     pub(crate) fn rounds_forgotten(&mut self, now: u64) {
