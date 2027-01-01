@@ -1051,4 +1051,68 @@ mod tests {
             Ahead::There { same: false }
         ));
     }
+
+    /// A copy is read and left by the session alone: what it may do follows
+    /// from where it reads.
+    #[test]
+    fn a_copy_is_read_relayed_to_and_left_by_what_the_session_is_lent_alone() {
+        const SINCE_MS: u64 = 1_000_000;
+        let (log, identity) = (founded(), SigningKey::generate());
+        let now = SINCE_MS / 1000 + moose_core::community::FAILOVER_AFTER_SECONDS;
+        let around = |community, fetching| Around {
+            community,
+            identity: &identity,
+            fetching,
+            clock: Clock {
+                now,
+                now_ms: now * 1000,
+                set_back_ms: 0,
+            },
+        };
+        let (held, unheld) = (around(Some(&log), false), around(None, false));
+        let mut session = Session::new("hub.example", Intent::SignIn);
+        session.set_space(3);
+        session.seem_signed_in();
+        session.set_member(true);
+        let mut out = Out::default();
+        let at = |s: &Session| (s.server_name().to_owned(), s.space());
+
+        // Only with the log, and once.
+        assert!(session.may_read_at(&unheld, "home.example").is_err());
+        assert!(session.may_read_at(&held, "home.example").is_ok());
+        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_none());
+        session.reads_at(&mut out, "home.example", 9);
+        assert_eq!(at(&session), ("home.example".into(), 9));
+        assert!(session.may_read_at(&held, "home.example").is_err());
+        assert!(out.requests.reads_only());
+
+        // A failover takes the whole log and a hub long out of reach.
+        let fetching = around(Some(&log), true);
+        assert!(session.fail_over(&fetching, &mut out, SINCE_MS).is_none());
+        let later = SINCE_MS + 1000;
+        assert!(session.fail_over(&held, &mut out, later).is_none());
+        assert!(out.requests.queued_requests().is_empty());
+        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_some());
+        assert_eq!(out.requests.queued_requests().len(), 1);
+
+        // Through the home it is written to, and none is due.
+        session.starts_relaying(&mut out);
+        assert!(!out.requests.reads_only());
+        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_none());
+
+        // The relay's end goes out on the replica's space, which is left only
+        // once the caller has dropped the connection.
+        let left = session.leaves_copy(&mut out).unwrap();
+        let (frames, events) = out.take();
+        let end = pb::ClientFrame {
+            request_id: 0,
+            space: 9,
+            request: Some(Request::ToHub(pb::ToHub::default())),
+        };
+        assert_eq!((frames, events), (vec![end.encode_to_vec()], Vec::new()));
+        assert_eq!(at(&session), ("home.example".into(), 9));
+        session.back_at(left);
+        assert_eq!(at(&session), ("hub.example".into(), 3));
+        assert!(session.leaves_copy(&mut out).is_none());
+    }
 }
