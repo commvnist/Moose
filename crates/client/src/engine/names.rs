@@ -6,11 +6,12 @@ use crate::layout::{Layout, Seen};
 use crate::names::behind::{Commitment, Written};
 use crate::names::called::{Called, Last};
 use crate::names::lost::Refused;
-use crate::names::telling::text_channels;
-use crate::names::{Around, Names, NamesView, Standing, ToSubmit};
+use crate::names::telling::{PAGES_COME_MS, text_channels};
+use crate::names::{Around, Came, Names, Standing, ToSubmit};
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::*;
+use moose_e2ee::encryption::Head;
 
 /// What names may see, of the parts of the engine that are lent to it.
 fn around<'a>(
@@ -22,6 +23,7 @@ fn around<'a>(
     clock: Clock,
 ) -> Around<'a> {
     Around {
+        identity: &keys.identity,
         document: &keys.document,
         session,
         seen: Seen {
@@ -420,13 +422,126 @@ impl Engine {
         c: &Community,
         change: &Change,
     ) -> (Option<NamesKey>, Option<pb::NamesKeyStep>) {
-        let (view, standing) = (NamesView::new(self), self.names_standing());
-        self.names.names_key_for(&view, standing, c, change)
+        let (around, standing) = (self.names_around(), self.names_standing());
+        self.names.names_key_for(&around, standing, c, change)
     }
 
     pub(crate) fn waits_for_names_key(&self, c: &Community, change: &Change) -> bool {
-        let (view, standing) = (NamesView::new(self), self.names_standing());
-        self.names.waits_for_names_key(&view, standing, c, change)
+        let (around, standing) = (self.names_around(), self.names_standing());
+        self.names.waits_for_names_key(&around, standing, c, change)
+    }
+
+    pub(crate) fn names_key_carried(&self, slot: Id, head: Option<Head>) -> Option<KeyId> {
+        self.names
+            .names_key_carried(&self.names_around(), slot, head)
+    }
+
+    /// The names key that seals what is written now, if this device was given it.
+    pub fn names_key(&self) -> Option<NamesKey> {
+        self.names.names_key(self.replay.community.as_ref())
+    }
+
+    /// The names key for a link to carry.
+    pub fn names_key_for_links(&self) -> Option<NamesKey> {
+        self.names
+            .names_key_for_links(self.replay.community.as_ref())
+    }
+
+    /// The newest names key this device holds.
+    pub fn newest_names_key_held(&self) -> Option<NamesKey> {
+        self.names
+            .newest_names_key_held(self.replay.community.as_ref())
+    }
+
+    /// Has the device carry the log's first names key, where it is held.
+    fn carry_names_key(&mut self) {
+        let community = self.replay.community.as_ref();
+        if let Some(key) = self.names.first_names_key(community) {
+            self.device.carry_names_key(key);
+        }
+    }
+
+    /// Takes a names key from `from`. A new one is carried, may open
+    /// statuses, and may make another due.
+    fn take_names_key(&mut self, key: NamesKey, from: Option<PublicKey>) -> Came {
+        let community = self.replay.community.as_ref();
+        let came = self.names.take_names_key(community, key, from);
+        if let Came::New = came {
+            self.carry_names_key();
+            self.reopen_statuses();
+            self.plan_names_key();
+        }
+        came
+    }
+
+    /// Offers a names key (from an invite, a link or an engine before this one):
+    /// kept, and used once the log names its id.
+    pub fn offer_names_key(&mut self, key: NamesKey) {
+        if let Came::New = self.take_names_key(key, None) {
+            self.names.offered(&mut self.out);
+        }
+    }
+
+    pub(crate) fn learn_names_keys(&mut self) {
+        let Some(c) = &self.replay.community else {
+            return;
+        };
+        match self.names.learn_names_keys(c, &self.keys.identity) {
+            Came::Known => {}
+            Came::New => {
+                self.reopen_statuses();
+                self.carry_names_key();
+            }
+        }
+    }
+
+    pub(crate) fn offer_carried_names_keys(&mut self, channel: Id, heard: &CarriedNamesKeys) {
+        if let Some(id) = self.learn_carried_names_keys(heard) {
+            self.heard_names_key(channel, id);
+        }
+    }
+
+    pub(crate) fn learn_carried_names_keys(&mut self, heard: &CarriedNamesKeys) -> Option<KeyId> {
+        if let Some(key) = heard
+            .first
+            .filter(|key| self.names_key_id_of(key).is_some())
+        {
+            self.offer_names_key(key);
+        }
+        let key = heard.newest?;
+        let id = self.names_key_id_of(&key);
+        if id.is_some() {
+            self.offer_names_key(key);
+        } else {
+            // Kept until the log names it; nothing to save yet.
+            let _ = self.take_names_key(key, Some(heard.from));
+        }
+        id
+    }
+
+    fn names_key_id_of(&self, key: &NamesKey) -> Option<KeyId> {
+        self.names
+            .names_key_id_of(self.replay.community.as_ref(), key)
+    }
+
+    /// The log is read to its end, and `unnamed` where it names no key though
+    /// this member is to give it one.
+    pub(crate) fn names_caught_up(&mut self, unnamed: bool) {
+        // A log founded before names were sealed gets a key from its
+        // owner's device, once a session.
+        if self.names.starts_naming(unnamed) {
+            let (key, id) = moose_core::names::new_key(&self.keys.identity);
+            self.offer_names_key(key);
+            self.changes_mut()
+                .push_back(moose_core::names::naming(&id).into());
+        }
+        // One this device made may have landed as it closed, untold.
+        if self.signed_in() && self.names.looks_at_telling() {
+            self.plan_telling(PAGES_COME_MS);
+        }
+        self.names.forget_due();
+        self.plan_names_key();
+        self.plan_binding();
     }
 
     /// What `member` is called, wherever they are: here, gone, or under another

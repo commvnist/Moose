@@ -34,7 +34,7 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.session.set_signed_in(false);
-        self.names_disconnected();
+        self.names.names_disconnected(self.out.clock.now_ms);
         self.session.clear_door();
         self.calls.voice_disconnected();
         self.moderation.disconnected();

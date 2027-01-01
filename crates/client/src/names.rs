@@ -3,12 +3,11 @@
 //! says they are called.
 //!
 //! The names keys held and waiting, telling and leaving schedules, lost-key
-//! state, member bindings and the log-name cache are private here. The engine
-//! reaches them through its own methods, and the names logic reads and changes
-//! engine state through [`host::NamesHost`] (which gives the inputs it reads
-//! and the effects it asks for) and [`host::NamesView`] where it only reads.
-//! The `impl Engine` wrappers in this file still have full access to the
-//! engine's fields.
+//! state, member bindings and the log-name cache are private here. What names
+//! decide by is lent to them ([`Around`], [`Standing`]), and what they ask and
+//! tell goes to `Out`; the sequences with other modules are in
+//! `engine/names.rs`. Telling a key still reads and changes engine state
+//! through [`host::NamesHost`], and [`host::NamesView`] where it only reads.
 
 pub(crate) mod behind;
 pub(crate) mod called;
@@ -26,16 +25,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::Community;
-use moose_core::keys::PublicKey;
+use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::names::{KeyId, NamesKey, NamesKeys};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
 use crate::session::Session;
-use crate::{
-    CarriedNamesKeys, Engine, Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE,
-};
+use crate::{Engine, Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE};
 use host::NamesHost;
 pub(crate) use host::NamesView;
 use moose_e2ee::encryption::Head;
@@ -43,6 +40,8 @@ use telling::Telling;
 
 /// What names are read and decided by, and may not change.
 pub(crate) struct Around<'a> {
+    /// This identity's key: names keys are made and opened with it.
+    pub(crate) identity: &'a SigningKey,
     /// The identity document, as this device holds it.
     pub(crate) document: &'a Signed,
     pub(crate) session: &'a Session,
@@ -79,6 +78,13 @@ pub(crate) struct Standing {
     /// This device is in step, and the group of each text channel holds it
     /// alone, with nothing of it left to read.
     pub(crate) alone: bool,
+}
+
+/// Whether names keys came or became the log's that weren't known before.
+#[must_use = "the device may have one to carry, and statuses may open"]
+pub(crate) enum Came {
+    Known,
+    New,
 }
 
 /// What is to follow where names may have queued a change.
@@ -294,12 +300,12 @@ impl Names {
         self.names_keys.get(&c?.names_key_id?)
     }
 
-    fn names_key(&self, view: &NamesView<'_>) -> Option<NamesKey> {
-        self.names_keys.get(&view.community()?.names_key_newest?)
+    pub(crate) fn names_key(&self, c: Option<&Community>) -> Option<NamesKey> {
+        self.names_keys.get(&c?.names_key_newest?)
     }
 
-    fn names_key_for_links(&self, view: &NamesView<'_>) -> Option<NamesKey> {
-        self.names_keys.opens_most(view.community()?)
+    pub(crate) fn names_key_for_links(&self, c: Option<&Community>) -> Option<NamesKey> {
+        self.names_keys.opens_most(c?)
     }
 
     /// Until when the log's newest names key is waited for (ms), where it
@@ -308,31 +314,30 @@ impl Names {
         self.newest_missing.as_ref().map(|m| m.until())
     }
 
-    fn newest_names_key_held(&self, c: Option<&Community>) -> Option<NamesKey> {
+    pub(crate) fn newest_names_key_held(&self, c: Option<&Community>) -> Option<NamesKey> {
         self.names_keys.newest(c?)
     }
 
     pub(crate) fn names_key_for(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         standing: Standing,
         c: &Community,
         change: &Change,
     ) -> (Option<NamesKey>, Option<pb::NamesKeyStep>) {
-        let key = self.names_key(view);
+        let key = self.names_key(around.community());
         let removes = matches!(change, Change::Kick(_) | Change::Ban(_));
         let held = self.names_keys.roots().len();
         // Whoever leaves names no key, nor whoever could tell it to nobody.
         let due = (c.names_key_due || removes || held > 1)
             && !matches!(change, Change::Leave(_))
-            && self.names_key_reaches(&view.around().seen, c);
+            && self.names_key_reaches(&around.seen, c);
         let community = c.kind == pb::SpaceKind::Community;
         let lacks = key.is_none() && moose_core::names::writes_name(change, community);
         if (held > 0 && (due || lacks))
-            || (held == 0 && lacks && self.may_start_over(&view.around(), standing, change))
+            || (held == 0 && lacks && self.may_start_over(around, standing, change))
         {
-            let (key, step) =
-                moose_core::names::next_step(&view.keys().identity, c, &self.names_keys);
+            let (key, step) = moose_core::names::next_step(around.identity, c, &self.names_keys);
             (Some(key), Some(step))
         } else {
             (key, None)
@@ -346,7 +351,7 @@ impl Names {
     /// or whose member said so.
     pub(crate) fn waits_for_names_key(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         standing: Standing,
         c: &Community,
         change: &Change,
@@ -355,16 +360,16 @@ impl Names {
         c.names_key_newest.is_some()
             && moose_core::names::writes_name(change, community)
             && self.names_keys.roots().is_empty()
-            && !self.may_start_over(&view.around(), standing, change)
+            && !self.may_start_over(around, standing, change)
     }
 
     pub(crate) fn names_key_carried(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         slot: Id,
         head: Option<Head>,
     ) -> Option<KeyId> {
-        let c = view.community()?;
+        let c = around.community()?;
         let telling = self.names_key_telling.as_ref();
         let telling = telling.filter(|t| t.waits.contains(&slot)).map(|t| t.id);
         let held = |id: &KeyId| self.names_keys.get(id).is_some();
@@ -374,7 +379,7 @@ impl Names {
                 c.names_key(&moose_core::names::check(&key))
             })
         };
-        let since = view.slot_newest(slot);
+        let since = around.seen.slot_newest(slot);
         telling
             .filter(held)
             .or_else(newest)
@@ -382,29 +387,23 @@ impl Names {
             .filter(|_| head.is_some_and(|head| head.sequence >= since))
     }
 
-    pub(crate) fn names_key_id_of(&self, view: &NamesView<'_>, key: &NamesKey) -> Option<KeyId> {
-        view.community()?.names_key(&moose_core::names::check(key))
+    pub(crate) fn names_key_id_of(&self, c: Option<&Community>, key: &NamesKey) -> Option<KeyId> {
+        c?.names_key(&moose_core::names::check(key))
     }
 
-    fn carry_names_key(&mut self, host: &mut NamesHost<'_>) {
-        let key = self.first_names_key(host.community());
-        if let Some(key) = key {
-            host.carry_names_key(key);
-        }
-    }
-
-    fn take_names_key(
+    /// A names key from `from`, or from nobody in particular: held where the
+    /// log `c` names it, else kept until it does.
+    pub(crate) fn take_names_key(
         &mut self,
-        host: &mut NamesHost<'_>,
+        c: Option<&Community>,
         key: NamesKey,
         from: Option<PublicKey>,
-    ) -> bool {
+    ) -> Came {
         let waiting = &mut self.names_keys_waiting;
         if self.names_keys.holds(&key) || waiting.iter().any(|(k, _)| *k == key) {
-            return false;
+            return Came::Known;
         }
-        let community = host.community();
-        if !community.is_some_and(|c| self.names_keys.learn(c, key)) {
+        if !c.is_some_and(|c| self.names_keys.learn(c, key)) {
             let theirs = |(_, of): &(NamesKey, Option<PublicKey>)| from.is_some() && *of == from;
             let many = waiting.iter().filter(|w| theirs(w)).count() >= NAMES_KEYS_WAITING_OF_ONE;
             if many && let Some(oldest) = waiting.iter().position(theirs) {
@@ -414,31 +413,26 @@ impl Names {
             }
             waiting.push((key, from));
         }
-        self.carry_names_key(host);
-        host.reopen_statuses();
-        host.plan_names_key(self);
-        true
+        Came::New
     }
 
-    fn offer_names_key(&mut self, host: &mut NamesHost<'_>, key: NamesKey) -> bool {
-        if self.take_names_key(host, key, None) {
-            self.names_moved = true;
-            host.keep(Keep::State);
-            true
-        } else {
-            false
-        }
+    /// A key that was offered is new: what names are shown by may change, and
+    /// it is to be saved.
+    pub(crate) fn offered(&mut self, out: &mut Out) {
+        self.names_moved = true;
+        out.keep(Keep::State);
     }
 
-    fn learn_names_keys(&mut self, host: &mut NamesHost<'_>) {
-        let Some(c) = host.community() else { return };
+    /// Brings the keys held in step with the log `c`, which may name more
+    /// than it did.
+    pub(crate) fn learn_names_keys(&mut self, c: &Community, identity: &SigningKey) -> Came {
         let named = c.names_ids.len();
         let before = std::mem::replace(&mut self.names_keys_named, named);
         if named == before {
-            return;
+            return Came::Known;
         }
         let new = c.names_ids[before..].iter();
-        let made = new.filter_map(|id| moose_core::names::recover(&host.keys().identity, id));
+        let made = new.filter_map(|id| moose_core::names::recover(identity, id));
         let made: Vec<_> = made.collect();
         for key in made {
             self.names_keys.learn(c, key);
@@ -452,27 +446,28 @@ impl Names {
             }
         }
         self.names_moved = true;
-        host.reopen_statuses();
-        self.carry_names_key(host);
+        Came::New
     }
 
-    fn names_caught_up(&mut self, host: &mut NamesHost<'_>, unnamed: bool) {
-        // A log founded before names were sealed gets a key from its
-        // owner's device, once a session.
-        if unnamed && !self.naming_sent {
-            self.naming_sent = true;
-            let (key, id) = moose_core::names::new_key(&host.keys().identity);
-            self.offer_names_key(host, key);
-            host.changes_mut()
-                .push_back(moose_core::names::naming(&id).into());
-        }
-        // One this device made may have landed as it closed, untold.
-        if host.signed_in() && !std::mem::replace(&mut self.names_key_looked, true) {
-            self.plan_telling(host, telling::PAGES_COME_MS);
-        }
+    /// Whether a key is to be made for a log that names none (`unnamed`):
+    /// true once a session.
+    #[must_use = "the key has to be made"]
+    pub(crate) fn starts_naming(&mut self, unnamed: bool) -> bool {
+        let starts = unnamed && !self.naming_sent;
+        self.naming_sent |= starts;
+        starts
+    }
+
+    /// Whether this connection has yet to look at what is to be told: true
+    /// once.
+    #[must_use = "it has to be looked at"]
+    pub(crate) fn looks_at_telling(&mut self) -> bool {
+        !std::mem::replace(&mut self.names_key_looked, true)
+    }
+
+    /// The time to name a key is to be drawn again.
+    pub(crate) fn forget_due(&mut self) {
         self.names_key_due_at = None;
-        host.plan_names_key(self);
-        host.plan_binding(self);
     }
 
     /// Brings what follows from what was read and answered, which has no
@@ -496,8 +491,8 @@ impl Names {
         }
     }
 
-    fn names_disconnected(&mut self, host: &mut NamesHost<'_>) {
-        self.names_away.get_or_insert(host.now_ms());
+    pub(crate) fn names_disconnected(&mut self, now_ms: u64) {
+        self.names_away.get_or_insert(now_ms);
         self.names_key_looked = false;
         self.names_ask = None;
     }
@@ -533,7 +528,6 @@ impl Engine {
         self.names.names_key_to_tell(&NamesView::new(self))
     }
 
-    #[cfg(test)]
     pub(crate) fn plan_telling(&mut self, after: u64) {
         self.with_names(|names, host| names.plan_telling(host, after));
     }
@@ -595,22 +589,6 @@ impl Engine {
             .map(|c| moose_core::names::shown(c, &self.names.names_keys))
     }
 
-    /// The names key that seals what is written now, if this device was given it.
-    pub fn names_key(&self) -> Option<NamesKey> {
-        self.names.names_key(&NamesView::new(self))
-    }
-
-    /// The names key for a link to carry.
-    pub fn names_key_for_links(&self) -> Option<NamesKey> {
-        self.names.names_key_for_links(&NamesView::new(self))
-    }
-
-    /// The newest names key this device holds.
-    pub fn newest_names_key_held(&self) -> Option<NamesKey> {
-        self.names
-            .newest_names_key_held(self.replay.community.as_ref())
-    }
-
     /// The names keys this device holds, for `names::show`.
     pub fn names_keys(&self) -> &NamesKeys {
         self.names.names_keys()
@@ -644,52 +622,6 @@ impl Engine {
         self.names.first_names_key(self.replay.community.as_ref())
     }
 
-    /// Offers a names key (from an invite, a link or an engine before this one):
-    /// kept, and used once the log names its id.
-    pub fn offer_names_key(&mut self, key: NamesKey) {
-        self.with_names(|names, host| {
-            names.offer_names_key(host, key);
-        });
-    }
-
-    pub(crate) fn learn_names_keys(&mut self) {
-        self.with_names(|names, host| names.learn_names_keys(host));
-    }
-
-    pub(crate) fn offer_carried_names_keys(&mut self, channel: Id, heard: &CarriedNamesKeys) {
-        if let Some(id) = self.learn_carried_names_keys(heard) {
-            self.heard_names_key(channel, id);
-        }
-    }
-
-    pub(crate) fn learn_carried_names_keys(&mut self, heard: &CarriedNamesKeys) -> Option<KeyId> {
-        if let Some(key) = heard
-            .first
-            .filter(|key| self.names_key_id_of(key).is_some())
-        {
-            self.offer_names_key(key);
-        }
-        let key = heard.newest?;
-        let id = self.names_key_id_of(&key);
-        if id.is_some() {
-            self.offer_names_key(key);
-        } else {
-            self.with_names(|names, host| {
-                names.take_names_key(host, key, Some(heard.from));
-            });
-        }
-        id
-    }
-
-    fn names_key_id_of(&self, key: &NamesKey) -> Option<KeyId> {
-        self.names.names_key_id_of(&NamesView::new(self), key)
-    }
-
-    pub(crate) fn names_key_carried(&self, slot: Id, head: Option<Head>) -> Option<KeyId> {
-        self.names
-            .names_key_carried(&NamesView::new(self), slot, head)
-    }
-
     pub(crate) fn keep_anew(&mut self, waiting: &[Change]) {
         self.names.anew.retain(|c| waiting.iter().any(|a| a == c));
     }
@@ -706,14 +638,6 @@ impl Engine {
 
     pub(crate) fn remember_anew(&mut self, change: &Change) {
         self.names.anew.push(change.clone());
-    }
-
-    pub(crate) fn names_caught_up(&mut self, unnamed: bool) {
-        self.with_names(|names, host| names.names_caught_up(host, unnamed));
-    }
-
-    pub(crate) fn names_disconnected(&mut self) {
-        self.with_names(|names, host| names.names_disconnected(host));
     }
 
     pub(crate) fn reset_names_keys_named(&mut self) {

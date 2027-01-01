@@ -272,6 +272,7 @@ fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
     let session = Session::default();
     let document = Signed::default();
     let around = Around {
+        identity: &built.newcomer,
         document: &document,
         session: &session,
         seen: Seen {

@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 
-use super::{Around, Names};
-use crate::requests::unanswered::Asked;
+use super::Names;
 use crate::{Channel, Engine, Id, Keep, Keys, Slot};
 
 /// Engine's synchronous inputs and effects for the names state: names keys
@@ -65,10 +64,6 @@ impl<'a> NamesHost<'a> {
         &mut self.engine.messages.channels
     }
 
-    pub(super) fn signed_in(&self) -> bool {
-        self.engine.signed_in()
-    }
-
     pub(super) fn is_reading(&self) -> bool {
         self.engine.is_reading()
     }
@@ -85,28 +80,8 @@ impl<'a> NamesHost<'a> {
         self.engine.reads_texts(channel)
     }
 
-    pub(super) fn changes_mut(&mut self) -> &mut VecDeque<Asked> {
-        self.engine.changes_mut()
-    }
-
     pub(super) fn keep(&mut self, what: Keep) {
         self.engine.keep(what);
-    }
-
-    pub(super) fn reopen_statuses(&mut self) {
-        self.engine.reopen_statuses();
-    }
-
-    pub(super) fn carry_names_key(&mut self, key: moose_core::names::NamesKey) {
-        self.engine.device.carry_names_key(key);
-    }
-
-    pub(super) fn plan_binding(&mut self, state: &mut Names) {
-        self.with_state(state, |engine| engine.plan_binding());
-    }
-
-    pub(super) fn plan_names_key(&mut self, state: &mut Names) {
-        self.with_state(state, |engine| engine.plan_names_key());
     }
 
     pub(super) fn sync_slot(&mut self, state: &mut Names, slot: Id) {
@@ -121,11 +96,6 @@ pub(crate) struct NamesView<'a>(&'a Engine);
 impl<'a> NamesView<'a> {
     pub(crate) fn new(engine: &'a Engine) -> Self {
         Self(engine)
-    }
-
-    /// What those read that no longer go by a view.
-    pub(super) fn around(&self) -> Around<'a> {
-        self.0.names_around()
     }
 
     pub(super) fn now(&self) -> u64 {
