@@ -666,9 +666,11 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
     let mut copies = Vec::new();
     for (waiting, space) in [(1i64, 21u8), (2, 22)] {
         let (app, listed) = (a.app.clone(), listed.clone());
+        let part = app.media.copy_part(&listed.id, space.into());
+        std::fs::write(&part, [space; 4]).unwrap();
         copies.push(tokio::spawn(async move {
             app.media
-                .store_copy(space.into(), &listed, &[space; 4], None)
+                .store_copy(space.into(), &listed, &part, None)
                 .await
                 .unwrap()
         }));
@@ -692,7 +694,12 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
     let (space, _) = holds_file(a).await.unwrap();
     assert_eq!(std::fs::read(file_of(a)).unwrap(), [space as u8; 4]);
     for space in [21, 22] {
-        let served = a.app.media.serve_copy(space, [7; 16]).await.into_body();
+        let served = a
+            .app
+            .media
+            .serve_copy(space, [7; 16], &Default::default())
+            .await
+            .into_body();
         let bytes = axum::body::to_bytes(served, 4).await.unwrap();
         assert_eq!(bytes, [space as u8; 4][..]);
     }

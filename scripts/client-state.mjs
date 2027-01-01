@@ -244,6 +244,7 @@ const PINNED = {
     [62, "singular Edit edit"],
     [63, "singular uint64 edited_in"],
     [64, "singular uint64 tried_at"],
+    [65, "singular bytes set"],
   ],
   "SavedGroup": [
     [1, "singular uint64 name"],
@@ -559,6 +560,8 @@ const PINNED_IMPORTED = {
     [2, "singular uint32 number"],
     [3, "singular bytes made_from"],
     [4, "singular LibraryFiles files"],
+    [5, "singular bool withdrawn"],
+    [6, "singular string reason"],
   ],
   "LinkPreview": [
     [1, "singular string url"],

@@ -295,7 +295,9 @@ pub async fn note(server: &TestServer, space: u64, listed: &pb::PeerBlob) {
 /// [`note`], then `bytes` as what its hub sent for it.
 pub async fn bring(server: &TestServer, space: u64, listed: &pb::PeerBlob, bytes: &[u8]) {
     note(server, space, listed).await;
-    let stored = server.app.media.store_copy(space, listed, bytes, None);
+    let part = server.app.media.copy_part(&listed.id, space as i64);
+    std::fs::write(&part, bytes).unwrap();
+    let stored = server.app.media.store_copy(space, listed, &part, None);
     assert_eq!(stored.await.unwrap(), CopiedFile::Stored);
 }
 
@@ -379,6 +381,63 @@ type Asked = (String, Option<String>);
 /// What a request for a path is answered in place of the body given.
 type Changing = Box<dyn FnMut(&str, Vec<u8>) -> Vec<u8> + Send>;
 
+/// What a [`Recorder`] does to one request's answer instead of passing it on.
+pub enum Meant {
+    /// No answer from the server behind.
+    Fails,
+    /// The connection is lost after this many bytes of the body.
+    CutAfter(usize),
+    /// Nothing more comes after this many bytes, and the connection stays.
+    Silent(usize),
+    /// The body comes in this many pieces, each after this long.
+    Slowly(usize, Duration),
+    /// The body, and then bytes for ever.
+    Endless,
+}
+type Meddling = Box<dyn FnMut(&str) -> Option<Meant> + Send>;
+type Ranged = (String, Option<String>);
+
+/// `body` as `meant` has it arrive.
+fn meddled(body: Vec<u8>, meant: &Meant) -> axum::body::Body {
+    use futures_util::StreamExt as _;
+    type Piece = std::io::Result<Vec<u8>>;
+    let at_once = Duration::ZERO;
+    let pieces: Vec<(Duration, Piece)> = match *meant {
+        Meant::Fails | Meant::Endless => vec![(at_once, Ok(body))],
+        Meant::CutAfter(n) => vec![
+            (at_once, Ok(body[..n].to_vec())),
+            // What was sent is on its way before the connection goes.
+            (
+                Duration::from_millis(300),
+                Err(std::io::Error::other("cut")),
+            ),
+        ],
+        Meant::Silent(n) => vec![(at_once, Ok(body[..n].to_vec()))],
+        Meant::Slowly(pieces, every) => body
+            .chunks(body.len().div_ceil(pieces))
+            .map(|piece| (every, Ok(piece.to_vec())))
+            .collect(),
+    };
+    let stream = futures_util::stream::iter(pieces).then(|(wait, piece)| async move {
+        tokio::time::sleep(wait).await;
+        piece
+    });
+    match meant {
+        Meant::Silent(_) => {
+            axum::body::Body::from_stream(stream.chain(futures_util::stream::pending()))
+        }
+        Meant::Endless => {
+            let more = futures_util::stream::repeat_with(|| Ok(vec![0; 1024]));
+            let more = more.then(|piece: Piece| async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                piece
+            });
+            axum::body::Body::from_stream(stream.chain(more))
+        }
+        _ => axum::body::Body::from_stream(stream),
+    }
+}
+
 /// Stands between servers and notes what each request asks for, and the
 /// door that came with it.
 #[derive(Clone)]
@@ -389,6 +448,9 @@ pub struct Recorder {
     /// whose server is off.
     behind: Arc<Mutex<Option<webauthn_rs::prelude::Url>>>,
     changing: Arc<Mutex<Option<Changing>>>,
+    meddling: Arc<Mutex<Option<Meddling>>>,
+    /// Each request's path and its `Range`.
+    ranges: Arc<Mutex<Vec<Ranged>>>,
 }
 
 impl Recorder {
@@ -401,6 +463,8 @@ impl Recorder {
             asked: Arc::default(),
             behind: Arc::default(),
             changing: Arc::default(),
+            meddling: Arc::default(),
+            ranges: Arc::default(),
         };
         let noting = recorder.clone();
         let router = axum::Router::new()
@@ -431,6 +495,18 @@ impl Recorder {
         *self.changing.lock().unwrap() = Some(Box::new(change));
     }
 
+    /// Has `meddle` say for each request what becomes of its answer.
+    pub fn meddle(&self, meddle: impl FnMut(&str) -> Option<Meant> + Send + 'static) {
+        *self.meddling.lock().unwrap() = Some(Box::new(meddle));
+    }
+
+    /// The `Range` of each request so far whose path holds `part`, in turn.
+    pub fn ranges(&self, part: &str) -> Vec<Option<String>> {
+        let ranges = self.ranges.lock().unwrap();
+        let asked = ranges.iter().filter(|(at, _)| at.contains(part));
+        asked.map(|(_, range)| range.clone()).collect()
+    }
+
     /// The paths asked for, without what follows a `?`.
     pub fn paths(&self) -> Vec<String> {
         let asked = self.asked.lock().unwrap();
@@ -457,6 +533,18 @@ impl Recorder {
         let door = parts.headers.get(moose_server::doors::HEADER);
         let door = door.map(|door| door.to_str().unwrap().to_owned());
         self.asked.lock().unwrap().push((path.clone(), door));
+        let range = parts.headers.get(header::RANGE);
+        let range = range.map(|range| range.to_str().unwrap().to_owned());
+        self.ranges.lock().unwrap().push((path.clone(), range));
+        let meant = self
+            .meddling
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|meddle| meddle(&path));
+        if let Some(Meant::Fails) = meant {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
         let behind = self.behind.lock().unwrap().clone();
         let Some(behind) = behind else {
             return StatusCode::BAD_GATEWAY.into_response();
@@ -476,6 +564,13 @@ impl Recorder {
         };
         let (status, mut headers) = (answer.status(), answer.headers().clone());
         headers.remove(header::TRANSFER_ENCODING);
+        if let Some(meant) = meant {
+            if let Meant::Endless = meant {
+                headers.remove(header::CONTENT_LENGTH);
+            }
+            let body = answer.bytes().await.unwrap().to_vec();
+            return (status, headers, meddled(body, &meant)).into_response();
+        }
         if self.changing.lock().unwrap().is_some() {
             let body = answer.bytes().await.unwrap().to_vec();
             headers.remove(header::CONTENT_LENGTH);

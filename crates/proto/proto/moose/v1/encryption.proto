@@ -343,6 +343,10 @@ message LibraryVersion {
   uint32 number = 2;      // a document's version, from 1; 0 for a release
   bytes made_from = 3;    // a document: the ref (as Text.reply_ref) of the version it was made from
   LibraryFiles files = 4;
+  // As LibraryEdit's: what a version sent again says of itself, where the
+  // edit that said it was lost.
+  bool withdrawn = 5;
+  string reason = 6;
 }
 
 // Files added later to a version, beside its own list, which never changes.

@@ -67,6 +67,9 @@ pub(crate) struct Session {
     /// this device signed in.
     hub_clears: bool,
     max_file: u64,
+    /// The largest file of a library channel, and the most in one release.
+    max_library_file: u64,
+    max_release_files: u32,
     door: String,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
@@ -128,6 +131,8 @@ impl Default for Session {
             moving_tries: 0,
             hub_clears: false,
             max_file: 0,
+            max_library_file: 0,
+            max_release_files: 0,
             door: String::new(),
             published: false,
             packages_held: (Vec::new(), 0),
@@ -692,6 +697,8 @@ impl Session {
     pub(crate) fn takes(&mut self, ready: &mut pb::Ready, now: u64) {
         self.hub_clears = ready.message_timer;
         self.max_file = ready.max_file;
+        self.max_library_file = ready.max_library_file;
+        self.max_release_files = ready.max_release_files;
         self.door = std::mem::take(&mut ready.door);
         self.server_clock.heard(ready.server_time, now);
     }
@@ -876,6 +883,14 @@ impl Session {
 
     pub(crate) fn max_file(&self) -> u64 {
         self.max_file
+    }
+
+    pub(crate) fn max_library_file(&self) -> u64 {
+        self.max_library_file
+    }
+
+    pub(crate) fn max_release_files(&self) -> u32 {
+        self.max_release_files
     }
 
     pub(crate) fn door(&self) -> Option<&str> {

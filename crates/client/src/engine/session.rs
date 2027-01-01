@@ -322,6 +322,18 @@ impl Engine {
         self.session.max_file()
     }
 
+    /// The largest file a library channel takes here, as [`Engine::max_file`];
+    /// 0 where it takes none.
+    pub fn max_library_file(&self) -> u64 {
+        self.session.max_library_file()
+    }
+
+    /// The most files in one release here, never more than
+    /// [`MAX_RELEASE_FILES`](crate::MAX_RELEASE_FILES).
+    pub fn max_release_files(&self) -> u32 {
+        self.session.max_release_files().min(MAX_RELEASE_FILES)
+    }
+
     /// The secret path a private server's addresses start with, as it said
     /// when this device signed in; none anywhere else. Kept out of logs and
     /// of this engine's saved state.

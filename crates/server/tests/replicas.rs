@@ -12,9 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::kept::*;
+use common::sets::{change, item, library, open_set, per_channel, publishing, send};
 use common::*;
 use moose_core::address::Host;
+use moose_server::config::NetworkConfig;
+use moose_server::network::Invite;
 use moose_server::peer::{self, PullError};
+use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
 const A: &str = "a.example";
@@ -1753,4 +1757,639 @@ async fn a_copy_s_groups_are_at_the_last_step_it_holds_at_any_moment() {
         steps(b, id).await == (3, 2)
     })
     .await;
+}
+
+/// a.example and b.example, b reaching a through `way`.
+async fn through(way: &Recorder, configure: impl Fn(&mut Config)) -> Vec<TestServer> {
+    servers_each(&[A, B], |i, _, c| {
+        c.recount_every = Duration::from_secs(1);
+        configure(c);
+        if i == 1 {
+            way.between(c, A);
+        }
+    })
+    .await
+}
+
+/// The file [`stored_file`]'s messages carry, made `len` bytes that tell
+/// where each came from.
+async fn large_file(server: &TestServer, space: u64, len: usize) -> Vec<u8> {
+    stored_file(server, space).await;
+    let bytes: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+    std::fs::write(file_of(server), &bytes).unwrap();
+    sqlx::query("UPDATE blobs SET size = $2 WHERE id = $1")
+        .bind([7u8; 16].as_slice())
+        .bind(len as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = bytes + $1 - 4")
+        .bind(len as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    bytes
+}
+
+/// How many whole files `server` holds that a message carries.
+async fn whole_files(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blobs WHERE complete AND message IS NOT NULL")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Has b keep Bob's copy of a conversation on a with a file of `len` bytes,
+/// and answers the servers, the copy's id and the file.
+async fn copying_a_file(
+    way: &Recorder,
+    len: usize,
+    configure: impl Fn(&mut Config),
+) -> (Vec<TestServer>, u64, Vec<u8>) {
+    let all = through(way, configure).await;
+    let chat = conversation(&all[0], pb::SpaceKind::Direct).await;
+    let bytes = large_file(&all[0], chat.space, len).await;
+    let mut at_b_bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    (all, id, bytes)
+}
+
+/// Whether `range` asks for a file from past its start.
+fn goes_on(range: &Option<String>) -> bool {
+    let from = range.as_deref().and_then(|r| r.strip_prefix("bytes="));
+    let from = from.and_then(|r| r.strip_suffix('-'));
+    from.is_some_and(|from| from.parse::<u64>().is_ok_and(|from| from > 0))
+}
+
+/// Makes the first request for a file go as `meant`.
+fn first_file(way: &Recorder, meant: Meant) {
+    let mut meant = Some(meant);
+    way.meddle(move |path| path.contains("/blobs/").then(|| meant.take()).flatten());
+}
+
+#[tokio::test]
+async fn a_copy_cut_off_goes_on_where_it_stood() {
+    let way = Recorder::start().await;
+    first_file(&way, Meant::CutAfter(100_000));
+    let (all, _, bytes) = copying_a_file(&way, 300_000, |_| {}).await;
+    let b = &all[1];
+    until("the file", || async { whole_files(b).await == 1 }).await;
+    assert_eq!(std::fs::read(file_of(b)).unwrap(), bytes);
+    let ranges = way.ranges("/blobs/");
+    assert_eq!(ranges[0], None);
+    assert!(ranges[1..].iter().any(goes_on), "{ranges:?}");
+}
+
+#[tokio::test]
+async fn a_slow_hub_isnt_given_up_while_bytes_come() {
+    let way = Recorder::start().await;
+    // Three seconds in all, and never two without a byte.
+    first_file(&way, Meant::Slowly(6, Duration::from_millis(500)));
+    let (all, _, bytes) = copying_a_file(&way, 60_000, |c| {
+        c.copy_file_idle = Duration::from_secs(2);
+    })
+    .await;
+    let b = &all[1];
+    until("the file", || async { whole_files(b).await == 1 }).await;
+    assert_eq!(std::fs::read(file_of(b)).unwrap(), bytes);
+    assert_eq!(way.ranges("/blobs/"), [None]);
+}
+
+#[tokio::test]
+async fn a_silent_hub_is_given_up() {
+    let way = Recorder::start().await;
+    first_file(&way, Meant::Silent(20_000));
+    let (all, _, bytes) = copying_a_file(&way, 60_000, |c| {
+        c.copy_file_idle = Duration::from_secs(1);
+    })
+    .await;
+    let b = &all[1];
+    // Asked again, which the silent answer never ends by itself to allow.
+    until("the file", || async { whole_files(b).await == 1 }).await;
+    assert_eq!(std::fs::read(file_of(b)).unwrap(), bytes);
+    let ranges = way.ranges("/blobs/");
+    assert!(ranges[1..].iter().any(goes_on), "{ranges:?}");
+}
+
+/// A message carrying a file of `len` bytes, its id all `tag`, appears in
+/// `channel` of `space` on `server`; the file's bytes.
+async fn post_file(
+    server: &TestServer,
+    (space, channel): (u64, u64),
+    tag: u8,
+    len: usize,
+) -> Vec<u8> {
+    let bytes: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+    let name = format!("{tag:02x}").repeat(16);
+    std::fs::write(server.app.config.media_dir.join(name), &bytes).unwrap();
+    // At once, so that no follower reads the message without its file.
+    let mut tx = server.pool.begin().await.unwrap();
+    let message: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES ($1, $2, '\\x01', 1, '\\x02', 1700000000, false) RETURNING id",
+    )
+    .bind(space as i64)
+    .bind(channel as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, message, attached_at, created_at)
+         VALUES ($1, $2, $3, '\\x01', $4, '\\x00', 0, $5, true, $6, 1700000001, 1700000000)",
+    )
+    .bind([tag; 16].as_slice())
+    .bind(space as i64)
+    .bind(channel as i64)
+    .bind(len as i64)
+    .bind([tag; 32].as_slice())
+    .bind(message)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+        .bind(len as i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    bytes
+}
+
+/// Whether `server` holds the whole file whose id is all `tag`.
+async fn holds(server: &TestServer, tag: u8) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND complete)")
+        .bind([tag; 16].as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Bob's copies of conversations on a and c are charged to him, and a file of
+/// one of them is fetched at a time: a's trickles, and c's doesn't wait for
+/// the whole of it.
+#[tokio::test]
+async fn a_hub_that_trickles_gives_its_place_to_others() {
+    let way = Recorder::start().await;
+    let all = servers_each(&[A, B, C], |i, _, c| {
+        c.recount_every = Duration::from_secs(1);
+        c.copy_file_turn = Duration::from_secs(2);
+        if i == 1 {
+            way.between(c, A);
+        }
+    })
+    .await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let on_a = conversation(a, pb::SpaceKind::Group).await;
+    let mut on_c = conversation(c, pb::SpaceKind::Group).await;
+    join_by_invite(
+        c,
+        &mut on_c.at_a_alice,
+        &on_c.alice,
+        &on_a.bob,
+        "bob@b.example",
+    )
+    .await;
+    let mut at_b_bob = at_home(b, &on_a.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, on_a.space, &on_a.root).await;
+    until_kept(&mut at_b_bob, C, on_c.space, &on_c.root).await;
+
+    let slow = Arc::new(AtomicBool::new(true));
+    let still = slow.clone();
+    // Five seconds for whatever is left, however little that is.
+    way.meddle(move |path| {
+        (path.contains("/blobs/") && still.load(Ordering::SeqCst))
+            .then_some(Meant::Slowly(10, Duration::from_millis(500)))
+    });
+    let trickled = post_file(a, (on_a.space, on_a.channel), 7, 60_000).await;
+    until("a's file asked for", || async {
+        !way.ranges("/blobs/").is_empty()
+    })
+    .await;
+    post_file(c, (on_c.space, on_c.channel), 9, 1_000).await;
+    until("c's file", || holds(b, 9)).await;
+    assert!(!holds(b, 7).await, "c's file waited for the whole of a's");
+
+    slow.store(false, Ordering::SeqCst);
+    until("a's file", || holds(b, 7)).await;
+    assert_eq!(std::fs::read(file_of(b)).unwrap(), trickled);
+    // Each turn went on from the one before.
+    let ranges = way.ranges("/blobs/");
+    assert!(ranges.len() >= 2, "{ranges:?}");
+    assert!(ranges[1..].iter().all(goes_on), "{ranges:?}");
+}
+
+#[tokio::test]
+async fn a_hub_that_sends_more_than_it_listed_leaves_no_file() {
+    let way = Recorder::start().await;
+    way.meddle(|path| path.contains("/blobs/").then_some(Meant::Endless));
+    let (all, id, _) = copying_a_file(&way, 60_000, |_| {}).await;
+    let b = &all[1];
+    // A second request: the first was given up, though it never ended.
+    until("the file asked for again", || async {
+        way.ranges("/blobs/").len() >= 2
+    })
+    .await;
+    assert_eq!(whole_files(b).await, 0);
+    assert!(!file_of(b).exists());
+    // Nothing of what came is gone on with.
+    assert!(way.ranges("/blobs/").iter().all(Option::is_none));
+    way.meddle(|path| path.contains("/blobs/").then_some(Meant::Fails));
+    let part = b.app.media.copy_part(&[7; 16], id as i64);
+    until("no part of it left", || async { !part.exists() }).await;
+}
+
+#[tokio::test]
+async fn a_part_file_nobody_goes_on_with_is_swept() {
+    let all = servers(&[A]).await;
+    let media = &all[0].app.media;
+    let copied = media.copy_part(&[7; 16], 3);
+    let uploaded = all[0]
+        .app
+        .config
+        .media_dir
+        .join(format!("{}.part", "07".repeat(16)));
+    for part in [&copied, &uploaded] {
+        std::fs::write(part, b"half").unwrap();
+    }
+    media.sweep(now()).await.unwrap();
+    assert!(copied.exists());
+    media.sweep(now() + 25 * 3600).await.unwrap();
+    assert!(!copied.exists());
+    // An upload's goes with its row, not by its age.
+    assert!(uploaded.exists());
+}
+
+/// A file of a release: what is sent, which no server can tell from a sealed
+/// one, and its read secret.
+struct Sent {
+    blob: Vec<u8>,
+    bytes: Vec<u8>,
+    secret: [u8; 32],
+}
+
+/// Uploads `bytes` into `set`, as its list of files where `list` says so.
+async fn upload(
+    server: &TestServer,
+    client: &mut Client,
+    channel: u64,
+    set: &[u8],
+    (bytes, list): (Vec<u8>, bool),
+) -> Sent {
+    let secret: [u8; 32] = moose_server::random_bytes();
+    let create = pb::CreateUpload {
+        channel,
+        size: bytes.len() as u64,
+        read_hash: Sha256::digest(secret).to_vec(),
+        set: set.to_vec(),
+        list,
+        ..Default::default()
+    };
+    let ready = match client.request(Request::CreateUpload(create)).await.unwrap() {
+        Reply::UploadReady(ready) => ready,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    let put = reqwest::Client::new()
+        .put(media_url(server, &ready.blob))
+        .bearer_auth(&ready.token)
+        .body(bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 204);
+    Sent {
+        blob: ready.blob,
+        bytes,
+        secret,
+    }
+}
+
+fn media_url(server: &TestServer, blob: &[u8]) -> String {
+    let id: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+    format!("http://{}/v1/media/{id}", server.addr)
+}
+
+/// Reads `file` at `server` as a member does.
+async fn read(server: &TestServer, file: &Sent) -> (u16, Vec<u8>) {
+    use base64::Engine as _;
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(file.secret);
+    let answer = reqwest::Client::new()
+        .get(media_url(server, &file.blob))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status().as_u16();
+    (status, answer.bytes().await.unwrap().to_vec())
+}
+
+/// a's community with a library, and b its network peer, which keeps a copy
+/// once [`Shelf::kept_at_b`] names it.
+struct Shelf {
+    all: Vec<TestServer>,
+    owner: Person,
+    client: Client,
+    channel: u64,
+    epoch: u64,
+}
+
+async fn shelf(way: &Recorder, configure: impl Fn(&mut Config)) -> Shelf {
+    let all = servers_each(&[A, B], |i, started, c| {
+        per_channel(c);
+        c.network_every = Duration::from_millis(500);
+        c.recount_every = Duration::from_secs(1);
+        configure(c);
+        c.network = Some(if i == 0 {
+            NetworkConfig::Keep([Host::parse(B).unwrap()].into())
+        } else {
+            way.between(c, A);
+            NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })
+        });
+    })
+    .await;
+    until_networks_held(&all).await;
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&all[0], &owner).await;
+    client
+        .submit_with_token(found(&owner), all[0].claim_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    let (channel, epoch) = library(&owner, &mut client).await;
+    Shelf {
+        all,
+        owner,
+        client,
+        channel,
+        epoch,
+    }
+}
+
+impl Shelf {
+    /// Publishes, in the item `thread`, a set of `files`, each saying whether
+    /// it is the list of them; adding to version `adds_to` if that isn't 0.
+    async fn publish(
+        &mut self,
+        thread: u64,
+        adds_to: u64,
+        files: Vec<(Vec<u8>, bool)>,
+    ) -> (u64, Vec<Sent>) {
+        let set = open_set(&mut self.client, self.channel, thread, adds_to)
+            .await
+            .unwrap()
+            .set;
+        let mut sent = Vec::new();
+        for file in files {
+            let (server, channel) = (&self.all[0], self.channel);
+            sent.push(upload(server, &mut self.client, channel, &set, file).await);
+        }
+        let publishing = publishing(self.channel, self.epoch, thread, &set);
+        let message = send(&mut self.client, publishing).await.unwrap();
+        (message, sent)
+    }
+
+    /// A version of a new item, of `files` files of 64 bytes: its item, its
+    /// message and the files.
+    async fn version(&mut self, files: u8) -> (u64, u64, Vec<Sent>) {
+        let root = item(&mut self.client, self.channel, self.epoch).await;
+        let files = (0..files).map(|n| (vec![n; 64], false)).collect();
+        let (message, sent) = self.publish(root, 0, files).await;
+        (root, message, sent)
+    }
+
+    /// Makes release message `message` of a one of `files` files, as if
+    /// they had been uploaded with its first.
+    async fn grow(&self, message: u64, files: usize) {
+        let a = &self.all[0];
+        let added: Vec<Vec<u8>> = sqlx::query_scalar(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                                read_hash, complete, message, attached_at, created_at, release)
+             SELECT decode(md5(n::text), 'hex'), space, channel, uploader, size, token_hash,
+                    token_expires, read_hash, complete, message, attached_at, created_at, release
+             FROM (SELECT * FROM blobs WHERE message = $1 LIMIT 1) first, generate_series(2, $2) n
+             RETURNING id",
+        )
+        .bind(message as i64)
+        .bind(files as i32)
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+        for id in &added {
+            let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            std::fs::write(a.app.config.media_dir.join(name), [0; 64]).unwrap();
+        }
+        sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+            .bind(64 * added.len() as i64)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Names b to keep a copy.
+    async fn name_b(&mut self) {
+        let copies = Change::ReplicaSet(pb::ReplicaSet {
+            add: vec![B.into()],
+            remove: vec![],
+            homes: pb::ReplicaHomes::Off as i32,
+        });
+        change(&mut self.client, &self.owner.identity, copies).await;
+    }
+
+    /// Names b, and waits until its copy is complete with `files` whole
+    /// files; the copy's id there.
+    async fn kept_at_b(&mut self, files: i64) -> u64 {
+        self.name_b().await;
+        let b = &self.all[1];
+        until("b's copy", || async { complete_copy(b).await.is_some() }).await;
+        until("its files", || async { whole_files(b).await == files }).await;
+        complete_copy(b).await.unwrap()
+    }
+}
+
+/// The id of `server`'s complete copy of a conversation of a's.
+async fn complete_copy(server: &TestServer) -> Option<u64> {
+    let id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM spaces WHERE moved_from = $1 AND copied_at IS NOT NULL")
+            .bind(A)
+            .fetch_optional(&server.pool)
+            .await
+            .unwrap();
+    id.map(|id| id as u64)
+}
+
+/// The messages of `space` that publish a release, and how many files of
+/// theirs the copy still has to list.
+async fn released(server: &TestServer, space: u64) -> Vec<(i64, Vec<u8>, Option<i32>)> {
+    sqlx::query_as(
+        "SELECT id, release, unlisted FROM messages
+         WHERE space = $1 AND release IS NOT NULL ORDER BY id",
+    )
+    .bind(space as i64)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap()
+}
+
+/// The releases of the files of `space`, and which are lists.
+async fn released_files(server: &TestServer, space: u64) -> Vec<(i64, Option<Vec<u8>>, bool)> {
+    sqlx::query_as(
+        "SELECT message, release, is_list FROM blobs
+         WHERE space = $1 AND message IS NOT NULL ORDER BY message, is_list, size",
+    )
+    .bind(space as i64)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_copied_library_file_is_served_to_members() {
+    let way = Recorder::start().await;
+    // Larger than a chat takes here.
+    let mut shelf = shelf(&way, |c| c.max_file_mb = 1).await;
+    let root = item(&mut shelf.client, shelf.channel, shelf.epoch).await;
+    let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+    let (_, sent) = shelf.publish(root, 0, vec![(bytes, false)]).await;
+    shelf.kept_at_b(1).await;
+    let (status, read) = read(&shelf.all[1], &sent[0]).await;
+    assert_eq!(status, 200);
+    assert!(read == sent[0].bytes, "{} bytes read", read.len());
+}
+
+#[tokio::test]
+async fn a_release_of_120_files_is_copied_whole() {
+    let way = Recorder::start().await;
+    let mut shelf = shelf(&way, |c| c.max_release_files = 200).await;
+    let (_, version, sent) = shelf.version(1).await;
+    shelf.grow(version, 120).await;
+    // The way to a goes for a while once its list of files was read.
+    let mut asked = 0;
+    way.meddle(move |path| {
+        if !path.contains("/blobs/") {
+            return None;
+        }
+        asked += 1;
+        (10..=14).contains(&asked).then_some(Meant::Fails)
+    });
+    let copy = shelf.kept_at_b(120).await;
+    let (a, b) = (&shelf.all[0], &shelf.all[1]);
+    assert_eq!(released(b, copy).await, released(a, 0).await);
+    assert_eq!(released_files(b, copy).await, released_files(a, 0).await);
+    assert_eq!(read(b, &sent[0]).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_release_longer_than_a_page_is_listed_again_after_a_cut() {
+    let way = Recorder::start().await;
+    let mut shelf = shelf(&way, |c| c.max_release_files = 1000).await;
+    let (_, version, _) = shelf.version(1).await;
+    shelf.grow(version, 620).await;
+    let mut cut = false;
+    way.meddle(move |path| {
+        let second = path.contains("/releases/") && path.contains("after=");
+        (second && !std::mem::replace(&mut cut, true)).then_some(Meant::Fails)
+    });
+    let copy = shelf.kept_at_b(620).await;
+    let b = &shelf.all[1];
+    assert_eq!(released(b, copy).await[0].2, None);
+    let second = way
+        .paths()
+        .iter()
+        .filter(|p| p.contains("/releases/"))
+        .count();
+    assert!(second >= 4, "{second}");
+}
+
+#[tokio::test]
+async fn a_hub_that_lists_more_files_than_it_said_is_refused() {
+    let way = Recorder::start().await;
+    way.change(|path, body| {
+        if !path.contains("/messages?") {
+            return body;
+        }
+        let Ok(mut page) = pb::PeerMessages::decode(body.as_slice()) else {
+            return body;
+        };
+        for m in &mut page.messages {
+            m.files = m.files.min(1);
+        }
+        page.encode_to_vec()
+    });
+    let mut shelf = shelf(&way, |_| {}).await;
+    shelf.kept_at_b(0).await;
+    shelf.version(2).await;
+    // Asked again: the first answer was read to its end, and not taken.
+    let lists = || {
+        way.paths()
+            .iter()
+            .filter(|p| p.contains("/releases/"))
+            .count()
+    };
+    until("the list asked for again", || async { lists() >= 2 }).await;
+    let b = &shelf.all[1];
+    let noted: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(noted, 0);
+}
+
+#[tokio::test]
+async fn a_copy_that_took_over_still_counts_and_deletes_a_release_as_one() {
+    let way = Recorder::start().await;
+    let mut shelf = shelf(&way, |_| {}).await;
+    let (root, version, _) = shelf.version(2).await;
+    let list = vec![(vec![9; 32], true), (vec![8; 64], false)];
+    let (addition, _) = shelf.publish(root, version, list).await;
+    let copy = shelf.kept_at_b(4).await;
+    let head = shelf.client.head().await.sequence;
+    let hub_move = Change::HubMove(pb::HubMove {
+        space: copy,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: head,
+        reachability: vec![],
+    });
+    change(&mut shelf.client, &shelf.owner.identity, hub_move).await;
+    let (a, b) = (&shelf.all[0], &shelf.all[1]);
+    until("the copy landing as the hub", || async {
+        sqlx::query_scalar::<_, bool>("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(copy as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(released(b, copy).await, released(a, 0).await);
+    assert_eq!(released_files(b, copy).await, released_files(a, 0).await);
+
+    let (mut at_b, _) = Client::login(b, &shelf.owner).await;
+    at_b.open_space(copy).await.unwrap();
+    let opened = open_set(&mut at_b, shelf.channel, root, version)
+        .await
+        .unwrap();
+    // Three files, and the list, which isn't counted.
+    assert_eq!(opened.room, 100 - 3);
+    let delete = Change::DeleteMessage(pb::DeleteMessage {
+        channel: shelf.channel,
+        message_id: version.to_be_bytes().to_vec(),
+    });
+    change(&mut at_b, &shelf.owner.identity, delete).await;
+    let deleted: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL ORDER BY id",
+    )
+    .bind(copy as i64)
+    .fetch_all(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(deleted, [version as i64, addition as i64]);
+    b.app.media.sweep(now()).await.unwrap();
+    let (files, bytes): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM blobs), (SELECT bytes FROM media_usage)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+    assert_eq!((files, bytes), (0, 0));
 }

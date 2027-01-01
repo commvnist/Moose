@@ -947,3 +947,72 @@ async fn waiting(client: &mut Client) {
         .await
         .expect("told of a post");
 }
+
+/// A library keeps what is published: no timer is asked for or applied there,
+/// and the community's retention passes it by.
+#[tokio::test]
+async fn a_library_outlives_retention_and_the_timer() {
+    let (server, alice, mut a) =
+        founded_with(|c| c.group_mode = moose_core::encryption::GroupMode::PerChannel).await;
+    let mut made = Vec::new();
+    for library in [false, true] {
+        let create = Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: if library { "downloads" } else { "chat" }.into(),
+            library,
+            ..Default::default()
+        });
+        let entry = a.entry(&alice.identity, create).await;
+        let channel = a.submit(entry).await.unwrap().sequence;
+        made.push((channel, start_group(&mut a, &alice, channel).await));
+    }
+    let [(chat, chat_epoch), (downloads, epoch)] = made[..] else {
+        unreachable!()
+    };
+    let set = Change::SetCommunity(pb::SetCommunity {
+        retention_days: Some(1),
+        message_timer_seconds: Some(DAY),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, set).await;
+    a.submit(entry).await.unwrap();
+
+    let text = |channel, epoch, n: u8, thread, disappears_after| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        thread,
+        disappears_after,
+        ..Default::default()
+    };
+    let old = text(chat, chat_epoch, 1, 0, Some(DAY));
+    let old = sent(&mut a, &old).await.unwrap().id;
+    let item = text(downloads, epoch, 2, 0, None);
+    let item = sent(&mut a, &item).await.unwrap().id;
+    let version = text(downloads, epoch, 3, item, None);
+    let version = sent(&mut a, &version).await.unwrap().id;
+    // One that asks for a time all the same is kept.
+    let asked = text(downloads, epoch, 4, item, Some(DAY));
+    let asked = sent(&mut a, &asked).await.unwrap().id;
+    // The newest message's place stays in any case.
+    let last = text(chat, chat_epoch, 5, 0, Some(DAY));
+    sent(&mut a, &last).await.unwrap();
+
+    sqlx::query("UPDATE messages SET server_time = server_time - 3 * 86400")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server
+        .app
+        .delivery
+        .expire(&server.app.community)
+        .await
+        .unwrap();
+    assert!(stored(&server, old).await.is_none());
+    for id in [item, version, asked] {
+        let (envelope, deleted, expires) = stored(&server, id).await.unwrap();
+        assert!(!envelope.is_empty() && !deleted, "{id}");
+        assert_eq!(expires, None, "{id}");
+    }
+}

@@ -426,9 +426,9 @@ export function Messages({
 
   /// The open editors by row: what is written there and not yet saved, null
   /// while that is what the message says, and whether the message disappears.
-  const edits = useRef(new Map<string, { message: ChatMessage; text: string | null; began: number; timed: boolean }>());
+  const edits = useRef(new Map<string, { message: ChatMessage; text: string | null; title?: string; began: number; timed: boolean }>());
   /// Opened again, as its channel was left with it open.
-  const isLeft = ({ message, text }: Shown) => leftEdit(common.where, message, text) !== undefined;
+  const isLeft = ({ message, text, title }: Shown) => leftEdit(common.where, message, text, title) !== undefined;
   const forgetEdit = (key: string) => {
     const edit = edits.current.get(key);
     if (edit) leaveEdit(common.where, edit.message, null);
@@ -450,9 +450,9 @@ export function Messages({
         log.current?.hold(key);
         actions.edit(key);
       },
-      typed: (key, text, message, began) => {
-        edits.current.set(key, { message, text, began, timed: !!message.disappearsAfter });
-        writeEdit(common.where, message, text, began);
+      typed: (key, text, message, began, title) => {
+        edits.current.set(key, { message, text, title, began, timed: !!message.disappearsAfter });
+        writeEdit(common.where, message, text, began, title);
       },
       stopEdit: (key) => {
         forgetEdit(key);
@@ -527,7 +527,7 @@ export function Messages({
         actions.stopEdit(key, true);
       }
       forgetEdit(key);
-      if (edit.text !== null) onKeep(edit.timed ? null : edit.text);
+      if (edit.text !== null) onKeep(edit.timed ? null : [edit.title, edit.text].filter(Boolean).join("\n"));
     }
     // Those left before whose message is no longer the one they were for, or
     // says the same by now.
@@ -552,8 +552,8 @@ export function Messages({
   // The channel is left: what is being edited waits for the person here.
   useEffect(
     () => () => {
-      for (const { message, text, began, timed } of edits.current.values()) {
-        leaveEdit(common.where, message, timed ? null : text, began);
+      for (const { message, text, title, began, timed } of edits.current.values()) {
+        leaveEdit(common.where, message, timed ? null : text, began, title);
         if (text !== null && timed) onKeep(null);
       }
     },

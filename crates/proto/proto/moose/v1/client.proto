@@ -596,6 +596,8 @@ message QueuedText {
   uint64 edited_in = 63;
   // The log's newest entry as it was tried first; 0 where that isn't known.
   uint64 tried_at = 64;
+  // The release set it publishes (SendMessage.set).
+  bytes set = 65;
 }
 
 message QueuedDeletion {

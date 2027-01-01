@@ -142,6 +142,13 @@ Some settings people look for (all are [below](#every-setting)):
   since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
+- **Libraries keep every version** until someone deletes it: neither
+  disappearing messages nor the community's retention removes them, and
+  backups and other servers' copies hold their files too. Libraries may fill
+  half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
+  quarters of it, so that chat goes on. One library file is at most
+  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less.
+  **Settings › Your server** shows what libraries use.
 
 **Handing the community over.** To make someone else its owner, open them in
 the member list, press **Hand over…** and enter your recovery key. They then
@@ -1050,6 +1057,8 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_BOTS` | `false` | Whether admins may add bots and webhooks |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
+| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
+| `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_PROCESSES` | `1` | How many server processes share the load |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
@@ -1356,9 +1365,18 @@ accounts' devices only. The server holding a community learns which members
 each message mentions, so it can wake them; it stores none of it. In a
 community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each
-member may send some 30 such messages an hour without their name; the app
-sends any more signed in. The server wakes nobody for a mention that comes
-with neither.
+member may send some 30 such messages an hour without their name, and a new
+member 5; the app sends any more signed in. The server wakes nobody for a
+mention that comes with neither.
+
+Each member may also send 600 texts an hour in a community, and a new member
+200: one who joined less than 24 hours ago and has no role. A text counts as
+one for each 4 KiB begun, and one that changes how a post is listed as four
+more. One over the limit waits in the app and goes by itself. Bots, webhooks,
+deletions and conversations are not counted. Like the other allowances, this
+is counted in memory: a restart gives it anew, and a server of several
+processes counts in each. After a community has moved to another server,
+everybody in it without a role counts as new there for a day.
 
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or

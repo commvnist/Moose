@@ -3460,3 +3460,41 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
   ]);
   expect(seen.gone).toEqual([]);
 });
+
+/// Gives the forum `tags`, and with `on` each of its posts the tag 5.
+const tagForum = (page: Page, tags: { id: number; name: string }[], on = false) =>
+  page.evaluate(
+    ([tags, on]) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view, messages } = fake.screen;
+      const channels = view!.community!.channels.map((c) => (c.id === 1 ? { ...c, tags } : c));
+      const posts = messages[1].map((m) => (on ? { ...m, title: m.title ?? `Post ${m.id}`, tags: [5] } : m));
+      fake.set({ messages: { ...messages, 1: posts }, view: { ...view!, community: { ...view!.community!, channels } } } as never);
+    },
+    [tags, on] as const,
+  );
+
+test("a renamed tag changes on old posts", async ({ page }) => {
+  const posts = await openForum(page, "n=30");
+  await tagForum(page, [{ id: 5, name: "bug" }], true);
+  const tagged = posts.getByRole("listitem").filter({ has: page.locator(".post-tag") });
+  await expect(tagged.first().locator(".post-tag")).toHaveText("bug");
+  await tagForum(page, [{ id: 5, name: "defect" }]);
+  await expect(tagged.first().locator(".post-tag")).toHaveText("defect");
+  // One the forum no longer has isn't shown.
+  await tagForum(page, []);
+  await expect(tagged).toHaveCount(0);
+});
+
+test("filtering says when it stopped, and looks further when asked", async ({ page }) => {
+  await openForum(page, "n=5000");
+  await tagForum(page, [{ id: 5, name: "bug" }]);
+  const until = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.spans[1]!.posts!.until?.[1] ?? 0);
+  await page.getByRole("combobox", { name: "Tag" }).selectOption({ label: "bug" });
+  const stopped = page.getByText("Older posts weren't looked through.");
+  await expect(stopped).toBeVisible({ timeout: 30_000 });
+  const reached = await until();
+  await page.getByRole("button", { name: "Look further" }).click();
+  await expect.poll(until, { timeout: 30_000 }).toBeLessThan(reached - 400);
+  await expect(stopped).toBeVisible({ timeout: 30_000 });
+});

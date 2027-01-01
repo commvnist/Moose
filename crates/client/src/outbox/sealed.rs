@@ -129,6 +129,10 @@ pub(crate) struct Upload {
     pub(crate) channel: Id,
     pub(crate) size: u64,
     pub(crate) read_hash: Vec<u8>,
+    /// The release set it is a file of, empty for none, and whether it is
+    /// the one that lists the set's files.
+    pub(crate) set: Vec<u8>,
+    pub(crate) list: bool,
     /// How often the server refused its tokens.
     pub(crate) refusals: u8,
 }
@@ -332,7 +336,9 @@ impl Outbox {
             && around
                 .community()
                 .and_then(|c| c.channels.get(&channel))
-                .is_some_and(|ch| ch.slowmode_seconds == 0)
+                // A library's server knows who publishes, and takes neither its
+                // files nor its texts sealed.
+                .is_some_and(|ch| ch.slowmode_seconds == 0 && !ch.library)
     }
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
@@ -432,8 +438,8 @@ impl Outbox {
         padded_len(whole).unwrap_or(MAX_CIPHERTEXT_BYTES) + 64
     }
 
-    /// How a text of about `bytes` sealed goes out in `channel`, before it is
-    /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
+    /// How a text that takes `count` tokens goes out in `channel`, before it
+    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
     pub(crate) fn text_plan(
         &mut self,
@@ -442,7 +448,7 @@ impl Outbox {
         channel: Id,
         files: bool,
         wake: Option<&pb::Wake>,
-        bytes: usize,
+        count: usize,
     ) -> TextPlan {
         if !self.seals_in(around, channel) {
             return TextPlan::Signed;
@@ -459,7 +465,7 @@ impl Outbox {
                 (0, Class::Mention)
             }
         });
-        let texts = (channel, class, tokens::tokens_for_message(bytes));
+        let texts = (channel, class, count);
         let names = mention.map(|(channel, class)| (channel, class, 1));
         for (channel, class, count) in [Some(texts), names].into_iter().flatten() {
             match self.held_plan(around, out, channel, class, count) {
@@ -547,8 +553,8 @@ impl Outbox {
                 size: upload.size,
                 read_hash: upload.read_hash.clone(),
                 payment,
-                set: Vec::new(),
-                list: false,
+                set: upload.set.clone(),
+                list: upload.list,
             };
             let pending = Pending::Upload {
                 handle: upload.handle,
@@ -573,15 +579,30 @@ impl Outbox {
 
     /// Queues a file of `size` sealed bytes to announce, and answers its
     /// handle.
-    pub(crate) fn new_upload(&mut self, channel: Id, size: u64, read_hash: Vec<u8>) -> u64 {
-        self.uploads += 1;
+    pub(crate) fn new_upload(
+        &mut self,
+        channel: Id,
+        size: u64,
+        read_hash: Vec<u8>,
+        set: Option<Vec<u8>>,
+        list: bool,
+    ) -> u64 {
+        let handle = self.new_handle();
         self.upload(Upload {
-            handle: self.uploads,
+            handle,
             channel,
             size,
             read_hash,
+            set: set.unwrap_or_default(),
+            list,
             refusals: 0,
         });
+        handle
+    }
+
+    /// A handle to tell an answer by: no two that wait have one.
+    pub(crate) fn new_handle(&mut self) -> u64 {
+        self.uploads += 1;
         self.uploads
     }
 
@@ -1153,7 +1174,7 @@ mod tests {
     use super::*;
     use crate::engine::tests::{T0, engine};
     use crate::names::names_keys::Read;
-    use crate::{Engine, Frame, Queued, Reply};
+    use crate::{Engine, Event, Frame, Queued, Reply};
 
     impl Engine {
         /// How a short text goes out.
@@ -1164,6 +1185,87 @@ mod tests {
                 TextPlan::Wait => None,
             }
         }
+    }
+
+    /// A text the server refuses for now is neither given back nor sent at
+    /// once: it goes when the wait the server named is over.
+    #[test]
+    fn a_text_over_the_limit_waits_and_goes_by_itself() {
+        let mut r = Read::joined();
+        let ch = r.channel;
+        let head = r.log().head_sequence;
+        r.e.queue_text(ch, Queued::text("hello"));
+        let (first, _) = r.send_queued(head).expect("it is sent");
+        r.e.events_mut().clear();
+        let why = "You're sending a lot. Your message goes in about 1 minute.";
+        let refusal = pb::Error {
+            code: ErrorCode::RateLimited.into(),
+            message: why.into(),
+            wait_ms: 60_000,
+            ..Default::default()
+        };
+        let until = r.e.now_ms() + 60_000;
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.answer(sends, Reply::Error(refusal));
+        let (_, events) = r.e.take();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Failed { message, unsent: None, .. } if message == why
+            )),
+            "{events:?}"
+        );
+        assert!(r.e.outbox().front(ch).is_some(), "it stays queued");
+
+        // Only what costs nothing may go meanwhile.
+        r.e.set_time(until - 1);
+        assert!(r.send_queued(head).is_none_or(|(m, _)| m.control));
+        assert_eq!(r.e.slots()[&ch].turn_at(), Some(until));
+
+        r.e.tick(until);
+        let (again, _) = r.send_queued(head).expect("it goes by itself");
+        assert_eq!(again.send_id, first.send_id);
+    }
+
+    /// A headline costs more than its bytes, and the app asks for that many.
+    #[test]
+    fn a_headline_asks_for_the_tokens_it_needs() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        let head = r.log().head_sequence;
+        let closed = pb::Content {
+            kind: Some(pb::content::Kind::PostState(pb::PostState {
+                target: 7,
+                ..Default::default()
+            })),
+        };
+        let post = crate::ThreadRef {
+            id: 7,
+            hash: [0; 32],
+        };
+        let bytes = r.e.sealed_bytes(&closed);
+        r.e.outbox_mut()
+            .queue_mut(ch)
+            .push_back(Outgoing::Text(Queued::placed(closed, Some(post))));
+        assert!(r.send_queued(head).is_none(), "it waits for tokens");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
+        let [(of, Class::Send, blinded)] = &asked[..] else {
+            panic!("one batch for its texts");
+        };
+        let needs = tokens::tokens_for_message(bytes, true);
+        assert_eq!((*of, blinded.blinded.len()), (ch, needs));
+
+        answer(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none(), "nothing goes signed in");
+        let posted = r.e.take_sealed().pop().expect("it goes sealed").1;
+        let frame = pb::ClientFrame::decode(posted.as_slice()).unwrap();
+        let Some(Request::SendMessage(sent)) = frame.request else {
+            panic!("no text");
+        };
+        assert!(sent.headline);
+        let takes = tokens::tokens_for_message(sent.envelope.len(), true);
+        assert_eq!(sent.payment.map(|p| p.tokens.len()), Some(takes));
     }
 
     /// Answers the fetch under way with tokens for `period`.
@@ -1510,6 +1612,8 @@ mod tests {
             channel: r.channel,
             size: 10,
             read_hash: vec![1; 32],
+            set: Vec::new(),
+            list: false,
             refusals: 0,
         });
         (r, hour)
@@ -1528,6 +1632,37 @@ mod tests {
         let told = r.e.events().iter();
         told.filter(|e| matches!(e, Event::UploadRefused { .. }))
             .count()
+    }
+
+    /// A sealed upload would take no set, and a text nobody could be told of.
+    #[test]
+    fn uploads_to_a_library_go_signed_in() {
+        let (mut r, hour) = sender(1800);
+        r.e.outbox_mut().sealing.hourly = Some(hour);
+        let by = r.owner_key();
+        let downloads = pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: "downloads".into(),
+            library: true,
+            ..Default::default()
+        };
+        r.write(&by, Change::CreateChannel(downloads), None);
+        let all = r.log().channels.iter();
+        let library = all.clone().find(|(_, c)| c.library);
+        let library = *library.expect("it was made").0;
+        assert!(!r.e.seals_in(library));
+        assert!(r.e.seals_in(r.channel), "text channels go on as they did");
+        r.requests();
+        let now = r.e.now_ms();
+        r.e.create_upload(library, 10, vec![1; 32], Some(vec![2; 16]), true, now);
+        assert!(r.e.take_sealed().is_empty());
+        let sent: Vec<_> = (r.requests().into_iter())
+            .filter_map(|(_, request)| match request {
+                Request::CreateUpload(c) => Some((c.payment, c.set, c.list)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(None, vec![2; 16], true)]);
     }
 
     #[test]

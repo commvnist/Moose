@@ -15,6 +15,7 @@ import type {
   View,
   WakeLevel,
 } from "../shared/protocol";
+import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
 import { serverName } from "../shared/links";
 import { numberOf } from "../shared/rich";
@@ -304,6 +305,7 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   disappearsAfter: number;
   thread: ThreadRef | null;
   title: string;
+  tags: number[];
   attachments: (ArrivedFile & { attachSecret?: string })[];
   replyTo: number | null;
   targetRef: string | null;
@@ -314,6 +316,9 @@ export type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   /// Whether it was refused as its server has not all of its files, or no
   /// longer. Else it has them still.
   filesMissing?: boolean;
+  /// The release set it publishes, and what it says of a library.
+  set?: string | null;
+  library?: LibraryNote | null;
 };
 
 /// An edit the engine has not sent, as it gives it: of message `target`,
@@ -322,12 +327,17 @@ export interface UnsentEdit {
   channel: number;
   target: number;
   targetRef: string;
+  /// A forum post's; empty for anything else.
+  title: string;
+  /// Null where the edit leaves the post's tags.
+  tags: number[] | null;
   text: string;
   sendId: string;
   /// Unix seconds; 0 where an older version queued it.
   queuedAt: number;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
+  library?: LibraryNote | null;
 }
 
 export type EngineEvent =
@@ -349,7 +359,7 @@ export type EngineEvent =
   | { type: "ready"; channel: number }
   | { type: "historyRead"; channel: number; newest: number | null }
   /// The answer to `load_posts`; `next` is null where the server refused.
-  | { type: "postsRead"; channel: number; before: number; next: number | null; posts: PostsAnswer["posts"] }
+  | { type: "postsRead"; channel: number; before: number; newest: boolean; next: number | null; posts: PostsAnswer["posts"] }
   /// The answer to `load_thread`, `next` as there.
   | ({ type: "threadRead"; channel: number; root: number; before: number; next: number | null } & Pick<ThreadAnswer, "ids" | "had">)
   /// What keeps this device out of a channel it may read: "in" for nothing,
@@ -385,6 +395,9 @@ export type EngineEvent =
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string; attachSecret?: string }
   | { type: "uploadRefused"; handle: number; message: string }
+  | { type: "setOpened"; handle: number; set: string; room: number }
+  | { type: "setRefused"; handle: number; why: string }
+  | { type: "setsRead"; channel: number; sets: { set: string; thread: number; addsTo: number; openedAt: number; files: { blob: string; size: number; complete: boolean }[] }[] }
   /// `unsent`: the message given up, where one was.
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
@@ -423,13 +436,16 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion" | "received"> & {
+export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library"> & {
+  library?: LibraryNote | null;
+  tags?: number[] | null;
   firstSentAt?: number | null;
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
   reaction: NonNullable<ChatMessage["reaction"]> | null;
   edit: NonNullable<ChatMessage["edit"]> | null;
+  postState: Omit<NonNullable<ChatMessage["postState"]>, "byModerator"> | null;
   deletion: NonNullable<ChatMessage["deletion"]> | null;
 };
 

@@ -1,13 +1,19 @@
 // The files a message carries, in its row. Each has its whole room from the
 // start: nothing that happens to a file changes the height of its row.
 
-import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
-import { DownloadIcon, FileIcon, PlayIcon } from "../icons/index";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type SyntheticEvent } from "react";
+import { CloseIcon, DownloadIcon, FileIcon, PlayIcon } from "../icons/index";
 import { fileName } from "../shared/clean";
 import { NotPainted, useRoomToPaint, type Painted } from "../paint";
 import { UNKNOWN } from "../pictures";
 import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../shared/protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
+import { NoCopies, saveLarge } from "./save";
+import { say, wordsOf } from "../ui/Notice";
+
+/// Over this a file goes to the disk a little at a time, as one of a library
+/// of any size does.
+const LARGE = 50_000_000;
 
 /// How long a picture stays near the screen before it is fetched: one that
 /// is only scrolled past costs nothing.
@@ -122,21 +128,57 @@ function FileName({ name }: { name: string }) {
   );
 }
 
+interface Saving {
+  busy: boolean;
+  failed: string | null;
+  /// Bytes written, of a large file, and what ends it.
+  done: number;
+  stop: AbortController | null;
+}
+
+const IDLE: Saving = { busy: false, failed: null, done: 0, stop: null };
+/// The downloads under way or failed, by their file: a row that is scrolled
+/// away and back shows its own still.
+const saving = new Map<string, Saving>();
+const watching = new Set<() => void>();
+const savingIs = (key: string, is: Saving | null) => {
+  if (is) saving.set(key, is);
+  else saving.delete(key);
+  for (const changed of watching) changed();
+};
+const watch = (changed: () => void) => {
+  watching.add(changed);
+  return () => void watching.delete(changed);
+};
+
 function useDownload(file: FileInfo, at: FileRef) {
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
+  const { busy, failed, done, stop } = useSyncExternalStore(watch, () => saving.get(key) ?? IDLE);
   const download = async () => {
-    setBusy(true);
-    setFailed(null);
+    const stop = file.size > LARGE ? new AbortController() : null;
+    let now: Saving = { busy: true, failed: null, done: 0, stop };
+    savingIs(key, now);
     try {
-      await saveFile(await fetchFile(at), file.name);
+      // The picker opens only in the click: nothing is awaited before.
+      if (stop) {
+        try {
+          await saveLarge(at, file.name, { signal: stop.signal, progress: (done) => savingIs(key, (now = { ...now, done })) });
+        } catch (e) {
+          if (!(e instanceof NoCopies)) throw e;
+          // Held in memory then, as smaller ones are.
+          savingIs(key, (now = { ...now, stop: null }));
+          await saveFile(await fetchFile(at), file.name);
+        }
+      } else await saveFile(await fetchFile(at), file.name);
+      savingIs(key, null);
     } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
+      const ended = e instanceof DOMException && e.name === "AbortError";
+      if (stop?.signal.aborted) say("Download cancelled");
+      else if (stop && !ended) say(wordsOf(e));
+      savingIs(key, ended ? null : { ...IDLE, failed: wordsOf(e) });
     }
   };
-  return { busy, failed, download: () => void download() };
+  return { busy, failed, done, cancel: stop && (() => stop.abort()), download: () => void download() };
 }
 
 function Download({ file, at }: { file: FileInfo; at: FileRef }) {
@@ -150,25 +192,28 @@ function Download({ file, at }: { file: FileInfo; at: FileRef }) {
 
 export function FileCard({ file: sent, at }: { file: FileInfo; at: FileRef | null }) {
   const file = { ...sent, name: fileName(sent.name) };
-  const { busy, failed, download } = useDownload(file, at ?? { where: "", channel: 0, message: 0, index: 0 });
+  const { busy, failed, done, cancel, download } = useDownload(file, at ?? { where: "", channel: 0, message: 0, index: 0 });
   return (
     <div className="attachment file">
       <FileIcon size={20} className="file-icon" />
       <div className="file-text">
         <FileName name={file.name} />
-        <small className={failed ? "error" : "muted"}>{failed ?? (busy ? "Downloading…" : sizeText(file.size))}</small>
+        {/* Not read out as it counts: its start and end are said. */}
+        <small className={failed ? "error" : "muted"} aria-live="off">
+          {failed ?? (busy ? (cancel ? `${sizeText(done)} of ${sizeText(file.size)}` : "Downloading…") : sizeText(file.size))}
+        </small>
       </div>
       {at && (
         <button
           type="button"
           tabIndex={-1}
           className="icon-button"
-          onClick={download}
-          disabled={busy}
-          aria-label={`Download ${file.name}`}
-          title={failed ? "Try again" : "Download"}
+          onClick={cancel ?? download}
+          disabled={busy && !cancel}
+          aria-label={cancel ? `Cancel download of ${file.name}` : `Download ${file.name}`}
+          title={cancel ? "Cancel" : failed ? "Try again" : "Download"}
         >
-          <DownloadIcon size={20} />
+          {cancel ? <CloseIcon size={20} /> : <DownloadIcon size={20} />}
         </button>
       )}
     </div>

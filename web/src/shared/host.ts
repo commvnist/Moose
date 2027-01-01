@@ -73,6 +73,8 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     }),
     gap: time(gap.from) && time(gap.until) ? { from: time(gap.from), until: time(gap.until) } : null,
     diskUsed: whole(said.diskUsed, 100),
+    libraryUsed: whole(said.libraryUsed, Number.MAX_SAFE_INTEGER),
+    libraryMost: whole(said.libraryMost, Number.MAX_SAFE_INTEGER),
     copied: time(said.copied),
     away: said.away === true,
     nightly: known(said.nightly),

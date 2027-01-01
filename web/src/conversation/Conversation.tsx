@@ -35,10 +35,17 @@ import { numberOf, type Shown } from "../shared/rich";
 import { byId } from "../shared/sorted";
 import { library, named } from "../emoji";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft } from "../drafts";
+import { changes } from "../shared/expiry";
+import { foldLater } from "../shared/postState";
+import { PostStateBar } from "../log/PostStateBar";
+import { ForumTags, TagChips } from "../log/PostTags";
+import { tagsShown } from "../shared/tags";
 import { Composer, type ComposerHandle, type Written } from "../log/Composer";
 import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "../log/own";
 import { failureOf, type RowActions } from "../log/MessageRow";
 import { Posts } from "../log/Posts";
+import { pinnedPosts } from "../log/postList";
+import { setForumSort, useForumSort } from "../forumSort";
 import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
 import type { FileRef } from "../log/opened";
 import { Listing } from "../log/listing";
@@ -271,6 +278,11 @@ export function Conversation({
   /// Messages of people blocked that were asked to be shown, by channel.
   const [unhidden, setUnhidden] = useState<ReadonlySet<string>>(NONE_UNHIDDEN);
   const channelKey = `${where}#${channel.id}`;
+  const sort = useForumSort(channelKey);
+  // The worker's list starts by activity, and again on another server.
+  useEffect(() => {
+    if (forum && posts && sort !== posts.sort) quietly(client.request({ op: "sortPosts", channel: channel.id, by: sort }));
+  }, [forum, sort, posts?.sort, channelKey]);
   const hidden = useCallback(
     (m: ChatMessage) => blocked.has(m.sender) && m.webhook == null && !unhidden.has(`${channelKey}#${m.id}`),
     [blocked, unhidden, channelKey],
@@ -281,6 +293,16 @@ export function Conversation({
   );
   const gap = span?.gap;
   const inThread = !!root && messages[0]?.message.id === root.id;
+  /// Of an open forum post: closed or not, solved or not.
+  const isPost = !!channel.forum && !!root && !root.thread;
+  const state = isPost ? (byId(shownAll, root.id, shownId)?.state ?? null) : null;
+  /// The post whose later replies were asked to be shown.
+  const [unfolded, setUnfolded] = useState<string | null>(null);
+  const postKey = `${channelKey}#${rootId}`;
+  const since = state && unfolded !== postKey ? state.since : null;
+  const later = useMemo(() => foldLater(messages, since), [messages, since]);
+  /// Nobody but moderators writes in a closed post.
+  const shut = !!state?.closed && !channel.canManageMessages;
   /// Where replies may be missing that the server has, by what it gave.
   const lacks = useMemo(() => {
     if (!inThread) return { older: false, breaks: [], more: false, all: false };
@@ -304,7 +326,7 @@ export function Conversation({
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...listing.rows(
-        messages,
+        later.listed,
         [waitsHere, online],
         (shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) }),
         hidden,
@@ -318,7 +340,7 @@ export function Conversation({
         state: p.failed ? failureOf(p) : p.waits ? ("queued" as const) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [listing, messages, shownAll, pending, me, online, hidden, inThread, gap, lacks.breaks.join(), waitsHere, unanswered]);
+  }, [listing, later, shownAll, pending, me, online, hidden, inThread, gap, lacks.breaks.join(), waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -341,11 +363,13 @@ export function Conversation({
   };
   const pinnedIds = useMemo(() => new Set(pins.map(pinnedNow)), [pins, all]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
+  const pinnedHere = useMemo(() => (forum ? pinnedPosts(pins, all, shownAll) : []), [forum, pins, all, shownAll]);
   const counts = threaded && !root ? folding.counts : undefined;
   const held = peer?.keyChange?.hold === true;
   // A thread whose first message isn't here yet, or can't be named, takes
   // nothing: it would go to the channel.
-  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
+  const writes = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
+  const maySend = writes && !shut;
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -447,6 +471,8 @@ export function Conversation({
   const going = useRef<number | null>(null);
   const goTo = (id: number) => {
     going.current = null;
+    // One folded away since its post was closed shows.
+    if (later.hidden > 0 && !later.listed.some((m) => m.message.id === id)) setUnfolded(postKey);
     // What a thread lists as it opens isn't settled yet.
     if ((!root || inSpan) && messages.some((m) => m.message.id === id)) {
       setFocused(id);
@@ -496,7 +522,7 @@ export function Conversation({
   const opened = useRef(false);
   /// The newest message read, where those after it weren't all held.
   const [readTo, setReadTo] = useState<number | null>(null);
-  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit && !m.deleted && !m.was?.read && !blocked.has(m.sender);
+  const others = (m: ChatMessage) => m.sender !== me && changes(m) === undefined && !m.deleted && !m.was?.read && !blocked.has(m.sender);
   const markNew = (from: number) => {
     const id = messages.find((s) => s.message.id >= from && others(s.message))?.message.id;
     if (id === undefined) return;
@@ -571,6 +597,7 @@ export function Conversation({
         channel: channel.id,
         ...(root ? { thread: numberOf(root) } : {}),
         ...(w.title ? { title: w.title } : {}),
+        ...(w.tags.length ? { tags: w.tags } : {}),
         text: w.text,
         at: Math.floor(Date.now() / 1000),
         files: w.files.map((f) => ({ name: f.name, type: f.type, size: f.size, ...(f.room ? { room: f.room } : {}) })),
@@ -588,6 +615,7 @@ export function Conversation({
         files: w.files.map((f) => f.id),
         ...(thread ? { thread } : {}),
         ...(w.title ? { title: w.title } : {}),
+        ...(w.tags.length ? { tags: w.tags } : {}),
         ...(replyTo ? { replyTo } : {}),
         ...(w.emoji.length ? { emoji: w.emoji } : {}),
         ...(w.previews.length ? { previews: w.previews } : {}),
@@ -603,6 +631,7 @@ export function Conversation({
     const words: Draft = {
       text: p.text,
       ...(p.title ? { title: p.title } : {}),
+      ...(p.tags ? { tags: p.tags } : {}),
       ...(to ? { replyTo: answered(to) } : {}),
       ...(back.files.length < p.files.length ? { files: p.files.length } : {}),
     };
@@ -634,9 +663,17 @@ export function Conversation({
   }
 
   /// Its editor stays open, with the words, until the edit is taken.
-  async function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
+  async function saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string, tags?: number[]) {
     const ref = m.message.ref;
-    if (ref && text !== m.text) {
+    // A post's edit always names its title and tags, and goes in the post's own thread,
+    // where the server counts it as no reply.
+    const post = !!channel.forum && !m.message.thread;
+    const thread = m.message.thread ?? (post && m.message.hash ? { id: m.message.id, hash: m.message.hash } : null);
+    const retitled = post ? (title ?? m.title) : "";
+    const had = tagsShown(m.tags, channel.tags).map((tag) => tag.id);
+    const tagged = tags ?? had;
+    const retagged = tagged.length !== had.length || tagged.some((id) => !had.includes(id));
+    if (ref && (text !== m.text || (post && (retitled !== m.title || retagged)))) {
       // Emoji the message already carried stay usable in its new text.
       const custom = library();
       const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
@@ -648,7 +685,9 @@ export function Conversation({
         text,
         emoji: named(text, usable),
         previews,
-        ...(m.message.thread ? { thread: m.message.thread } : {}),
+        ...(thread ? { thread } : {}),
+        ...(retitled ? { title: retitled } : {}),
+        ...(post ? { tags: tagged } : {}),
       });
     } else if (m.message.unsaved) dropEdit(m.message);
   }
@@ -702,6 +741,7 @@ export function Conversation({
         composer.current?.write({
           text: lost.text,
           ...(lost.title ? { title: lost.title } : {}),
+          ...(lost.tags ? { tags: lost.tags } : {}),
           ...(to ? { replyTo: answered(to) } : {}),
         });
         actions.discard(key);
@@ -819,7 +859,7 @@ export function Conversation({
                     <ThreadIcon size={20} />
                   </span>
                   <span className="channel-name">
-                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
+                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : messages[0]?.title || root.title || "Thread"}
                   </span>
                 </h1>
                 <p className="muted">in #{channel.name}</p>
@@ -905,9 +945,14 @@ export function Conversation({
       {banners}
       {forum && community ? (
         <Posts
+          key={posts?.sort ?? "activity"}
           forum={channelKey}
+          tags={channel.tags}
           name={title ?? channel.name}
           messages={messages}
+          pinned={pinnedHere}
+          sort={sort}
+          onSort={(by) => setForumSort(channelKey, by)}
           changed={pages}
           pending={pending}
           span={posts}
@@ -931,6 +976,7 @@ export function Conversation({
       ) : (
         <CallBack value={callPlace}>
           <MentionOptions value={options}>
+            <ForumTags value={channel.tags}>
             <Messages
               ref={list}
               entries={entries}
@@ -959,6 +1005,7 @@ export function Conversation({
               }}
               onOpenBlocked={openBlocked}
             />
+            </ForumTags>
           </MentionOptions>
         </CallBack>
       )}
@@ -999,7 +1046,20 @@ export function Conversation({
       )}
       <TimerLine place={screen} />
       <NoticeWhileWriting />
-      <MentionOptions value={options}>
+      {isPost && (
+        <PostStateBar
+          closed={!!state?.closed}
+          solved={!!state?.solved}
+          tags={<TagChips ids={byId(shownAll, root.id, shownId)?.tags ?? []} of={channel.tags} />}
+          tagged={tagsShown(byId(shownAll, root.id, shownId)?.tags ?? [], channel.tags).length > 0}
+          by={label(members.get(state?.by ?? ""))}
+          may={writes && !!root.hash && !!root.ref && (root.sender === me || channel.canManageMessages)}
+          hidden={later.hidden}
+          onShow={() => setUnfolded(postKey)}
+          onSet={(closed, solved) => orSay(client.request({ op: "setPostState", channel: channel.id, post: numberOf(root), closed, solved }))}
+        />
+      )}
+      {!shut && <MentionOptions value={options}>
         <Part what="the message field">
           <Composer
             ref={composer}
@@ -1008,6 +1068,7 @@ export function Conversation({
             conversation={conversation}
             root={rootId}
             forum={forum}
+            tags={channel.tags}
             files={files}
             commands={commands}
             maySend={maySend}
@@ -1055,7 +1116,7 @@ export function Conversation({
             onEditLast={editLast}
           />
         </Part>
-      </MentionOptions>
+      </MentionOptions>}
       {showPins && community && (
         <Dialog title={`Pinned in #${channel.name}`} onClose={() => setShowPins(false)}>
           {pins.length === 0 ? (

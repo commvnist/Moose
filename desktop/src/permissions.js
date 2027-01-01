@@ -1,7 +1,8 @@
 // @ts-check
 // Which browser permissions the app's pages get: copying to the clipboard
 // (invite links, the recovery key) anywhere, and the microphone, camera
-// and screen for calls, notifications, and full screen (a shared screen),
+// and screen for calls, notifications, full screen (a shared screen) and
+// writing a file the person picked (a large download),
 // only on the app's own pages, the ones it shows from its own files
 // (main.js `appOrigins`). Everything else
 // is refused. Which screen is shared is the person's pick (main.js `pickScreen`).
@@ -12,7 +13,7 @@ import { isAppPage, isMovePage } from "./setup/routes.js";
 /** @typedef {"audio" | "video" | "unknown"} MediaType */
 
 /// What the app's own pages may have; "media" only for the microphone and camera.
-const APP_PAGE_PERMISSIONS = new Set(["media", "display-capture", "notifications", "fullscreen"]);
+const APP_PAGE_PERMISSIONS = new Set(["media", "display-capture", "notifications", "fullscreen", "fileSystem"]);
 
 /// Whether `mediaTypes` names only the microphone and the camera, and at
 /// least one of them.

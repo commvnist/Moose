@@ -3,6 +3,7 @@ import "./appearance";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AppFailed, ErrorBoundary } from "./ErrorBoundary";
+import { sweepCopies } from "./log/save";
 import { finishOffline, startOffline } from "./offline";
 import { client } from "./session";
 import { Questions } from "./ui/ask";
@@ -31,6 +32,8 @@ function UpdatePrompt() {
 }
 
 finishOffline(client);
+// What a download left behind when its tab was closed.
+void sweepCopies();
 watchComposing();
 watchWriting();
 watchFocus();

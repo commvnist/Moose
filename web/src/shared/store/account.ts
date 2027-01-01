@@ -4,6 +4,7 @@ import type { KeptCopies, RecoveryCopy } from "../recoveryCopy";
 import type { HeldKey, KeyDoubt } from "../keyChecks";
 import type { PlaceEntry } from "../levels";
 import type { Draft, PendingMessage, Remembered, Request, UploadChip } from "../protocol";
+import { forgetCopies } from "../copies";
 import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore } from "../disk";
 import type { QueuedText } from "../saver";
 import type { SignInKept } from "../signins";
@@ -752,6 +753,30 @@ export interface Written {
   /// What each tab's engines still have to send, by its send id: a tab that
   /// stays sends it once that one ends.
   waits: Record<string, Waits>;
+  /// Releases and document versions under way, by their set.
+  publishing: Record<string, KeptPublication>;
+}
+
+/// A publication begun here and not finished: what it takes to go on, but for
+/// the files that aren't up yet, which are chosen again.
+export interface KeptPublication {
+  /// The community.
+  where: string;
+  set: string;
+  channel: number;
+  item: number;
+  /// The version it adds files to; null for a new one.
+  addsTo: number | null;
+  name: string;
+  number: number;
+  notes: string;
+  preRelease: boolean;
+  madeFrom: string | null;
+  sendId: string;
+  /// The `ref` of the message that publishes it, once that was written.
+  ref?: string;
+  /// `up`: once all of it is there, what its message's list says of it.
+  files: { name: string; size: number; type: string; up?: { blob: string; key: string; secret: string; paddedSize: number; sha256: string } }[];
 }
 
 /// A text of an engine that waits to be sent, as the engine gave it: a
@@ -929,7 +954,7 @@ export class Store {
   /// Deletes all this browser keeps for Moose. All of it is asked for at once,
   /// so that what another tab holds keeps nothing else here.
   private static async eraseAll(): Promise<void> {
-    const [account, ...rest] = await Promise.allSettled([dropDatabase(DB), History.erase(), forgetPushNames()]);
+    const [account, ...rest] = await Promise.allSettled([dropDatabase(DB), History.erase(), forgetPushNames(), forgetCopies()]);
     if (account.status === "rejected") throw account.reason;
     for (const each of rest) if (each.status === "rejected") throw new Leftover(each.reason, false);
   }
@@ -2307,8 +2332,8 @@ export class Store {
   /// that what is kept isn't taken for nothing and written over.
   async written(of: string): Promise<Written> {
     const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
-    if (kept?.of !== of) return { drafts: {}, unsent: {}, gone: {}, waits: {} };
-    return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {}, waits: kept.waits ?? {} };
+    if (kept?.of !== of) return { drafts: {}, unsent: {}, gone: {}, waits: {}, publishing: {} };
+    return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {}, waits: kept.waits ?? {}, publishing: kept.publishing ?? {} };
   }
 
   /// Keeps `changes`. The others stay as another tab may have left them.
@@ -2323,15 +2348,15 @@ export class Store {
   /// between its reading and its writing, and answers what it answers. Null,
   /// changing nothing, where another identity's are kept by now: the
   /// account's keys changed.
-  changeUnsent<T>(of: string, act: (unsent: Written["unsent"], drafts: Written["drafts"], gone: Written["gone"], waits: Written["waits"]) => T): Promise<T | null> {
+  changeUnsent<T>(of: string, act: (unsent: Written["unsent"], drafts: Written["drafts"], gone: Written["gone"], waits: Written["waits"], publishing: Written["publishing"]) => T): Promise<T | null> {
     const asked = this.wiped;
     return navigator.locks.request(DRAFTS_LOCK, async () => {
       const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
       if (kept && kept.of !== of) return null;
-      const { drafts = {}, unsent = {}, gone = {}, waits = {} } = kept ?? {};
-      const answer = act(unsent, drafts, gone, waits);
-      const left = [drafts, unsent, gone, waits].some((by) => Object.keys(by).length > 0);
-      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone, waits } satisfies KeptDrafts, asked);
+      const { drafts = {}, unsent = {}, gone = {}, waits = {}, publishing = {} } = kept ?? {};
+      const answer = act(unsent, drafts, gone, waits, publishing);
+      const left = [drafts, unsent, gone, waits, publishing].some((by) => Object.keys(by).length > 0);
+      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone, waits, publishing } satisfies KeptDrafts, asked);
       else await this.eraseDrafts();
       return answer;
     });
@@ -2345,7 +2370,7 @@ export class Store {
     put: (written: KeptDrafts | null) => Promise<T>,
   ): Promise<T> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
-      const { drafts, unsent, gone, waits } = await this.written(of);
+      const { drafts, unsent, gone, waits, publishing } = await this.written(of);
       const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
         for (const [key, value] of Object.entries(by)) {
           if (value) kept[key] = value;
@@ -2353,8 +2378,8 @@ export class Store {
         }
         return Object.keys(kept).length;
       };
-      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent) + change(gone, changes.gone) + change(waits, changes.waits);
-      return put(left > 0 ? { of, drafts, unsent, gone, waits } : null);
+      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent) + change(gone, changes.gone) + change(waits, changes.waits) + Object.keys(publishing).length;
+      return put(left > 0 ? { of, drafts, unsent, gone, waits, publishing } : null);
     });
   }
 

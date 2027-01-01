@@ -1594,3 +1594,47 @@ for (const [repairable, saved, said] of [
     await expect(dialog.getByRole("button", { name: "Done" })).toBeVisible();
   });
 }
+
+/// A forum with `tags` beside the channel.
+const withForum = (tags: Channel["tags"]): Partial<Screen> => {
+  const view = screen.view!;
+  const channels = [channel(1, "general"), { ...channel(2, "design"), forum: true, tags }];
+  return { view: { ...view, community: { ...view.community!, channels } } };
+};
+
+test("a forum's tags are made, renamed and removed", async ({ page }) => {
+  await open(page, withForum([{ id: 5, name: "bug" }]), { act: true });
+  await page.getByRole("button", { name: "Edit #design" }).click();
+  const tags = page.getByRole("region", { name: "Tags" });
+  /// The lists the worker was asked to keep, in order.
+  const saved = () => page.workers()[0].evaluate(() => (self as any).whole.flatMap((r: any) => (r.action?.kind === "editChannel" ? [r.action.tags] : []))) as Promise<{ id: number; name: string }[][]>;
+  const show = (list: Channel["tags"]) => page.workers()[0].evaluate((set) => postMessage({ type: "screen", change: { set } }), withForum(list));
+
+  await tags.getByRole("textbox", { name: "New tag" }).fill("idea");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await saved()).length).toBe(1);
+  const [, made] = (await saved())[0];
+  expect((await saved())[0]).toEqual([{ id: 5, name: "bug" }, { id: made.id, name: "idea" }]);
+  expect([0, 5]).not.toContain(made.id);
+  await show((await saved())[0]);
+
+  await tags.getByRole("textbox", { name: "Name of tag bug" }).fill("defect");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await saved()).at(-1)).toEqual([{ id: 5, name: "defect" }, { id: made.id, name: "idea" }]);
+  await show((await saved()).at(-1));
+
+  await tags.getByRole("button", { name: "Remove tag idea" }).click();
+  await expect.poll(async () => (await saved()).at(-1)).toEqual([{ id: 5, name: "defect" }]);
+});
+
+test("a sixth tag can't be picked", async ({ page }) => {
+  const names = ["one", "two", "three", "four", "five", "six"];
+  await open(page, withForum(names.map((name, i) => ({ id: i + 1, name }))));
+  await page.getByRole("button", { name: /^design/ }).click();
+  const picker = page.getByRole("group", { name: "Tags, up to 5" });
+  for (const name of names.slice(0, 5)) await picker.getByRole("checkbox", { name, exact: true }).check();
+  const sixth = picker.getByRole("checkbox", { name: "six" });
+  await expect(sixth).toBeDisabled();
+  await picker.getByRole("checkbox", { name: "one" }).uncheck();
+  await expect(sixth).toBeEnabled();
+});

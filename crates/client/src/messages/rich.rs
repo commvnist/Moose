@@ -9,6 +9,8 @@
 
 use moose_proto::v1 as pb;
 
+use super::library::{self, Library};
+
 /// Custom emoji one message carries at most.
 pub const MAX_EMOJI: usize = 10;
 /// The largest image of a custom emoji, in bytes.
@@ -45,6 +47,14 @@ pub enum Kind {
     /// Message `target` is deleted for everyone; as an edit, it counts
     /// only from the identity that sent it.
     Deletion { target: u64 },
+    /// The forum post `target` is now closed or not, and solved or not: it
+    /// counts only from the post's author or a moderator, which readers
+    /// check.
+    PostState {
+        target: u64,
+        closed: bool,
+        solved: bool,
+    },
 }
 
 /// What a deletion says in the message's place to apps that know none and
@@ -57,6 +67,12 @@ pub struct Shown {
     pub kind: Kind,
     /// The text, or an edit's new text; empty for a reaction.
     pub text: String,
+    /// A post's title, as its text or an edit of it names it, bounded; empty
+    /// for none, and in an edit then the first one stands.
+    pub title: String,
+    /// A post's tag ids, bounded. `None` in an edit leaves them as they are,
+    /// and an edit with none takes them off; a text without any has `None`.
+    pub tags: Option<Vec<u32>>,
     pub attachments: Vec<pb::Attachment>,
     /// The server id of the message replied to.
     pub reply_to: Option<u64>,
@@ -72,6 +88,9 @@ pub struct Shown {
     /// The call a text stands for; `None` on an ordinary text and for a
     /// value this app doesn't know, which shows as its words.
     pub call: pb::CallNote,
+    /// What it says of a library: an item, a version, files added, or an
+    /// edit of a version.
+    pub library: Option<Library>,
 }
 
 /// The message `content` shows, if it is a person's message. Malformed
@@ -83,6 +102,8 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
         pb::content::Kind::Text(t) => Some(Shown {
             kind: Kind::Text,
             text: t.body.clone(),
+            title: titled(&t.title),
+            tags: Some(kept_tags(&t.tags)).filter(|tags| !tags.is_empty()),
             attachments: t
                 .attachments
                 .iter()
@@ -100,10 +121,13 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
                 Vec::new()
             },
             call: pb::CallNote::try_from(t.call).unwrap_or_default(),
+            library: library::of_text(t),
         }),
         pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
             kind: Kind::Deletion { target: e.target },
             text: String::new(),
+            title: String::new(),
+            tags: None,
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -111,10 +135,13 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: None,
         }),
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },
             text: e.body.clone(),
+            title: titled(&e.title),
+            tags: e.tags.as_ref().map(|t| kept_tags(&t.ids)),
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -122,6 +149,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: kept_previews(&e.previews, &e.body),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: e.library.as_ref().map(library::of_edit),
         }),
         pb::content::Kind::Reaction(r) => reaction_problem(r).is_none().then(|| Shown {
             kind: Kind::Reaction {
@@ -130,6 +158,8 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
                 remove: r.remove,
             },
             text: String::new(),
+            title: String::new(),
+            tags: None,
             attachments: Vec::new(),
             reply_to: None,
             target_ref: reference(&r.target_ref),
@@ -137,9 +167,53 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             previews: Vec::new(),
             profile_key: Vec::new(),
             call: pb::CallNote::None,
+            library: None,
+        }),
+        pb::content::Kind::PostState(s) => Some(Shown {
+            kind: Kind::PostState {
+                target: s.target,
+                closed: s.closed,
+                solved: s.solved,
+            },
+            text: String::new(),
+            title: String::new(),
+            tags: None,
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&s.target_ref)?),
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
+            library: None,
         }),
         _ => None,
     }
+}
+
+/// A title that another app sent, as it may be shown: trimmed, and no longer
+/// than one may be.
+pub(crate) fn titled(title: &str) -> String {
+    title.trim().chars().take(crate::MAX_TITLE).collect()
+}
+
+/// The tags of a post that another app sent, as they may be shown: no id
+/// twice or 0, and at most [`crate::MAX_POST_TAGS`].
+fn kept_tags(ids: &[u32]) -> Vec<u32> {
+    let mut kept = Vec::new();
+    for &id in ids {
+        if kept.len() < crate::MAX_POST_TAGS && id != 0 && !kept.contains(&id) {
+            kept.push(id);
+        }
+    }
+    kept
+}
+
+fn check_tags(ids: &[u32]) -> Result<(), &'static str> {
+    if kept_tags(ids).len() != ids.len() {
+        return Err("A post has up to 5 tags, each once.");
+    }
+    Ok(())
 }
 
 /// Whether `content`, sent in the thread message `thread` roots (`library`:
@@ -167,20 +241,33 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             if !(none || (t.reply_to.len() == 8 && t.reply_ref.len() == 16)) {
                 return Err("That reply names no message.");
             }
+            check_tags(&t.tags)?;
+            library::check(t)?;
             check_emoji(&t.emoji)?;
             check_previews(&t.previews, &t.body)
         }
         Some(pb::content::Kind::Edit(e)) => {
-            if e.body.trim().is_empty() {
+            // A post of files alone has no text, and may still be retitled.
+            // So may a version with no notes, of which it says something.
+            if e.body.trim().is_empty() && e.title.is_empty() && e.library.is_none() {
                 return Err("An edited message needs some text.");
+            }
+            if e.title.chars().count() > crate::MAX_TITLE {
+                return Err("Give the post a title of up to 100 characters.");
             }
             if e.target_ref.len() != 16 {
                 return Err("That edit names no message.");
             }
+            check_tags(e.tags.as_ref().map_or(&[], |t| &t.ids))?;
+            library::check_reason(e.library.as_ref().map_or("", |l| &l.reason))?;
             check_emoji(&e.emoji)?;
             check_previews(&e.previews, &e.body)
         }
         Some(pb::content::Kind::Reaction(r)) => reaction_problem(r).map_or(Ok(()), Err),
+        Some(pb::content::Kind::PostState(s)) if s.target_ref.len() != 16 => {
+            Err("That names no post.")
+        }
+        Some(pb::content::Kind::PostState(_)) => Ok(()),
         _ => Err("That isn't a message."),
     }
 }
@@ -482,6 +569,60 @@ mod tests {
     }
 
     #[test]
+    fn a_state_names_its_post_and_says_both_things() {
+        let mut s = pb::PostState {
+            target: 7,
+            target_ref: vec![4; 16],
+            closed: true,
+            solved: false,
+        };
+        let state = |s: &pb::PostState| content(pb::content::Kind::PostState(s.clone()));
+        let read = shown(&state(&s)).unwrap();
+        assert_eq!(
+            read.kind,
+            Kind::PostState {
+                target: 7,
+                closed: true,
+                solved: false
+            }
+        );
+        assert_eq!(read.target_ref, Some([4; 16]));
+        assert!(check(&state(&s)).is_ok());
+        s.target_ref.clear();
+        assert!(shown(&state(&s)).is_none());
+        assert!(check(&state(&s)).is_err());
+    }
+
+    #[test]
+    fn a_post_shows_five_tags_at_most() {
+        let mut t = pb::Text {
+            body: "body".into(),
+            tags: vec![3, 0, 3, 1, 2, 4, 5, 6],
+            ..Default::default()
+        };
+        let text = |t: &pb::Text| content(pb::content::Kind::Text(t.clone()));
+        assert_eq!(shown(&text(&t)).unwrap().tags, Some(vec![3, 1, 2, 4, 5]));
+        assert!(check(&text(&t)).is_err());
+        t.tags = vec![1, 2, 3, 4, 5];
+        assert!(check(&text(&t)).is_ok());
+        t.tags = vec![1, 1];
+        assert!(check(&text(&t)).is_err());
+        // An edit that names no tags isn't one that takes them off.
+        let mut e = pb::Edit {
+            body: "body".into(),
+            target_ref: vec![4; 16],
+            ..Default::default()
+        };
+        let edit = |e: &pb::Edit| content(pb::content::Kind::Edit(e.clone()));
+        assert_eq!(shown(&edit(&e)).unwrap().tags, None);
+        e.tags = Some(pb::PostTags { ids: Vec::new() });
+        assert_eq!(shown(&edit(&e)).unwrap().tags, Some(Vec::new()));
+        e.tags = Some(pb::PostTags { ids: vec![9; 6] });
+        assert_eq!(shown(&edit(&e)).unwrap().tags, Some(vec![9]));
+        assert!(check(&edit(&e)).is_err());
+    }
+
+    #[test]
     fn an_edit_needs_text_and_control_messages_are_not_shown() {
         let edit = |body: &str| {
             content(pb::content::Kind::Edit(pb::Edit {
@@ -497,6 +638,21 @@ mod tests {
         );
         assert!(check(&edit("fixed")).is_ok());
         assert!(check(&edit("  ")).is_err());
+        let retitled = |title: &str| {
+            content(pb::content::Kind::Edit(pb::Edit {
+                target: 9,
+                title: title.into(),
+                target_ref: vec![3; 16],
+                ..Default::default()
+            }))
+        };
+        assert!(check(&retitled("Dark mode")).is_ok());
+        assert!(check(&retitled(&"a".repeat(crate::MAX_TITLE + 1))).is_err());
+        let long = format!("  {}  ", "é".repeat(crate::MAX_TITLE + 1));
+        assert_eq!(
+            shown(&retitled(&long)).unwrap().title,
+            "é".repeat(crate::MAX_TITLE)
+        );
         let control = content(pb::content::Kind::EntriesRequest(
             pb::EntriesRequest::default(),
         ));

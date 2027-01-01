@@ -96,13 +96,20 @@ impl Groups {
         s.turn_at = s.turn_at.or(Some(at));
     }
 
+    /// The slot is looked at again by `at` (ms), or sooner.
+    pub(crate) fn look_by(&mut self, slot: Id, at: u64) {
+        let s = self.slots.entry(slot).or_default();
+        s.turn_at = Some(s.turn_at.map_or(at, |turn| turn.min(at)));
+    }
+
     /// The server took a message sealed in the slot's group.
     pub(crate) fn send_went(&mut self, slot: Id) {
         let s = self.slots.entry(slot).or_default();
         (s.busy, s.left, s.moving) = (false, 0, 0);
     }
 
-    /// The server held a message back, by slow mode.
+    /// The server held a message back, by slow mode or the allowance of
+    /// texts.
     pub(crate) fn send_slowed(&mut self, slot: Id) {
         let s = self.slots.entry(slot).or_default();
         (s.busy, s.left) = (false, 0);

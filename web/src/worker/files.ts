@@ -4,9 +4,11 @@
 // each shown message's file secrets. It reads state.ts and calls upwards
 // through the hub, and never depends on the page.
 
-import { attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
+import { FileHash, attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
-import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo, type FileSecret } from "../fileRead";
+import { Downloads, fetchFailure, type Source } from "./downloads";
+import { FileChanged, PIECE_MOST, sendInPieces } from "./pieces";
+import { FileSecrets, fetchSealed, type FileSecret } from "../fileRead";
 import { Cleanings, type CleanAnswer } from "../shared/cleaning";
 import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../shared/hidden";
 import { roomFor } from "../pictures";
@@ -14,10 +16,9 @@ import { legible } from "../legible";
 import { hexOf } from "../shared/bytes";
 import { originOf } from "../shared/links";
 import { reach } from "../shared/ways";
-import { refusalOf } from "../shared/refusal";
 import { numberOf } from "../shared/rich";
-import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type UploadChip } from "../shared/protocol/files";
-import type { Push, View } from "../shared/protocol";
+import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type FilesRequest, type UploadChip } from "../shared/protocol/files";
+import type { ChatMessage, Push, View } from "../shared/protocol";
 import type { Place, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
@@ -25,6 +26,9 @@ import type { ArrivedFile } from "./conn";
 import { hub } from "./hub";
 import { strict } from "./people";
 import { conns, history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
+
+/// Where the list of a version's files is kept among a message's secrets.
+export const LIST = -1;
 
 /// What the files service asks of the worker around it: what rests on the
 /// messages that wait, which the worker alone keeps, and on what it alone
@@ -59,6 +63,15 @@ export interface Upload {
   name: string;
   type: string;
   size: number;
+  /// The release set it is a file of, in a library, and whether it is the
+  /// one that lists the set's files.
+  set?: string;
+  list?: boolean;
+  /// The SHA-256 of the file as sent, once it is up; of a set's files, and of
+  /// those that went in pieces.
+  sha256?: string;
+  /// Whether anything was sealed under its key: another try takes another key.
+  used?: boolean;
   /// What is sent (`chosen` until its hidden data is taken out) and what was
   /// chosen; null for one of an earlier run, which only its server has.
   bytes: { file: File; chosen: File } | null;
@@ -129,6 +142,7 @@ export class FilesService {
   /// The secrets of each file messages shown carry, by blob; they stay in
   /// this worker, and the page names a file by its blob alone.
   private readonly fileSecrets = new FileSecrets();
+  private readonly downloads = new Downloads((where, channel, message, index) => this.sourceOf(where, channel, message, index));
   private readonly uploads = new Map<string, Upload>();
   /// Uploads waiting for the server's answer, by `${where}#${handle}`; `lost`
   /// where none can come any more, as the connection is gone.
@@ -158,14 +172,15 @@ export class FilesService {
     return this.fileSecrets.get(where, channel, message, index);
   }
 
-  dropSecret(where: string, channel: number, message: number, index: number) {
-    this.fileSecrets.delete(where, channel, message, index);
-  }
-
-  moveSecret(where: string, channel: number, from: number, to: number | null, index: number) {
-    const secret = this.fileSecrets.get(where, channel, from, index);
-    if (secret && to !== null) this.fileSecrets.set(where, channel, to, index, secret);
-    this.fileSecrets.delete(where, channel, from, index);
+  /// What opens the files of `m`, a library's and their list too, goes with it
+  /// to the number `to`, or with null is forgotten.
+  moveSecrets(where: string, channel: number, m: Pick<ChatMessage, "id" | "attachments" | "library">, to: number | null) {
+    const many = Math.max(m.attachments.length, m.library?.files?.length ?? 0);
+    for (let index = LIST; index < many; index++) {
+      const secret = this.fileSecrets.get(where, channel, m.id, index);
+      if (secret && to !== null) this.fileSecrets.set(where, channel, to, index, secret);
+      this.fileSecrets.delete(where, channel, m.id, index);
+    }
   }
 
   /// What the community or conversation at `where` shows.
@@ -189,7 +204,8 @@ export class FilesService {
   }
 
   tooOld(u: Upload): boolean {
-    return this.atServer(u) && Date.now() - (u.uploadedAt ?? Date.now()) >= UPLOADED_FOR_MS;
+    // A release set lasts days, and the server says when it is gone.
+    return !u.set && this.atServer(u) && Date.now() - (u.uploadedAt ?? Date.now()) >= UPLOADED_FOR_MS;
   }
 
   /// An upload as the page is told of it, before a message carries it.
@@ -272,11 +288,17 @@ export class FilesService {
     const names = [...this.large.names.values()].sort((a, b) => a.nth - b.nth).map((one) => one.name);
     const last = names.pop();
     const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
-    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.viewOf(u.where)!.maxFile! / 1_000_000)} MB here.`);
+    return new TooLarge(`${all} too large. Files can be up to ${Math.floor(this.mostFor(u)! / 1_000_000)} MB here.`);
+  }
+
+  /// The largest file the server takes where `u` goes.
+  private mostFor(u: Upload): number | undefined {
+    const view = this.viewOf(u.where);
+    return u.set ? view?.maxLibraryFile : view?.maxFile;
   }
 
   private tooLarge(u: Upload): boolean {
-    const most = this.viewOf(u.where)?.maxFile;
+    const most = this.mostFor(u);
     return !!most && u.total > attachment_sealed_len(paddedSize(most));
   }
 
@@ -385,7 +407,10 @@ export class FilesService {
     const target = sessionOf(u.where);
     // What is asked for now would get nowhere, and never be answered.
     if (!target || !reaches(u.where)) throw new NotReached("Not connected yet.");
-    const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
+    // What an earlier try sealed isn't known any more, so the file may have
+    // changed since: nothing of it goes under that key again.
+    if (u.used) Object.assign(u, JSON.parse(attachment_keys()), { used: false });
+    const handle = target.session.create_upload(u.channel, u.total, u.readHash, u.set, !!u.list, Date.now());
     const answered = new Promise<{ blob: string; token: string; attachSecret?: string } | { message: string; lost: boolean }>((resolve) =>
       this.uploadWaits.set(`${u.where}#${handle}`, resolve),
     );
@@ -397,18 +422,37 @@ export class FilesService {
     Object.assign(u, { blob: answer.blob, attachSecret: answer.attachSecret });
     // Removed while the server made room for it.
     if (gone()) return this.removeBlob(u);
-    const sealed = await sealFile(padFile(u.bytes!.file, paddedSize(u.size)), u.key);
-    if (gone()) return this.removeBlob(u);
-    const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
-    const put = putSealed(url, answer.token, sealed, (sent) => {
+    let file: Blob = u.bytes!.file;
+    const padded = paddedSize(u.size);
+    u.used = true;
+    const progress = (sent: number) => {
       u.sent = Math.min(sent, u.total);
       this.progressTimer ??= setTimeout(() => {
         this.progressTimer = null;
         hub.push();
       }, 200);
-    });
-    u.put = put.abort;
-    await put.done;
+    };
+    const url = () => reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
+    if (u.total > PIECE_MOST) {
+      const stop = new AbortController();
+      u.put = () => stop.abort();
+      const at = await url();
+      u.sha256 = (await sendInPieces({ url: at, token: answer.token, file, padded, key: u.key, progress, signal: stop.signal })).sha256;
+    } else {
+      if (u.set) {
+        // Read once, so that what is named is what is sealed.
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const hash = new FileHash();
+        hash.update(bytes);
+        u.sha256 = hash.finish();
+        file = new Blob([bytes]);
+      }
+      const sealed = await sealFile(padFile(file, padded), u.key);
+      if (gone()) return this.removeBlob(u);
+      const put = putSealed(await url(), answer.token, sealed, progress);
+      u.put = put.abort;
+      await put.done;
+    }
     u.put = null;
     u.sent = u.total;
     u.uploadedAt = Date.now();
@@ -446,7 +490,12 @@ export class FilesService {
       }
       // A failed upload says why and leaves the composer. A message that waited
       // for it doesn't go without it.
-      const why = e instanceof TooLarge ? e.message : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
+      const why =
+        e instanceof TooLarge
+          ? e.message
+          : e instanceof FileChanged
+            ? `${u.name} changed while it was uploading. Add it again.`
+            : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
       if (u.message && this.host.queued(u.message)) this.host.notGoing(u.message, new Problem(why));
       else {
         this.dropUpload(u);
@@ -454,6 +503,35 @@ export class FilesService {
         if (target) target.screen.notice = why;
       }
       hub.push();
+    }
+  }
+
+  /// Uploads `file` as it is into the release set `set`, as a file of it or,
+  /// with `list`, as the one that lists its files. Answers the upload once all
+  /// of it is there. It shows in no composer; `watch` hears of it, for what is
+  /// sent and to stop it, which `stopped` then says.
+  async putInSet(where: string, channel: number, set: string, file: File, list: boolean, watch: (u: Upload) => void, stopped: () => boolean): Promise<Upload> {
+    const u: Upload = { ...this.newUpload(where, channel, undefined, file), set, list, message: "" };
+    watch(u);
+    if (this.tooLarge(u)) throw this.refused(u);
+    for (let tries = 1; ; tries++) {
+      try {
+        await this.putUpload(u, stopped);
+        if (stopped()) throw new Problem("It was given up.");
+        return u;
+      } catch (e) {
+        Object.assign(u, { put: null, sent: 0 });
+        // Lost on its way, or asked for faster than the server answers.
+        const again = e instanceof PutLost ? PUT_AGAIN_MS : e instanceof Error && e.message.startsWith("Slow down") ? 1_000 : 0;
+        if (stopped() || !again || tries >= PUT_TRIES) {
+          this.removeBlob(u);
+          if (e instanceof FileChanged) throw new Problem(`${u.name} changed while it was uploading. Add it again.`);
+          throw e instanceof Problem ? e : new Problem(`${u.name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        this.removeBlob(u);
+        u.blob = null;
+        await new Promise((resolve) => setTimeout(resolve, again));
+      }
     }
   }
 
@@ -580,18 +658,40 @@ export class FilesService {
     return this.anew(u);
   }
 
-  /// Fetches and opens file `index` of message `message` shown at `where`.
-  /// The server's answer must be the sealed size of the size the sender
-  /// gave (padded, where the message says so), so a file can't be larger
-  /// than its message says (an image shown unasked is at most 20 MB), and
-  /// no more than that is read. Padding is cut off after opening.
-  async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
+  /// What was asked of a file shown: it whole, or a little of it at a time.
+  asked(request: Extract<FilesRequest, { op: "openFile" | "openDownload" | "nextOfDownload" | "closeDownload" }>) {
+    switch (request.op) {
+      case "openFile":
+        return this.fetchFile(request.where, request.channel, request.message, request.index);
+      case "openDownload":
+        return this.downloads.start(request.where, request.channel, request.message, request.index);
+      case "nextOfDownload":
+        return this.downloads.next(request.id);
+      case "closeDownload":
+        this.downloads.close(request.id);
+        return null;
+    }
+  }
+
+  /// Where file `index` of message `message` shown at `where` is, and what its
+  /// message said of it.
+  private sourceOf(where: string, channel: number, message: number, index: number): Source {
     const f = this.fileSecrets.get(where, channel, message, index);
     // A community that moved has its files at the server it is at now.
     const { host, space } = mediaAt(where);
     // Its server may keep another conversation's file of the same id too.
     const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}` };
+  }
+
+  /// Fetches and opens file `index` of message `message` shown at `where`.
+  /// The server's answer must be the sealed size of the size the sender
+  /// gave (padded, where the message says so), so a file can't be larger
+  /// than its message says (an image shown unasked is at most 20 MB), and
+  /// no more than that is read. Padding is cut off after opening.
+  async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
+    const { url, file: f } = this.sourceOf(where, channel, message, index);
     let expected: number;
     try {
       expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
@@ -641,7 +741,7 @@ export class FilesService {
     let began = false;
     try {
       sealed = await fetchSealed(async (from) => {
-        const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
+        const response = await fetch(url, {
           headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
           cache: "no-store",
         });
@@ -649,14 +749,7 @@ export class FilesService {
         return response;
       }, expected);
     } catch (e) {
-      if (e instanceof Refused) {
-        if (e.response.status !== 404) throw new Problem(await refusalOf(e.response, "The server"));
-        letGo(e.response);
-        throw new Problem("This file is no longer available.");
-      }
-      if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
-      if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
-      throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
+      throw await fetchFailure(e, began);
     }
     try {
       const opened = opens(sealed);

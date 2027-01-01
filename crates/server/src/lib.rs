@@ -428,6 +428,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         pool.clone(),
         config.media_dir.clone(),
         config.max_file_mb,
+        config.max_library_file_mb,
         config.media_max_gb,
         beside,
         bus.clone(),
@@ -819,6 +820,10 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
         .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route(
+            "/v1/peer/spaces/{space}/releases/{message}",
+            get(peer::release_files),
+        )
         .route("/v1/peer/spaces/{space}/statuses", get(peer::statuses))
         .route(
             "/v1/peer/spaces/{space}/message-ids",

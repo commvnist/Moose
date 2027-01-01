@@ -5,15 +5,9 @@ import { NotPainted, shownUrl, type Painted } from "../paint";
 import { filesBridge } from "../platform/androidBridges";
 import { SOUND_TYPES, VIDEO_TYPES } from "../shared/protocol";
 import { client } from "../session";
-import { say } from "../ui/Notice";
+import { phoneSink, type FileAt } from "./save";
 
-/// Where a file is: its message's place, and its place in the message.
-export interface FileRef {
-  where: string;
-  channel: number;
-  message: number;
-  index: number;
-}
+export type FileRef = FileAt;
 
 /// Files opened, newest last: their addresses (paint.ts), kept so a message shown
 /// again doesn't fetch its picture again. Past `OPENED_MAX` or `OPENED_BYTES`,
@@ -121,28 +115,15 @@ export function sizeText(bytes: number): string {
 
 const SAVE_PIECE = 1_000_000;
 
-/// A bridge answer, or what it says went wrong as an error.
-function bridged(answer: string): string {
-  if (answer.startsWith("!")) throw new Error(answer.slice(1));
-  return answer;
-}
-
 export async function saveFile(blob: Blob, name: string): Promise<void> {
   const bridge = filesBridge();
   if (bridge) {
-    const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
+    const sink = phoneSink(bridge, name, blob.type || "application/octet-stream");
     try {
-      for (let at = 0; at < blob.size; at += SAVE_PIECE) {
-        const bytes = new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer());
-        let text = "";
-        for (let i = 0; i < bytes.length; i += 0x8000) {
-          text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-        }
-        bridged(bridge.write(handle, btoa(text)));
-      }
-      say(`Saved to ${bridged(bridge.finish(handle))}`);
+      for (let at = 0; at < blob.size; at += SAVE_PIECE) await sink.write(new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer()));
+      await sink.finish();
     } catch (e) {
-      bridge.abort(handle);
+      await sink.abort();
       throw e;
     }
     return;

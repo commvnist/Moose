@@ -34,8 +34,11 @@ const OF = "of";
 /// number of what is edited or reacted to, a thread by `threadOf`, or, for
 /// what changes a thread's replies, that as `inThread` has it,
 const ON = "on";
-/// and the posts, as `[ACTIVE, no, time, id]`.
+/// the posts, as `[ACTIVE, no, time, id]`,
 const ACTIVE = "active";
+/// and the same ones by number, which is when each was sent, as
+/// `[SENT, no, id]`.
+const SENT = "sent";
 /// About what one message takes of all that, in bytes.
 export const ENTRY = 300;
 
@@ -148,7 +151,8 @@ interface Side {
   list(time: number, id: number): void;
   unlist(time: number, id: number): void;
   posts(): Promise<number>;
-  page(after: Cursor | null, count: number): Promise<{ posts: Cursor[]; more: boolean }>;
+  /// With `newest`, by number, and each post's number is its time.
+  page(after: Cursor | null, count: number, newest: boolean): Promise<{ posts: Cursor[]; more: boolean }>;
   /// How many messages it knows of, from message `from` on.
   size(from: number): Promise<number>;
   clear(): void;
@@ -212,20 +216,24 @@ class OnDisk implements Side {
 
   list(time: number, id: number) {
     this.meta.put(1, [ACTIVE, this.no, time, id]);
+    this.meta.put(1, [SENT, this.no, id]);
   }
 
   unlist(time: number, id: number) {
     this.meta.delete([ACTIVE, this.no, time, id]);
+    this.meta.delete([SENT, this.no, id]);
   }
 
   posts() {
     return asked<number>(this.meta.count(under(ACTIVE, this.no)));
   }
 
-  async page(after: Cursor | null, count: number) {
-    const all = IDBKeyRange.bound([ACTIVE, this.no], after ? [ACTIVE, this.no, ...after] : [ACTIVE, this.no, []], false, true);
+  async page(after: Cursor | null, count: number, newest: boolean) {
+    const kind = newest ? SENT : ACTIVE;
+    const to = !after ? [[]] : newest ? [after[1]] : after;
+    const all = IDBKeyRange.bound([kind, this.no], [kind, this.no, ...to], false, true);
     const { keys, more } = await this.last(all, count);
-    return { posts: keys.reverse().map((k): Cursor => [(k as number[])[2], (k as number[])[3]]), more };
+    return { posts: keys.reverse().map((k): Cursor => [(k as number[])[2], (k as number[])[newest ? 2 : 3]]), more };
   }
 
   /// The last `count` keys of `range`, and whether there are more.
@@ -244,7 +252,7 @@ class OnDisk implements Side {
   }
 
   clear() {
-    for (const kind of [OF, ON, ACTIVE]) this.meta.delete(under(kind, this.no));
+    for (const kind of [OF, ON, ACTIVE, SENT]) this.meta.delete(under(kind, this.no));
   }
 }
 
@@ -325,7 +333,11 @@ class InMemory implements Side {
     return this.active.length;
   }
 
-  async page(after: Cursor | null, count: number) {
+  async page(after: Cursor | null, count: number, newest: boolean) {
+    if (newest) {
+      const ids = this.active.map(([, id]) => id).filter((id) => !after || id < after[1]).sort((a, b) => b - a);
+      return { posts: ids.slice(0, count).map((id): Cursor => [id, id]), more: ids.length > count };
+    }
     const to = after ? this.place(...after) : this.active.length;
     return { posts: this.active.slice(Math.max(0, to - count), to).reverse(), more: to > count };
   }
@@ -502,10 +514,10 @@ export class PostIndex {
     return this.side.posts();
   }
 
-  /// Up to `count` posts after `after`, the last written in first, and
-  /// whether there are more.
-  page(after: Cursor | null, count: number): Promise<{ posts: Cursor[]; more: boolean }> {
-    return this.side.page(after, count);
+  /// Up to `count` posts after `after`, the last written in first, or with
+  /// `newest` the last sent, and whether there are more.
+  page(after: Cursor | null, count: number, newest = false): Promise<{ posts: Cursor[]; more: boolean }> {
+    return this.side.page(after, count, newest);
   }
 
   /// What is known of post `id`; null where it isn't listed.

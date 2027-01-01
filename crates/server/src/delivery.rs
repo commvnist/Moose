@@ -19,6 +19,7 @@
 //! it has already taken in.
 
 pub mod expiry;
+pub mod fair_use;
 pub mod sealed;
 pub mod senders;
 pub mod webhooks;
@@ -356,6 +357,8 @@ pub struct Delivery {
     storing: Semaphore,
     /// Bytes (commits and messages) each member may still store.
     stored_bytes: Limiter<PublicKey>,
+    /// Texts and mentions each member may still send.
+    pub fair_use: fair_use::FairUse,
     /// What members' devices tell others about their keys in a call
     /// ([`Delivery::pass_call_keys`]): each to one device, all to one, and in all.
     call_keys_of: Limiter<(PublicKey, PublicKey)>,
@@ -491,10 +494,13 @@ pub(crate) async fn delete_message(
         .bind(id)
         .execute(&mut *conn)
         .await?;
+    // A version goes with the files added to it later. Read after it is
+    // locked, which one being added waits for.
+    let additions = crate::media::sets::additions(&mut *conn, space, channel, id).await?;
     sqlx::query(concat!(
         "WITH stays AS MATERIALIZED (
              SELECT id FROM messages m
-             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3 OR id = ANY($4))
                AND (id = (SELECT max(id) FROM messages WHERE space = $1) OR ",
         may_be_aside!(),
         ")),
@@ -508,7 +514,8 @@ pub(crate) async fn delete_message(
          reported AS (
              DELETE FROM reports WHERE space = $1 AND message IN (SELECT id FROM kept)),
          gone AS (
-             DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+             DELETE FROM messages
+             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3 OR id = ANY($4))
                AND id NOT IN (SELECT id FROM stays)
              RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
@@ -519,6 +526,7 @@ pub(crate) async fn delete_message(
     .bind(space)
     .bind(channel)
     .bind(id)
+    .bind(&additions)
     .execute(conn)
     .await?;
     Ok(())
@@ -665,6 +673,11 @@ pub(crate) async fn delete_own(
             },
         }
         gone.ids.push(u(id));
+        // A version goes with the files added to it later, which only its
+        // sender could add. Looked for before its row goes.
+        let additions = crate::media::sets::additions(&mut *conn, space, channel, id)
+            .await
+            .map_err(ServerError::from)?;
         gone.now += sqlx::query(
             "UPDATE messages SET deleted_hash = sha256(envelope)
              WHERE space = $1 AND channel = $2 AND id = $3 AND deleted_hash IS NULL AND deletes IS NULL",
@@ -691,6 +704,25 @@ pub(crate) async fn delete_own(
         clear_deleted(&mut *conn, space, id)
             .await
             .map_err(ServerError::from)?;
+        if !additions.is_empty() {
+            sqlx::query(
+                "UPDATE messages SET deleted_hash = sha256(envelope)
+                 WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NULL",
+            )
+            .bind(space)
+            .bind(&additions)
+            .execute(&mut *conn)
+            .await
+            .map_err(ServerError::from)?;
+            mark_deleted(&mut *conn, space, &additions)
+                .await
+                .map_err(ServerError::from)?;
+            for addition in additions {
+                clear_deleted(&mut *conn, space, addition)
+                    .await
+                    .map_err(ServerError::from)?;
+            }
+        }
         // All but those an open report keeps.
         if let Some((stored_at, expires_at)) = times.filter(|_| !files.is_empty()) {
             let gone_with_it: i64 = sqlx::query_scalar(
@@ -1023,12 +1055,14 @@ pub(crate) async fn clear_deleted(
 }
 
 /// Marks the newest message of `space` deleted where `goes`, with `by`, says
-/// that it goes: its place stays, as [`clear_deleted`] leaves it.
+/// that it goes: its place stays, as [`clear_deleted`] leaves it. None of
+/// the channels `spared` goes.
 async fn keep_newest<'a, T>(
     conn: &mut sqlx::PgConnection,
     space: i64,
     goes: &str,
     by: T,
+    spared: &[i64],
 ) -> Result<(), sqlx::Error>
 where
     T: sqlx::Encode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + 'a,
@@ -1036,10 +1070,11 @@ where
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE messages m SET deleted_hash = sha256(m.envelope)
          WHERE m.space = $1 AND m.id = (SELECT max(id) FROM messages WHERE space = $1)
-           AND m.deleted_hash IS NULL AND {goes}"
+           AND m.deleted_hash IS NULL AND abs(m.channel) <> ALL($3) AND {goes}"
     )))
     .bind(space)
     .bind(by)
+    .bind(spared)
     .execute(conn)
     .await?;
     Ok(())
@@ -1231,6 +1266,7 @@ impl Delivery {
             shares,
             storing: Semaphore::new(STORED_AT_ONCE),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
+            fair_use: fair_use::FairUse::new(),
             call_keys_of: Limiter::new(CALL_KEYS_OF_ONE.1, CALL_KEYS_OF_ONE.0),
             call_keys_to: Limiter::new(CALL_KEYS_TO_ONE.1, CALL_KEYS_TO_ONE.0),
             call_keys: Limiter::new(CALL_KEYS_TO_ALL.1, CALL_KEYS_TO_ALL.0),
@@ -2707,6 +2743,73 @@ impl Delivery {
             .is_ok()
     }
 
+    /// Charges what `units` of sending tokens for texts stand for to both of
+    /// `member`'s allowances in `space`, the bytes and the number; neither
+    /// where one of them lacks it.
+    pub(crate) fn charge_texts(
+        &self,
+        space: u64,
+        member: &PublicKey,
+        new: bool,
+        units: u32,
+    ) -> bool {
+        let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;
+        let stored = self.charge_bytes(member, bytes);
+        let counted = self.fair_use.take_texts(space, member, new, units).is_ok();
+        if stored && !counted {
+            self.give_back_bytes(member, bytes);
+        }
+        if counted && !stored {
+            self.fair_use.give_back_texts(space, member, new, units);
+        }
+        stored && counted
+    }
+
+    fn give_back_bytes(&self, member: &PublicKey, bytes: usize) {
+        self.stored_bytes
+            .give_back_amount(member, std::time::Instant::now(), bytes as f64);
+    }
+
+    /// Charges a text of `session`'s sent signed in, stored as `m`: its bytes,
+    /// and its number of units where `counted`. Neither where one of them is
+    /// refused.
+    async fn charge_text(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+        counted: bool,
+        now: u64,
+    ) -> Result<(), Failure> {
+        if !counted {
+            return self.charge(session, m.envelope.len());
+        }
+        let (space, member) = (community.space(), &session.identity);
+        let new = community.is_new(member, now).await;
+        let units = moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline);
+        let units = u32::try_from(units).unwrap_or(u32::MAX);
+        let numbered = self.fair_use.take_texts(space, member, new, units);
+        let stored = self.charge(session, m.envelope.len());
+        let Err(wait) = numbered else {
+            if stored.is_err() {
+                self.fair_use.give_back_texts(space, member, new, units);
+            }
+            return stored;
+        };
+        if stored.is_ok() {
+            self.give_back_bytes(member, m.envelope.len());
+        }
+        let mut refused = ApiError::new(
+            ErrorCode::RateLimited,
+            format!(
+                "You're sending a lot. Your message goes {}.",
+                wait::after(wait)
+            ),
+        );
+        refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
+        Err(refused.into())
+    }
+
     /// Charges a control message of `bytes` to what a member may store
     /// while timed out. Nobody sees one, so without this they could go on
     /// filling a channel.
@@ -2898,7 +3001,19 @@ impl Delivery {
             || ((m.thread != 0 || m.pins)
                 && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
-            || (m.headline && m.thread == 0)
+            // Only a person's text or edit changes what a list shows: as
+            // anything else a headline would cost nothing.
+            || (m.headline
+                && (m.thread == 0 || m.control || !m.deletes.is_empty() || m.webhook_post != 0))
+            // A release set is published by an ordinary message of a thread.
+            || (!m.set.is_empty()
+                && (m.set.len() != 16
+                    || m.thread == 0
+                    || m.control
+                    || m.pins
+                    || !m.deletes.is_empty()
+                    || m.webhook_post != 0
+                    || !files.is_empty()))
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
@@ -2941,7 +3056,9 @@ impl Delivery {
             Sender::Sealed(tokens) => {
                 if m.pins
                     || m.webhook_post != 0
-                    || (!m.control && community.slowmode_on(m.channel).await)
+                    || (!m.control
+                        && (community.slowmode_on(m.channel).await
+                            || community.is_library(m.channel).await))
                 {
                     return Err(crate::sealed::signed_in_only().into());
                 }
@@ -2958,7 +3075,7 @@ impl Delivery {
                     m.payment.as_ref(),
                     class,
                     m.channel,
-                    moose_crypto::tokens::tokens_for_message(m.envelope.len()),
+                    moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline),
                     now,
                 )
                 .await?;
@@ -3015,13 +3132,13 @@ impl Delivery {
                 m.payment.as_ref(),
                 class,
                 m.channel,
-                moose_crypto::tokens::tokens_for_message(m.envelope.len()),
+                moose_crypto::tokens::tokens_for_message(m.envelope.len(), false),
                 now,
             )
         };
         match check(Class::Control).await {
             Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {
-                if community.slowmode_on(m.channel).await {
+                if community.slowmode_on(m.channel).await || community.is_library(m.channel).await {
                     return Err(e.into());
                 }
                 check(Class::Send).await
@@ -3074,7 +3191,7 @@ impl Delivery {
             community.is_reader(m.channel, &session.device)
         } else {
             let needs = Permissions::NONE
-                .union(if files.is_empty() {
+                .union(if files.is_empty() && m.set.is_empty() {
                     Permissions::NONE
                 } else {
                     Permissions::ATTACH_FILES
@@ -3217,7 +3334,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
-        let (mut freed, mut lost) = (Vec::new(), false);
+        let (mut freed, mut lost, mut takes_back) = (Vec::new(), false, false);
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -3243,6 +3360,7 @@ impl Delivery {
             };
             let gone = delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?;
             lost = gone.lost;
+            takes_back = gone.now > 0 || lost;
             // One of what a failover lost shows as little as a control
             // message, for which reading is enough too.
             if gone.now == 0 && !lost {
@@ -3262,7 +3380,14 @@ impl Delivery {
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        // A library keeps what is published: no timer there.
+        let library = community.is_library(m.channel).await;
+        // A library's files come a release set at a time, and only there.
+        if (library && !files.is_empty()) || (!library && !m.set.is_empty()) {
+            return Err(ApiError::malformed().into());
+        }
         if ordinary
+            && !library
             && m.disappears_after.is_none()
             && disappear_here(&mut tx, community, now).await?
         {
@@ -3289,7 +3414,7 @@ impl Delivery {
         };
         let expires_at = m
             .disappears_after
-            .filter(|after| ordinary && *after > 0)
+            .filter(|after| ordinary && !library && *after > 0)
             .and_then(|after| crate::expiry::expires_at(now, after.max(least)));
         // From here on a conversation's message, and a community's control
         // message, is stored and passed on without its sender.
@@ -3356,12 +3481,34 @@ impl Delivery {
                 sending = Some(self.shares.sending(&session.identity, bytes));
             }
         }
+        if !m.set.is_empty() {
+            let Sender::Signed(session) = sender else {
+                return Err(crate::sealed::signed_in_only().into());
+            };
+            let published =
+                crate::media::sets::publish(&mut tx, community, session, m, id, now).await?;
+            sqlx::query(
+                "UPDATE messages SET release = $3, adds_files = $4 WHERE space = $1 AND id = $2",
+            )
+            .bind(sp(community))
+            .bind(id)
+            .bind(published.release)
+            .bind(published.adds_files)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
                 if (m.control || lost) && community.timed_out(&session.identity, now).await {
                     self.charge_timed_out(session, m.envelope.len())?;
                 }
-                self.charge(session, m.envelope.len())?;
+                // A deletion that takes nothing back is stored as a text is.
+                let counted = !(m.control || m.pins || takes_back || m.webhook_post != 0)
+                    && !community.is_conversation()
+                    && !community.is_bot(&session.identity).await;
+                self.charge_text(community, session, m, counted, now)
+                    .await?;
             }
             (Sender::Sealed(_), Some(paid)) => paid.spend(&mut tx).await?,
             (Sender::Sealed(_), None) => {
@@ -3848,6 +3995,9 @@ impl Delivery {
             self.expire_by_age().await?;
         }
         let days = community.retention_days().await;
+        // What is in a library is kept, however old.
+        let libraries = community.library_ids().await;
+        let libraries: Vec<i64> = libraries.into_iter().map(i).collect();
         // Channels are numbered by the entry that created them, so one
         // created while this runs has an id above `head` and is never taken
         // for deleted. No group started after the names are read is taken
@@ -3863,12 +4013,13 @@ impl Delivery {
         if likely && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             let goes = "m.server_time < $2 AND NOT m.headline";
-            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
+            keep_newest(&mut conn, sp(community), goes, i(cutoff), &libraries).await?;
             // A thread's root stays while a reply in it is within
             // retention, so the thread still shows. Headlines are no replies.
             sqlx::query(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
                  AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
+                 AND abs(m.channel) <> ALL($3)
                  AND NOT m.headline
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
@@ -3878,6 +4029,7 @@ impl Delivery {
             )
             .bind(i(cutoff))
             .bind(sp(community))
+            .bind(&libraries)
             .execute(&mut *conn)
             .await?;
             // A headline stays as long as its root, so it goes after it. A
@@ -3892,14 +4044,16 @@ impl Delivery {
                 };
             }
             let goes = concat!("m.server_time < $2 AND ", root_gone!());
-            keep_newest(&mut conn, sp(community), goes, i(cutoff)).await?;
+            keep_newest(&mut conn, sp(community), goes, i(cutoff), &libraries).await?;
             sqlx::query(concat!(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
-                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2) AND ",
+                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
+                 AND abs(m.channel) <> ALL($3) AND ",
                 root_gone!()
             ))
             .bind(i(cutoff))
             .bind(sp(community))
+            .bind(&libraries)
             .execute(&mut *conn)
             .await?;
         }
@@ -3925,12 +4079,13 @@ impl Delivery {
         .fetch_all(&mut *conn)
         .await?;
         if !gone.is_empty() {
-            keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone).await?;
+            keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone, &[]).await?;
             for delete in [
                 "DELETE FROM messages
                  WHERE space = $2 AND (channel = ANY($1) OR (id < 0 AND -channel = ANY($1)))
                    AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM file_sets WHERE space = $2 AND channel = ANY($1)",
             ] {
                 sqlx::query(delete)
                     .bind(&gone)
@@ -4115,6 +4270,8 @@ pub(crate) async fn purge_space(
     space: i64,
 ) -> Result<(), sqlx::Error> {
     for delete in [
+        // First, as a set's row is taken before a message's.
+        "DELETE FROM file_sets WHERE space = $1",
         "DELETE FROM messages WHERE space = $1",
         "DELETE FROM deleted_sends WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",

@@ -20,8 +20,20 @@ use crate::{Id, Keep, Queued, SentText};
 /// message, whatever number they give it.
 pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
     let words = |content: &pb::Content| match &content.kind {
-        Some(pb::content::Kind::Text(t)) => Some((t.body.clone(), t.emoji.clone())),
-        Some(pb::content::Kind::Edit(e)) => Some((e.body.clone(), e.emoji.clone())),
+        Some(pb::content::Kind::Text(t)) => Some((
+            t.title.clone(),
+            t.tags.clone(),
+            t.body.clone(),
+            t.emoji.clone(),
+            t.library_version.as_ref().map(state_of),
+        )),
+        Some(pb::content::Kind::Edit(e)) => Some((
+            e.title.clone(),
+            e.tags.as_ref().map(|t| t.ids.clone()).unwrap_or_default(),
+            e.body.clone(),
+            e.emoji.clone(),
+            e.library.clone(),
+        )),
         _ => None,
     };
     match (&one.kind, &other.kind) {
@@ -29,6 +41,15 @@ pub(crate) fn says_the_same(one: &pb::Content, other: &pb::Content) -> bool {
             (a.remove, &a.emoji) == (b.remove, &b.emoji)
         }
         _ => words(one).is_some_and(|said| words(other) == Some(said)),
+    }
+}
+
+/// What a version says of itself, as an edit says it.
+fn state_of(version: &pb::LibraryVersion) -> pb::LibraryEdit {
+    pb::LibraryEdit {
+        pre_release: version.pre_release,
+        withdrawn: version.withdrawn,
+        reason: version.reason.clone(),
     }
 }
 
@@ -67,9 +88,15 @@ fn words_of(content: &pb::Content) -> Option<pb::Edit> {
         return None;
     };
     Some(pb::Edit {
+        title: text.title.clone(),
+        // Also where there are none: taken back, it takes any off.
+        tags: Some(pb::PostTags {
+            ids: text.tags.clone(),
+        }),
         body: text.body.clone(),
         emoji: text.emoji.clone(),
         previews: text.previews.clone(),
+        library: text.library_version.as_ref().map(state_of),
         ..Default::default()
     })
 }
@@ -123,6 +150,20 @@ impl Queued {
             text.body.clone_from(&edit.body);
             text.emoji.clone_from(&edit.emoji);
             text.previews.clone_from(&edit.previews);
+            // An edit that names no title leaves the one there is.
+            if !edit.title.is_empty() {
+                text.title.clone_from(&edit.title);
+            }
+            // Likewise tags: one that names none of them takes them off.
+            if let Some(tags) = &edit.tags {
+                text.tags.clone_from(&tags.ids);
+            }
+            // What it says of a version, on a version alone.
+            if let (Some(said), Some(version)) = (&edit.library, &mut text.library_version) {
+                version.pre_release = said.pre_release;
+                version.withdrawn = said.withdrawn;
+                version.reason.clone_from(&said.reason);
+            }
         }
     }
 
@@ -270,5 +311,88 @@ impl Messages {
             return Compared::Stands;
         }
         Compared::Lost(Box::new(lost))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is taken back after a failover keeps the title a post had then.
+    #[test]
+    fn a_texts_words_keep_the_title_an_edit_gave_it() {
+        let mut post = Queued::text("body");
+        if let Some(pb::content::Kind::Text(t)) = &mut post.content.kind {
+            t.title = "First".into();
+        }
+        let first = words_of(&post.content).unwrap();
+        assert_eq!(first.title, "First");
+        let retitled = pb::Edit {
+            title: "Second".into(),
+            body: "body".into(),
+            ..Default::default()
+        };
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(retitled.clone())),
+        };
+        assert!(!says_the_same(&edit, &post.content));
+        post.says(&retitled);
+        assert!(says_the_same(&edit, &post.content));
+        // One that names no title leaves it.
+        post.says(&pb::Edit {
+            body: "other".into(),
+            ..Default::default()
+        });
+        assert_eq!(words_of(&post.content).unwrap().title, "Second");
+    }
+
+    /// A version keeps its notes, its mark and its withdrawal.
+    #[test]
+    fn a_versions_words_keep_what_an_edit_said_of_it() {
+        let mut version = Queued::text("notes");
+        if let Some(pb::content::Kind::Text(t)) = &mut version.content.kind {
+            t.library_version = Some(pb::LibraryVersion::default());
+        }
+        let withdrawn = pb::Edit {
+            library: Some(pb::LibraryEdit {
+                pre_release: true,
+                withdrawn: true,
+                reason: "crashes".into(),
+            }),
+            ..Default::default()
+        };
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(withdrawn.clone())),
+        };
+        assert!(!says_the_same(&edit, &version.content));
+        version.says(&withdrawn);
+        assert!(says_the_same(&edit, &version.content));
+        let words = words_of(&version.content).unwrap();
+        assert_eq!(words.library, withdrawn.library);
+        // Notes that were cleared stay so.
+        assert_eq!(words.body, "");
+    }
+
+    /// Tags go as the title does; only an edit that names them changes them.
+    #[test]
+    fn a_texts_words_keep_the_tags_an_edit_gave_it() {
+        let mut post = Queued::text("body");
+        let tagged = |tags| pb::Edit {
+            body: "body".into(),
+            tags,
+            ..Default::default()
+        };
+        post.says(&tagged(Some(pb::PostTags { ids: vec![2, 7] })));
+        let words = words_of(&post.content).unwrap();
+        assert_eq!(words.tags, Some(pb::PostTags { ids: vec![2, 7] }));
+        post.says(&tagged(None));
+        assert_eq!(words_of(&post.content).unwrap().tags, words.tags);
+        let none = tagged(Some(pb::PostTags { ids: Vec::new() }));
+        let edit = pb::Content {
+            kind: Some(pb::content::Kind::Edit(none.clone())),
+        };
+        assert!(!says_the_same(&edit, &post.content));
+        post.says(&none);
+        assert!(says_the_same(&edit, &post.content));
     }
 }

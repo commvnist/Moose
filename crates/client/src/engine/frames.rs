@@ -8,8 +8,20 @@ impl Engine {
     /// The connection closed: forgets what was in flight. Call before
     /// passing frames from a new connection.
     pub fn disconnected(&mut self) {
-        // An upload asked for and not yet answered never will be.
+        // An upload or a set asked for and not yet answered never will be.
         let mut lost = self.outbox.uploads_dropped();
+        let sets: Vec<u64> = (self.out.requests.pending_requests())
+            .filter_map(|pending| match pending {
+                Pending::OpenSet { handle } => Some(*handle),
+                _ => None,
+            })
+            .collect();
+        for handle in sets {
+            self.out.tell(Event::SetRefused {
+                handle,
+                why: "The connection dropped before the upload began. Try again.".into(),
+            });
+        }
         let asked = self
             .out
             .requests
@@ -151,12 +163,18 @@ impl Engine {
                             // There may be newer keys by then.
                             && !matches!(pending, Pending::Call(call::PendingCall::Keys { .. }))
                             && !self.outbox.slowed(&pending, &e)
+                            // Its channel's texts wait as long as it says,
+                            // and what costs nothing goes on meanwhile.
+                            && !self.outbox.over_allowance(&pending, &e)
                             // Every other change would wait behind it.
                             && !carries_lost(&pending)
                             // Any answer to it will do.
                             && !matches!(pending, Pending::TokensOverdue(_))
                             // Made anew: there may be a newer one by then.
-                            && !matches!(request, Request::SetStatus(_)) =>
+                            && !matches!(request, Request::SetStatus(_))
+                            // Also the answer to a fourth unfinished set,
+                            // which no wait changes.
+                            && !matches!(pending, Pending::OpenSet { .. }) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
@@ -388,7 +406,10 @@ impl Engine {
             | Pending::Send { .. }
             | Pending::Tokens
             | Pending::Upload { .. }
-            | Pending::RemoveUpload => self.outbox_answered(pending, reply),
+            | Pending::RemoveUpload
+            | Pending::OpenSet { .. }
+            | Pending::Sets { .. }
+            | Pending::DropSet => self.outbox_answered(pending, reply),
             Pending::Entries
             | Pending::Submit(..)
             | Pending::Relay(..)
@@ -471,6 +492,9 @@ impl Engine {
             Pending::TokensOverdue(..)
             | Pending::Upload { .. }
             | Pending::RemoveUpload
+            | Pending::OpenSet { .. }
+            | Pending::Sets { .. }
+            | Pending::DropSet
             | Pending::Tokens
             | Pending::Send { .. } => self.outbox_refused(pending, e),
             Pending::ReportKey

@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::sets::{item, library, new_set, open_set, per_channel, publishing, send};
 use common::unanswered::{founded_on, told, ways};
 use common::*;
 
@@ -2527,13 +2528,642 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open =
-            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32], None);
+        let open = || {
+            moose_server::media::Media::open(
+                pool.clone(),
+                dir.clone(),
+                100,
+                2000,
+                20,
+                [0; 32],
+                None,
+            )
+        };
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// -- Uploads in pieces -------------------------------------------------------
+
+/// PUTs `body` as the piece `range` says; the answer's status, and where it
+/// says the upload stands.
+async fn put_range(
+    server: &TestServer,
+    ready: &pb::UploadReady,
+    range: &str,
+    body: Vec<u8>,
+) -> (u16, Option<u64>) {
+    let response = reqwest::Client::new()
+        .put(media_url(server, &ready.blob))
+        .bearer_auth(&ready.token)
+        .header("content-range", range)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let answer = response.bytes().await.unwrap();
+    let at = serde_json::from_slice::<serde_json::Value>(&answer)
+        .ok()
+        .and_then(|answer| answer["at"].as_u64());
+    (status, at)
+}
+
+/// PUTs bytes `from..to` of `sealed` as one piece.
+async fn put_piece(
+    server: &TestServer,
+    ready: &pb::UploadReady,
+    sealed: &[u8],
+    from: usize,
+    to: usize,
+) -> (u16, Option<u64>) {
+    let range = format!("bytes {from}-{}/{}", to - 1, sealed.len());
+    put_range(server, ready, &range, sealed[from..to].to_vec()).await
+}
+
+/// Asks how far an upload of `size` bytes has come.
+async fn stands(server: &TestServer, ready: &pb::UploadReady, size: usize) -> (u16, Option<u64>) {
+    put_range(server, ready, &format!("bytes */{size}"), Vec::new()).await
+}
+
+/// A connection that has sent the first half of the piece `from..to`, once the
+/// server has written some of it.
+async fn half_a_piece(
+    server: &TestServer,
+    ready: &pb::UploadReady,
+    sealed: &[u8],
+    from: usize,
+    to: usize,
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "PUT /v1/media/{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        hex(&ready.blob),
+        ready.token,
+        to - 1,
+        sealed.len(),
+        to - from
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket
+        .write_all(&sealed[from..from + (to - from) / 2])
+        .await
+        .unwrap();
+    socket.flush().await.unwrap();
+    let part = server
+        .app
+        .config
+        .media_dir
+        .join(format!("{}.part", hex(&ready.blob)));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !std::fs::metadata(&part).is_ok_and(|m| m.len() > from as u64) {
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "the piece never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    socket
+}
+
+/// Bytes of the small files sent in pieces here, and where their first ends.
+const FIRST: usize = 65_536;
+
+fn small_file() -> File {
+    File::of(&(0..200_000u32).map(|i| (i % 253) as u8).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn a_file_in_pieces_comes_back_byte_for_byte() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let plain: Vec<u8> = (0..40u32 << 20).map(|i| (i % 251) as u8).collect();
+    let file = File::of(&plain);
+    let size = file.sealed.len();
+    let piece = moose_server::media::pieces::PIECE_BYTES as usize;
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    for n in 0..2 {
+        let (from, to) = (n * piece, (n + 1) * piece);
+        assert_eq!(
+            put_piece(&server, &ready, &file.sealed, from, to).await,
+            (202, Some(to as u64))
+        );
+    }
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 2 * piece, size).await,
+        (204, None)
+    );
+    // The answer to the last piece may be lost: asking says it is all there.
+    assert_eq!(stands(&server, &ready, size).await, (204, None));
+
+    client
+        .send_files(channel, group.epoch(), vec![ready.blob.clone()])
+        .await
+        .unwrap();
+    let (status, body, _) = fetch(&server, &ready.blob, &file.secret(), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(Sha256::digest(&body), Sha256::digest(&file.sealed));
+}
+
+#[tokio::test]
+async fn an_upload_cut_off_goes_on_where_it_stood() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let file = small_file();
+    let size = file.sealed.len();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        202
+    );
+    // The connection drops with half of the second piece sent.
+    drop(half_a_piece(&server, &ready, &file.sealed, FIRST, 2 * FIRST).await);
+    assert_eq!(
+        stands(&server, &ready, size).await,
+        (202, Some(FIRST as u64))
+    );
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, size)
+            .await
+            .0,
+        204
+    );
+    let stored = server.app.config.media_dir.join(hex(&ready.blob));
+    assert_eq!(std::fs::read(stored).unwrap(), file.sealed);
+}
+
+#[tokio::test]
+async fn of_two_writers_one_counts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let file = small_file();
+    let size = file.sealed.len();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    // One is half way through the piece when the other sends all of it.
+    let mut slow = half_a_piece(&server, &ready, &file.sealed, 0, FIRST).await;
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await,
+        (202, Some(FIRST as u64))
+    );
+    slow.write_all(&file.sealed[FIRST / 2..FIRST])
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    slow.read_to_string(&mut answer).await.unwrap();
+    assert_eq!(&answer[9..12], "409", "{answer}");
+    assert!(answer.ends_with(&format!("{{\"at\":{FIRST}}}")), "{answer}");
+
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, size)
+            .await
+            .0,
+        204
+    );
+    let stored = server.app.config.media_dir.join(hex(&ready.blob));
+    assert_eq!(std::fs::read(stored).unwrap(), file.sealed);
+}
+
+#[tokio::test]
+async fn a_piece_out_of_place_or_of_another_length_is_refused() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let file = small_file();
+    let size = file.sealed.len();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, size).await,
+        (409, Some(0))
+    );
+    let first = format!("bytes 0-999/{size}");
+    for (range, length, why) in [
+        (
+            format!("bytes 0-999/{}", size + 1),
+            1000,
+            "another size of file",
+        ),
+        (first.clone(), 999, "shorter than it says"),
+        (first.clone(), 1001, "longer than it says"),
+        (format!("bytes */{size}"), 1, "a question with a body"),
+        (
+            format!("bytes 0-{size}/{size}"),
+            10,
+            "past the end of the file",
+        ),
+        ("bytes 0-".into(), 1, "not a range"),
+    ] {
+        let body = vec![0; length];
+        assert_eq!(
+            put_range(&server, &ready, &range, body).await.0,
+            400,
+            "{why}"
+        );
+    }
+    let wrong = pb::UploadReady {
+        attach_secret: vec![],
+        blob: ready.blob.clone(),
+        token: "not-the-token".into(),
+    };
+    assert_eq!(stands(&server, &wrong, size).await.0, 401);
+    // None of it counted.
+    assert_eq!(stands(&server, &ready, size).await, (202, Some(0)));
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        202
+    );
+    // Begun in pieces, it isn't taken whole any more.
+    assert_eq!(put(&server, &ready, vec![0; 100]).await, 401);
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, size)
+            .await
+            .0,
+        204
+    );
+    // Used up.
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn a_piece_over_16_mib_is_refused() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let piece = moose_server::media::pieces::PIECE_BYTES as usize;
+    assert_eq!(piece, 16_777_216);
+    let size = piece + 1000;
+    let ready = client
+        .create_upload(pb::CreateUpload {
+            size: size as u64,
+            ..File::of(b"x").create(channel)
+        })
+        .await
+        .unwrap();
+    let over = format!("bytes 0-{piece}/{size}");
+    assert_eq!(
+        put_range(&server, &ready, &over, vec![0; piece + 1])
+            .await
+            .0,
+        400
+    );
+    let most = format!("bytes 0-{}/{size}", piece - 1);
+    assert_eq!(
+        put_range(&server, &ready, &most, vec![0; piece]).await,
+        (202, Some(piece as u64))
+    );
+}
+
+#[tokio::test]
+async fn pieces_keep_the_token_alive_but_not_past_22_hours() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let file = small_file();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    let times = async |created: u64, expires: u64| {
+        sqlx::query("UPDATE blobs SET created_at = $1, token_expires = $2 WHERE id = $3")
+            .bind(created as i64)
+            .bind(expires as i64)
+            .bind(&ready.blob)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    };
+    let expires = async || {
+        sqlx::query_scalar::<_, i64>("SELECT token_expires FROM blobs WHERE id = $1")
+            .bind(&ready.blob)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap() as u64
+    };
+    let before = now();
+    times(before, before + 30).await;
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        202
+    );
+    let later = expires().await;
+    assert!((before + 3600..=now() + 3600).contains(&later), "{later}");
+
+    // Ten minutes short of 22 hours after it started, that is all it gets.
+    let created = now() - 22 * 3600 + 600;
+    times(created, now() + 30).await;
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, 2 * FIRST)
+            .await
+            .0,
+        202
+    );
+    assert_eq!(expires().await, created + 22 * 3600);
+}
+
+#[tokio::test]
+async fn an_upload_left_half_done_is_swept_and_gives_its_room_back() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let before = media_bytes(&server).await;
+    let file = small_file();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        202
+    );
+    let part = server
+        .app
+        .config
+        .media_dir
+        .join(format!("{}.part", hex(&ready.blob)));
+    assert!(part.exists());
+    sqlx::query("UPDATE blobs SET token_expires = 0 WHERE id = $1")
+        .bind(&ready.blob)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.media.sweep(now()).await.unwrap();
+    assert!(!part.exists());
+    assert_eq!(media_bytes(&server).await, before);
+    assert_eq!(stands(&server, &ready, file.sealed.len()).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_server_started_again_knows_how_far_an_upload_came() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let file = small_file();
+    let size = file.sealed.len();
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, 0, FIRST).await.0,
+        202
+    );
+    drop(client);
+    // The same files, which the harness gives a folder of its own each time.
+    let folder = server.app.config.media_dir.clone();
+    let server = server
+        .restart_with(move |c| {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::rename(entry.path(), c.media_dir.join(entry.file_name())).unwrap();
+            }
+        })
+        .await;
+    assert_eq!(
+        stands(&server, &ready, size).await,
+        (202, Some(FIRST as u64))
+    );
+    assert_eq!(
+        put_piece(&server, &ready, &file.sealed, FIRST, size)
+            .await
+            .0,
+        204
+    );
+    let stored = server.app.config.media_dir.join(hex(&ready.blob));
+    assert_eq!(std::fs::read(stored).unwrap(), file.sealed);
+}
+
+// -- Libraries ---------------------------------------------------------------
+
+/// An upload of `size` sealed bytes for `set`, which need not be sent.
+fn declared(channel: u64, set: &[u8], size: u64) -> pb::CreateUpload {
+    pb::CreateUpload {
+        size,
+        set: set.to_vec(),
+        ..File::of(b"declared").create(channel)
+    }
+}
+
+/// Publishes `file` as a version of a new item, and answers its message and
+/// blob.
+async fn published(
+    server: &TestServer,
+    client: &mut Client,
+    (channel, epoch): (u64, u64),
+    file: &File,
+) -> (u64, Vec<u8>) {
+    let root = item(client, channel, epoch).await;
+    let set = open_set(client, channel, root, 0).await.unwrap().set;
+    let create = pb::CreateUpload {
+        set: set.clone(),
+        ..file.create(channel)
+    };
+    let ready = client.create_upload(create).await.unwrap();
+    assert_eq!(put(server, &ready, file.sealed.clone()).await, 204);
+    let version = send(client, publishing(channel, epoch, root, &set))
+        .await
+        .unwrap();
+    (version, ready.blob)
+}
+
+fn libraries_full(err: &pb::Error) {
+    assert_eq!(
+        (code(err), err.message.as_str()),
+        (
+            ErrorCode::Unavailable,
+            "The libraries here are full. Delete old versions, or ask this server's owner for more room."
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_library_takes_a_file_chat_refuses() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.max_file_mb = 1;
+        c.max_library_file_mb = 5;
+    })
+    .await;
+    let (chat, ..) = channel_with_group(&owner, &mut client).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(&vec![7; 3_000_000]);
+    let err = client.create_upload(file.create(chat)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
+    published(&server, &mut client, (downloads, epoch), &file).await;
+    let set = new_set(&mut client, downloads, epoch).await;
+    let over = attachment::sealed_len(attachment::padme(5_000_000)) + 1;
+    let err = client
+        .create_upload(declared(downloads, &set, over))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (code(&err), err.message.as_str()),
+        (ErrorCode::TooLarge, "Files can be up to 5 MB here.")
+    );
+}
+
+#[tokio::test]
+async fn a_small_cap_lowers_the_library_limit_and_the_server_starts() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 3;
+    })
+    .await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let set = new_set(&mut client, downloads, epoch).await;
+    let (_, ready) = Client::login(&server, &owner).await;
+    let most = ready.max_library_file;
+    assert!((1_000_000_000..=1_500_000_000).contains(&most), "{most}");
+    assert_eq!(ready.max_release_files, 100);
+    let sealed = attachment::sealed_len(attachment::padme(most));
+    let err = client
+        .create_upload(declared(downloads, &set, sealed + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
+    client
+        .create_upload(declared(downloads, &set, sealed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn libraries_take_half_the_room_and_leave_chat_its_own() {
+    let (_server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 1;
+    })
+    .await;
+    let (chat, ..) = channel_with_group(&owner, &mut client).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let set = new_set(&mut client, downloads, epoch).await;
+    client
+        .create_upload(declared(downloads, &set, 300_000_000))
+        .await
+        .unwrap();
+    // Past half of the cap.
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, &set, 300_000_000))
+            .await
+            .unwrap_err(),
+    );
+    // Chat takes what brings all files to 696 MB, and a library of 360 MB
+    // would still be within its half, but not within three quarters of all.
+    for _ in 0..4 {
+        client
+            .create_upload(declared(chat, &[], 99_000_000))
+            .await
+            .unwrap();
+    }
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, &set, 60_000_000))
+            .await
+            .unwrap_err(),
+    );
+    client
+        .create_upload(declared(chat, &[], 60_000_000))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_version_makes_room_for_the_next() {
+    let (server, owner, mut client) = founded_with(|c| {
+        per_channel(c);
+        c.media_max_gb = 1;
+    })
+    .await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(b"version one");
+    let (message, blob) = published(&server, &mut client, (downloads, epoch), &file).await;
+    let set = new_set(&mut client, downloads, epoch).await;
+    // As if it were large, without sending that much.
+    sqlx::query("UPDATE blobs SET size = 400000000 WHERE id = $1")
+        .bind(&blob)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 400000000 - $1")
+        .bind(file.sealed.len() as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    libraries_full(
+        &client
+            .create_upload(declared(downloads, &set, 200_000_000))
+            .await
+            .unwrap_err(),
+    );
+    client
+        .submit_change(
+            &owner.identity,
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel: downloads,
+                message_id: message.to_be_bytes().to_vec(),
+            }),
+        )
+        .await;
+    let started = std::time::Instant::now();
+    loop {
+        server.app.media.sweep(now()).await.unwrap();
+        if media_bytes(&server).await == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the version's file is still counted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    client
+        .create_upload(declared(downloads, &set, 200_000_000))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
+    let (server, owner, mut client) = founded_with(per_channel).await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Upload, 0, 1), (Class::Send, downloads, 1)],
+    )
+    .await;
+    let (upload, text) = (tokens.remove(0), tokens.remove(0));
+    let file = File::of(b"a build");
+    let create = Request::CreateUpload(pb::CreateUpload {
+        payment: Some(payment(&answer, &upload)),
+        ..file.create(downloads)
+    });
+    let err = sealed(&server, create).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    let text = Request::SendMessage(pb::SendMessage {
+        channel: downloads,
+        epoch,
+        envelope: vec![1; 64],
+        send_id: vec![1; 16],
+        payment: Some(payment(&answer, &text)),
+        ..Default::default()
+    });
+    let err = sealed(&server, text).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    published(&server, &mut client, (downloads, epoch), &file).await;
+}
+
+#[tokio::test]
+async fn what_someone_published_stays_when_their_account_goes() {
+    use moose_server::operator;
+    let (server, owner, mut client) = founded_with(per_channel).await;
+    make_home_account(&server, &owner, "owner").await;
+    let (downloads, epoch) = library(&owner, &mut client).await;
+    let file = File::of(b"a release");
+    let (message, blob) = published(&server, &mut client, (downloads, epoch), &file).await;
+    let domain = moose_core::address::Host::parse(DOMAIN).unwrap();
+    operator::delete(&server.pool, &domain, "owner", true)
+        .await
+        .unwrap();
+    server.app.media.sweep(now()).await.unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 AND envelope <> ''")
+            .bind(message as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
+    assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 200);
 }
 
 // -- Welcomes, trees and commits in parts -----------------------------------

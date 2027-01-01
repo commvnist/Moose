@@ -1,5 +1,6 @@
 //! What the person writes: queued, sent, deleted and given back.
 
+use crate::messages::{library, post_state};
 use crate::outbox::Outbox;
 use crate::outbox::queues::{Dropped, Recalled, Silenced};
 use crate::*;
@@ -197,12 +198,13 @@ impl Engine {
         }
         queued.tried = sending.again;
         queued.signed = sending.again;
+        queued.set = sending.set.unwrap_or_default();
         queued.lasting = match (&queued.content.kind, sending.lasting) {
             (_, Some(lasting)) => Lasting {
                 after: timer::counted(lasting.after),
                 ..lasting
             },
-            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(),
+            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(channel),
             _ => Lasting::default(),
         };
         let thread = queued.thread;
@@ -210,6 +212,9 @@ impl Engine {
             t.thread = thread.map_or(0, |t| t.id);
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
+        }
+        if let Some(pb::content::Kind::Edit(e)) = &mut queued.content.kind {
+            e.title = e.title.trim().to_owned();
         }
         let reference = self.reference_of(&queued);
         // Still on its way: that try goes on.
@@ -224,8 +229,53 @@ impl Engine {
         reference
     }
 
-    /// How long a text written here now stays.
-    fn text_lasting(&self) -> Lasting {
+    /// Whether `sender` moderates the forum `channel`, as what they wrote
+    /// arrives.
+    pub(crate) fn is_moderator(&self, channel: Id, sender: &PublicKey) -> bool {
+        self.is_forum(channel)
+            && post_state::by_moderator(
+                self.replay.community.as_ref(),
+                sender,
+                channel,
+                self.out.clock.now,
+            )
+    }
+
+    /// Closes the forum post `post`, with ref `reference`, or marks it
+    /// solved, or takes that back: both said at once, quietly, in the post's
+    /// own thread. `lasting` is the post's ([`Sending::lasting`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_post_state(
+        &mut self,
+        channel: Id,
+        post: ThreadRef,
+        reference: [u8; 16],
+        closed: bool,
+        solved: bool,
+        lasting: Lasting,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        self.news();
+        if !self.is_forum(channel) {
+            return self.fail(Some(channel), "Only forum posts can be closed or solved.");
+        }
+        let content = post_state::content(post.id, &reference, closed, solved);
+        let mut queued = Queued::placed(content, Some(post));
+        queued.quiet = true;
+        queued.lasting = Lasting {
+            after: timer::counted(lasting.after),
+            ..lasting
+        };
+        self.queue_text(channel, queued);
+    }
+
+    /// How long a text written here now stays: in a library, which keeps
+    /// what is published, for good.
+    fn text_lasting(&self, channel: Id) -> Lasting {
+        if self.is_library(channel) {
+            return Lasting::default();
+        }
         Lasting::text(
             self.replay
                 .community
@@ -241,7 +291,13 @@ impl Engine {
         content: &pb::Content,
         threaded: bool,
     ) -> Option<String> {
-        if let Some(pb::content::Kind::Text(t)) = &content.kind {
+        if self.is_library(channel) {
+            if !library_takes(content, threaded) {
+                return Some("A library takes items, their versions and added files.".into());
+            }
+        } else if of_a_library(content) {
+            return Some("Only libraries take releases and documents.".into());
+        } else if let Some(pb::content::Kind::Text(t)) = &content.kind {
             let forum_post = !threaded && self.is_forum(channel);
             if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
                 return Some(format!(
@@ -250,6 +306,9 @@ impl Engine {
             }
             if !forum_post && !t.title.is_empty() {
                 return Some("Only forum posts have titles.".into());
+            }
+            if !forum_post && !t.tags.is_empty() {
+                return Some("Only forum posts have tags.".into());
             }
             if t.attachments.len() > MAX_ATTACHMENTS {
                 return Some("Send up to 10 files at once.".into());
@@ -289,7 +348,7 @@ impl Engine {
         self.set_time(now_ms);
         let mut queued = Queued::new(content);
         queued.quiet = true;
-        queued.lasting = self.text_lasting();
+        queued.lasting = self.text_lasting(channel);
         let reference = self.reference_of(&queued);
         match rich::check(&queued.content) {
             Ok(()) => self.queue_text(channel, queued),
@@ -553,20 +612,54 @@ impl Engine {
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
-    /// `channel`; `read_hash` is the SHA-256 of the file's read secret.
-    /// Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
+    /// `channel`; `read_hash` is the SHA-256 of the file's read secret. In a
+    /// library, and nowhere else, it names the release `set` it is a file of
+    /// ([`Engine::open_set`]); `list` says it is the file that lists the
+    /// set's files. Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
     /// the handle returned.
     pub fn create_upload(
         &mut self,
         channel: Id,
         size: u64,
         read_hash: Vec<u8>,
+        set: Option<Vec<u8>>,
+        list: bool,
         now_ms: u64,
     ) -> u64 {
         self.set_time(now_ms);
-        let handle = self.outbox.new_upload(channel, size, read_hash);
+        let handle = self.outbox.new_upload(channel, size, read_hash, set, list);
         self.pump();
         handle
+    }
+
+    /// Asks for a release set in the library `channel`, for a new version of
+    /// the item `thread` roots, or, where `adds_to` names a version, for files
+    /// to add to it. Answers [`Event::SetOpened`] or [`Event::SetRefused`]
+    /// with the handle returned.
+    pub fn open_set(&mut self, channel: Id, thread: u64, adds_to: u64) -> u64 {
+        let handle = self.outbox.new_handle();
+        let request = pb::OpenSet {
+            channel,
+            thread,
+            adds_to,
+        };
+        self.request(Pending::OpenSet { handle }, Request::OpenSet(request));
+        self.pump();
+        handle
+    }
+
+    /// Asks for this member's unfinished sets in `channel`, answered by
+    /// [`Event::SetsRead`].
+    pub fn load_sets(&mut self, channel: Id) {
+        let request = pb::GetSets { channel };
+        self.request(Pending::Sets { channel }, Request::GetSets(request));
+        self.pump();
+    }
+
+    /// Gives up this member's unfinished `set` and its files.
+    pub fn drop_set(&mut self, set: Vec<u8>) {
+        self.request(Pending::DropSet, Request::DropSet(pb::DropSet { set }));
+        self.pump();
     }
 
     /// Done with a text that won't be sent. The uploads it carried are given
@@ -612,5 +705,31 @@ impl Engine {
     pub(crate) fn stop_sending(&mut self) {
         let me = self.identity();
         self.outbox.stop_sending(me, &mut self.out);
+    }
+}
+
+/// Whether `content` says something of a library.
+fn of_a_library(content: &pb::Content) -> bool {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => {
+            t.library_item.is_some() || t.library_version.is_some() || t.library_addition.is_some()
+        }
+        Some(pb::content::Kind::Edit(e)) => e.library.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a library takes `content` where it goes: at its top level an item
+/// with a title, in a thread a version or added files, and edits of each.
+fn library_takes(content: &pb::Content, threaded: bool) -> bool {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => {
+            let titled = t.title.chars().count() <= MAX_TITLE;
+            let place = library::of_text(t).is_some_and(|l| l.stands(threaded));
+            let named = threaded || !t.title.is_empty();
+            place && titled && named && t.tags.is_empty() && t.attachments.is_empty()
+        }
+        Some(pb::content::Kind::Edit(_)) => true,
+        _ => false,
     }
 }

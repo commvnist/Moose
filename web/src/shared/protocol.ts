@@ -16,6 +16,8 @@ import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
+import type { LibraryRequest } from "./protocol/library";
+import type { LibraryNote, Publication } from "./library";
 import type { NotifyState, PlaceChoice, NoticesRequest } from "./protocol/notices";
 
 export {
@@ -87,6 +89,7 @@ export interface Handover {
 }
 
 export type Request =
+  | LibraryRequest
   | FilesRequest
   | SearchRequest
   | NoticesRequest
@@ -216,6 +219,8 @@ export type Request =
       files?: string[];
       thread?: ThreadRef;
       title?: string;
+      /// A forum post's tags, by id.
+      tags?: number[];
       replyTo?: { id: number; ref: string };
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
@@ -243,6 +248,9 @@ export type Request =
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
+  /// Closes the forum post `post` of `channel`, or marks it solved, or takes
+  /// that back: for its author, or with Manage Messages.
+  | { op: "setPostState"; channel: number; post: number; closed: boolean; solved: boolean }
   /// Adds this member's reaction `emoji` to message `target`, or takes it
   /// away (`remove`). `thread`, here and in `edit`: the thread `target` is
   /// in, whose pages then carry the reaction or edit.
@@ -270,6 +278,13 @@ export type Request =
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
       thread?: ThreadRef;
+      /// A forum post's title, changed or not: every edit of a post names it,
+      /// in the post's own thread.
+      title?: string;
+      /// Its tags, likewise: none takes them off, and without this they stay.
+      tags?: number[];
+      /// Of a version of a library: what it says of it from now on.
+      library?: LibraryNote;
     }
   /// Forgets this member's edit of message `id` that wasn't taken
   /// (`ChatMessage.unsaved`).
@@ -599,6 +614,8 @@ export type Request =
   /// The newest message read of `channel` before it was opened, by id; null
   /// where nothing tells.
   | { op: "lastRead"; channel: number; conversation?: string }
+  /// Lists the posts of forum `channel` anew from the first, sorted `by`.
+  | { op: "sortPosts"; channel: number; by: PostSort; conversation?: string }
   /// Shows only the newest messages of `channel` again.
   | { op: "latest"; channel: number; thread?: number; conversation?: string }
   /// The thread of `channel` that message `id` is in, or, being a forum's
@@ -1198,6 +1215,10 @@ export interface View {
   hubClears: boolean;
   /// The largest file it takes, in bytes; none where it hasn't said.
   maxFile?: number;
+  /// The same for a library channel (0: it takes none), and the most files
+  /// in one release.
+  maxLibraryFile?: number;
+  maxReleaseFiles?: number;
   /// How far its clock is ahead of this device's, in seconds; null while
   /// that isn't known.
   serverAhead: number | null;
@@ -1305,8 +1326,11 @@ export interface ChatMessage {
   /// The thread it replies in, as its sealed text names it; null for a
   /// top-level message.
   thread?: ThreadRef | null;
-  /// A forum post's title.
+  /// A forum post's title, or on an edit of one the title it gives.
   title?: string;
+  /// A forum post's tags, or on an edit of one the tags it gives: absent
+  /// there, it leaves them, and `[]` takes them off.
+  tags?: number[];
   /// Its envelope's hash, base64url: what a reply or pin names it by.
   hash?: string;
   /// Replies to it as the server counted them, and the newest one's
@@ -1347,6 +1371,13 @@ export interface ChatMessage {
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
   edit?: { target: number };
+  /// Not shown as a message: forum post `target` is now closed or not, and
+  /// solved or not. It counts from the post's author, or with `byModerator`.
+  postState?: { target: number; closed: boolean; solved: boolean; byModerator: boolean };
+  /// What it says of a library (library.ts).
+  library?: LibraryNote;
+  /// Its sender had Manage Messages in this forum as it arrived.
+  byModerator?: boolean;
   /// Not shown: its sender deletes message `target` for everyone, which
   /// `targetRef` names.
   deletion?: { target: number };
@@ -1366,10 +1397,10 @@ export interface ChatMessage {
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.
-  saving?: { text: string; emoji: CustomEmoji[]; previews: LinkPreview[] };
+  saving?: { text: string; title?: string; tags?: number[]; emoji: CustomEmoji[]; previews: LinkPreview[]; library?: LibraryNote };
   /// This member's edit of it that wasn't taken, and why: its editor stands
   /// open with these words until they are saved or given up.
-  unsaved?: { text: string; why: string };
+  unsaved?: { text: string; title?: string; tags?: number[]; why: string };
   /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
@@ -1494,7 +1525,11 @@ export interface ForumSpan {
   /// What its server gave, by the numbers posts were last written in under.
   given: readonly Range[];
   asking: Asking;
+  /// By when posts were last written in, or when they were sent; `until` and
+  /// `given` go by numbers alone in the second.
+  sort: PostSort;
 }
+export type PostSort = "activity" | "newest";
 
 /// What became of asking a server for more: it is on its way, didn't come, or
 /// much was looked at and none of it can be shown ("unopened").
@@ -1538,6 +1573,8 @@ export interface Screen {
   pending: PendingMessage[];
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
+  /// Publications under way in this tab, in the community shown.
+  publishing?: Publication[];
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
@@ -1725,6 +1762,9 @@ export interface HostState {
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
+  /// Bytes the libraries here hold, and may hold.
+  libraryUsed: number;
+  libraryMost: number;
   /// When backups were last copied to another machine; whether they are on
   /// another's disk anyway.
   copied: number;
@@ -2066,6 +2106,7 @@ export interface Draft {
   text: string;
   /// A forum post's.
   title?: string;
+  tags?: number[];
   replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook" | "webhookGone">;
   files?: number;
   /// Of an edit under way: `saying` (drafts.ts) of what the message said as

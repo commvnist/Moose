@@ -364,7 +364,8 @@ impl Around<'_> {
                     Ok(checked) => {
                         // A reported edit shows its new text.
                         let title = match &checked.content.kind {
-                            Some(pb::content::Kind::Text(t)) => t.title.clone(),
+                            Some(pb::content::Kind::Text(t)) => super::rich::titled(&t.title),
+                            Some(pb::content::Kind::Edit(e)) => super::rich::titled(&e.title),
                             _ => String::new(),
                         };
                         let text = crate::said(&checked.content).to_owned();

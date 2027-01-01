@@ -1056,6 +1056,8 @@ impl Peer {
             channel,
             sealed.len() as u64,
             attachment::read_hash(&secret).to_vec(),
+            None,
+            false,
             self.clock(),
         );
         let Event::UploadReady { blob, token, .. } = self
@@ -2253,6 +2255,8 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
         general,
         sealed.len() as u64,
         Sha256::digest(secret).to_vec(),
+        None,
+        false,
         now_ms(),
     );
     let Event::UploadReady { blob, token, .. } = owner_peer
@@ -2326,7 +2330,7 @@ async fn an_upload_asked_for_as_the_connection_drops_is_refused_rather_than_left
     let (_server, _owner, mut owner_peer, general) = set_up().await;
     let handle = owner_peer
         .engine
-        .create_upload(general, 100, vec![0; 32], now_ms());
+        .create_upload(general, 100, vec![0; 32], None, false, now_ms());
     owner_peer.engine.disconnected();
     owner_peer
         .until(|e| matches!(e, Event::UploadRefused { handle: h, .. } if *h == handle))
@@ -2346,6 +2350,8 @@ async fn a_refused_send_keeps_its_files_until_its_writer_gives_them_up() {
             general,
             sealed.len() as u64,
             attachment::read_hash(&secret).to_vec(),
+            None,
+            false,
             now_ms(),
         );
         let Event::UploadReady { blob, token, .. } = owner_peer
@@ -10804,7 +10810,7 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .engine
         .send_placed(forum, Some(dark), "", "seconded", vec![], now_ms());
     let reply = alongside(&mut owner_peer, alice_peer.text(forum, "seconded")).await;
-    alice_peer.engine.load_posts(forum, 0);
+    alice_peer.engine.load_posts(forum, 0, false);
     let read = alongside(
         &mut owner_peer,
         alice_peer.until(|e| matches!(e, Event::PostsRead { .. })),
@@ -10819,6 +10825,19 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
         .map(|p| (p.id, p.replies, p.last_reply))
         .collect();
     assert_eq!(posts, [(post.id, 1, reply.id), (light.id, 0, 0)]);
+
+    // By when they were sent, the reply moves nothing.
+    alice_peer.engine.load_posts(forum, 0, true);
+    let read = alongside(
+        &mut owner_peer,
+        alice_peer.until(|e| matches!(e, Event::PostsRead { newest: true, .. })),
+    )
+    .await;
+    let Event::PostsRead { posts, .. } = read else {
+        unreachable!()
+    };
+    let posts: Vec<_> = posts.iter().map(|p| (p.id, p.replies)).collect();
+    assert_eq!(posts, [(light.id, 0), (post.id, 1)]);
 
     // A thread longer than a page comes a page at a time, each going on where
     // the one before ended, and says what was shown before.
@@ -10927,6 +10946,66 @@ async fn an_edited_post_is_known_from_the_list_alone() {
         whole: true,
     };
     assert_eq!(read, whole);
+}
+
+#[tokio::test]
+async fn an_edited_title_over_100_characters_is_refused_before_it_goes() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let forum = owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { channel } if *channel != general))
+        .await;
+    let Event::ChannelReady { channel: forum } = forum else {
+        unreachable!()
+    };
+    owner_peer
+        .engine
+        .send_placed(forum, None, "Dark mode", "please", vec![], now_ms());
+    let post = owner_peer.text(forum, "please").await;
+    let retitled = |title: String, body: &str| pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: post.id,
+            title,
+            body: body.into(),
+            target_ref: post.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    let thread = Some(root_of(&post));
+    owner_peer.engine.send_content(
+        forum,
+        retitled("a".repeat(101), "too long"),
+        thread,
+        now_ms(),
+    );
+    owner_peer
+        .until(|e| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "too long"))
+        .await;
+    // A hundred, the spaces around them not counted, is taken.
+    let longest = "b".repeat(100);
+    owner_peer.engine.send_content(
+        forum,
+        retitled(format!("  {longest}  "), "as long as may be"),
+        thread,
+        now_ms(),
+    );
+    let edit = owner_peer.text(forum, "as long as may be").await;
+    assert_eq!(edit.title, longest);
+    // The refused one never reached the server.
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1 AND headline")
+            .bind(forum as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
 }
 
 #[tokio::test]
@@ -14119,7 +14198,7 @@ async fn uploaded(server: &TestServer, peer: &mut Peer, channel: u64, n: u8) -> 
     let now = peer.clock();
     let handle = peer
         .engine
-        .create_upload(channel, sealed.len() as u64, hash, now);
+        .create_upload(channel, sealed.len() as u64, hash, None, false, now);
     let Event::UploadReady { blob, token, .. } = peer
         .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
         .await
@@ -16655,4 +16734,636 @@ async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_
             assert_eq!(again.engine.changes_waiting(), 0, "{what}");
         }
     }
+}
+
+/// A forum of `owner`'s, ready for them.
+async fn forum_of(owner: &mut Peer, name: &str, known: &[u64]) -> u64 {
+    assert!(owner.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: name.into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let ready = owner
+        .until(|e| matches!(e, Event::ChannelReady { channel } if !known.contains(channel)))
+        .await;
+    let Event::ChannelReady { channel } = ready else {
+        unreachable!()
+    };
+    channel
+}
+
+/// A state names a post of its own forum channel: one sealed elsewhere is
+/// never taken for it.
+#[tokio::test]
+async fn a_state_of_another_channels_post_is_ignored() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let other = forum_of(&mut owner_peer, "other", &[general, ideas]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    alongside(&mut owner_peer, alice_peer.ready(other)).await;
+    owner_peer
+        .engine
+        .send_placed(ideas, None, "Dark mode", "please", vec![], now_ms());
+    let post = alongside(&mut owner_peer, alice_peer.text(ideas, "please")).await;
+    let state = |target: &Text| pb::Content {
+        kind: Some(pb::content::Kind::PostState(pb::PostState {
+            target: target.id,
+            target_ref: target.reference.to_vec(),
+            closed: true,
+            solved: false,
+        })),
+    };
+    let stated = |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::PostState { .. }));
+
+    // Outside a forum there is no post to close.
+    owner_peer
+        .engine
+        .send_content(general, state(&post), None, now_ms());
+    owner_peer.engine.send_text(general, "after", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "after")).await;
+    assert!(!alice_peer.events.iter().any(stated));
+
+    // In another forum it arrives as that channel's, and so names no post
+    // there.
+    owner_peer
+        .engine
+        .send_content(other, state(&post), None, now_ms());
+    let heard = alongside(&mut owner_peer, alice_peer.until(stated)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(heard.channel, other);
+
+    // The real one goes in the post's thread, as what the list loads, and
+    // says who moderates.
+    owner_peer.engine.set_post_state(
+        ideas,
+        root_of(&post),
+        post.reference,
+        true,
+        true,
+        Default::default(),
+        now_ms(),
+    );
+    let of_ideas = |e: &Event| matches!(e, Event::Message(m) if m.channel == ideas && matches!(m.kind, rich::Kind::PostState { .. }));
+    let heard = alongside(&mut owner_peer, alice_peer.until(of_ideas)).await;
+    let Event::Message(heard) = heard else {
+        unreachable!()
+    };
+    assert_eq!(
+        heard.kind,
+        rich::Kind::PostState {
+            target: post.id,
+            closed: true,
+            solved: true
+        }
+    );
+    assert!(heard.by_moderator);
+    let stored: bool = sqlx::query_scalar("SELECT headline FROM messages WHERE id = $1")
+        .bind(heard.id as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(stored);
+}
+
+/// The names of a forum's tags are sealed: the server keeps their ids alone,
+/// and members read them.
+#[tokio::test]
+async fn the_servers_log_holds_no_tag_name() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    let name = "tag-nobody-else-reads";
+    assert!(owner_peer.engine.change(
+        Change::EditChannel(pb::EditChannel {
+            channel: ideas,
+            tags: Some(pb::ForumTags {
+                tags: vec![pb::ForumTag {
+                    id: 7,
+                    name: name.into(),
+                    sealed_name: Default::default(),
+                }],
+            }),
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let read = |peer: &Peer| {
+        let community = peer.engine.shown_community()?;
+        let tag = community.channels.get(&ideas)?.tags.first()?.clone();
+        Some((tag.id, tag.name))
+    };
+    alongside(&mut owner_peer, async {
+        while read(&alice_peer).is_none() {
+            alice_peer.until(|e| *e == Event::CommunityChanged).await;
+        }
+    })
+    .await;
+    assert_eq!(read(&alice_peer), Some((7, name.to_owned())));
+    let entries: Vec<Vec<u8>> = sqlx::query_scalar("SELECT entry FROM governance_log")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(!entries.is_empty());
+    let holds = |entry: &Vec<u8>| entry.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(!entries.iter().any(holds));
+}
+
+/// A post's tags travel sealed in it, and an edit says whether it changes
+/// them.
+#[tokio::test]
+async fn an_edit_says_whether_it_changes_a_posts_tags() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let ideas = forum_of(&mut owner_peer, "ideas", &[general]).await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(ideas)).await;
+    owner_peer.engine.send_content(
+        ideas,
+        pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: "please".into(),
+                title: "Dark mode".into(),
+                tags: vec![2, 7],
+                ..Default::default()
+            })),
+        },
+        None,
+        now_ms(),
+    );
+    let post = alongside(&mut owner_peer, alice_peer.text(ideas, "please")).await;
+    assert_eq!(post.tags, Some(vec![2, 7]));
+    let edited =
+        |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::Edit { .. }));
+    for tags in [None, Some(pb::PostTags { ids: Vec::new() })] {
+        let named = tags.as_ref().map(|t| t.ids.clone());
+        owner_peer.engine.send_content(
+            ideas,
+            pb::Content {
+                kind: Some(pb::content::Kind::Edit(pb::Edit {
+                    target: post.id,
+                    target_ref: post.reference.to_vec(),
+                    body: "please".into(),
+                    tags,
+                    ..Default::default()
+                })),
+            },
+            Some(root_of(&post)),
+            now_ms(),
+        );
+        let heard = alongside(&mut owner_peer, alice_peer.until(edited)).await;
+        let Event::Message(heard) = heard else {
+            unreachable!()
+        };
+        assert_eq!(heard.tags, named);
+    }
+}
+
+// -- Libraries -----------------------------------------------------------------
+
+/// The owner, in a library of their own making.
+async fn with_library(most: u32) -> (TestServer, Person, Peer, u64, u64) {
+    let (server, owner, mut owner_peer, general) =
+        set_up_configured(|c| c.max_release_files = most).await;
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "downloads".into(),
+            library: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let ready = owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { channel } if *channel != general))
+        .await;
+    let Event::ChannelReady { channel: library } = ready else {
+        unreachable!()
+    };
+    (server, owner, owner_peer, general, library)
+}
+
+fn text_of(text: pb::Text) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(text)),
+    }
+}
+
+fn item_text(title: &str) -> pb::Content {
+    text_of(pb::Text {
+        title: title.into(),
+        body: "what it is".into(),
+        library_item: Some(pb::LibraryItem {
+            kind: pb::LibraryKind::Releases.into(),
+        }),
+        ..Default::default()
+    })
+}
+
+fn version_text(name: &str, files: pb::LibraryFiles) -> pb::Content {
+    text_of(pb::Text {
+        title: name.into(),
+        body: format!("notes of {name}"),
+        library_version: Some(pb::LibraryVersion {
+            files: Some(files),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn inline(files: Vec<pb::LibraryFile>) -> pb::LibraryFiles {
+    pb::LibraryFiles { files, list: None }
+}
+
+impl Peer {
+    async fn library_item(&mut self, library: u64) -> Text {
+        self.engine
+            .send_content(library, item_text("Builds"), None, self.clock());
+        self.text(library, "what it is").await
+    }
+
+    async fn opened_set(&mut self, library: u64, item: u64) -> Vec<u8> {
+        let handle = self.engine.open_set(library, item, 0);
+        let opened = self
+            .until(|e| matches!(e, Event::SetOpened { handle: h, .. } if *h == handle))
+            .await;
+        let Event::SetOpened { set, .. } = opened else {
+            unreachable!()
+        };
+        set
+    }
+
+    /// Uploads `bytes` into `set` under a key of its own, waiting out the
+    /// server's rate of requests: the file as a list names it.
+    async fn set_file(
+        &mut self,
+        server: &TestServer,
+        library: u64,
+        set: &[u8],
+        list: bool,
+        name: &str,
+        bytes: &[u8],
+    ) -> pb::LibraryFile {
+        use moose_core::attachment;
+        use sha2::{Digest as _, Sha256};
+        let key = moose_server::random_bytes::<32>();
+        let secret = moose_server::random_bytes::<32>();
+        let sealed = attachment::seal(&key, bytes);
+        let (blob, token) = loop {
+            let handle = self.engine.create_upload(
+                library,
+                sealed.len() as u64,
+                attachment::read_hash(&secret).to_vec(),
+                Some(set.to_vec()),
+                list,
+                self.clock(),
+            );
+            let answer = self
+                .until(|e| {
+                    matches!(e,
+                        Event::UploadReady { handle: h, .. }
+                        | Event::UploadRefused { handle: h, .. } if *h == handle)
+                })
+                .await;
+            match answer {
+                Event::UploadReady { blob, token, .. } => break (blob, token),
+                Event::UploadRefused { message, .. } if message.starts_with("Slow down") => {
+                    self.run_for(Duration::from_millis(500)).await;
+                }
+                other => panic!("the upload was refused: {other:?}"),
+            }
+        };
+        let put = reqwest::Client::new()
+            .put(media_url(server, &blob))
+            .bearer_auth(&token)
+            .body(sealed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status().as_u16(), 204);
+        pb::LibraryFile {
+            file: Some(pb::Attachment {
+                blob,
+                read_secret: secret.to_vec(),
+                key: key.to_vec(),
+                name: name.into(),
+                r#type: "application/octet-stream".into(),
+                size: bytes.len() as u64,
+                ..Default::default()
+            }),
+            sha256: Sha256::digest(bytes).to_vec(),
+        }
+    }
+
+    fn publish(&mut self, library: u64, item: &Text, set: Vec<u8>, content: pb::Content) {
+        let sending = moose_client::Sending {
+            thread: Some(root_of(item)),
+            set: Some(set),
+            ..moose_client::Sending::new(content)
+        };
+        let now = self.clock();
+        self.engine.send(library, sending, now);
+    }
+
+    /// Publishes a version of `item` with one file of each name in `names`.
+    async fn release(
+        &mut self,
+        server: &TestServer,
+        library: u64,
+        item: &Text,
+        version: &str,
+        names: &[String],
+    ) -> (Text, Vec<pb::LibraryFile>) {
+        let set = self.opened_set(library, item.id).await;
+        let mut files = Vec::new();
+        for name in names {
+            let bytes = format!("the bytes of {name}");
+            let file = self
+                .set_file(server, library, &set, false, name, bytes.as_bytes())
+                .await;
+            files.push(file);
+        }
+        self.publish(
+            library,
+            item,
+            set,
+            version_text(version, inline(files.clone())),
+        );
+        let sent = self.text(library, &format!("notes of {version}")).await;
+        (sent, files)
+    }
+
+    async fn failed_in(&mut self, library: u64) {
+        self.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == library))
+            .await;
+    }
+}
+
+fn media_url(server: &TestServer, blob: &[u8]) -> String {
+    let id: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+    format!("http://{}/v1/media/{id}", server.addr)
+}
+
+/// A file's sealed bytes as the server gives them to who has its read secret.
+async fn fetched(server: &TestServer, file: &pb::Attachment) -> Vec<u8> {
+    use base64::Engine as _;
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&file.read_secret);
+    let got = reqwest::Client::new()
+        .get(media_url(server, &file.blob))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status().as_u16(), 200);
+    got.bytes().await.unwrap().to_vec()
+}
+
+fn files_of(version: &Text) -> &moose_client::library::Files {
+    match &version.library {
+        Some(moose_client::library::Library::Version { files, .. }) => files,
+        other => panic!("no version: {other:?}"),
+    }
+}
+
+async fn messages_in(server: &TestServer, channel: u64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1 AND NOT control")
+        .bind(channel as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_release_of_25_files_is_one_message_and_reaches_a_member_whole() {
+    let (server, owner, owner_peer, general, library) = with_library(100).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = owner_peer.library_item(library).await;
+    let names: Vec<String> = (1..=25).map(|i| format!("build-{i}.bin")).collect();
+    let (_, files) = owner_peer
+        .release(&server, library, &item, "1.0", &names)
+        .await;
+    assert_eq!(messages_in(&server, library).await, 2);
+    let got = alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
+    assert_eq!(got.title, "1.0");
+    assert_eq!(files_of(&got).files, files);
+    let last = files_of(&got).files[24].file.clone().unwrap();
+    let key: [u8; 32] = last.key.as_slice().try_into().unwrap();
+    let opened = moose_core::attachment::open(&key, &fetched(&server, &last).await).unwrap();
+    assert_eq!(opened, b"the bytes of build-25.bin");
+}
+
+#[tokio::test]
+async fn a_release_of_400_long_names_goes_with_a_list_of_its_own() {
+    let (server, owner, owner_peer, general, library) = with_library(500).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = owner_peer.library_item(library).await;
+    let set = owner_peer.opened_set(library, item.id).await;
+    let mut files = Vec::new();
+    for i in 0..400 {
+        let name = format!("{i:03}-{}.bin", "long".repeat(40));
+        let file = owner_peer
+            .set_file(&server, library, &set, false, &name, b"x")
+            .await;
+        files.push(file);
+    }
+    let bytes = moose_client::library::write_list(files.clone());
+    assert!(bytes.len() > moose_client::library::MAX_INLINE_LIST);
+    // Too long for the message, and refused as that.
+    owner_peer.publish(
+        library,
+        &item,
+        set.clone(),
+        version_text("1.0", inline(files.clone())),
+    );
+    owner_peer.failed_in(library).await;
+    let list = owner_peer
+        .set_file(&server, library, &set, true, "list", &bytes)
+        .await
+        .file
+        .unwrap();
+    let listed = pb::LibraryFiles {
+        files: Vec::new(),
+        list: Some(list),
+    };
+    owner_peer.publish(library, &item, set, version_text("1.0", listed));
+    owner_peer.text(library, "notes of 1.0").await;
+    let got = alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
+    let said = files_of(&got);
+    assert!(said.files.is_empty() && !said.unopened);
+    let list = said.list.clone().expect("a list of its own");
+    let key: [u8; 32] = list.key.as_slice().try_into().unwrap();
+    let opened = moose_core::attachment::open(&key, &fetched(&server, &list).await).unwrap();
+    assert_eq!(
+        moose_client::library::read_list(&opened),
+        Some(files),
+        "the list came back changed"
+    );
+}
+
+#[tokio::test]
+async fn a_list_altered_or_too_long_is_not_shown() {
+    let (server, owner, owner_peer, general, library) = with_library(100).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = owner_peer.library_item(library).await;
+
+    // One that says it is longer than a list can be isn't sent at all, and
+    // one that is would not be read.
+    let set = owner_peer.opened_set(library, item.id).await;
+    let long = vec![0u8; moose_client::library::MAX_LIST + 1];
+    assert_eq!(moose_client::library::read_list(&long), None);
+    let mut list = owner_peer
+        .set_file(&server, library, &set, true, "list", b"not a list")
+        .await
+        .file
+        .unwrap();
+    list.size = long.len() as u64;
+    let listed = |list: &pb::Attachment| pb::LibraryFiles {
+        files: Vec::new(),
+        list: Some(list.clone()),
+    };
+    owner_peer.publish(
+        library,
+        &item,
+        set.clone(),
+        version_text("long", listed(&list)),
+    );
+    owner_peer.failed_in(library).await;
+
+    // One whose bytes are no list, or don't open under its key, gives no
+    // files to who reads it.
+    list.size = 10;
+    list.key = vec![9; 32];
+    owner_peer.publish(library, &item, set, version_text("1.0", listed(&list)));
+    owner_peer.text(library, "notes of 1.0").await;
+    let got = alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
+    let list = files_of(&got).list.clone().expect("a list of its own");
+    let sealed = fetched(&server, &list).await;
+    assert!(moose_core::attachment::open(&[9; 32], &sealed).is_err());
+    assert!(files_of(&got).files.is_empty());
+}
+
+#[tokio::test]
+async fn a_library_refuses_chat_and_chat_refuses_versions() {
+    let (server, _owner, mut owner_peer, general, library) = with_library(100).await;
+    let item = owner_peer.library_item(library).await;
+    assert!(matches!(
+        item.library,
+        Some(moose_client::library::Library::Item(
+            pb::LibraryKind::Releases
+        ))
+    ));
+    assert_eq!(item.title, "Builds");
+
+    // Chat, an item with no title, and chat in an item's thread.
+    owner_peer.engine.send_text(library, "hello", now_ms());
+    owner_peer.failed_in(library).await;
+    owner_peer
+        .engine
+        .send_content(library, item_text(""), None, now_ms());
+    owner_peer.failed_in(library).await;
+    owner_peer.engine.send_placed(
+        library,
+        Some(root_of(&item)),
+        "",
+        "a comment",
+        vec![],
+        now_ms(),
+    );
+    owner_peer.failed_in(library).await;
+    let react = pb::Content {
+        kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+            target: item.id,
+            emoji: "👍".into(),
+            target_ref: item.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    owner_peer
+        .engine
+        .send_content(library, react, None, now_ms());
+    owner_peer.failed_in(library).await;
+
+    // A library's messages outside one.
+    owner_peer
+        .engine
+        .send_content(general, item_text("Builds"), None, now_ms());
+    owner_peer.failed_in(general).await;
+    owner_peer.send(general, "still chat").await;
+    assert_eq!(messages_in(&server, library).await, 1);
+}
+
+#[tokio::test]
+async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
+    let (server, owner, owner_peer, general, library) = with_library(100).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = owner_peer.library_item(library).await;
+    let names: Vec<String> = (1..=100).map(|i| format!("build-{i}.bin")).collect();
+    let (version, _) = owner_peer
+        .release(&server, library, &item, "1.0", &names)
+        .await;
+    alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    assert!(owner_peer.engine.delete_as_moderator(
+        library,
+        version.id,
+        Some(version.reference),
+        now_ms(),
+    ));
+    let gone = Event::MessageDeleted {
+        channel: library,
+        id: version.id,
+    };
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == gone)).await;
+    assert_eq!(
+        owner_peer.engine.community().unwrap().head_sequence,
+        head + 1
+    );
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 AND deleted_hash IS NULL")
+            .bind(version.id as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_member_who_joined_later_sees_the_newest_version_from_the_list() {
+    let (server, _owner, mut owner_peer, general, library) = with_library(100).await;
+    let item = owner_peer.library_item(library).await;
+    let name = ["app.bin".to_owned()];
+    owner_peer
+        .release(&server, library, &item, "1.0", &name)
+        .await;
+    let (newest, files) = owner_peer
+        .release(&server, library, &item, "2.0", &name)
+        .await;
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    bob_peer.engine.load_posts(library, 0, true);
+    alongside(&mut owner_peer, bob_peer.text(library, "what it is")).await;
+    bob_peer.engine.load_headlines(library, vec![item.id]);
+    let got = alongside(&mut owner_peer, bob_peer.text(library, "notes of 2.0")).await;
+    assert_eq!((got.id, got.title.as_str()), (newest.id, "2.0"));
+    assert_eq!(files_of(&got).files, files);
 }

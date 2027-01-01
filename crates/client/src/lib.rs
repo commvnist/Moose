@@ -38,7 +38,7 @@ mod session;
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use messages::timer::{Lasting, ServerClock};
-pub use messages::{mentions, rich};
+pub use messages::{library, mentions, rich};
 use messages::{moderation, timer};
 pub use moose_core::status::Status;
 pub use outbox::renewing::RENEWED;
@@ -588,6 +588,8 @@ pub enum Event {
     PostsRead {
         channel: Id,
         before: u64,
+        /// As it was asked: by when posts were sent.
+        newest: bool,
         next: Option<u64>,
         posts: Vec<PostRead>,
     },
@@ -724,6 +726,20 @@ pub enum Event {
     },
     /// The server refused upload `handle`, saying why.
     UploadRefused { handle: u64, message: String },
+    /// The server opened set `handle` ([`Engine::open_set`]), which takes
+    /// `room` more files.
+    SetOpened {
+        handle: u64,
+        set: Vec<u8>,
+        room: u32,
+    },
+    /// The server refused set `handle`, or it couldn't be asked for.
+    SetRefused { handle: u64, why: String },
+    /// This member's unfinished sets in `channel` ([`Engine::load_sets`]).
+    SetsRead {
+        channel: Id,
+        sets: Vec<pb::UnfinishedSet>,
+    },
     /// The server refused this device's `SetWake`, saying why: it gives
     /// this device no wakes until it connects again, or `again`, until the
     /// space's move there has landed.
@@ -820,8 +836,13 @@ pub struct Message {
     /// The thread its sender put it in, as sealed: the app shows it there
     /// only under a root whose `hash` is this one's.
     pub thread: Option<ThreadRef>,
-    /// A forum post's title, as sealed; empty for none.
+    /// A forum post's title, or on an edit of one the new title, as sealed;
+    /// empty for none.
     pub title: String,
+    /// As [`rich::Shown::tags`], of a forum post or an edit of one.
+    pub tags: Option<Vec<u32>>,
+    /// What it says of a library, in a library channel alone.
+    pub library: Option<library::Library>,
     /// The SHA-256 of its envelope, which replies and pin lists name it by.
     pub hash: [u8; 32],
     /// From history: the server's count of replies in the thread it roots,
@@ -849,6 +870,9 @@ pub struct Message {
     /// on what comes from the server, whose word on it would have a later
     /// deletion tell what the server didn't know.
     pub server_knows: bool,
+    /// Its sender has Manage Messages in this forum channel, judged as it
+    /// arrived; false outside forums.
+    pub by_moderator: bool,
 }
 
 /// A text a person wrote here that its server hasn't taken: one queued
@@ -876,6 +900,8 @@ pub struct Unsent {
     /// no longer. Else they are still there, for [`Engine::send_again`] or
     /// until [`Engine::remove_upload`].
     pub files_missing: bool,
+    /// The release set it publishes, to be named again by [`Sending::set`].
+    pub set: Option<Vec<u8>>,
 }
 
 /// A message to send ([`Engine::send`]).
@@ -892,6 +918,9 @@ pub struct Sending {
     /// for a text sent again, what its first try said. `None`: a text stays
     /// as the community's timer says now, anything else for good.
     pub lasting: Option<Lasting>,
+    /// The release set it publishes ([`Engine::open_set`]): a version of a
+    /// library, or files added to one.
+    pub set: Option<Vec<u8>>,
 }
 
 impl Sending {
@@ -902,6 +931,7 @@ impl Sending {
             send_id: None,
             again: false,
             lasting: None,
+            set: None,
         }
     }
 }
@@ -931,6 +961,8 @@ pub struct ThreadRef {
 pub const MAX_PINS: usize = 50;
 /// A forum post title's most characters.
 pub const MAX_TITLE: usize = 100;
+/// Tags a forum post may have.
+pub const MAX_POST_TAGS: usize = 5;
 /// Pages of pin lists read back for one that counts.
 const PIN_PAGES: u8 = 5;
 const PIN_PAGE: u32 = 20;
@@ -987,7 +1019,9 @@ impl Message {
             call: shown.call,
             history,
             thread: None,
-            title: String::new(),
+            title: shown.title,
+            tags: shown.tags,
+            library: shown.library,
             first_sent_at: 0,
             hash: at.hash,
             replies: 0,
@@ -998,6 +1032,7 @@ impl Message {
             webhook_gone: false,
             command: None,
             server_knows: false,
+            by_moderator: false,
         }
     }
 }
@@ -1190,6 +1225,7 @@ enum Pending {
     Posts {
         channel: Id,
         before: u64,
+        newest: bool,
     },
     /// A page of the thread message `root` roots.
     Thread {
@@ -1229,6 +1265,15 @@ enum Pending {
         sealed: Option<Box<outbox::sealed::Upload>>,
     },
     RemoveUpload,
+    /// Opening a release set.
+    OpenSet {
+        handle: u64,
+    },
+    /// This member's unfinished sets in `channel`.
+    Sets {
+        channel: Id,
+    },
+    DropSet,
     SetWake,
     /// This device's report key.
     ReportKey,
@@ -1318,6 +1363,8 @@ struct PageRead {
 }
 
 /// Something to seal and send in a channel.
+// Nearly all that waits is a person's text, so a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
     Text(Queued),
@@ -1376,6 +1423,8 @@ struct Queued {
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
+    /// The release set it publishes; empty for none.
+    set: Vec<u8>,
 }
 
 impl Queued {
@@ -1401,6 +1450,7 @@ impl Queued {
             quiet: false,
             lasting: Lasting::default(),
             secrets: Vec::new(),
+            set: Vec::new(),
         }
     }
 
@@ -1440,6 +1490,7 @@ impl Queued {
             quiet: false,
             lasting: Lasting::default(),
             secrets: Vec::new(),
+            set: Vec::new(),
         }
     }
 
@@ -1495,10 +1546,12 @@ impl Queued {
         self.thread
     }
 
-    /// A forum post's title; empty for anything else.
+    /// A forum post's title, or the one an edit gives it; empty for anything
+    /// else.
     fn title(&self) -> &str {
         match &self.content.kind {
             Some(pb::content::Kind::Text(t)) => &t.title,
+            Some(pb::content::Kind::Edit(e)) => &e.title,
             _ => "",
         }
     }
@@ -1542,6 +1595,7 @@ impl Queued {
             edit: self.edit.as_deref().cloned(),
             edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
+            set: self.set.clone(),
         }
     }
 
@@ -1576,6 +1630,7 @@ impl Queued {
                 since: q.target_time,
             },
             secrets: q.attach_secrets,
+            set: q.set,
         }
     }
 }
@@ -1719,6 +1774,11 @@ impl SentText {
 /// Files a message may carry, as the server allows.
 pub const MAX_ATTACHMENTS: usize = 10;
 
+/// Files of one release an app gathers at most, whatever a server says.
+pub const MAX_RELEASE_FILES: u32 = 1_000;
+/// Unfinished sets one person has in a community, as a server allows.
+const MAX_UNFINISHED_SETS: usize = 3;
+
 /// Webhook posts the server gives at once (GetWebhookPosts).
 const WEBHOOK_POSTS_PAGE: usize = 20;
 
@@ -1759,6 +1819,9 @@ fn goes_by_relay(request: &Request) -> bool {
             | Request::GetVoice(_)
             | Request::CreateUpload(_)
             | Request::RemoveUpload(_)
+            | Request::OpenSet(_)
+            | Request::GetSets(_)
+            | Request::DropSet(_)
             | Request::ClaimCommit(_)
             | Request::GetSegments(_)
             | Request::GetGroups(_)

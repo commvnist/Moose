@@ -171,6 +171,7 @@ impl App {
                     rich::Kind::Reaction { target, emoji, .. } => {
                         self.reactions.push((target, emoji))
                     }
+                    rich::Kind::PostState { .. } => {}
                 }
             }
             Event::MessageDeleted { id, .. } => {

@@ -156,18 +156,18 @@ impl Engine {
         self.outbox.sealed_bytes(&self.outbox_around(), content)
     }
 
-    /// How a text of about `bytes` sealed goes out in `channel`, before it is
-    /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
+    /// How a text that takes `count` tokens goes out in `channel`, before it
+    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
     pub(crate) fn text_plan(
         &mut self,
         channel: Id,
         files: bool,
         wake: Option<&pb::Wake>,
-        bytes: usize,
+        count: usize,
     ) -> TextPlan {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.text_plan(&around, out, channel, files, wake, bytes)
+        outbox.text_plan(&around, out, channel, files, wake, count)
     }
 
     /// Announces the files waiting, each sealed where the wallet pays for it.
@@ -474,6 +474,8 @@ impl Engine {
                         };
                         let mut message = Message::new(at, shown, false);
                         message.server_knows = !sealed;
+                        let me = self.identity();
+                        message.by_moderator = self.is_moderator(channel, &me);
                         if matches!(message.kind, rich::Kind::Text) {
                             message.profile_key = self.session.profile_key().clone();
                             message.thread = queued.thread();
@@ -513,6 +515,26 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
+            (Pending::OpenSet { handle }, Reply::SetOpened(s)) => {
+                self.out.tell(Event::SetOpened {
+                    handle,
+                    set: s.set,
+                    room: s.room.min(MAX_RELEASE_FILES),
+                });
+            }
+            (Pending::Sets { channel }, Reply::Sets(mut s)) => {
+                // No more than an app would show, whatever a server sends.
+                s.sets.truncate(MAX_UNFINISHED_SETS);
+                for set in &mut s.sets {
+                    // The files and the list of them.
+                    set.files.truncate(MAX_RELEASE_FILES as usize + 1);
+                }
+                self.out.tell(Event::SetsRead {
+                    channel,
+                    sets: s.sets,
+                });
+            }
+            (Pending::DropSet, Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -536,12 +558,49 @@ impl Engine {
             }
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
+            Pending::OpenSet { handle } => self.out.tell(Event::SetRefused {
+                handle,
+                why: e.message,
+            }),
+            Pending::Sets { channel } => {
+                self.fail(Some(channel), e.message);
+                self.out.tell(Event::SetsRead {
+                    channel,
+                    sets: Vec::new(),
+                });
+            }
+            // One already gone is what was asked for.
+            Pending::DropSet => {
+                if code != ErrorCode::NotFound {
+                    self.fail(None, e.message);
+                }
+            }
             Pending::Tokens => self.tokens_refused(code),
             Pending::Send { channel, slot, .. } if self.outbox.slowed(&pending, &e) => {
                 self.groups.send_slowed(slot);
                 self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
                 if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                     self.give_back_slowed(channel, &text, e.message);
+                }
+                self.sync_slot(slot);
+            }
+            Pending::Send {
+                channel,
+                slot,
+                repeat,
+                ..
+            } if self.outbox.over_allowance(&pending, &e) => {
+                self.groups.send_slowed(slot);
+                // This try isn't stored; one before it may be.
+                if let Some(text) = self.outbox.front_text_mut(channel) {
+                    text.tried = repeat;
+                }
+                let now = self.out.clock.now_ms;
+                if self
+                    .outbox
+                    .hold_texts(channel, now, now + u64::from(e.wait_ms))
+                {
+                    self.fail(Some(channel), e.message);
                 }
                 self.sync_slot(slot);
             }

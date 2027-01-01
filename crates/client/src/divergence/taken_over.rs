@@ -1229,6 +1229,7 @@ fn named_by(text: &Queued) -> Vec<(u64, Name)> {
     let other = match &text.content.kind {
         Some(pb::content::Kind::Edit(e)) if !e.deleted => of(e.target, &e.target_ref),
         Some(pb::content::Kind::Reaction(r)) => of(r.target, &r.target_ref),
+        Some(pb::content::Kind::PostState(s)) => of(s.target, &s.target_ref),
         _ => rich::shown(&text.content)
             .and_then(|s| s.reply_to)
             .filter(|_| text.deletes.is_empty())
@@ -4298,6 +4299,7 @@ impl Divergence {
             match &mut text.content.kind {
                 Some(pb::content::Kind::Edit(e)) => e.target = id,
                 Some(pb::content::Kind::Reaction(r)) => r.target = id,
+                Some(pb::content::Kind::PostState(s)) => s.target = id,
                 Some(pb::content::Kind::Text(t)) => t.reply_to = id.to_be_bytes().to_vec(),
                 _ => {}
             }
@@ -5476,13 +5478,13 @@ mod tests {
         let by = r.owner_key();
         r.e.set_sealed_sending(true);
         let (ch, now) = (r.channel, r.e.now_ms());
-        let waiting = r.e.create_upload(ch, 10, vec![1; 32], now);
+        let waiting = r.e.create_upload(ch, 10, vec![1; 32], None, false, now);
         let side = pb::Superseded {
             entries: vec![r.signed(&by, channel("theirs"), None)],
             ..Default::default()
         };
         assert!(r.e.give_way(side));
-        let next = r.e.create_upload(ch, 10, vec![2; 32], now);
+        let next = r.e.create_upload(ch, 10, vec![2; 32], None, false, now);
         r.e.take();
         r.e.disconnected();
         let refused: Vec<u64> = (r.e.take().1.into_iter())

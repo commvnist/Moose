@@ -451,7 +451,8 @@ machines they can run at once.
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of a pin, of a webhook's message that an app passes on, when an app
+  mode, of what is published to a library, files included, of a pin, of a
+  webhook's message that an app passes on, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the

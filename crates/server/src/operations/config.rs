@@ -10,6 +10,8 @@ use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::Url;
 
+/// The most files a release may be allowed.
+pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 /// The longest endpoint taken for a push or a notice.
 const MAX_ENDPOINT: usize = 2048;
 const INVITE_SCHEME: &str = "moose-network:";
@@ -271,6 +273,13 @@ pub struct Config {
     /// The largest file, in megabytes of 1,000,000 bytes, before sealing
     /// (`MOOSE_MAX_FILE_MB`, default 100).
     pub max_file_mb: u64,
+    /// The largest file in a library, in megabytes
+    /// (`MOOSE_MAX_LIBRARY_FILE_MB`, default 2000). Half of `media_max_gb`
+    /// holds no larger one, whatever is set.
+    pub max_library_file_mb: u64,
+    /// How many files one release may have
+    /// (`MOOSE_MAX_RELEASE_FILES`, default 100, at most 1000).
+    pub max_release_files: u32,
     /// All files together, in gigabytes of 10^9 bytes, sealed
     /// (`MOOSE_MEDIA_MAX_GB`, default 20; the installer sets it from the
     /// disk's free space).
@@ -289,6 +298,14 @@ pub struct Config {
     /// it stores the move once the writes under way when it asked finish.
     /// Not read from the environment.
     pub move_answer_window: std::time::Duration,
+    /// How long a server a file is copied from may send nothing of it before
+    /// it is given up (a minute): one that keeps sending is waited for,
+    /// however long it takes. Not read from the environment.
+    pub copy_file_idle: std::time::Duration,
+    /// How long a file being copied may hold its places at a time (10
+    /// minutes): one still coming then gives them back, and goes on once it
+    /// has them again. Not read from the environment.
+    pub copy_file_turn: std::time::Duration,
 }
 
 /// The network a server is in.
@@ -329,6 +346,8 @@ pub enum ConfigError {
     Missing(&'static str, &'static str),
     #[error("{0} is invalid: {1}")]
     Invalid(&'static str, String),
+    #[error("{0} must be from {1} to {2}")]
+    OutOfRange(&'static str, u32, u32),
 }
 
 impl Config {
@@ -407,6 +426,20 @@ impl Config {
             .transpose()?;
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
+        let max_library_file_mb = positive(&lookup, "MOOSE_MAX_LIBRARY_FILE_MB", 2000)?;
+        let max_release_files = match lookup("MOOSE_MAX_RELEASE_FILES").filter(|v| !v.is_empty()) {
+            None => 100,
+            Some(v) => v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=MOST_RELEASE_FILES).contains(n))
+                .ok_or(ConfigError::OutOfRange(
+                    "MOOSE_MAX_RELEASE_FILES",
+                    1,
+                    MOST_RELEASE_FILES,
+                ))?,
+        };
         let group_mode = match lookup("MOOSE_GROUP_MODE").as_deref() {
             None | Some("") | Some("shared") => moose_log::encryption::GroupMode::Shared,
             Some("per-channel") => moose_log::encryption::GroupMode::PerChannel,
@@ -423,10 +456,14 @@ impl Config {
             host_asked,
             notice_url,
             max_file_mb,
+            max_library_file_mb,
+            max_release_files,
             media_max_gb,
             move_max_bytes: media_max_gb.saturating_mul(100_000_000),
             move_wait: std::time::Duration::from_secs(600),
             move_answer_window: std::time::Duration::from_secs(120),
+            copy_file_idle: std::time::Duration::from_secs(60),
+            copy_file_turn: std::time::Duration::from_secs(600),
             livekit,
             door,
             door_before,
@@ -719,6 +756,8 @@ mod tests {
         assert!(config.relay);
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
+        assert_eq!(config.max_library_file_mb, 2000);
+        assert_eq!(config.max_release_files, 100);
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/moose/media"));
         assert!(config.host_state.is_none());
@@ -812,6 +851,14 @@ mod tests {
         };
         assert_eq!(with("MOOSE_MAX_FILE_MB", "250").unwrap().max_file_mb, 250);
         assert_eq!(with("MOOSE_MEDIA_MAX_GB", "7").unwrap().media_max_gb, 7);
+        let releases = |value| with("MOOSE_MAX_RELEASE_FILES", value);
+        assert_eq!(releases("1000").unwrap().max_release_files, 1000);
+        for bad in ["0", "1001", "many"] {
+            assert_eq!(
+                releases(bad).unwrap_err().to_string(),
+                "MOOSE_MAX_RELEASE_FILES must be from 1 to 1000"
+            );
+        }
         for bad in ["0", "-1", "1.5", "lots"] {
             let err = with("MOOSE_MAX_FILE_MB", bad).unwrap_err();
             assert!(

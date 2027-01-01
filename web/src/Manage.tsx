@@ -28,6 +28,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { useNamed } from "./memberGroups";
 import { LongList } from "./ui/LongList";
+import { TagSettings } from "./log/PostTags";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { useLists, useWebhookLinks } from "./ui/webhookLinks";
@@ -401,6 +402,13 @@ export function ChannelSettings({
           }}
         />
       </form>
+      {channel.forum && (
+        <TagSettings
+          tags={channel.tags ?? []}
+          unread={!!channel.tags?.some((tag) => isUnread(tag.name))}
+          onSave={(tags) => act(client, { kind: "editChannel", channel: channel.id, tags })}
+        />
+      )}
       <div className="apart">
         <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
           <button

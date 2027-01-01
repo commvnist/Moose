@@ -26,6 +26,7 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
 pub mod kept;
+pub mod sets;
 pub mod unanswered;
 
 pub const DOMAIN: &str = "chat.example";

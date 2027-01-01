@@ -13,10 +13,13 @@ import { Row } from "../ErrorBoundary";
 import type { Folding } from "../folding";
 import { repliesSaid } from "../shared/threads";
 import { plain } from "../shared/markdown";
-import type { ChatMessage, ForumSpan, PendingMessage } from "../shared/protocol";
+import type { ChatMessage, ForumSpan, PendingMessage, PostSort } from "../shared/protocol";
 import { lacksAmong, nextBefore } from "../shared/ranges";
 import type { Shown } from "../shared/rich";
+import { LOOK, lookFurther, looksOn, type ForumTag, type Look } from "../shared/tags";
 import { FileCard } from "./Files";
+import { TagChips, TagFilter } from "./PostTags";
+import { listedPosts } from "./postList";
 import { Asking, failureOf, NotSent, type RowActions } from "./MessageRow";
 import { Fetches, Foot } from "./Messages";
 import { Queued } from "./Queued";
@@ -50,6 +53,8 @@ interface Seen {
 let left: Left | null = null;
 /// The newest reply each post had as it was last opened, by forum and post.
 const read = new Map<string, number>();
+/// The tag each forum's list was last filtered by, while the app is open.
+const filtered = new Map<string, number>();
 
 /// How much of a text is looked at for the few lines of it that show, how
 /// many letters those have at most, and the lines of one that wasn't sent.
@@ -70,7 +75,8 @@ function beginning(text: string): string {
 
 interface Item {
   key: string;
-  /// When it was last written in; null for one on its way.
+  /// What it is listed by: when it was last written in, or its number; null
+  /// for one on its way.
   moved: number | null;
   shown?: Shown;
   pending?: PendingMessage;
@@ -80,6 +86,10 @@ export function Posts({
   forum,
   name,
   messages,
+  pinned: allPinned,
+  tags: offered,
+  sort,
+  onSort,
   changed,
   pending,
   span,
@@ -104,6 +114,12 @@ export function Posts({
   forum: string;
   name: string;
   messages: Shown[];
+  /// Those of them that show above the list, newest pin first.
+  pinned: Shown[];
+  /// The forum's tags.
+  tags: ForumTag[] | undefined;
+  sort: PostSort;
+  onSort: (sort: PostSort) => void;
   /// Another object whenever a message of the channel changed, replies too.
   changed: unknown;
   pending: PendingMessage[];
@@ -157,20 +173,29 @@ export function Posts({
     /// React is changing the page: a row it moves loses the focus.
     changing: false,
     all: false,
+    /// The pages looked through for the tag filtered by, and how far to look.
+    search: { of: "", pages: 0, to: LOOK as Look },
   }).current;
 
   at.changing = true;
 
+  /// The tag filtered by; one removed since filters nothing.
+  const tag = offered?.find((t) => t.id === filtered.get(forum))?.id ?? null;
+  if (at.search.of !== `${forum} ${tag}`) at.search = { of: `${forum} ${tag}`, pages: 0, to: LOOK };
+  const has = (s: Shown) => tag === null || s.tags.includes(tag);
+  const pinned = useMemo(() => allPinned.filter(has), [allPinned, tag]);
+
   const until = span?.until ?? null;
+  const listed = useMemo(
+    () => listedPosts(messages, allPinned, until, (m) => (span?.sort === "newest" ? m.id : folding.lastActivity(m))),
+    [messages, allPinned, changed, folding, span?.sort, until?.[0], until?.[1]],
+  );
   const fresh = useMemo<Item[]>(
     () => [
       ...pending.map((p) => ({ key: `p${p.key}`, moved: null, pending: p })),
-      ...messages
-        .map((shown) => ({ key: `${shown.message.id}`, moved: folding.lastActivity(shown.message), shown }))
-        .filter(({ moved, shown }) => !until || moved > until[0] || (moved === until[0] && shown.message.id >= until[1]))
-        .sort((a, b) => b.moved - a.moved || b.shown.message.id - a.shown.message.id),
+      ...listed.filter((post) => has(post.shown)).map((post) => ({ key: `${post.shown.message.id}`, ...post })),
     ],
-    [messages, changed, pending, folding, until?.[0], until?.[1]],
+    [listed, pending, tag],
   );
   const last = useRef(fresh);
   if (!at.pressed) last.current = fresh;
@@ -225,7 +250,7 @@ export function Posts({
 
   /// Whether posts may be missing among those listed, and whether there are
   /// more after them: those kept come first, then the server's.
-  const among = !!span && lacksAmong(span.given, span.until, items.flatMap((item) => item.moved ?? []));
+  const among = !!span && lacksAmong(span.given, span.until, listed.map((post) => post.moved));
   const more = !span ? null : span.until ? "more" : nextBefore(span.given) === null ? null : (span.asking ?? "more");
   /// What the end of the list says stays while it is tried again.
   const ended = useRef(false);
@@ -239,9 +264,16 @@ export function Posts({
       (to ?? scroller.current)?.focus({ preventScroll: true });
     });
 
+  /// How many posts have the tag filtered by, and whether more are looked for.
+  const found = items.length - pending.length + pinned.length;
+  const looking = tag !== null && looksOn(found, at.search.pages, at.search.to);
+
   const ask = () => {
-    if (at.asking || more !== "more" || total - at.top - height > ASK * height) return;
+    if (at.asking || more !== "more") return;
+    // Filtered, it reads on until enough match, and then only when asked.
+    if (tag === null ? total - at.top - height > ASK * height : !looking) return;
     if (at.asked?.items === items && at.asked.span === span) return;
+    if (tag !== null) at.search.pages += 1;
     at.asking = true;
     const asked = (at.asked = { items, span });
     onMore()
@@ -404,12 +436,12 @@ export function Posts({
   const note = (m: ChatMessage) => void read.set(`${forum}:${m.id}`, Math.max(m.id, newest(m)[0]));
   // What came while its thread was open was read there.
   useLayoutEffect(() => {
-    const m = back && messages.find((s) => s.message.id === back.opened)?.message;
+    const m = back && [...pinned, ...messages].find((s) => s.message.id === back.opened)?.message;
     if (m) note(m);
   }, []);
   const opening = useRef<(id: number) => void>(null!);
   opening.current = (id) => {
-    const m = messages.find((s) => s.message.id === id)?.message;
+    const m = [...pinned, ...messages].find((s) => s.message.id === id)?.message;
     if (m) note(m);
     look();
     left = { forum, opened: id, view: at.top < 1 ? [] : at.view };
@@ -417,15 +449,72 @@ export function Posts({
   };
   const open = useCallback((id: number) => opening.current(id), []);
 
-  const posts = items.length - pending.length;
-  const count = more || !span ? (span?.total ?? posts) : posts;
+  const posts = items.length - pending.length + pinned.length;
+  const count = tag === null && (more || !span) ? (span?.total ?? posts) : posts;
+  const lookAgain = () => {
+    at.search.to = lookFurther(found, at.search.pages);
+    at.asked = null;
+    draw();
+    refocus();
+  };
+
+  const post = (shown: Shown) => {
+    const m = shown.message;
+    return (
+      <Row what={`post ${m.id}`} reset={shown}>
+        <Post
+          shown={shown}
+          replies={repliesSaid(folding.counts.get(m.id), "Has replies") || "0 replies"}
+          when={time(folding.lastActivity(m))}
+          fresh={isNew(m)}
+          by={relayed(m)}
+          sender={nameOf(m)}
+          blocked={isBlocked(m)}
+          reveal={reveal}
+          offered={offered}
+          undone={!shown.gone && !m.deleting && undone(m)}
+          onOpen={open}
+        />
+      </Row>
+    );
+  };
 
   return (
     <>
+    <label className="posts-sort muted">
+      Sort by
+      <select value={sort} onChange={(e) => onSort(e.target.value as PostSort)}>
+        <option value="activity">Latest activity</option>
+        <option value="newest">Newest posts</option>
+      </select>
+    </label>
+    {!!offered?.length && (
+      <div className="posts-sort muted">
+        <TagFilter
+          of={offered}
+          tag={tag}
+          onChange={(next) => {
+            if (next === null) filtered.delete(forum);
+            else filtered.set(forum, next);
+            draw();
+          }}
+        />
+      </div>
+    )}
+    {pinned.length > 0 && (
+      <section className="posts-pinned" aria-labelledby={`pinned-${forum}`}>
+        <h3 id={`pinned-${forum}`}>Pinned</h3>
+        <ul className="posts whole">
+          {pinned.map((shown) => (
+            <li key={shown.message.id}>{post(shown)}</li>
+          ))}
+        </ul>
+      </section>
+    )}
     {/* Each post is a stop of the Tab key; without one, the list is. */}
     <div ref={scroller} className="messages in-flow" role="log" aria-live="off" aria-label={`Messages in ${name}`} tabIndex={items.length === 0 ? 0 : undefined}>
-      {items.length === 0 && (!ready || (span && more === null)) && <div className="empty">{empty}</div>}
-      {items.length === 0 && ready && (!span || more === "more" || more === "asking") && <div className="empty">Loading…</div>}
+      {items.length === 0 && (!ready || (span && more === null && pinned.length === 0)) && <div className="empty">{tag === null ? empty : "No posts with this tag."}</div>}
+      {items.length === 0 && ready && (!span || more === "asking" || (more === "more" && (tag === null || looking))) && <div className="empty">Loading…</div>}
       {items.length > 0 && (
         <p id={`posts-${forum}`} className="visually-hidden">
           {count === 1 ? "1 post" : `${count} posts`}
@@ -445,26 +534,12 @@ export function Posts({
         }}
       >
         {drawn.map((i) => {
-          const { key, moved, shown, pending: p } = items[i];
+          const { key, shown, pending: p } = items[i];
           const place = { "data-key": key, "aria-setsize": more ? -1 : items.length, "aria-posinset": i + 1, style: at.all ? undefined : { top: tops[i] + at.shift } };
           if (p) return <Waiting key={key} place={place} p={p} {...{ online, held, unanswered, actions }} />;
-          const m = shown!.message;
           return (
             <li key={key} {...place}>
-              <Row what={`post ${m.id}`} reset={shown}>
-                <Post
-                  shown={shown!}
-                  replies={repliesSaid(folding.counts.get(m.id), "Has replies") || "0 replies"}
-                  when={time(moved!)}
-                  fresh={isNew(m)}
-                  by={relayed(m)}
-                  sender={nameOf(m)}
-                  blocked={isBlocked(m)}
-                  reveal={reveal}
-                  undone={!shown!.gone && !m.deleting && undone(m)}
-                  onOpen={open}
-                />
-              </Row>
+              {post(shown!)}
             </li>
           );
         })}
@@ -472,6 +547,14 @@ export function Posts({
       {ready && (ended.current || (more === "asking" && items.length > 0)) && (
         <div className="posts-end muted">
           <Fetches is={more === "failed" || more === "unopened" ? more : "loading"} what="older posts" onAgain={again} onLeft={refocus} />
+        </div>
+      )}
+      {ready && tag !== null && more === "more" && !looking && !at.asking && (
+        <div className="posts-end muted">
+          <p role="status">Older posts weren't looked through.</p>
+          <button type="button" onClick={lookAgain}>
+            Look further
+          </button>
         </div>
       )}
     </div>
@@ -508,7 +591,8 @@ function Waiting({ place, p, online, held, unanswered, actions }: { place: objec
 }
 
 const Post = memo(function Post({
-  shown: { message: m, text, held, gone },
+  shown: { message: m, text, title, held, gone, state, tags },
+  offered,
   replies,
   when,
   fresh,
@@ -529,6 +613,8 @@ const Post = memo(function Post({
   sender: string;
   blocked: boolean;
   reveal: boolean;
+  /// The forum's tags.
+  offered: ForumTag[] | undefined;
   /// A moderator had deleted it, and it is there again.
   undone: boolean;
   onOpen: (id: number) => void;
@@ -546,7 +632,7 @@ const Post = memo(function Post({
         </>
       ) : (
         <>
-          <strong dir="auto">{m.title || beginning(text) || "Untitled post"}</strong>
+          <strong dir="auto">{title || beginning(text) || "Untitled post"}</strong>
           {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
           {text && (
             <span className="muted snippet" dir="auto">
@@ -564,6 +650,9 @@ const Post = memo(function Post({
           </>
         )}
         <span>{replies}</span> · {when} {!gone && <TimerMark message={m} />}
+        {state?.closed && <span className="post-mark">Closed</span>}
+        {state?.solved && <span className="post-mark">Solved</span>}
+        <TagChips ids={tags} of={offered} />
       </small>
       {undone && <small className="undone">Its deletion was lost</small>}
     </button>

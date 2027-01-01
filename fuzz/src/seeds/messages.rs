@@ -161,8 +161,68 @@ pub fn messages() -> Seeds {
         }],
         activity_weight: 3,
     });
+    let file = pb::LibraryFile {
+        file: Some(pb::Attachment {
+            blob: vec![1; 16],
+            read_secret: vec![2; 32],
+            key: vec![3; 32],
+            name: "app.bin".into(),
+            size: 1000,
+            ..Default::default()
+        }),
+        sha256: vec![4; 32],
+    };
+    let item = Kind::Text(pb::Text {
+        title: "Builds".into(),
+        body: "what it is".into(),
+        library_item: Some(pb::LibraryItem {
+            kind: pb::LibraryKind::Releases.into(),
+        }),
+        ..Default::default()
+    });
+    let version = Kind::Text(pb::Text {
+        title: "1.0".into(),
+        thread: 9,
+        thread_hash: vec![4; 32],
+        library_version: Some(pb::LibraryVersion {
+            files: Some(pb::LibraryFiles {
+                files: vec![file.clone()],
+                list: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let addition = Kind::Text(pb::Text {
+        thread: 9,
+        thread_hash: vec![4; 32],
+        library_addition: Some(pb::LibraryAddition {
+            version: 5,
+            version_ref: vec![6; 16],
+            files: Some(pb::LibraryFiles {
+                files: vec![],
+                list: file.file,
+            }),
+        }),
+        ..Default::default()
+    });
+    let withdrawal = Kind::Edit(pb::Edit {
+        target: 5,
+        title: "1.0".into(),
+        target_ref: vec![6; 16],
+        library: Some(pb::LibraryEdit {
+            pre_release: true,
+            withdrawn: true,
+            reason: "crashes".into(),
+        }),
+        ..Default::default()
+    });
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
+        ("item", one(LIVE, holding(item))),
+        ("version", one(LIVE, holding(version))),
+        ("addition", one(LIVE, holding(addition))),
+        ("withdrawal", one(LIVE, holding(withdrawal))),
         ("text", one(LIVE, holding(full.clone()))),
         ("thread", one(LIVE + KINDS, holding(thread))),
         ("reaction", one(LIVE + KINDS, holding(reaction))),

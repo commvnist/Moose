@@ -1,6 +1,6 @@
 // The search index of the kept messages (store.ts).
 
-import { isDue } from "../expiry";
+import { changes, isDue } from "../expiry";
 import { plain } from "../markdown";
 import { matches, terms, words } from "../search";
 import { SEARCH_DB, Connection, dropDatabase, SIGN_IN, request, transaction, readAll } from "./connection";
@@ -88,12 +88,12 @@ interface Progress {
   done: boolean;
 }
 
-/// The words a kept message is found by: those of its text as shown
+/// The words a kept message is found by: those of its title and text as shown
 /// (edited, and without its formatting marks) and of its files' names.
 /// Reactions and edits have none: an edit's words are its message's.
 export function messageWords(m: KeptMessage): string[] {
-  if (m.edit || m.reaction) return [];
-  return [...new Set([shownText(m), ...m.attachments.map((a) => a.name)].flatMap(words))];
+  if (changes(m) !== undefined) return [];
+  return [...new Set([shownTitle(m), shownText(m), ...m.attachments.map((a) => a.name)].flatMap(words))];
 }
 
 /// `m`, kept of `where`, as search finds it.
@@ -105,11 +105,16 @@ export function hitOf(where: string, m: KeptMessage): SearchHit {
     sender: m.sender,
     serverTime: m.serverTime,
     text: shownText(m),
-    title: m.title ?? "",
+    title: shownTitle(m),
     files: m.attachments.map((a) => a.name),
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.webhookGone ? { webhookGone: true } : {}),
   };
+}
+
+/// A post's title as shown; empty for anything else.
+function shownTitle(m: KeptMessage): string {
+  return (m.title && m.shown?.title) || (m.title ?? "");
 }
 
 function shownText(m: KeptMessage): string {

@@ -14,7 +14,10 @@
 //! a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
+pub mod library;
+pub mod pieces;
 pub mod sent;
+pub mod sets;
 pub mod shares;
 pub mod uploaders;
 
@@ -47,6 +50,8 @@ use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::shares::{Holder, NoRoom, Shares, Taken};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
+use library::Libraries;
+use pieces::PieceRange;
 
 /// Files a message may carry.
 pub const MAX_ATTACHMENTS: usize = 10;
@@ -72,6 +77,15 @@ const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner
 const SHARE_USED: &str = "You've used your share of this server's space for files. Files you sent in conversations count for up to 60 days, even if someone else deletes them. Delete some of them yourself, or ask its owner for more room.";
 const GONE: &str = "That file is already gone.";
 
+/// An upload its token still opens.
+struct Upload {
+    size: u64,
+    uploader: Vec<u8>,
+    /// Bytes counted of one sent in pieces.
+    received: u64,
+    complete: bool,
+}
+
 /// Who starts an upload: a signed-in device, or (decision record 0006) an
 /// unnamed member paying with UPLOAD tokens, who attaches or removes it
 /// with the attach secret it is given.
@@ -88,6 +102,11 @@ pub struct Media {
     max_sealed: u64,
     /// The largest file, in megabytes, as people are told.
     max_file_mb: u64,
+    /// The largest library file in force, before padding and sealed.
+    max_library_file: u64,
+    max_library_sealed: u64,
+    /// Bytes of library uploads each identity may still start, per process.
+    library_allowance: Limiter<PublicKey>,
     /// All files together, sealed.
     cap: u64,
     /// Upload bytes each identity may still start, per process.
@@ -224,6 +243,7 @@ impl Media {
         pool: PgPool,
         dir: PathBuf,
         max_file_mb: u64,
+        max_library_file_mb: u64,
         cap_gb: u64,
         secret: [u8; 32],
         bus: Option<Arc<crate::bus::Bus>>,
@@ -247,11 +267,17 @@ impl Media {
         }
         let shares = Shares::new(pool.clone(), &dir, cap, bus).await?;
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
+        let max_library_file = Libraries::largest(max_library_file_mb, cap);
+        let max_library_sealed = sealed_len(padme(max_library_file));
+        let library_per_hour = library::FILES_PER_HOUR * max_library_sealed as f64;
         Ok(Self {
             pool,
             dir,
             max_sealed,
             max_file_mb,
+            max_library_file,
+            max_library_sealed,
+            library_allowance: Limiter::new(library_per_hour / 3600.0, library_per_hour),
             cap,
             secret,
             allowance: Limiter::new(per_hour / 3600.0, per_hour),
@@ -288,7 +314,7 @@ impl Media {
 
     /// Where `space`'s copier writes a file before it is its copy's: a name
     /// of its own, so copiers given the same id never write over another's.
-    fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
+    pub fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
         self.dir.join(format!("{}.{space:x}.part", hex(id)))
     }
 
@@ -347,10 +373,11 @@ impl Media {
     /// (a sealed one: its tokens pay for its size), the size, the cap, and
     /// a signed-in member's unattached uploads and allowance and, outside
     /// the community, their share of the space; `member` says whether they
-    /// belong to it.
+    /// belong to it. A library has a size limit, an allowance and a share of
+    /// the cap of its own ([`library`]), and takes uploads signed in alone.
     pub async fn create(
         &self,
-        delivery: &crate::delivery::Delivery,
+        app: &App,
         community: &CommunityService,
         who: Uploader<'_>,
         member: bool,
@@ -360,10 +387,19 @@ impl Media {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
+        let library = community.is_library(c.channel).await;
+        let max_sealed = if library {
+            self.max_library_sealed
+        } else {
+            self.max_sealed
+        };
         let paid = match who {
             Uploader::Signed(session) => {
                 let may = c.payment.is_none()
-                    && delivery.may_send(community, session, c.channel, now).await
+                    && app
+                        .delivery
+                        .may_send(community, session, c.channel, now)
+                        .await
                     && community
                         .channel_permissions(&session.identity, c.channel, now)
                         .await
@@ -380,8 +416,13 @@ impl Media {
                 if community.space() != 0 {
                     return Err(ApiError::malformed().into());
                 }
+                // Who publishes is known, and an upload of hundreds of
+                // MiB would take as many tokens.
+                if library {
+                    return Err(crate::sealed::signed_in_only().into());
+                }
                 if c.size > self.max_sealed {
-                    return Err(self.too_large().into());
+                    return Err(self.too_large(false).into());
                 }
                 Some(
                     crate::sealed::check(
@@ -397,8 +438,15 @@ impl Media {
                 )
             }
         };
-        if c.size > self.max_sealed {
-            return Err(self.too_large().into());
+        if c.size > max_sealed {
+            return Err(self.too_large(library).into());
+        }
+        // A library's files are published a set at a time, and only there.
+        if library == c.set.is_empty()
+            || !(c.set.is_empty() || c.set.len() == 16)
+            || (c.list && c.set.is_empty())
+        {
+            return Err(ApiError::malformed().into());
         }
         let mut share = None;
         if let Uploader::Signed(session) = who
@@ -420,7 +468,19 @@ impl Media {
             Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity).await),
             Uploader::Sealed(_) => None,
         };
+        let libraries = match library {
+            true => Some(library::places(app).await?),
+            false => None,
+        };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        // Before the total, as the set's locks come first ([`sets`]).
+        let set = match who {
+            Uploader::Signed(session) if !c.set.is_empty() => {
+                let most = app.config.max_release_files;
+                Some(sets::admit(&mut tx, community, session, c, most, now).await?)
+            }
+            _ => None,
+        };
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
@@ -429,17 +489,19 @@ impl Media {
         // A sealed upload was paid for in full; its uploader is its secret.
         let (uploader, attach_secret) = match (who, &marks) {
             (Uploader::Signed(session), Some(marks)) => {
+                // A release's files wait for its set, which has a limit of
+                // its own.
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM blobs
                      WHERE uploader = ANY($1) AND attached_at IS NULL AND NOT removed AND NOT doomed
-                       AND (complete OR token_expires > $2)",
+                       AND file_set IS NULL AND (complete OR token_expires > $2)",
                 )
                 .bind(&marks.theirs)
                 .bind(i(now))
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(ServerError::from)?;
-                if waiting >= MAX_UNATTACHED {
+                if set.is_none() && waiting >= MAX_UNATTACHED {
                     return Err(ApiError::new(
                         ErrorCode::RateLimited,
                         "Send or remove the files you've added first.",
@@ -464,6 +526,24 @@ impl Media {
                 )
             }
         };
+        if let Some(libraries) = &libraries {
+            let mut held = 0;
+            for (space, channels) in libraries {
+                held += Libraries::used(&mut tx, *space, channels).await?;
+            }
+            // Never past three quarters of the cap, so that chat goes on.
+            if held.saturating_add(c.size) > Libraries::most(self.cap)
+                || (used as u64).saturating_add(c.size) > self.cap / 4 * 3
+            {
+                tracing::warn!(
+                    held,
+                    used,
+                    cap = self.cap,
+                    "a library upload was refused: libraries have their share of the media cap"
+                );
+                return Err(ApiError::new(ErrorCode::Unavailable, library::FULL).into());
+            }
+        }
         if (used as u64).saturating_add(c.size) > self.cap {
             tracing::warn!(
                 used,
@@ -473,12 +553,13 @@ impl Media {
             return Err(ApiError::new(ErrorCode::Unavailable, OUT_OF_SPACE).into());
         }
         if let Uploader::Signed(session) = who {
-            self.allowance
-                .take_amount(
-                    &session.identity,
-                    Instant::now(),
-                    self.costs(c.size, used as u64),
-                )
+            let (allowance, costs) = if library {
+                (&self.library_allowance, c.size as f64)
+            } else {
+                (&self.allowance, self.costs(c.size, used as u64))
+            };
+            allowance
+                .take_amount(&session.identity, Instant::now(), costs)
                 .map_err(|wait| {
                     ApiError::new(
                         ErrorCode::RateLimited,
@@ -491,9 +572,12 @@ impl Media {
         }
         let blob: [u8; 16] = crate::random_bytes();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+        let token_expires = set
+            .as_ref()
+            .map_or(now + TOKEN_SECONDS, |s| s.token_expires);
         sqlx::query(
-            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at, file_set, release, is_list)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(blob.as_slice())
         .bind(i(community.space()))
@@ -501,9 +585,12 @@ impl Media {
         .bind(&uploader)
         .bind(i(c.size))
         .bind(sha256(token.as_bytes()))
-        .bind(i(now + TOKEN_SECONDS))
+        .bind(i(token_expires))
         .bind(&c.read_hash)
         .bind(i(now))
+        .bind(set.is_some().then_some(c.set.as_slice()))
+        .bind(set.as_ref().map(|s| s.release.as_slice()))
+        .bind(c.list)
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -541,10 +628,20 @@ impl Media {
         self.max_file_mb.saturating_mul(1_000_000)
     }
 
-    fn too_large(&self) -> ApiError {
+    /// The largest library file taken, in bytes before padding.
+    pub fn max_library_file(&self) -> u64 {
+        self.max_library_file
+    }
+
+    fn too_large(&self, library: bool) -> ApiError {
+        let mb = if library {
+            self.max_library_file / 1_000_000
+        } else {
+            self.max_file_mb
+        };
         ApiError::new(
             ErrorCode::TooLarge,
-            format!("Files can be up to {} MB here.", self.max_file_mb),
+            format!("Files can be up to {mb} MB here."),
         )
     }
 
@@ -647,51 +744,77 @@ impl Media {
         Ok(attached.iter().map(|size| *size as u64).sum())
     }
 
-    /// Takes an upload's body, if its token is good, into a part file, and
-    /// makes it the blob's file only if the blob still counts.
-    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
-        let Some(token) = bearer(headers) else {
-            return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
-        };
-        let now = now_seconds();
+    /// The upload of blob `id` that `token` opens.
+    async fn upload(
+        &self,
+        id: [u8; 16],
+        token: &str,
+        now: u64,
+    ) -> Result<Option<Upload>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT size, uploader FROM blobs WHERE id = $1 AND token_hash = $2 AND token_expires > $3
-               AND NOT complete AND NOT removed AND NOT doomed",
+            "SELECT size, uploader, received, complete FROM blobs
+             WHERE id = $1 AND token_hash = $2 AND token_expires > $3
+               AND NOT removed AND NOT doomed",
         )
         .bind(id.as_slice())
         .bind(sha256(token.as_bytes()))
         .bind(i(now))
         .fetch_optional(&self.pool)
-        .await;
-        let (size, uploader) = match row {
-            Ok(Some(row)) => (row.get::<i64, _>(0) as u64, row.get::<Vec<u8>, _>(1)),
-            Ok(None) => {
-                return status(
-                    StatusCode::UNAUTHORIZED,
-                    "This upload's token is wrong, used or too old. Attach the file again.",
-                );
-            }
-            Err(e) => return internal(e),
-        };
-        let mut stream = body.into_data_stream();
-        // The account may have been suspended or deleted since. A sealed
-        // upload names nobody.
+        .await?;
+        Ok(row.map(|row| Upload {
+            size: row.get::<i64, _>(0) as u64,
+            uploader: row.get(1),
+            received: row.get::<i64, _>(2) as u64,
+            complete: row.get(3),
+        }))
+    }
+
+    /// The refusal of an upload whose account may have been suspended or
+    /// deleted since it started. A sealed upload names nobody.
+    async fn shut_out(&self, app: &App, uploader: &[u8], token: &str) -> Option<Response> {
         let uploader = if uploader.len() == MARK_BYTES {
             uploader_in(token)
         } else {
-            PublicKey::from_bytes(&uploader).ok()
+            PublicKey::from_bytes(uploader).ok()
         };
-        if let Some(uploader) = uploader {
-            let keys = crate::operator::keys_anywhere(app, &uploader).await;
-            match crate::operator::shut_out(&self.pool, &keys).await {
-                Ok(None) => {}
-                Ok(Some(why)) => {
-                    read_out(&mut stream, size).await;
-                    return status(StatusCode::FORBIDDEN, &why.message);
-                }
-                Err(e) => return internal(e),
-            }
+        let keys = crate::operator::keys_anywhere(app, &uploader?).await;
+        match crate::operator::shut_out(&self.pool, &keys).await {
+            Ok(None) => None,
+            Ok(Some(why)) => Some(status(StatusCode::FORBIDDEN, &why.message)),
+            Err(e) => Some(internal(e)),
         }
+    }
+
+    /// Takes an upload's body, if its token is good, into a part file, and
+    /// makes it the blob's file only if the blob still counts. One that says
+    /// which bytes it carries is a piece ([`pieces`]).
+    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
+        let Some(token) = bearer(headers) else {
+            return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
+        };
+        if let Some(range) = headers.get(header::CONTENT_RANGE) {
+            return match PieceRange::parse(range) {
+                Some(range) => self.put_piece(app, id, range, token, body).await,
+                None => status(
+                    StatusCode::BAD_REQUEST,
+                    "That piece doesn't fit this upload.",
+                ),
+            };
+        }
+        let size = match self.upload(id, token, now_seconds()).await {
+            // One begun in pieces goes on that way.
+            Ok(Some(upload)) if !upload.complete && upload.received == 0 => {
+                let size = upload.size;
+                if let Some(refused) = self.shut_out(app, &upload.uploader, token).await {
+                    read_out(&mut body.into_data_stream(), size).await;
+                    return refused;
+                }
+                size
+            }
+            Ok(_) => return token_refused(),
+            Err(e) => return internal(e),
+        };
+        let mut stream = body.into_data_stream();
         let part = self.part(&id);
         // A second PUT of the same token finds the part file taken.
         let file = tokio::fs::OpenOptions::new()
@@ -702,10 +825,7 @@ impl Media {
         let mut file = match file {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return status(
-                    StatusCode::UNAUTHORIZED,
-                    "This upload's token is wrong, used or too old. Attach the file again.",
-                );
+                return token_refused();
             }
             Err(e) => {
                 read_out(&mut stream, size).await;
@@ -792,6 +912,7 @@ impl Media {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        sets::touch(&self.pool, &id, now_seconds()).await?;
         Ok(true)
     }
 
@@ -926,9 +1047,10 @@ impl Media {
         }
     }
 
-    /// Serves a blob's sealed bytes, whole, to a server copying space
-    /// `space`: only a complete blob a stored message of that space names.
-    pub async fn serve_copy(&self, space: u64, id: [u8; 16]) -> Response {
+    /// Serves a blob's sealed bytes to a server copying space `space`: only
+    /// a complete blob a stored message of that space names. Whole, or from
+    /// where `asked`'s `Range` says, for a copy cut off to go on.
+    pub async fn serve_copy(&self, space: u64, id: [u8; 16], asked: &HeaderMap) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let kept: Result<Option<(Vec<u8>, bool)>, _> = sqlx::query_as(
             "SELECT id, complete FROM blobs WHERE id IN ($1, $3) AND space = $2
@@ -951,11 +1073,22 @@ impl Media {
             Ok(None) => return not_found(),
             Err(e) => return internal(e),
         };
+        let mut request = Request::new(Body::empty());
+        if let Some(range) = asked.get(header::RANGE) {
+            request.headers_mut().insert(header::RANGE, range.clone());
+        }
         let served = tower_http::services::ServeFile::new(self.path(&id))
-            .try_call(Request::new(Body::empty()))
+            .try_call(request)
             .await;
         match served {
-            Ok(response) if response.status() == StatusCode::OK => {
+            Ok(response)
+                if [
+                    StatusCode::OK,
+                    StatusCode::PARTIAL_CONTENT,
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                ]
+                .contains(&response.status()) =>
+            {
                 let mut response = response.map(Body::new);
                 let h = response.headers_mut();
                 h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -974,6 +1107,11 @@ impl Media {
     /// The largest sealed file this server takes.
     pub fn max_sealed(&self) -> u64 {
         self.max_sealed
+    }
+
+    /// The largest sealed file a copy takes: a chat's or a library's.
+    pub fn max_copied(&self) -> u64 {
+        self.max_sealed.max(self.max_library_sealed)
     }
 
     /// Notes, in the transaction that stores the message of a copy's space
@@ -1035,8 +1173,8 @@ impl Media {
             // No upload token: a copy's file is never uploaded to.
             let noted = sqlx::query(
                 "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
-                   read_hash, complete, removed, message, attached_at, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, false, true, $8, $9, $10)
+                   read_hash, complete, removed, message, attached_at, created_at, release, is_list)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, false, true, $8, $9, $10, $11, $12)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(&id)
@@ -1049,6 +1187,8 @@ impl Media {
             .bind(i(blob.message))
             .bind(i(blob.attached_at))
             .bind(i(blob.created_at))
+            .bind((!blob.release.is_empty()).then_some(&blob.release))
+            .bind(blob.list)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1060,10 +1200,13 @@ impl Media {
     }
 
     /// How many files `space`'s copy lacks, their bytes in all, and the
-    /// largest one's.
+    /// largest one's; a release whose files aren't all listed yet counts as
+    /// one more, of unknown size.
     pub async fn lacking(&self, space: u64) -> Result<(u64, u64, u64), sqlx::Error> {
         let (files, bytes, largest): (i64, i64, i64) = sqlx::query_as(concat!(
-            "SELECT count(*), coalesce(sum(size), 0)::bigint, coalesce(max(size), 0) FROM blobs
+            "SELECT count(*) + (SELECT count(*) FROM messages
+                 WHERE space = $1 AND id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL),
+               coalesce(sum(size), 0)::bigint, coalesce(max(size), 0) FROM blobs
              WHERE space = $1 AND ",
             lacked!()
         ))
@@ -1120,7 +1263,9 @@ impl Media {
     /// The spaces hosted here that still lack files their old hub had.
     pub async fn hosted_lacking(&self) -> Result<Vec<i64>, sqlx::Error> {
         sqlx::query_scalar(concat!(
-            "SELECT id FROM spaces WHERE landed AND id IN (SELECT space FROM blobs WHERE ",
+            "SELECT id FROM spaces WHERE landed AND id IN (SELECT space FROM messages
+                 WHERE id > 0 AND unlisted IS NOT NULL AND deleted_hash IS NULL
+               UNION SELECT space FROM blobs WHERE ",
             lacked!(),
             ")"
         ))
@@ -1152,7 +1297,8 @@ impl Media {
         Ok((used as u64).saturating_add(size) <= self.cap)
     }
 
-    /// Keeps the bytes of a file `space`'s copy lacks, as its hub sent them,
+    /// Keeps the bytes of a file `space`'s copy lacks, which `part` holds as
+    /// its hub sent them,
     /// counted against the media cap. Where `given_way`, the space of the
     /// same conversation that gave way to that hub
     /// ([`crate::moves::given_way_to`]), holds the file, it passes to
@@ -1161,20 +1307,18 @@ impl Media {
         &self,
         space: u64,
         blob: &pb::PeerBlob,
-        bytes: &[u8],
+        part: &Path,
         given_way: Option<u64>,
     ) -> Result<CopiedFile, ServerError> {
-        let part = self.copy_part(&blob.id, i(space));
-        let written = async {
-            let mut file = tokio::fs::File::create(&part).await?;
-            file.write_all(bytes).await?;
-            // On the disk before the database says that it is here: after a
-            // power cut it would be empty, and never asked for again.
-            file.sync_all().await
-        };
-        if let Err(e) = written.await {
-            discard(&part).await;
-            return Err(e.into());
+        // On the disk before the database says that it is here: after a
+        // power cut it would be empty, and never asked for again.
+        let file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+        file.sync_all().await?;
+        if file.metadata().await?.len() != blob.size {
+            discard(part).await;
+            return Err(ServerError::Corrupt(
+                "a copied file isn't the size listed".into(),
+            ));
         }
         let stored = async {
             let mut tx = self.pool.begin().await?;
@@ -1197,7 +1341,7 @@ impl Media {
             // Its founding entry is the one this copy was asked for.
             let passed = sqlx::query(
                 "UPDATE blobs b SET space = n.space, channel = n.channel, message = n.message,
-                   attached_at = n.attached_at
+                   attached_at = n.attached_at, release = n.release, is_list = n.is_list
                  FROM blobs n, spaces s, governance_log g
                  WHERE b.id = $1 AND b.space = $3 AND b.complete AND NOT b.removed AND NOT b.doomed
                    AND n.id = $2 AND n.size = b.size AND n.read_hash = b.read_hash
@@ -1229,24 +1373,35 @@ impl Media {
                 .bind(i(blob.size))
                 .execute(&mut *tx)
                 .await?;
-            self.settle(&part, &self.path(&place)).await?;
+            self.settle(part, &self.path(&place)).await?;
             tx.commit().await?;
             self.note_filled(used as u64 + blob.size);
             Ok::<_, ServerError>(CopiedFile::Stored)
         }
         .await;
-        if tokio::fs::try_exists(&part).await.unwrap_or(true) {
-            discard(&part).await;
+        // After a failure of this server's it is kept, and needn't be fetched
+        // again.
+        if stored.is_ok() && tokio::fs::try_exists(part).await.unwrap_or(true) {
+            discard(part).await;
         }
         stored
     }
 
-    /// Marks for deletion, in one transaction, the blobs whose message is
-    /// gone, the removed ones, those never attached within 24 hours and
-    /// those whose token lapsed with no completed upload, taking them off
+    /// Forgets the release sets left alone, then marks for deletion, in one
+    /// transaction, the blobs whose message is gone, the removed ones, those
+    /// of no set never attached within 24 hours, those of a set that is gone
+    /// and those whose token lapsed with no completed upload, taking them off
     /// the total (files a copy lacks, [`Media::note_missing`], are in none
-    /// of these while their message is here); then deletes each marked blob's files and row.
+    /// of these while their message is here); then deletes each marked blob's
+    /// files and row, and the part files of copies nobody went on with for 24
+    /// hours.
     pub async fn sweep(&self, now: u64) -> Result<u64, ServerError> {
+        // By itself: a set's row is never taken while the total's is held.
+        sqlx::query("DELETE FROM file_sets WHERE touched_at <= $1 OR opened_at <= $2")
+            .bind(i(now.saturating_sub(sets::IDLE_SECONDS)))
+            .bind(i(now.saturating_sub(sets::MOST_SECONDS)))
+            .execute(&self.pool)
+            .await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
             .execute(&mut *tx)
@@ -1257,7 +1412,9 @@ impl Media {
                  WHERE NOT doomed AND (
                      (attached_at IS NOT NULL AND message IS NULL)
                      OR (removed AND message IS NULL)
-                     OR (attached_at IS NULL AND created_at <= $1)
+                     OR (attached_at IS NULL AND file_set IS NULL AND created_at <= $1)
+                     OR (file_set IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM file_sets f WHERE f.id = blobs.file_set))
                      OR (NOT complete AND message IS NULL AND token_expires <= $2))
                  RETURNING size, removed)
              SELECT sum(size)::bigint FROM marked WHERE NOT removed",
@@ -1298,7 +1455,35 @@ impl Media {
                 deleted += 1;
             }
         }
+        self.sweep_copy_parts(now).await;
         Ok(deleted)
+    }
+
+    /// Deletes the part files of copied files that nothing was written to for
+    /// 24 hours ([`Media::copy_part`]). An upload's part goes with its row.
+    async fn sweep_copy_parts(&self, now: u64) {
+        let Ok(mut files) = tokio::fs::read_dir(&self.dir).await else {
+            return;
+        };
+        let before = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(now.saturating_sub(UNATTACHED_SECONDS));
+        while let Ok(Some(file)) = files.next_entry().await {
+            let name = file.file_name();
+            let copied = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".part"))
+                .and_then(|name| name.split_once('.'))
+                .is_some_and(|(id, space)| {
+                    blob_id(id).is_some() && u64::from_str_radix(space, 16).is_ok()
+                });
+            if !copied {
+                continue;
+            }
+            let written = file.metadata().await.and_then(|m| m.modified());
+            if written.is_ok_and(|written| written <= before) {
+                discard(&file.path()).await;
+            }
+        }
     }
 }
 
@@ -1359,6 +1544,13 @@ fn disk_error(e: std::io::Error) -> Response {
     )
 }
 
+fn token_refused() -> Response {
+    status(
+        StatusCode::UNAUTHORIZED,
+        "This upload's token is wrong, used or too old. Attach the file again.",
+    )
+}
+
 fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "serving a file failed");
     status(
@@ -1411,7 +1603,7 @@ pub async fn preflight() -> impl IntoResponse {
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization, range, content-type",
+                "authorization, range, content-type, content-range",
             ),
             (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],

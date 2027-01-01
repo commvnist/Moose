@@ -171,6 +171,12 @@ impl Requests {
                     message: READING.into(),
                 });
             }
+            if let Pending::OpenSet { handle } = pending {
+                return Some(Event::SetRefused {
+                    handle,
+                    why: READING.into(),
+                });
+            }
             return None;
         }
         let at = self.asks_at(now_ms, &pending, &request);

@@ -407,6 +407,8 @@ MOOSE_OPEN_SIGNUP|false|Whether anyone may make an account here without an invit
 MOOSE_BOTS|false|Whether admins may add bots and webhooks
 MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
 MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
+MOOSE_MAX_LIBRARY_FILE_MB|2000|The largest file in a library, in MB
+MOOSE_MAX_RELEASE_FILES|100|How many files one release may have, up to 1000
 MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
 MOOSE_PROCESSES|1|How many server processes share the load
 MOOSE_MEMORY_MB|1024|The most memory each part of the server may take, in MB
@@ -440,6 +442,7 @@ check_value() { # check_value <name> <value>
     case "$1" in
         MOOSE_BACKUP_TIME) is_time "$2" || fail "MOOSE_BACKUP_TIME is a time of day like 03:30. $SAFE" ;;
         MOOSE_BACKUP_WEEKS) is_whole "$2" 1 104 || fail "MOOSE_BACKUP_WEEKS is a number of weeks from 1 to 104. $SAFE" ;;
+        MOOSE_MAX_RELEASE_FILES) is_whole "$2" 1 1000 || fail "MOOSE_MAX_RELEASE_FILES must be from 1 to 1000. $SAFE" ;;
         MOOSE_UPDATE_DAYS) is_whole "$2" 1 30 || fail "MOOSE_UPDATE_DAYS is a number of days from 1 to 30. To install new versions yourself: sudo $MOOSE auto-update off. $SAFE" ;;
     esac
 }
