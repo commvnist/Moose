@@ -722,7 +722,7 @@ impl Groups {
                 let (Some(group), Some(readers)) = (group, host.current_readers(channel)) else {
                     continue;
                 };
-                if self.gets_no_keys(&host.view(), channel, &request.identity) {
+                if self.gets_no_keys(&host.view().around(), channel, &request.identity) {
                     continue;
                 }
                 host.device()

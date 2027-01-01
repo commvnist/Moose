@@ -4,8 +4,7 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Device;
 
-use super::Groups;
-use crate::divergence::taken_over::Unsettled;
+use super::{Around, Groups};
 use crate::{
     ChannelKeys, ClientError, Engine, Event, Id, Keep, Keys, Outgoing, Pending, Readers, Request,
     ServerClock, Signed, Slot,
@@ -19,10 +18,6 @@ pub(super) struct GroupsHost<'a>(&'a mut Engine);
 impl<'a> GroupsHost<'a> {
     pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
         self.0.hosts_queues_mut()
-    }
-
-    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        self.0.hosts_queues()
     }
 
     /// The channels whose group follows the log.
@@ -200,14 +195,6 @@ impl<'a> GroupsHost<'a> {
         self.0.request(pending, request);
     }
 
-    pub(super) fn news(&mut self) {
-        self.0.news();
-    }
-
-    pub(super) fn set_time(&mut self, state: &mut Groups, now_ms: u64) {
-        self.with_state(state, |engine| engine.set_time(now_ms));
-    }
-
     pub(super) fn sync_channel(&mut self, state: &mut Groups, channel: Id) {
         self.with_state(state, |engine| engine.sync_channel(channel));
     }
@@ -260,6 +247,10 @@ impl<'a> GroupsHost<'a> {
 pub(super) struct GroupsView<'a>(&'a Engine);
 
 impl<'a> GroupsView<'a> {
+    pub(super) fn around(&self) -> Around<'a> {
+        self.0.groups_around()
+    }
+
     pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
         self.0.hosts_queues()
     }
@@ -324,10 +315,6 @@ impl<'a> GroupsView<'a> {
         &self.0.groups.slots
     }
 
-    pub(super) fn unsettled(&self) -> &Unsettled {
-        self.0.unsettled()
-    }
-
     pub(super) fn is_reading(&self) -> bool {
         self.0.is_reading()
     }
@@ -366,13 +353,5 @@ impl<'a> GroupsView<'a> {
 
     pub(super) fn appears_offline(&self) -> Option<bool> {
         self.0.appears_offline()
-    }
-
-    pub(super) fn says_nothing(&self, channel: Id, text: &crate::Queued) -> bool {
-        self.0.says_nothing(channel, text)
-    }
-
-    pub(super) fn waits_for_owner(&self, channel: Id) -> bool {
-        self.0.waits_for_owner(channel)
     }
 }

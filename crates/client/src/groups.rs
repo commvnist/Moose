@@ -22,11 +22,11 @@ use moose_proto::v1 as pb;
 use crate::layout::Seen;
 use crate::out::Clock;
 use crate::session::Session;
-use crate::{ClientError, Engine, Keys, Outgoing, Readers, Signed};
+use crate::{ClientError, Engine, Keys, Readers};
 use apart::{Stays, TextKey, Unopened};
 use host::{GroupsHost, GroupsView};
 use missing_keys::{Answered, LateAnswers, MissingKeys};
-use opened::{Opening, Openings};
+use opened::Openings;
 use place::{Awaits, Place, Started};
 use slot::Slot;
 
@@ -582,53 +582,6 @@ impl Engine {
         groups.slots = std::mem::take(&mut self.groups.slots);
         self.groups = groups;
         result
-    }
-
-    pub(crate) fn judge_opening(
-        &self,
-        signed: &Signed,
-        entry: &pb::CommunityEntry,
-    ) -> opened::Judged {
-        self.groups
-            .judge_opening(&GroupsView::new(self), signed, entry)
-    }
-
-    pub(crate) fn openings_after(
-        &mut self,
-        entry: &pb::CommunityEntry,
-        effect: &moose_core::community::Effect,
-        judged: opened::Judged,
-    ) -> Vec<Id> {
-        self.with_groups(|groups, host| groups.openings_after(host, entry, effect, judged))
-    }
-
-    pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
-        self.groups.waits(&GroupsView::new(self), channel, next)
-    }
-
-    pub(crate) fn pass_waiting(&mut self, channel: Id) {
-        self.with_groups(|groups, host| groups.pass_waiting(host, channel));
-    }
-
-    pub fn texts_waiting(&self) -> Vec<(Id, u64)> {
-        self.groups.texts_waiting(&GroupsView::new(self))
-    }
-
-    pub fn opening(&self, channel: Id) -> Option<&Opening> {
-        self.groups.opening(channel)
-    }
-
-    pub(crate) fn gets_no_keys(&self, channel: Id, member: &PublicKey) -> bool {
-        self.groups
-            .gets_no_keys(&GroupsView::new(self), channel, member)
-    }
-
-    pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
-        let changed =
-            self.with_groups(|groups, host| groups.send_anyway(host, channel, mark, now_ms));
-        if changed {
-            self.pump();
-        }
     }
 
     pub(crate) fn ask_keyring(

@@ -62,6 +62,18 @@ impl Outbox {
         self.queues.entry(channel).or_default().push_front(item);
     }
 
+    /// Puts what waits in `channel` that `waits` says is held, one for each
+    /// item, behind the rest, each side in the order it had.
+    pub(crate) fn pass(&mut self, channel: Id, waits: &[bool]) {
+        let Some(queue) = self.queues.get_mut(&channel) else {
+            return;
+        };
+        let mut waits = waits.iter();
+        let (held, next): (Vec<_>, Vec<_>) =
+            (queue.drain(..)).partition(|_| *waits.next().expect("one for each"));
+        queue.extend(next.into_iter().chain(held));
+    }
+
     /// The oldest item waiting in `channel`.
     pub(crate) fn front(&self, channel: Id) -> Option<&Outgoing> {
         self.queues.get(&channel).and_then(VecDeque::front)

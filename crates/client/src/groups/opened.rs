@@ -17,11 +17,9 @@ use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed};
 
 #[cfg(test)]
-use crate::Engine;
-use crate::{Event, Keep, Outgoing};
+use crate::{Engine, Outgoing};
 
-use super::Groups;
-use super::host::{GroupsHost, GroupsView};
+use super::{Around, Groups};
 
 /// Whether entries are judged so at all. Off, nothing is judged or kept, and
 /// nothing waits: the server's own refusal is what there is.
@@ -257,14 +255,14 @@ pub(crate) struct Judged(Option<Box<Community>>);
 impl Groups {
     /// Judges `signed`, the next of the log, before it is applied; `entry`
     /// is what it holds.
-    pub(super) fn judge_opening(
+    pub(crate) fn judge_opening(
         &self,
-        view: &GroupsView<'_>,
+        around: &Around<'_>,
         signed: &Signed,
         entry: &pb::CommunityEntry,
     ) -> Judged {
         let judges = self.openings.judges(entry.sequence);
-        let community = view.community().filter(|_| judges);
+        let community = around.seen.replay.community.as_ref().filter(|_| judges);
         let before = community.filter(|c| match &self.openings.shadow {
             None => c.breaks_sight(signed),
             Some(shadow) => {
@@ -277,16 +275,16 @@ impl Groups {
 
     /// After an entry, with what [`Groups::judge_opening`] made of it.
     /// Answers the channels where nothing waits any longer.
-    pub(super) fn openings_after(
+    pub(crate) fn openings_after(
         &mut self,
-        host: &mut GroupsHost<'_>,
+        around: &Around<'_>,
         entry: &pb::CommunityEntry,
         effect: &Effect,
         Judged(before): Judged,
     ) -> Vec<Id> {
-        let me = host.identity();
+        let me = around.seen.me;
         let openings = &mut *self.openings;
-        let Some(c) = host.community() else {
+        let Some(c) = around.seen.replay.community.as_ref() else {
             return Vec::new();
         };
         if !openings.judges(entry.sequence) {
@@ -326,66 +324,9 @@ impl Groups {
         waited.into_iter().filter(|ch| !still(ch)).collect()
     }
 
-    /// Whether `next`, queued in `channel`, waits for the person, or for
-    /// somebody in charge ([`crate::Engine::waits_for_owner`]): words they
-    /// wrote. A deletion takes words away, an edit of a message deleted
-    /// since says none, and the rest carries none.
-    pub(super) fn waits_for_person(
-        &self,
-        view: &GroupsView<'_>,
-        channel: Id,
-        next: &Outgoing,
-    ) -> bool {
-        crate::history::text_waits_for_person(
-            next,
-            self.opening(channel).is_some(),
-            view.waits_for_owner(channel),
-            matches!(next, Outgoing::Text(text) if view.says_nothing(channel, text)),
-        )
-    }
-
-    /// Whether `next` waits for the person, or until it is known what a
-    /// failover left of the messages it may name. Asking for keys doesn't:
-    /// they tell that.
-    pub(super) fn waits(&self, view: &GroupsView<'_>, channel: Id, next: &Outgoing) -> bool {
-        let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
-        (names_others && view.unsettled().holds(channel))
-            || self.waits_for_person(view, channel, next)
-    }
-
-    /// Puts what doesn't wait before what does in `channel`'s queue, each in
-    /// its order.
-    pub(super) fn pass_waiting(&mut self, host: &mut GroupsHost<'_>, channel: Id) {
-        let Some(queued) = host.queues().get(&channel) else {
-            return;
-        };
-        let waits: Vec<bool> = queued
-            .iter()
-            .map(|o| self.waits(&host.view(), channel, o))
-            .collect();
-        if waits.is_sorted() {
-            return;
-        }
-        let ch = host.queues_mut().get_mut(&channel).expect("as above");
-        let mut waits = waits.into_iter();
-        let (held, next): (Vec<_>, Vec<_>) =
-            (ch.drain(..)).partition(|_| waits.next().expect("one for each"));
-        ch.extend(next.into_iter().chain(held));
-    }
-
-    /// The channels where a text waits as they are open against the rules,
-    /// with what each's [`Opening::mark`] is: for a program, which has nobody
-    /// to ask, to say so.
-    pub(super) fn texts_waiting(&self, view: &GroupsView<'_>) -> Vec<(Id, u64)> {
-        let open = self.openings.open.iter();
-        let waits = open.filter(|&(channel, _)| {
-            let outbox = view.queues().get(channel);
-            outbox.is_some_and(|o| {
-                o.iter()
-                    .any(|next| self.waits_for_person(view, *channel, next))
-            })
-        });
-        waits.map(|(channel, o)| (*channel, o.mark())).collect()
+    /// The channels that are open against the rules, with how.
+    pub(crate) fn openings(&self) -> impl Iterator<Item = (&Id, &Opening)> {
+        self.openings.open.iter()
     }
 
     /// How `channel` is open against the rules, where what is written there
@@ -403,34 +344,28 @@ impl Groups {
     /// Whether `member` gets no keys of what was said in `channel` before:
     /// they see it only as it was opened so, also where the person sends to
     /// them anyway.
-    pub(super) fn gets_no_keys(
+    pub(crate) fn gets_no_keys(
         &self,
-        view: &GroupsView<'_>,
+        around: &Around<'_>,
         channel: Id,
         member: &PublicKey,
     ) -> bool {
         let openings = &self.openings;
         let accepted = openings.accepted.contains_key(&channel);
         let shadow = openings.shadow.as_ref().filter(|_| accepted);
-        let all =
-            (shadow.zip(view.community())).map(|(shadow, c)| shadow.let_in(c, &BTreeMap::new()));
+        let all = (shadow.zip(around.seen.replay.community.as_ref()))
+            .map(|(shadow, c)| shadow.let_in(c, &BTreeMap::new()));
         let anyway = all.and_then(|mut open| open.remove(&channel));
         self.let_in(channel, member) || anyway.is_some_and(|o| o.people.contains(member))
     }
 
-    /// The person chose to send in `channel` though it is open to those
-    /// [`Opening::mark`] stood for; anyone else let in there is asked for
-    /// again.
-    pub(super) fn send_anyway(
-        &mut self,
-        host: &mut GroupsHost<'_>,
-        channel: Id,
-        mark: u64,
-        now_ms: u64,
-    ) -> bool {
-        host.set_time(self, now_ms);
-        host.news();
-        let Some(head) = host.community().map(|c| c.head_sequence) else {
+    /// Lets in whoever `channel` is open to, as the person chose to send
+    /// there, if they are still who [`Opening::mark`] stood for; anyone else
+    /// let in there is asked for again. Whether it did.
+    #[must_use]
+    pub(crate) fn accept_opening(&mut self, around: &Around<'_>, channel: Id, mark: u64) -> bool {
+        let community = around.seen.replay.community.as_ref();
+        let Some(head) = community.map(|c| c.head_sequence) else {
             return false;
         };
         let asked = self.openings.open.get(&channel);
@@ -442,9 +377,6 @@ impl Groups {
         accepted.at = head;
         accepted.let_in.people.extend(opening.let_in.people);
         accepted.let_in.roles.extend(opening.let_in.roles);
-        host.keep(Keep::State);
-        host.event(Event::CommunityChanged);
-        host.sync_channel(self, channel);
         true
     }
 }

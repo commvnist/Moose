@@ -1,10 +1,12 @@
 //! The engine's part in the channels' groups: what it lends them, the order of
 //! what they do together with other modules, and what the app asks of them.
 
+use moose_core::community::Effect;
 use moose_e2ee::encryption::Group;
 
 use crate::divergence::Divergence;
 use crate::groups::apart::Now;
+use crate::groups::opened::{Judged, Opening};
 use crate::groups::{Around, Groups, Online};
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
@@ -77,6 +79,87 @@ impl Engine {
 
     pub(crate) fn now_in(&self, channel: Id) -> Now {
         self.groups.now_in(&self.groups_around(), channel)
+    }
+
+    pub(crate) fn judge_opening(&self, signed: &Signed, entry: &pb::CommunityEntry) -> Judged {
+        self.groups
+            .judge_opening(&self.groups_around(), signed, entry)
+    }
+
+    pub(crate) fn openings_after(
+        &mut self,
+        entry: &pb::CommunityEntry,
+        effect: &Effect,
+        judged: Judged,
+    ) -> Vec<Id> {
+        let (groups, around, _) = self.groups_parts();
+        groups.openings_after(&around, entry, effect, judged)
+    }
+
+    /// Whether `next`, queued in `channel`, waits for the person, or for
+    /// somebody in charge ([`crate::Engine::waits_for_owner`]): words they
+    /// wrote. A deletion takes words away, an edit of a message deleted
+    /// since says none, and the rest carries none.
+    pub(crate) fn waits_for_person(&self, channel: Id, next: &Outgoing) -> bool {
+        crate::history::text_waits_for_person(
+            next,
+            self.groups.opening(channel).is_some(),
+            self.waits_for_owner(channel),
+            matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text)),
+        )
+    }
+
+    /// Whether `next` waits for the person, or until it is known what a
+    /// failover left of the messages it may name. Asking for keys doesn't:
+    /// they tell that.
+    pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
+        let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
+        (names_others && self.unsettled().holds(channel)) || self.waits_for_person(channel, next)
+    }
+
+    /// Puts what doesn't wait before what does in `channel`'s queue, each in
+    /// its order.
+    pub(crate) fn pass_waiting(&mut self, channel: Id) {
+        let queued = self.outbox.in_channel(channel);
+        let waits: Vec<bool> = queued.map(|o| self.waits(channel, o)).collect();
+        if waits.is_sorted() {
+            return;
+        }
+        self.outbox.pass(channel, &waits);
+    }
+
+    /// The channels where a text waits as they are open against the rules,
+    /// with what each's [`Opening::mark`] is: for a program, which has nobody
+    /// to ask, to say so.
+    pub fn texts_waiting(&self) -> Vec<(Id, u64)> {
+        let open = self.groups.openings();
+        let waits = open.filter(|&(&channel, _)| {
+            let mut queued = self.outbox.in_channel(channel);
+            queued.any(|next| self.waits_for_person(channel, next))
+        });
+        waits.map(|(channel, o)| (*channel, o.mark())).collect()
+    }
+
+    pub fn opening(&self, channel: Id) -> Option<&Opening> {
+        self.groups.opening(channel)
+    }
+
+    pub(crate) fn gets_no_keys(&self, channel: Id, member: &PublicKey) -> bool {
+        self.groups
+            .gets_no_keys(&self.groups_around(), channel, member)
+    }
+
+    pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
+        self.set_time(now_ms);
+        self.news();
+        let (groups, around, _) = self.groups_parts();
+        if !groups.accept_opening(&around, channel, mark) {
+            return;
+        }
+        self.keep(Keep::State);
+        self.out.tell(Event::CommunityChanged);
+        self.sync_channel(channel);
+        self.pump();
     }
 
     pub(crate) fn stands_in_another(&mut self, slot: Id, channel: Id) {
