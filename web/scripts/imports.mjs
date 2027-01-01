@@ -553,6 +553,7 @@ const PINS = {
     "phonePush.ts -> shared/disk.ts": 1,
     "shared/moveTries.ts -> shared/disk.ts": 1,
     "shared/store/connection.ts -> shared/disk.ts": 1,
+    "shared/store/history.ts -> shared/disk.ts": 1,
     "shared/store.ts -> shared/disk.ts": 1,
     "shared/store.ts -> shared/ways.ts": 1,
     "shared/ways.ts -> shared/disk.ts": 1,

@@ -59,7 +59,7 @@ const KEPT = {
   "web/src/shared/store/connection.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`],
   "web/src/shared/store/lock.ts": [`RECOVERY_COPY = "recovery-copy"`],
   "web/src/shared/store/searchIndex.ts": [`"moose-search-index"`],
-  "web/src/shared/store.ts": [`DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`],
+  "web/src/shared/store/history.ts": [`DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`],
   "web/src/shared/storageNames.ts": [
     `HAD_ACCOUNT = "moose.hadAccount"`,
     `APPEARANCE = "moose.appearance"`,
