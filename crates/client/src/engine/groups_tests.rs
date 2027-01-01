@@ -73,7 +73,7 @@ fn pass(r: &mut Read, ms: u64) {
 
 /// The server's answer that the group of `slot` stands where it does here.
 fn in_step(r: &mut Read, slot: Id) {
-    let group = r.e.slots()[&slot].group.as_ref().unwrap();
+    let group = r.e.slots()[&slot].group().as_ref().unwrap();
     let page = pb::Commits {
         epoch: group.epoch(),
         start: group.start(),
@@ -156,7 +156,7 @@ fn grouped(r: &mut Read, slot: Id, channels: &[Id], them: &[Engine; 3]) -> Group
             theirs.carry(channel, 0, 0, vec![]);
         }
     }
-    r.e.slots_mut().entry(slot).or_default().group = Some(group);
+    *r.e.slots_mut().entry(slot).or_default().group_mut() = Some(group);
     for &channel in channels {
         r.e.channels_mut()
             .entry(channel)
@@ -197,7 +197,7 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
     r.admit(&SigningKey::generate());
     let head = r.e.current_readers(slot).unwrap().head.sequence;
     let me = r.e.device().device_key();
-    r.e.slots_mut().get_mut(&slot).unwrap().ranked = Some((head, vec![me]));
+    *r.e.slots_mut().get_mut(&slot).unwrap().ranked_mut() = Some((head, vec![me]));
     said(&mut r);
     r.e.sync_slot(slot);
     assert_eq!(said(&mut r), ["GetCommits 1 from 1"]);
@@ -247,7 +247,7 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
         ]
     );
     assert_eq!(
-        r.e.slots()[&slot].group.as_ref().unwrap().epoch(),
+        r.e.slots()[&slot].group().as_ref().unwrap().epoch(),
         epoch + 1
     );
 }
@@ -286,7 +286,7 @@ fn a_text_of_the_epoch_before_is_read_after_the_group_moved_on() {
     );
     assert_eq!(said(&mut r), <[String; 0]>::default());
     assert_eq!(
-        r.e.slots()[&slot].group.as_ref().unwrap().epoch(),
+        r.e.slots()[&slot].group().as_ref().unwrap().epoch(),
         epoch + 1
     );
     r.e.arrived(text, false);
@@ -304,7 +304,7 @@ fn a_replica_waits_and_a_commit_not_looked_through_is_looked_at() {
     assert_eq!(said(&mut r), <[String; 0]>::default());
     r.e.set_reading(None);
     let hash = [1; 32];
-    r.e.slots_mut().get_mut(&slot).unwrap().out_at = Some(OutAt { epoch: 3, hash });
+    *r.e.slots_mut().get_mut(&slot).unwrap().out_at_mut() = Some(OutAt { epoch: 3, hash });
     r.e.outside(slot);
     assert_eq!(said(&mut r), ["GetCommits 1 from 3"]);
 }
@@ -325,7 +325,7 @@ fn one_of_several_out_waits_its_turn_and_then_looks_before_it_starts() {
     said(&mut r);
     r.e.outside(slot);
     assert_eq!(said(&mut r), <[String; 0]>::default());
-    assert!(r.e.slots()[&slot].turn_at.is_some());
+    assert!(r.e.slots()[&slot].turn_at().is_some());
     pass(&mut r, 70_000);
     r.e.outside(slot);
     assert_eq!(
@@ -385,7 +385,7 @@ fn one_out_of_a_large_group_asks_the_others_before_it_would_start_one() {
     let readers = r.e.current_readers(slot).unwrap();
     let (theirs, _) = asked_by_a_reader(&mut r, &them);
     r.e.taken_out(slot, &theirs, &readers);
-    r.e.slots_mut().get_mut(&slot).unwrap().group = None;
+    *r.e.slots_mut().get_mut(&slot).unwrap().group_mut() = None;
     said(&mut r);
     pass(&mut r, 600_000);
     r.e.outside(slot);
@@ -404,11 +404,11 @@ fn a_group_of_a_small_channel_is_started_and_replaced_in_turn() {
     let slot = r.channel;
     // Held back by the server for now.
     let later = r.e.now_ms() + 5_000;
-    r.e.slots_mut().entry(slot).or_default().not_before = Some((later, 0));
+    *r.e.slots_mut().entry(slot).or_default().not_before_mut() = Some((later, 0));
     said(&mut r);
     r.e.start_again(slot, 3).unwrap();
     assert_eq!(said(&mut r), <[String; 0]>::default());
-    assert_eq!(r.e.slots()[&slot].turn_at, Some(later));
+    assert_eq!(r.e.slots()[&slot].turn_at(), Some(later));
     pass(&mut r, 5_000);
     r.e.start_again(slot, 3).unwrap();
     assert_eq!(
@@ -422,7 +422,7 @@ fn a_group_of_a_small_channel_is_started_and_replaced_in_turn() {
     said(&mut r);
     r.e.replace_in_turn(slot, 1).unwrap();
     assert_eq!(said(&mut r), <[String; 0]>::default());
-    let turn = r.e.slots()[&slot].turn_at.unwrap();
+    let turn = r.e.slots()[&slot].turn_at().unwrap();
     let wait = turn - r.e.now_ms();
     pass(&mut r, wait);
     r.e.replace_in_turn(slot, 1).unwrap();
@@ -433,7 +433,7 @@ fn a_group_of_a_small_channel_is_started_and_replaced_in_turn() {
     // At once again: as many starts as this device may make are used up.
     r.e.replace_in_turn(slot, 2).unwrap();
     assert_eq!(said(&mut r), <[String; 0]>::default());
-    let turn = r.e.slots()[&slot].turn_at.unwrap();
+    let turn = r.e.slots()[&slot].turn_at().unwrap();
     let wait = turn - r.e.now_ms();
     pass(&mut r, wait);
     r.e.replace_in_turn(slot, 2).unwrap();
@@ -455,7 +455,7 @@ fn a_device_another_member_lists_replaces_no_group() {
     r.e.replace_in_turn(slot, 1).unwrap();
     assert_eq!(said(&mut r), <[String; 0]>::default());
     // Out of it, it says who else lists the device once that has taken long.
-    r.e.slots_mut().get_mut(&slot).unwrap().group = None;
+    *r.e.slots_mut().get_mut(&slot).unwrap().group_mut() = None;
     pass(&mut r, 11_000);
     r.e.outside(slot);
     let by = other.public();
@@ -472,7 +472,7 @@ fn the_start_of_a_large_group_is_claimed_first() {
         if replacing {
             let _ = asked_by_a_reader(&mut r, &them);
         } else {
-            r.e.slots_mut().entry(slot).or_default().busy = true;
+            *r.e.slots_mut().entry(slot).or_default().busy_mut() = true;
         }
         said(&mut r);
         let looks = match replacing {
@@ -542,7 +542,7 @@ fn late_keyring_answers_due_at_once_are_queued_and_synced_one_by_one() {
                     .device()
                     .seal_in(theirs, channel, ask, None, r.e.now())
                     .unwrap();
-                let group = r.e.slots()[&slots[n]].group.as_ref().unwrap();
+                let group = r.e.slots()[&slots[n]].group().as_ref().unwrap();
                 let opened = group.open(&envelope).unwrap();
                 let ch = r.e.groups.keys_mut(channel);
                 ch.groups_mut().late_answers_keep(message, &opened, 9);
@@ -640,7 +640,7 @@ fn keys_to_ask_for_and_to_tell_in_two_channels_go_channel_by_channel() {
         let head = r.e.current_readers(channel).unwrap().head;
         let elsewhere = them[0].device().create_group(channel, 0, head).unwrap();
         let text = sealed(&r, &them[0], &elsewhere, channel, 900 + channel);
-        let group = r.e.slots()[&channel].group.as_ref().unwrap();
+        let group = r.e.slots()[&channel].group().as_ref().unwrap();
         let unopened = crate::groups::apart::Unopened::of(group, &text).unwrap();
         let (epoch, key) = group.key_now(channel).unwrap();
         let now = r.e.now_in(channel);

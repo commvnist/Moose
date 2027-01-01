@@ -77,7 +77,7 @@ fn group(r: &mut Read, channel: Id) {
         hash: r.log().head_hash,
     };
     let group = r.e.device().create_group(channel, 0, head).unwrap();
-    r.e.slots_mut().entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
 }
 
 fn queued(r: &Read, channel: Id) -> bool {
@@ -217,7 +217,7 @@ fn a_heard_key_takes_its_turn_in_the_groups_that_could_not_take_it() {
     assert!(queued(&r, x));
     // The group is still being brought in step: it is to be looked at again,
     // and nothing is asked twice.
-    assert!(r.e.slots_mut()[&x].again);
+    assert!(r.e.slots_mut()[&x].again());
     assert_eq!(taken(&mut r), asked(&[]));
     assert_eq!(r.e.telling_wakeup(), None);
 }

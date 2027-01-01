@@ -164,7 +164,7 @@ fn a_lost_key_is_asked_for_once_it_is_time() {
     let adds = r.e.device().reconcile(&mut group, &readers, &of, true);
     assert!(adds.unwrap().is_some());
     group.merge_own_commit(r.e.device()).unwrap();
-    r.e.slots_mut().entry(r.channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(r.channel).or_default().group_mut() = Some(group);
     r.e.set_names_keys(NamesKeys::default());
     let _ = taken(&mut r);
 

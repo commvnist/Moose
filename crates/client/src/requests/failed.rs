@@ -181,7 +181,7 @@ pub(crate) mod tests {
                 assert!(r.send_queued(head).is_some());
                 r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
                 assert_eq!(waits(&r), 1);
-                let at = r.e.slots()[&channel].turn_at;
+                let at = r.e.slots()[&channel].turn_at();
                 assert_eq!(at, Some(r.e.now_ms() + MOVING_RETRY_MS));
             }
             assert!(r.send_queued(head).is_some());
@@ -470,8 +470,10 @@ pub(crate) mod tests {
         let head = Head::of(r.log());
         let group = r.e.device().create_group(slot, 0, head).unwrap();
         let s = r.e.slots_mut().entry(slot).or_default();
-        (s.group, s.busy, s.again) = (Some(group), true, false);
-        s.sent_commit = Some(vec![7]);
+        *s.group_mut() = Some(group);
+        *s.busy_mut() = true;
+        *s.again_mut() = false;
+        *s.sent_commit_mut() = Some(vec![7]);
         r.e.clear_queued_requests();
         r.e.clear_inflight_requests();
         let commit = Request::SubmitCommit(pb::SubmitCommit::default());
@@ -482,7 +484,7 @@ pub(crate) mod tests {
             |p| matches!(p, Pending::Commit { .. }),
             failure(ErrorCode::Internal),
         );
-        assert_eq!(r.e.slots()[&slot].sent_commit, Some(vec![7]));
+        assert_eq!(r.e.slots()[&slot].sent_commit(), Some(vec![7]));
         let mut asked = r.requests().into_iter();
         assert!(asked.any(|(_, q)| matches!(q, Request::GetCommits(_))));
     }

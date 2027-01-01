@@ -309,7 +309,7 @@ mod tests {
         let slot = r.channel;
         let head = moose_core::encryption::Head::of(r.log());
         let group = r.e.device().create_group(slot, 0, head).unwrap();
-        r.e.slots_mut().entry(slot).or_default().group = Some(group);
+        *r.e.slots_mut().entry(slot).or_default().group_mut() = Some(group);
         r.requests();
         assert!(goes_after(&mut r, |r| r.e.change_taken(slot)));
         assert!(!goes_after(&mut r, |r| r.e.change_taken(slot)));

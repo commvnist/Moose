@@ -4976,13 +4976,19 @@ mod tests {
     }
 
     fn has_a_group(r: &mut Read, channel: Id) {
-        if r.e.slots_mut().entry(channel).or_default().group.is_none() {
+        if r.e
+            .slots_mut()
+            .entry(channel)
+            .or_default()
+            .group()
+            .is_none()
+        {
             let head = moose_e2ee::encryption::Head {
                 sequence: 1,
                 hash: [0; 32],
             };
             let group = r.e.device().create_group(channel, 0, head).unwrap();
-            r.e.slots_mut().entry(channel).or_default().group = Some(group);
+            *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
         }
     }
 
@@ -5033,7 +5039,7 @@ mod tests {
                 r.e.slots_mut()
                     .get_mut(&r.channel)
                     .unwrap()
-                    .group
+                    .group_mut()
                     .take()
                     .unwrap();
             // Who wrote before a failover held no entry from it on.
@@ -5045,7 +5051,7 @@ mod tests {
                 r.e.device()
                     .seal_once(&group, r.channel, content, gossip, at, send_id);
             let epoch = group.epoch();
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
             self.holds(r, id, at);
             let row = self.rows.get_mut(&id).unwrap();
             row.envelope = sealed.unwrap();
@@ -5414,7 +5420,7 @@ mod tests {
         let mut r = with_copies();
         r.e.set_own_profile(vec![5; 300]);
         let says = |r: &mut Read, id: u64| {
-            r.e.slots_mut().entry(r.channel).or_default().busy = true;
+            *r.e.slots_mut().entry(r.channel).or_default().busy_mut() = true;
             let text = Queued::text("hello");
             r.e.outbox_mut()
                 .queue_mut(r.channel)
@@ -5425,7 +5431,12 @@ mod tests {
             opened.profile.len()
         };
         assert_ne!(says(&mut r, 1), 0);
-        let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.take();
+        let group =
+            r.e.slots_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .group_mut()
+                .take();
         group.unwrap().delete(r.e.device()).unwrap();
         fails_over(&mut r, HOME);
         let (mut hub, now) = (Hub::default(), r.e.now());
@@ -5920,7 +5931,12 @@ mod tests {
             r.send_queued(head).unwrap();
             r.accept(id, now + 5 * id);
         }
-        let group = r.e.slots_mut().get_mut(&channel).unwrap().group.take();
+        let group =
+            r.e.slots_mut()
+                .get_mut(&channel)
+                .unwrap()
+                .group_mut()
+                .take();
         group.unwrap().delete(r.e.device()).unwrap();
         fails_over(&mut r, HOME);
         restarts(&mut r);
@@ -8859,7 +8875,12 @@ mod tests {
         hub.takes(&mut r, 80, text("root"), now - HOUR);
         let hash = {
             let row = hub.rows[&80].clone();
-            let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
+            let group =
+                r.e.slots_mut()
+                    .get_mut(&r.channel)
+                    .unwrap()
+                    .group_mut()
+                    .as_mut();
             let opened = group.unwrap().open_history(&row.envelope, row.epoch);
             opened.unwrap().id
         };
@@ -9592,7 +9613,12 @@ mod tests {
             hub.takes(&mut r, 80, text("root"), now - HOUR);
             let hash = {
                 let row = hub.rows[&80].clone();
-                let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
+                let group =
+                    r.e.slots_mut()
+                        .get_mut(&r.channel)
+                        .unwrap()
+                        .group_mut()
+                        .as_mut();
                 let opened = group.unwrap().open_history(&row.envelope, row.epoch);
                 opened.unwrap().id
             };
@@ -9622,7 +9648,12 @@ mod tests {
                 hub.takes(&mut r, 80, text("root"), now - HOUR);
                 let hash = {
                     let row = hub.rows[&80].clone();
-                    let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
+                    let group =
+                        r.e.slots_mut()
+                            .get_mut(&r.channel)
+                            .unwrap()
+                            .group_mut()
+                            .as_mut();
                     let opened = group.unwrap().open_history(&row.envelope, row.epoch);
                     opened.unwrap().id
                 };
@@ -10312,7 +10343,7 @@ mod tests {
                 hash: r.log().head_hash,
             };
             let group = r.e.device().create_group(slot, 0, head).unwrap();
-            r.e.slots_mut().entry(slot).or_default().group = Some(group);
+            *r.e.slots_mut().entry(slot).or_default().group_mut() = Some(group);
             match how {
                 0 => {}
                 1 => fails_over(&mut r, B),
@@ -10323,13 +10354,13 @@ mod tests {
             if differs {
                 r.e.found_to_differ();
             }
-            let group = r.e.slots()[&slot].group.as_ref().unwrap();
+            let group = r.e.slots()[&slot].group().as_ref().unwrap();
             let (epoch, id) = (group.epoch(), group.group_id());
             let mut commit = vec![0, 1, 0, 2, 16];
             commit.extend(id);
             commit.extend(epoch.to_be_bytes());
             commit.extend([3, 0, 0, 0]);
-            r.e.slots_mut().get_mut(&slot).unwrap().busy = false;
+            *r.e.slots_mut().get_mut(&slot).unwrap().busy_mut() = false;
             r.e.get_commits(slot, epoch, 0, false);
             r.e.pump();
             let page = pb::Commits {
@@ -10348,7 +10379,7 @@ mod tests {
                 |p| matches!(p, Pending::Commits { .. }),
                 Reply::Commits(page),
             );
-            let noted = r.e.slots()[&slot].outside.breaks().len();
+            let noted = r.e.slots()[&slot].outside().breaks().len();
             assert_eq!(noted, usize::from(how != 1 && !differs), "{how}");
         }
     }
@@ -10968,7 +10999,7 @@ mod tests {
             let head = moose_e2ee::encryption::Head::of(r.log());
             for channel in channels {
                 let group = r.e.device().create_group(channel, 0, head).unwrap();
-                r.e.slots_mut().entry(channel).or_default().group = Some(group);
+                *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
             }
             let at = (r.e.hub_name().to_owned(), r.e.hub_space());
             let second = Engine::restore(&r.e.snapshot(), &at.0).unwrap();
@@ -11117,7 +11148,7 @@ mod tests {
                 .slots_mut()
                 .get_mut(&channel)
                 .unwrap()
-                .group
+                .group_mut()
                 .as_mut();
             let opened = group.unwrap().open_history(&row.envelope, row.epoch);
             let hash = opened.unwrap().id;

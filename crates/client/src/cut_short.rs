@@ -22,7 +22,9 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
             .create_group(slot, 0, Head::of(r.log()))
             .unwrap();
     let s = r.e.slots_mut().entry(slot).or_default();
-    (s.group, s.busy, s.again) = (Some(group), true, false);
+    *s.group_mut() = Some(group);
+    *s.busy_mut() = true;
+    *s.again_mut() = false;
     r.e.channels_mut().entry(slot).or_default().set_ready(true);
     r.e.send_text(slot, "one", now);
     r.e.send_text(slot, "two", now);
@@ -33,14 +35,14 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
         sent.filter(|(_, q)| matches!(q, Request::SendMessage(_)))
             .count()
     };
-    r.e.slots_mut().get_mut(&slot).unwrap().again = false;
+    *r.e.slots_mut().get_mut(&slot).unwrap().again_mut() = false;
     r.e.send_next(slot).unwrap();
     r.e.load_messages(slot, vec![1]);
     r.e.pump();
     assert_eq!(sends(&mut r), 1);
     let history = |p: &Pending| matches!(p, Pending::History { .. });
     r.answer(history, failure(ErrorCode::NotPermitted));
-    assert!(r.e.slots()[&slot].busy, "the text is still out");
+    assert!(r.e.slots()[&slot].busy(), "the text is still out");
     // Nor by any other way to the next step.
     r.e.send_next(slot).unwrap();
     r.e.pump();
@@ -59,7 +61,9 @@ fn a_text_the_server_refuses_while_the_conversation_moves_isnt_given_back() {
                 .create_group(slot, 0, Head::of(r.log()))
                 .unwrap();
         let s = r.e.slots_mut().entry(slot).or_default();
-        (s.group, s.busy, s.again) = (Some(group), false, false);
+        *s.group_mut() = Some(group);
+        *s.busy_mut() = false;
+        *s.again_mut() = false;
         r.e.channels_mut().entry(slot).or_default().set_ready(true);
         r.e.clear_queued_requests();
         r.e.clear_inflight_requests();
@@ -824,7 +828,7 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
         let kept: Vec<_> = (0..keys)
             .map(|_| HeldKey::confirmed(at + 1, [5; 32]))
             .collect();
-        r.e.slots_mut().entry(channel).or_default().group = None;
+        *r.e.slots_mut().entry(channel).or_default().group_mut() = None;
         let ch = r.e.groups.keys_mut(channel);
         *ch.kept_keys_mut() = kept.clone();
         ch.set_left_out(keys > 0);
@@ -832,11 +836,11 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
             0 => r.e.start_group(channel).unwrap(),
             _ => r.e.restart_group(channel, at).unwrap(),
         }
-        let given = r.e.slots()[&channel].group.as_ref().unwrap();
+        let given = r.e.slots()[&channel].group().as_ref().unwrap();
         let held = |k: &HeldKey| given.holds_key(channel, k.epoch, &k.key);
         assert!(kept.iter().all(held), "at {at}");
         assert!(
-            r.e.slots()[&channel].unordered && r.e.groups.channel(channel).kept_keys().is_empty()
+            r.e.slots()[&channel].unordered() && r.e.groups.channel(channel).kept_keys().is_empty()
         );
         r.e.drop_unordered(channel).unwrap();
         let ch = r.e.groups.channel(channel);
@@ -853,11 +857,11 @@ fn a_state_with_a_damaged_group_loads_and_comes_into_the_group_again() {
     let head = Head::of(r.log());
     let mut group = r.e.device().create_group(channel, 0, head).unwrap();
     group.carry(channel, 0, 0, vec![]);
-    r.e.slots_mut().entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     r.e.send_text(channel, "still here", now);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     let load = |state: &pb::ClientState| Engine::restore(&state.encode_to_vec(), "chat.example");
-    assert!(load(&whole).unwrap().slots()[&channel].group.is_some());
+    assert!(load(&whole).unwrap().slots()[&channel].group().is_some());
 
     let mut emptied = whole.clone();
     emptied.store.clear();
@@ -872,7 +876,7 @@ fn a_state_with_a_damaged_group_loads_and_comes_into_the_group_again() {
     }
     for (state, keys) in [(emptied, 1), (cut, 1), (keyless, 0)] {
         let e = load(&state).unwrap();
-        assert!(e.slots().get(&channel).is_none_or(|s| s.group.is_none()));
+        assert!(e.slots().get(&channel).is_none_or(|s| s.group().is_none()));
         let ch = e.groups.channel(channel);
         assert_eq!((ch.kept_keys().len(), ch.left_out()), (keys, true));
         assert_eq!(e.queued().len(), 1);
@@ -889,7 +893,7 @@ fn a_state_with_any_one_value_of_a_group_damaged_loads() {
     let channel = r.channel;
     let head = Head::of(r.log());
     let group = r.e.device().create_group(channel, 0, head).unwrap();
-    r.e.slots_mut().entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     assert!(whole.store.len() > 5);
     for at in 0..whole.store.len() {
@@ -910,12 +914,12 @@ fn a_group_whose_own_place_is_damaged_is_lost_alone() {
     let channel = r.channel;
     let head = Head::of(r.log());
     let group = r.e.device().create_group(channel, 0, head).unwrap();
-    r.e.slots_mut().entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let whole = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     let held = |state: &pb::ClientState| {
         let e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         assert_eq!(e.log().len(), r.e.log().len());
-        e.slots().get(&channel).is_some_and(|s| s.group.is_some())
+        e.slots().get(&channel).is_some_and(|s| s.group().is_some())
     };
     assert!(held(&whole));
     let own = |e: &&mut pb::StoreEntry| e.key.starts_with(b"OwnLeafNodeIndex");

@@ -105,11 +105,6 @@ impl Engine {
         self.groups.found_unclaimable(device, none, now);
     }
 
-    /// [`Groups::lacks`].
-    pub(crate) fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
-        self.groups.lacks(&self.groups_around(), slot)
-    }
-
     /// [`Groups::ask_segments`].
     pub(crate) fn ask_segments(&mut self, slot: Id) -> Option<(Option<Id>, Request)> {
         let (groups, around, _) = self.groups_parts();

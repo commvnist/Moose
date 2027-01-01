@@ -1404,7 +1404,7 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
     for &channel in channels {
         group.carry(channel, 2, 2, Vec::new());
     }
-    r.e.slots_mut().entry(slot).or_default().group = Some(group);
+    *r.e.slots_mut().entry(slot).or_default().group_mut() = Some(group);
     assert_eq!(r.e.replay_from(), late);
 
     r.e.restore_stays(&[pb::ChannelStay {
@@ -1425,7 +1425,7 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
     let restored = Engine::restore(&bytes, "chat.example").unwrap();
     assert_eq!(restored.group_names().pending(), None);
     assert_eq!(restored.assignment().names_at(late), late_names);
-    assert!(restored.slots()[&slot].group.is_some());
+    assert!(restored.slots()[&slot].group().is_some());
 
     // An earlier snapshot saved readers and group names at the newer head.
     state.replay_from = late;
@@ -1525,7 +1525,7 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
         assert_eq!(restored.log_head(), late);
         assert_eq!(restored.assignment().names_at(late), late_names);
         assert!(restored.readers_at(r.channel, early).is_some());
-        assert!(restored.slots()[&slot].group.is_some());
+        assert!(restored.slots()[&slot].group().is_some());
     }
 }
 
@@ -2774,14 +2774,14 @@ fn a_message_queued_while_reading_a_replica_leaves_the_channel_free() {
     };
     let group = e.device().create_group(7, 0, head).unwrap();
     let slot = e.slots_mut().entry(7).or_default();
-    slot.group = Some(group);
-    slot.busy = true;
+    *slot.group_mut() = Some(group);
+    *slot.busy_mut() = true;
     e.outbox
         .queue_mut(7)
         .push_back(Outgoing::Control(pb::Content::default()));
     e.set_reading(Some(("hub.example".into(), 5)));
     e.send_next(7).unwrap();
-    assert!(!e.slots()[&7].busy);
+    assert!(!e.slots()[&7].busy());
 }
 
 #[test]
@@ -3391,7 +3391,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
         unchecked: false,
     };
     group.carry(channel, 5, 50, vec![offered]);
-    e.slots_mut().entry(channel).or_default().group = Some(group);
+    *e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let text = |id: u64, epoch: u64| {
         let envelope = pb::Envelope {
             group_id: channel.to_be_bytes().to_vec(),
@@ -3414,16 +3414,16 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
     e.arrived(text(1, 6), true);
     assert_eq!(early(&e), 1);
     // Those fetched last were on their way when it came.
-    e.slots_mut().get_mut(&channel).unwrap().again = true;
+    *e.slots_mut().get_mut(&channel).unwrap().again_mut() = true;
     e.arrived(text(2, 6), false);
     assert_eq!(early(&e), 2);
-    e.slots_mut().get_mut(&channel).unwrap().again = false;
+    *e.slots_mut().get_mut(&channel).unwrap().again_mut() = false;
     // The group is this device's own, which no server has ordered: the
     // text was sealed in the one before it.
-    e.slots_mut().get_mut(&channel).unwrap().unordered = true;
+    *e.slots_mut().get_mut(&channel).unwrap().unordered_mut() = true;
     e.arrived(text(3, 5), true);
     assert_eq!(early(&e), 3);
-    e.slots_mut().get_mut(&channel).unwrap().unordered = false;
+    *e.slots_mut().get_mut(&channel).unwrap().unordered_mut() = false;
     // The key a member offered for it is a wrong one.
     e.arrived(text(4, 3), true);
     assert!(e.groups.channel(channel).groups().missing_remembers(4));
@@ -3499,7 +3499,7 @@ fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those(
         hash: [0; 32],
     };
     let group = r.e.device().create_shared_group(channel, 1, head).unwrap();
-    r.e.slots_mut().entry(channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(channel).or_default().group_mut() = Some(group);
     let e = &mut r.e;
     let ch = e.channels_mut().entry(channel).or_default();
     ch.set_heard(Some(9_000), 8_000);

@@ -53,7 +53,7 @@ fn came(r: &mut Read, messages: Vec<pb::StoredMessage>) {
 fn a_report_is_filed_step_by_step_with_these_requests() {
     let mut r = Read::owned();
     let (ch, now) = (r.channel, r.e.now_ms());
-    r.e.slots_mut().entry(ch).or_default().busy = true;
+    *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
     r.e.outbox_mut()
         .queue_mut(ch)
         .push_back(Outgoing::Text(Queued::text("buy now")));
@@ -91,7 +91,7 @@ fn a_report_is_filed_step_by_step_with_these_requests() {
     for previous in [false, true] {
         if previous {
             let slot = r.e.slots_mut().get_mut(&ch).unwrap();
-            slot.previous = slot.group.take();
+            *slot.previous_mut() = slot.group_mut().take();
         }
         r.e.report(ch, 7, pb::ReportReason::Spam, "why", now);
         assert_eq!(went(&mut r), (vec![history_of(ch, 7)], vec![]));
@@ -502,7 +502,7 @@ fn a_full_page_of_posts_has_the_next_asked_for_once_none_waits() {
         r.write(&by, Change::CreateWebhook(hook), None);
         let webhook = r.log().head_sequence;
         let (ch, posts) = (r.channel, Request::GetWebhookPosts(pb::GetWebhookPosts {}));
-        r.e.slots_mut().entry(ch).or_default().busy = true;
+        *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
         went(&mut r);
         r.e.ask_posts();
         assert_eq!(went(&mut r).0, std::slice::from_ref(&posts));
@@ -851,7 +851,7 @@ fn a_channel_that_gets_ready_asks_newest_pins_deletions_and_late_in_this_order()
     let kept = r.e.channels_mut().entry(ch).or_default();
     (kept.heard_deletions, kept.deletions_from) = (Some(9_000), 8_000);
     kept.late.insert(3_000);
-    r.e.slots_mut().get_mut(&ch).unwrap().busy = false;
+    *r.e.slots_mut().get_mut(&ch).unwrap().busy_mut() = false;
     r.e.in_step(ch).unwrap();
     let (requests, events) = gone(&mut r);
     assert_eq!(

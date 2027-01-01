@@ -504,15 +504,15 @@ impl World {
         }
         if let Some(&since) = self.back.get(&n) {
             let slot = &self.apps[n].slots()[&self.channel];
-            let epoch = slot.group.as_ref().map(crate::Group::epoch);
-            if epoch == Some(self.server.epoch) && !slot.unordered {
+            let epoch = slot.group().as_ref().map(crate::Group::epoch);
+            if epoch == Some(self.server.epoch) && !slot.unordered() {
                 self.returns.push(self.now - since);
                 self.back.remove(&n);
             }
         }
         if n == 0 {
             let slot = self.apps[0].slots().get(&self.channel);
-            let inside = slot.is_some_and(|s| s.group.is_some() && !s.unordered);
+            let inside = slot.is_some_and(|s| s.group().is_some() && !s.unordered());
             match (inside, self.out_since) {
                 (false, None) => self.out_since = Some(self.now),
                 (true, Some(since)) => {
@@ -1419,14 +1419,14 @@ impl World {
             let Some(slot) = app.slots_mut().get_mut(&self.channel) else {
                 return;
             };
-            if slot.sent_commit.is_some() || slot.unordered {
+            if slot.sent_commit().is_some() || slot.unordered() {
                 return;
             }
-            let Some(group) = slot.group.take() else {
+            let Some(group) = slot.group_mut().take() else {
                 return;
             };
             if group.epoch() != self.server.epoch || self.out_since.is_some() {
-                slot.group = Some(group);
+                *slot.group_mut() = Some(group);
                 return;
             }
             group
@@ -1440,7 +1440,7 @@ impl World {
         let made = app
             .device()
             .reconcile_renewing(&mut group, &readers, &renew, &packages, false);
-        app.slots_mut().get_mut(&self.channel).unwrap().group = Some(group);
+        *app.slots_mut().get_mut(&self.channel).unwrap().group_mut() = Some(group);
         let Ok(Some(commit)) = made else {
             return;
         };
@@ -1457,7 +1457,7 @@ impl World {
             .slots_mut()
             .get_mut(&self.channel)
             .unwrap()
-            .group
+            .group_mut()
             .take()
             .unwrap();
         if ordered {
@@ -1466,7 +1466,7 @@ impl World {
         } else {
             group.discard_own_commit(app.device()).unwrap();
         }
-        app.slots_mut().get_mut(&self.channel).unwrap().group = Some(group);
+        *app.slots_mut().get_mut(&self.channel).unwrap().group_mut() = Some(group);
     }
 
     fn step(&mut self, until: u64) -> bool {
@@ -1604,7 +1604,7 @@ impl World {
         self.run(first + 30_000);
         let epoch = self.server.epoch;
         for (n, e) in self.apps.iter().enumerate() {
-            let group = e.slots()[&self.channel].group.as_ref();
+            let group = e.slots()[&self.channel].group().as_ref();
             assert_eq!(group.map(crate::Group::epoch), Some(epoch), "app {n}");
         }
     }
@@ -2037,7 +2037,7 @@ impl World {
             .slots_mut()
             .get_mut(&channel)
             .unwrap()
-            .group
+            .group_mut()
             .take()
             .unwrap();
         assert_eq!(old.epoch(), epoch);
@@ -2058,8 +2058,8 @@ impl World {
         group.adopt_channel_keys(channel, keys);
         assert_eq!(group.epoch(), epoch);
         let slot = e.slots_mut().get_mut(&channel).unwrap();
-        slot.alone_with = Some(crate::groups::place::AloneWith::nobody(group.start()));
-        slot.group = Some(group);
+        *slot.alone_with_mut() = Some(crate::groups::place::AloneWith::nobody(group.start()));
+        *slot.group_mut() = Some(group);
         e.stands_in_another(channel, channel);
         self.notes_key(n);
     }
@@ -2067,7 +2067,7 @@ impl World {
     /// Keeps under which entry the key was made that the app `n` seals with.
     fn notes_key(&mut self, n: usize) {
         let slot = self.apps[n].slots().get(&self.channel);
-        let group = slot.and_then(|s| s.group.as_ref());
+        let group = slot.and_then(|s| s.group().as_ref());
         let key = group.and_then(|g| Some((g.key_now(self.channel)?, g.head()?.sequence)));
         if let Some((key, head)) = key {
             self.made.entry(key).or_insert(head);
@@ -2149,7 +2149,7 @@ impl World {
         let (channel, epoch) = (self.channel, self.server.epoch);
         for kind in kinds {
             let e = &self.apps[n];
-            let group = e.slots()[&channel].group.as_ref();
+            let group = e.slots()[&channel].group().as_ref();
             let Some(group) = group.filter(|g| g.epoch() == epoch) else {
                 return false;
             };
@@ -2172,7 +2172,10 @@ impl World {
 
     /// The keys the app `n` had where it stood, up to now.
     fn keys_of(&self, n: usize) -> Vec<pb::EpochKey> {
-        let group = self.apps[n].slots()[&self.channel].group.as_ref().unwrap();
+        let group = self.apps[n].slots()[&self.channel]
+            .group()
+            .as_ref()
+            .unwrap();
         let own = |epoch| group.own_keys(self.channel, epoch).into_iter();
         let key = |epoch| {
             own(epoch).map(move |key| pb::EpochKey {
@@ -2218,7 +2221,7 @@ impl World {
 
     /// What the control messages say that `reader` can open.
     fn controls(&self, reader: usize) -> Vec<(u64, pb::content::Kind)> {
-        let group = self.apps[reader].slots()[&self.channel].group.as_ref();
+        let group = self.apps[reader].slots()[&self.channel].group().as_ref();
         let opened = |m: &pb::StoredMessage| {
             let opened = group?.open(&m.envelope).ok()?;
             Some((m.id, opened.content.kind?))
@@ -2707,7 +2710,7 @@ fn attack(w: &mut World, by: usize) {
 /// No app but `but` told a key to a device that may not have it.
 fn nobody_was_told_too_much(w: &World, but: usize) {
     let (e, channel) = (&w.apps[0], w.channel);
-    let group = e.slots()[&channel].group.as_ref().unwrap();
+    let group = e.slots()[&channel].group().as_ref().unwrap();
     let but = w.apps[but].device().device_key();
     let mut told_keys = 0;
     for m in w.server.messages.iter().filter(|m| m.control) {

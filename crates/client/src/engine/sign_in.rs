@@ -120,17 +120,10 @@ impl Engine {
             }
             Ahead::There { same } => same,
         };
-        let lacking = self
-            .groups
-            .slots
-            .iter()
-            .filter(|_| same)
-            .map(|(&slot, s)| {
-                let of = s.group.as_ref().and_then(|g| g.head());
-                let channels = self.lacks(slot).into_iter().map(|(c, _)| c).collect();
-                (slot, of.map_or(0, |h| h.sequence), channels)
-            })
-            .collect();
+        let lacking = match same {
+            true => self.groups.all_lacking(&self.groups_around()),
+            false => Vec::new(),
+        };
         let me = self.device.device_key();
         let ahead = self.session.before_switch();
         let asks = ahead

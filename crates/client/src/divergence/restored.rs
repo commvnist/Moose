@@ -697,16 +697,16 @@ mod tests {
     fn another_side_of_a_split_says_nothing_of_where_a_device_was_out() {
         let mut r = crate::names::names_keys::Read::owned();
         let (by, out) = (r.owner_key(), OutAt::of(&pb::GroupCommit::default()));
-        r.e.slots_mut().entry(r.channel).or_default().out_at = Some(out);
+        *r.e.slots_mut().entry(r.channel).or_default().out_at_mut() = Some(out);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
-        assert_eq!(kept.slots()[&r.channel].out_at, Some(out));
+        assert_eq!(kept.slots()[&r.channel].out_at(), Some(out));
         let entry = r.signed(&by, crate::names::names_keys::channel("theirs"), None);
         let side = pb::Superseded {
             entries: vec![entry],
             ..Default::default()
         };
         assert!(r.e.give_way(side));
-        assert!(r.e.slots().values().all(|s| s.out_at.is_none()));
+        assert!(r.e.slots().values().all(|s| s.out_at().is_none()));
     }
 
     /// Whether this device hears it while changes are given back, or as it

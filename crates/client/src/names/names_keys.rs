@@ -209,13 +209,21 @@ impl Read {
             hash: [0; 32],
         };
         let channel = self.channel;
-        let before = self.e.slots_mut().entry(channel).or_default().group.take();
+        let before = self
+            .e
+            .slots_mut()
+            .entry(channel)
+            .or_default()
+            .group_mut()
+            .take();
         if let Some(before) = before {
             before.delete(self.e.device()).unwrap();
         }
         let group = self.e.device().create_group(channel, 0, head).unwrap();
         let slot = self.e.slots_mut().entry(channel).or_default();
-        (slot.group, slot.busy, slot.again) = (Some(group), true, false);
+        *slot.group_mut() = Some(group);
+        *slot.busy_mut() = true;
+        *slot.again_mut() = false;
         // What went before it is done with.
         let sends = |p: &Pending| matches!(p, Pending::Send { .. });
         self.e.out.requests.retain_inflight_requests(|p| !sends(p));
@@ -226,7 +234,13 @@ impl Read {
             Request::SendMessage(m) => Some(m),
             _ => None,
         })?;
-        let group = self.e.slots_mut().get_mut(&channel).unwrap().group.as_mut();
+        let group = self
+            .e
+            .slots_mut()
+            .get_mut(&channel)
+            .unwrap()
+            .group_mut()
+            .as_mut();
         let opened = group.unwrap().open(&sent.envelope).unwrap();
         Some((sent, opened))
     }
@@ -398,7 +412,7 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
         hash: [0; 32],
     };
     let group = r.e.device().create_group(r.channel, 0, head).unwrap();
-    r.e.slots_mut().entry(r.channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(r.channel).or_default().group_mut() = Some(group);
     let mut rows: Vec<(u64, bool)> = (1..=60).map(|id| (id, false)).collect();
     rows.extend((61..=4_860).map(|id| (id, true)));
     // One that leaves them out: the page, and the newest of them apart.
@@ -452,9 +466,10 @@ fn a_device_with_an_unusable_key_package_is_not_asked_for_one_at_every_turn() {
     };
     let group = r.e.device().create_group(r.channel, 0, head).unwrap();
     let slot = r.e.slots_mut().entry(r.channel).or_default();
-    (slot.group, slot.lease) = (Some(group), Some(head.sequence));
+    *slot.group_mut() = Some(group);
+    *slot.lease_mut() = Some(head.sequence);
     let turn = |r: &mut Read| {
-        r.e.slots_mut().get_mut(&r.channel).unwrap().busy = true;
+        *r.e.slots_mut().get_mut(&r.channel).unwrap().busy_mut() = true;
         r.e.follow_log(r.channel).unwrap();
         r.e.pump();
         let claims = |(_, asked): &(u64, Request)| matches!(asked, Request::ClaimKeyPackage(_));
@@ -471,7 +486,7 @@ fn a_device_with_an_unusable_key_package_is_not_asked_for_one_at_every_turn() {
     assert_eq!([turn(&mut r), turn(&mut r), turn(&mut r)], [1, 0, 0]);
     let later = r.e.now_ms() + UNCLAIMABLE_WAITS_MS[0];
     r.e.set_time(later);
-    r.e.slots_mut().get_mut(&r.channel).unwrap().lease = Some(head.sequence);
+    *r.e.slots_mut().get_mut(&r.channel).unwrap().lease_mut() = Some(head.sequence);
     assert_eq!([turn(&mut r), turn(&mut r)], [1, 0]);
 }
 
@@ -483,7 +498,7 @@ fn rows_read_without_a_group_are_read_again_once_there_is_one() {
         sequence: 0,
         hash: [0; 32],
     };
-    r.e.slots_mut().entry(r.channel).or_default().group = None;
+    *r.e.slots_mut().entry(r.channel).or_default().group_mut() = None;
     let mut rows: Vec<(u64, bool)> = (1..=300).map(|id| (id, false)).collect();
     rows.extend((301..=700).map(|id| (id, true)));
     for filters in [false, true] {
@@ -493,7 +508,7 @@ fn rows_read_without_a_group_are_read_again_once_there_is_one() {
     let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     assert_eq!(state.empty_rows, []);
     let group = r.e.device().create_group(r.channel, 0, head).unwrap();
-    r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+    *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
     // The page, those that show nothing, and the texts below them.
     assert_eq!(history(&mut r, &rows, false), 5);
     assert_eq!(r.e.channels()[&r.channel].empty_rows(), Some((701, 351)));
@@ -1164,7 +1179,7 @@ fn lost() -> Read {
         hash: r.log().head_hash,
     };
     let group = r.e.device().create_group(r.channel, 0, alone).unwrap();
-    r.e.slots_mut().entry(r.channel).or_default().group = Some(group);
+    *r.e.slots_mut().entry(r.channel).or_default().group_mut() = Some(group);
     let ch = r.e.channels_mut().entry(r.channel).or_default();
     ch.set_ready(true);
     ch.set_newest_read(true);
@@ -1196,7 +1211,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
                 hash: r.log().head_hash,
             };
             let group = r.e.device().create_group(r.channel + 9, 0, head).unwrap();
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
         }),
         ("a member who may not manage it", false, |r| {
             r.e.community_mut().as_mut().unwrap().owner = SigningKey::generate().public();
@@ -1218,7 +1233,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
                 hash: r.log().head_hash,
             };
             let group = r.e.device().create_group(r.channel + 9, 0, head).unwrap();
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
         }),
         ("another device not in the log yet", true, |r| {
             r.e.keys_mut().document = two_devices(&r.e, 2);
@@ -1232,7 +1247,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
                 },
             );
             let group = other.device().create_group(r.channel, 0, head).unwrap();
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
         }),
         ("a group behind the log", true, |r| {
             let head = Head {
@@ -1240,16 +1255,16 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
                 hash: [0; 32],
             };
             let group = r.e.device().create_group(r.channel + 9, 0, head).unwrap();
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
         }),
         ("no group", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = None
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = None
         }),
         ("a group not ordered", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().unordered = true;
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().unordered_mut() = true;
         }),
         ("a commit past the log", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().beyond = Some((99, 0, 0));
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().beyond_mut() = Some((99, 0, 0));
         }),
         ("commits to come", true, |r| {
             let (slot, asked) = (r.channel, pb::GetCommits::default());
@@ -1378,13 +1393,13 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
             r.e.request(pending, Request::GetCommits(asked));
         }),
         ("no group", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().group = None
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = None
         }),
         ("a group not ordered", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().unordered = true;
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().unordered_mut() = true;
         }),
         ("a commit past the log", false, |r| {
-            r.e.slots_mut().get_mut(&r.channel).unwrap().beyond = Some((99, 0, 0));
+            *r.e.slots_mut().get_mut(&r.channel).unwrap().beyond_mut() = Some((99, 0, 0));
         }),
         ("a channel not ready", false, |r| {
             r.e.channels_mut()
@@ -1506,7 +1521,7 @@ fn what_was_said_of_one_change_holds_for_no_later_one() {
     let ch = r.e.channels_mut().get_mut(&r.channel).unwrap();
     ch.set_ready(true);
     ch.set_newest_read(true);
-    r.e.slots_mut().get_mut(&r.channel).unwrap().unordered = false;
+    *r.e.slots_mut().get_mut(&r.channel).unwrap().unordered_mut() = false;
     assert!(r.e.may_name_anew());
     assert!(!r.e.change(change, now));
     assert_eq!(r.submitted(), []);
@@ -1588,7 +1603,7 @@ fn profile_of(who: &SigningKey, version: u64, member: &PublicKey) -> Vec<u8> {
 /// Who `text`, sent and taken as `id`, says stands behind its sender, whose
 /// profile `changes` while it is on its way.
 fn says(r: &mut Read, id: u64, text: Queued, changes: Option<Vec<u8>>) -> Option<PublicKey> {
-    r.e.slots_mut().entry(r.channel).or_default().busy = true;
+    *r.e.slots_mut().entry(r.channel).or_default().busy_mut() = true;
     r.e.outbox_mut()
         .queue_mut(r.channel)
         .push_back(Outgoing::Text(text));
@@ -1661,7 +1676,7 @@ fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
             r.e.set_profile_key(vec![7; 32]);
         }
         let head = r.log().head_sequence;
-        r.e.slots_mut().entry(r.channel).or_default().busy = true;
+        *r.e.slots_mut().entry(r.channel).or_default().busy_mut() = true;
         let text = Queued::text(&"a".repeat(letters));
         let reckoned = r.e.sealed_bytes(&text.content);
         r.e.outbox_mut()

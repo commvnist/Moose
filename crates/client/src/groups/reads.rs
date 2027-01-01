@@ -134,4 +134,15 @@ impl Groups {
             .collect();
         self.slots.entry(slot).or_default().ranked = Some((head, ranked));
     }
+
+    /// Each slot with the head its group stood at (0 without one), and the
+    /// channels it lacks.
+    pub(crate) fn all_lacking(&self, around: &Around<'_>) -> Vec<(Id, u64, Vec<Id>)> {
+        let lacking = self.slots.iter().map(|(&slot, s)| {
+            let of = s.group.as_ref().and_then(|g| g.head());
+            let lacks = self.lacks(around, slot).into_iter().map(|(c, _)| c);
+            (slot, of.map_or(0, |h| h.sequence), lacks.collect())
+        });
+        lacking.collect()
+    }
 }

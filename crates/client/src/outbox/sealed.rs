@@ -1660,7 +1660,7 @@ mod tests {
         r.e.outbox_mut()
             .queue_mut(ch)
             .push_back(Outgoing::Text(text));
-        r.e.slots_mut().entry(ch).or_default().busy = true;
+        *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
         let id = in_flight(&mut r, ch, false);
         r.e.take();
         r.e.clear_queued_requests();
@@ -1682,7 +1682,7 @@ mod tests {
         let (ch, rights) = (r.channel, r.log().rights);
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour, rights);
-        r.e.slots_mut().entry(ch).or_default().busy = true;
+        *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
         let id = in_flight(&mut r, ch, false);
         r.e.clear_queued_requests();
         r.e.sealed_not_served(id, r.e.now_ms());
@@ -1714,9 +1714,9 @@ mod tests {
             channels.push(r.log().head_sequence);
         }
         for &channel in &channels {
-            r.e.slots_mut().entry(channel).or_default().busy = false;
+            *r.e.slots_mut().entry(channel).or_default().busy_mut() = false;
         }
-        r.e.slots_mut().entry(channels[1]).or_default().busy = true;
+        *r.e.slots_mut().entry(channels[1]).or_default().busy_mut() = true;
         assert_eq!(r.e.sealed_plan(r.channel), None);
         r.e.clear_queued_requests();
         let idle = [channels[0], channels[2], channels[3]];
@@ -1763,7 +1763,7 @@ mod tests {
             end(&mut r, &key, hour, rights);
             assert_eq!(synced(&r), idle, "{what}");
             let s = &r.e.groups.slots[&busy];
-            assert!(s.busy && !s.again, "{what}");
+            assert!(s.busy() && !s.again(), "{what}");
         }
 
         // No fetch was under way, or one that isn't overdue: nothing goes on.

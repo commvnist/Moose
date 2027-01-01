@@ -281,7 +281,12 @@ mod tests {
             server_time,
             ..Default::default()
         };
-        let group = r.e.slots_mut().get_mut(&channel).unwrap().group.as_mut();
+        let group =
+            r.e.slots_mut()
+                .get_mut(&channel)
+                .unwrap()
+                .group_mut()
+                .as_mut();
         let opened = group.unwrap().open(&sent.envelope).unwrap();
         assert!(opened.sent_at >= server + year);
         r.e.opened_content(&stored(2, server), &opened, false)
