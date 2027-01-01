@@ -3410,15 +3410,18 @@ impl Delivery {
             let Sender::Signed(session) = sender else {
                 return Err(crate::sealed::signed_in_only().into());
             };
-            let release =
+            let published =
                 crate::media::sets::publish(&mut tx, community, session, m, id, now).await?;
-            sqlx::query("UPDATE messages SET release = $3 WHERE space = $1 AND id = $2")
-                .bind(sp(community))
-                .bind(id)
-                .bind(release)
-                .execute(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
+            sqlx::query(
+                "UPDATE messages SET release = $3, adds_files = $4 WHERE space = $1 AND id = $2",
+            )
+            .bind(sp(community))
+            .bind(id)
+            .bind(published.release)
+            .bind(published.adds_files)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
         }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {

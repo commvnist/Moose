@@ -19,3 +19,7 @@ CREATE INDEX messages_release ON messages (space, release) WHERE release IS NOT 
 -- release's message has, until that many are noted here.
 ALTER TABLE messages ADD COLUMN unlisted INTEGER;
 CREATE INDEX messages_unlisted ON messages (space) WHERE unlisted IS NOT NULL;
+
+-- Whether the message adds files to its release's version. Stored, since a
+-- failover may number an addition below its version.
+ALTER TABLE messages ADD COLUMN adds_files BOOLEAN NOT NULL DEFAULT false;

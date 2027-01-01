@@ -3211,7 +3211,7 @@ pub(crate) fn check_page(page: &pb::PeerMessages, after: u64) -> Result<(), Copy
                 .is_ok_and(|at| page.messages[at].release.is_empty())
     };
     let released = page.messages.iter().all(|m| match m.release.len() {
-        0 => m.files == 0,
+        0 => m.files == 0 && !m.adds_files,
         16 => m.files <= MOST_LISTED,
         _ => false,
     });
@@ -3324,11 +3324,11 @@ async fn store_messages(
         let unlisted = (m.files > 0 && deleted_hash.is_none()).then_some(m.files as i32);
         let kept: Option<bool> = sqlx::query_scalar(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash, expires_at, headline, release, unlisted)
+                                   delete_tag, deletes, deleted_hash, expires_at, headline, release, unlisted, adds_files)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                      CASE WHEN NOT EXISTS (SELECT 1 FROM messages
                                WHERE space = $1 AND sender_device = $4 AND send_id = $9) THEN $9 END,
-                     $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                     $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
              ON CONFLICT (space, id) DO NOTHING
              RETURNING send_id IS NOT DISTINCT FROM $9",
         )
@@ -3351,6 +3351,7 @@ async fn store_messages(
         .bind(m.headline && m.thread != 0)
         .bind((!m.release.is_empty()).then_some(&m.release))
         .bind(unlisted)
+        .bind(m.adds_files)
         .fetch_optional(&mut *tx)
         .await?;
         let stored = u64::from(kept.is_some());

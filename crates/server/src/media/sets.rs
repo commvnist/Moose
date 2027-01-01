@@ -81,8 +81,8 @@ struct Version {
 }
 
 /// The version that message `id` is, locked with `lock`, if it is one of
-/// `thread` of `channel` that isn't deleted. A version is the first message of
-/// its release; those after it add files to it.
+/// `thread` of `channel` that isn't deleted. A version is the message of its
+/// release that adds no files to another (`adds_files`).
 async fn version(
     conn: &mut PgConnection,
     space: u64,
@@ -90,12 +90,9 @@ async fn version(
     lock: &'static str,
 ) -> Result<Option<Version>, sqlx::Error> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT release, sender_device FROM messages m
+        "SELECT release, sender_device FROM messages
          WHERE space = $1 AND channel = $2 AND id = $3 AND thread = $4
-           AND release IS NOT NULL AND deleted_hash IS NULL
-           AND NOT EXISTS (SELECT 1 FROM messages o
-                           WHERE o.space = m.space AND o.release = m.release
-                             AND o.id > 0 AND o.id < m.id)
+           AND release IS NOT NULL AND NOT adds_files AND deleted_hash IS NULL
          {lock}"
     )))
     .bind(i(space))
@@ -122,10 +119,7 @@ pub(crate) async fn additions(
         "SELECT m.id FROM messages v
          JOIN messages m ON m.space = v.space AND m.release = v.release
          WHERE v.space = $1 AND v.channel = $2 AND v.id = $3 AND v.release IS NOT NULL
-           AND m.channel = $2 AND m.id > v.id
-           AND NOT EXISTS (SELECT 1 FROM messages o
-                           WHERE o.space = v.space AND o.release = v.release
-                             AND o.id > 0 AND o.id < v.id)
+           AND NOT v.adds_files AND m.channel = $2 AND m.adds_files
          ORDER BY m.id",
     )
     .bind(space)
@@ -452,6 +446,12 @@ pub async fn drop_set(
     Ok(())
 }
 
+/// What the message that published a set is noted with.
+pub struct Published {
+    pub release: Vec<u8>,
+    pub adds_files: bool,
+}
+
 /// Hangs every file of `m`'s set on message `message`, in the transaction that
 /// stores it, and answers the release it publishes. All or none: the set must
 /// be the sender's, for this thread, and every file in it whole.
@@ -462,7 +462,7 @@ pub async fn publish(
     m: &pb::SendMessage,
     message: i64,
     now: u64,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Published, Failure> {
     let space = community.space();
     let row = sqlx::query(
         "SELECT release, adds_to FROM file_sets
@@ -509,5 +509,8 @@ pub async fn publish(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    Ok(release)
+    Ok(Published {
+        release,
+        adds_files: adds_to != 0,
+    })
 }

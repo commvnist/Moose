@@ -802,13 +802,14 @@ pub async fn messages(
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<i64>,
-        bool,
+        // `headline` and `adds_files`: a row holds no more columns.
+        Vec<bool>,
         Option<Vec<u8>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
-                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at, headline,
-                release
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at,
+                ARRAY[headline, adds_files], release
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -833,7 +834,7 @@ pub async fn messages(
         deletes,
         deleted_hash,
         expires_at,
-        headline,
+        marks,
         release,
     ) in rows
     {
@@ -859,9 +860,10 @@ pub async fn messages(
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
             disappears_after: crate::expiry::lifetime(server_time, expires_at),
-            headline,
+            headline: marks[0],
             release: release.unwrap_or_default(),
             files: 0,
+            adds_files: marks[1],
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -1487,6 +1489,7 @@ mod tests {
             headline: true,
             release: vec![1; 16],
             files: u32::MAX,
+            adds_files: true,
         };
         let blob = pb::PeerBlob {
             id: vec![1; 16],

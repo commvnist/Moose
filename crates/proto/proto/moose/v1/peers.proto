@@ -128,6 +128,9 @@ message PeerMessage {
   // (PeerReleaseFiles). Empty and 0 for any other message.
   bytes release = 53;
   uint32 files = 54;
+  // The message adds files to its release's version: false for the version,
+  // and for a message without a release. The next field here is 56.
+  bool adds_files = 55;
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the

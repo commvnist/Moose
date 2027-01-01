@@ -230,10 +230,7 @@ pub(crate) async fn delete_thread(
                    SELECT a.id FROM messages v
                    JOIN messages a ON a.space = v.space AND a.release = v.release
                    WHERE v.space = $1 AND v.id IN ($3::bigint, -$3::bigint) AND v.release IS NOT NULL
-                     AND abs(a.id) > $3
-                     AND NOT EXISTS (SELECT 1 FROM messages o
-                                     WHERE o.space = v.space AND o.release = v.release
-                                       AND abs(o.id) < $3)))
+                     AND NOT v.adds_files AND a.adds_files))
              RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
          SELECT $1, sha256(int8send($2) || send_id || coalesce(delete_tag, '')), -id, server_time
