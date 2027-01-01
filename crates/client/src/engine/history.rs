@@ -543,7 +543,7 @@ impl Engine {
                 }
                 let renews = |a: &Asked| self.renews_names_key(&a.change);
                 if submitted.as_ref().is_some_and(renews) {
-                    if self.names_roots_empty() {
+                    if self.names.holds_no_key() {
                         self.not_named_anew(code == ErrorCode::StaleHead);
                         return Ok(());
                     }

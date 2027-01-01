@@ -44,7 +44,7 @@ impl Engine {
         // Said of one change, it holds for no later one like it.
         self.keep_queued_anew();
         if anew {
-            self.remember_anew(&change);
+            self.names.remember_anew(&change);
         }
         let Some(mut c) = self.replay.community.clone().filter(|_| self.member()) else {
             self.fail(None, "Join the community first.");
@@ -174,7 +174,7 @@ impl Engine {
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
-            let anew = self.names_roots_empty();
+            let anew = self.names.holds_no_key();
             let again = if anew {
                 self.nickname_anew(c)
             } else {
@@ -200,8 +200,8 @@ impl Engine {
         let community = c.kind == pb::SpaceKind::Community;
         let plain = change.clone();
         let mut change = change;
-        let (key, step) = if renews && self.names_roots_empty() {
-            let (key, step) = self.names_next_step(c);
+        let (key, step) = if renews && self.names.holds_no_key() {
+            let (key, step) = self.names.next_step(&self.keys.identity, c);
             if let Change::SetNickname(n) = &mut change
                 && n.sealed_nickname == [0]
             {
@@ -906,7 +906,7 @@ impl Engine {
         let log = std::mem::take(&mut self.replay.log);
         let events = self.out.events_waiting();
         self.replay.community = None;
-        self.reset_names_keys_named();
+        self.names.reset_names_keys_named();
         self.replay.tracker = ReaderTracker::with_history();
         self.layout.reset(mode);
         self.groups.replay_openings();

@@ -32,7 +32,7 @@ use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
 use crate::session::Session;
-use crate::{Engine, Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE};
+use crate::{Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE};
 use moose_e2ee::encryption::Head;
 use telling::Telling;
 
@@ -227,6 +227,11 @@ impl Names {
     #[cfg(test)]
     pub(crate) fn names_keys_told_mut(&mut self) -> &mut BTreeSet<KeyId> {
         &mut self.names_keys_told
+    }
+
+    #[cfg(test)]
+    pub(crate) fn names_key_telling(&self) -> Option<&Telling> {
+        self.names_key_telling.as_ref()
     }
 
     #[cfg(test)]
@@ -489,135 +494,92 @@ impl Names {
         }
     }
 
-    pub(crate) fn names_disconnected(&mut self, now_ms: u64) {
-        self.names_away.get_or_insert(now_ms);
-        self.names_key_looked = false;
-        self.names_ask = None;
-    }
-}
-
-impl Engine {
     pub(crate) fn own_profile(&self) -> &Vec<u8> {
-        &self.names.own_profile
-    }
-
-    pub(crate) fn saved_behind(&self) -> (Vec<Vec<u8>>, Vec<pb::BehindKey>) {
-        self.names.saved_behind()
-    }
-
-    pub(crate) fn restore_behind(&mut self, profiles: &[Vec<u8>], more: &[pb::BehindKey]) {
-        self.names.restore_behind(profiles, more);
-    }
-
-    pub(crate) fn names_keys_may_come(&mut self) {
-        let now_ms = self.out.clock.now_ms;
-        self.names.names_keys_may_come(now_ms);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn names_key_to_tell(&self) -> Option<KeyId> {
-        self.names.names_key_to_tell(&self.names_around())
-    }
-
-    pub(crate) fn names_key_untold(&mut self, slot: Id) {
-        self.names.names_key_untold(slot);
+        &self.own_profile
     }
 
     /// Whether what names are shown by changed since the last call.
-    pub fn take_names_moved(&mut self) -> bool {
-        std::mem::take(&mut self.names.names_moved)
+    pub(crate) fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.names_moved)
     }
 
-    /// Whether what names are shown by, or an event not yet taken, may have
-    /// changed what is shown since the last `take`.
-    pub fn view_may_have_moved(&self) -> bool {
-        self.names.names_moved || self.out.has_events()
+    /// Whether what names are shown by changed since `take_moved`.
+    pub(crate) fn moved(&self) -> bool {
+        self.names_moved
     }
 
-    /// The community with its names as members see them: sealed names opened
-    /// with the names keys held, placeholders where they don't open.
-    pub fn shown_community(&self) -> Option<Community> {
-        self.replay
-            .community
-            .as_ref()
-            .map(|c| moose_core::names::shown(c, &self.names.names_keys))
+    /// The community `c` with its names as members see them.
+    pub(crate) fn shown(&self, c: &Community) -> Community {
+        moose_core::names::shown(c, &self.names_keys)
     }
 
-    /// The names keys this device holds, for `names::show`.
-    pub fn names_keys(&self) -> &NamesKeys {
-        self.names.names_keys()
-    }
-
-    /// The names keys to keep, in the order another engine takes them.
-    pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
-        let first = self.names.first_names_key(self.replay.community.as_ref());
-        let mut others: Vec<NamesKey> = self
-            .names
-            .names_keys_waiting
-            .iter()
-            .map(|(k, _)| *k)
-            .collect();
-        others.extend(
-            self.names
-                .names_keys
-                .roots()
-                .iter()
-                .copied()
-                .filter(|k| Some(*k) != first),
-        );
+    /// The names keys to keep, in the order another engine takes them: the
+    /// log's first, by `c`, last.
+    pub(crate) fn kept_keys(&self, c: Option<&Community>) -> Vec<NamesKey> {
+        let first = self.first_names_key(c);
+        let mut others: Vec<NamesKey> = self.names_keys_waiting.iter().map(|(k, _)| *k).collect();
+        let roots = self.names_keys.roots().iter().copied();
+        others.extend(roots.filter(|k| Some(*k) != first));
         if let Some(first) = first {
             others.push(first);
         }
-        others.into_iter()
+        others
     }
 
-    #[cfg(test)]
-    pub(crate) fn first_names_key(&self) -> Option<NamesKey> {
-        self.names.first_names_key(self.replay.community.as_ref())
-    }
-
+    /// Forgets which changes may name a key, but for those `waiting` to go.
     pub(crate) fn keep_anew(&mut self, waiting: &[Change]) {
-        self.names.anew.retain(|c| waiting.iter().any(|a| a == c));
-    }
-
-    pub(crate) fn keep_queued_anew(&mut self) {
-        let keep: Vec<_> = self
-            .changes()
-            .iter()
-            .chain(self.submitted())
-            .map(|a| a.change.clone())
-            .collect();
-        self.keep_anew(&keep);
+        self.anew.retain(|c| waiting.iter().any(|a| a == c));
     }
 
     pub(crate) fn remember_anew(&mut self, change: &Change) {
-        self.names.anew.push(change.clone());
+        self.anew.push(change.clone());
     }
 
+    /// The log is to be looked through for names keys from its start.
     pub(crate) fn reset_names_keys_named(&mut self) {
-        self.names.names_keys_named = 0;
+        self.names_keys_named = 0;
     }
 
-    pub(crate) fn save_names(&self, state: &mut pb::ClientState) {
-        state.names_keys = self.kept_names_keys().map(|k| k.to_vec()).collect();
+    /// Whether none of the keys of the names is held.
+    pub(crate) fn holds_no_key(&self) -> bool {
+        self.names_keys.roots().is_empty()
+    }
+
+    /// A new key on top of those held and of `c`, and what names it.
+    pub(crate) fn next_step(
+        &self,
+        identity: &SigningKey,
+        c: &Community,
+    ) -> (NamesKey, pb::NamesKeyStep) {
+        moose_core::names::next_step(identity, c, &self.names_keys)
+    }
+
+    /// The key being told, where it waits for the group in `slot`.
+    pub(crate) fn telling_waits_in(&self, slot: Id) -> Option<KeyId> {
+        let telling = self.names_key_telling.as_ref();
+        telling.filter(|t| t.waits.contains(&slot)).map(|t| t.id)
+    }
+
+    pub(crate) fn names_ask_wakeup(&self) -> Option<u64> {
+        self.names_ask.as_ref().and_then(lost::NamesAsk::wakeup)
+    }
+
+    /// Notes in `state` the keys held and waiting, by the log `c`, and what
+    /// was told.
+    pub(crate) fn save(&self, c: Option<&Community>, state: &mut pb::ClientState) {
+        state.names_keys = self.kept_keys(c).iter().map(|k| k.to_vec()).collect();
         state.names_keys_from = self
-            .names
             .names_keys_waiting
             .iter()
             .map(|(_, from)| from.map(|m| m.to_vec()).unwrap_or_default())
             .collect();
-        state.names_key_told = self
-            .names
-            .names_keys_told
-            .iter()
-            .map(|id| id.to_vec())
-            .collect();
-        state.names_key_telling = self.names.names_key_telling.as_ref().map(Telling::saved);
-        state.names_lacked_since_ms = self.names.names_lacked_since.unwrap_or_default();
+        state.names_key_told = self.names_keys_told.iter().map(|id| id.to_vec()).collect();
+        state.names_key_telling = self.names_key_telling.as_ref().map(Telling::saved);
+        state.names_lacked_since_ms = self.names_lacked_since.unwrap_or_default();
     }
 
-    pub(crate) fn restore_names_waiting(&mut self, keys: &[Vec<u8>], from: &[Vec<u8>]) {
-        self.names.names_keys_waiting = keys
+    pub(crate) fn restore_waiting(&mut self, keys: &[Vec<u8>], from: &[Vec<u8>]) {
+        self.names_keys_waiting = keys
             .iter()
             .enumerate()
             .filter_map(|(n, k)| {
@@ -628,61 +590,34 @@ impl Engine {
             .collect();
     }
 
-    pub(crate) fn restore_names_saved(
-        &mut self,
-        lacked_since_ms: u64,
-        telling: Option<&pb::NamesKeyTelling>,
-        told: &[Vec<u8>],
-    ) {
-        self.names.names_lacked_since = Some(lacked_since_ms).filter(|&at| at != 0);
-        self.learn_names_keys();
-        self.names.names_keys_waiting.truncate(NAMES_KEYS_WAITING);
-        self.names.names_key_telling = telling.and_then(Telling::of);
-        self.names.names_keys_told = told
+    pub(crate) fn restore_lacked(&mut self, since_ms: u64) {
+        self.names_lacked_since = Some(since_ms).filter(|&at| at != 0);
+    }
+
+    /// The rest of what was saved, once the log's keys are learnt: those
+    /// still waiting are then no more than may.
+    pub(crate) fn restore_told(&mut self, telling: Option<&pb::NamesKeyTelling>, told: &[Vec<u8>]) {
+        self.names_keys_waiting.truncate(NAMES_KEYS_WAITING);
+        self.names_key_telling = telling.and_then(Telling::of);
+        self.names_keys_told = told
             .iter()
             .filter_map(|id| id.as_slice().try_into().ok())
             .collect();
     }
 
-    pub(crate) fn keep_app_set_names(&mut self, before: &mut Engine) {
-        let bound = before.replay.community.as_ref().map(|c| c.bound.clone());
-        self.names.own_profile = std::mem::take(&mut before.names.own_profile);
-        self.names.own_former = std::mem::take(&mut before.names.own_former);
-        self.names.behind = std::mem::take(&mut before.names.behind);
-        self.names.binds_refused = before.names.binds_refused;
-        self.names.lost_bindings = std::mem::take(&mut before.names.lost_bindings);
-        self.all_bound_now(&bound.unwrap_or_default());
+    /// Takes over what the app gave the engine `before`, which no saved state
+    /// holds, and what it had seen behind member keys.
+    pub(crate) fn take_app_set(&mut self, before: &mut Names) {
+        self.own_profile = std::mem::take(&mut before.own_profile);
+        self.own_former = std::mem::take(&mut before.own_former);
+        self.behind = std::mem::take(&mut before.behind);
+        self.binds_refused = before.binds_refused;
+        self.lost_bindings = std::mem::take(&mut before.lost_bindings);
     }
 
-    pub(crate) fn names_ask_wakeup(&self) -> Option<u64> {
-        self.names
-            .names_ask
-            .as_ref()
-            .and_then(lost::NamesAsk::wakeup)
-    }
-
-    pub(crate) fn names_roots_empty(&self) -> bool {
-        self.names.names_keys.roots().is_empty()
-    }
-
-    pub(crate) fn names_next_step(&self, c: &Community) -> (NamesKey, pb::NamesKeyStep) {
-        moose_core::names::next_step(&self.keys.identity, c, &self.names.names_keys)
-    }
-
-    pub(crate) fn names_key_held(&self, id: &KeyId) -> Option<NamesKey> {
-        self.names.names_keys.get(id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn names_key_telling(&self) -> Option<&Telling> {
-        self.names.names_key_telling.as_ref()
-    }
-
-    pub(crate) fn names_keys_telling_waits(&self, slot: Id) -> Option<KeyId> {
-        self.names
-            .names_key_telling
-            .as_ref()
-            .filter(|t| t.waits.contains(&slot))
-            .map(|t| t.id)
+    pub(crate) fn names_disconnected(&mut self, now_ms: u64) {
+        self.names_away.get_or_insert(now_ms);
+        self.names_key_looked = false;
+        self.names_ask = None;
     }
 }

@@ -677,7 +677,7 @@ impl Engine {
         let wrong = !self.clocks_agree() && self.session.server_clock().told;
         let wrong = wrong.then(|| (self.server_ahead(), self.slot_newest(slot)));
         let server_now = self.session.server_clock().at(self.out.clock.now);
-        let names_key = names_key.and_then(|id| self.names_key_held(&id));
+        let names_key = names_key.and_then(|id| self.names.names_keys().get(&id));
         // A group that ended while an answer was out commits nothing.
         let Some(s) = self
             .groups

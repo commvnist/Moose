@@ -11,6 +11,7 @@ use crate::names::{Around, Came, Names, Standing, ToSubmit};
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::*;
+use moose_core::names::NamesKeys;
 use moose_e2ee::encryption::Head;
 
 /// What names may see, of the parts of the engine that are lent to it.
@@ -461,6 +462,68 @@ impl Engine {
         }
     }
 
+    pub(crate) fn names_keys_may_come(&mut self) {
+        let now_ms = self.out.clock.now_ms;
+        self.names.names_keys_may_come(now_ms);
+    }
+
+    /// Whether what names are shown by changed since the last call.
+    pub fn take_names_moved(&mut self) -> bool {
+        self.names.take_moved()
+    }
+
+    /// Whether what names are shown by, or an event not yet taken, may have
+    /// changed what is shown since the last `take`.
+    pub fn view_may_have_moved(&self) -> bool {
+        self.names.moved() || self.out.has_events()
+    }
+
+    /// The community with its names as members see them: sealed names opened
+    /// with the names keys held, placeholders where they don't open.
+    pub fn shown_community(&self) -> Option<Community> {
+        self.replay.community.as_ref().map(|c| self.names.shown(c))
+    }
+
+    /// The names keys this device holds, for `names::show`.
+    pub fn names_keys(&self) -> &NamesKeys {
+        self.names.names_keys()
+    }
+
+    /// The names keys to keep, in the order another engine takes them.
+    pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
+        let community = self.replay.community.as_ref();
+        self.names.kept_keys(community).into_iter()
+    }
+
+    /// Forgets which changes may name a key but for those still to go.
+    pub(crate) fn keep_queued_anew(&mut self) {
+        let keep: Vec<_> = self
+            .changes()
+            .iter()
+            .chain(self.submitted())
+            .map(|a| a.change.clone())
+            .collect();
+        self.names.keep_anew(&keep);
+    }
+
+    /// What was saved of names, once the log is replayed.
+    pub(crate) fn restore_names_saved(
+        &mut self,
+        lacked_since_ms: u64,
+        telling: Option<&pb::NamesKeyTelling>,
+        told: &[Vec<u8>],
+    ) {
+        self.names.restore_lacked(lacked_since_ms);
+        self.learn_names_keys();
+        self.names.restore_told(telling, told);
+    }
+
+    pub(crate) fn keep_app_set_names(&mut self, before: &mut Engine) {
+        let bound = before.replay.community.as_ref().map(|c| c.bound.clone());
+        self.names.take_app_set(&mut before.names);
+        self.all_bound_now(&bound.unwrap_or_default());
+    }
+
     /// Whether the group in `slot` has reached what the log asks of it, which
     /// a message with a newer names key needs.
     fn takes_names_key(&self, slot: Id) -> bool {
@@ -601,6 +664,11 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The server refused the message for the key in the group in `slot`.
+    pub(crate) fn names_key_untold(&mut self, slot: Id) {
+        self.names.names_key_untold(slot);
     }
 
     /// A message in `channel` carried the names key `id`.

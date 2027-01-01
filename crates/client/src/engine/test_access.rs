@@ -226,6 +226,23 @@ impl Engine {
         self.names.names_keys_told_mut()
     }
 
+    pub(crate) fn names_key_telling(&self) -> Option<&names::telling::Telling> {
+        self.names.names_key_telling()
+    }
+
+    pub(crate) fn names_key_to_tell(&self) -> Option<KeyId> {
+        self.names.names_key_to_tell(&self.names_around())
+    }
+
+    pub(crate) fn first_names_key(&self) -> Option<NamesKey> {
+        let community = self.replay.community.as_ref();
+        self.names.first_names_key(community)
+    }
+
+    pub(crate) fn own_profile(&self) -> &Vec<u8> {
+        self.names.own_profile()
+    }
+
     pub(crate) fn set_names_key_telling(&mut self, telling: Option<names::telling::Telling>) {
         self.names.set_names_key_telling(telling);
     }

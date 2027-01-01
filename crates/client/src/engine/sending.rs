@@ -1259,7 +1259,7 @@ impl Engine {
             .group
             .as_ref()
             .expect("checked above");
-        let telling = self.names_keys_telling_waits(slot);
+        let telling = self.names.telling_waits_in(slot);
         let carried_names_key = self.names_key_carried(slot, group.head());
         if matches!(
             self.outbox.queues.get(&channel).and_then(|q| q.front()),
@@ -1271,9 +1271,9 @@ impl Engine {
             queue.pop_front();
             return self.send_next(slot);
         }
-        let newest_names_key = carried_names_key.and_then(|id| self.names_key_held(&id));
+        let newest_names_key = carried_names_key.and_then(|id| self.names.names_keys().get(&id));
         let hiding = self.history.hiding();
-        let own_profile = self.own_profile().clone();
+        let own_profile = self.names.own_profile().clone();
         let queue = self.outbox.queues.get_mut(&channel).expect("checked above");
         let next = queue.front().expect("checked above");
         if hiding {

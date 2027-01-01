@@ -16,7 +16,7 @@ impl Engine {
             .chain(self.divergence_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
-            .chain(self.names_ask_wakeup())
+            .chain(self.names.names_ask_wakeup())
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
             .chain(self.calls.calls_wakeup(self.out.clock.now_ms))

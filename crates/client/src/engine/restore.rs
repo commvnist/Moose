@@ -8,7 +8,7 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        let (member_profiles, behind_keys) = self.saved_behind();
+        let (member_profiles, behind_keys) = self.names.saved_behind();
         let channel_ids: BTreeSet<Id> = self
             .groups
             .channels
@@ -128,7 +128,8 @@ impl Engine {
                 .collect(),
             ..Default::default()
         };
-        self.save_names(&mut state);
+        let community = self.replay.community.as_ref();
+        self.names.save(community, &mut state);
         self.groups.save(&mut state);
         self.history.save(&mut state);
         self.save_unsettled(&mut state);
@@ -225,8 +226,12 @@ impl Engine {
                 .map_err(|_| ClientError::Malformed)?;
             engine.pin_root(root);
         }
-        engine.restore_names_waiting(&state.names_keys, &state.names_keys_from);
-        engine.restore_behind(&state.member_profiles, &state.behind_keys);
+        engine
+            .names
+            .restore_waiting(&state.names_keys, &state.names_keys_from);
+        engine
+            .names
+            .restore_behind(&state.member_profiles, &state.behind_keys);
         engine.device.import_store(
             std::mem::take(&mut state.store)
                 .into_iter()
