@@ -387,6 +387,15 @@ impl Engine {
                 },
                 Reply::Messages(m),
             ) => self.thread_page(channel, root, before, m.messages),
+            (
+                Pending::Headlines {
+                    channel,
+                    roots,
+                    before,
+                    page,
+                },
+                Reply::Messages(m),
+            ) => self.headlines_page(channel, roots, before, page, m.messages),
             (Pending::Numbers { channel, ask }, Reply::Messages(m)) => {
                 self.numbers_looked_at(channel, ask, &m.messages);
             }
@@ -460,6 +469,11 @@ impl Engine {
                 next: None,
                 ids: Vec::new(),
                 had: Vec::new(),
+            }),
+            Pending::Headlines { channel, roots, .. } => self.out.tell(Event::HeadlinesRead {
+                channel,
+                roots,
+                whole: false,
             }),
             Pending::Numbers { channel, .. } => self.newest_was_read(channel, true, false),
             // Asked for again on the next connection.

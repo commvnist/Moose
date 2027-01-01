@@ -322,6 +322,33 @@ async fn a_conversation_moves_to_a_members_home_with_its_history_and_members() {
     assert_eq!(state.state, pb::move_state::State::Moved as i32);
 }
 
+#[tokio::test]
+async fn a_moved_conversation_keeps_its_headlines() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    // A conversation takes no thread from its members, but a copy is made of
+    // what is stored.
+    sqlx::query("UPDATE messages SET thread = 100, headline = true WHERE space = $1 AND id = 102")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    chat.at_a_bob.submit(moved).await.unwrap();
+    open_once_landed(&mut at_b_bob, id).await;
+    let kept: Vec<(i64, i64, bool)> =
+        sqlx::query_as("SELECT id, thread, headline FROM messages WHERE space = $1 ORDER BY id")
+            .bind(id as i64)
+            .fetch_all(&b.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, [(100, 0, false), (101, 0, false), (102, 100, true)]);
+}
+
 /// A move marks its copy landed before the process serves it: a member
 /// opening it in between finds it, never "not found".
 #[tokio::test]

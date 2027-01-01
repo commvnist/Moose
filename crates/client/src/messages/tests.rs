@@ -589,6 +589,9 @@ fn short(event: &Event) -> String {
             ..
         } => format!("thread before {before} next {next:?} {ids:?} had {had:?}"),
         Event::PostsRead { before, next, .. } => format!("posts before {before} next {next:?}"),
+        Event::HeadlinesRead { roots, whole, .. } => {
+            format!("headlines of {} roots, whole {whole}", roots.len())
+        }
         Event::Pins { pins, id, .. } => format!("{} pins of {id}", pins.len()),
         Event::ChannelReady { .. } => "ready".into(),
         other => format!("{other:?}"),
@@ -629,6 +632,9 @@ fn asked(request: &Request) -> String {
     }
     if !g.ids.is_empty() {
         said += &format!("ids {:?} ", g.ids);
+    }
+    if !g.headlines_of.is_empty() {
+        said += &format!("headlines of {:?} ", g.headlines_of);
     }
     said.trim_end().into()
 }
@@ -941,4 +947,57 @@ fn a_message_stored_again_under_another_id_is_shown_once() {
     gone(&mut r);
     let (_, events) = page(&mut r, loaded, vec![text(5)]);
     assert_eq!(events, ["message 5", "history to Some(5)"]);
+}
+
+#[test]
+fn headlines_are_read_fifty_roots_and_ten_pages_at_most() {
+    let (mut r, _) = read_with_a_text();
+    let ch = r.channel;
+    let none = Vec::<String>::new();
+    r.e.load_headlines(ch, (9_000..9_051).collect());
+    let first: Vec<u64> = (9_000..9_050).collect();
+    let (asked, told) = gone(&mut r);
+    let of = |roots: &[u64]| format!("limit 100 headlines of {roots:?}");
+    assert_eq!(
+        (&asked[1..], told),
+        (&[of(&first), of(&[9_050])][..], none.clone())
+    );
+    // Deleted by a deletion read since, so nothing opens.
+    let full = |newest: u64| {
+        let rows = (0..100).map(|n| root(ch, newest - n));
+        rows.collect::<Vec<_>>()
+    };
+    let of_one = |at: u8| move |p: &Pending| matches!(p, Pending::Headlines { roots, page, .. } if roots.len() == 1 && *page == at);
+    let mut newest = 100_000;
+    for at in 1..10 {
+        let (asked, told) = page(&mut r, of_one(at), full(newest));
+        let before = newest - 99;
+        assert_eq!(
+            asked,
+            [format!("before {before} limit 100 headlines of [9050]")]
+        );
+        assert!(
+            told.iter().all(|t| t.starts_with("deleted root")),
+            "{told:?}"
+        );
+        newest -= 100;
+    }
+    let (asked, told) = page(&mut r, of_one(10), full(newest));
+    assert_eq!(asked, none);
+    assert_eq!(told.last().unwrap(), "headlines of 1 roots, whole false");
+
+    // A short page is all there is.
+    let (_, told) = page(
+        &mut r,
+        |p| matches!(p, Pending::Headlines { roots, .. } if roots.len() == 50),
+        Vec::new(),
+    );
+    assert_eq!(told, ["headlines of 50 roots, whole true"]);
+
+    r.e.load_headlines(ch, Vec::new());
+    let (asked, told) = gone(&mut r);
+    assert_eq!(
+        (asked, told),
+        (none, vec!["headlines of 0 roots, whole true".to_owned()])
+    );
 }

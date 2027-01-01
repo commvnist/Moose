@@ -3247,11 +3247,11 @@ async fn store_messages(
         }
         let kept: Option<bool> = sqlx::query_scalar(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash, expires_at)
+                                   delete_tag, deletes, deleted_hash, expires_at, headline)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                      CASE WHEN NOT EXISTS (SELECT 1 FROM messages
                                WHERE space = $1 AND sender_device = $4 AND send_id = $9) THEN $9 END,
-                     $10, $11, $12, $13, $14, $15)
+                     $10, $11, $12, $13, $14, $15, $16)
              ON CONFLICT (space, id) DO NOTHING
              RETURNING send_id IS NOT DISTINCT FROM $9",
         )
@@ -3270,6 +3270,8 @@ async fn store_messages(
         .bind(crate::delivery::stored_deletes(&m.deletes))
         .bind(deleted_hash)
         .bind(expires_at)
+        // None without a thread, as a hub takes it.
+        .bind(m.headline && m.thread != 0)
         .fetch_optional(&mut *tx)
         .await?;
         let stored = u64::from(kept.is_some());

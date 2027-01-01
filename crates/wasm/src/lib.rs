@@ -2097,6 +2097,16 @@ impl Session {
             .load_thread(channel as Id, root as u64, before as u64);
     }
 
+    /// Fetches the headlines in the threads the messages `roots` (a JSON
+    /// array) of `channel` root, answered by messages and then a
+    /// headlinesRead event.
+    pub fn load_headlines(&mut self, channel: f64, roots: &str) -> Result<(), JsError> {
+        let roots: Vec<u64> =
+            serde_json::from_str(roots).map_err(|_| JsError::new("roots are a JSON array"))?;
+        self.engine.load_headlines(channel as Id, roots);
+        Ok(())
+    }
+
     /// Fetches the messages `ids` (a JSON array) of `channel` once more, which
     /// the app lost since.
     pub fn load_again(&mut self, channel: f64, ids: &str) -> Result<(), JsError> {
@@ -3635,6 +3645,16 @@ fn event_json(event: &Event) -> Value {
             "next": next,
             "ids": ids,
             "had": had,
+        }),
+        Event::HeadlinesRead {
+            channel,
+            roots,
+            whole,
+        } => json!({
+            "type": "headlinesRead",
+            "channel": channel,
+            "roots": roots,
+            "whole": whole,
         }),
         Event::ReadAnew => json!({"type": "readAnew"}),
         Event::CopiedThrough {

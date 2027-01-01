@@ -800,10 +800,11 @@ pub async fn messages(
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<i64>,
+        bool,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
-                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at, headline
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -828,6 +829,7 @@ pub async fn messages(
         deletes,
         deleted_hash,
         expires_at,
+        headline,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -852,7 +854,7 @@ pub async fn messages(
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
             disappears_after: crate::expiry::lifetime(server_time, expires_at),
-            headline: false,
+            headline,
             release: Vec::new(),
             files: 0,
         });
