@@ -7,7 +7,7 @@ use crate::*;
 impl Engine {
     /// `change`, which a person makes now ([`Asked::as_made`]).
     pub(crate) fn made_now(&self, change: Change) -> Asked {
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             return change.into();
         };
         let renews = self.renews_names_key(&change);
@@ -23,7 +23,9 @@ impl Engine {
         &mut self,
         before: Option<u64>,
     ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
-        self.out.requests.take_waiting_deletions(&self.log, before)
+        self.out
+            .requests
+            .take_waiting_deletions(&self.replay.log, before)
     }
 
     /// The server found something else in the place of the entry sent: the
@@ -48,7 +50,7 @@ impl Engine {
         let around = Around {
             now: self.out.clock.now,
             me: self.identity(),
-            community: self.community.as_ref(),
+            community: self.replay.community.as_ref(),
         };
         let left = self
             .out
@@ -70,9 +72,12 @@ impl Engine {
         let around = Around {
             now: self.out.clock.now,
             me: self.identity(),
-            community: self.community.as_ref(),
+            community: self.replay.community.as_ref(),
         };
-        let settled = self.out.requests.settle_unanswered(&around, &self.log);
+        let settled = self
+            .out
+            .requests
+            .settle_unanswered(&around, &self.replay.log);
         match settled {
             Some(Settled::Landed(entry, change)) => self.named_names_key(&entry, Some(&change)),
             Some(Settled::Lost(lost)) => lost.tell(&mut self.out),
@@ -90,8 +95,8 @@ impl Engine {
         let lost = self.out.requests.look_at_changes(
             self.out.clock,
             &self.keys.identity,
-            self.community.as_ref(),
-            &self.log,
+            self.replay.community.as_ref(),
+            &self.replay.log,
         );
         lost.tell(&mut self.out);
     }

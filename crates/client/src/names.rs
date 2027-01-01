@@ -759,7 +759,8 @@ impl Engine {
     /// The community with its names as members see them: sealed names opened
     /// with the names keys held, placeholders where they don't open.
     pub fn shown_community(&self) -> Option<Community> {
-        self.community
+        self.replay
+            .community
             .as_ref()
             .map(|c| moose_core::names::shown(c, &self.names.names_keys))
     }
@@ -952,7 +953,7 @@ impl Engine {
     }
 
     pub(crate) fn keep_app_set_names(&mut self, before: &mut Engine) {
-        let bound = before.community.as_ref().map(|c| c.bound.clone());
+        let bound = before.replay.community.as_ref().map(|c| c.bound.clone());
         self.names.own_profile = std::mem::take(&mut before.names.own_profile);
         self.names.own_former = std::mem::take(&mut before.names.own_former);
         self.names.behind = std::mem::take(&mut before.names.behind);

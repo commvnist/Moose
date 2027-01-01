@@ -1868,7 +1868,7 @@ pub fn benchmark_engine(
             let engine = Engine::restore(&saved, "chat.example")?;
             fastest = fastest.min(now_ms() - started);
             assert!(
-                engine.member() && !engine.tracker.waiting(),
+                engine.member() && !engine.replay.tracker.waiting(),
                 "not replayed as a member"
             );
         }

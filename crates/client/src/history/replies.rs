@@ -46,7 +46,7 @@ impl Engine {
             Pending::Entries
                 if code == ErrorCode::NotAMember
                     && self.member()
-                    && self.community.is_some()
+                    && self.replay.community.is_some()
                     && !self.join_lost() =>
             {
                 self.set_fetching_entries(false);
@@ -207,7 +207,7 @@ impl Engine {
                 let refused = submitted.clone();
                 // A server that shows it as taken isn't sent another.
                 let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
-                let seen = made && self.out.requests.is_in_the_log(&self.log, &entry);
+                let seen = made && self.out.requests.is_in_the_log(&self.replay.log, &entry);
                 let change =
                     submitted.filter(|_| self.member() && !seen && (!self.retried() || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =

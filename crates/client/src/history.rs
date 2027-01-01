@@ -24,8 +24,11 @@ use trust::{Attestations, Away, AwayAnswers, InCharge};
 
 pub(crate) mod catch_up;
 mod host;
+mod replay;
 mod replies;
 pub(crate) mod trust;
+
+pub(crate) use replay::Replay;
 
 /// Whether `next` is words the person wrote that wait for the person, or for
 /// somebody in charge while a channel is open against the rules or the owner

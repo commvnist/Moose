@@ -8,7 +8,7 @@ impl Engine {
         let out_at = self.groups.slots.get(&slot).and_then(|s| s.out_at);
         candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
         if let Some(s) = self.groups.slots.get(&slot) {
-            let head = self.community.as_ref().map(Head::of);
+            let head = self.replay.community.as_ref().map(Head::of);
             candidates.retain(|c| {
                 let welcome = (c.group.clone(), c.epoch);
                 let early = s.early.get(&welcome).map(|e| e.tried);
@@ -98,7 +98,7 @@ impl Engine {
                 self.sync_slot(slot);
             }
             Err(e) => {
-                let head = self.community.as_ref().map(Head::of);
+                let head = self.replay.community.as_ref().map(Head::of);
                 if let Some(tried) = head.filter(|_| e == EncryptionError::UnknownHead) {
                     let early = &mut self.groups.slots.entry(slot).or_default().early;
                     early.retain(|_, e| e.tried == tried || e.logged > tried.sequence);
@@ -266,7 +266,7 @@ impl Engine {
                     .leaving()
                     .any(|l| (l.channel, l.until) == (channel, until)),
             };
-            !known && self.tracker.read_since(channel, &me, head)
+            !known && self.replay.tracker.read_since(channel, &me, head)
         });
         stays
     }
@@ -587,7 +587,7 @@ impl Engine {
     /// head past the join nothing tells it from a device that reads: the
     /// commit that moves the head takes it out and adds it anew.
     pub(super) fn returned(&self, group: &Group, readers: &Readers) -> BTreeSet<PublicKey> {
-        let (Some(head), Some(c)) = (group.head(), &self.community) else {
+        let (Some(head), Some(c)) = (group.head(), &self.replay.community) else {
             return BTreeSet::new();
         };
         let me = self.device.device_key();

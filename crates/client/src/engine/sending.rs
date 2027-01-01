@@ -250,7 +250,12 @@ impl Engine {
 
     /// How long a text written here now stays.
     fn text_lasting(&self) -> Lasting {
-        Lasting::text(self.community.as_ref().map_or(0, |c| c.message_timer))
+        Lasting::text(
+            self.replay
+                .community
+                .as_ref()
+                .map_or(0, |c| c.message_timer),
+        )
     }
 
     /// Why `content` can't be sent in `channel` as it is made.
@@ -705,7 +710,7 @@ impl Engine {
     ) {
         self.set_time(now_ms);
         let me = self.identity();
-        let sealed = self.community.as_ref().and_then(|c| {
+        let sealed = self.replay.community.as_ref().and_then(|c| {
             let card = c.bot(bot)?;
             let reads = c
                 .channel_permissions(bot, channel, self.out.clock.now)
@@ -1258,7 +1263,7 @@ impl Engine {
         } else {
             None
         };
-        let gossip = self.log.last().cloned();
+        let gossip = self.replay.log.last().cloned();
         let on_hold = self.sending_held();
         let awaiting = self.awaiting_trust(channel);
         let group = self.groups.slots[&slot]
@@ -1434,7 +1439,11 @@ impl Engine {
         let paid = seal.filter(|_| sealed).map(|class| (channel, class));
         let paid = paid.into_iter().chain(mention).collect();
         let mut repeat = false;
-        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let head = self
+            .replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
         let queue = self.outbox.queues.entry(channel).or_default();
         if let Some(Outgoing::Text(text)) = queue.front_mut() {
             repeat = std::mem::replace(&mut text.tried, true);

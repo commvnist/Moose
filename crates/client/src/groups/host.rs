@@ -80,7 +80,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn device(&self) -> &Device {
@@ -301,7 +301,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {

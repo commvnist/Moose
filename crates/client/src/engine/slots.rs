@@ -22,8 +22,8 @@ impl Engine {
 
     /// The readers of `channel` at log sequence `sequence`.
     pub(crate) fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
-        let entry = self.log.get(usize::try_from(sequence).ok()?)?;
-        let mut readers = self.tracker.readers_at(channel, sequence)?;
+        let entry = self.replay.log.get(usize::try_from(sequence).ok()?)?;
+        let mut readers = self.replay.tracker.readers_at(channel, sequence)?;
         readers.head = Head {
             sequence,
             hash: entry_hash(entry),
@@ -32,7 +32,7 @@ impl Engine {
     }
 
     pub(crate) fn current_readers(&self, channel: Id) -> Option<Readers> {
-        self.readers_at(channel, self.community.as_ref()?.head_sequence)
+        self.readers_at(channel, self.replay.community.as_ref()?.head_sequence)
     }
 
     /// The readers of `channel` at the log's head, if this device is one.
@@ -44,10 +44,10 @@ impl Engine {
     }
 
     pub(crate) fn can_read(&self, channel: Id) -> bool {
-        let newest = self.community.as_ref().map(|c| c.head_sequence);
+        let newest = self.replay.community.as_ref().map(|c| c.head_sequence);
         newest.is_some_and(|newest| {
             let me = self.device.device_key();
-            self.tracker.read_since(channel, &me, newest)
+            self.replay.tracker.read_since(channel, &me, newest)
         })
     }
 
@@ -103,7 +103,7 @@ impl Engine {
         let readers = self
             .slot_channels(slot)
             .into_iter()
-            .filter_map(|c| self.tracker.newest(c))
+            .filter_map(|c| self.replay.tracker.newest(c))
             .max()
             .unwrap_or(0);
         let group = if self.shared() {
@@ -144,7 +144,8 @@ impl Engine {
         }
         // Voice channels carry no messages; their call keys come later.
         let text = |channel: &Id| {
-            self.community
+            self.replay
+                .community
                 .as_ref()
                 .and_then(|c| c.channels.get(channel))
                 .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
@@ -278,14 +279,17 @@ impl Engine {
     pub(crate) fn may_send(&self, channel: Id) -> bool {
         let me = self.identity();
         self.can_read(channel)
-            && self.community.as_ref().is_some_and(|c| {
+            && self.replay.community.as_ref().is_some_and(|c| {
                 c.channel_permissions(&me, channel, self.out.clock.now)
                     .contains(Permissions::SEND_MESSAGES)
             })
     }
 
     pub(crate) fn log_head(&self) -> u64 {
-        self.community.as_ref().map_or(0, |c| c.head_sequence)
+        self.replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence)
     }
 
     /// The channels the slot's group carries, by what this device knows.

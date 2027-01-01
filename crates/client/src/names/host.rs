@@ -61,7 +61,7 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.engine.community.as_ref()
+        self.engine.replay.community.as_ref()
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
@@ -236,11 +236,11 @@ impl<'a> NamesView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {
-        &self.0.log
+        &self.0.replay.log
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {

@@ -74,10 +74,11 @@ impl Engine {
             .filter_map(|c| moose_core::address::Host::parse(c).ok())
             .collect();
         let last_moved_at = self
+            .replay
             .community
             .as_ref()?
             .hub_moved_at
-            .and_then(|sequence| self.log.get(usize::try_from(sequence).ok()?))
+            .and_then(|sequence| self.replay.log.get(usize::try_from(sequence).ok()?))
             .and_then(decode_entry)
             .map(|entry| entry.created_at);
         Some(then(&moose_core::placement::Placement {
@@ -212,7 +213,8 @@ impl Engine {
             c.kind == pb::SpaceKind::Community
                 && c.base_permissions(&me).contains(Permissions::ADMINISTRATOR)
         };
-        if self.space() == 0 && self.signed_in() && self.community.as_ref().is_some_and(asks) {
+        if self.space() == 0 && self.signed_in() && self.replay.community.as_ref().is_some_and(asks)
+        {
             self.request(
                 Pending::HostState,
                 Request::GetHostState(pb::GetHostState {}),
@@ -237,7 +239,7 @@ impl Engine {
     /// [`Event::CommunityChanged`] also follows presence and voice, which
     /// change nothing the engine keeps.
     pub fn take_log_moved(&mut self) -> bool {
-        std::mem::take(&mut self.log_moved)
+        std::mem::take(&mut self.replay.log_moved)
     }
 
     /// When a join is dated: once refused, as late as the server takes it,
@@ -380,7 +382,7 @@ impl Engine {
         use moose_core::community::{
             ChannelKind, invite_code_hash, invite_code_key, is_proven_code,
         };
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             return Vec::new();
         };
         let lacks = |kind| !c.channels.values().any(|ch| ch.kind == kind);
@@ -506,7 +508,8 @@ impl Engine {
 
     /// The log's document of this identity lists this device.
     pub fn log_lists_this_device(&self) -> bool {
-        self.community
+        self.replay
+            .community
             .as_ref()
             .and_then(|c| c.members.get(&self.identity()))
             .is_some_and(|m| {
@@ -522,6 +525,7 @@ impl Engine {
     /// device, or holds an older document of this identity.
     pub(super) fn log_needs_document(&self) -> bool {
         let logged = self
+            .replay
             .community
             .as_ref()
             .and_then(|c| c.members.get(&self.identity()))

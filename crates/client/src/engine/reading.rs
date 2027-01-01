@@ -11,7 +11,7 @@ impl Engine {
         self.set_time(now_ms);
         self.news();
         let me = self.identity();
-        let may = self.community.as_ref().is_some_and(|c| {
+        let may = self.replay.community.as_ref().is_some_and(|c| {
             c.channel_permissions(&me, channel, self.out.clock.now)
                 .contains(Permissions::MANAGE_MESSAGES)
         });
@@ -408,7 +408,8 @@ impl Engine {
     }
 
     fn webhook_allowed(&self, channel: Id, sender: &PublicKey, webhook: Id, at: u64) -> Option<Id> {
-        self.community
+        self.replay
+            .community
             .as_ref()?
             .relayed(channel, sender, webhook, at)
             .then_some(webhook)
@@ -421,7 +422,7 @@ impl Engine {
         if !self.relays_posts()
             || !self.member()
             || !self.signed_in()
-            || (self.community.as_ref()).is_none_or(Community::is_conversation)
+            || (self.replay.community.as_ref()).is_none_or(Community::is_conversation)
             || self.is_reading()
         {
             return;
@@ -462,7 +463,7 @@ impl Engine {
         let since = self.stay_since().unwrap_or(0);
         let mut touched = BTreeSet::new();
         for post in posts.into_iter().take(given) {
-            let Some(community) = &self.community else {
+            let Some(community) = &self.replay.community else {
                 break;
             };
             let ours = community
@@ -659,7 +660,7 @@ impl Engine {
                 ..Default::default()
             };
         };
-        let community = self.community.as_ref();
+        let community = self.replay.community.as_ref();
         let own = self.keys.identity.public();
         let clock = self.session.server_clock().at(self.out.clock.now);
         let now_epoch = group.channel_epoch(channel);
@@ -720,7 +721,8 @@ impl Engine {
                 continue;
             }
             if !apart::is_of_some_key(&m) {
-                self.divergence.read_unsettled(&m, None, &own, &self.log);
+                self.divergence
+                    .read_unsettled(&m, None, &own, &self.replay.log);
                 if !m.control {
                     unopened = true;
                     shown += 1;
@@ -728,7 +730,8 @@ impl Engine {
                 continue;
             }
             if m.control {
-                self.divergence.read_unsettled(&m, None, &own, &self.log);
+                self.divergence
+                    .read_unsettled(&m, None, &own, &self.replay.log);
                 // A request made while no reader was online waits here
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
@@ -837,7 +840,8 @@ impl Engine {
                 }
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
-                    self.divergence.read_unsettled(&m, None, &own, &self.log);
+                    self.divergence
+                        .read_unsettled(&m, None, &own, &self.replay.log);
                     if group
                         .keys_unbroken_since(channel)
                         .is_none_or(|oldest| epoch < oldest)
@@ -857,7 +861,8 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
-                    self.divergence.read_unsettled(&m, None, &own, &self.log);
+                    self.divergence
+                        .read_unsettled(&m, None, &own, &self.replay.log);
                     if now_epoch.is_some_and(|now| m.epoch < now)
                         && may_lack_key(group, channel, &m)
                     {
@@ -885,7 +890,8 @@ impl Engine {
                     continue;
                 }
                 Err(_) => {
-                    self.divergence.read_unsettled(&m, None, &own, &self.log);
+                    self.divergence
+                        .read_unsettled(&m, None, &own, &self.replay.log);
                     unopened = true;
                     shown += 1;
                     continue;
@@ -899,7 +905,7 @@ impl Engine {
                 .groups
                 .missing_opened(m.id, self.out.clock.now_ms);
             self.divergence
-                .read_unsettled(&m, Some(&o), &own, &self.log);
+                .read_unsettled(&m, Some(&o), &own, &self.replay.log);
             let opening = FirstOpening::of(&o, m.id, stay);
             if !first_opening(
                 ch,
@@ -1020,7 +1026,7 @@ impl Engine {
         }
         // A bot is no other person: whoever runs it may be one already.
         let of_bot = |c: &Community| c.is_bot(&o.identity);
-        if o.identity != self.identity() && !self.community.as_ref().is_some_and(of_bot) {
+        if o.identity != self.identity() && !self.replay.community.as_ref().is_some_and(of_bot) {
             self.session
                 .server_clock_mut()
                 .signed(o.identity, o.sent_at);
@@ -1100,7 +1106,7 @@ impl Engine {
         sender: PublicKey,
         list: &pb::PinList,
     ) -> bool {
-        let may = self.community.as_ref().is_some_and(|c| {
+        let may = self.replay.community.as_ref().is_some_and(|c| {
             c.channel_permissions(&sender, channel, self.out.clock.now)
                 .contains(Permissions::MANAGE_MESSAGES)
         });

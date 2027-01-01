@@ -56,11 +56,11 @@ impl<'a> HistoryHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {
-        &self.0.log
+        &self.0.replay.log
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
@@ -146,11 +146,11 @@ impl<'a> HistoryView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {
-        &self.0.log
+        &self.0.replay.log
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {

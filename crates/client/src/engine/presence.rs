@@ -34,7 +34,7 @@ impl Engine {
         let around = around(
             &self.keys,
             &self.session,
-            self.community.as_ref(),
+            self.replay.community.as_ref(),
             &self.names,
             self.out.clock,
         );
@@ -180,7 +180,7 @@ impl Engine {
         let around = around(
             &self.keys,
             &self.session,
-            self.community.as_ref(),
+            self.replay.community.as_ref(),
             &self.names,
             self.out.clock,
         );

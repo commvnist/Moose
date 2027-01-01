@@ -46,12 +46,6 @@ pub struct Engine {
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     pub(crate) outbox: outbox::Outbox,
-    /// The log, entry `i` at sequence `i`, and its replay.
-    pub(crate) log: Vec<Signed>,
-    pub(crate) community: Option<Community>,
-    /// Each channel's readers, and what each entry changed in them, so a
-    /// commit's readers can be found for the head it names.
-    pub(crate) tracker: ReaderTracker,
     /// Each text channel's group, as the log replays.
     pub(crate) assignment: Assignment,
     pub(crate) group_names: GroupNames,
@@ -65,13 +59,11 @@ pub struct Engine {
     pub(crate) open_channel: Option<Id>,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
     pub(crate) history: history::History,
+    /// The log held and what replaying it gave.
+    pub(crate) replay: history::Replay,
     pub(crate) groups: groups::Groups,
     /// The clock, the requests, and what goes out.
     pub(crate) out: Out,
-    /// An entry joined the log since [`Engine::take_log_moved`] last
-    /// answered: the app saves the engine then, so a reload while the
-    /// community's servers can't be reached finds the log it showed.
-    pub(crate) log_moved: bool,
 }
 
 impl Engine {
@@ -95,11 +87,6 @@ impl Engine {
             presence: Default::default(),
             moderation: Default::default(),
             outbox: Default::default(),
-            log: Vec::new(),
-            community: None,
-            // Readers matter only once this device is one: a device
-            // joining a long log skips the work before it is listed.
-            tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
             assignment: Assignment::new(GroupMode::PerChannel),
             group_names: GroupNames::default(),
             messages: Default::default(),
@@ -107,15 +94,22 @@ impl Engine {
             unclaimable: BTreeMap::new(),
             open_channel: None,
             history: Default::default(),
+            replay: history::Replay {
+                log: Vec::new(),
+                community: None,
+                // Readers matter only once this device is one: a device
+                // joining a long log skips the work before it is listed.
+                tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
+                log_moved: false,
+            },
             groups: Default::default(),
             out: Default::default(),
-            log_moved: false,
         })
     }
 
     /// The founding entry's hash of this engine's log, once it has one.
     pub fn root_hash(&self) -> Option<moose_core::community::Hash> {
-        self.community.as_ref().map(|c| c.root_hash)
+        self.replay.community.as_ref().map(|c| c.root_hash)
     }
 
     /// Frames to send, in order, and events to show, since the last call.
@@ -136,7 +130,7 @@ impl Engine {
 
     /// The community as this device's log replays, once known.
     pub fn community(&self) -> Option<&Community> {
-        self.community.as_ref()
+        self.replay.community.as_ref()
     }
 
     /// What the app must save, and whether before sending what
@@ -151,7 +145,7 @@ impl Engine {
 
     /// The community's log as replayed so far, oldest first.
     pub fn log(&self) -> &[Signed] {
-        &self.log
+        &self.replay.log
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -170,7 +164,11 @@ impl Engine {
         let me = self.identity();
         self.member()
             && !self.wrong_community()
-            && self.community.as_ref().is_some_and(|c| c.is_member(&me))
+            && self
+                .replay
+                .community
+                .as_ref()
+                .is_some_and(|c| c.is_member(&me))
     }
 
     /// Whether this identity was a member here and has been removed (or
@@ -200,7 +198,7 @@ impl Engine {
     /// The text channels this identity may view, by position then id, with
     /// their names.
     pub fn text_channels(&self) -> Vec<(Id, String)> {
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             return Vec::new();
         };
         let named = self.text_channel_ids().into_iter().map(|id| {
@@ -215,7 +213,7 @@ impl Engine {
     /// Those channels alone: opening every sealed name takes a while, which
     /// whatever only asks where this identity reads needn't wait for.
     pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             return Vec::new();
         };
         let ids = c.channels.keys().copied();
@@ -226,7 +224,7 @@ impl Engine {
 
     /// Whether `channel` is a text channel this identity may view.
     pub(crate) fn reads_texts(&self, channel: Id) -> bool {
-        self.community.as_ref().is_some_and(|c| {
+        self.replay.community.as_ref().is_some_and(|c| {
             c.channels
                 .get(&channel)
                 .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
@@ -242,7 +240,8 @@ impl Engine {
 
     /// Whether `channel` is a forum channel, by the log as replayed so far.
     pub fn is_forum(&self, channel: Id) -> bool {
-        self.community
+        self.replay
+            .community
             .as_ref()
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|ch| ch.forum)

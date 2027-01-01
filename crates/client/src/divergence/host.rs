@@ -63,15 +63,15 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn community_field(&self) -> &Option<Community> {
-        &self.0.community
+        &self.0.replay.community
     }
 
     pub(super) fn log(&self) -> &[Signed] {
-        &self.0.log
+        &self.0.replay.log
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
@@ -357,15 +357,15 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn community_field(&self) -> &Option<Community> {
-        &self.0.community
+        &self.0.replay.community
     }
 
     pub(super) fn log(&self) -> &[Signed] {
-        &self.0.log
+        &self.0.replay.log
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {

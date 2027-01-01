@@ -109,19 +109,19 @@ impl Engine {
     }
 
     pub(crate) fn log_mut(&mut self) -> &mut Vec<Signed> {
-        &mut self.log
+        &mut self.replay.log
     }
 
     pub(crate) fn set_log(&mut self, log: Vec<Signed>) {
-        self.log = log;
+        self.replay.log = log;
     }
 
     pub(crate) fn community_mut(&mut self) -> &mut Option<Community> {
-        &mut self.community
+        &mut self.replay.community
     }
 
     pub(crate) fn set_community(&mut self, community: Option<Community>) {
-        self.community = community;
+        self.replay.community = community;
     }
 
     pub(crate) fn events(&self) -> &Vec<Event> {
@@ -198,7 +198,7 @@ impl Engine {
     }
 
     pub(crate) fn tracker(&self) -> &ReaderTracker {
-        &self.tracker
+        &self.replay.tracker
     }
 
     pub(crate) fn set_names_keys(&mut self, keys: moose_core::names::NamesKeys) {

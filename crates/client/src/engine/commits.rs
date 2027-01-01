@@ -82,7 +82,11 @@ impl Engine {
             self.doubt_group(slot);
             return self.let_go_of_lost(slot, &page);
         }
-        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let head = self
+            .replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
         let mut ask = None;
         for commit in &page.commits {
             let s = &self.groups.slots[&slot];
@@ -306,7 +310,11 @@ impl Engine {
     /// log head where it may mean this device is behind, else told, so a
     /// refusal that stands doesn't send requests without end unseen.
     pub(crate) fn group_refused(&mut self, slot: Id, code: ErrorCode, message: String) {
-        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let head = self
+            .replay
+            .community
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
         let first = self
             .groups
             .slots
@@ -624,7 +632,7 @@ impl Engine {
             self.outside(slot);
             return Ok(());
         }
-        if self.log.is_empty() {
+        if self.replay.log.is_empty() {
             self.idle(slot);
             return Ok(());
         }
@@ -636,7 +644,7 @@ impl Engine {
             }
             Turn::Claiming => return Ok(()),
         }
-        let first = &self.log[0];
+        let first = &self.replay.log[0];
         let start = Head {
             sequence: 0,
             hash: entry_hash(first),

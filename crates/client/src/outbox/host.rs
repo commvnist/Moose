@@ -32,7 +32,7 @@ impl<'a> OutboxHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log_head(&self) -> u64 {
@@ -178,7 +178,7 @@ impl<'a> OutboxView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {

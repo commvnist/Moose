@@ -89,12 +89,12 @@ impl Engine {
     fn settle_before_switch(&mut self, ready: pb::Ready) {
         let has_lacks = self.groups.slots.keys().any(|&s| !self.lacks(s).is_empty());
         let needs = ready.shared_groups != self.shared() && has_lacks;
-        let Some(log) = self.community.clone().filter(|_| needs) else {
+        let Some(log) = self.replay.community.clone().filter(|_| needs) else {
             return self.ready_on(ready);
         };
         let head = ready.head.clone();
         self.session
-            .wait_to_switch(ready, log, self.tracker.clone());
+            .wait_to_switch(ready, log, self.replay.tracker.clone());
         self.look_ahead(head);
     }
 
@@ -181,7 +181,7 @@ impl Engine {
         // Sent on the last connection, they may have been stored.
         self.clear_offered();
         if ready.shared_groups != self.shared() {
-            if self.log.is_empty() {
+            if self.replay.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
                 // device is listed stays.
                 self.assignment = Assignment::new(if ready.shared_groups {
@@ -199,12 +199,18 @@ impl Engine {
         // Signing in where this device last read the community as a
         // member, with no join under way, means it was removed meanwhile.
         if !ready.member
-            && self.community.is_some()
+            && self.replay.community.is_some()
             && matches!(self.session.intent(), Intent::SignIn)
             && !self.join_lost()
         {
             let me = self.identity();
-            if !self.removed() && self.community.as_ref().is_some_and(|c| c.is_member(&me)) {
+            if !self.removed()
+                && self
+                    .replay
+                    .community
+                    .as_ref()
+                    .is_some_and(|c| c.is_member(&me))
+            {
                 self.no_longer_member();
             }
             // The log told of it already.

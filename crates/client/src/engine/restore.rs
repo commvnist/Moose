@@ -60,7 +60,7 @@ impl Engine {
         let names_at = if replay_from > 0 {
             replay_from
         } else {
-            self.tracker.reads_from(&self.device.device_key())
+            self.replay.tracker.reads_from(&self.device.device_key())
         };
         let names = if self.shared() {
             self.group_names.snapshot(&self.assignment, names_at)
@@ -72,7 +72,7 @@ impl Engine {
             device_seed: self.keys.device.to_seed().to_vec(),
             document: Some(self.keys.document.clone()),
             certificate: Some(self.keys.certificate.clone()),
-            log: self.log.clone(),
+            log: self.replay.log.clone(),
             store: self
                 .device
                 .export_store()
@@ -148,13 +148,14 @@ impl Engine {
     pub(super) fn replay_from(&self) -> u64 {
         let device = self.device.device_key();
         let text = |channel: &Id| {
-            self.community
+            self.replay
+                .community
                 .as_ref()
                 .and_then(|c| c.channels.get(channel))
                 .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
         };
         // Voice channels hold no group (their calls' groups aren't kept).
-        let groupless = self.tracker.readers.iter().any(|(channel, r)| {
+        let groupless = self.replay.tracker.readers.iter().any(|(channel, r)| {
             text(channel)
                 && r.devices.contains_key(&device)
                 && !self
@@ -206,7 +207,7 @@ impl Engine {
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
         // Older snapshots saved the group heads as the replay limit, even
         // when a saved channel key still needed readers from before them.
-        engine.tracker = ReaderTracker::with_history().waiting_for(
+        engine.replay.tracker = ReaderTracker::with_history().waiting_for(
             engine.identity(),
             engine.device.device_key(),
             plan.replay_from,
@@ -246,13 +247,13 @@ impl Engine {
         let me = engine.identity();
         engine
             .groups
-            .replayed_openings(engine.community.as_ref(), &me);
+            .replayed_openings(engine.replay.community.as_ref(), &me);
         // Restore the remaining state against the replayed community.
         engine.set_fetching_entries(false);
         engine
             .presence
             .statuses
-            .statuses_were_seen(engine.community.as_ref(), &state.statuses_seen);
+            .statuses_were_seen(engine.replay.community.as_ref(), &state.statuses_seen);
         engine
             .out
             .requests
@@ -286,7 +287,13 @@ impl Engine {
         engine.clear_pending_requests();
         engine.messages.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
-        engine.set_member(engine.community.as_ref().is_some_and(|c| c.is_member(&me)));
+        engine.set_member(
+            engine
+                .replay
+                .community
+                .as_ref()
+                .is_some_and(|c| c.is_member(&me)),
+        );
         engine.restore_names_saved(
             state.names_lacked_since_ms,
             state.names_key_telling.as_ref(),

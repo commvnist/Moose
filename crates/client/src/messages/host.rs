@@ -29,7 +29,7 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -120,7 +120,7 @@ impl<'a> MessagesView<'a> {
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.0.replay.community.as_ref()
     }
 
     pub(super) fn log(&self) -> &[Signed] {

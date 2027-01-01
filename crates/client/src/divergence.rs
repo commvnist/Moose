@@ -223,21 +223,21 @@ impl Engine {
         }) else {
             return false;
         };
-        if self.log.len() <= reaches {
+        if self.replay.log.len() <= reaches {
             // Settled once the log reaches the split.
             self.divergence.pending_side = Some(side);
             return false;
         }
-        if entry_hash(&self.log[base]).as_slice() != previous_hash.as_slice() {
+        if entry_hash(&self.replay.log[base]).as_slice() != previous_hash.as_slice() {
             return false;
         }
-        let lost: Vec<Signed> = self.log.iter().skip(base + 1).cloned().collect();
+        let lost: Vec<Signed> = self.replay.log.iter().skip(base + 1).cloned().collect();
         if let Some(first) = side.entries.first()
             && lost.first().map(entry_hash) == Some(entry_hash(first))
         {
             return false;
         }
-        let Ok(at_fork) = Community::replay(&self.log[..=base]) else {
+        let Ok(at_fork) = Community::replay(&self.replay.log[..=base]) else {
             return false;
         };
         match &side.refused {
@@ -394,7 +394,7 @@ impl Engine {
         if self.divergence.lost_branch.is_empty() {
             return self.carry_offered_branch();
         }
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             return;
         };
         let Some(base) = c.failover_base.as_deref() else {
@@ -458,7 +458,12 @@ impl Engine {
     /// The same for what the hub offers.
     pub(crate) fn carry_offered_branch(&mut self) {
         let offered = std::mem::take(&mut self.divergence.offered_branch);
-        let Some(c) = self.community.as_ref().filter(|_| !offered.is_empty()) else {
+        let Some(c) = self
+            .replay
+            .community
+            .as_ref()
+            .filter(|_| !offered.is_empty())
+        else {
             return;
         };
         if self.carries_already() {
@@ -499,7 +504,7 @@ impl Engine {
 
     /// Queues `lost` in parts, and says how many entries of it the log takes.
     pub(crate) fn carry(&mut self, lost: &[Signed]) -> usize {
-        let Some(mut c) = self.community.clone() else {
+        let Some(mut c) = self.replay.community.clone() else {
             return 0;
         };
         let mut parts: Vec<Vec<Signed>> = vec![Vec::new()];

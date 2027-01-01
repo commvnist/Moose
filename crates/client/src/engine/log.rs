@@ -46,7 +46,7 @@ impl Engine {
         if anew {
             self.remember_anew(&change);
         }
-        let Some(mut c) = self.community.clone().filter(|_| self.member()) else {
+        let Some(mut c) = self.replay.community.clone().filter(|_| self.member()) else {
             self.fail(None, "Join the community first.");
             return false;
         };
@@ -148,7 +148,7 @@ impl Engine {
             self.publish_once_listed();
             return self.submit_next();
         }
-        let Some(c) = &self.community else {
+        let Some(c) = &self.replay.community else {
             self.changes_mut().push_front(Asked { change, made, of });
             return;
         };
@@ -301,21 +301,21 @@ impl Engine {
 
     pub(crate) fn entries(&mut self, e: pb::Entries) {
         self.set_fetching_entries(false);
-        let held = self.log.len();
+        let held = self.replay.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
             if self.wrong_community() {
                 return;
             }
         }
-        let behind = match (&self.community, &e.head) {
+        let behind = match (&self.replay.community, &e.head) {
             (Some(c), Some(head)) => c.head_sequence < head.sequence,
             (None, Some(_)) => true,
             _ => false,
         };
         // Asked on only from further on: entries that don't bring the log on
         // would come again just so.
-        if behind && self.log.len() > held {
+        if behind && self.replay.log.len() > held {
             return self.fetch_entries();
         }
         // Fetched again once the groups have their names.
@@ -378,7 +378,9 @@ impl Engine {
     /// submit what is queued.
     pub(crate) fn caught_up(&mut self) {
         let me = self.identity();
-        let Some(c) = &self.community else { return };
+        let Some(c) = &self.replay.community else {
+            return;
+        };
         let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         let is_member = c.is_member(&me);
         let head = c.head_sequence;
@@ -471,7 +473,7 @@ impl Engine {
         if self.group_names.pending().is_some() {
             return Vec::new();
         }
-        let sequence = self.log.len() as u64;
+        let sequence = self.replay.log.len() as u64;
         // Its signature is checked once, by the replay below, which drops
         // a forged entry; a forged later sequence costs only a fetch.
         let Some(decoded) = decode_entry(entry) else {
@@ -494,7 +496,7 @@ impl Engine {
         let opened = self.judge_opening(entry, &decoded);
         let blind = self.members_in_no_channel(&decoded);
         let passed_over = self.passed_over(&decoded);
-        let applied = match &mut self.community {
+        let applied = match &mut self.replay.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.session.wrong_root(&c.root_hash) => {
                     self.mark_wrong_community();
@@ -504,7 +506,7 @@ impl Engine {
                     return Vec::new();
                 }
                 found => found.map(|(c, _)| {
-                    self.community = Some(c);
+                    self.replay.community = Some(c);
                     LogEffect::AccessChanged
                 }),
             },
@@ -523,7 +525,7 @@ impl Engine {
                 return Vec::new();
             }
         };
-        self.log.push(entry.clone());
+        self.replay.log.push(entry.clone());
         if matches!(decoded.change, Some(Change::Kick(_) | Change::Ban(_))) {
             self.rounds_forgotten();
         }
@@ -540,7 +542,7 @@ impl Engine {
             self.moved_on(slot);
         }
         self.learn_names_keys();
-        self.log_moved = true;
+        self.replay.log_moved = true;
         self.offer_logged_document(&decoded);
         if let LogEffect::IdentityRotated { old, new } = &effect {
             self.renamed(*old, *new);
@@ -595,7 +597,7 @@ impl Engine {
             self.out.tell(Event::MessageDeleted { channel, id });
         }
         if let Some(Change::LostBranch(carried)) = &decoded.change {
-            let c = self.community.as_ref();
+            let c = self.replay.community.as_ref();
             let left_out = |e: &Signed| c.is_some_and(|c| c.left_out(e));
             let there = carried.entries.iter().filter(|e| !left_out(e));
             let there: Vec<Signed> = there.cloned().collect();
@@ -612,11 +614,11 @@ impl Engine {
                 space: hub.space,
             });
         }
-        let c = self.community.as_ref().expect("applied above");
-        let was_waiting = self.tracker.waiting();
-        let mut changed = self.tracker.observe(c, &effect, &|_| None);
-        if !self.tracker.waiting() {
-            let change = self.assignment.update(c, &self.tracker, &changed);
+        let c = self.replay.community.as_ref().expect("applied above");
+        let was_waiting = self.replay.tracker.waiting();
+        let mut changed = self.replay.tracker.observe(c, &effect, &|_| None);
+        if !self.replay.tracker.waiting() {
+            let change = self.assignment.update(c, &self.replay.tracker, &changed);
             if self.shared() {
                 if was_waiting && sequence > 0 {
                     // Started part way: the groups found here are named
@@ -643,7 +645,11 @@ impl Engine {
     /// channels whose readers changed follow, and queued changes go on.
     pub(crate) fn after_entry(&mut self, changed: Vec<Id>) {
         let me = self.identity();
-        let member = self.community.as_ref().is_some_and(|c| c.is_member(&me));
+        let member = self
+            .replay
+            .community
+            .as_ref()
+            .is_some_and(|c| c.is_member(&me));
         if !self.member() && member {
             return self.caught_up();
         }
@@ -787,7 +793,7 @@ impl Engine {
             self.groups.slots.entry(name).or_default().started_at = Some(sequence);
         }
         let me = self.device.device_key();
-        let readers = &self.tracker.readers;
+        let readers = &self.replay.tracker.readers;
         let reads = |c: Id| {
             let of = readers.get(&c);
             of.is_some_and(|r| r.devices.contains_key(&me))
@@ -887,11 +893,11 @@ impl Engine {
         for ch in self.messages.channels.values_mut() {
             ch.ready = false;
         }
-        let log = std::mem::take(&mut self.log);
+        let log = std::mem::take(&mut self.replay.log);
         let events = self.out.events_waiting();
-        self.community = None;
+        self.replay.community = None;
         self.reset_names_keys_named();
-        self.tracker = ReaderTracker::with_history();
+        self.replay.tracker = ReaderTracker::with_history();
         self.assignment = Assignment::new(mode);
         self.group_names.reset_checkpoint();
         self.groups.replay_openings();
@@ -899,7 +905,8 @@ impl Engine {
             let _ = self.take_entry(entry);
         }
         let me = self.identity();
-        self.groups.replayed_openings(self.community.as_ref(), &me);
+        self.groups
+            .replayed_openings(self.replay.community.as_ref(), &me);
         self.out.forget_events_after(events);
         Ok(())
     }

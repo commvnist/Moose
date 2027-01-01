@@ -21,7 +21,7 @@ impl Engine {
             // While fetching, the fetch brings it, but for one in the place of
             // an entry this log holds: only what follows that is fetched.
             Some(E::EntryAppended(entry)) if self.fetching_entries() => {
-                let held = self.log.len() as u64;
+                let held = self.replay.log.len() as u64;
                 if decode_entry(&entry).is_some_and(|e| e.sequence < held) {
                     let _ = self.take_entry(&entry);
                 }
@@ -34,7 +34,7 @@ impl Engine {
                 // Readers changed, or a device that had no key packages of use
                 // published some: ask for every missing device again.
                 self.unclaimable.clear();
-                if self.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
+                if self.replay.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
                     self.fetch_entries();
                 }
                 let slot = self.named_slot(b.group, b.channel);
@@ -42,7 +42,11 @@ impl Engine {
                     self.moved_on(slot);
                 }
                 // A notice that only names a device to add ranks no one.
-                let most = self.community.as_ref().map_or(0, |c| c.channels.len());
+                let most = self
+                    .replay
+                    .community
+                    .as_ref()
+                    .map_or(0, |c| c.channels.len());
                 let room = self.groups.slots.len() < most + MAX_UNKNOWN_CHANNELS;
                 if let Some(slot) = slot
                     .filter(|_| !b.ranked.is_empty())
@@ -126,7 +130,8 @@ impl Engine {
     /// few it may be about to bring.
     fn has_room_for(&self, channel: Id) -> bool {
         let known = |id: &Id| {
-            self.community
+            self.replay
+                .community
                 .as_ref()
                 .is_some_and(|c| c.channels.contains_key(id))
         };
@@ -248,7 +253,7 @@ impl Engine {
             // gone sends nothing new.
             Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
                 Ok(o)
-                    if self.community.as_ref().is_some_and(|c| {
+                    if self.replay.community.as_ref().is_some_and(|c| {
                         c.is_member(&o.identity)
                             && c.sender_known(&o.identity, &o.device, m.server_time)
                     }) =>
@@ -260,7 +265,7 @@ impl Engine {
                 Ok(o)
                     if !m.control
                         && o.channel == channel
-                        && sent_by_member(self.community.as_ref(), &o, m.server_time) =>
+                        && sent_by_member(self.replay.community.as_ref(), &o, m.server_time) =>
                 {
                     ch.late.insert(m.id);
                     return;
@@ -289,7 +294,7 @@ impl Engine {
                         .stays_row_came(m.id);
                 }
                 self.divergence
-                    .read_unsettled(&m, Some(&opened), &me, &self.log);
+                    .read_unsettled(&m, Some(&opened), &me, &self.replay.log);
                 if m.deletion && ch.deletions_caught_up {
                     ch.heard_deletions = ch.heard_deletions.max(Some(m.id));
                 }

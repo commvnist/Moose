@@ -12,7 +12,7 @@ impl Engine {
     fn session_parts(&mut self) -> (&mut Session, Around<'_>, &mut Out) {
         let around = Around {
             fetching: self.fetching_entries(),
-            community: self.community.as_ref(),
+            community: self.replay.community.as_ref(),
             identity: &self.keys.identity,
             clock: self.out.clock,
         };
@@ -66,7 +66,7 @@ impl Engine {
     /// The hub this conversation's log names, if it isn't this engine's
     /// server and space (the ones left, while reading a replica).
     pub(crate) fn moved_away(&self) -> Option<Hub> {
-        self.session.moved_away(self.community.as_ref())
+        self.session.moved_away(self.replay.community.as_ref())
     }
 
     /// Reads this conversation or community from a replica, `space` on
