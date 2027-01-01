@@ -26,6 +26,11 @@ test("a call through the hub names what was called too early, and reaches the wo
     readFrom: () => void called.push("readFrom"),
     unrelay: () => void called.push("unrelay"),
     published: async () => null,
+    tellFriends: async () => void called.push("tellFriends"),
+    syncInbox: async () => void called.push("syncInbox"),
+    viewOf: () => {
+      throw new Error("not called");
+    },
     account: async () => new Response(),
     keepChoice: async () => void called.push("keepChoice"),
     syncVault: async () => true,

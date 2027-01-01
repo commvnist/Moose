@@ -3,9 +3,13 @@
 // must not call any of it as they load: until then each throws.
 
 import type { View } from "../shared/protocol";
+import type { Session } from "../wasm/moose_wasm.js";
 import type { Conn, Space } from "./conn";
 
 export interface Hub {
+  tellFriends: () => Promise<unknown>;
+  syncInbox: () => Promise<void>;
+  viewOf: (session: Session) => View;
   account: (method: string, path: string) => Promise<Response>;
   keepChoice: () => Promise<void>;
   syncVault: (item: "blocked" | "verified") => Promise<boolean>;
@@ -49,6 +53,9 @@ export const hub: Hub = {
   unrelay: early("unrelay"),
   published: early("published"),
   api: early("api"),
+  tellFriends: early("tellFriends"),
+  syncInbox: early("syncInbox"),
+  viewOf: early("viewOf"),
   account: early("account"),
   keepChoice: early("keepChoice"),
   syncVault: early("syncVault"),
