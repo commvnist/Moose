@@ -12,6 +12,7 @@ mod history;
 mod joining;
 mod log;
 mod names;
+mod outbox;
 mod presence;
 mod pump;
 mod queue;
@@ -47,7 +48,7 @@ pub struct Engine {
     presence: crate::presence::Presence,
     pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
-    pub(crate) outbox: outbox::Outbox,
+    pub(crate) outbox: crate::outbox::Outbox,
     /// Which group each channel is in.
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.

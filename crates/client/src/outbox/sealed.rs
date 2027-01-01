@@ -242,7 +242,7 @@ impl std::fmt::Debug for Sealing {
 impl Outbox {
     /// Sends texts sealed where the server allows it (decision record
     /// 0006), or stops; texts already queued follow the setting when sent.
-    pub(super) fn set_sealed_sending(&mut self, on: bool) {
+    pub(crate) fn set_sealed_sending(&mut self, on: bool) {
         self.sealing.on = on;
         if !on {
             self.sealing.fetch_at = None;
@@ -253,14 +253,14 @@ impl Outbox {
     /// encoded `ClientFrame`: POST each to `https://{server}/v1/sealed`
     /// and pass the answer's body to [`Engine::receive`], or call
     /// [`Engine::sealed_unposted`] when it couldn't be posted.
-    pub(super) fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.sealing.out.drain(..).collect()
     }
 
     /// The sealed request `id` couldn't be posted (no answer, or one that
     /// isn't a frame): it is tried again later, with the same tokens and
     /// send id, so the server stores it once. Answers whether to pump.
-    pub(super) fn sealed_unposted(
+    pub(crate) fn sealed_unposted(
         &mut self,
         host: &mut OutboxHost<'_>,
         id: u64,
@@ -291,7 +291,7 @@ impl Outbox {
     /// older server, or one rolled back to it), so request `id` stored
     /// nothing: it and every later text go signed in on this connection.
     /// Answers whether to pump.
-    pub(super) fn sealed_not_served(
+    pub(crate) fn sealed_not_served(
         &mut self,
         host: &mut OutboxHost<'_>,
         id: u64,
@@ -315,7 +315,7 @@ impl Outbox {
     }
 
     /// Whether texts in `channel` may go sealed now, tokens aside.
-    pub(super) fn seals_in(&self, view: &OutboxView<'_>, channel: Id) -> bool {
+    pub(crate) fn seals_in(&self, view: &OutboxView<'_>, channel: Id) -> bool {
         self.seals_deletions(view, channel)
             && !self.sealing.signed_only.contains(&channel)
             && view
@@ -326,7 +326,7 @@ impl Outbox {
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
     /// wherever a text may, and in slow mode.
-    pub(super) fn seals_deletions(&self, view: &OutboxView<'_>, channel: Id) -> bool {
+    pub(crate) fn seals_deletions(&self, view: &OutboxView<'_>, channel: Id) -> bool {
         let s = &self.sealing;
         s.on && !s.refused
             && !view.relaying()
@@ -340,7 +340,7 @@ impl Outbox {
 
     /// How the deletion `text` goes out of `channel` now, passing over what
     /// was refused or can't be paid for.
-    pub(super) fn deletion_plan(
+    pub(crate) fn deletion_plan(
         &mut self,
         host: &mut OutboxHost<'_>,
         channel: Id,
@@ -410,7 +410,7 @@ impl Outbox {
 
     /// How long `content` is once it is sealed, or a little longer, never less:
     /// a text that takes more tokens than it asked for would go signed in.
-    pub(super) fn sealed_bytes(&self, view: &OutboxView<'_>, content: &pb::Content) -> usize {
+    pub(crate) fn sealed_bytes(&self, view: &OutboxView<'_>, content: &pb::Content) -> usize {
         // Keys, times, the signature and what frames them all, at most.
         const REST: usize = 360;
         let head = view.log().last().map_or(0, |e| e.encoded_len());
@@ -421,7 +421,7 @@ impl Outbox {
     /// How a text of about `bytes` sealed goes out in `channel`, before it is
     /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
-    pub(super) fn text_plan(
+    pub(crate) fn text_plan(
         &mut self,
         host: &mut OutboxHost<'_>,
         channel: Id,
@@ -516,7 +516,7 @@ impl Outbox {
     }
 
     /// Announces the files waiting, each sealed where the wallet pays for it.
-    pub(super) fn start_uploads(&mut self, host: &mut OutboxHost<'_>) {
+    pub(crate) fn start_uploads(&mut self, host: &mut OutboxHost<'_>) {
         while let Some(upload) = self.sealing.uploads.front() {
             let (channel, count) = (upload.channel, tokens::tokens_for_upload(upload.size));
             let tries = upload.refusals < UPLOAD_REFUSALS && self.seals_in(&host.view(), channel);
@@ -544,7 +544,7 @@ impl Outbox {
 
     /// The server refused `upload`'s tokens or, with another `code`, the file
     /// itself: whether it is announced again.
-    pub(super) fn sealed_upload_refused(&mut self, mut upload: Upload, code: ErrorCode) -> bool {
+    pub(crate) fn sealed_upload_refused(&mut self, mut upload: Upload, code: ErrorCode) -> bool {
         match code {
             ErrorCode::StaleToken => self.sealing.clear_wallet(),
             ErrorCode::NotPermitted | ErrorCode::Malformed => {}
@@ -556,25 +556,25 @@ impl Outbox {
     }
 
     /// Queues a file to announce.
-    pub(super) fn upload(&mut self, upload: Upload) {
+    pub(crate) fn upload(&mut self, upload: Upload) {
         self.sealing.uploads.push_back(upload);
     }
 
     /// The files that wait for tokens, which are forgotten.
-    pub(super) fn uploads_dropped(&mut self) -> Vec<u64> {
+    pub(crate) fn uploads_dropped(&mut self) -> Vec<u64> {
         let waiting = self.sealing.uploads.drain(..);
         waiting.map(|u| u.handle).collect()
     }
 
     /// The server took a file; `secret` is empty for one uploaded signed in.
-    pub(super) fn uploaded(&mut self, blob: &[u8], secret: Vec<u8>) {
+    pub(crate) fn uploaded(&mut self, blob: &[u8], secret: Vec<u8>) {
         if !secret.is_empty() {
             self.sealing.secrets.insert(blob.to_vec(), secret);
         }
     }
 
     /// The attach secret of each of `files`, empty for one uploaded signed in.
-    pub(super) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
+    pub(crate) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
         let secret = |f: &pb::Attachment| self.sealing.secrets.get(&f.blob).cloned();
         files
             .iter()
@@ -583,13 +583,13 @@ impl Outbox {
     }
 
     #[cfg(test)]
-    pub(super) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
+    pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
         self.sealing.secrets.insert(blob.to_vec(), secret);
     }
 
     /// Knows the attach secrets of `files` again, for a message of an earlier
     /// run that is to be sent anew.
-    pub(super) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
+    pub(crate) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
         for (file, secret) in files.iter().zip(secrets).filter(|(_, s)| !s.is_empty()) {
             let known = &mut self.sealing.secrets;
             known.insert(file.blob.clone(), secret.clone());
@@ -598,13 +598,13 @@ impl Outbox {
 
     /// A file went with a message, or was given up: its secret, if it was
     /// uploaded sealed, which is forgotten.
-    pub(super) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
         self.sealing.secrets.remove(blob)
     }
 
     /// Takes `count` tokens of `class` for `channel`, if the wallet holds
     /// them all.
-    pub(super) fn pay(
+    pub(crate) fn pay(
         &mut self,
         channel: Id,
         class: Class,
@@ -726,7 +726,7 @@ impl Outbox {
 
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
-    pub(super) fn sealing_tick(&mut self, host: &mut OutboxHost<'_>) {
+    pub(crate) fn sealing_tick(&mut self, host: &mut OutboxHost<'_>) {
         if !self.fetches_tokens(&host.view()) {
             return;
         }
@@ -816,7 +816,7 @@ impl Outbox {
     /// `asked_ms`: if those still haven't come they aren't waited for, and
     /// count for nothing when they do. Texts in every channel go signed in
     /// until a later fetch brings some.
-    pub(super) fn tokens_unanswered(&mut self, host: &mut OutboxHost<'_>, asked_ms: u64) {
+    pub(crate) fn tokens_unanswered(&mut self, host: &mut OutboxHost<'_>, asked_ms: u64) {
         let s = &self.sealing;
         if !s.overdue || s.asked_ms != asked_ms {
             return;
@@ -841,7 +841,7 @@ impl Outbox {
 
     /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
     /// made at a time: the answer to it goes on with the next.
-    pub(super) fn sealing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
+    pub(crate) fn sealing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
         if !self.fetches_tokens(view) {
             return None;
         }
@@ -865,7 +865,7 @@ impl Outbox {
     /// and for rights as new as its log's are taken: a server could
     /// otherwise give one member tokens of another hour than everyone else,
     /// and know their texts by it.
-    pub(super) fn tokens_came(&mut self, host: &mut OutboxHost<'_>, answer: pb::SendTokens) {
+    pub(crate) fn tokens_came(&mut self, host: &mut OutboxHost<'_>, answer: pb::SendTokens) {
         let Some(asked) = self.sealing.fetching.take() else {
             return;
         };
@@ -928,7 +928,7 @@ impl Outbox {
     /// The server refused a token fetch: one that predates sealed sending
     /// is not asked again on this connection; otherwise texts go signed in
     /// until the next fetch.
-    pub(super) fn tokens_refused(&mut self, host: &mut OutboxHost<'_>, code: ErrorCode) {
+    pub(crate) fn tokens_refused(&mut self, host: &mut OutboxHost<'_>, code: ErrorCode) {
         let asked = self.sealing.fetching.take().unwrap_or_default();
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
             self.sealing.refused = true;
@@ -955,7 +955,7 @@ impl Outbox {
     /// A sealed text paid for with tokens of `paid` was refused with `code`:
     /// whether it goes again (its tokens were stale, or it must go signed
     /// in).
-    pub(super) fn sealed_refused(
+    pub(crate) fn sealed_refused(
         &mut self,
         channel: Id,
         paid: &[(Id, Class)],
@@ -985,7 +985,7 @@ impl Outbox {
 
     /// The sealed deletion at the head of `channel`'s queue was refused
     /// with `code`: whether it goes again, paid for in the next way.
-    pub(super) fn sealed_deletion_refused(
+    pub(crate) fn sealed_deletion_refused(
         &mut self,
         host: &mut OutboxHost<'_>,
         channel: Id,
@@ -1026,7 +1026,7 @@ impl Outbox {
 
     /// A message another member sealed named `key` as its server's token
     /// key: told once when it differs from the one this device was given.
-    pub(super) fn token_key_heard(&mut self, host: &mut OutboxHost<'_>, key: Option<[u8; 32]>) {
+    pub(crate) fn token_key_heard(&mut self, host: &mut OutboxHost<'_>, key: Option<[u8; 32]>) {
         let (Some(theirs), Some(mine)) = (key, self.sealing.key) else {
             return;
         };
@@ -1040,7 +1040,7 @@ impl Outbox {
 
     /// Routes a request to the sealed outbox if it is one; gives it back
     /// otherwise.
-    pub(super) fn route_sealed(
+    pub(crate) fn route_sealed(
         &mut self,
         host: &mut OutboxHost<'_>,
         id: u64,
@@ -1069,7 +1069,7 @@ impl Outbox {
     /// Clears what a connection held: fetches and posts in flight, and a
     /// server's refusal of sealed sending, asked again on the next one
     /// (the server may have been upgraded meanwhile).
-    pub(super) fn sealing_disconnected(&mut self) {
+    pub(crate) fn sealing_disconnected(&mut self) {
         self.sealing.refused = false;
         self.sealing.withheld = false;
         self.sealing.fetching = None;
@@ -1080,7 +1080,7 @@ impl Outbox {
 
     /// The community went on at another server, whose tokens and token key
     /// are its own. Members may name the key of the one before for a while.
-    pub(super) fn sealing_moved(&mut self, host: &mut OutboxHost<'_>) {
+    pub(crate) fn sealing_moved(&mut self, host: &mut OutboxHost<'_>) {
         let before = std::mem::take(&mut self.sealing);
         self.sealing.on = before.on;
         self.sealing.told = before.told;
@@ -1091,12 +1091,12 @@ impl Outbox {
 
     /// Signed in on a new connection: posts that failed before say nothing
     /// of the server now, so a text's next failure waits as its first did.
-    pub(super) fn sealing_reached(&mut self) {
+    pub(crate) fn sealing_reached(&mut self) {
         self.sealing.tries.clear();
     }
 
     /// A sealed message was accepted: its retries are forgotten.
-    pub(super) fn sealed_accepted(&mut self, send_id: &[u8]) {
+    pub(crate) fn sealed_accepted(&mut self, send_id: &[u8]) {
         self.sealing.tries.remove(send_id);
     }
 }

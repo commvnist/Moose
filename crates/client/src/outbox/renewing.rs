@@ -42,7 +42,7 @@ pub(crate) struct Renewing {
 
 impl Outbox {
     /// The server asks for one.
-    pub(super) fn asked_to_renew_rights(&mut self, view: &OutboxView<'_>) {
+    pub(crate) fn asked_to_renew_rights(&mut self, view: &OutboxView<'_>) {
         let Some(c) = view.community().filter(|_| self.may_renew_rights(view)) else {
             return;
         };
@@ -86,14 +86,14 @@ impl Outbox {
 
     /// Whether one this app is about to write is still needed: nothing has
     /// ended tokens since it was asked.
-    pub(super) fn renewal_is_due(&self, view: &OutboxView<'_>) -> bool {
+    pub(crate) fn renewal_is_due(&self, view: &OutboxView<'_>) -> bool {
         let rights = view.community().map(|c| c.rights);
         self.may_renew_rights(view)
             && self.renewing.is_some_and(|r| Some(r.rights) == rights)
             && !self.renewed_enough(view)
     }
 
-    pub(super) fn renewing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
+    pub(crate) fn renewing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
         let r = self.renewing.filter(|r| r.at != u64::MAX)?;
         // What is under way may end them as well.
         let waits = view.submitting() || !view.changes_empty();
@@ -101,7 +101,7 @@ impl Outbox {
     }
 
     /// Sets up the entry, answering whether the engine should submit it.
-    pub(super) fn renewing_tick(&mut self, host: &mut OutboxHost<'_>) -> bool {
+    pub(crate) fn renewing_tick(&mut self, host: &mut OutboxHost<'_>) -> bool {
         let wakeup = self.renewing_wakeup(&host.view());
         if !wakeup.is_some_and(|at| host.now_ms() >= at) {
             return false;
@@ -119,13 +119,13 @@ impl Outbox {
 
     /// One not sent, or whose answer was lost, isn't kept for the next
     /// connection: the server asks again there if none landed.
-    pub(super) fn renewing_disconnected(&mut self, host: &mut OutboxHost<'_>) {
+    pub(crate) fn renewing_disconnected(&mut self, host: &mut OutboxHost<'_>) {
         self.renewing = None;
         host.drop_renewal_changes();
     }
 
     /// The entry was taken, or refused: the server asks again if it must.
-    pub(super) fn renewing_over(&mut self) {
+    pub(crate) fn renewing_over(&mut self) {
         self.renewing = None;
     }
 }
