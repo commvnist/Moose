@@ -29,8 +29,8 @@ use moose_core::names;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::called::Called;
-use super::host::{NamesHost, NamesView};
-use super::{Around, Names};
+use super::{Around, Names, ToSubmit};
+use crate::out::Out;
 use crate::random_below;
 use crate::{Id, Keep, Queued, decode_entry, entry_hash};
 
@@ -214,35 +214,40 @@ fn bound(
 impl Names {
     /// Sets this member's own profile, which every text of theirs carries;
     /// empty sends none (a member under its identity key).
-    pub(crate) fn set_member_profile(&mut self, host: &mut NamesHost<'_>, profile: Vec<u8>) {
+    pub(crate) fn set_member_profile(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        offline: Option<bool>,
+        profile: Vec<u8>,
+    ) {
         if self.own_profile != profile {
             self.own_profile = profile.clone();
             // Shown for this member here too, as others see it.
-            self.keep_profile(host, &profile, false);
-            self.plan_binding(host);
+            self.keep_profile(around, out, &profile, false);
+            self.plan_binding(around, offline);
         }
     }
 
     /// The identities this member had before, where their member key stayed as
     /// they changed their keys: one that the log binds it to is no one else's.
-    pub(crate) fn set_own_former(&mut self, host: &mut NamesHost<'_>, former: Vec<PublicKey>) {
+    pub(crate) fn set_own_former(&mut self, me: PublicKey, out: &mut Out, former: Vec<PublicKey>) {
         self.own_former = former;
-        let me = host.identity();
         let former = &self.own_former;
         if let Some(b) = self.behind.get_mut(&me) {
             let seen = b.others.len();
             b.others.retain(|(_, o)| !former.contains(&o.identity_key));
             if b.others.len() != seen {
-                self.behind_changed(host);
+                self.behind_changed(out);
             }
         }
     }
 
     /// Whether somebody else may be using this member's own key: the log binds
     /// it to an identity that was never theirs, or a text under it named one.
-    pub(crate) fn own_key_taken(&self, view: &NamesView<'_>) -> bool {
-        let me = view.identity();
-        let here = view.member() && view.community().is_some();
+    pub(crate) fn own_key_taken(&self, around: &Around<'_>) -> bool {
+        let me = around.me();
+        let here = around.session.member() && around.community().is_some();
         let own = member::open_profile(&self.own_profile, &me).ok();
         let Some((own, salt)) = own
             .filter(|_| here)
@@ -255,7 +260,7 @@ impl Names {
             all.any(|who| member::commitment(&salt, &me, who) == *by)
         };
         let mut bound = self
-            .bound_by(&view.around(), &me)
+            .bound_by(around, &me)
             .into_iter()
             .chain(self.lost_by(&me));
         let seen = self.behind.get(&me);
@@ -367,8 +372,8 @@ impl Names {
 
     /// Whether a message was written once the log had bound `member`'s key, as
     /// far as that shows. Its place in a log that lost to another says nothing.
-    fn written_since(&self, view: &NamesView<'_>, member: &PublicKey, written: &Written) -> bool {
-        let at = view.community().and_then(|c| c.bound_at.get(member));
+    fn written_since(&self, around: &Around<'_>, member: &PublicKey, written: &Written) -> bool {
+        let at = around.community().and_then(|c| c.bound_at.get(member));
         let Some(at) = at else {
             return false;
         };
@@ -376,7 +381,7 @@ impl Names {
             let sequence = decode_entry(head).map_or(0, |e| e.sequence);
             let ours = usize::try_from(sequence)
                 .ok()
-                .and_then(|n| view.log().get(n));
+                .and_then(|n| around.log().get(n));
             sequence >= at.sequence && ours.is_some_and(|o| entry_hash(o) == entry_hash(head))
         };
         !at.was_here
@@ -388,14 +393,13 @@ impl Names {
     /// signed changes of keys may show to be one person.
     pub(crate) fn both_behind(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         member: &PublicKey,
     ) -> Option<(&Profile, Vec<&Profile>)> {
         let b = self.behind.get(member)?;
-        let not = b.bound(member, self.bound_by(&view.around(), member)) == Bound::Not;
+        let not = b.bound(member, self.bound_by(around, member)) == Bound::Not;
         let others: Vec<_> = b.others.iter().map(|(_, other)| other).collect();
-        (!not && !others.is_empty() && self.doubted(&view.around(), member))
-            .then_some((&b.profile, others))
+        (!not && !others.is_empty() && self.doubted(around, member)).then_some((&b.profile, others))
     }
 
     /// Whether the doubt about `member` arose since this app started.
@@ -415,13 +419,14 @@ impl Names {
     /// newer one is a question of its own.
     pub(crate) fn settle_behind(
         &mut self,
-        host: &mut NamesHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         member: &PublicKey,
         held: &PublicKey,
         other: &PublicKey,
         newer: bool,
     ) -> bool {
-        let both = self.both_behind(&host.view(), member);
+        let both = self.both_behind(around, member);
         if both.is_none_or(|(counts, _)| counts.identity_key != *held) {
             return false;
         }
@@ -438,31 +443,32 @@ impl Names {
         } else {
             b.before.insert(0, profile.identity_key);
         }
-        self.behind_changed(host);
+        self.behind_changed(out);
         true
     }
 
-    fn behind_changed(&mut self, host: &mut NamesHost<'_>) {
+    fn behind_changed(&mut self, out: &mut Out) {
         self.names_moved = true;
-        host.keep(Keep::State);
+        out.keep(Keep::State);
     }
 
     /// The profile a text from `member` carried, or, `sealed`, as one from
     /// before 0.18 has it.
     pub(crate) fn offer_profile(
         &mut self,
-        host: &mut NamesHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         member: &PublicKey,
         plain: &[u8],
         sealed: &[u8],
         written: &Written,
     ) {
-        if self.is_identity(&host.view().around(), member) {
+        if self.is_identity(around, member) {
             // The log says who they are, and no text anything else.
             return;
         }
         // From 0.18 on every app puts its salt there.
-        let late = !plain.is_empty() || self.written_since(&host.view(), member, written);
+        let late = !plain.is_empty() || self.written_since(around, member, written);
         let opened;
         let plain = match (plain, sealed) {
             ([], []) => return,
@@ -481,20 +487,20 @@ impl Names {
             (b.plain == plain && (b.late || !late)) || others.any(|(other, _)| other == plain)
         });
         if !same && member::open_profile(plain, member).is_ok() {
-            self.keep_profile(host, plain, late);
+            self.keep_profile(around, out, plain, late);
         }
     }
 
     /// Keeps a profile; one that doesn't check is dropped. `late`: it was written
     /// after the key was bound, which counts against one without a salt.
-    fn keep_profile(&mut self, host: &mut NamesHost<'_>, plain: &[u8], late: bool) {
+    fn keep_profile(&mut self, around: &Around<'_>, out: &mut Out, plain: &[u8], late: bool) {
         let Ok((member, profile)) = member::read_profile(plain) else {
             return;
         };
-        let by = self.bound_by(&host.view().around(), &member).copied();
-        let own = self.is_own(&host.view().around(), &member, &profile);
-        let mine = self.shows_own(&host.view().around(), &member);
-        let doubted = self.doubted(&host.view().around(), &member);
+        let by = self.bound_by(around, &member).copied();
+        let own = self.is_own(around, &member, &profile);
+        let mine = self.shows_own(around, &member);
+        let doubted = self.doubted(around, &member);
         let is = bound(&profile, &[], &member, by.as_ref());
         let late = late && is == Bound::Untold;
         let plain = plain.to_vec();
@@ -511,7 +517,7 @@ impl Names {
                 fresh: true,
             };
             self.behind.insert(member, behind);
-            return self.behind_changed(host);
+            return self.behind_changed(out);
         };
         let was = b.bound(&member, by.as_ref());
         if b.profile.identity_key == profile.identity_key {
@@ -522,7 +528,7 @@ impl Names {
             b.late |= news;
             if lacks || (!told && profile.version <= b.profile.version) {
                 if news {
-                    self.behind_changed(host);
+                    self.behind_changed(out);
                 }
                 return;
             }
@@ -559,24 +565,21 @@ impl Names {
             }
         }
         b.fresh |= !doubted;
-        self.behind_changed(host);
+        self.behind_changed(out);
     }
 
     /// The log binds `member` since: what was seen before counts by that.
-    pub(crate) fn bound_now(&mut self, host: &mut NamesHost<'_>, member: &PublicKey) {
-        let by = self.bound_by(&host.view().around(), member).copied();
+    pub(crate) fn bound_now(&mut self, around: &Around<'_>, out: &mut Out, member: &PublicKey) {
+        let by = self.bound_by(around, member).copied();
         if let Some(lost) = self.lost_bindings.get_mut(member) {
             // It has that one again.
             lost.retain(|lost| Some(lost) != by.as_ref());
             if lost.is_empty() {
                 self.lost_bindings.remove(member);
             }
-            self.behind_changed(host);
+            self.behind_changed(out);
         }
-        let (mine, doubted) = (
-            self.shows_own(&host.view().around(), member),
-            self.doubted(&host.view().around(), member),
-        );
+        let (mine, doubted) = (self.shows_own(around, member), self.doubted(around, member));
         let Some(b) = self.behind.get_mut(member).filter(|_| !mine) else {
             return;
         };
@@ -594,18 +597,19 @@ impl Names {
         } else {
             return;
         }
-        self.behind_changed(host);
+        self.behind_changed(out);
     }
 
     /// The same for everybody, where another log took the place of the one that
     /// bound `before`: what that one bound otherwise was seen all the same.
     pub(crate) fn all_bound_now(
         &mut self,
-        host: &mut NamesHost<'_>,
+        around: &Around<'_>,
+        out: &mut Out,
         before: &BTreeMap<PublicKey, Commitment>,
     ) {
         for (member, by) in before {
-            if self.bound_by(&host.view().around(), member) == Some(by) {
+            if self.bound_by(around, member) == Some(by) {
                 continue;
             }
             let lost = self.lost_bindings.entry(*member).or_default();
@@ -616,15 +620,15 @@ impl Names {
         }
         let members: BTreeSet<_> = self.behind.keys().chain(before.keys()).copied().collect();
         for member in members {
-            self.bound_now(host, &member);
+            self.bound_now(around, out, &member);
         }
     }
 
     /// What binds this member's key to who they are, where nothing in the log
     /// does yet: for any entry they write.
-    pub(crate) fn own_commitment(&self, view: &NamesView<'_>) -> Vec<u8> {
-        let me = view.identity();
-        if self.bound_by(&view.around(), &me).is_some() {
+    pub(crate) fn own_commitment(&self, around: &Around<'_>) -> Vec<u8> {
+        let me = around.me();
+        if self.bound_by(around, &me).is_some() {
             return Vec::new();
         }
         let own = member::open_profile(&self.own_profile, &me).ok();
@@ -638,7 +642,13 @@ impl Names {
     /// The server has a text or a reaction of this member's in `channel`. Where
     /// every member can see it, they are there for all to see now, also where they
     /// appear offline, whose key nothing else would bind.
-    pub(crate) fn wrote(&mut self, host: &mut NamesHost<'_>, channel: Id, text: &Queued) {
+    pub(crate) fn wrote(
+        &mut self,
+        around: &Around<'_>,
+        offline: Option<bool>,
+        channel: Id,
+        text: &Queued,
+    ) {
         use pb::content::Kind;
         let by_itself = text.quiet || text.relay.is_some() || !text.deletes.is_empty();
         let shows = match &text.content.kind {
@@ -646,26 +656,25 @@ impl Names {
             Some(Kind::Reaction(r)) => !r.remove,
             _ => false,
         };
-        if by_itself || !shows || host.appears_offline() == Some(false) {
+        if by_itself || !shows || offline == Some(false) {
             return;
         }
         let wrote = Wrote {
-            at: host.now_ms(),
+            at: around.clock.now_ms,
             channel,
-            sequence: host.community().map_or(0, |c| c.head_sequence),
+            sequence: around.community().map_or(0, |c| c.head_sequence),
             waits: true,
         };
         // One that not everybody sees takes nothing from one before it.
-        if self.all_see(&host.view(), &wrote) && !self.own_commitment(&host.view()).is_empty() {
+        if self.all_see(around, &wrote) && !self.own_commitment(around).is_empty() {
             self.wrote = Some(wrote);
-            self.look_at_wrote(host);
+            self.look_at_wrote(around, offline);
         }
     }
 
     /// It is known by now whether this member appears offline. If not, their app
     /// keeps to the time it drew, so that nothing hangs on what they write.
-    fn look_at_wrote(&mut self, host: &mut NamesHost<'_>) {
-        let offline = host.appears_offline();
+    fn look_at_wrote(&mut self, around: &Around<'_>, offline: Option<bool>) {
         let Some(wrote) = self.wrote.as_mut().filter(|w| w.waits) else {
             return;
         };
@@ -674,15 +683,15 @@ impl Names {
             Some(false) => self.wrote = None,
             Some(true) => {
                 wrote.waits = false;
-                self.plan_binding(host);
+                self.plan_binding(around, offline);
             }
         }
     }
 
     /// Whether every member can see what was written: whoever can't would learn
     /// from the log that its author is there. So would one who came since.
-    fn all_see(&self, view: &NamesView<'_>, wrote: &Wrote) -> bool {
-        view.community().is_some_and(|c| {
+    fn all_see(&self, around: &Around<'_>, wrote: &Wrote) -> bool {
+        around.community().is_some_and(|c| {
             let came_since = |m: &moose_core::community::Member| m.joined_sequence > wrote.sequence;
             !c.members.values().any(came_since)
                 && c.channel_viewers(wrote.channel).len() == c.members.len()
@@ -690,41 +699,49 @@ impl Names {
     }
 
     /// Whether this member appears offline and is there for all to see even so.
-    fn just_wrote(&self, view: &NamesView<'_>) -> bool {
-        view.appears_offline() == Some(true)
+    fn just_wrote(&self, around: &Around<'_>, offline: Option<bool>) -> bool {
+        offline == Some(true)
             && self.wrote.is_some_and(|wrote| {
-                view.now_ms() < wrote.at.saturating_add(THERE_MS) && self.all_see(view, &wrote)
+                around.clock.now_ms < wrote.at.saturating_add(THERE_MS)
+                    && self.all_see(around, &wrote)
             })
     }
 
     /// Whether an entry of its own is to bind this member's key. Not where they
     /// appear offline and didn't just write what all can see: it would show they
     /// aren't.
-    pub(crate) fn may_bind(&self, view: &NamesView<'_>) -> bool {
-        view.signed_in()
-            && view.member()
-            && view.community().is_some()
-            && !view.is_reading()
-            && !view.log_differs()
-            && (view.appears_offline() == Some(false) || self.just_wrote(view))
-            && !self.own_commitment(view).is_empty()
+    pub(crate) fn may_bind(
+        &self,
+        around: &Around<'_>,
+        log_differs: bool,
+        offline: Option<bool>,
+    ) -> bool {
+        around.session.signed_in()
+            && around.session.member()
+            && around.community().is_some()
+            && !around.session.is_reading()
+            && !log_differs
+            && (offline == Some(false) || self.just_wrote(around, offline))
+            && !self.own_commitment(around).is_empty()
     }
 
     /// Draws when, once for each connection; soon where another server took
     /// over, whose log may lack what bound the key at the one before, and where
     /// somebody who appears offline wrote what all can see. After a refusal it
     /// waits as long as that takes.
-    pub(crate) fn plan_binding(&mut self, host: &mut NamesHost<'_>) {
-        let binds = host.member()
-            && host.community().is_some()
-            && !self.own_commitment(&host.view()).is_empty();
-        let now_ms = host.now_ms();
-        let anew =
-            host.community().is_some_and(|c| c.failover_base.is_some()) && self.binds_refused == 0;
+    pub(crate) fn plan_binding(&mut self, around: &Around<'_>, offline: Option<bool>) {
+        let binds = around.session.member()
+            && around.community().is_some()
+            && !self.own_commitment(around).is_empty();
+        let now_ms = around.clock.now_ms;
+        let anew = around
+            .community()
+            .is_some_and(|c| c.failover_base.is_some())
+            && self.binds_refused == 0;
         self.bind_at = match self.bind_at {
             _ if !binds => None,
             Some(at) if at > now_ms + BIND_WITHIN_MS => Some(at),
-            planned if anew || self.just_wrote(&host.view()) => {
+            planned if anew || self.just_wrote(around, offline) => {
                 let soon = now_ms + random_below(BIND_AGAIN_WITHIN_MS);
                 Some(planned.map_or(soon, |at| at.min(soon)))
             }
@@ -733,54 +750,72 @@ impl Names {
         };
     }
 
-    pub(crate) fn binding_wakeup(&self, view: &NamesView<'_>) -> Option<u64> {
+    /// `undecided_until`: when it stops being waited for whether this member
+    /// appears offline.
+    pub(crate) fn binding_wakeup(
+        &self,
+        around: &Around<'_>,
+        out: &Out,
+        undecided_until: Option<u64>,
+    ) -> Option<u64> {
         // What is under way may do it as well.
-        let waits = view.submitting() || !view.changes().is_empty();
+        let waits = out.requests.submitting() || !out.requests.changes().is_empty();
         let wrote = self.wrote.filter(|wrote| wrote.waits);
-        let known = wrote.map(|_| view.statuses_undecided_until().unwrap_or(view.now_ms()));
+        let known = wrote.map(|_| undecided_until.unwrap_or(around.clock.now_ms));
         { self.bind_at.into_iter().chain(known) }
             .min()
-            .filter(|_| !waits && view.signed_in())
+            .filter(|_| !waits && around.session.signed_in())
     }
 
-    pub(crate) fn binding_tick(&mut self, host: &mut NamesHost<'_>) {
+    /// Binds this member's key, if it is time: the change is queued.
+    pub(crate) fn binding_tick(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        undecided_until: Option<u64>,
+        log_differs: bool,
+        offline: Option<bool>,
+    ) -> ToSubmit {
         if !self
-            .binding_wakeup(&host.view())
-            .is_some_and(|at| host.now_ms() >= at)
+            .binding_wakeup(around, out, undecided_until)
+            .is_some_and(|at| around.clock.now_ms >= at)
         {
-            return;
+            return ToSubmit::Nothing;
         }
-        self.look_at_wrote(host);
-        let now_ms = host.now_ms();
+        self.look_at_wrote(around, offline);
+        let now_ms = around.clock.now_ms;
         if self.bind_at.is_none_or(|at| now_ms < at) {
-            return;
+            return ToSubmit::Nothing;
         }
         self.bind_at = None;
-        if self.may_bind(&host.view()) {
-            host.changes_mut()
+        if self.may_bind(around, log_differs, offline) {
+            out.requests
+                .changes_mut()
                 .push_back(Change::BindIdentity(pb::BindIdentity {}).into());
-            host.submit_next(self);
-        } else if host.appears_offline() == Some(false) || self.just_wrote(&host.view()) {
-            self.plan_binding(host);
+            return ToSubmit::Change;
+        } else if offline == Some(false) || self.just_wrote(around, offline) {
+            self.plan_binding(around, offline);
         } else {
             // They may appear offline for long: it isn't looked at again every few
             // seconds, also where another server took over.
             self.bind_at = Some(now_ms + random_below(BIND_WITHIN_MS));
         }
+        ToSubmit::Nothing
     }
 
     /// The server refused the entry that was to bind this member's key. Nobody
     /// asked for it, so nobody is told.
-    pub(crate) fn binding_refused(&mut self, host: &mut NamesHost<'_>) {
+    pub(crate) fn binding_refused(&mut self, now_ms: u64) {
         let wait = BIND_AGAIN_MS << self.binds_refused.min(5);
         self.binds_refused += 1;
-        self.bind_at = Some(host.now_ms() + wait.min(DAY_MS) + random_below(BIND_WITHIN_MS));
+        self.bind_at = Some(now_ms + wait.min(DAY_MS) + random_below(BIND_WITHIN_MS));
     }
 
     /// The connection ended: one on its way, or its answer, may be lost with
     /// it. The next draws anew where the log still binds nothing.
-    pub(crate) fn binding_disconnected(&mut self, host: &mut NamesHost<'_>) {
-        host.changes_mut()
+    pub(crate) fn binding_disconnected(out: &mut Out) {
+        out.requests
+            .changes_mut()
             .retain(|asked| !only_binds(&asked.change));
     }
 

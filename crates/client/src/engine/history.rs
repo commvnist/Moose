@@ -536,7 +536,7 @@ impl Engine {
                         self.plan_binding();
                         self.fetch_entries();
                     } else {
-                        self.binding_refused();
+                        self.names.binding_refused(self.out.clock.now_ms);
                         self.submit_next();
                     }
                     return Ok(());

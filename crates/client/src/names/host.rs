@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
-use moose_proto::v1::Signed;
 
 use super::{Around, Names};
 use crate::requests::unanswered::Asked;
@@ -44,10 +43,6 @@ impl<'a> NamesHost<'a> {
         self.engine.out.clock.now_ms
     }
 
-    pub(super) fn identity(&self) -> PublicKey {
-        self.engine.identity()
-    }
-
     pub(super) fn keys(&self) -> &Keys {
         &self.engine.keys
     }
@@ -74,16 +69,8 @@ impl<'a> NamesHost<'a> {
         self.engine.signed_in()
     }
 
-    pub(super) fn member(&self) -> bool {
-        self.engine.member()
-    }
-
     pub(super) fn is_reading(&self) -> bool {
         self.engine.is_reading()
-    }
-
-    pub(super) fn appears_offline(&self) -> Option<bool> {
-        self.engine.appears_offline()
     }
 
     pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {
@@ -114,8 +101,8 @@ impl<'a> NamesHost<'a> {
         self.engine.device.carry_names_key(key);
     }
 
-    pub(super) fn submit_next(&mut self, state: &mut Names) {
-        self.with_state(state, |engine| engine.submit_next());
+    pub(super) fn plan_binding(&mut self, state: &mut Names) {
+        self.with_state(state, |engine| engine.plan_binding());
     }
 
     pub(super) fn plan_names_key(&mut self, state: &mut Names) {
@@ -145,10 +132,6 @@ impl<'a> NamesView<'a> {
         self.0.out.clock.now
     }
 
-    pub(super) fn now_ms(&self) -> u64 {
-        self.0.out.clock.now_ms
-    }
-
     pub(super) fn identity(&self) -> PublicKey {
         self.0.identity()
     }
@@ -159,10 +142,6 @@ impl<'a> NamesView<'a> {
 
     pub(super) fn community(&self) -> Option<&Community> {
         self.0.replay.community.as_ref()
-    }
-
-    pub(super) fn log(&self) -> &[Signed] {
-        &self.0.replay.log
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
@@ -177,28 +156,8 @@ impl<'a> NamesView<'a> {
         self.0.member()
     }
 
-    pub(super) fn is_reading(&self) -> bool {
-        self.0.is_reading()
-    }
-
     pub(super) fn fetching_entries(&self) -> bool {
         self.0.fetching_entries()
-    }
-
-    pub(super) fn log_differs(&self) -> bool {
-        self.0.log_differs()
-    }
-
-    pub(super) fn submitting(&self) -> bool {
-        self.0.submitting()
-    }
-
-    pub(super) fn appears_offline(&self) -> Option<bool> {
-        self.0.appears_offline()
-    }
-
-    pub(super) fn statuses_undecided_until(&self) -> Option<u64> {
-        self.0.statuses_undecided_until()
     }
 
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {
@@ -219,9 +178,5 @@ impl<'a> NamesView<'a> {
 
     pub(super) fn may_commit(&self, slot: Id) -> bool {
         self.0.may_commit(slot)
-    }
-
-    pub(super) fn changes(&self) -> &VecDeque<Asked> {
-        self.0.changes()
     }
 }

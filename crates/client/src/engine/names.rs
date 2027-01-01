@@ -3,6 +3,7 @@
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
+use crate::names::behind::{Commitment, Written};
 use crate::names::called::{Called, Last};
 use crate::names::lost::Refused;
 use crate::names::telling::text_channels;
@@ -153,6 +154,129 @@ impl Engine {
         let standing = self.names_standing();
         let (names, around, out) = self.names_parts();
         names.refresh_for_take(&around, out, standing);
+    }
+
+    /// Sets this member's own profile, which every text of theirs carries;
+    /// empty sends none (a member under its identity key).
+    pub fn set_member_profile(&mut self, profile: Vec<u8>) {
+        let offline = self.appears_offline();
+        let (names, around, out) = self.names_parts();
+        names.set_member_profile(&around, out, offline, profile);
+    }
+
+    /// The identities this member had before, where their member key stayed as
+    /// they changed their keys: one that the log binds it to is no one else's.
+    pub fn set_own_former(&mut self, former: Vec<PublicKey>) {
+        let me = self.identity();
+        self.names.set_own_former(me, &mut self.out, former);
+    }
+
+    /// Whether somebody else may be using this member's own key: the log binds
+    /// it to an identity that was never theirs, or a text under it named one.
+    pub fn own_key_taken(&self) -> bool {
+        self.names.own_key_taken(&self.names_around())
+    }
+
+    /// The one who counts as `member` and the others that texts named, whom
+    /// signed changes of keys may show to be one person.
+    pub fn both_behind(
+        &self,
+        member: &PublicKey,
+    ) -> Option<(
+        &moose_core::member::Profile,
+        Vec<&moose_core::member::Profile>,
+    )> {
+        self.names.both_behind(&self.names_around(), member)
+    }
+
+    /// Whether the doubt about `member` arose since this app started.
+    pub fn doubted_lately(&self, member: &PublicKey) -> bool {
+        self.names.doubted_lately(member)
+    }
+
+    /// Those who stood behind `member` before the one who does.
+    pub fn former_behind(&self, member: &PublicKey) -> &[PublicKey] {
+        self.names.former_behind(member)
+    }
+
+    /// Signed changes of keys lead between `held` and another of `both_behind`.
+    pub fn settle_behind(
+        &mut self,
+        member: &PublicKey,
+        held: &PublicKey,
+        other: &PublicKey,
+        newer: bool,
+    ) -> bool {
+        let (names, around, out) = self.names_parts();
+        names.settle_behind(&around, out, member, held, other, newer)
+    }
+
+    /// The profile a text from `member` carried, or, `sealed`, as one from
+    /// before 0.18 has it.
+    pub(crate) fn offer_profile(
+        &mut self,
+        member: &PublicKey,
+        plain: &[u8],
+        sealed: &[u8],
+        written: &Written,
+    ) {
+        let (names, around, out) = self.names_parts();
+        names.offer_profile(&around, out, member, plain, sealed, written);
+    }
+
+    /// The log binds `member` since: what was seen before counts by that.
+    pub(crate) fn bound_now(&mut self, member: &PublicKey) {
+        let (names, around, out) = self.names_parts();
+        names.bound_now(&around, out, member);
+    }
+
+    /// The same for everybody, where another log took the place of the one that
+    /// bound `before`.
+    pub(crate) fn all_bound_now(&mut self, before: &BTreeMap<PublicKey, Commitment>) {
+        let (names, around, out) = self.names_parts();
+        names.all_bound_now(&around, out, before);
+    }
+
+    /// What binds this member's key to who they are, where nothing in the log
+    /// does yet: for any entry they write.
+    pub(crate) fn own_commitment(&self) -> Vec<u8> {
+        self.names.own_commitment(&self.names_around())
+    }
+
+    /// The server has a text or a reaction of this member's in `channel`.
+    pub(crate) fn wrote(&mut self, channel: Id, text: &Queued) {
+        let offline = self.appears_offline();
+        let (names, around, _) = self.names_parts();
+        names.wrote(&around, offline, channel, text);
+    }
+
+    /// Draws when to bind this member's key.
+    pub(crate) fn plan_binding(&mut self) {
+        let offline = self.appears_offline();
+        let (names, around, _) = self.names_parts();
+        names.plan_binding(&around, offline);
+    }
+
+    pub(crate) fn may_bind(&self) -> bool {
+        let (log_differs, offline) = (self.log_differs(), self.appears_offline());
+        self.names
+            .may_bind(&self.names_around(), log_differs, offline)
+    }
+
+    pub(crate) fn binding_wakeup(&self) -> Option<u64> {
+        let undecided_until = self.statuses_undecided_until();
+        self.names
+            .binding_wakeup(&self.names_around(), &self.out, undecided_until)
+    }
+
+    pub(crate) fn binding_tick(&mut self) {
+        let undecided_until = self.statuses_undecided_until();
+        let (log_differs, offline) = (self.log_differs(), self.appears_offline());
+        let (names, around, out) = self.names_parts();
+        match names.binding_tick(&around, out, undecided_until, log_differs, offline) {
+            ToSubmit::Nothing => {}
+            ToSubmit::Change => self.submit_next(),
+        }
     }
 
     /// Whether the log's newest names key is here, with since when it isn't.

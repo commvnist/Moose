@@ -472,7 +472,7 @@ impl Names {
         }
         self.names_key_due_at = None;
         host.plan_names_key(self);
-        self.plan_binding(host);
+        host.plan_binding(self);
     }
 
     /// Brings what follows from what was read and answered, which has no
@@ -511,114 +511,8 @@ impl Engine {
         result
     }
 
-    /// Sets this member's own profile, which every text of theirs carries;
-    /// empty sends none (a member under its identity key).
-    pub fn set_member_profile(&mut self, profile: Vec<u8>) {
-        self.with_names(|names, host| names.set_member_profile(host, profile));
-    }
-
-    /// The identities this member had before, where their member key stayed as
-    /// they changed their keys: one that the log binds it to is no one else's.
-    pub fn set_own_former(&mut self, former: Vec<PublicKey>) {
-        self.with_names(|names, host| names.set_own_former(host, former));
-    }
-
-    /// Whether somebody else may be using this member's own key: the log binds
-    /// it to an identity that was never theirs, or a text under it named one.
-    pub fn own_key_taken(&self) -> bool {
-        self.names.own_key_taken(&NamesView::new(self))
-    }
-
-    /// The one who counts as `member` and the others that texts named, whom
-    /// signed changes of keys may show to be one person.
-    pub fn both_behind(
-        &self,
-        member: &PublicKey,
-    ) -> Option<(
-        &moose_core::member::Profile,
-        Vec<&moose_core::member::Profile>,
-    )> {
-        self.names.both_behind(&NamesView::new(self), member)
-    }
-
-    /// Whether the doubt about `member` arose since this app started.
-    pub fn doubted_lately(&self, member: &PublicKey) -> bool {
-        self.names.doubted_lately(member)
-    }
-
-    /// Those who stood behind `member` before the one who does.
-    pub fn former_behind(&self, member: &PublicKey) -> &[PublicKey] {
-        self.names.former_behind(member)
-    }
-
-    /// Signed changes of keys lead between `held` and another of `both_behind`.
-    pub fn settle_behind(
-        &mut self,
-        member: &PublicKey,
-        held: &PublicKey,
-        other: &PublicKey,
-        newer: bool,
-    ) -> bool {
-        self.with_names(|names, host| names.settle_behind(host, member, held, other, newer))
-    }
-
-    /// The profile a text from `member` carried, or, `sealed`, as one from
-    /// before 0.18 has it.
-    pub(crate) fn offer_profile(
-        &mut self,
-        member: &PublicKey,
-        plain: &[u8],
-        sealed: &[u8],
-        written: &behind::Written,
-    ) {
-        self.with_names(|names, host| names.offer_profile(host, member, plain, sealed, written));
-    }
-
-    /// The log binds `member` since: what was seen before counts by that.
-    pub(crate) fn bound_now(&mut self, member: &PublicKey) {
-        self.with_names(|names, host| names.bound_now(host, member));
-    }
-
-    /// The same for everybody, where another log took the place of the one that
-    /// bound `before`.
-    pub(crate) fn all_bound_now(&mut self, before: &BTreeMap<PublicKey, behind::Commitment>) {
-        self.with_names(|names, host| names.all_bound_now(host, before));
-    }
-
-    /// What binds this member's key to who they are, where nothing in the log
-    /// does yet: for any entry they write.
-    pub(crate) fn own_commitment(&self) -> Vec<u8> {
-        self.names.own_commitment(&NamesView::new(self))
-    }
-
     pub(crate) fn own_profile(&self) -> &Vec<u8> {
         &self.names.own_profile
-    }
-
-    /// The server has a text or a reaction of this member's in `channel`.
-    pub(crate) fn wrote(&mut self, channel: Id, text: &crate::Queued) {
-        self.with_names(|names, host| names.wrote(host, channel, text));
-    }
-
-    /// Draws when to bind this member's key.
-    pub(crate) fn plan_binding(&mut self) {
-        self.with_names(|names, host| names.plan_binding(host));
-    }
-
-    pub(crate) fn binding_wakeup(&self) -> Option<u64> {
-        self.names.binding_wakeup(&NamesView::new(self))
-    }
-
-    pub(crate) fn binding_tick(&mut self) {
-        self.with_names(|names, host| names.binding_tick(host));
-    }
-
-    pub(crate) fn binding_refused(&mut self) {
-        self.with_names(|names, host| names.binding_refused(host));
-    }
-
-    pub(crate) fn binding_disconnected(&mut self) {
-        self.with_names(|names, host| names.binding_disconnected(host));
     }
 
     pub(crate) fn saved_behind(&self) -> (Vec<Vec<u8>>, Vec<pb::BehindKey>) {
@@ -899,10 +793,6 @@ impl Engine {
 
     pub(crate) fn names_key_held(&self, id: &KeyId) -> Option<NamesKey> {
         self.names.names_keys.get(id)
-    }
-
-    pub(crate) fn may_bind(&self) -> bool {
-        self.names.may_bind(&NamesView::new(self))
     }
 
     #[cfg(test)]
