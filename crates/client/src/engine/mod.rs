@@ -11,6 +11,7 @@ mod frames;
 mod history;
 mod joining;
 mod log;
+mod names;
 mod presence;
 mod pump;
 mod queue;
@@ -39,7 +40,7 @@ pub struct Engine {
     /// What to do when two records of the log disagree.
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
-    pub(crate) names: names::Names,
+    pub(crate) names: crate::names::Names,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     pub(crate) queued: Vec<pb::QueuedSince>,
     /// Who is online, their statuses, and the round trips they shared.

@@ -25,9 +25,8 @@ use moose_core::member::is_member_address;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
-use super::Names;
 use super::behind::Unsure;
-use super::host::NamesView;
+use super::{Around, Names};
 use crate::decode_entry;
 
 /// What a member is called.
@@ -178,23 +177,23 @@ impl LogNames {
 impl Names {
     /// What `member` is called, wherever they are: here, gone, or under another
     /// key since.
-    pub(crate) fn called(&self, view: &NamesView<'_>, member: &PublicKey) -> Called {
-        self.called_in(view, view.community(), member)
+    pub(crate) fn called(&self, around: &Around<'_>, member: &PublicKey) -> Called {
+        self.called_in(around, around.community, member)
     }
 
     /// The same, by the record `c` of who is here.
     pub(crate) fn called_in(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         c: Option<&Community>,
         member: &PublicKey,
     ) -> Called {
-        match self.log_name(view, c, member) {
+        match self.log_name(around, c, member) {
             Some(name) => Called {
                 name: (!name.is_empty()).then_some(name),
                 unsure: None,
             },
-            None => self.called_behind(view, member),
+            None => self.called_behind(around, member),
         }
     }
 
@@ -202,13 +201,13 @@ impl Names {
     /// whoever it never knew.
     fn log_name(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         c: Option<&Community>,
         member: &PublicKey,
     ) -> Option<String> {
         let here = c.and_then(|c| c.members.get(member));
         if here.is_some_and(|m| is_member_address(&m.identity.document().address))
-            || self.is_member_key(view, member)
+            || self.is_member_key(around, member)
         {
             return None;
         }
@@ -217,16 +216,16 @@ impl Names {
                 let name = &m.identity.document().display_name;
                 Some(m.bot.as_ref().map_or(name, |b| &b.name).clone())
             }
-            None => Some(self.last_said(view, member)?.name),
+            None => Some(self.last_said(around, member)?.name),
         }
     }
 
     /// Whether `member` is a key made for this community, whose name is in what
     /// they wrote and not in the log. So is one that only what they wrote shows.
-    pub(crate) fn is_member_key(&self, view: &NamesView<'_>, member: &PublicKey) -> bool {
-        let c = view.community();
+    pub(crate) fn is_member_key(&self, around: &Around<'_>, member: &PublicKey) -> bool {
+        let c = around.community;
         let here = c.and_then(|c| c.members.get(member));
-        let said = self.in_logs(view, member, |last| last.member_key);
+        let said = self.in_logs(around, member, |last| last.member_key);
         here.is_some_and(|m| is_member_address(&m.identity.document().address))
             || c.is_some_and(|c| c.bound.contains_key(member))
             || said.contains(&Some(true))
@@ -235,14 +234,14 @@ impl Names {
 
     /// Whether `member` takes part under their identity, behind which nobody
     /// else can stand.
-    pub(crate) fn is_identity(&self, view: &NamesView<'_>, member: &PublicKey) -> bool {
-        self.log_name(view, view.community(), member).is_some()
+    pub(crate) fn is_identity(&self, around: &Around<'_>, member: &PublicKey) -> bool {
+        self.log_name(around, around.community, member).is_some()
     }
 
     /// What the log last said of `member`, also once they left, or one that lost
     /// to it where it never knew them.
-    pub(crate) fn last_said(&self, view: &NamesView<'_>, member: &PublicKey) -> Option<Last> {
-        self.in_logs(view, member, Last::clone)
+    pub(crate) fn last_said(&self, around: &Around<'_>, member: &PublicKey) -> Option<Last> {
+        self.in_logs(around, member, Last::clone)
             .into_iter()
             .flatten()
             .next()
@@ -252,12 +251,12 @@ impl Names {
     /// lost to it.
     fn in_logs<T>(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         member: &PublicKey,
         what: impl Fn(&Last) -> T,
     ) -> [Option<T>; 2] {
         let mut names = self.log_names.borrow_mut();
-        names.read_on(view.log());
+        names.read_on(around.log);
         [names.of.get(member), names.lost.get(member)].map(|last| last.map(&what))
     }
 

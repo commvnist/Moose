@@ -250,3 +250,32 @@ fn the_name_and_nickname_the_log_last_gave_stay_with_whoever_left() {
     r.e.log_mut().truncate(2);
     assert!(r.e.last_said(&key.public()).is_none());
 }
+
+/// Without an engine: a member is called what the log says they are, also by a
+/// record that no longer has them; one it never knew has no name.
+#[test]
+fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
+    let built = moose_core::community::benchmark_log(3, 10).unwrap();
+    let names = Names::default();
+    let around = Around {
+        me: built.newcomer.public(),
+        community: Some(&built.state),
+        log: &built.log,
+    };
+    let owner = built.owner.public();
+    let here = &built.state.members[&owner];
+    let name = here.identity.document().display_name.clone();
+    let certain = Called {
+        name: Some(name),
+        unsure: None,
+    };
+    assert_eq!(names.called(&around, &owner), certain);
+    // By nobody's record of who is here, what the log last said.
+    assert_eq!(names.called_in(&around, None, &owner), certain);
+    let stranger = SigningKey::generate().public();
+    let none = Called {
+        name: None,
+        unsure: None,
+    };
+    assert_eq!(names.called(&around, &stranger), none);
+}

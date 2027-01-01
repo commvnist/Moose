@@ -33,10 +33,16 @@ use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use crate::{
     CarriedNamesKeys, Engine, Event, Id, Keep, NAMES_KEYS_WAITING, NAMES_KEYS_WAITING_OF_ONE,
 };
-use called::{Called, Last};
 use host::{NamesHost, NamesView};
 use moose_e2ee::encryption::Head;
 use telling::Telling;
+
+/// What names are read by, and may not change.
+pub(crate) struct Around<'a> {
+    pub(crate) me: PublicKey,
+    pub(crate) community: Option<&'a Community>,
+    pub(crate) log: &'a [Signed],
+}
 
 /// One engine's names state: keys held and waiting, what is being told or
 /// named anew, keys lost and asked for, member profiles and bindings, and the
@@ -433,35 +439,6 @@ impl Engine {
         result
     }
 
-    /// What `member` is called, wherever they are: here, gone, or under another
-    /// key since.
-    pub fn called(&self, member: &PublicKey) -> Called {
-        self.names.called(&NamesView::new(self), member)
-    }
-
-    /// The same, by the record `c` of who is here.
-    pub(crate) fn called_in(&self, c: Option<&Community>, member: &PublicKey) -> Called {
-        self.names.called_in(&NamesView::new(self), c, member)
-    }
-
-    /// Whether `member` is a key made for this community, whose name is in what
-    /// they wrote and not in the log. So is one that only what they wrote shows.
-    pub fn is_member_key(&self, member: &PublicKey) -> bool {
-        self.names.is_member_key(&NamesView::new(self), member)
-    }
-
-    /// What the log last said of `member`, also once they left, or one that lost
-    /// to it where it never knew them.
-    pub fn last_said(&self, member: &PublicKey) -> Option<Last> {
-        self.names.last_said(&NamesView::new(self), member)
-    }
-
-    /// Entries that this log doesn't hold: whom only they know has a name all
-    /// the same.
-    pub(crate) fn names_in_lost<'a>(&self, entries: impl IntoIterator<Item = &'a Signed>) {
-        self.names.names_in_lost(entries);
-    }
-
     /// Sets this member's own profile, which every text of theirs carries;
     /// empty sends none (a member under its identity key).
     pub fn set_member_profile(&mut self, profile: Vec<u8>) {
@@ -478,30 +455,6 @@ impl Engine {
     /// it to an identity that was never theirs, or a text under it named one.
     pub fn own_key_taken(&self) -> bool {
         self.names.own_key_taken(&NamesView::new(self))
-    }
-
-    /// Who stands behind `member`, as the texts this device opened show it:
-    /// nobody where that isn't known or not certain.
-    pub fn member_profile(&self, member: &PublicKey) -> Option<&moose_core::member::Profile> {
-        self.names.member_profile(&NamesView::new(self), member)
-    }
-
-    /// The name of whoever stands behind `member`, as far as one was seen who
-    /// may be them.
-    pub fn name_behind(&self, member: &PublicKey) -> Option<&str> {
-        self.names.name_behind(&NamesView::new(self), member)
-    }
-
-    /// Whether anything named somebody else as `member`, who may be using their
-    /// key.
-    pub fn doubted(&self, member: &PublicKey) -> bool {
-        self.names.doubted(&NamesView::new(self), member)
-    }
-
-    /// Whether nothing shows that the name of `member` is theirs, and nothing
-    /// contradicts it.
-    pub fn unconfirmed(&self, member: &PublicKey) -> bool {
-        self.names.unconfirmed(&NamesView::new(self), member)
     }
 
     /// The one who counts as `member` and the others that texts named, whom

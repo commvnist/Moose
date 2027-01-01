@@ -4,7 +4,7 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{Signed, community_entry::Change};
 
-use super::Names;
+use super::{Around, Names};
 use crate::requests::unanswered::Asked;
 use crate::{Channel, Engine, Event, Id, Keep, Keys, Pending, Slot};
 
@@ -209,6 +209,11 @@ pub(crate) struct NamesView<'a>(&'a Engine);
 impl<'a> NamesView<'a> {
     pub(super) fn new(engine: &'a Engine) -> Self {
         Self(engine)
+    }
+
+    /// What those read that no longer go by a view.
+    pub(super) fn around(&self) -> Around<'a> {
+        self.0.names_around()
     }
 
     pub(super) fn now(&self) -> u64 {

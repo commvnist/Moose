@@ -28,9 +28,9 @@ use moose_core::member::{self, Profile};
 use moose_core::names;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
-use super::Names;
 use super::called::Called;
 use super::host::{NamesHost, NamesView};
+use super::{Around, Names};
 use crate::random_below;
 use crate::{Id, Keep, Queued, decode_entry, entry_hash};
 
@@ -255,71 +255,71 @@ impl Names {
             all.any(|who| member::commitment(&salt, &me, who) == *by)
         };
         let mut bound = self
-            .bound_by(view, &me)
+            .bound_by(&view.around(), &me)
             .into_iter()
             .chain(self.lost_by(&me));
         let seen = self.behind.get(&me);
         !bound.all(was_mine) || seen.is_some_and(|b| b.more || !b.others.is_empty())
     }
 
-    fn bound_by<'a>(&self, view: &'a NamesView<'_>, member: &PublicKey) -> Option<&'a Commitment> {
-        view.community()?.bound.get(member)
+    fn bound_by<'a>(&self, around: &Around<'a>, member: &PublicKey) -> Option<&'a Commitment> {
+        around.community?.bound.get(member)
     }
 
     fn lost_by(&self, member: &PublicKey) -> &[Commitment] {
         self.lost_bindings.get(member).map_or(&[], Vec::as_slice)
     }
 
-    fn stands(&self, view: &NamesView<'_>, member: &PublicKey, b: &Behind) -> Stands {
-        b.stands(member, self.bound_by(view, member), self.lost_by(member))
+    fn stands(&self, around: &Around<'_>, member: &PublicKey, b: &Behind) -> Stands {
+        b.stands(member, self.bound_by(around, member), self.lost_by(member))
     }
 
     /// Whether `profile` is the one this device sends. Who its member is needs
     /// no proof here.
-    fn is_own(&self, view: &NamesView<'_>, member: &PublicKey, profile: &Profile) -> bool {
-        *member == view.identity()
+    fn is_own(&self, around: &Around<'_>, member: &PublicKey, profile: &Profile) -> bool {
+        *member == around.me
             && member::open_profile(&self.own_profile, member)
                 .is_ok_and(|own| own.identity_key == profile.identity_key)
     }
 
     /// Whether `member` is this one, shown as their own device has them:
     /// nothing changes who that is.
-    fn shows_own(&self, view: &NamesView<'_>, member: &PublicKey) -> bool {
+    fn shows_own(&self, around: &Around<'_>, member: &PublicKey) -> bool {
         let shown = self.behind.get(member);
-        shown.is_some_and(|b| self.is_own(view, member, &b.profile))
+        shown.is_some_and(|b| self.is_own(around, member, &b.profile))
     }
 
     /// Who stands behind `member`, as the texts this device opened show it:
     /// nobody where that isn't known or not certain.
     pub(crate) fn member_profile(
         &self,
-        view: &NamesView<'_>,
+        around: &Around<'_>,
         member: &PublicKey,
     ) -> Option<&Profile> {
         let b = self.behind.get(member)?;
-        let certain = match self.stands(view, member, b) {
+        let certain = match self.stands(around, member, b) {
             Stands::Bound => true,
             Stands::Held => !b.another(member, self.lost_by(member)),
             Stands::Unconfirmed | Stands::Not => false,
         };
-        (certain || self.is_own(view, member, &b.profile)).then_some(&b.profile)
+        (certain || self.is_own(around, member, &b.profile)).then_some(&b.profile)
     }
 
     /// The name of whoever stands behind `member`, as far as one was seen who
     /// may be them.
-    pub(crate) fn name_behind(&self, view: &NamesView<'_>, member: &PublicKey) -> Option<&str> {
+    pub(crate) fn name_behind(&self, around: &Around<'_>, member: &PublicKey) -> Option<&str> {
         let b = self.behind.get(member)?;
-        let may_be = self.stands(view, member, b) != Stands::Not;
-        (may_be || self.is_own(view, member, &b.profile)).then_some(&b.profile.display_name)
+        let may_be = self.stands(around, member, b) != Stands::Not;
+        (may_be || self.is_own(around, member, &b.profile)).then_some(&b.profile.display_name)
     }
 
     /// Whether anything named somebody else as `member`, who may be using their
     /// key.
-    pub(crate) fn doubted(&self, view: &NamesView<'_>, member: &PublicKey) -> bool {
+    pub(crate) fn doubted(&self, around: &Around<'_>, member: &PublicKey) -> bool {
         self.behind.get(member).is_some_and(|b| {
-            let not = self.stands(view, member, b) == Stands::Not;
+            let not = self.stands(around, member, b) == Stands::Not;
             (not || b.another(member, self.lost_by(member)))
-                && !self.is_own(view, member, &b.profile)
+                && !self.is_own(around, member, &b.profile)
         })
     }
 
@@ -327,42 +327,42 @@ impl Names {
     /// contradicts it: their key isn't bound, or all that was read of them is from
     /// before it was. With the server's help, whoever holds their key could have
     /// put it there.
-    pub(crate) fn unconfirmed(&self, view: &NamesView<'_>, member: &PublicKey) -> bool {
+    pub(crate) fn unconfirmed(&self, around: &Around<'_>, member: &PublicKey) -> bool {
         self.behind.get(member).is_some_and(|b| {
-            self.stands(view, member, b) == Stands::Unconfirmed
-                && !self.is_own(view, member, &b.profile)
+            self.stands(around, member, b) == Stands::Unconfirmed
+                && !self.is_own(around, member, &b.profile)
         })
     }
 
     /// What the texts that this device read say `member` is called, and how far
     /// that is known: of `called` what isn't the log's.
-    pub(crate) fn called_behind(&self, view: &NamesView<'_>, member: &PublicKey) -> Called {
+    pub(crate) fn called_behind(&self, around: &Around<'_>, member: &PublicKey) -> Called {
         let owned = |name: Option<&str>| name.map(str::to_owned);
-        let doubted = self.doubted(view, member);
+        let doubted = self.doubted(around, member);
         let unsure = match () {
             () if doubted => Some(Unsure::Doubted),
-            () if self.unconfirmed(view, member) => Some(Unsure::Unconfirmed),
+            () if self.unconfirmed(around, member) => Some(Unsure::Unconfirmed),
             () => None,
         };
-        let name = self.name_behind(view, member);
+        let name = self.name_behind(around, member);
         if name.is_some() || doubted {
             return Called {
                 name: owned(name),
                 unsure,
             };
         }
-        let name = owned(self.stood_before(view, member));
+        let name = owned(self.stood_before(around, member));
         let unsure = name.as_ref().map(|_| Unsure::Unread);
         Called { name, unsure }
     }
 
     /// The name of whoever stood behind the last key that `member` had before
     /// the one it has, where this device knows it.
-    fn stood_before(&self, view: &NamesView<'_>, member: &PublicKey) -> Option<&str> {
-        let member = view.community()?.members.get(member)?;
+    fn stood_before(&self, around: &Around<'_>, member: &PublicKey) -> Option<&str> {
+        let member = around.community?.members.get(member)?;
         let keys = member.identity.key_history().into_iter().rev();
         keys.skip_while(|key| *key == member.identity.current_key())
-            .find_map(|key| self.name_behind(view, &key))
+            .find_map(|key| self.name_behind(around, &key))
     }
 
     /// Whether a message was written once the log had bound `member`'s key, as
@@ -392,9 +392,10 @@ impl Names {
         member: &PublicKey,
     ) -> Option<(&Profile, Vec<&Profile>)> {
         let b = self.behind.get(member)?;
-        let not = b.bound(member, self.bound_by(view, member)) == Bound::Not;
+        let not = b.bound(member, self.bound_by(&view.around(), member)) == Bound::Not;
         let others: Vec<_> = b.others.iter().map(|(_, other)| other).collect();
-        (!not && !others.is_empty() && self.doubted(view, member)).then_some((&b.profile, others))
+        (!not && !others.is_empty() && self.doubted(&view.around(), member))
+            .then_some((&b.profile, others))
     }
 
     /// Whether the doubt about `member` arose since this app started.
@@ -456,7 +457,7 @@ impl Names {
         sealed: &[u8],
         written: &Written,
     ) {
-        if self.is_identity(&host.view(), member) {
+        if self.is_identity(&host.view().around(), member) {
             // The log says who they are, and no text anything else.
             return;
         }
@@ -490,10 +491,10 @@ impl Names {
         let Ok((member, profile)) = member::read_profile(plain) else {
             return;
         };
-        let by = self.bound_by(&host.view(), &member).copied();
-        let own = self.is_own(&host.view(), &member, &profile);
-        let mine = self.shows_own(&host.view(), &member);
-        let doubted = self.doubted(&host.view(), &member);
+        let by = self.bound_by(&host.view().around(), &member).copied();
+        let own = self.is_own(&host.view().around(), &member, &profile);
+        let mine = self.shows_own(&host.view().around(), &member);
+        let doubted = self.doubted(&host.view().around(), &member);
         let is = bound(&profile, &[], &member, by.as_ref());
         let late = late && is == Bound::Untold;
         let plain = plain.to_vec();
@@ -563,7 +564,7 @@ impl Names {
 
     /// The log binds `member` since: what was seen before counts by that.
     pub(crate) fn bound_now(&mut self, host: &mut NamesHost<'_>, member: &PublicKey) {
-        let by = self.bound_by(&host.view(), member).copied();
+        let by = self.bound_by(&host.view().around(), member).copied();
         if let Some(lost) = self.lost_bindings.get_mut(member) {
             // It has that one again.
             lost.retain(|lost| Some(lost) != by.as_ref());
@@ -573,8 +574,8 @@ impl Names {
             self.behind_changed(host);
         }
         let (mine, doubted) = (
-            self.shows_own(&host.view(), member),
-            self.doubted(&host.view(), member),
+            self.shows_own(&host.view().around(), member),
+            self.doubted(&host.view().around(), member),
         );
         let Some(b) = self.behind.get_mut(member).filter(|_| !mine) else {
             return;
@@ -604,7 +605,7 @@ impl Names {
         before: &BTreeMap<PublicKey, Commitment>,
     ) {
         for (member, by) in before {
-            if self.bound_by(&host.view(), member) == Some(by) {
+            if self.bound_by(&host.view().around(), member) == Some(by) {
                 continue;
             }
             let lost = self.lost_bindings.entry(*member).or_default();
@@ -623,7 +624,7 @@ impl Names {
     /// does yet: for any entry they write.
     pub(crate) fn own_commitment(&self, view: &NamesView<'_>) -> Vec<u8> {
         let me = view.identity();
-        if self.bound_by(view, &me).is_some() {
+        if self.bound_by(&view.around(), &me).is_some() {
             return Vec::new();
         }
         let own = member::open_profile(&self.own_profile, &me).ok();
