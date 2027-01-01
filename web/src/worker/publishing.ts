@@ -14,7 +14,7 @@ import type { LibraryRequest } from "../shared/protocol/library";
 import { numberOf } from "../shared/sorted";
 import type { KeptPublication } from "../shared/store";
 import type { EngineEvent, Keeper, Unsent } from "./conn";
-import type { FilesService, Upload } from "./files";
+import { LIST, type FilesService, type Upload } from "./files";
 import { hub } from "./hub";
 import { me, placeKnown, reaches, sessionOf, store } from "./state";
 
@@ -45,9 +45,6 @@ interface FileKeys {
 }
 type FullFile = FileKeys & { name: string; sha256: string };
 type Opening = Omit<LibraryNote, "files" | "list"> & { files?: (FullFile | { name: string; size: number; sha256: string })[]; list?: boolean | FileKeys };
-
-/// Where the list of a version's files is kept among a message's secrets.
-const LIST = -1;
 
 type Publish = Extract<LibraryRequest, { op: "publishVersion" | "addFiles" }>;
 type SetsRead = Extract<EngineEvent, { type: "setsRead" }>["sets"];
@@ -244,9 +241,19 @@ export class Publishing {
     if (large) throw new Problem(`${large.name} is too large. Files can be up to ${Math.floor(size! / 1_000_000)} MB here.`);
   }
 
-  private async publish(where: string, request: Publish): Promise<null> {
-    const { channel, files, goOn } = request;
-    let publication = goOn ? await this.begun(where, goOn) : null;
+  private publish(where: string, request: Publish): Promise<null> {
+    const { goOn } = request;
+    if (!goOn) return this.publishAs(where, request, null);
+    // One tab at a time: another may be at it.
+    return navigator.locks.request(lockOf(goOn), { ifAvailable: true }, async (lock) => {
+      if (!lock) throw new Problem("That is being published already.");
+      return this.publishAs(where, request, await this.begun(where, goOn));
+    });
+  }
+
+  private async publishAs(where: string, request: Publish, begun: KeptPublication | null): Promise<null> {
+    const { channel, files } = request;
+    let publication = begun;
     const item = publication?.item ?? request.item;
     const addsToVersion = publication ? publication.addsTo : request.op === "addFiles" ? request.version : null;
     const root = this.item(where, channel, item);
@@ -261,6 +268,7 @@ export class Publishing {
       chosen.set(file.name, file);
     }
     if (publication) {
+      await this.tidy(publication);
       // Those chosen again are those that aren't up yet.
       const missing = publication.files.filter((f) => !f.up && chosen.get(f.name)?.size !== f.size);
       if (missing.length > 0) throw new Problem(`Choose ${missing.map((f) => f.name).join(", ")} again, unchanged.`);
@@ -278,8 +286,13 @@ export class Publishing {
       const set = await this.openSet(where, channel, item, said.addsTo ?? 0);
       publication = { where, set, channel, item, ...said, sendId: randomId(), files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })) };
     }
+    const ready = publication;
+    const go = () => this.run(ready, chosen, root, version);
+    return begun ? go() : navigator.locks.request(lockOf(ready.set), go);
+  }
+
+  private async run(publication: KeptPublication, chosen: Map<string, File>, root: ChatMessage, version: ChatMessage | null): Promise<null> {
     const { set } = publication;
-    if (this.running.has(set)) throw new Problem("That is being published already.");
     const run = { uploads: new Set<Upload>(), stopped: false };
     this.running.set(set, run);
     try {
@@ -404,18 +417,35 @@ export class Publishing {
     return all;
   }
 
+  /// Has the server give up what an earlier try left of `publication`: files
+  /// cut off as the app closed, which keep a set from being published, and the
+  /// list, which goes up again. A file the server lacks is no longer up.
+  private async tidy(publication: KeptPublication) {
+    const { where, channel, set, files } = publication;
+    const held = (await this.sets(where, channel)).find((s) => s.set === set)?.files;
+    if (!held) {
+      await this.forget(set);
+      throw new Problem("It was published already, or cleared by the server.");
+    }
+    const whole = new Set(held.filter((f) => f.complete).map((f) => f.blob));
+    for (const f of files) if (f.up && !whole.has(f.up.blob)) delete f.up;
+    const ours = new Set(files.map((f) => f.up?.blob));
+    const target = this.session(where);
+    for (const { blob } of held) if (!ours.has(blob)) target.session.remove_upload(blob, undefined, Date.now());
+    target.flush();
+  }
+
   private async begun(where: string, set: string): Promise<KeptPublication> {
     const publication = (await this.mine(where)).get(set);
     if (!publication) throw new Problem("It was begun on another device: it can only be deleted here.");
     return publication;
   }
 
-  private async unfinished(where: string, channel: number): Promise<Unfinished[]> {
-    // Before the server is asked: one begun meanwhile isn't gone.
-    const mine = await this.mine(where);
+  /// This member's unfinished sets in `channel`, as the server has them.
+  private sets(where: string, channel: number): Promise<SetsRead> {
     const target = this.session(where);
     const key = `${where}#${channel}`;
-    const sets = await new Promise<SetsRead>((resolve, reject) => {
+    return new Promise<SetsRead>((resolve, reject) => {
       const late = setTimeout(() => reject(new Problem("The server didn't answer. Try again.")), ANSWER_MS);
       this.listing.set(key, [
         ...(this.listing.get(key) ?? []),
@@ -427,6 +457,12 @@ export class Publishing {
       target.session.load_sets(channel);
       target.flush();
     });
+  }
+
+  private async unfinished(where: string, channel: number): Promise<Unfinished[]> {
+    // Before the server is asked: one begun meanwhile isn't gone.
+    const mine = await this.mine(where);
+    const sets = await this.sets(where, channel);
     // Published, deleted or cleared since.
     for (const [set, p] of mine) if (p.channel === channel && !this.running.has(set) && !sets.some((s) => s.set === set)) await this.forget(set);
     return sets.map((s) => {
@@ -492,5 +528,8 @@ export class Publishing {
     }
   }
 }
+
+/// Held while a set is filled and published, by whichever tab does.
+const lockOf = (set: string) => `moose-publishing-${set}`;
 
 const randomId = () => b64(crypto.getRandomValues(new Uint8Array(16)));

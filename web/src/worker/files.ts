@@ -18,7 +18,7 @@ import { originOf } from "../shared/links";
 import { reach } from "../shared/ways";
 import { numberOf } from "../shared/rich";
 import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type FilesRequest, type UploadChip } from "../shared/protocol/files";
-import type { Push, View } from "../shared/protocol";
+import type { ChatMessage, Push, View } from "../shared/protocol";
 import type { Place, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
@@ -26,6 +26,9 @@ import type { ArrivedFile } from "./conn";
 import { hub } from "./hub";
 import { strict } from "./people";
 import { conns, history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
+
+/// Where the list of a version's files is kept among a message's secrets.
+export const LIST = -1;
 
 /// What the files service asks of the worker around it: what rests on the
 /// messages that wait, which the worker alone keeps, and on what it alone
@@ -169,14 +172,15 @@ export class FilesService {
     return this.fileSecrets.get(where, channel, message, index);
   }
 
-  dropSecret(where: string, channel: number, message: number, index: number) {
-    this.fileSecrets.delete(where, channel, message, index);
-  }
-
-  moveSecret(where: string, channel: number, from: number, to: number | null, index: number) {
-    const secret = this.fileSecrets.get(where, channel, from, index);
-    if (secret && to !== null) this.fileSecrets.set(where, channel, to, index, secret);
-    this.fileSecrets.delete(where, channel, from, index);
+  /// What opens the files of `m`, a library's and their list too, goes with it
+  /// to the number `to`, or with null is forgotten.
+  moveSecrets(where: string, channel: number, m: Pick<ChatMessage, "id" | "attachments" | "library">, to: number | null) {
+    const many = Math.max(m.attachments.length, m.library?.files?.length ?? 0);
+    for (let index = LIST; index < many; index++) {
+      const secret = this.fileSecrets.get(where, channel, m.id, index);
+      if (secret && to !== null) this.fileSecrets.set(where, channel, to, index, secret);
+      this.fileSecrets.delete(where, channel, m.id, index);
+    }
   }
 
   /// What the community or conversation at `where` shows.

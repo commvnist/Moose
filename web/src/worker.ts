@@ -3371,7 +3371,7 @@ function addMessage(
     keepOnce(where, m.channel, old.id);
     moveThread(where, m.channel, old.id, now.id);
     if (screen.loaded?.[m.channel]) screen.loaded[m.channel] = screen.loaded[m.channel].filter((x) => x.id !== old.id);
-    old.attachments.forEach((_, index) => fileSvc.dropSecret(where, m.channel, old.id, index));
+    fileSvc.moveSecrets(where, m.channel, old, null);
     forgotten(screen.messages, m.channel, old.id);
     if (now === other) {
       change(list, now.id, taken);
@@ -3713,7 +3713,7 @@ function takesNumber(where: string, k: Keeper & { screen: { loaded?: Screen["loa
   if (fresh.has(m.id)) return false;
   const same = (x: ChatMessage) => m.ref !== undefined && x.ref === m.ref && x.sender === m.sender;
   const move = (x: ChatMessage, to: number | null) => {
-    x.attachments.forEach((_, index) => fileSvc.moveSecret(where, channel, x.id, to, index));
+    fileSvc.moveSecrets(where, channel, x, to);
     forgotten(k.screen.messages, channel, x.id);
     // By number, it would take the person to the other.
     if (Number.isInteger(x.id)) postMessage({ type: "unnotify", place: where, message: x.id } satisfies Push);
@@ -3843,7 +3843,7 @@ async function settleChannel(where: string, k: Keeper & { screen: { loaded?: Scr
     if (!lists || !list) continue;
     lists[channel] = list.filter((m) => {
       if (to === null || fresh.has(m.id) || (Number.isInteger(m.id) && m.id <= to)) return true;
-      m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
+      fileSvc.moveSecrets(where, channel, m, null);
       if (Number.isInteger(m.id)) postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
       return false;
     });
@@ -4168,7 +4168,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
     told = true;
     remember(what, key);
     for (const m of found) {
-      m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
+      fileSvc.moveSecrets(where, channel, m, null);
       postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
       forgotten(k.screen.messages, channel, m.id);
       const root = m.thread && !m.deleted ? list.findIndex((x) => numberOf(x) === m.thread!.id && x.hash === m.thread!.hash) : -1;
@@ -5049,7 +5049,7 @@ function sweepShown(where: string, k: Sweeping, until: number, hidden: number): 
       const { gone, emptied: places } = sweep(list, hidden);
       for (const m of list) {
         if (!gone.has(m.id) && !places.has(m.id)) continue;
-        m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
+        fileSvc.moveSecrets(where, channel, m, null);
         forgotten(k.screen.messages, channel, m.id);
         if (changes(m) !== undefined) continue;
         postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
