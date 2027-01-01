@@ -260,6 +260,11 @@ message PeerFailover {
   Signed entry = 4;
   uint64 messages_through = 5;
   Superseded superseded = 6;
+  // With a failover as `entry` and no `superseded`: the sender's entries after
+  // `entry`, in order, as many as fit in about 1 MiB, so that the receiver
+  // judges the failover by them too, such as a removal of who signed another
+  // one. A first part of them replays, and only says less.
+  repeated Signed entries = 7;
 }
 
 // The receiver's answer. `lost`: the receiver's side won, hosted at

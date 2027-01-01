@@ -541,10 +541,10 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
     let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
     at_b_bob.submit(moved.clone()).await.unwrap();
     // The members can write again, at Bob's home.
-    let entry = at_b_bob
+    let after = at_b_bob
         .entry(&chat.bob.identity, invite(b"after the failover"))
         .await;
-    at_b_bob.submit(entry).await.unwrap();
+    at_b_bob.submit(after.clone()).await.unwrap();
 
     // Carol's home, which b reaches, follows the conversation to b.
     until("c's replica to follow the new hub", || async {
@@ -599,7 +599,8 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
         })
         .await;
     assert_eq!((told.domain.as_str(), told.space), (B, at_b));
-    assert_eq!(told.entries, vec![moved]);
+    // With what Bob's home had done by the time it could tell.
+    assert_eq!(told.entries, vec![moved, after]);
     let late = chat
         .at_a_alice
         .entry(&chat.alice.identity, invite(b"late"))
@@ -991,6 +992,7 @@ async fn a_hub_gives_way_to_no_side_that_moves_nothing() {
         }),
     );
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: chat.space,
         space: 9,
@@ -1549,6 +1551,7 @@ async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
         b,
         C,
         pb::PeerFailover {
+            entries: vec![],
             from_domain: A.into(),
             from_space: split.chat.space,
             space: 4242,
@@ -1586,6 +1589,7 @@ async fn a_replica_follows_only_the_hub_a_sides_entries_name() {
         b,
         C,
         pb::PeerFailover {
+            entries: vec![],
             from_domain: A.into(),
             from_space: split.chat.space,
             space: 4242,
@@ -1628,6 +1632,7 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
     let log = split.chat.at_a_alice.entries().await.unwrap();
     let failover = bobs_failover_on(&log, log.len() - 1, &split.chat.bob, 4242);
     let notice = |superseded| pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: split.chat.space,
         space: 4242,
@@ -2153,7 +2158,7 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
     let after = at_b_bob
         .entry(&bob.identity, invite_for(b"after", &Person::new()))
         .await;
-    at_b_bob.submit(after).await.unwrap();
+    at_b_bob.submit(after.clone()).await.unwrap();
 
     // The owner offers it to Bob there. It could still go back to a, where
     // it is the owner's, so he can't accept yet.
@@ -2162,8 +2167,8 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
     assert!(at_b_owner.open_space(at_b).await.unwrap().member);
     let state = Community::replay(&at_b_owner.entries().await.unwrap()).unwrap();
     let offer = Change::SetCommunity(state.offer(&owner.recovery, &bob.id()).unwrap());
-    let entry = at_b_owner.entry(&owner.identity, offer).await;
-    at_b_owner.submit(entry).await.unwrap();
+    let offered = at_b_owner.entry(&owner.identity, offer).await;
+    at_b_owner.submit(offered.clone()).await.unwrap();
     let from = owner.id().to_vec();
     let accept = Change::TakeOver(pb::TakeOver { from });
     let early = at_b_bob.entry(&bob.identity, accept.clone()).await;
@@ -2209,7 +2214,8 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
         })
         .await;
     assert_eq!((told.domain.as_str(), told.space), (B, at_b));
-    assert_eq!(told.entries, vec![moved]);
+    // With what was done at b by the time it could tell.
+    assert_eq!(told.entries, vec![moved, after, offered]);
     let late = at_a_owner.entry(&owner.identity, invite(b"late")).await;
     let refused = at_a_owner.submit(late).await.unwrap_err();
     assert_eq!(
@@ -2422,6 +2428,7 @@ async fn a_founding_server_refuses_a_failover_whose_server_kept_reaching_it() {
     let log = at_a_owner.entries().await.unwrap();
     let failover = bobs_failover_on(&log, log.len() - 1, &owner, at_b);
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: 0,
         space: at_b,
@@ -2504,6 +2511,7 @@ async fn a_failover_notice_from_a_server_the_log_never_named_reads_no_log() {
         }),
     );
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: chat.space,
         space: 9,
@@ -2529,6 +2537,7 @@ async fn a_failover_from_a_server_named_only_since_its_split_is_refused() {
     let log = chat.at_a_alice.entries().await.unwrap();
     // Entry 1 made the channel; Bob, at home at b, joined later.
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: chat.space,
         space: 4242,
@@ -2648,6 +2657,7 @@ async fn a_hub_takes_no_failover_signed_in_its_future() {
     for (ahead, refused) in [(600, true), (0, false)] {
         let failover = failover_at(&log, head, &chat.bob, 4242, now() + ahead);
         let notice = pb::PeerFailover {
+            entries: vec![],
             from_domain: A.into(),
             from_space: chat.space,
             space: 4242,
@@ -3233,6 +3243,7 @@ async fn a_takeover_stands_after_a_week_against_another_from_before_it() {
         .find(|(_, e)| entry_hash(e) < entry_hash(&t.failover))
         .unwrap();
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: 0,
         space,
@@ -6718,6 +6729,7 @@ fn move_on(log: &[Signed], who: &Person, to: &str, hub: Option<&str>, at: u64) -
 /// What the server that `entry` moves a's `space` to tells of it.
 fn notice_of(space: u64, entry: Signed) -> pb::PeerFailover {
     pb::PeerFailover {
+        entries: vec![],
         from_domain: A.into(),
         from_space: space,
         space: 9,
@@ -7137,4 +7149,69 @@ async fn a_server_giving_way_follows_the_hub_the_winning_entries_name() {
         .unwrap();
     let side = pb::Superseded::decode(side.as_slice()).unwrap();
     assert_eq!((side.domain.as_str(), side.space), (A, chat.space));
+}
+
+/// A removed member's takeover reaches the old hub first. The other one,
+/// whose side removed them, is told to the server that took theirs, which
+/// sees the removal, gives way and moves the old hub, though the entry hashes
+/// alone would pick the removed member's.
+#[tokio::test]
+async fn a_takeover_voided_by_a_removal_on_the_other_side_gives_way_to_that_side() {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut t = cut_off_twice(&all, &cut).await;
+    let by_bob = failover_entry(&mut t.at_b_bob, &t.chat.bob, B, t.at_b).await;
+    let bobs = moose_core::community::entry_hash(&by_bob);
+    let log = t.at_c_carol.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let at = now();
+    let mut back = 0;
+    let by_carol = loop {
+        let since = at - FAILOVER_AFTER_SECONDS - back;
+        let hub = Host::parse(A).unwrap();
+        let report = sign_reachability(&t.carol.identity, &state, &hub, since, at);
+        let moved = t
+            .at_c_carol
+            .entry(
+                &t.carol.identity,
+                Change::HubMove(pb::HubMove {
+                    space: t.at_c,
+                    to_domain: C.into(),
+                    reason: pb::MoveReason::Failover as i32,
+                    base_sequence: state.head_sequence,
+                    reachability: vec![report],
+                }),
+            )
+            .await;
+        if moose_core::community::entry_hash(&moved) < bobs {
+            break moved;
+        }
+        back += 1;
+    };
+    taken_quietly(b, &mut t.at_b_bob, by_bob).await;
+    taken_quietly(c, &mut t.at_c_carol, by_carol).await;
+    let document = t.chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &t.chat.alice, document).await;
+    at_b_alice.open_space(t.at_b).await.unwrap();
+    let kicked = at_b_alice
+        .entry(&t.chat.alice.identity, kick(&t.carol))
+        .await;
+    at_b_alice.submit(kicked).await.unwrap();
+
+    cut.send_replace(false);
+    told_once_back(c, t.at_c, A).await;
+    // The old hub, which had gone no further, took the removed member's move.
+    assert_eq!(
+        log_head(a, t.chat.space).await,
+        log_head(c, t.at_c).await,
+        "the old hub took the first takeover"
+    );
+    assert!(!tell_until_answered(b, t.at_b, C).await);
+    assert_eq!(superseded_by(c, t.at_c).await.as_deref(), Some(B));
+    tell_now(c).await;
+    until("the old hub to follow the side that won", || async {
+        superseded_by(a, t.chat.space).await.as_deref() == Some(B)
+    })
+    .await;
+    assert_eq!(superseded_by(b, t.at_b).await, None);
 }

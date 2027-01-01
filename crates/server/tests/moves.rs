@@ -448,6 +448,7 @@ async fn tell_of(b: &TestServer, to: &str, space: u64, entry: Signed) -> u16 {
         other => panic!("{other:?}"),
     };
     let notice = pb::PeerFailover {
+        entries: vec![],
         from_domain: to.into(),
         from_space: space,
         space: m.space,

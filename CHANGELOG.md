@@ -46,6 +46,9 @@ doesn't exist.
   still had it open, it let somebody new in, and nothing said so.
 - **A server that takes over now gives way only to the server the
   conversation's own record names,** not to whatever another server answers.
+- **A removed member's takeover no longer stands where the other side had
+  removed them,** when two servers take over at once: a server taking over now
+  tells the others what it did since.
 
 ## [0.18.0] - 2026-12-28
 
