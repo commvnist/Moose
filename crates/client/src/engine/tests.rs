@@ -2907,6 +2907,116 @@ fn what_only_the_hub_takes_is_not_asked_of_a_replica_but_goes_through_the_home()
     assert_eq!(asked_for_hub_things(&mut e), at_hub);
 }
 
+/// The frames that went out, each with its space and whether it goes through
+/// the home, and what was told.
+fn went_out(e: &mut Engine) -> (Vec<(u64, bool, Request)>, Vec<Event>) {
+    let (frames, events) = e.take();
+    let sent = frames.iter().map(|bytes| {
+        let frame = pb::ClientFrame::decode(bytes.as_slice()).unwrap();
+        let through = matches!(frame.request, Some(Request::ToHub(_)));
+        (frame.space, through, unwrapped(bytes))
+    });
+    (sent.collect(), events)
+}
+
+/// A read asked, an upload asked and a change of wakes asked, none taken yet.
+fn ask_three(e: &mut Engine, handle: u64) {
+    e.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
+    let upload = Pending::Upload {
+        handle,
+        sealed: None,
+    };
+    let create = pb::CreateUpload::default();
+    e.request(upload, Request::CreateUpload(create));
+    e.request(Pending::SetWake, Request::SetWake(pb::SetWake::default()));
+    e.pump();
+}
+
+#[test]
+fn a_copy_read_relayed_to_and_left_sends_and_tells_in_this_order() {
+    let mut e = engine();
+    let found = sign_entry(
+        &e.keys().identity,
+        0,
+        None,
+        T0 / 1000,
+        Change::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
+            name: "Chat".into(),
+            owner_document: Some(e.keys().document.clone()),
+            kind: pb::SpaceKind::Group.into(),
+        }),
+    );
+    let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+    state.log = vec![found];
+    state.space = 3;
+    e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+    e.tick(T0);
+    e.take();
+
+    let dropped = |handle| Event::UploadRefused {
+        handle,
+        message: "The connection dropped before the upload began. Try again.".into(),
+    };
+    let read_only = |handle| Event::UploadRefused {
+        handle,
+        message: READING.into(),
+    };
+    let open = Request::OpenSpace(pb::OpenSpace {});
+    let head = Request::GetHead(pb::GetHead::default());
+    let create = Request::CreateUpload(pb::CreateUpload::default());
+    let wake = Request::SetWake(pb::SetWake::default());
+    let all = |space, through| {
+        [&head, &create, &wake]
+            .map(|request| (space, through, request.clone()))
+            .to_vec()
+    };
+    let nothing = |events: Vec<Event>| (Vec::new(), events);
+    let opens = |space, through| (vec![(space, through, open.clone())], Vec::new());
+
+    // Reading the copy: what wasn't taken is gone, and only reads go.
+    ask_three(&mut e, 1);
+    e.read_at("home.example", 9).unwrap();
+    assert_eq!(went_out(&mut e), nothing(vec![dropped(1)]));
+    e.open_space(T0 + 1_000);
+    assert_eq!(went_out(&mut e), opens(9, false));
+    ask_three(&mut e, 5);
+    let reads = (vec![(9, false, head.clone())], vec![read_only(5)]);
+    assert_eq!(went_out(&mut e), reads);
+
+    // Back at the hub.
+    ask_three(&mut e, 2);
+    assert!(e.back_to_hub());
+    assert_eq!(went_out(&mut e), nothing(vec![read_only(2)]));
+    e.open_space(T0 + 2_000);
+    assert_eq!(went_out(&mut e), opens(3, false));
+    ask_three(&mut e, 6);
+    assert_eq!(went_out(&mut e), (all(3, false), Vec::new()));
+
+    // Through the home.
+    ask_three(&mut e, 3);
+    e.relay_through("home.example", 9).unwrap();
+    let told = vec![dropped(6), dropped(3)];
+    assert_eq!(went_out(&mut e), nothing(told));
+    e.open_space(T0 + 3_000);
+    assert_eq!(went_out(&mut e), opens(9, true));
+    ask_three(&mut e, 7);
+    assert_eq!(went_out(&mut e), (all(9, true), Vec::new()));
+
+    // Back at the hub again, and once there no further.
+    ask_three(&mut e, 4);
+    assert!(e.back_to_hub());
+    let told = vec![dropped(7), dropped(4)];
+    assert_eq!(went_out(&mut e), nothing(told));
+    e.open_space(T0 + 4_000);
+    assert_eq!(went_out(&mut e), opens(3, false));
+    ask_three(&mut e, 8);
+    assert_eq!(went_out(&mut e), (all(3, false), Vec::new()));
+    assert!(!e.back_to_hub());
+    assert_eq!(went_out(&mut e), nothing(Vec::new()));
+}
+
 /// A server that takes a request dated within 5 minutes of `real`, and
 /// says the time is `says`: what it was asked, and after how many tries.
 fn relayed_at(e: &mut Engine, real: u64, clock: u64, steady: u64, says: u64) -> (u64, usize) {
