@@ -2,8 +2,8 @@
 // badges' source levels, and the push subscription each place asks its server
 // for. It owns the place-choice cache, the set of wakes refused and the push
 // names it keeps for the service worker, with the threads written in or looked
-// up. It may depend on the pure level rules and the shared protocol, never on
-// the page.
+// up. It reads state.ts and the features it needs, calls upwards through the
+// hub, and never depends on the page.
 
 import { APP } from "../shared/name";
 import { b64, unb64 } from "../shared/bytes";

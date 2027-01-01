@@ -1,8 +1,8 @@
 // Files sent with messages: cleaning, sealing, uploading with progress,
 // fetching and opening, and the secrets and uploads this device holds. It
 // owns the upload map, the waiting upload answers, the cleaning queue and
-// each shown message's file secrets. It may depend on the pure file helpers
-// and the shared protocol, never on the page.
+// each shown message's file secrets. It reads state.ts and calls upwards
+// through the hub, and never depends on the page.
 
 import { attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";

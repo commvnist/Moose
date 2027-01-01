@@ -1,7 +1,8 @@
 // Views: what each engine shows, when that is made anew, and the changes the
 // page is sent. It owns the view cache, the session set whose names no key
 // opens, the screen diff and the pending push flag. It may depend on the pure
-// view helpers and the shared protocol, never on the page.
+// view helpers, the shared protocol and the worker's features, never on the
+// page.
 
 import { cleaned, visible } from "../shared/clean";
 import { readable } from "../shared/names";

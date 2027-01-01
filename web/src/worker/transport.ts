@@ -2,8 +2,8 @@
 // brings, closing it at once when asked, and the private-server door's sign-in
 // probe. It owns the set of connections closed for a door or for a new
 // network, those closed as what rested on them couldn't be stored, and the
-// end handlers of sockets. It may depend on the pure ways and link helpers
-// and the shared protocol, never on the page.
+// end handlers of sockets. It reads state.ts and the features it needs, calls
+// upwards through the hub, and never depends on the page.
 
 import type { Connection, Push } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";

@@ -2,8 +2,8 @@
 // what it received and sent, how it tries again, how much room the disk has,
 // and the words written here that no save holds yet. The store, history and
 // the saver themselves stay behind their own modules; this service owns the
-// retry, warning and room state around them. It may depend on the pure disk
-// rules and the shared protocol, never on the page.
+// retry, warning and room state around them. It reads state.ts and calls
+// upwards through the hub, and never depends on the page.
 
 import {
   asksByWriting,
