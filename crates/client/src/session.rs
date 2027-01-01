@@ -25,7 +25,6 @@ use crate::{
 };
 
 mod dates;
-mod replies;
 
 /// One engine's session: sign-in and the server and space it follows.
 pub(crate) struct Session {
