@@ -548,6 +548,9 @@ const PINS = {
     "client.ts -> system.ts": 1,
     "desktop.ts -> appServers.ts": 1,
     "deviceLock.tsx -> system.ts": 1,
+    "entry/Damaged.tsx -> system.ts": 1,
+    "entry/SignedOut.tsx -> appServers.ts": 1,
+    "entry/Unlock.tsx -> system.ts": 1,
     "fetched.ts -> offline.ts": 1,
     "log/Files.tsx -> log/opened.ts": 1,
     "log/MessageRow.tsx -> log/opened.ts": 1,
@@ -574,7 +577,7 @@ const PINS = {
     "worker/transport.ts -> shared/ways.ts": 1
   },
   "platformReads": {
-    "App.tsx": 15,
+    "App.tsx": 14,
     "HelpFromFriends.tsx": 1,
     "HomeScreen.tsx": 1,
     "Passkeys.tsx": 1,
@@ -586,6 +589,7 @@ const PINS = {
     "client.ts": 4,
     "deviceLock.tsx": 2,
     "devices.tsx": 2,
+    "entry/Damaged.tsx": 2,
     "keep.ts": 2,
     "noPasskeys.ts": 1,
     "notify.tsx": 1,
