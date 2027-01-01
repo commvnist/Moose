@@ -5686,8 +5686,12 @@ mod tests {
         let old = r.e.hub_name().to_owned();
         let mut hub = Hub::default();
         hub.takes(&mut r, 90, text("before"), now - HOUR);
-        // Of two failovers the one that hashes lower counts.
-        let ours = failover_to(B, &by, &before, &old, now);
+        // Of two failovers the one that hashes lower counts. Ours hashes high
+        // enough that one of theirs is always lower.
+        let ours = (0..20)
+            .map(|later| failover_to(B, &by, &before, &old, now + later))
+            .max_by_key(entry_hash)
+            .unwrap();
         let theirs = (0..200)
             .map(|later| failover_to(HOME, &by, &before, &old, now + later))
             .find(|theirs| entry_hash(theirs) < entry_hash(&ours))

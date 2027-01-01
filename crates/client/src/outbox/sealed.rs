@@ -1221,8 +1221,12 @@ mod tests {
                 r.e.outbox_mut().sealing.fetch_at,
                 r.e.outbox_mut().sealing.rights_fetch_ms,
             ) = (None, None);
+            r.e.outbox_mut().sealing.fetching = None;
             r.e.sealing_tick();
-            let after = r.e.outbox().sealing.fetch_at.unwrap() - r.e.now_ms();
+            // One whose moment is this very one has asked already.
+            let at = r.e.outbox().sealing.fetch_at;
+            let after = at.map_or(0, |at| at - r.e.now_ms());
+            assert!(at.is_some() || r.e.outbox().sealing.fetching.is_some());
             a_minute[usize::try_from(after / 60_000).unwrap()] += 1;
         }
         let even = |n: &i32| (850..1150).contains(n);
