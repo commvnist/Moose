@@ -2043,7 +2043,7 @@ async function moveCommunity(to: string, page?: string) {
       const refused = await within(
         new Promise<{ message: string; again: boolean } | null>((done) => {
           c.moveSigned = done;
-          if (!engineOf(c)!.move_hub(to, copy!, false, Date.now())) {
+          if (!engineOf(c)!.move_hub(to, copy!, Date.now())) {
             c.moveSigned = null;
             done({ message: c.screen.notice ?? "The move couldn't be signed.", again: false });
             return;

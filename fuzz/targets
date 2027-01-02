@@ -10,6 +10,7 @@ log_raw 16384 30
 message_open 8192 20
 keyring 8192 20
 identity 16384 20
+chain 8192 20
 copy 16384 10
 sealed 20480 15
 items 16384 15
@@ -19,3 +20,4 @@ pages 8192 8
 peer 8192 7
 http_in 8192 5
 client_frame 8192 5
+releases 2048 10

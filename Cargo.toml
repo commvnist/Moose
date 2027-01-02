@@ -3,7 +3,7 @@ resolver = "3"
 # Built and run by scripts/check.sh fuzz alone: it needs Linux and a C++
 # compiler, which nothing shipped does.
 exclude = ["fuzz"]
-members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
+members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot", "crates/host"]
 
 [workspace.package]
 edition = "2024"
@@ -63,6 +63,10 @@ rqrr = { version = "0.11", default-features = false }
 # tests that sign and verify thousands of entries stay fast.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Its tests break every command at every step, and run a year of backups.
+[profile.dev.package.moose-host]
+opt-level = 1
 
 # The web app's engine (scripts/wasm.sh): whole-program optimisation makes
 # it a fifth smaller (a sixth once compressed), so browsers download and

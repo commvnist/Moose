@@ -90,6 +90,7 @@ pub fn lies() -> Seeds {
         let entry = |&n: &u8| Signed {
             body: vec![n],
             signature: vec![],
+            second: Vec::new(),
         };
         let entries = places.iter().map(entry).collect();
         control(0, Kind::EntriesDelivery(pb::EntriesDelivery { entries }))

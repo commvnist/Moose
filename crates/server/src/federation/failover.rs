@@ -73,7 +73,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt as _;
-use moose_crypto::keys::{PublicKey, Purpose};
+use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use moose_log::community::{self, Community, Side};
 use moose_proto::Message as _;

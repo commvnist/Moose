@@ -472,7 +472,6 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
         return next.run(request).await;
     };
     let site = site(client_ip(underway.behind_proxy, peer, request.headers()));
-    let path = request.uri().path();
     let length: Option<u64> = request
         .headers()
         .get(header::CONTENT_LENGTH)

@@ -457,12 +457,7 @@ impl Messages {
     }
 
     /// Publishes this device's report key, once per connection.
-    pub(crate) fn publish_report_key(
-        &mut self,
-        around: &Around<'_>,
-        device: &SigningKey,
-        out: &mut Out,
-    ) {
+    pub(crate) fn publish_report_key(&mut self, device: &SigningKey, out: &mut Out) {
         if self.moderation.key_sent {
             return;
         }

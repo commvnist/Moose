@@ -1,0 +1,578 @@
+//! The words of a command, read into what they mean. Nothing is done here.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    /// Where it is to be had, and where the key for backups comes from.
+    Install {
+        domain: String,
+        key_file: Option<Source>,
+        without_dns_check: bool,
+    },
+    Update {
+        newest: bool,
+    },
+    AutoUpdate {
+        on: bool,
+    },
+    /// With the data of a backup, or with today's.
+    Rollback {
+        with_data: Option<Which>,
+    },
+    Backup,
+    BackupKey(Key),
+    BackupCopy(Copy),
+    Restore {
+        from: Which,
+        key_file: Option<Source>,
+    },
+    Export {
+        to: Source,
+        keep_running: bool,
+    },
+    Import {
+        from: Source,
+        key_file: Option<Source>,
+    },
+    /// None: lists the settings.
+    Set(Option<(String, String)>),
+    Private(Private),
+    Start {
+        though_moved: bool,
+    },
+    Stop,
+    Doctor,
+    Logs {
+        of: Option<String>,
+        follow: bool,
+    },
+    Accounts(Accounts),
+    Notice,
+    Uninstall {
+        delete_data: bool,
+    },
+    /// The run each minute.
+    Tick,
+    Work(Work),
+}
+
+/// A file, or stdin and stdout where a dash stands for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Dash,
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Which {
+    Latest,
+    /// A backup's name, or a folder: whatever has a slash in it is one.
+    Named(String),
+    Folder(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    Show,
+    Check,
+    New,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copy {
+    Show,
+    To {
+        who: String,
+        folder: String,
+        port: u16,
+    },
+    Now,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Private {
+    Show,
+    On,
+    Off,
+    Link,
+    NewLink,
+    ForgetOld,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accounts {
+    List,
+    Suspend(String),
+    Resume(String),
+    Delete(String),
+}
+
+/// Long work that the timer starts, in a unit of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Backup,
+    Copies,
+    Update,
+}
+
+pub const HELP: &str = "\
+sudo moose <command>
+
+  doctor                      see how the server is doing, and what to mend
+  update                      back up, then update; goes back by itself if it fails
+  update --newest             the same, after a rollback
+  auto-update on|off          have new versions installed at night by themselves
+  rollback                    go back to the version before, with messages as they are
+  rollback --with-data [<backup>]
+                              the same, with what a backup holds
+  backup                      back up now (it also happens by itself)
+  backup-key [check|new]      the key that opens backups: try one, or make another
+  backup-copy <user>@<machine>:<folder> [--port <n>]
+                              copy each backup to another machine too
+  backup-copy now|off         copy them now, or no longer
+  restore [<backup>|<folder>] put a backup's messages and accounts back
+  export <file>|-             close this server and write all of it into one file
+  import <file>|-             go on here with a server that was exported
+  set [NAME=value]            list or change settings
+  private [on|off]            hide the server from anyone without its link
+  private link|new-link|forget-old
+                              show that link, make another, end the one before
+  start, stop                 stop the server until you start it again
+  logs [-f] [server|calls|database|https]
+                              what it wrote in the last 2 days (-f: and go on)
+  accounts                    list the accounts on this server
+  accounts suspend|resume|delete <name>
+                              shut one out, let it back in, or delete it for good
+  notice                      send a test to the address that hears of trouble
+  uninstall [--delete-data]   stop the server; its data stays, or goes for good
+  version                     which version this program is";
+
+/// Reads the words. What is wrong comes back as a line for a person.
+pub fn parse(typed: &[String]) -> Result<Command, String> {
+    let Some((name, rest)) = typed.split_first() else {
+        return Ok(Command::Help);
+    };
+    let mut words = Words::of(name, rest);
+    let command = match name.as_str() {
+        "help" | "--help" | "-h" => Command::Help,
+        "version" | "--version" => Command::Version,
+        "install" => Command::Install {
+            key_file: words.value("--key-file")?.map(source),
+            without_dns_check: words.flag("--skip-dns-check"),
+            domain: words
+                .next()
+                .ok_or("install needs the server's domain: sudo moose install chat.example.org")?,
+        },
+        "update" => Command::Update {
+            newest: words.flag("--newest"),
+        },
+        "auto-update" => Command::AutoUpdate {
+            on: words.one_of(&[("on", true), ("off", false)])?,
+        },
+        "rollback" => {
+            let with_data = words.flag("--with-data");
+            let from = words.next();
+            if from.is_some() && !with_data {
+                return Err("To go back to what a backup holds, what was written since goes: say so with rollback --with-data".into());
+            }
+            Command::Rollback {
+                with_data: with_data.then(|| which(from)),
+            }
+        }
+        "backup" => Command::Backup,
+        "backup-key" => Command::BackupKey(
+            words.one_or(Key::Show, &[("check", Key::Check), ("new", Key::New)])?,
+        ),
+        "backup-copy" => Command::BackupCopy(copy(&mut words)?),
+        "restore" => Command::Restore {
+            key_file: words.value("--key-file")?.map(source),
+            from: which(words.next()),
+        },
+        "export" => Command::Export {
+            keep_running: words.flag("--keep-running"),
+            to: words
+                .next()
+                .map(source)
+                .ok_or("export needs a file to write, or - for stdout")?,
+        },
+        "import" => Command::Import {
+            key_file: words.value("--key-file")?.map(source),
+            from: words
+                .next()
+                .map(source)
+                .ok_or("import needs the file that export wrote, or - for stdin")?,
+        },
+        "set" => Command::Set(words.next().map(setting).transpose()?),
+        "private" => Command::Private(words.one_or(
+            Private::Show,
+            &[
+                ("on", Private::On),
+                ("off", Private::Off),
+                ("link", Private::Link),
+                ("new-link", Private::NewLink),
+                ("forget-old", Private::ForgetOld),
+            ],
+        )?),
+        "start" => Command::Start {
+            though_moved: words.flag("--not-moved"),
+        },
+        "stop" => Command::Stop,
+        "doctor" => Command::Doctor,
+        "logs" => Command::Logs {
+            follow: words.flag("-f"),
+            of: words.next(),
+        },
+        "accounts" => Command::Accounts(accounts(&mut words)?),
+        "notice" => Command::Notice,
+        "uninstall" => Command::Uninstall {
+            delete_data: words.flag("--delete-data"),
+        },
+        "tick" => Command::Tick,
+        "work" => Command::Work(words.one_of(&[
+            ("backup", Work::Backup),
+            ("copies", Work::Copies),
+            ("update", Work::Update),
+        ])?),
+        _ => return Err(format!("There is no command {name}")),
+    };
+    words.end()?;
+    Ok(command)
+}
+
+fn source(word: String) -> Source {
+    if word == "-" {
+        Source::Dash
+    } else {
+        Source::File(word.into())
+    }
+}
+
+fn which(word: Option<String>) -> Which {
+    match word {
+        None => Which::Latest,
+        Some(word) if word == "latest" => Which::Latest,
+        Some(word) if word.contains('/') => Which::Folder(word.into()),
+        Some(word) => Which::Named(word),
+    }
+}
+
+/// The value may be secret, so no error repeats it.
+fn setting(word: String) -> Result<(String, String), String> {
+    let wrong = "A setting is given as NAME=value";
+    let (name, value) = word.split_once('=').ok_or(wrong)?;
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if name.is_empty() || !plain || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!(
+            "{wrong}, and a name has capital letters, digits and _ only"
+        ));
+    }
+    if value.contains(char::is_control) {
+        return Err(format!("The value of {name} has to be one line"));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+fn copy(words: &mut Words) -> Result<Copy, String> {
+    let port = words.value("--port")?;
+    let to = words.next();
+    let port = match port {
+        None => 22,
+        Some(_) if to.as_deref().is_none_or(|to| !to.contains(':')) => {
+            return Err("--port goes with <user>@<machine>:<folder>".into());
+        }
+        Some(port) => port
+            .parse()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or("A port is a number from 1 to 65535")?,
+    };
+    match to.as_deref() {
+        None => return Ok(Copy::Show),
+        Some("now") => return Ok(Copy::Now),
+        Some("off") => return Ok(Copy::Off),
+        _ => {}
+    }
+    let to = to.unwrap_or_default();
+    let (who, folder) = to
+        .split_once(':')
+        .ok_or("Name the other machine as <user>@<machine>:<folder>")?;
+    let (user, machine) = who
+        .split_once('@')
+        .ok_or("Name the other machine as <user>@<machine>:<folder>")?;
+    // They end up in the words of ssh, and in a line for the other machine.
+    let plain = |text: &str, more: &str| {
+        !text.is_empty()
+            && !text.starts_with('-')
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    if !plain(user, "._-") || !plain(machine, ".-") || !plain(folder, "._-/") {
+        return Err("The user, machine and folder have letters, digits and . _ - / only".into());
+    }
+    Ok(Copy::To {
+        who: who.to_string(),
+        folder: folder.to_string(),
+        port,
+    })
+}
+
+fn accounts(words: &mut Words) -> Result<Accounts, String> {
+    let Some(what) = words.next() else {
+        return Ok(Accounts::List);
+    };
+    let make = match what.as_str() {
+        "suspend" => Accounts::Suspend,
+        "resume" => Accounts::Resume,
+        "delete" => Accounts::Delete,
+        _ => {
+            return Err(format!(
+                "accounts doesn't know {what}, only suspend, resume and delete"
+            ));
+        }
+    };
+    Ok(make(words.next().ok_or(format!(
+        "accounts {what} needs the account's name"
+    ))?))
+}
+
+/// The words after the command, taken one after another. What is left at the
+/// end is a mistake.
+struct Words<'a> {
+    command: &'a str,
+    left: Vec<String>,
+}
+
+impl<'a> Words<'a> {
+    fn of(command: &'a str, rest: &[String]) -> Words<'a> {
+        Words {
+            command,
+            left: rest.to_vec(),
+        }
+    }
+    fn flag(&mut self, name: &str) -> bool {
+        let at = self.left.iter().position(|word| word == name);
+        at.map(|at| self.left.remove(at)).is_some()
+    }
+    /// The word after `name`.
+    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+        let Some(at) = self.left.iter().position(|word| word == name) else {
+            return Ok(None);
+        };
+        self.left.remove(at);
+        if at < self.left.len() {
+            Ok(Some(self.left.remove(at)))
+        } else {
+            Err(format!("{name} needs a word after it"))
+        }
+    }
+    /// The next word that is no option. A dash alone is one.
+    fn next(&mut self) -> Option<String> {
+        let at = self
+            .left
+            .iter()
+            .position(|word| word == "-" || !word.starts_with('-'))?;
+        Some(self.left.remove(at))
+    }
+    fn one_of<T: Clone>(&mut self, known: &[(&str, T)]) -> Result<T, String> {
+        let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
+        let wrong = || format!("{} takes one of these: {}", self.command, names.join(", "));
+        let word = self.left.first().ok_or_else(wrong)?;
+        let found = known
+            .iter()
+            .find(|(name, _)| name == word)
+            .ok_or_else(wrong)?
+            .1
+            .clone();
+        self.left.remove(0);
+        Ok(found)
+    }
+    fn one_or<T: Clone>(&mut self, none: T, known: &[(&str, T)]) -> Result<T, String> {
+        if self.left.is_empty() {
+            Ok(none)
+        } else {
+            self.one_of(known)
+        }
+    }
+    fn end(self) -> Result<(), String> {
+        match self.left.first() {
+            None => Ok(()),
+            // Only an option is named: another word may be a secret typed too far.
+            Some(word) if word.starts_with('-') => Err(format!(
+                "{} doesn't know {}",
+                self.command,
+                word.split('=').next().unwrap_or_default()
+            )),
+            Some(_) => Err(format!("{} has more words than it takes", self.command)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(line: &str) -> Result<Command, String> {
+        parse(
+            &line
+                .split(' ')
+                .filter(|word| !word.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn words_mean_what_the_help_says() {
+        use Command::*;
+        let named = |name: &str| Which::Named(name.into());
+        for (line, command) in [
+            ("", Help),
+            ("update", Update { newest: false }),
+            ("update --newest", Update { newest: true }),
+            ("auto-update off", AutoUpdate { on: false }),
+            ("rollback", Rollback { with_data: None }),
+            (
+                "rollback --with-data",
+                Rollback {
+                    with_data: Some(Which::Latest),
+                },
+            ),
+            (
+                "rollback 20270101T140312Z --with-data",
+                Rollback {
+                    with_data: Some(named("20270101T140312Z")),
+                },
+            ),
+            ("backup-key", BackupKey(Key::Show)),
+            ("backup-copy off", BackupCopy(Copy::Off)),
+            (
+                "backup-copy me@nas.lan:moose/one --port 2222",
+                BackupCopy(Copy::To {
+                    who: "me@nas.lan".into(),
+                    folder: "moose/one".into(),
+                    port: 2222,
+                }),
+            ),
+            (
+                "restore",
+                Restore {
+                    from: Which::Latest,
+                    key_file: None,
+                },
+            ),
+            (
+                "restore ./old --key-file -",
+                Restore {
+                    from: Which::Folder("./old".into()),
+                    key_file: Some(Source::Dash),
+                },
+            ),
+            (
+                "export -",
+                Export {
+                    to: Source::Dash,
+                    keep_running: false,
+                },
+            ),
+            (
+                "import /tmp/x",
+                Import {
+                    from: Source::File("/tmp/x".into()),
+                    key_file: None,
+                },
+            ),
+            ("set", Set(None)),
+            (
+                "set MOOSE_BOTS=a=b",
+                Set(Some(("MOOSE_BOTS".into(), "a=b".into()))),
+            ),
+            ("private new-link", Private(super::Private::NewLink)),
+            ("start --not-moved", Start { though_moved: true }),
+            (
+                "logs -f calls",
+                Logs {
+                    of: Some("calls".into()),
+                    follow: true,
+                },
+            ),
+            (
+                "accounts delete ann",
+                Accounts(super::Accounts::Delete("ann".into())),
+            ),
+            ("work backup", Work(super::Work::Backup)),
+        ] {
+            assert_eq!(read(line), Ok(command), "{line}");
+        }
+    }
+
+    #[test]
+    fn wrong_words_are_refused_without_repeating_a_secret() {
+        for line in [
+            "bakcup",
+            "update now",
+            "update --newst",
+            "auto-update",
+            "auto-update maybe",
+            "rollback 20270101T140312Z",
+            "backup-copy nas:folder",
+            "backup-copy -oProxyCommand=x@nas:folder",
+            "backup-copy me@-nas:folder",
+            "backup-copy me@nas:a;b",
+            "backup-copy now --port 5",
+            "backup-copy me@nas:a --port 70000",
+            "backup-copy me@nas:a --port",
+            "export",
+            "set moose=1",
+            "accounts delete",
+            "accounts ban ann",
+            "install",
+            "backup-key nwe",
+        ] {
+            assert!(read(line).is_err(), "{line}");
+        }
+        for line in [
+            "set SECRET",
+            "set secret=SECRET",
+            "set A=1 SECRET",
+            "set A=1 --x=SECRET",
+        ] {
+            let said = read(line).unwrap_err();
+            assert!(!said.contains("SECRET"), "{said}");
+        }
+    }
+
+    /// Each command named in the help is one, and the other way round.
+    #[test]
+    fn the_help_names_every_command() {
+        for line in HELP
+            .lines()
+            .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+        {
+            for name in line.trim().split("  ").next().unwrap().split(", ") {
+                let name = name.split(' ').next().unwrap();
+                let unknown = Err(format!("There is no command {name}"));
+                assert_ne!(read(name), unknown);
+            }
+        }
+        for name in [
+            "export",
+            "import",
+            "set",
+            "private",
+            "logs",
+            "accounts",
+            "notice",
+            "uninstall",
+            "doctor",
+        ] {
+            assert!(HELP.contains(&format!("\n  {name}")), "{name}");
+        }
+    }
+}

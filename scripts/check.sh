@@ -92,6 +92,7 @@ borders() {
     node scripts/log-no-openmls.mjs
     node scripts/table-writers.mjs
     node scripts/engine-borders.mjs
+    node scripts/host-borders.mjs
     node scripts/client-state.mjs
     node --test scripts/check-scripts.test.mjs
 }

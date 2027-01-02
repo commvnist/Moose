@@ -279,6 +279,7 @@ impl PeerHeader {
                 self.time,
             ),
             signature: self.signature.clone(),
+            second: Vec::new(),
         };
         let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
         let key = self.key(app, false).await?;
@@ -1525,6 +1526,7 @@ mod tests {
         let report = pb::Signed {
             body: vec![1; 200],
             signature: vec![1; 64],
+            second: Vec::new(),
         };
         page(&pb::PeerReach {
             out_of_reach: true,

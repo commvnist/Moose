@@ -2073,10 +2073,9 @@ async fn one_network_has_few_unknown_servers_looked_up() {
     .await;
     let http = reqwest::Client::new();
     let ask = async |from: &str, n: usize| {
-        http.post(url(&server, "/v1/peer/spaces/1/listen"))
+        http.get(url(&server, "/v1/peer/heads?spaces=1"))
             .header("x-forwarded-for", from)
             .header("moose-peer", format!("victim{n}.example {} AAAA", now()))
-            .body("x")
             .send()
             .await
             .unwrap()
