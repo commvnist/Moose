@@ -28,7 +28,7 @@ pub mod media;
 pub use media::{sent, shares, uploaders};
 pub mod metered;
 pub mod notify;
-pub use notify::{missed, public_only, push, push_line};
+pub use notify::{missed, public_only, push, push_line, tags};
 pub mod open_files;
 pub mod operations;
 pub(crate) use operations::allowances;
@@ -306,6 +306,15 @@ impl App {
     pub(crate) fn owned(&self) -> Option<Arc<App>> {
         self.own.upgrade()
     }
+
+    /// The community of this server, or a conversation hosted here; none
+    /// where that is gone or can't be read.
+    pub(crate) async fn held(&self, space: u64) -> Option<Arc<CommunityService>> {
+        match space {
+            0 => Some(self.community.clone()),
+            _ => self.spaces.get(space).await.ok()?,
+        }
+    }
 }
 
 /// A started server and, if no community was founded yet and none was made
@@ -533,7 +542,6 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/push/subscription",
             put(push::subscribe).delete(push::unsubscribe),
         )
-        .route("/v1/push/tokens", post(push::token))
         .route("/v1/push/listen", get(push_line::listen))
         .route("/v1/push/heard", post(push_line::heard))
         // From LiveKit inside the deployment only; the proxy answers 404
@@ -628,6 +636,7 @@ pub async fn serve(
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             let mut told: Option<std::time::Instant> = None;
+            let mut swept: Option<std::time::Instant> = None;
             let mut named = true;
             let hold_ends = || {
                 let left = expiring.delivery.clock.hold_ends(gateway::now_seconds());
@@ -684,7 +693,19 @@ pub async fn serve(
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
                 if sure {
-                    step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
+                    step(
+                        "asking devices to be opened",
+                        tags::remind(&expiring, gateway::now_seconds()),
+                    )
+                    .await;
+                    if swept.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
+                        swept = Some(std::time::Instant::now());
+                        step(
+                            "forgetting wake tags that are over",
+                            tags::sweep(&expiring.pool, gateway::now_seconds()),
+                        )
+                        .await;
+                    }
                     step(
                         "forgetting pushes no phone fetched",
                         push_line::expire(&expiring.pool),

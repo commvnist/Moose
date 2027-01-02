@@ -805,7 +805,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
                 | Request::ClaimKeyringRequest(_)
                 | Request::Attest(_)
                 | Request::SetReportKey(_)
-                | Request::SetWake(_)
+                | Request::WakeTags(_)
                 | Request::SetIdle(_)
         );
     }
@@ -817,6 +817,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
                 Answer::Account(_)
             )
             | (Request::GetHead(_), Answer::Head(_))
+            | (Request::SetTags(_), Answer::TagsSet(_))
             | (Request::GetEntries(_), Answer::Entries(_))
             | (Request::SubmitEntry(_), Answer::EntryAccepted(_))
             | (Request::ClaimKeyPackage(_), Answer::KeyPackage(_))

@@ -28,7 +28,7 @@ final class PushBook {
     private static final String FRONT = "front";
     private static final String NEXT = ".new";
 
-    /** A place a push can come from, as the page calls it; `name` is null where none may be kept. */
+    /** What a tag the phone is woken by is of, as the page says; `name` is null where none may be kept. */
     record Place(String name, String place, boolean conversation, Long until) {
         /** Whether nothing of it may show: until a time, or (0) until that is changed. */
         boolean quiet(long now) {

@@ -36,6 +36,7 @@ mod presence;
 mod requests;
 mod restore;
 mod session;
+pub mod wake;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
@@ -669,8 +670,8 @@ pub enum Event {
         channel: Id,
         sets: Vec<pb::UnfinishedSet>,
     },
-    /// The server refused this device's `SetWake`, saying why: it gives
-    /// this device no wakes until it connects again.
+    /// The server doesn't take the tags this device is woken by, saying why:
+    /// nothing new is heard of by those until it connects again.
     WakeRefused { message: String },
     /// The open reports this device holds, newest first, each opened and
     /// checked ([`Engine::fetch_reports`]).
@@ -1164,7 +1165,9 @@ enum Pending {
         channel: Id,
     },
     DropSet,
-    SetWake,
+    SetTags,
+    /// The text of which those are woken who are to hear.
+    WakeTags(Box<wake::Waking>),
     /// This device's report key.
     ReportKey,
     /// The open reports this device holds copies of.
@@ -1558,6 +1561,8 @@ fn kept_for(request: &Request) -> Keep {
         | Request::AddAnew(_)
         | Request::ClaimKeyringRequest(_)
         | Request::SendCallKeys(_)
+        | Request::SetTags(_)
+        | Request::WakeTags(_)
         | Request::SendMessage(_) => Keep::Soon,
         _ => Keep::State,
     }

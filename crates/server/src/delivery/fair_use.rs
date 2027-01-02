@@ -13,8 +13,11 @@ pub(crate) const NEW_SECONDS: u64 = 24 * 60 * 60;
 /// SEND_FILES token, or 4 KiB begun of a text sent signed in.
 const TEXTS: f64 = 600.0;
 const NEW_TEXTS: f64 = 200.0;
+/// Times a member has those woken in an hour who hear of every text: more than
+/// they write, as one text may take two.
+const WAKES_HERE: f64 = 2.0 * TEXTS;
 /// Mention tokens a member gets an hour beyond the free ones. A sealed
-/// message that wakes people names nobody the server could stop, so this
+/// request that wakes people names nobody the server could stop, so this
 /// bounds how many one member can send.
 const MENTIONS: f64 = 30.0;
 const NEW_MENTIONS: f64 = 5.0;
@@ -48,6 +51,11 @@ pub(crate) fn texts(space: u64, new: bool) -> Allowance {
     } else {
         Allowance::in_space(What::Texts, space, TEXTS)
     }
+}
+
+/// Times a member may have others woken in `space`, by tokens or signed in.
+pub(crate) fn wakes_here(space: u64) -> Allowance {
+    Allowance::in_space(What::WakesHere, space, WAKES_HERE)
 }
 
 /// The same for mention tokens.

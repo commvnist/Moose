@@ -5,7 +5,9 @@
 //!
 //! What would have woken a device that is connected waits here instead, and
 //! its connection is asked for a sign of life: a WebSocket ping, which every
-//! browser and library answers by itself, right after the message. Nothing is
+//! browser and library answers by itself, right after the wake. That comes some
+//! seconds after its message, whose own time counts ([`Missed::when`]): a
+//! device whose app spoke since has it. Nothing is
 //! asked of a device nothing arrived for, so a phone at rest is left alone,
 //! and one is asked at most once every `ASK_EVERY`. Then:
 //!
@@ -25,18 +27,18 @@
 //! says who read what when. As before, a device connected to another process
 //! than the one that stores a message is woken at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use moose_crypto::keys::PublicKey;
+use moose_crypto::wake::{Needs, Tag};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::App;
-use crate::push::Why;
 
 /// How often what waits is looked through.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -47,12 +49,15 @@ const ASK_EVERY: Duration = Duration::from_secs(2);
 const MOST: usize = 100_000;
 /// How often the log says that no more may wait.
 const WARN_EVERY: Duration = Duration::from_secs(60);
-/// Kinds of message and channels that wait for one device in one space.
+/// Tags that wait for one device in one space.
 const MOST_PLACES: usize = 16;
 /// Devices woken at once.
 const WOKEN_AT_ONCE: usize = 16;
 /// How long after a message an app that says so has spoken, unless it sleeps.
 const SPEAKS_WITHIN: Duration = Duration::from_secs(3);
+/// How long it is known when messages were stored: longer than apps take to
+/// have somebody woken for one.
+const STORED_KEPT: Duration = Duration::from_secs(15 * 60);
 
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +137,9 @@ impl Line {
     /// a message stored then.
     fn want(&self, now: Instant, stored: Instant) {
         let mut signs = self.signs();
-        signs.unsaid.get_or_insert(stored);
+        if signs.heard.is_none_or(|heard| heard < stored) {
+            signs.unsaid = Some(signs.unsaid.map_or(stored, |before| before.min(stored)));
+        }
         signs.newest = now;
         if signs.asked.is_none() && signs.due.is_none() {
             signs.due = Some(self.next(&signs, now));
@@ -259,9 +266,9 @@ impl Drop for Held {
     }
 }
 
-/// What a device is to be woken for in one space: messages of these
-/// channels and threads, the newest of each kind stored then.
-type Places = Vec<(Instant, u64, u64, Why)>;
+/// What a device is to be woken for in one space: the tags a message named and
+/// what was shown for them, the newest message of each stored then.
+type Places = Vec<(Instant, (Tag, Needs))>;
 
 /// Leaves out what came until `then`; whether anything is left.
 fn left_after(places: &mut Places, then: Instant) -> bool {
@@ -271,8 +278,7 @@ fn left_after(places: &mut Places, then: Instant) -> bool {
 
 fn join(places: &mut Places, more: Places) {
     for new in more {
-        places
-            .retain(|(_, channel, thread, why)| (*channel, *thread, *why) != (new.1, new.2, new.3));
+        places.retain(|(_, what)| *what != new.1);
         places.push(new);
     }
     // The oldest first.
@@ -302,6 +308,9 @@ struct Inner {
     opened: u64,
     lines: HashMap<PublicKey, Vec<Arc<Line>>>,
     waiting: HashMap<PublicKey, HashMap<u64, Waiting>>,
+    /// The seconds in which messages were stored here, and when the newest of
+    /// each was.
+    stored: VecDeque<(u64, Instant)>,
     /// Of all devices in `waiting`.
     count: usize,
     warned: Option<Instant>,
@@ -391,15 +400,40 @@ impl Missed {
         });
     }
 
-    /// Notes that `device`, connected, is to be woken in `space` for a
-    /// message of `thread` in `channel` unless it shows that it has it.
+    /// Notes that a message was stored just now, in the second `at` by this
+    /// server's clock.
+    pub(crate) fn stored(&self, at: u64) {
+        let now = Instant::now();
+        let mut inner = self.inner();
+        match inner.stored.back_mut() {
+            Some(last) if last.0 == at => last.1 = now,
+            _ => inner.stored.push_back((at, now)),
+        }
+        while (inner.stored.front()).is_some_and(|(_, then)| *then + STORED_KEPT < now) {
+            inner.stored.pop_front();
+        }
+    }
+
+    /// When a message of the second `at` was stored, where it is the second
+    /// `now`. One stored by another process is taken to be of its end.
+    pub(crate) fn when(&self, at: u64, now: u64) -> Instant {
+        let inner = self.inner();
+        if let Some((_, then)) = inner.stored.iter().rev().find(|(second, _)| *second == at) {
+            return *then;
+        }
+        let ago = Duration::from_secs(now.saturating_sub(at).saturating_sub(1));
+        let now = Instant::now();
+        now.checked_sub(ago.min(STORED_KEPT)).unwrap_or(now)
+    }
+
+    /// Notes that `device`, connected, is to be woken in `space` by a tag for
+    /// a message `stored` then, unless it shows that it has it.
     pub(crate) fn waits(
         &self,
         space: u64,
         device: &PublicKey,
-        channel: u64,
-        thread: u64,
-        why: Why,
+        stored: Instant,
+        what: (Tag, Needs),
     ) {
         let now = Instant::now();
         let mut inner = self.inner();
@@ -408,15 +442,21 @@ impl Missed {
         let Some(alive) = lines.iter().map(|l| l.alive()).max() else {
             return;
         };
+        if lines
+            .iter()
+            .any(|l| l.had(None).is_some_and(|had| had >= stored))
+        {
+            return;
+        }
         for line in &lines {
-            line.want(now, now);
+            line.want(now, stored);
         }
         // Where each has a ping unanswered already, no other is waited for.
         let silent = lines.iter().all(|l| l.is_silent(now));
         let due = if silent { now } else { now + lines[0].within };
         let waiting = Waiting {
-            places: vec![(now, channel, thread, why)],
-            since: alive,
+            places: vec![(stored, what)],
+            since: alive.min(stored),
             due,
         };
         inner.add(space, device, waiting);
@@ -493,7 +533,8 @@ async fn wake_all(app: Arc<App>, missed: Vec<Miss>) {
 
 async fn wake(app: &App, miss: Miss) {
     let since = miss.since.into_std();
-    let wait = crate::push::wake_missed(app, miss.space, &miss.device, &miss.places, since).await;
+    let what: Vec<(Tag, Needs)> = miss.places.iter().map(|(_, what)| *what).collect();
+    let wait = crate::tags::wake_missed(app, miss.space, &miss.device, &what, since).await;
     if let Some(until) = wait {
         app.missed.again(miss, until.into());
     }
@@ -514,19 +555,19 @@ mod tests {
         let missed = Missed::default();
         let first = device();
         let line = missed.open(first, Duration::ZERO, true);
-        for channel in 0..100 {
-            missed.waits(1, &first, channel, 0, Why::Direct);
+        for tag in 0..100 {
+            missed.waits(1, &first, Instant::now(), ([tag; 16], Needs::Talk));
         }
         let found = missed.look(Instant::now());
         let [Miss { places, .. }] = found.as_slice() else {
             panic!("one wake expected: {found:?}");
         };
         assert_eq!(places.len(), MOST_PLACES);
-        assert_eq!(places.last().unwrap().1, 99, "the newest are kept");
+        assert_eq!(places.last().unwrap().1.0, [99; 16], "the newest are kept");
         assert_eq!(missed.inner().count, 0);
         // Many conversations of one device, as no key need be made for each.
         for space in 0..MOST as u64 + 10 {
-            missed.waits(space, &first, 1, 0, Why::Direct);
+            missed.waits(space, &first, Instant::now(), ([1; 16], Needs::Talk));
         }
         assert_eq!(missed.inner().count, MOST);
         // Closed for it, as it answered nothing.
@@ -534,6 +575,48 @@ mod tests {
         assert_eq!(missed.look(Instant::now()).len(), MOST);
         let inner = missed.inner();
         assert!(inner.count == 0 && inner.waiting.is_empty() && inner.lines.is_empty());
+    }
+
+    /// Who wrote has others woken some seconds later: an app that spoke
+    /// meanwhile has the message, and one that hasn't is woken.
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_spoke_since_the_text_is_not_waited_for() {
+        let missed = Missed::default();
+        let what = ([1; 16], Needs::Text);
+        let (spoke, silent) = (device(), device());
+        let lines = [spoke, silent].map(|d| missed.open(d, Duration::from_secs(15), true));
+        lines.iter().for_each(|line| line.heard());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        missed.stored(1_000);
+        let stored = missed.when(1_000, 1_004);
+        assert_eq!(stored, Instant::now());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        lines[0].heard();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        missed.waits(0, &spoke, stored, what);
+        missed.waits(0, &silent, stored, what);
+        assert_eq!(missed.inner().count, 1);
+        for line in &lines {
+            missed.close(line, End::Broken);
+        }
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let found = missed.look(Instant::now());
+        let woken: Vec<PublicKey> = found.iter().map(|miss| miss.device).collect();
+        assert_eq!(woken, [silent]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_a_text_is_never_ahead_nor_long_ago() {
+        let missed = Missed::default();
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        let now = Instant::now();
+        assert_eq!(missed.when(900, 905), now - Duration::from_secs(4));
+        assert_eq!(missed.when(2_000, 905), now);
+        assert_eq!(missed.when(0, 900_000), now - STORED_KEPT);
+        missed.stored(1);
+        tokio::time::advance(STORED_KEPT * 2).await;
+        missed.stored(2);
+        assert_eq!(missed.inner().stored.len(), 1);
     }
 
     /// Asked at most once every `ASK_EVERY`, and again for what came meanwhile.

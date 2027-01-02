@@ -109,6 +109,7 @@ fn charged_in(class: Class) -> u8 {
         Class::Inbox => 8,
         Class::Wake => 9,
         Class::ReadTalk => 10,
+        Class::WakeHere => 11,
     }
 }
 
@@ -147,6 +148,10 @@ async fn pay(
                         .take(&mut tx, member, charged.into())
                         .await?
                         .is_ok()
+                }
+                Class::WakeHere => {
+                    let wakes = crate::delivery::fair_use::wakes_here(space);
+                    wakes.take(&mut tx, member, charged.into()).await?.is_ok()
                 }
                 Class::Send | Class::SendFiles => {
                     crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
@@ -240,8 +245,7 @@ async fn entitled(
         Class::ReadOlder => {
             !community.is_conversation() && community.reads_older(channel, &session.device)
         }
-        // The message's own token says that they may send in its channel.
-        Class::Mention => {
+        Class::Mention | Class::WakeHere => {
             channel == 0
                 && community
                     .is_member_device_of(&session.identity, &session.device)

@@ -191,6 +191,7 @@ pub(super) async fn forget_devices(
         return Ok(());
     }
     let keys: Vec<Vec<u8>> = devices.iter().map(PublicKey::to_vec).collect();
+    crate::tags::forget(&mut *conn, name, Some(&keys)).await?;
     for of_account in [
         "DELETE FROM account_sessions WHERE name = $1 AND device_key = ANY($2)",
         "DELETE FROM device_wraps WHERE name = $1 AND device_key = ANY($2)",
@@ -205,8 +206,7 @@ pub(super) async fn forget_devices(
     forget_keys(conn, devices).await
 }
 
-/// Deletes the key packages by which others would let `devices` into a group,
-/// and what would wake them.
+/// Deletes the key packages by which others would let `devices` into a group.
 pub(super) async fn forget_keys(
     conn: &mut sqlx::PgConnection,
     devices: &[PublicKey],
@@ -215,14 +215,9 @@ pub(super) async fn forget_keys(
         return Ok(());
     }
     let keys: Vec<Vec<u8>> = devices.iter().map(PublicKey::to_vec).collect();
-    for of_device in [
-        "DELETE FROM key_packages WHERE device_key = ANY($1)",
-        "DELETE FROM push_wakes WHERE device = ANY($1)",
-    ] {
-        sqlx::query(of_device)
-            .bind(&keys)
-            .execute(&mut *conn)
-            .await?;
-    }
+    sqlx::query("DELETE FROM key_packages WHERE device_key = ANY($1)")
+        .bind(&keys)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }

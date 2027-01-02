@@ -15,7 +15,6 @@ use moose_proto::v1::{self as pb, ErrorCode};
 
 use super::uploader_of;
 use crate::App;
-use crate::community::Mentioner;
 use crate::error::ApiError;
 use crate::gateway::{To, client_ip, now_seconds};
 
@@ -23,7 +22,7 @@ use crate::gateway::{To, client_ip, now_seconds};
 /// tokens and secrets.
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
-/// `CreateUpload`, `RemoveUpload` or `GetHistory`) paid with tokens or a pass,
+/// `CreateUpload`, `RemoveUpload`, `GetHistory` or `WakeTags`) paid with tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -82,9 +81,8 @@ pub async fn post(
                 )
                 .await
             {
-                Ok((accepted, mentions)) => {
-                    let sender = Mentioner::Sealed(mentions);
-                    crate::push::after_message(&app, community, sender, &m, now).await;
+                Ok(accepted) => {
+                    app.missed.stored(accepted.server_time);
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
@@ -121,6 +119,13 @@ pub async fn post(
         Some(Request::GetHistory(h)) => {
             match super::pass::history(&app, community, &h, now).await {
                 Ok(messages) => to.reply(id, Reply::Messages(messages)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Some(Request::WakeTags(w)) => {
+            let asker = crate::tags::Asker::Sealed(&app.tokens);
+            match crate::tags::wake(&app, community, asker, &w, now).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(f) => to.failure(id, f),
             }
         }

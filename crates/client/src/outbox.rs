@@ -364,7 +364,7 @@ mod tests {
 
         // With no slow mode a text waits for the tokens it then fetches.
         let lent = around(&session, &layout, &replay, (me, device), out.clock);
-        let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
+        let plan = outbox.text_plan(&lent, &mut out, channel, false, 1);
         assert_eq!(plan, TextPlan::Wait);
         let fetches = |out: &Out| {
             let asked = out.requests.pending_requests();
@@ -379,7 +379,7 @@ mod tests {
             .unwrap()
             .slowmode_seconds = 60;
         let lent = around(&session, &layout, &replay, (me, device), out.clock);
-        let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
+        let plan = outbox.text_plan(&lent, &mut out, channel, false, 1);
         assert_eq!(plan, TextPlan::Signed);
         let mut deletion = |mut pay, signing| {
             let plan = outbox.deletion_plan(&lent, &mut out, channel, &mut pay, signing);

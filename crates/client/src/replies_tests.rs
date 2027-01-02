@@ -66,7 +66,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::RestartLease { .. } => "RestartLease",
         Pending::Segments { .. } => "Segments",
         Pending::Send { .. } => "Send",
-        Pending::SetWake { .. } => "SetWake",
+        Pending::SetTags { .. } => "SetTags",
         Pending::Sets { .. } => "Sets",
         Pending::Split { .. } => "Split",
         Pending::StartOver { .. } => "StartOver",
@@ -80,6 +80,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::TokensOverdue { .. } => "TokensOverdue",
         Pending::Upload { .. } => "Upload",
         Pending::Voice { .. } => "Voice",
+        Pending::WakeTags { .. } => "WakeTags",
         Pending::Welcome { .. } => "Welcome",
     }
 }
@@ -435,7 +436,12 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::SetWake,
+            || Pending::SetTags,
+            Some(Reply::TagsSet(Default::default())),
+            false,
+        ),
+        (
+            || Pending::WakeTags(Box::new(crate::wake::Waking::of_nobody())),
             Some(Reply::Ok(Default::default())),
             false,
         ),
@@ -543,5 +549,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 64, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 65, "a variant has no case: {seen:?}");
 }

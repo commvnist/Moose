@@ -153,17 +153,21 @@ impl Engine {
     }
 
     /// How a text that takes `count` tokens goes out in `channel`, before it
-    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
-    /// it names.
-    pub(crate) fn text_plan(
+    /// is sealed. `files`: it carries some, each uploaded sealed.
+    pub(crate) fn text_plan(&mut self, channel: Id, files: bool, count: usize) -> TextPlan {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.text_plan(&around, out, channel, files, count)
+    }
+
+    /// A token that pays for waking people, of `class` for `channel`: none
+    /// inside where it can't be had, and none at all while it is fetched.
+    pub(crate) fn pay_to_wake(
         &mut self,
         channel: Id,
-        files: bool,
-        wake: Option<&pb::Wake>,
-        count: usize,
-    ) -> TextPlan {
+        class: moose_core::tokens::Class,
+    ) -> Option<Option<pb::TokenPayment>> {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.text_plan(&around, out, channel, files, wake, count)
+        outbox.pay_to_wake(&around, out, channel, class)
     }
 
     /// What a file of `channel` is asked for with now.
@@ -438,6 +442,7 @@ impl Engine {
                         self.outbox.secret_done(&file.blob);
                     }
                     if !a.deleted.contains(&a.id) {
+                        self.wake_for(channel, text, a.server_time, sealed);
                         let me = self.keys.id();
                         self.outbox.name_in_deletion(
                             &mut self.out,

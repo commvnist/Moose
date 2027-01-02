@@ -241,7 +241,7 @@ pub async fn post(
             app.events.send(changed(recipient));
             if !quiet {
                 app.push
-                    .wake_account(&app.pool, &name, crate::push::Kind::Message)
+                    .wake_account(&app, &name, crate::push::Kind::Message)
                     .await;
             }
         }

@@ -432,7 +432,7 @@ impl Changed {
         super::account_changed(app, *self.chain.account());
         if let Some((name, kind, by)) = &self.notice {
             let by = by.as_bytes().as_slice();
-            app.push.wake_account_but(&app.pool, name, *kind, by).await;
+            app.push.wake_account_but(app, name, *kind, by).await;
         }
         crate::gateway::announce_where_member(app, *self.chain.account(), self.event()).await;
     }

@@ -98,6 +98,7 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
     let Some(key) = key_of(&mut *tx, name).await? else {
         return Ok(false);
     };
+    crate::tags::forget(&mut *tx, name, None).await?;
     for of_name in [
         "DELETE FROM account_sessions WHERE name = $1",
         "DELETE FROM tickets WHERE name = $1",
@@ -230,6 +231,7 @@ pub(crate) async fn erase(
         return Ok(false);
     };
     let chain = steps::named(&mut *tx, name).await?;
+    crate::tags::forget(&mut *tx, name, None).await?;
     sqlx::query(if devices {
         "DELETE FROM device_locks WHERE name = $1"
     } else {
@@ -270,7 +272,6 @@ async fn erase_from_spaces(
     for of_devices in [
         "DELETE FROM key_packages WHERE device_key = ANY($1)",
         "DELETE FROM claimed_key_packages WHERE device_key = ANY($1)",
-        "DELETE FROM push_wakes WHERE device = ANY($1)",
     ] {
         sqlx::query(of_devices)
             .bind(&devices)

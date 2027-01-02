@@ -1,9 +1,10 @@
-// When the worker gives a server the list of places a device chose anew:
-// it changes with what is written, and several changes of a moment are one.
+// When the worker works out anew what wakes this device, and when it leaves
+// that with the server: it changes with what is written and said, and several
+// changes of a moment are one.
 
-/// How long changes are gathered before they are asked for.
+/// How long changes are gathered.
 export const WAKE_GATHER_MS = 1000;
-/// The shortest time between two asks of one server for a changed list.
+/// The shortest time between two turns for the same.
 export const WAKE_EVERY_MS = 10_000;
 
 export class WakeAsks<K extends object> {
@@ -15,13 +16,8 @@ export class WakeAsks<K extends object> {
     private readonly later: (run: () => void, ms: number) => unknown = (run, ms) => setTimeout(run, ms),
   ) {}
 
-  /// `of`'s server was just asked.
-  asked(of: K) {
-    this.last.set(of, this.now());
-  }
-
   /// Has `ask` run for `of` once it may, unless one waits already: it then
-  /// finds the list as it is by then.
+  /// finds all as it is by then.
   soon(of: K, ask: () => void) {
     if (this.waiting.has(of)) return;
     this.waiting.add(of);
@@ -29,6 +25,7 @@ export class WakeAsks<K extends object> {
     this.later(
       () => {
         this.waiting.delete(of);
+        this.last.set(of, this.now());
         ask();
       },
       Math.max(WAKE_GATHER_MS, rest),

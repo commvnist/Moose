@@ -12,6 +12,7 @@ impl Engine {
         self.statuses_due();
         self.sealing_tick();
         self.line_tick();
+        self.wake_tick();
         self.start_uploads();
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);

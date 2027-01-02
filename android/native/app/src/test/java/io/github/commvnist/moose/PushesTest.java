@@ -66,6 +66,17 @@ public class PushesTest {
         assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, null), push("what a later server sends"));
     }
 
+    /** A tag the phone was given no name for still says that something came, and one that soon ends is no news. */
+    @Test
+    public void unknownTagShowsPlainWords() throws Exception {
+        keep(Map.of("q83vEjRWeJCrze8SNFZ4kA", new PushBook.Place("Club", "club.example", false, null)));
+        assertEquals("Club", push(payload("q83vEjRWeJCrze8SNFZ4kA", "message")).place().name());
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, null), push(payload("AAAAAAAAAAAAAAAAAAAAAA", "all")));
+        Pushes.Notice ending = push(payload("", "ending"));
+        assertEquals(new Pushes.Notice(Pushes.What.ENDING, ORIGIN, null), ending);
+        assertFalse(ending.isNews());
+    }
+
     @Test
     public void aDamagedFileEndsNothing() throws Exception {
         PushBook.Place club = new PushBook.Place("Club", "club.example", false, 5L);

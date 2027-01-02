@@ -87,10 +87,8 @@ const OWNERS = {
   messages: "delivery",
   profiles: "directory",
   push_subscriptions: "notify",
-  push_tokens: "notify",
   push_vapid: "notify",
   push_waiting: "notify",
-  push_wakes: "notify",
   report_copies: "reports",
   report_keys: "reports",
   reports: "reports",
@@ -105,6 +103,7 @@ const OWNERS = {
   token_key: "delivery",
   vault_pieces: "account",
   vault_versions: "account",
+  wake_tags: "notify",
 };
 
 /// Tables written by more than one production service: owner, then each other
@@ -171,10 +170,6 @@ const SHARED = {
       account: "operator deletion clears statuses",
       community: "space deletion and member removal cascade",
     },
-  },
-  push_wakes: {
-    owner: "notify",
-    others: { account: "operator deletion and devices that leave clear wakes" },
   },
   reports: {
     owner: "reports",

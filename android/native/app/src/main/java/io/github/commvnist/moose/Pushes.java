@@ -12,8 +12,8 @@ import java.util.regex.Pattern;
  * Any app can send those, so one counts only with a token the app gave its
  * distributor, which nobody else learns. Android names the sender only from 14
  * on, and only of an app that lets it, as ntfy doesn't; where it does, one from
- * another app than that distributor is refused as well. A push says which place woke the phone and what
- * kind of wake it is, nothing else (crates/server/src/notify/push.rs, `payload`).
+ * another app than that distributor is refused as well. A push says by which tag the phone was woken and
+ * what kind of wake it is, nothing else (crates/server/src/notify/push.rs, `payload`).
  */
 final class Pushes {
     static final String NEW_ENDPOINT = "org.unifiedpush.android.connector.NEW_ENDPOINT";
@@ -24,7 +24,7 @@ final class Pushes {
 
     /** An address as the bridge can pass it on: no quote and no backslash in it. */
     private static final Pattern ENDPOINT = Pattern.compile("https://[!#-\\[\\]-~]{1,992}");
-    private static final Pattern PLACE = Pattern.compile("\"t\"\\s*:\\s*\"([A-Za-z0-9_-]{1,64})\"");
+    private static final Pattern TAG = Pattern.compile("\"t\"\\s*:\\s*\"([A-Za-z0-9_-]{1,64})\"");
     private static final Pattern KIND = Pattern.compile("\"k\"\\s*:\\s*\"([a-z-]{1,32})\"");
     /** Under this name the page keeps until when the account is at Do not disturb. */
     private static final String QUIET = "quiet";
@@ -34,13 +34,13 @@ final class Pushes {
     /** An intent, as far as it matters. `sender` is null where Android doesn't name it. */
     record Sent(String action, String token, String sender, String endpoint, byte[] body, String reason) {}
 
-    enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, STOPPED }
+    enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, ENDING, STOPPED }
 
     /** What to show for one, on the page of `origin`; `place` is null where it isn't known. */
     record Notice(What what, String origin, PushBook.Place place) {
         /** Whether something waits on that page, for its mark in the list of servers. */
         boolean isNews() {
-            return what != What.STOPPED;
+            return what != What.STOPPED && what != What.ENDING;
         }
     }
 
@@ -100,8 +100,9 @@ final class Pushes {
         String kind = first(KIND, text);
         if ("account".equals(kind)) return new Notice(What.ACCOUNT, entry.origin(), null);
         if ("sign-in".equals(kind)) return new Notice(What.SIGN_IN, entry.origin(), null);
+        if ("ending".equals(kind)) return new Notice(What.ENDING, entry.origin(), null);
         PushBook.Place quiet = entry.places().get(QUIET);
-        String id = first(PLACE, text);
+        String id = first(TAG, text);
         PushBook.Place place = id == null || id.equals(QUIET) || id.equals(PLAIN) ? null : entry.places().get(id);
         if ((quiet != null && quiet.quiet(now)) || (place != null && place.quiet(now))) return null;
         if (entry.places().containsKey(PLAIN)) return new Notice(What.MESSAGE, entry.origin(), place == null ? null : new PushBook.Place(null, place.place(), place.conversation(), place.until()));

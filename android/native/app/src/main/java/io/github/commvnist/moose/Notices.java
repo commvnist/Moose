@@ -46,6 +46,7 @@ final class Notices {
             case ACCOUNT -> show(ACCOUNT, ACCOUNT_ID, notice.origin(), null, false, context.getString(R.string.notice_password), context.getString(R.string.notice_not_you));
             case SIGN_IN -> show(ACCOUNT, SIGN_IN_ID, notice.origin(), null, false, context.getString(R.string.notice_sign_in), context.getString(R.string.notice_not_you));
             case STOPPED -> show(MESSAGES, STOPPED_ID, notice.origin(), null, false, context.getString(R.string.notice_stopped), context.getString(R.string.notice_stopped_why));
+            case ENDING -> show(MESSAGES, STOPPED_ID, notice.origin(), null, false, context.getString(R.string.notice_ending), context.getString(R.string.notice_ending_why));
             default -> show(MESSAGES, MESSAGE_ID, notice.origin(), place == null ? null : place.place(), place != null && place.conversation(),
                     context.getString(notice.what() == Pushes.What.MENTION ? R.string.notice_mention : R.string.notice_message),
                     name == null || name.isEmpty() ? context.getString(R.string.notice_open) : context.getString(R.string.notice_in, name));

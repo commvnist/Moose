@@ -3,7 +3,7 @@
 // itself, and pushes reach it over its own line to the server (PushLine.java)
 // or through an app the person chose for that (UnifiedPush), also while this
 // page doesn't run. So it is told what the
-// places are called that a push can name.
+// tags are of that a push can name.
 
 import { pushBridge } from "./platform/androidBridges";
 import { mayOpen } from "./shared/disk";
@@ -46,7 +46,8 @@ export type PhoneSubscription =
   | { endpoint: string; p256dh: string; auth: string; by: string; error?: undefined }
   | { error: string; by?: string | null };
 
-/// A place as the service worker's table has it (worker.ts, `nameToken`).
+/// What a push names, as the service worker's table has it (`PushTag`,
+/// shared/store/account.ts).
 interface NamedPlace {
   id: string;
   name?: string | null;
@@ -54,6 +55,9 @@ interface NamedPlace {
   conversation?: boolean;
   until?: number | null;
 }
+
+/// What the app takes at most (PushBridge.java, MOST_PLACES).
+const MOST_NAMED = 5_000;
 
 const bridge = pushBridge();
 
@@ -118,7 +122,7 @@ function tell(to: MoosePush, call: string, ...values: string[]) {
 
 const flag = (on: boolean) => (on ? "1" : "0");
 
-/// The places in the service worker's table. Opened as store.ts opens it.
+/// What the service worker's table holds. Opened as store.ts opens it.
 async function namedPlaces(): Promise<NamedPlace[]> {
   await mayOpen();
   return new Promise((resolve, reject) => {
@@ -138,7 +142,7 @@ async function namedPlaces(): Promise<NamedPlace[]> {
 function over(to: MoosePush): PhonePush {
   let last: Promise<unknown> = Promise.resolve();
   let waits = false;
-  /// Gives the app the places as they are now, one time after the other.
+  /// Gives the app all of it as it is now, one time after the other.
   function names(): Promise<unknown> {
     if (waits) return last;
     waits = true;
@@ -148,7 +152,8 @@ function over(to: MoosePush): PhonePush {
         return namedPlaces();
       })
       .then((all) =>
-        ask(to, "names", ...all.flatMap((p) => [p.id, p.name ?? "", p.place ?? "", flag(p.conversation === true), p.until == null ? "" : String(p.until)])),
+        // Those of no place say how all are shown, so they are never left out.
+        ask(to, "names", ...[...all.filter((p) => !p.place), ...all.filter((p) => p.place)].slice(0, MOST_NAMED).flatMap((p) => [p.id, p.name ?? "", p.place ?? "", flag(p.conversation === true), p.until == null ? "" : String(p.until)])),
       )
       .catch((error: unknown) => console.error("moose: the app wasn't given the names for notifications:", error)));
   }

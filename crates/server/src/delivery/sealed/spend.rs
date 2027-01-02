@@ -5,7 +5,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
 
 use super::Tokens;
-use crate::community::{CommunityService, Failure, MayMention};
+use crate::community::{CommunityService, Failure};
 use crate::delivery::ended::{self, Ended, Of};
 use crate::error::{ApiError, ServerError};
 
@@ -42,8 +42,6 @@ pub(crate) struct Paid {
     /// The period each was issued in.
     periods: Vec<i64>,
     pub(crate) class: Class,
-    /// Whom the message may wake by naming them.
-    pub(crate) mentions: MayMention,
 }
 
 /// The tokens of `payment`, if they are `count` distinct ones and whole.
@@ -146,50 +144,13 @@ async fn good(
             .collect(),
         periods: vec![period; payment.tokens.len()],
         class,
-        mentions: MayMention::NoOne,
     })
-}
-
-/// Checks the mention token of the sealed message `m`, if it shows one, and
-/// adds it to `paid`. One of members and open roles is taken too where the
-/// message names more, which it then doesn't wake.
-pub(crate) async fn check_mentions(
-    tokens: &Tokens,
-    community: &CommunityService,
-    m: &pb::SendMessage,
-    paid: Paid,
-    now: u64,
-) -> Result<Paid, Failure> {
-    let Some(payment) = &m.mention_payment else {
-        return Ok(paid);
-    };
-    let Some(wake) = m.wake.as_ref().filter(|_| !m.control) else {
-        return Err(ApiError::malformed().into());
-    };
-    let of = |class, channel| check(tokens, community, Some(payment), class, channel, 1, now);
-    if community.needs_mention_all(wake).await {
-        match of(Class::MentionAll, m.channel).await {
-            Ok(all) => return Ok(paid.with(all, MayMention::Everyone)),
-            Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let named = of(Class::Mention, 0).await?;
-    Ok(paid.with(named, MayMention::Named))
 }
 
 impl Paid {
     /// The hash and period of the first token.
     pub(crate) fn only(&self) -> (&[u8], i64) {
         (&self.hashes[0], self.periods[0])
-    }
-
-    /// These tokens and `more`, which pays for `mentions`.
-    fn with(mut self, more: Paid, mentions: MayMention) -> Self {
-        self.hashes.extend(more.hashes);
-        self.periods.extend(more.periods);
-        self.mentions = mentions;
-        self
     }
 
     /// Records the tokens as spent in `tx`, the transaction that stores

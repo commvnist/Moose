@@ -24,9 +24,7 @@ pub use issue::{
 };
 pub use pass::{BYTES as PASS_BYTES, RECENT_SECONDS};
 pub use post::{MAX_BODY_BYTES, post};
-pub(crate) use spend::{
-    Paid, check, check_by_line, check_mentions, signed_in_only, stale, uploader_of,
-};
+pub(crate) use spend::{Paid, check, check_by_line, signed_in_only, stale, uploader_of};
 
 /// Sealed requests per client network: 10 a second, 200 at once. Checking
 /// a token costs a PRF evaluation each, before anything is known of who

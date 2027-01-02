@@ -30,6 +30,8 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 2;
+/// WAKE_HERE tokens fetched then: one for the texts of some seconds.
+const FIXED_WAKE_BATCH: usize = 4;
 /// UPLOAD tokens fetched then: one pays for a MiB.
 const FIXED_UPLOAD_BATCH: usize = 8;
 /// Tokens a channel is topped up with at least when it runs out.
@@ -342,13 +344,16 @@ impl Outbox {
     }
 
     /// The fixed batches: for texts, of each channel this device may send
-    /// sealed in; for deletions, of each it reads; for files and mentions,
-    /// wherever it may use them; and a pass of each kind for each group it
+    /// sealed in; for deletions, of each it reads; for files, mentions and
+    /// waking, wherever it may use them; and a pass of each kind for each group it
     /// reads. All whether or not it ever does, so that
     /// fetching says nothing.
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = self.pass_batches();
         batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
+        if around.community().is_some_and(|c| !c.is_conversation()) {
+            batches.push((0, Class::WakeHere, FIXED_WAKE_BATCH));
+        }
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
         batches

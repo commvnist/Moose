@@ -43,6 +43,7 @@ mod slots;
 mod test_access;
 #[cfg(test)]
 pub(crate) mod tests;
+mod wake;
 
 use crate::*;
 
@@ -67,6 +68,8 @@ pub struct Engine {
     outbox: crate::outbox::Outbox,
     /// The connection that says no account.
     line: crate::line::Line,
+    /// Waking closed apps, and being woken.
+    wake: crate::wake::Wake,
     /// Which group each channel is in.
     layout: Layout,
     /// Per-channel message state, and the openings a snapshot keeps.
@@ -101,6 +104,7 @@ impl Engine {
             presence: Default::default(),
             outbox: Default::default(),
             line: Default::default(),
+            wake: Default::default(),
             layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),
             open_channel: None,
