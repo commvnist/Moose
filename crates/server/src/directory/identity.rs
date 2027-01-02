@@ -378,6 +378,8 @@ async fn accept_over_stored(
     }
     match known.offer_document(presented) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        // From before the recovery key changed: passed over like any older one.
+        Err(IdentityError::RecoveryMismatch) if document.version < known.document().version => {}
         Err(IdentityError::Disputed) => {
             return Err(LoginError::Api(ApiError::new(
                 ErrorCode::NotPermitted,

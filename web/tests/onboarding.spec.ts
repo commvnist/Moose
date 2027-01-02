@@ -9281,7 +9281,7 @@ test("the account's only device goes on with its lists by itself where its serve
   }
 });
 
-test("a device that put back an older list still asks before it changes the keys, until a device that has the newest is back", async ({ browser }) => {
+test("a device that put back an older list still asks before the account gets new keys, until a device that has the newest is back", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: laptop, sql, signIn, end } = await oneHome(browser, 78, "ls");
   try {

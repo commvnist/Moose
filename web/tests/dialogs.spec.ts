@@ -1561,7 +1561,7 @@ for (const [when, way] of Object.entries(WAYS)) {
     await expect(devices).toContainText("This device");
     await expect(devices).toContainText("Signed in by Old laptop");
     await expect(devices.getByRole("checkbox")).toHaveCount(2);
-    for (const name of ["Old laptop", "Tablet"]) await expect(devices.getByRole("checkbox", { name })).toBeChecked({ checked: name === way.ticked });
+    for (const name of ["Old laptop", "Tablet"]) await expect(devices.getByRole("checkbox", { name: new RegExp(`^${name}`) })).toBeChecked({ checked: name === way.ticked });
     await devices.getByRole("checkbox", { name: "Tablet" }).check();
     await dialog.getByLabel("Your password").fill("correct horse battery");
     if (way.next) await dialog.getByLabel("New password", { exact: true }).fill("violet staple orbit seven");
