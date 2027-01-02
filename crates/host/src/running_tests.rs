@@ -1022,3 +1022,16 @@ fn the_units_are_put_in_place_once() {
         assert!(service.contains("moose-host work %i"));
     });
 }
+
+/// Docker starts a part that ends again and again, and in between it doesn't
+/// run. A stop that passes it over has it come back.
+#[test]
+fn a_part_that_docker_is_about_to_start_again_is_stopped_too() {
+    let world = server(|w| {
+        let mut all = w.docker.containers.iter_mut();
+        let server = all.find(|c| c.part.service == run::SERVER).unwrap();
+        (server.part.running, server.part.returns) = (false, true);
+    });
+    assert_eq!(world.run(change::stop).ended(), Exit::Done);
+    world.with(|w| assert!(!w.docker.containers.iter().any(|c| c.part.is_kept_up())));
+}

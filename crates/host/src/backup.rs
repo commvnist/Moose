@@ -848,7 +848,7 @@ fn rest(machine: &Machine, store: &mut Store) -> Done {
     }
     if store.state().wanted != Wanted::Running {
         let parts = machine.parts_of("postgres")?;
-        let running = parts.iter().filter(|part| part.running);
+        let running = parts.iter().filter(|part| part.is_kept_up());
         let ids: Vec<&str> = running.map(|part| part.id.as_str()).collect();
         if !ids.is_empty() {
             machine.docker.stop(&ids, Duration::from_secs(60))?;

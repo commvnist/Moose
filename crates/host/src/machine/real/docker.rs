@@ -141,6 +141,7 @@ pub(super) fn part_of(value: &Value) -> Part {
         image_id: text(value, "/Image"),
         image: text(value, "/Config/Image"),
         running: text(value, "/State/Status") == "running",
+        returns: text(value, "/State/Status") == "restarting",
         health,
         failing: number(value, "/State/Health/FailingStreak") as u32,
         // Never started is the year 1.

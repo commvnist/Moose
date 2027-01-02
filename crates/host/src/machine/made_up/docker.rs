@@ -174,7 +174,7 @@ impl Dockers {
         let well = (self.healthy)(&self.containers[at])
             && !(is_database && self.damaged.contains(&self.in_use));
         let part = &mut self.containers[at].part;
-        (part.running, part.started) = (true, Some(now));
+        (part.running, part.returns, part.started) = (true, false, Some(now));
         (part.health, part.failing) = if well {
             (Some(Health::Well), 0)
         } else {
@@ -188,6 +188,7 @@ impl Dockers {
             .filter(|c| ids.contains(&c.part.id.as_str()))
         {
             (container.part.running, container.part.health) = (false, None);
+            container.part.returns = false;
         }
     }
     fn postgres(&self) -> Done {
@@ -392,6 +393,7 @@ impl Docker for MadeUp {
                         health: None,
                         failing: 0,
                         started: None,
+                        returns: false,
                         restarts: 0,
                         ended_with: 0,
                         hash,

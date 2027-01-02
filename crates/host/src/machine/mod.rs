@@ -204,6 +204,8 @@ pub struct Part {
     /// The image's name as the settings had it.
     pub image: String,
     pub running: bool,
+    /// It ended, and Docker is about to start it again by itself.
+    pub returns: bool,
     /// None for a container without a check of its own.
     pub health: Option<Health>,
     /// How many checks in a row failed.
@@ -216,6 +218,10 @@ pub struct Part {
 }
 
 impl Part {
+    /// It runs, or will in a moment unless it is stopped.
+    pub fn is_kept_up(&self) -> bool {
+        self.running || self.returns
+    }
     /// It runs, and nothing says that it is ill or still starting.
     pub fn is_well(&self) -> bool {
         self.running && matches!(self.health, None | Some(Health::Well))
