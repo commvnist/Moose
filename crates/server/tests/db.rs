@@ -620,6 +620,216 @@ async fn a_restore_by_0_17_2_is_noted_in_each_conversation_too() {
     assert_eq!(noted().await, once, "noted once");
 }
 
+/// How far a restore moves the numbers on: by the age of the backup, never by
+/// a message dated ahead, and each time by something else.
+#[tokio::test]
+async fn a_restore_goes_further_each_time_whatever_its_messages_are_dated() {
+    let pool = fresh_database().await;
+    moose_server::db::migrate(&pool).await.unwrap();
+    let day = |ago: i64| now() as i64 - ago * 86_400;
+    let mut leaps = Vec::new();
+    for (made, dated) in [
+        (None, i64::MAX),
+        (None, i64::MAX),
+        (Some(day(-2)), day(0)),
+        (Some(day(-2)), day(0)),
+        (Some(day(2)), day(0)),
+        (None, day(2)),
+        (Some(now() as i64 - 60), day(0)),
+    ] {
+        sqlx::query("DELETE FROM messages")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time)
+             VALUES (0, 1, '', 1, '', $1)",
+        )
+        .bind(dated)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let made = made.map_or(String::new(), |made: i64| made.to_string());
+        let mut db = pool.acquire().await.unwrap().detach();
+        for sql in [
+            format!("SET moose.backup_made = '{made}'"),
+            include_str!("../../../deploy/after-restore.sql").into(),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        let leap: i64 = sqlx::query_scalar(
+            "SELECT (convert_from(value, 'UTF8')::jsonb->>'leap')::bigint
+             FROM server_settings WHERE name = 'restored'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        leaps.push(leap);
+    }
+    let least = 1i64 << 26;
+    assert!(
+        leaps[..4].iter().all(|l| (least..2 * least).contains(l)),
+        "{leaps:?}"
+    );
+    assert!(leaps[0] != leaps[1] && leaps[2] != leaps[3], "{leaps:?}");
+    let two_days = least + 2 * 86_400 * 1024;
+    assert!(leaps[4..6].iter().all(|l| *l >= two_days), "{leaps:?}");
+    // With the clock right again, past where any with a wrong one ended.
+    assert!(leaps[6] >= 2 * least, "{leaps:?}");
+}
+
+/// The restore's own SQL notes in each conversation how far numbers went, since
+/// after `moose rollback --with-data` a server starts that doesn't. A backup
+/// that lacks the tables for it has this done once it was migrated.
+#[tokio::test]
+async fn a_restore_notes_how_far_numbers_went_whichever_server_starts_then() {
+    let pool = fresh_database().await;
+    moose_server::db::migrate(&pool).await.unwrap();
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    let noted = async || -> (i64, i64, bool) {
+        sqlx::query_as(
+            "SELECT (SELECT coalesce(max(id), 0) FROM messages WHERE space = 1 AND channel = 0),
+                    (r->>'leap')::bigint, (r->>'numbers_noted')::boolean
+             FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+                   FROM server_settings WHERE name = 'restored') AS mark",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    run(
+        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
+             VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
+         INSERT INTO spaces (id, creator, kind) VALUES (1, repeat('a', 32)::bytea, 1);
+         INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+             VALUES (7, 1, 1, '', 1, '', 0)",
+    )
+    .await;
+    let restore = include_str!("../../../deploy/after-restore.sql");
+    run(restore).await;
+    let (own, leap, done) = noted().await;
+    assert!(own > leap && done, "{own}");
+
+    run("DELETE FROM messages WHERE channel = 0;
+         ALTER TABLE takeovers RENAME TO not_yet")
+    .await;
+    run(restore).await;
+    let (own, _, done) = noted().await;
+    assert_eq!((own, done), (0, false));
+    run("ALTER TABLE not_yet RENAME TO takeovers").await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    let (own, leap, done) = noted().await;
+    assert!(own > leap && done, "{own}");
+}
+
+/// A server put back to a backup gives no message a number it gave since,
+/// also where the same backup is put back twice and the last number given
+/// can't be read.
+#[tokio::test]
+async fn a_backup_put_back_twice_gives_no_number_again() {
+    let domain = |c: &mut Config| c.domain = moose_core::address::Host::parse("a.example").unwrap();
+    let mut a = TestServer::start_configured(fresh_database().await, domain).await;
+    let mut chat = common::kept::conversation(&a, pb::SpaceKind::Group).await;
+    let first = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    let mut alice = chat.at_a_alice;
+    let text = async |alice: &mut Client, epoch: u64, n: u8| -> u64 {
+        let text = pb::SendMessage {
+            channel: chat.channel,
+            epoch,
+            envelope: vec![n; 32],
+            send_id: vec![n; 16],
+            delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+            ..Default::default()
+        };
+        match alice.request(Request::SendMessage(text)).await.unwrap() {
+            Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    text(&mut alice, first, 1).await;
+    kept_aside(&a.pool).await;
+    let mut last = 0;
+    for round in 0..3u8 {
+        let step: i64 = sqlx::query_scalar("SELECT epoch FROM groups WHERE space = $1")
+            .bind(chat.space as i64)
+            .fetch_one(&a.pool)
+            .await
+            .unwrap();
+        for n in 0..5 {
+            let id = text(&mut alice, step as u64, 10 + round * 10 + n).await;
+            assert!(id > last, "{id} after {last}");
+            last = id;
+        }
+        a = a.restart_after(put_back).await;
+        let document = chat.alice.document_at("alice@a.example", 1);
+        (alice, _) = Client::login_with(&a, &chat.alice, document).await;
+        alice.open_space(chat.space).await.unwrap();
+    }
+}
+
+/// Copies every table of the database beside it, as a backup.
+async fn kept_aside(pool: &sqlx::PgPool) {
+    sqlx::raw_sql(
+        "DO $$ DECLARE t TEXT; BEGIN
+             DROP SCHEMA IF EXISTS backup CASCADE;
+             CREATE SCHEMA backup;
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                 EXECUTE format('CREATE TABLE backup.%I AS TABLE public.%I', t, t);
+             END LOOP;
+             CREATE TABLE backup.numbers AS
+                 SELECT sequencename::text AS name, last_value FROM pg_sequences
+                 WHERE schemaname = 'public';
+         END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Puts the database back to when it was [`kept_aside`], as `moose restore`
+/// does where the last number given can't be read.
+async fn put_back(pool: &sqlx::PgPool) {
+    let mut db = pool.acquire().await.unwrap().detach();
+    sqlx::raw_sql(
+        "SET session_replication_role = replica;
+         DO $$ DECLARE t TEXT; columns TEXT; n RECORD; BEGIN
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                 EXECUTE format('DELETE FROM public.%I', t);
+                 SELECT string_agg(quote_ident(attname), ', ') INTO columns FROM pg_attribute
+                     WHERE attrelid = format('public.%I', t)::regclass AND attnum > 0
+                       AND NOT attisdropped AND attgenerated = '';
+                 EXECUTE format('INSERT INTO public.%I (%s) OVERRIDING SYSTEM VALUE SELECT %s FROM backup.%I',
+                                t, columns, columns, t);
+             END LOOP;
+             FOR n IN SELECT name, last_value FROM backup.numbers LOOP
+                 PERFORM setval(format('public.%I', n.name), coalesce(n.last_value, 1), n.last_value IS NOT NULL);
+             END LOOP;
+         END $$;
+         SET session_replication_role = DEFAULT;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    for sql in [
+        "SET moose.went_back = 'yes'",
+        include_str!("../../../deploy/after-restore.sql"),
+        // Two days ago, so that no change waits for lost ones any more.
+        "UPDATE server_settings
+         SET value = convert_to(jsonb_set(r, '{at}', to_jsonb((r->>'at')::bigint - 172800))::text, 'UTF8')
+         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+               FROM server_settings WHERE name = 'restored') AS mark
+         WHERE name = 'restored'",
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+}
+
 /// The steps go by the clock, so a backup put back twice gives none out
 /// twice. Space 5 is a conversation hosted here, 6 a replica of one hosted
 /// elsewhere.

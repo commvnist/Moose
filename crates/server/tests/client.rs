@@ -14836,6 +14836,51 @@ async fn a_device_with_new_keys_gives_back_what_the_server_lost() {
     assert!(c.is_member(&new_key) && c.is_member(&bob.id()));
 }
 
+/// Its sender never heard that the text was sent, nor does the server hold
+/// it any more: only that it was deleted, which a backup keeps as well.
+#[tokio::test]
+async fn a_text_deleted_before_its_sender_heard_that_it_was_sent_stays_gone() {
+    for restored in [false, true] {
+        let (mut server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+        bob_peer.engine.send_text(general, "unheard", now_ms());
+        let state = bob_peer.engine.snapshot();
+        let text = alongside(&mut bob_peer, owner_peer.text(general, "unheard")).await;
+        bob_peer.socket.close(None).await.unwrap();
+        let deletion = Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: text.id.to_be_bytes().to_vec(),
+        });
+        assert!(owner_peer.engine.change(deletion, now_ms()));
+        let gone = Event::MessageDeleted {
+            channel: general,
+            id: text.id,
+        };
+        owner_peer.until(|e| *e == gone).await;
+        if restored {
+            back_up(&server).await;
+            server = put_back(server, true).await;
+            owner_peer = back(&server, owner_peer).await;
+        }
+        owner_peer.events.clear();
+        let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+        together(&mut [&mut owner_peer, &mut bob_peer], 12).await;
+        owner_peer.engine.send_text(general, "after", now_ms());
+        let hears = alongside(&mut owner_peer, bob_peer.text(general, "after"));
+        hears.await;
+        assert!(!owner_peer.heard("unheard"), "restored: {restored}");
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE NOT control AND envelope <> ''",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 1, "only what came after, restored: {restored}");
+        let state = pb::ClientState::decode(bob_peer.engine.snapshot().as_slice()).unwrap();
+        let mut kept = state.sent.into_iter().filter_map(|s| s.text);
+        assert!(!kept.any(|s| words(&s) == "unheard"));
+    }
+}
+
 /// A channel made after the backup, and closed to Cleo, has a group of which
 /// the backup holds nothing. Bob is away until it has begun again.
 #[tokio::test]
