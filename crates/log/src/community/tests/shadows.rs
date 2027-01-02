@@ -621,7 +621,7 @@ fn wander(honest: bool, seed: u64, steps: usize) -> [usize; 3] {
                 }
             }
         };
-        let signed = log.next(&by.key, change.clone());
+        let signed = log.next(by.signer(), change.clone());
         if honest && log.state.check_new(&signed).is_err() {
             continue;
         }
@@ -711,7 +711,7 @@ fn whoever_let_them_in_is_named_by_the_key_they_have_now() {
     log.by(&owner, overwrite(to, everyone, NONE, VIEW));
 
     let mut follows = Follows::default();
-    let mut step = |log: &mut Log, by: &SigningKey, change: PbChange| {
+    let mut step = |log: &mut Log, by: Signer<'_>, change: PbChange| {
         let signed = log.next(by, change);
         follows.apply(&mut log.state, &signed).unwrap();
         let open = follows.open(&log.state);
@@ -730,24 +730,28 @@ fn whoever_let_them_in_is_named_by_the_key_they_have_now() {
     };
     for who in [&alice, &dana] {
         let who = Subject::Member(who.id());
-        step(&mut log, &alice.key, overwrite(to, who, VIEW, NONE));
+        step(&mut log, alice.signer(), overwrite(to, who, VIEW, NONE));
     }
     let key = SigningKey::generate();
     let statement = sign_rotation(&alice.recovery, alice.id(), key.public(), log.time);
     let document = alice.document_by(&key, 1);
-    let (open, by) = step(&mut log, &key, rotate(statement, document));
+    let (open, by) = step(&mut log, alice.signer_as(&key), rotate(statement, document));
     assert_eq!(open, let_in(&[key.public(), dana.id()]));
     assert_eq!(by, BTreeMap::from([(plans, key.public())]));
-    let (open, by) = step(&mut log, &key, PbChange::Leave(pb::Leave {}));
+    let (open, by) = step(
+        &mut log,
+        alice.signer_as(&key),
+        PbChange::Leave(pb::Leave {}),
+    );
     assert_eq!(open, let_in(&[dana.id()]));
     assert_eq!(by, BTreeMap::from([(plans, key.public())]));
     let who = Subject::Member(dana.id());
-    let (open, _) = step(&mut log, &owner.key, overwrite(to, who, NONE, NONE));
+    let (open, _) = step(&mut log, owner.signer(), overwrite(to, who, NONE, NONE));
     assert!(open.is_empty());
 }
 
 /// [`Follows`] after `entries`, and whom it holds in `channel`.
-fn after(log: &mut Log, entries: Vec<(&SigningKey, PbChange)>, channel: Id) -> LetIn {
+fn after(log: &mut Log, entries: Vec<(Signer<'_>, PbChange)>, channel: Id) -> LetIn {
     let mut follows = Follows::default();
     for (by, change) in entries {
         let signed = log.next(by, change);
@@ -792,7 +796,8 @@ fn whoever_is_timed_out_lets_nobody_in() {
         NONE,
     );
     let mut as_before = log.clone();
-    let both = |let_in: PbChange| vec![(&alice.key, let_in), (&alice.key, with_bot.clone())];
+    let both =
+        |let_in: PbChange| vec![(alice.signer(), let_in), (alice.signer(), with_bot.clone())];
     let open = after(&mut as_before, both(let_in.clone()), plans);
     assert!(open.is_empty());
     let until = log.time + 3_600;
@@ -806,7 +811,7 @@ fn whoever_is_timed_out_lets_nobody_in() {
     );
     let open = after(&mut log.clone(), both(let_in), plans);
     assert_eq!(open.people, [dana.id(), bot.person.id()].into());
-    let open = after(&mut log, vec![(&alice.key, with_bot.clone())], plans);
+    let open = after(&mut log, vec![(alice.signer(), with_bot.clone())], plans);
     assert_eq!(open.people, [bot.person.id()].into());
 }
 
@@ -827,11 +832,11 @@ fn an_invite_made_while_timed_out_lets_people_in() {
         }),
     );
     let mut follows = Follows::default();
-    let signed = log.next(&alice.key, invite(b"during", 0, 0));
+    let signed = log.next(alice.signer(), invite(b"during", 0, 0));
     assert!(follows.apply(&mut log.state, &signed).unwrap());
     assert!(follows.open(&log.state).is_empty());
     let joins = |follows: &mut Follows, log: &mut Log, code: &[u8]| {
-        let signed = log.next(&dana.key, join(&dana, code));
+        let signed = log.next(dana.signer(), join(&dana, code));
         follows.apply(&mut log.state, &signed).unwrap();
         let open = follows.open(&log.state);
         let by = follows.0.as_ref().map(|s| s.opened_by(&log.state, &open));
@@ -848,7 +853,10 @@ fn an_invite_made_while_timed_out_lets_people_in() {
     // Dana's key changes, and she is still who joined so.
     let key = SigningKey::generate();
     let statement = sign_rotation(&dana.recovery, dana.id(), key.public(), log.time);
-    let signed = log.next(&key, rotate(statement, dana.document_by(&key, 1)));
+    let signed = log.next(
+        dana.signer_as(&key),
+        rotate(statement, dana.document_by(&key, 1)),
+    );
     follows.apply(&mut log.state, &signed).unwrap();
     let open = follows.open(&log.state);
     let named = follows.0.as_ref().unwrap().opened_by(&log.state, &open);
@@ -857,7 +865,10 @@ fn an_invite_made_while_timed_out_lets_people_in() {
     let revoked = PbChange::RevokeInvite(pb::RevokeInvite {
         code_hash: invite_code_hash(b"during").to_vec(),
     });
-    let left = [(&key, PbChange::Leave(pb::Leave {})), (&owner.key, revoked)];
+    let left = [
+        (dana.signer_as(&key), PbChange::Leave(pb::Leave {})),
+        (owner.signer(), revoked),
+    ];
     for (who, change) in left {
         assert!(follows.0.is_some());
         let signed = log.next(who, change);
@@ -873,9 +884,9 @@ fn whoever_comes_by_the_invite_of_someone_banned_is_let_in() {
     log.by(&alice, invite(b"code", 0, 0));
     let mut as_before = log.clone();
     let joins = |who: &Person| join(who, b"code");
-    assert!(after(&mut as_before, vec![(&dana.key, joins(&dana))], hall).is_empty());
+    assert!(after(&mut as_before, vec![(dana.signer(), joins(&dana))], hall).is_empty());
     log.by(&owner, ban(&alice));
-    let open = after(&mut log, vec![(&dana.key, joins(&dana))], hall);
+    let open = after(&mut log, vec![(dana.signer(), joins(&dana))], hall);
     assert_eq!(open.people, [dana.id()].into());
 }
 
@@ -889,7 +900,7 @@ fn a_dispute_lets_nobody_in() {
     let hers = Subject::Member(alice.id());
     log.by(&owner, overwrite(to, hers, NONE, NONE));
     let mut follows = Follows::default();
-    let signed = log.next(&alice.key, overwrite(to, everyone, VIEW, NONE));
+    let signed = log.next(alice.signer(), overwrite(to, everyone, VIEW, NONE));
     follows.apply(&mut log.state, &signed).unwrap();
     let let_in = |follows: &Follows, state: &Community| {
         let open = follows.open(state).remove(&plans);
@@ -936,7 +947,7 @@ fn measure_many_entries_left_out_with_1000_members() {
         for n in 0..count {
             let to = Target::Channel(channels[n % 200]);
             let who = Subject::Member(people[n * 7 % 1000]);
-            let signed = log.next(&alice.key, overwrite(to, who, VIEW, NONE));
+            let signed = log.next(alice.signer(), overwrite(to, who, VIEW, NONE));
             follows.apply(&mut log.state, &signed).unwrap();
         }
         let followed = started.elapsed() / count as u32;
@@ -990,7 +1001,7 @@ fn measure_a_role_gone_from_200_channels_with_1000_members() {
         (&owner, set_roles(&newcomer, &[keepers])),
     ];
     for (by, change) in entries {
-        let signed = log.next(&by.key, change);
+        let signed = log.next(by.signer(), change);
         let started = std::time::Instant::now();
         follows.apply(&mut log.state, &signed).unwrap();
         let followed = started.elapsed();

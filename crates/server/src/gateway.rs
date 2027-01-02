@@ -1877,7 +1877,12 @@ async fn handle(
                 return to.error(id, &ApiError::malformed(), "no attestation");
             };
             match community
-                .attest(&session.identity, &attestation, now_seconds())
+                .attest(
+                    &session.identity,
+                    &session.device,
+                    &attestation,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),

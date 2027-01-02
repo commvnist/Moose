@@ -69,11 +69,14 @@ fn set(change: pb::SetCommunity) -> PbChange {
 /// `who` changes their keys to those of `new`, whose recovery key they keep.
 fn moves(log: &mut Log, who: &Person, new: &SigningKey) -> Person {
     let statement = sign_rotation(&who.recovery, who.id(), new.public(), log.time);
-    log.try_key(new, rotate(statement, who.document_by(new, 2)))
-        .unwrap();
+    log.try_key(
+        who.signer_as(new),
+        rotate(statement, who.document_by(new, 2)),
+    )
+    .unwrap();
     Person {
         key: SigningKey::from_seed(&new.to_seed()),
-        recovery: who.clone().recovery,
+        ..who.clone()
     }
 }
 
@@ -292,31 +295,21 @@ fn keys_replaced_here_that_count_there_are_named() {
 fn a_device_removed_here_that_counts_there_is_named() {
     let b = Base::new();
     let who = Person::new();
-    let device = SigningKey::generate();
-    let document = |version, revoked: Vec<PublicKey>| {
-        sign_document(
-            &who.key,
-            &DocumentContent {
-                recovery: who.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![issue_device_certificate(&who.key, device.public(), "A", 1)],
-                revoked,
-                version,
-            },
-        )
+    let device = who.device.public();
+    let document = |version, revoked: &[PublicKey]| {
+        who.document_listing(&who.key, version, &[device], revoked)
     };
     let mut base = b.log.clone();
     base.by(
         &who,
         PbChange::Join(pb::Join {
-            identity_document: Some(document(1, vec![])),
+            identity_document: Some(document(1, &[])),
             ..Default::default()
         }),
     );
     let (mut here, there) = (base.clone(), base.clone());
     let removes = PbChange::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document(2, vec![device.public()])),
+        document: Some(document(2, &[device])),
     });
     here.by(&who, removes);
     let lacks = here.state.lacked_by(&there.state, &base.state, here.time);

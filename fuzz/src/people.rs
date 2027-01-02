@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use moose_crypto::keys::{Purpose, SigningKey};
+use moose_crypto::keys::{Purpose, Signer, SigningKey};
 use moose_identity::identity::{RecoveryKey, issue_device_certificate};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
@@ -28,6 +28,14 @@ pub struct Person {
 impl Person {
     pub fn id(&self) -> Vec<u8> {
         self.key.public().to_vec()
+    }
+
+    /// This person's device, signing for them.
+    pub fn signer(&self) -> Signer<'_> {
+        Signer {
+            account: self.key.public(),
+            device: &self.device,
+        }
     }
 
     pub fn certificate(&self) -> Signed {
@@ -189,7 +197,7 @@ pub fn hand_over(signed: &mut Signed) {
     });
 }
 
-/// Signs a bot's card, and the document it holds, by the document's identity.
+/// Signs a bot's card by its device, and the document it holds by its identity.
 pub fn card(signed: &mut Signed) {
     if !signed.signature.is_empty() {
         return;
@@ -205,6 +213,6 @@ pub fn card(signed: &mut Signed) {
     };
     document(own);
     signed.body = body.encode_to_vec();
-    let signer = person(&named.identity_key).map(|p| &p.key);
+    let signer = person(&named.identity_key).map(|p| &p.device);
     signed_by(signed, signer, Purpose::BotCard);
 }

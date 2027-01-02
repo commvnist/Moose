@@ -1,6 +1,7 @@
 use moose_proto::v1::community_entry::Change;
 
 use super::*;
+use moose_crypto::keys::Signer;
 use moose_identity::address::Address;
 use moose_identity::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
@@ -10,6 +11,13 @@ use moose_identity::secrets::Secrets;
 use moose_log::community::sign_entry;
 
 const T0: u64 = 1_750_000_000;
+
+fn signer<'a>(identity: &SigningKey, device: &'a SigningKey) -> Signer<'a> {
+    Signer {
+        account: identity.public(),
+        device,
+    }
+}
 
 /// A community of one, with its names key.
 struct Place {
@@ -46,7 +54,7 @@ impl Place {
             names_key_id: id.to_vec(),
             ..Default::default()
         });
-        let entry = sign_entry(&identity, 0, None, T0, found);
+        let entry = sign_entry(signer(&identity, &device), 0, None, T0, found);
         let (log, _) = Community::found(&entry).unwrap();
         Self {
             identity,
@@ -239,7 +247,13 @@ fn what_a_removed_device_set_goes_with_it() {
         document: Some(next),
     });
     let head = Some(place.log.head_hash);
-    let entry = sign_entry(&place.identity, 1, head, T0 + 1, update);
+    let entry = sign_entry(
+        signer(&place.identity, &place.device),
+        1,
+        head,
+        T0 + 1,
+        update,
+    );
     place.log.apply(&entry).unwrap();
     assert_eq!(place.open(&sealed), None);
 }

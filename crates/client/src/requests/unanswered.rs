@@ -20,12 +20,12 @@
 use std::collections::BTreeMap;
 
 use moose_core::community::{EVERYONE, Hash, Subject, entry_hash, sign_entry};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::PublicKey;
 use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
 use crate::out::{Clock, Out};
-use crate::{Community, Event, Keep, Pending, change_refused, decode_entry, open_change};
+use crate::{Community, Event, Keep, Keys, Pending, change_refused, decode_entry, open_change};
 
 use super::Requests;
 
@@ -455,6 +455,18 @@ impl Requests {
             .any(|a| matches!(a.change, Change::UpdateIdentity(_)))
     }
 
+    /// Has the change that brings this identity's document to the log go before
+    /// every other that waits.
+    pub(crate) fn identity_update_first(&mut self) {
+        let changes = self.changes_mut();
+        let brings = |a: &Asked| matches!(a.change, Change::UpdateIdentity(_));
+        if let Some(at) = changes.iter().position(brings)
+            && let Some(asked) = changes.remove(at)
+        {
+            changes.push_front(asked);
+        }
+    }
+
     /// Whether the person removed somebody and the server hasn't taken that
     /// yet: what they write after it isn't for whoever goes.
     pub(crate) fn is_removing(&self) -> bool {
@@ -625,7 +637,7 @@ impl Requests {
     pub(crate) fn look_at_changes(
         &mut self,
         clock: Clock,
-        identity: &SigningKey,
+        keys: &Keys,
         community: Option<&Community>,
         log: &[Signed],
     ) -> Lost {
@@ -692,8 +704,9 @@ impl Requests {
                 (n, by, about)
             })
             .collect();
-        let me = identity.public();
+        let me = keys.identity.public();
         let mut after = c.clone();
+        keys.list_in(&mut after, clock.next_time(c));
         let mut lost = Lost::default();
         let mut left = std::collections::VecDeque::new();
         for (asked, came) in self.changes.iter().zip(came) {
@@ -742,7 +755,7 @@ impl Requests {
                 continue;
             }
             let anew = sign_entry(
-                identity,
+                keys.signer(),
                 after.head_sequence + 1,
                 Some(after.head_hash),
                 clock.next_time(&after),
@@ -842,6 +855,7 @@ mod tests {
 
     use super::*;
     use crate::names::names_keys::Read;
+    use crate::signing::{first_certificate, sign_card, sign_entry};
     use crate::{Engine, Reply, Request};
 
     /// A change made here, and gone out as the connection dropped.
@@ -970,7 +984,7 @@ mod tests {
                 recovery: recovery.public(),
                 address: moose_core::address::Address::parse("cara@home.example").unwrap(),
                 display_name: "Cara".into(),
-                devices: vec![],
+                devices: vec![first_certificate(key)],
                 revoked: vec![],
                 version,
             };
@@ -1051,13 +1065,7 @@ mod tests {
                 };
                 r.write(&owner, roles(&[lowest, keepers]), None);
                 r.write(&cara, invite(b"hers"), None);
-                let card = moose_core::community::sign_card(
-                    &bot,
-                    document(&bot, 1).unwrap(),
-                    "Weather",
-                    [7; 32],
-                    &[],
-                );
+                let card = sign_card(&bot, document(&bot, 1).unwrap());
                 let adds = Change::AddBot(pb::AddBot {
                     card: Some(card),
                     grants: vec![],

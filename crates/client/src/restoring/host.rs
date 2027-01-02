@@ -1,12 +1,12 @@
 use moose_core::community::{Community, Id};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::PublicKey;
 use moose_core::names::NamesKeys;
 use moose_e2ee::encryption::Group;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use super::Restoring;
 use crate::restoring::lacking::Chosen;
-use crate::{Engine, Event, Pending};
+use crate::{Engine, Event, Keys, Pending};
 
 /// Engine's synchronous inputs and effects for the restoring state.
 pub(crate) struct RestoringHost<'a>(&'a mut Engine);
@@ -44,8 +44,8 @@ impl<'a> RestoringHost<'a> {
         self.0.identity()
     }
 
-    pub(super) fn signing_key(&self) -> &SigningKey {
-        &self.0.keys.identity
+    pub(super) fn keys(&self) -> &Keys {
+        &self.0.keys
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
@@ -160,8 +160,8 @@ impl<'a> RestoringView<'a> {
         self.0.identity()
     }
 
-    pub(super) fn signing_key(&self) -> &SigningKey {
-        &self.0.keys.identity
+    pub(super) fn keys(&self) -> &Keys {
+        &self.0.keys
     }
 
     pub(super) fn community(&self) -> Option<&Community> {

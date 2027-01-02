@@ -11,7 +11,7 @@ use moose_core::tokens::{Blinded, Class, Token};
 
 // -- Helpers ----------------------------------------------------------------
 
-async fn change(client: &mut Client, author: &SigningKey, change: Change) -> u64 {
+async fn change(client: &mut Client, author: Signer<'_>, change: Change) -> u64 {
     let entry = client.entry(author, change).await;
     client.submit(entry).await.unwrap().sequence
 }
@@ -21,16 +21,16 @@ async fn text_channel(client: &mut Client, owner: &Person) -> u64 {
         name: "general".into(),
         ..Default::default()
     });
-    change(client, &owner.identity, create).await
+    change(client, owner.signer(), create).await
 }
 
 /// Somebody who joins now, signed in.
 async fn newcomer(server: &TestServer, owner: &Person, client: &mut Client) -> (Person, Client) {
-    change(client, &owner.identity, invite(b"welcome")).await;
+    change(client, owner.signer(), invite(b"welcome")).await;
     let person = Person::new();
     let (mut theirs, _) = Client::login(server, &person).await;
     let entry = theirs
-        .entry(&person.identity, join(&person, b"welcome"))
+        .entry(person.signer(), join(&person, b"welcome"))
         .await;
     theirs.submit(entry).await.unwrap();
     (person, theirs)
@@ -222,12 +222,12 @@ async fn a_new_member_has_200_and_a_role_lifts_it() {
         permissions: Permissions::SEND_MESSAGES.0,
         ..Default::default()
     });
-    let role = change(&mut client, &owner.identity, role).await;
+    let role = change(&mut client, owner.signer(), role).await;
     let give = Change::SetMemberRoles(pb::SetMemberRoles {
         member: alice.id().to_vec(),
         roles: vec![role],
     });
-    change(&mut client, &owner.identity, give).await;
+    change(&mut client, owner.signer(), give).await;
     assert_eq!(issued(&mut theirs, Class::Send, channel, 64).await, 64);
 }
 
@@ -253,7 +253,7 @@ async fn a_backdated_join_is_still_new() {
     let mut previous = None;
     for (sequence, change) in changes.into_iter().enumerate() {
         let author = if sequence == 3 { &alice } else { &owner };
-        let signed = sign_entry(&author.identity, sequence as u64, previous, then, change);
+        let signed = sign_entry(author.signer(), sequence as u64, previous, then, change);
         let hash = entry_hash(&signed);
         sqlx::query(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, $1, $2, $3)",
@@ -344,7 +344,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
     let channel = text_channel(&mut client, &owner).await;
     let bot = Person::new();
     let document = || bot.document_at("weather@bot.invalid", 1);
-    let card = moose_core::community::sign_card(&bot.identity, document(), "Weather", [7; 32], &[]);
+    let card = moose_core::community::sign_card(&bot.device, document(), "Weather", [7; 32], &[]);
     let grant = Permissions::VIEW_CHANNEL
         .union(Permissions::SEND_MESSAGES)
         .union(Permissions::READ_MESSAGE_HISTORY);
@@ -355,7 +355,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
             permissions: grant.0,
         }],
     });
-    change(&mut client, &owner.identity, add).await;
+    change(&mut client, owner.signer(), add).await;
     let epoch = start_group(&mut client, &owner, channel).await;
 
     // A bot with nothing left of either allowance still writes.

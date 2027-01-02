@@ -41,7 +41,7 @@ impl Log {
             kind: kind as i32,
             ..Default::default()
         });
-        let first = sign_entry(&owner.key, 0, None, 100_000, change);
+        let first = sign_entry(owner.signer(), 0, None, 100_000, change);
         let (state, _) = Community::found(&first).expect("the fixed log stands");
         Log {
             entries: vec![first],
@@ -52,7 +52,7 @@ impl Log {
 
     fn sign(&self, who: &Person, change: Change, names_key: Option<pb::NamesKeyStep>) -> Signed {
         sign_entry_with(
-            &who.key,
+            who.signer(),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
@@ -499,7 +499,7 @@ fn with_probes(state: &Community, time: u64) -> Community {
             ..Default::default()
         });
         let (next, head) = (probed.head_sequence + 1, probed.head_hash);
-        let _ = probed.apply(&sign_entry(&owner.key, next, Some(head), time, change));
+        let _ = probed.apply(&sign_entry(owner.signer(), next, Some(head), time, change));
     }
     probed
 }

@@ -7614,6 +7614,35 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
   expect(names).toEqual(["ecila", "No name"]);
 });
 
+test("what a device sends that its account took off is dropped, whoever it is from", async ({ context }) => {
+  // Somebody else there was asked, so this device deals with that server.
+  const asked = { [key(4)]: { address: "dan@far.example", name: "Dan", at: Date.now() } };
+  const app = await amongFriends(context, { friends: [], asked, doors: { [HOME]: { door: FIRST, hidden: false }, "far.example": { door: FIRST, hidden: false } } });
+  const shown = await app.worker.evaluate(
+    async ([one, identity]) => {
+      const g = globalThis as any;
+      const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      const asks = (device: string) =>
+        sealed({ device, sender: identity, senderHex: one, address: "eve@far.example", name: device, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, door: null });
+      g.published = { identity, address: "eve@far.example", name: "Eve", devices: ["laptop"] };
+      const dropped: string[] = [];
+      const { fetch } = g;
+      g.fetch = (url: string, init?: RequestInit) => {
+        const path = String(url);
+        if (init?.method === "DELETE" && path.includes("/v1/inbox/")) return (dropped.push(path.split("/").at(-1)!), Promise.resolve(new Response(null, { status: 204 })));
+        if (path.endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items: [{ id: 1, item: asks("phone") }, { id: 2, item: asks("laptop") }] }));
+        if (path.includes("/id/")) return Promise.resolve(new Response(new Uint8Array([1])));
+        return fetch(url, init);
+      };
+      await g.inside.syncInbox();
+      await g.until(() => g.inside.requests().length === 1 && dropped.length === 1);
+      return { requests: g.inside.requests().map((r: any) => r.name), dropped };
+    },
+    [hex(3), key(3)] as const,
+  );
+  expect(shown).toEqual({ requests: ["laptop"], dropped: ["1"] });
+});
+
 test("an invite link without its community's root joins at home alone, and none is shown", async ({ context }) => {
   const app = await amongFriends(context, { friends: [] });
   const after = await app.worker.evaluate(async () => {

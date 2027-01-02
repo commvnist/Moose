@@ -203,11 +203,14 @@ impl Restoring {
 
     pub(crate) fn give_own_keys(&mut self, host: &mut RestoringHost<'_>, head: &pb::Head) {
         let previous = head.hash.as_slice().try_into().ok();
-        let (Some(change), Some(previous)) = (self.own_key_change(&host.view()), previous) else {
+        let (Some(mut change), Some(previous)) = (self.own_key_change(&host.view()), previous)
+        else {
             return self.look_for_join(host);
         };
+        // This device signs it, which the document of then may not list.
+        change.new_document = Some(host.keys().document.clone());
         let entry = moose_core::community::sign_entry(
-            host.signing_key(),
+            host.keys().signer(),
             head.sequence + 1,
             Some(previous),
             host.now(),
@@ -327,7 +330,8 @@ impl Restoring {
             return self.look_at_log(host);
         };
         let hash: Hash = entry_hash(&entry);
-        let vouch = sign_vouch(host.signing_key(), &community, sequence, hash, host.now());
+        let signer = host.keys().signer();
+        let vouch = sign_vouch(signer, &community, sequence, hash, host.now());
         let attester = host.identity().to_vec();
         let replaced = self.own_keys_replaced(&host.view(), sequence);
         host.request(

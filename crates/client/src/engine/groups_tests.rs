@@ -1,7 +1,7 @@
 //! What the engine and the groups do together, each step with all that is
 //! asked of the server and told to the app, in order.
 
-use moose_core::community::{Id, invite_code_hash};
+use moose_core::community::{Id, first_device, invite_code_hash};
 use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_e2ee::encryption::{Group, HeldKey};
@@ -11,6 +11,7 @@ use moose_proto::v1::set_overwrite::{Subject, Target};
 use crate::groups::place::OutAt;
 use crate::groups::place::tests::{asked_by_a_reader, four};
 use crate::names::names_keys::{Read, channel};
+use crate::signing::first_certificate;
 use crate::*;
 
 /// What was asked of the server and then told to the app since the last call.
@@ -89,12 +90,12 @@ fn in_step(r: &mut Read, slot: Id) {
 /// `n` more members, each with a device.
 fn crowd(r: &mut Read, n: usize) {
     for _ in 0..n {
-        let (who, device) = (SigningKey::generate(), SigningKey::generate().public());
-        admit_with_device(r, &who, device);
+        let who = SigningKey::generate();
+        admit_with_device(r, &who, first_device(&who).public());
     }
 }
 
-/// Lets `who` in, who lists `device` as theirs.
+/// Lets `who` in, who lists `device` as theirs beside their first.
 fn admit_with_device(r: &mut Read, who: &SigningKey, device: PublicKey) {
     let by = r.owner_key();
     let code = who.public().to_vec();
@@ -103,13 +104,17 @@ fn admit_with_device(r: &mut Read, who: &SigningKey, device: PublicKey) {
         ..Default::default()
     };
     r.write(&by, Change::CreateInvite(invite), None);
+    let mut devices = vec![first_certificate(who)];
+    if device != first_device(who).public() {
+        devices.push(issue_device_certificate(who, device, "Phone", 1));
+    }
     let document = sign_document(
         who,
         &DocumentContent {
             recovery: RecoveryKey::generate().public(),
             address: moose_core::address::Address::parse("someone@home.example").unwrap(),
             display_name: "Someone".into(),
-            devices: vec![issue_device_certificate(who, device, "Phone", 1)],
+            devices,
             revoked: vec![],
             version: 1,
         },

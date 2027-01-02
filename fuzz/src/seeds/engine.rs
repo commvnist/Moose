@@ -80,7 +80,7 @@ pub fn engine() -> Seeds {
         event(Event::Attestation(pb::AttestationEvent {
             signer: people()[0].id(),
             attestation: Some(Signed {
-                body: attestation(which, start(which).time),
+                body: attestation(0, which, start(which).time),
                 signature: vec![],
                 second: Vec::new(),
             }),

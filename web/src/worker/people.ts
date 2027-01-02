@@ -15,7 +15,8 @@ import { info, keysOf } from "./document";
 import { findSpace, me, saved } from "./state";
 
 /// Who an address or a friend link names.
-export type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
+/// A person as their home's document has them, with their devices' keys.
+export type Found = { identity: string; hex: string; address: string; name: string; version: number; devices: string[]; held: HeldKey };
 
 let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
 

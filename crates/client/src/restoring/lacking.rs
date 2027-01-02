@@ -1548,13 +1548,14 @@ impl Restoring {
 
 #[cfg(test)]
 mod tests {
-    use moose_core::community::{invite_code_hash, sign_entry};
+    use moose_core::community::invite_code_hash;
     use moose_core::identity::{RecoveryKey, sign_recovery_change, sign_rotation};
     use moose_core::keys::SigningKey;
 
     use super::*;
     use crate::names::names_keys::document_for;
     use crate::names::names_keys::{Read, channel};
+    use crate::signing::{first_certificate, sign_entry};
 
     const A: Permissions = Permissions::SEND_MESSAGES;
     const B: Permissions = Permissions::ATTACH_FILES;
@@ -2133,7 +2134,7 @@ mod tests {
             recovery: recovery.public(),
             address: moose_core::address::Address::parse(&address).unwrap(),
             display_name: name.into(),
-            devices: vec![],
+            devices: vec![first_certificate(key)],
             revoked: vec![],
             version,
         };

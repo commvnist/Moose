@@ -158,13 +158,13 @@ async fn two_who_ban_two_at_once_name_two_keys_and_everyone_who_stays_reads_both
         permissions: Permissions::BAN_MEMBERS.0,
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, role).await;
+    let entry = admin.entry(owner.signer(), role).await;
     let keepers = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: carol.id().to_vec(),
         roles: vec![keepers],
     });
-    let entry = admin.entry(&owner.identity, given).await;
+    let entry = admin.entry(owner.signer(), given).await;
     let head = admin.submit(entry).await.unwrap().sequence;
     let staying = [&mut owner_app, &mut carol_app];
     run("the roles", staying, |a| a.iter().all(|a| a.head() == head)).await;
@@ -225,7 +225,7 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
     let mut change = channel("plans");
     names::seal_change(&mut change, &key, true);
     let entry = moose_core::community::sign_entry_with(
-        &owner.identity,
+        owner.signer(),
         log.head_sequence + 1,
         Some(log.head_hash),
         now(),
@@ -655,13 +655,13 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
         permissions: (Permissions::MANAGE_SERVER | Permissions::MANAGE_CHANNELS).0,
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, role).await;
+    let entry = admin.entry(owner.signer(), role).await;
     let keepers = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: person.id().to_vec(),
         roles: vec![keepers],
     });
-    let entry = admin.entry(&owner.identity, given).await;
+    let entry = admin.entry(owner.signer(), given).await;
     admin.submit(entry).await.unwrap();
     drop((before, admin));
     let mut app = with_changed_keys(&server, &owner).await;
@@ -774,7 +774,7 @@ async fn a_key_the_log_never_names_keeps_nobody_from_writing_names_anew() {
         packages: vec![own.key_package().unwrap()],
         last_resort: own.last_resort_key_package().unwrap(),
     };
-    let entry = raw.entry(&bob.identity, join(&bob, b"welcome")).await;
+    let entry = raw.entry(bob.signer(), join(&bob, b"welcome")).await;
     let joins = pb::SubmitEntry {
         entry: Some(entry),
         key_packages: Some(packages),
@@ -801,7 +801,7 @@ async fn a_key_the_log_never_names_keeps_nobody_from_writing_names_anew() {
     let waits = |app: &App| app.engine.kept_names_keys().any(|k| k == [7; 32]);
     assert!(waits(&app) && app.engine.may_name_anew());
 
-    let entry = raw.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    let entry = raw.entry(bob.signer(), Change::Leave(pb::Leave {})).await;
     raw.submit(entry).await.unwrap();
     run("alone again", [&mut app], |[a]| {
         members(a) == 1 && a.engine.names_lost()
@@ -970,7 +970,7 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
             names::next_step(Secrets::first(by.identity.to_seed()).newest(), &log, &held);
         names::seal_change(&mut change, &key, true);
         let entry = moose_core::community::sign_entry_with(
-            &by.identity,
+            by.signer(),
             log.head_sequence + 1,
             Some(log.head_hash),
             at,
@@ -1031,11 +1031,11 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
 async fn a_log_with_a_names_key_that_does_not_decode_still_loads_and_goes_on() {
     let (server, owner, mut owner_app, _) = set_up(|_| ()).await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, channel("plans")).await;
+    let entry = admin.entry(owner.signer(), channel("plans")).await;
     let mut body = entry.body.clone();
     // Field 90 as a number.
     body.extend([0xd0, 0x05, 1]);
-    let entry = owner.identity.sign(Purpose::CommunityEntry, body);
+    let entry = owner.device.sign(Purpose::CommunityEntry, body);
     let refused = admin.submit(entry.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
 
@@ -1232,7 +1232,7 @@ async fn a_key_is_told_where_whoever_named_it_may_write() {
     let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
     run("all joined", all, |a| a.iter().all(|a| members(a) == 4)).await;
     let mut admin = Client::login(&server, &owner).await.0;
-    let entry = admin.entry(&owner.identity, channel("chat")).await;
+    let entry = admin.entry(owner.signer(), channel("chat")).await;
     let chat = admin.submit(entry).await.unwrap().sequence;
     let quiet = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(general)),
@@ -1240,7 +1240,7 @@ async fn a_key_is_told_where_whoever_named_it_may_write() {
         allow: 0,
         deny: Permissions::SEND_MESSAGES.0,
     });
-    let entry = admin.entry(&owner.identity, quiet).await;
+    let entry = admin.entry(owner.signer(), quiet).await;
     let head = admin.submit(entry).await.unwrap().sequence;
     let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
     run("the log", all, |a| a.iter().all(|a| a.head() == head)).await;
@@ -1290,7 +1290,7 @@ async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
     let general = owner_app.engine.text_channels()[0].0;
     let others = [&mut bob_app, &mut carol_app, &mut dave_app];
     say(&mut owner_app, general, "hello", others).await;
-    let entry = admin.entry(&owner.identity, channel("side")).await;
+    let entry = admin.entry(owner.signer(), channel("side")).await;
     let side = admin.submit(entry).await.unwrap().sequence;
     let view = Permissions::VIEW_CHANNEL.0;
     let moderates = Change::CreateRole(pb::CreateRole {
@@ -1298,13 +1298,13 @@ async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
         permissions: Permissions::BAN_MEMBERS.0,
         ..Default::default()
     });
-    let entry = admin.entry(&owner.identity, moderates).await;
+    let entry = admin.entry(owner.signer(), moderates).await;
     let mods = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: bob.id().to_vec(),
         roles: vec![mods],
     });
-    let entry = admin.entry(&owner.identity, given).await;
+    let entry = admin.entry(owner.signer(), given).await;
     admin.submit(entry).await.unwrap();
     // Bob, who bans, doesn't see #side, nor Dave #general.
     let hidden = |channel, who: &Person| {
@@ -1317,7 +1317,7 @@ async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
     };
     let mut head = 0;
     for change in [hidden(side, &bob), hidden(general, &dave)] {
-        let entry = admin.entry(&owner.identity, change).await;
+        let entry = admin.entry(owner.signer(), change).await;
         head = admin.submit(entry).await.unwrap().sequence;
     }
     let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];

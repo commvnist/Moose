@@ -301,9 +301,9 @@ async fn a_server_holds_a_thousand_members_with_three_devices_each() {
         name: "general".into(),
         ..Default::default()
     });
-    let entry = client.entry(&owner.identity, change).await;
+    let entry = client.entry(owner.signer(), change).await;
     let general = client.submit(entry).await.unwrap().sequence;
-    let entry = client.entry(&owner.identity, invite(b"size")).await;
+    let entry = client.entry(owner.signer(), invite(b"size")).await;
     client.submit(entry).await.unwrap();
     // The owner, with one device, is one more.
     let members: Vec<Member> = (0..count).map(|_| Member::new()).collect();
@@ -322,7 +322,7 @@ async fn a_server_holds_a_thousand_members_with_three_devices_each() {
             identity_document: Some(document),
             ..Default::default()
         });
-        let entry = joining.entry(&member.person.identity, change).await;
+        let entry = joining.entry(member.person.signer(), change).await;
         joining.submit(entry).await.unwrap();
     }
     // The channel's group, which the server wants before it takes a text:
@@ -461,7 +461,7 @@ async fn a_server_holds_a_thousand_members_with_three_devices_each() {
         other => panic!("unexpected reply {other:?}"),
     };
     let entry = sign_entry(
-        &owner.identity,
+        owner.signer(),
         head.sequence + 1,
         Some(head.hash.try_into().unwrap()),
         now(),

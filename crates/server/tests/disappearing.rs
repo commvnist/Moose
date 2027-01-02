@@ -24,7 +24,7 @@ async fn chat(conversation: bool) -> (TestServer, Person, Client, u64, u64) {
         name: "chat".into(),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, create).await;
+    let entry = a.entry(alice.signer(), create).await;
     let channel = a.submit(entry).await.unwrap().sequence;
     let epoch = start_group(&mut a, &alice, channel).await;
     (server, alice, a, channel, epoch)
@@ -558,7 +558,7 @@ async fn slow_mode_keeps_no_text_longer_than_it_is_to_stay() {
         slowmode_seconds: Some(6 * 3600),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, slow).await;
+    let entry = a.entry(alice.signer(), slow).await;
     a.submit(entry).await.unwrap();
     let during = sent(&mut a, &text).await.unwrap();
     let stays = |id, server_time| {
@@ -590,7 +590,7 @@ async fn a_conversation_s_messages_stay_whatever_retention_its_log_names() {
         retention_days: Some(1),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, retention).await;
+    let entry = a.entry(alice.signer(), retention).await;
     sqlx::query(
         "INSERT INTO governance_log (space, sequence, hash, entry)
          SELECT $1, max(sequence) + 1, $2, $3 FROM governance_log WHERE space = $1",
@@ -703,7 +703,7 @@ async fn the_newest_message_keeps_its_place_when_it_is_deleted() {
                     channel,
                     message_id: id.to_be_bytes().to_vec(),
                 });
-                let entry = a.entry(&alice.identity, delete).await;
+                let entry = a.entry(alice.signer(), delete).await;
                 a.submit(entry).await.unwrap();
             }
         } else {
@@ -743,7 +743,7 @@ async fn set_timer(client: &mut Client, by: &Person, seconds: u32) {
         message_timer_seconds: Some(seconds),
         ..Default::default()
     });
-    let entry = client.entry(&by.identity, set).await;
+    let entry = client.entry(by.signer(), set).await;
     client.submit(entry).await.unwrap();
 }
 
@@ -869,7 +869,7 @@ async fn a_library_outlives_retention_and_the_timer() {
             library,
             ..Default::default()
         });
-        let entry = a.entry(&alice.identity, create).await;
+        let entry = a.entry(alice.signer(), create).await;
         let channel = a.submit(entry).await.unwrap().sequence;
         made.push((channel, start_group(&mut a, &alice, channel).await));
     }
@@ -881,7 +881,7 @@ async fn a_library_outlives_retention_and_the_timer() {
         message_timer_seconds: Some(DAY),
         ..Default::default()
     });
-    let entry = a.entry(&alice.identity, set).await;
+    let entry = a.entry(alice.signer(), set).await;
     a.submit(entry).await.unwrap();
 
     let text = |channel, epoch, n: u8, thread, disappears_after| pb::SendMessage {

@@ -11,7 +11,7 @@ use common::*;
 use moose_core::permissions::Permissions;
 
 async fn change(client: &mut Client, by: &Person, change: Change) -> u64 {
-    let entry = client.entry(&by.identity, change).await;
+    let entry = client.entry(by.signer(), change).await;
     client.submit(entry).await.unwrap().sequence
 }
 

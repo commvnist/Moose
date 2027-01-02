@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
-use moose_identity::identity::KnownIdentity;
+use moose_identity::identity::{KnownIdentity, verify_document};
 use moose_log::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
 use moose_log::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use moose_log::wait;
@@ -325,6 +325,7 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         ),
         EntryError::NotAMember => ApiError::not_a_member(),
         EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
+        EntryError::UnlistedDevice => unlisted_device(),
         EntryError::OpensChannel => ApiError::new(
             ErrorCode::NotPermitted,
             "That would change who can see the channel, which needs the “Manage roles” permission.",
@@ -352,6 +353,13 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             format!("The server refused this change: {other}."),
         ),
     }
+}
+
+fn unlisted_device() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotPermitted,
+        "The device that signed this isn't one of its account's devices here, or not any more.",
+    )
 }
 
 fn head_of(c: &Community) -> pb::Head {
@@ -1714,8 +1722,9 @@ impl CommunityService {
     }
 
     /// Checks an entry with the shared core and, if it replays, stores it.
-    /// `author` is the signed-in identity, which must have signed it, and
-    /// `device` its device; `packages`, that device's key packages, are
+    /// `author` is the signed-in identity, which must have made it, and
+    /// `device` its device, which must have signed it; `packages`, that
+    /// device's key packages, are
     /// stored with the entry when it is the author's own and leaves the
     /// author a member, so members told of it can add the device at once.
     /// `ip` is the client's address, for ban prefixes; `now` is Unix
@@ -1745,18 +1754,20 @@ impl CommunityService {
             ),
             _ => ApiError::malformed(),
         })?;
-        // An entry is the submitter's own, signed now, unless it is relayed:
+        // An entry is the submitter's own, signed now by the device that is
+        // signed in, unless it is relayed:
         // one the community accepted before (a server restored from an old
         // backup, or one that withheld it), vouched for by a member.
-        let own = signer == *author && entry.created_at.abs_diff(now) <= MAX_CLOCK_SKEW_SECONDS;
+        let mine = signer == *author && entry.device == device.as_bytes();
+        let own = mine && entry.created_at.abs_diff(now) <= MAX_CLOCK_SKEW_SECONDS;
         // A relayed entry may be old, never from the future: every later
         // entry would be refused until its time.
         let from_future = entry.created_at > now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
         if (!own && relay.is_none()) || from_future {
-            return Err(if signer != *author && relay.is_none() {
+            return Err(if !mine && relay.is_none() {
                 ApiError::new(
                     ErrorCode::NotPermitted,
-                    "Changes must be signed by the identity you're signed in as.",
+                    "Changes must be signed by the device you're signed in with.",
                 )
             } else {
                 clock_off(entry.created_at, now)
@@ -1818,6 +1829,11 @@ impl CommunityService {
             Some(relay) => Voucher::of(c, relay, entry.sequence, &hash),
             None => None,
         };
+        // A device taken off its account vouches for nothing.
+        let vouched = match (vouched, relay) {
+            (Some(v), Some(relay)) => v.still_listed(&self.pool, c, relay).await?.then_some(v),
+            _ => None,
+        };
         // A new key gets nobody past what was done to their account here.
         let vouched = match vouched {
             Some(v) if v.key != v.member => {
@@ -1843,10 +1859,9 @@ impl CommunityService {
                 .map_err(ServerError::from)?;
             return match stored {
                 Some(h) if h == hash => {
-                    // Two devices of one identity that sign the same change on
-                    // the same head in the same second make the same entry:
-                    // the second device's key packages are still its own to
-                    // publish, or members could never add it.
+                    // Somebody else may have given it back before its author
+                    // came with it: the device's key packages are still its own
+                    // to publish, or members could never add it.
                     if let (true, Some(p)) = (own, packages)
                         && c.is_member(author)
                     {
@@ -2486,13 +2501,15 @@ impl CommunityService {
         Ok(pb::Attestations { attestations })
     }
 
-    /// Keeps a member's latest attestation of a head this server holds.
+    /// Keeps a member's latest attestation of a head this server holds, signed
+    /// by `device`, which is signed in and which the log lists as theirs.
     /// One dated ahead of `now` (Unix seconds) past what clocks differ by is
     /// refused, or it would vouch for its signer until its time; where a
     /// server before this rule kept one, the next takes its place.
     pub async fn attest(
         &self,
         signer: &PublicKey,
+        device: &PublicKey,
         signed: &Signed,
         now: u64,
     ) -> Result<(), Failure> {
@@ -2501,14 +2518,19 @@ impl CommunityService {
         let guard = self.state.read().await;
         let attested = {
             let c = guard.as_ref().ok_or_else(not_founded)?;
-            community::verify_attestation(c, signer, signed).map_err(|e| match e {
-                EntryError::NotAMember => ApiError::not_a_member(),
-                EntryError::BadSignature => ApiError::new(
-                    ErrorCode::BadSignature,
-                    "This attestation's signature doesn't verify.",
-                ),
-                _ => ApiError::malformed(),
-            })?
+            let attested =
+                community::verify_attestation(c, signer, signed).map_err(|e| match e {
+                    EntryError::NotAMember => ApiError::not_a_member(),
+                    EntryError::BadSignature => ApiError::new(
+                        ErrorCode::BadSignature,
+                        "This attestation's signature doesn't verify.",
+                    ),
+                    _ => ApiError::malformed(),
+                })?;
+            if attested.device != *device || !c.lists_device(signer, device) {
+                return Err(unlisted_device().into());
+            }
+            attested
         };
         let latest = now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
         if attested.created_at > latest {
@@ -2783,6 +2805,8 @@ struct Voucher {
     /// The key they vouched with, another one where they changed it since the
     /// record ends.
     key: PublicKey,
+    /// The device they vouched with.
+    device: PublicKey,
 }
 
 impl Voucher {
@@ -2798,7 +2822,27 @@ impl Voucher {
             true => key,
             false => c.member_behind(&key, &relay.replaced)?,
         };
-        Some(Self { member, key })
+        let device = vouch.device;
+        Some(Self {
+            member,
+            key,
+            device,
+        })
+    }
+
+    /// Whether the newest document known of them lists the device they vouched
+    /// with: the record may end before one that lists it or takes it off.
+    async fn still_listed(
+        &self,
+        pool: &PgPool,
+        c: &Community,
+        relay: &pb::Relay,
+    ) -> Result<bool, ServerError> {
+        let known = c.members.get(&self.key).map(|m| m.identity.document());
+        let brought = relay.replaced.last().and_then(|r| r.new_document.as_ref());
+        let brought = brought.and_then(|d| verify_document(d).ok());
+        let known = known.into_iter().chain(&brought);
+        crate::identity::lists_device(pool, &self.key, &self.device, known).await
     }
 
     /// They are a member after the entry too: whoever it removes vouches for

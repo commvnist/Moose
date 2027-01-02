@@ -21,7 +21,7 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
     let space = at_a_alice.create_space(kind).await.unwrap();
     at_a_alice.open_space(space).await.unwrap();
     let found = sign_entry(
-        &alice.identity,
+        alice.signer(),
         0,
         None,
         now(),
@@ -40,7 +40,7 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
         name: "chat".into(),
         ..Default::default()
     });
-    let entry = at_a_alice.entry(&alice.identity, text).await;
+    let entry = at_a_alice.entry(alice.signer(), text).await;
     let channel = at_a_alice.submit(entry).await.unwrap().sequence;
     let bob = Person::new();
     join_by_invite(a, &mut at_a_alice, &alice, &bob, "bob@b.example").await;
@@ -63,7 +63,7 @@ pub async fn join_by_invite(
 ) {
     let code = person.id().as_bytes()[..8].to_vec();
     let entry = inviter_client
-        .entry(&inviter.identity, invite_for(&code, person))
+        .entry(inviter.signer(), invite_for(&code, person))
         .await;
     inviter_client.submit(entry).await.unwrap();
     let (mut client, _) = Client::login_with(a, person, person.document_at(address, 1)).await;
@@ -73,7 +73,7 @@ pub async fn join_by_invite(
         identity_document: Some(person.document_at(address, 1)),
         ..Default::default()
     });
-    let entry = client.entry(&person.identity, joined).await;
+    let entry = client.entry(person.signer(), joined).await;
     client.submit(entry).await.unwrap();
 }
 

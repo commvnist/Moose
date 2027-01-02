@@ -384,7 +384,7 @@ async fn only_a_versions_sender_adds_to_it() {
         channel: downloads,
         message_id: version.to_be_bytes().to_vec(),
     });
-    change(&mut client, &owner.identity, delete).await;
+    change(&mut client, owner.signer(), delete).await;
     let err = begin(&mut client, File::new(4).upload(downloads, &late.set))
         .await
         .unwrap_err();
@@ -495,7 +495,7 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
                 message_id: id.to_be_bytes().to_vec(),
             })
         };
-        change(&mut client, &owner.identity, delete(additions[0])).await;
+        change(&mut client, owner.signer(), delete(additions[0])).await;
         swept_to(&server, 2 * 64).await;
         let kept: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM messages WHERE id = ANY($1) AND deleted_hash IS NULL",
@@ -518,10 +518,10 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
                 send(&mut client, take_back).await.unwrap();
             }
             Gone::ByEntry => {
-                change(&mut client, &owner.identity, delete(version)).await;
+                change(&mut client, owner.signer(), delete(version)).await;
             }
             Gone::WithItsItem => {
-                change(&mut client, &owner.identity, delete(root)).await;
+                change(&mut client, owner.signer(), delete(root)).await;
             }
         }
         swept_to(&server, 0).await;

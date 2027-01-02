@@ -65,11 +65,12 @@ bot runner --forward (HMAC-signed JSON)--> owner's URL
 **Log entries** (`community.proto`, new `CommunityEntry.change` fields 80 to 85):
 
 ```proto
-message BotCard {              // signed by the bot's identity key, purpose BOT_CARD
+message BotCard {              // signed by the bot's device, purpose BOT_CARD
   Signed identity_document = 1;
   string name = 2;             // 1–32 characters
   bytes command_key = 3;       // X25519 public, 32 bytes
   repeated BotCommand commands = 4; // ≤ 25
+  bytes device = 6;            // the device that signs it, which the document lists
 }
 message BotCommand { string name = 1; string description = 2; } // name: 1–32 of a-z 0-9 _ -; description ≤ 100
 message ChannelGrant { uint64 channel = 1; uint64 permissions = 2; }

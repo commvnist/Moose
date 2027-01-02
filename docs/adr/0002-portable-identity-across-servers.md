@@ -10,6 +10,8 @@ decision-makers: Nick (project owner; chose this option on 2026-12-09; record te
 
 > **Renewals since 0.19.0.** A removed device is answered by a new vault key, password record and account code in the same request, with the identity key as it is (design 0001, "Renewing an account"). "Change keys", which made a new identity key too, is gone from the apps. Logs still take the statements of changes made before.
 
+> **Devices sign since 0.19.0.** The identity key signs documents and device certificates. What a person does is signed by the device they do it on, and counts while their document lists that device: changes to a community, attestations, vouches, inbox items and bot cards (design 0001).
+
 > **No server speaks to another about a conversation.** Record 0005 had replaced item 7 and the rule of item 6 that a conversation stays on one server. Since [record 0024](0024-a-server-stands-alone.md) both hold again.
 
 ## Context and Problem Statement

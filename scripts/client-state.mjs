@@ -302,6 +302,7 @@ const PINNED_IMPORTED = {
     [2, "singular bytes previous_hash"],
     [3, "singular bytes author"],
     [4, "singular uint64 created_at"],
+    [5, "singular bytes device"],
     [10, "singular Found found"],
     [11, "singular SetCommunity set_community"],
     [12, "singular CreateCategory create_category"],

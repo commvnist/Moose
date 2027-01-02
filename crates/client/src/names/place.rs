@@ -1,7 +1,7 @@
 //! A community and what names are lent of it, for tests of names' rules that
 //! build no engine.
 
-use moose_core::community::{Community, invite_code_hash, sign_entry, sign_entry_with};
+use moose_core::community::{Community, invite_code_hash};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::names::{self, NamesKey};
 use moose_core::secrets::Secrets;
@@ -15,6 +15,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::Clock;
 use crate::session::Session;
+use crate::signing::{sign_entry, sign_entry_with};
 
 /// Unix seconds.
 const NOW: u64 = 2_000;

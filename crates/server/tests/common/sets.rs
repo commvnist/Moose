@@ -8,7 +8,7 @@ pub fn per_channel(config: &mut Config) {
 }
 
 /// Submits `change` by `author` and answers its sequence.
-pub async fn change(client: &mut Client, author: &SigningKey, change: Change) -> u64 {
+pub async fn change(client: &mut Client, author: Signer<'_>, change: Change) -> u64 {
     let entry = client.entry(author, change).await;
     client.submit(entry).await.unwrap().sequence
 }
@@ -21,7 +21,7 @@ pub async fn channel(owner: &Person, client: &mut Client, library: bool) -> (u64
         library,
         ..Default::default()
     });
-    let channel = change(client, &owner.identity, create).await;
+    let channel = change(client, owner.signer(), create).await;
     (channel, start_group(client, owner, channel).await)
 }
 
@@ -108,10 +108,10 @@ pub async fn member(
     owner_client: &mut Client,
     code: &[u8],
 ) -> (Person, Client) {
-    change(owner_client, &owner.identity, invite(code)).await;
+    change(owner_client, owner.signer(), invite(code)).await;
     let person = Person::new();
     let (mut client, _) = Client::login(server, &person).await;
-    let entry = client.entry(&person.identity, join(&person, code)).await;
+    let entry = client.entry(person.signer(), join(&person, code)).await;
     client.submit(entry).await.unwrap();
     (person, client)
 }

@@ -203,7 +203,7 @@ async fn create_channel(
 ) -> u64 {
     let entry = client
         .entry(
-            &owner.identity,
+            owner.signer(),
             Change::CreateChannel(pb::CreateChannel {
                 kind: kind.into(),
                 name: name.into(),
@@ -215,7 +215,7 @@ async fn create_channel(
 }
 
 async fn change(client: &mut Client, owner: &Person, change: Change) {
-    let entry = client.entry(&owner.identity, change).await;
+    let entry = client.entry(owner.signer(), change).await;
     client.submit(entry).await.unwrap();
 }
 
@@ -229,7 +229,7 @@ async fn bob_joins(
     let bob = Person::new();
     let (mut bob_client, _) = Client::login(server, &bob).await;
     let entry = bob_client
-        .entry(&bob.identity, join(&bob, b"bob-code"))
+        .entry(bob.signer(), join(&bob, b"bob-code"))
         .await;
     bob_client.submit(entry).await.unwrap();
     (bob, bob_client)
@@ -331,7 +331,7 @@ async fn a_call_is_refused_without_connect_outside_voice_channels_and_without_li
     let general = {
         let entry = owner_client
             .entry(
-                &owner.identity,
+                owner.signer(),
                 Change::CreateChannel(pb::CreateChannel {
                     name: "general".into(),
                     ..Default::default()
@@ -653,7 +653,7 @@ async fn a_private_servers_calls_are_joined_through_its_door() {
     let chat = create_channel(&mut client, &owner, pb::ChannelKind::Text, "chat").await;
     let (mut at, _) = Client::login(&server, &bob).await;
     at.open_space(space).await.unwrap();
-    let entry = at.entry(&bob.identity, join(&bob, b"bob")).await;
+    let entry = at.entry(bob.signer(), join(&bob, b"bob")).await;
     at.submit(entry).await.unwrap();
     let through = async |way: Option<&str>| {
         let (mut at, challenge) = match way {
@@ -768,7 +768,7 @@ async fn an_older_reading_of_a_room_never_replaces_a_newer_one() {
     change(&mut owner_client, &owner, invite(b"bob-code")).await;
     let (mut bob_client, _) = Client::login(&server, &bob).await;
     let entry = bob_client
-        .entry(&bob.identity, join(&bob, b"bob-code"))
+        .entry(bob.signer(), join(&bob, b"bob-code"))
         .await;
     bob_client.submit(entry).await.unwrap();
     // Readings the server made of its own accord (entries, JoinVoice)
