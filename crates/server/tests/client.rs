@@ -13260,6 +13260,14 @@ async fn a_refused_message_goes_out_when_sent_again_and_one_stored_is_never_refu
         });
         let entry = admin.entry(owner.signer(), timeout).await;
         admin.submit(entry).await.unwrap();
+        // Stored without its sender, it is known for the same one by the tag
+        // that only its sender can make.
+        let delete_tag: Vec<u8> = sqlx::query_scalar(
+            "SELECT delete_tag FROM messages WHERE NOT control ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
         let mut frames = Vec::new();
         for send_id in [id, [1; 16]] {
             frames.push(Request::SendMessage(pb::SendMessage {
@@ -13267,6 +13275,7 @@ async fn a_refused_message_goes_out_when_sent_again_and_one_stored_is_never_refu
                 epoch: 1,
                 envelope: vec![1],
                 send_id: send_id.to_vec(),
+                delete_tag: delete_tag.clone(),
                 ..Default::default()
             }));
         }
@@ -15163,8 +15172,14 @@ async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
     // It is pinned, say.
     carol.engine.load_messages(general, vec![text.id]);
     alongside(&mut owner_peer, carol.until(|e| deletes(e, &text))).await;
+    // What is known to be deleted isn't shown, though the server gives it out.
+    let given = Event::HistoryRead {
+        channel: general,
+        newest: Some(text.id),
+    };
+    alongside(&mut owner_peer, carol.until(|e| *e == given)).await;
+    assert!(!carol.heard("regretted"));
     // Once is enough, over a restart too.
-    carol.text(general, "regretted").await;
     let state = pb::ClientState::decode(carol.engine.snapshot().as_slice()).unwrap();
     let heard = state.deletions.iter().find(|h| h.channel == general);
     assert_eq!(heard.unwrap().from, text.id);
@@ -15236,6 +15251,13 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
             .unwrap()
     };
     alongside(&mut phone, laptop.send(general, "before")).await;
+    // What the laptop remembers to have sent.
+    let sent = |peer: &Peer| -> Vec<u64> {
+        let state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+        state.sent.iter().map(|s| s.id).collect()
+    };
+    let mut stays = sent(&laptop);
+    assert_eq!(stays.len(), 1);
     for by_moderator in [false, true] {
         let before = texts().await;
         let now = laptop.clock();
@@ -15270,15 +15292,14 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
         laptop = opened_from(&server, &state, 0, Double::default()).await;
         let after = async {
             laptop.ready(general).await;
-            laptop
-                .send(general, &format!("after, {by_moderator}"))
-                .await;
+            let words = format!("after, {by_moderator}");
+            laptop.engine.send_text(general, &words, laptop.clock());
+            laptop.text(general, &words).await.id
         };
-        alongside(&mut owner_peer, alongside(&mut phone, after)).await;
+        stays.push(alongside(&mut owner_peer, alongside(&mut phone, after)).await);
         assert_eq!(texts().await, before + 1, "by a moderator: {by_moderator}");
-        // Nor does the app remember that it sent it.
-        let state = pb::ClientState::decode(laptop.engine.snapshot().as_slice()).unwrap();
-        assert_eq!(state.sent.len(), 1, "what came after alone");
+        // Nor does the app remember that it sent it, only what stays.
+        assert_eq!(sent(&laptop), stays, "by a moderator: {by_moderator}");
     }
 }
 
