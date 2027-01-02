@@ -9462,7 +9462,8 @@ async function homeToRenew(browser: Browser, port: number, name: string, before 
         const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
         expect(response.status()).toBe(204);
         await then();
-        await route.fulfill({ response });
+        // The page may have started again from what another tab stored.
+        await route.fulfill({ response }).catch(() => {});
       },
       { times: 1 },
     );
@@ -9705,7 +9706,7 @@ for (const [device, port, name] of [
             g.release();
           })
           .catch(() => {});
-        await page.waitForTimeout(5_000);
+        await new Promise((done) => setTimeout(done, 5_000));
       });
       await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
       await opens(other);

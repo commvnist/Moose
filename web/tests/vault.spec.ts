@@ -84,7 +84,7 @@ class Home {
     return taken ? version : null;
   }
   put(item: string, text: string, over: string[], clear?: string[]) {
-    const home: PieceHome = { vault: () => this.vault(), read: () => this.vault(), open: (v) => open(v.pieces), seal, change: (change) => this.change(item, change) };
+    const home: PieceHome = { vault: () => this.vault(), read: () => this.vault(), open: (v) => open(v.pieces), key: () => KEY, seal, change: (change) => this.change(item, change) };
     return replaceItem(home, item, text, over, clear);
   }
   join(device: string) {
@@ -1017,16 +1017,24 @@ test("a change of vault pieces is made again with the same ones after another it
   home.items.set("friends", seal("friends", "[]"));
   const over = home.names();
   const sent: string[][] = [];
+  let key = KEY;
   const from: PieceHome = {
     vault: async () => ({ version: 0, pieces: home.items.get("friends")!, wraps: {} }),
     read: () => home.vault(),
     open: (v) => open(v.pieces),
+    key: () => key,
     seal,
     change: async ({ base, put }) => (sent.push(put.map((p) => p.name)), base === 0 ? null : 2),
   };
   const saved = await replaceItem(from, "friends", '[{"n":1}]', over);
   expect(saved?.text).toBe('[{"n":1}]');
   expect(sent).toEqual([saved!.pieces, saved!.pieces]);
+  // Sealed anew where the reading brought another vault key.
+  sent.length = 0;
+  from.read = () => ((key = "another"), home.vault());
+  const anew = await replaceItem(from, "friends", '[{"n":1}]', over);
+  expect(sent[1]).toEqual(anew!.pieces);
+  expect(sent[0]).not.toEqual(sent[1]);
   from.read = async () => ({ version: 1, pieces: seal("friends", '[{"n":5}]'), wraps: {} });
   expect(await replaceItem(from, "friends", '[{"n":1}]', over)).toBe(null);
 });
