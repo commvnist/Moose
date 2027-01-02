@@ -5,6 +5,7 @@
 // Kept apart from android.ts, which imports the modules that use these: they
 // would import each other.
 
+import type { AppServers, OtherServer } from "../appServers";
 import type { MooseFinger } from "../finger";
 import type { PhoneCall } from "../phoneCall";
 import type { MooseMove } from "../phoneMove";
@@ -25,6 +26,30 @@ export interface SaveBridge {
 /// What the window of an account that moves says to the app.
 export interface MooseMoving {
   postMessage(message: string): void;
+}
+
+/// The Android app's list of servers (ServersBridge.java). `list` has it tell
+/// the others by the event `mooseservers`, as it does after each change.
+export interface MooseServers extends Omit<AppServers, "list"> {
+  list(): void;
+}
+
+export function serversBridge(): AppServers | undefined {
+  const app = (globalThis as { mooseServers?: MooseServers }).mooseServers;
+  if (!app) return undefined;
+  return {
+    signedIn: () => app.signedIn(),
+    signedOut: () => app.signedOut(),
+    called: (name) => app.called(name),
+    list(listener) {
+      const heard = (event: Event) => listener(JSON.parse(String((event as CustomEvent).detail)) as OtherServer[]);
+      addEventListener("mooseservers", heard);
+      app.list();
+      return () => removeEventListener("mooseservers", heard);
+    },
+    open: (link) => app.open(link),
+    show: (server) => app.show(server),
+  };
 }
 
 export const fingerBridge = (): MooseFinger | undefined => (globalThis as { mooseFinger?: MooseFinger }).mooseFinger;

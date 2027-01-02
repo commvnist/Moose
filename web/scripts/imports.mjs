@@ -559,6 +559,7 @@ const PINS = {
     "shared/ways.ts -> shared/disk.ts": 1,
     "shell/AddServer.tsx -> appServers.ts": 1,
     "shell/MoveNotices.tsx -> appServers.ts": 1,
+    "shell/ServerRail.tsx -> appServers.ts": 1,
     "system.ts -> shared/disk.ts": 1,
     "typedName.ts -> shared/disk.ts": 1,
     "worker.ts -> shared/disk.ts": 1,

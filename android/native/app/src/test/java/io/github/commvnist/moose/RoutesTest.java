@@ -26,6 +26,22 @@ public class RoutesTest {
     }
 
     @Test
+    public void aPageOpensAnotherServerAtItsFrontPageOrAnInvite() {
+        String door = "0123456789abcdef0123456789abcdef";
+        assertEquals("https://b.example/", Routes.serverToOpen("https://b.example"));
+        assertEquals("https://b.example/", Routes.serverToOpen("https://B.example/"));
+        assertEquals("https://b.example/invite#AbC&name=Ada", Routes.serverToOpen("https://b.example/invite#AbC&name=Ada"));
+        assertEquals("https://b.example/invite#AbC&name=Ada!" + door, Routes.serverToOpen("https://b.example/" + door + "/invite#AbC&name=Ada"));
+        for (String text : new String[] {
+            "https://b.example/claim#AbC", "https://b.example/friend#AbC", "https://b.example/join?server=c.example#AbC", "https://b.example/move",
+            "https://b.example/v1/x", "https://b.example/?open=x", "https://b.example/#x", "https://b.example/invite", "https://b.example/invite?x=1#AbC",
+            "https://b.example/" + door + "/", "http://b.example/", "https://ada:pw@b.example/", "https://localhost/", "file:///invite#AbC", "b.example", "", null,
+        }) {
+            assertNull(text, Routes.serverToOpen(text));
+        }
+    }
+
+    @Test
     public void originsAreHttpsServersOtherThanTheSetupPage() {
         assertEquals("https://chat.example", Routes.appOrigin("https://CHAT.example/invite#x"));
         assertEquals("https://chat.example:8443", Routes.appOrigin("https://chat.example:8443/"));

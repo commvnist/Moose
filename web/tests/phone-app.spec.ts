@@ -46,7 +46,15 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
       Object.assign(globalThis, {
         told,
         mooseKeys: keys,
-        mooseServers: { signedIn: () => void told.push("signed in"), show: (server: string) => void told.push(`show ${server}`) },
+        mooseServers: {
+          signedIn: () => void told.push("signed in"),
+          signedOut: () => void told.push("signed out"),
+          called: (name: string) => void (name && told.push(`called ${name}`)),
+          // As ServersBridge.java tells them.
+          list: () => void dispatchEvent(new CustomEvent("mooseservers", { detail: JSON.stringify((globalThis as { others?: unknown }).others ?? []) })),
+          open: (link: string) => void told.push(`open ${link}`),
+          show: (server: string) => void told.push(`show ${server}`),
+        },
       });
     });
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
@@ -88,7 +96,7 @@ test("every page of the app before sign-in leads back to the choice of a server,
     await open(each, path, false, true, more);
     await expect(each.getByRole("heading", { name: heading })).toBeVisible();
     await another(each).click();
-    expect(await told(each), path).toEqual(["show "]);
+    expect(await told(each), path).toEqual(["signed out", "show "]);
     await each.close();
   }
   await open(page, "/", true);
@@ -156,7 +164,7 @@ test("an invite that doesn't work still lets someone with an account sign in", a
   await page.getByLabel("Your name here").fill("ada");
   await page.getByLabel("Password", { exact: true }).fill("a long secret of hers");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect.poll(() => told(page)).toEqual(["signed in"]);
+  await expect.poll(() => told(page)).toEqual(["signed out", "signed in"]);
   expect(await asked(page, "signInPassword")).toEqual([{ op: "signInPassword", name: "ada", password: "a long secret of hers" }]);
   expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe("/");
 });
@@ -306,6 +314,8 @@ test("a server's bare address under Add a server is explained, and an invite wor
   await expect(adding.getByRole("button", { name: "sign in to it" })).toHaveCount(0);
   await adding.getByLabel("Invite link").fill("b.example/invite#abc");
   await adding.getByRole("button", { name: "Continue" }).click();
+  expect(await asked(page, "preview")).toEqual([]);
+  await page.getByRole("button", { name: "Join with the account you have" }).click();
   await expect(page.getByRole("dialog", { name: "Join Book club" })).toBeVisible();
   expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc", host: "b.example" }]);
 });
@@ -335,6 +345,7 @@ test("a server too busy or out of reach says nothing against an invite or a link
   }
   await field.fill("b.example/invite#abc");
   await adding.getByRole("button", { name: "Continue" }).click();
+  await inside.getByRole("button", { name: "Join with the account you have" }).click();
   const joining = inside.getByRole("dialog", { name: "Join a server" });
   await expect(joining.getByRole("alert")).toContainText("can't be reached right now");
   await preview(inside, { name: "Book club", member_count: 3 });
@@ -342,7 +353,92 @@ test("a server too busy or out of reach says nothing against an invite or a link
   await expect(inside.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" })).toBeEnabled();
 });
 
+test("the apps' rail lists the other servers with a mark for news, and a press opens one", async ({ page, context }) => {
+  const others = [
+    { origin: "https://chess.example", name: "Chess club", news: false },
+    { origin: "https://b.example:8443", name: "", news: false },
+  ];
+  await page.addInitScript((others) => void Object.assign(globalThis, { others }), others);
+  await open(page, "/", true);
+  const rail = page.getByRole("navigation", { name: "Servers" });
+  const chess = rail.getByRole("button", { name: "Chess club, another server", exact: true });
+  await expect(chess).toHaveAttribute("title", "Chess club (chess.example)");
+  const b = rail.getByRole("button", { name: /^b\.example, another server/ });
+  await expect(b).toHaveAccessibleName("b.example, another server");
+  await expect(b.locator(".dot")).toHaveCount(0);
+  await page.evaluate((others) => {
+    dispatchEvent(new CustomEvent("mooseservers", { detail: JSON.stringify(others.map((o) => ({ ...o, news: o.name === "" }))) }));
+  }, others);
+  await expect(b).toHaveAccessibleName("b.example, another server, news");
+  await expect(b.locator(".dot")).toBeVisible();
+  await b.click();
+  await expect.poll(() => told(page)).toEqual(["signed in", "open https://b.example:8443/"]);
+  // None of them is sent anywhere, the worker included.
+  expect(JSON.stringify(await page.workers()[0].evaluate(() => (self as unknown as { asked: unknown[] }).asked))).not.toMatch(/chess|b\.example/);
+  const website = await context.newPage();
+  await open(website, "/", true, false);
+  await expect(website.getByRole("button", { name: "Add a server" })).toBeVisible();
+  await expect(website.getByRole("button", { name: /another server/ })).toHaveCount(0);
+});
+
+test("the app is told this server's name for the other servers' pages, unless names are to show nowhere", async ({ page, context, baseURL }) => {
+  const servers = [{ ...screen.servers[0], host: new URL(baseURL!).host }];
+  await open(page, "/", true, true, {}, {}, { servers });
+  await expect.poll(async () => (await told(page)).includes("called Book club")).toBe(true);
+  const hides = await context.newPage();
+  await open(hides, "/", true, true, {}, {}, { servers, strict: { ...screen.strict, hidePush: true } });
+  await expect(hides.getByRole("button", { name: "Add a server" })).toBeVisible();
+  await hides.waitForTimeout(300);
+  expect(await told(hides)).toEqual(["signed in"]);
+});
+
+test("an invite to another server opens that server's page with the name suggested, and it hears nothing before", async ({ page, context }) => {
+  const invite = `b.example/${"ab".repeat(16)}/invite#abc`;
+  const link = `http://${invite}&name=Ada`;
+  const heard: string[] = [];
+  context.on("request", (r) => r.url().includes("b.example") && heard.push(r.url()));
+  const pastes = async (page: Page) => {
+    await page.getByRole("button", { name: "Add a server" }).click();
+    await page.getByLabel("Invite link").fill(invite);
+    await page.getByRole("button", { name: "Continue" }).click();
+    const dialog = page.getByRole("dialog", { name: "An invite to another server" });
+    await expect(dialog).toContainText("b.example isn't told of this account. Your name, Ada, is filled in there");
+    for (const op of ["preview", "door"]) expect(await asked(page, op)).toEqual([]);
+    return dialog;
+  };
+  await open(page, "/", true);
+  await (await pastes(page)).getByRole("button", { name: "Open b.example" }).click();
+  await expect.poll(() => told(page)).toEqual(["signed in", `open ${link}`]);
+  const website = await context.newPage();
+  await open(website, "/", true, false);
+  const way = (await pastes(website)).getByRole("link", { name: "Open b.example in a new tab" });
+  await expect(way).toHaveAttribute("href", link);
+  await expect(way).toHaveAttribute("target", "_blank");
+  await expect(way).toHaveAttribute("rel", "noopener noreferrer");
+  expect(heard).toEqual([]);
+});
+
 const nameField = (page: Page) => page.getByLabel("What should people call you?");
+
+test("an invite fills in the name it suggests, which can be changed and isn't left in the address", async ({ context }) => {
+  for (const [written, name] of [
+    [encodeURIComponent("Zoë & Co. 🫎"), "Zoë & Co. 🫎"],
+    ["Ada%21", "Ada!"],
+    ["%E2%80%AEadA%0A", "adA"],
+    ["x".repeat(500), "x".repeat(64)],
+    ["%E0%A4%A", ""],
+    ["", ""],
+  ]) {
+    const page = await context.newPage();
+    await open(page, `/invite#abc&name=${written}`, false);
+    await expect(nameField(page)).toHaveValue(name);
+    expect(new URL(page.url()).hash).toBe("#abc");
+    expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc" }]);
+    await nameField(page).fill("Somebody else");
+    await expect(nameField(page)).toHaveValue("Somebody else");
+    await page.close();
+  }
+});
 
 test("the name typed at an invite is there when the app opens it again, and the password isn't", async ({ page, context }) => {
   await open(page, "/invite#abc", false);

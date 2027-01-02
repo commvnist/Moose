@@ -37,7 +37,12 @@ final class Pushes {
     enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, FRIENDS, STOPPED }
 
     /** What to show for one, on the page of `origin`; `place` is null where it isn't known. */
-    record Notice(What what, String origin, PushBook.Place place) {}
+    record Notice(What what, String origin, PushBook.Place place) {
+        /** Whether something waits on that page, for its mark in the list of servers. */
+        boolean isNews() {
+            return what != What.STOPPED;
+        }
+    }
 
     /** `entry` is null where the intent isn't to be heeded, `notice` where there is nothing to show; `news`: pushes come to another address, or stopped, or come again. */
     record Outcome(PushBook.Entry entry, Notice notice, boolean news) {}

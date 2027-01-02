@@ -17,6 +17,15 @@ can't open the community's files with the new server.
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
   everybody who joined by their invites.
+- **Your servers side by side** in the desktop and Android apps: the list at the
+  left also shows the other servers you are signed in to, and a press opens one.
+  On Android a dot marks a server that notified you since you last opened it, if
+  notifications are on there. On a computer it marks one where something was
+  unread when you left it. Only the app knows this list, and it tells no server.
+- **An invite to another server opens that server's own page,** where you make
+  an account of its own. Your name is filled in, and you can change it. The
+  other server isn't told of the account you have. You can still join with that
+  one instead.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
 

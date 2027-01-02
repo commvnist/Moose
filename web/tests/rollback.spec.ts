@@ -417,6 +417,7 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
     await ada.getByRole("button", { name: "Add a server" }).click();
     await ada.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(await inviteOf(cleo, "Rook club"));
     await ada.getByRole("button", { name: "Continue" }).click();
+    await ada.getByRole("button", { name: "Join with the account you have" }).click();
     await ada.getByRole("dialog", { name: "Join Rook club" }).getByRole("button", { name: "Join Rook club" }).click();
     await expect(rail(ada, /^Rook club/)).toBeVisible();
     await befriends(ada, "Ada", "ben@ra.localhost", ben, "Ben");

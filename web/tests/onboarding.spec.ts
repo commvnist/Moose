@@ -2263,6 +2263,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That isn't an invite link");
     await dialog.getByLabel("Invite link").fill(`http://c.localhost:${PORT_B + 1}/invite#abc`);
     await dialog.getByRole("button", { name: "Continue" }).click();
+    await owner.getByRole("button", { name: "Join with the account you have" }).click();
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     // It can be asked again, and joined only once it has answered.
@@ -2281,6 +2282,7 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await owner.getByRole("button", { name: "Continue" }).click();
+    await owner.getByRole("button", { name: "Join with the account you have" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     // Signed out, the account can't save a key to take part there under.
     await join.getByRole("button", { name: "Join Go club" }).click();
@@ -2292,6 +2294,7 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await owner.getByRole("button", { name: "Continue" }).click();
+    await owner.getByRole("button", { name: "Join with the account you have" }).click();
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Cancel" }).click();
@@ -2308,6 +2311,7 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(cut);
     await owner.getByRole("button", { name: "Continue" }).click();
+    await owner.getByRole("button", { name: "Join with the account you have" }).click();
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("That invite link is incomplete");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
@@ -2326,6 +2330,7 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
     await owner.getByRole("button", { name: "Continue" }).click();
+    await owner.getByRole("button", { name: "Join with the account you have" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
     await whileSignInsAreRefused(owner, PORT_B, async () => {
@@ -2945,6 +2950,7 @@ test.describe.serial("friends at home on two servers", () => {
     await erinRail.getByRole("button", { name: "Add a server" }).click();
     await erin.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await erin.getByRole("button", { name: "Continue" }).click();
+    await erin.getByRole("button", { name: "Join with the account you have" }).click();
     const join = erin.getByRole("dialog", { name: "Join Go club" });
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
@@ -3952,6 +3958,7 @@ test("an account moves its home to a server whose community it belongs to, from 
     await rail.getByRole("button", { name: "Add a server" }).click();
     await ana.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(club.invite);
     await ana.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await ana.getByRole("button", { name: "Join with the account you have" }).click();
     await ana.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
     await expect(ana.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await saidBefore(ana, "the club starts here");
@@ -4217,6 +4224,7 @@ test("friends reach an account that moved home, its group on the gone home start
     await rail.getByRole("button", { name: "Add a server" }).click();
     await uma.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(club.invite);
     await uma.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await uma.getByRole("button", { name: "Join with the account you have" }).click();
     await uma.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
     await expect(uma.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
 
@@ -5343,6 +5351,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
     await bob.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
     await bob.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await bob.getByRole("button", { name: "Join with the account you have" }).click();
     await bob.getByRole("dialog", { name: "Join Lantern club" }).getByRole("button", { name: "Join Lantern club" }).click();
     await expect(bob.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
     for (const text of ["the lantern is lit", "this one is taken back", "this one is taken back later"]) {
@@ -5499,6 +5508,7 @@ test("a conversation moves to another member's home server, and both follow it t
     await alice.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
     await alice.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
     await alice.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await alice.getByRole("button", { name: "Join with the account you have" }).click();
     await alice.getByRole("dialog", { name: "Join Harbour club" }).getByRole("button", { name: "Join Harbour club" }).click();
     await expect(alice.getByRole("heading", { name: "Harbour club" })).toBeVisible({ timeout: 30_000 });
     await toHome(alice);
@@ -6075,6 +6085,7 @@ test("a member reads a community from its network's copy while its server is sto
       await rail(page).getByRole("button", { name: "Add a server" }).click();
       await page.getByLabel("Invite link").fill(link);
       await page.getByRole("button", { name: "Continue" }).click();
+      await page.getByRole("button", { name: "Join with the account you have" }).click();
       const join = page.getByRole("dialog", { name: `Join ${community}` });
       await join.getByRole("button", { name: `Join ${community}` }).click({ timeout: 30_000 });
       await expect(join).toHaveCount(0, { timeout: 60_000 });
@@ -6324,6 +6335,7 @@ test("an admin's app fails a community over to its network's copy while its serv
     await rail(dave).getByRole("button", { name: "Add a server" }).click();
     await dave.getByLabel("Invite link").fill(lantern);
     await dave.getByRole("button", { name: "Continue" }).click();
+    await dave.getByRole("button", { name: "Join with the account you have" }).click();
     const join = dave.getByRole("dialog", { name: "Join Lantern club" });
     await join.getByRole("button", { name: "Join Lantern club" }).click({ timeout: 30_000 });
     await expect(join).toHaveCount(0, { timeout: 60_000 });
@@ -6639,6 +6651,7 @@ test("a conversation moves by itself to the server its members have reached far 
     await alice.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
     await alice.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
     await alice.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await alice.getByRole("button", { name: "Join with the account you have" }).click();
     await alice.getByRole("dialog", { name: "Join Harbour club" }).getByRole("button", { name: "Join Harbour club" }).click();
     await expect(alice.getByRole("heading", { name: "Harbour club" })).toBeVisible({ timeout: 30_000 });
     await toHome(alice);
@@ -6903,6 +6916,7 @@ test("a replaced recovery key opens the account's vault, and still changes keys 
     const add = rosa.getByRole("dialog", { name: "Add a server" });
     await add.getByLabel("Invite link").fill(invite);
     await add.getByRole("button", { name: "Continue" }).click();
+    await rosa.getByRole("button", { name: "Join with the account you have" }).click();
     await rosa.getByRole("dialog", { name: "Join Velo" }).getByRole("button", { name: "Join Velo" }).click();
     await expect(rosa.getByRole("heading", { name: "Velo" })).toBeVisible({ timeout: 30_000 });
 
@@ -7011,6 +7025,7 @@ async function startedMove(
     const add = page.getByRole("dialog", { name: "Add a server" });
     await add.getByLabel("Invite link").fill(invite);
     await add.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Join with the account you have" }).click();
     await page.getByRole("dialog", { name: "Join Yarn" }).getByRole("button", { name: "Join Yarn" }).click();
     await expect(page.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
 
@@ -11243,6 +11258,7 @@ async function homeAndRooks(browser: Browser, port: number, name: string, peers 
       await p.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
       await p.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
       await p.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+      await p.getByRole("button", { name: "Join with the account you have" }).click();
       await p.getByRole("dialog", { name: "Join Rook club" }).getByRole("button", { name: "Join Rook club" }).click();
       await expect(p.getByRole("heading", { name: "Rook club", exact: true })).toBeVisible({ timeout: 30_000 });
     };
@@ -11371,6 +11387,7 @@ test("a community isn't joined until the account's server saved the member key f
       const adding = page.getByRole("dialog", { name: "Add a server" });
       await adding.getByLabel("Invite link").fill(invite);
       await adding.getByRole("button", { name: "Continue" }).click();
+      await page.getByRole("button", { name: "Join with the account you have" }).click();
     };
     const join = page.getByRole("dialog", { name: "Join Rook club" });
 
@@ -15374,6 +15391,7 @@ async function friendLeftBehind(browser: Browser, ports: number, names: [string,
     const add = cora.getByRole("dialog", { name: "Add a server" });
     await add.getByLabel("Invite link").fill(invite);
     await add.getByRole("button", { name: "Continue" }).click();
+    await cora.getByRole("button", { name: "Join with the account you have" }).click();
     await cora.getByRole("dialog", { name: "Join Yarn" }).getByRole("button", { name: "Join Yarn" }).click();
     await expect(cora.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
     await befriend(cora, page, `quinn@${names[0]}.localhost`, { asker: "Cora", other: "Quinn" });
