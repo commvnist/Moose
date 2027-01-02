@@ -11,7 +11,7 @@ pub mod bus;
 pub mod calls;
 pub use calls::{crashed_calls, tickets};
 pub mod community;
-pub use community::{log_allowance, spaces, takeovers};
+pub use community::{collecting, log_allowance, spaces, takeovers};
 pub mod db;
 pub mod delivery;
 pub use delivery::{expiry, sealed, senders, webhooks};
@@ -19,7 +19,7 @@ pub mod directory;
 pub use directory::{elsewhere, identity, inbox, profile};
 pub mod error;
 pub mod federation;
-pub use federation::{aside, collecting, failover, moves, network, peer, relay, replicas, servers};
+pub use federation::{aside, failover, moves, network, peer, relay, replicas, servers};
 pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -31,7 +31,7 @@ pub mod media;
 pub use media::{sent, shares, uploaders};
 pub mod metered;
 pub mod notify;
-pub use notify::{missed, push, push_line};
+pub use notify::{missed, public_only, push, push_line};
 pub mod open_files;
 pub mod operations;
 pub(crate) use operations::allowances;

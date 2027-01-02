@@ -3,5 +3,6 @@
 
 pub mod missed;
 pub(crate) mod places;
+pub mod public_only;
 pub mod push;
 pub mod push_line;

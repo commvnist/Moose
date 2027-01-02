@@ -26,10 +26,10 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{Mutex, RwLock};
 
+use self::collecting::{Collecting, Waits};
 use crate::Outgoing;
 use crate::bus::Events;
 use crate::calls;
-use crate::collecting::{self, Collecting, Waits};
 use crate::db;
 use crate::delivery::{self, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
@@ -39,6 +39,7 @@ use crate::presence;
 use crate::told::{self, Stamp};
 
 mod append;
+pub mod collecting;
 pub mod log_allowance;
 pub mod spaces;
 pub mod takeovers;
@@ -46,6 +47,9 @@ pub mod takeovers;
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
+/// Entries of a stored log read at once, 16 KiB each at most: a log is
+/// replayed page by page, so that several at once hold little.
+pub(crate) const REPLAY_PAGE: i64 = 500;
 /// How long an entry given back that this server refuses by rules of its
 /// own is refused unread, and how many of those are kept.
 const PUT_OFF_SECONDS: u64 = 60;
@@ -1427,10 +1431,10 @@ impl CommunityService {
             )
             .bind(after)
             .bind(self.sql_space())
-            .bind(crate::moves::REPLAY_PAGE)
+            .bind(REPLAY_PAGE)
             .fetch_all(&self.pool)
             .await?;
-            let last = (rows.len() as i64) < crate::moves::REPLAY_PAGE;
+            let last = (rows.len() as i64) < REPLAY_PAGE;
             for (sequence, row, stored_at) in rows {
                 let corrupt = |e: EntryError| {
                     ServerError::Corrupt(format!(
@@ -3879,10 +3883,10 @@ async fn replay(
         )
         .bind(space as i64)
         .bind(after)
-        .bind(crate::moves::REPLAY_PAGE)
+        .bind(REPLAY_PAGE)
         .fetch_all(pool)
         .await?;
-        let last = (rows.len() as i64) < crate::moves::REPLAY_PAGE;
+        let last = (rows.len() as i64) < REPLAY_PAGE;
         after = rows.last().map_or(after, |(sequence, ..)| *sequence);
         // A long log takes seconds: on a thread of its own, not one that
         // serves.

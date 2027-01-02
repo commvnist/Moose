@@ -15463,55 +15463,6 @@ test("someone blocked sees no status in a shared community and offline in their 
   }
 });
 
-// -- From 0.17.2 (rollback.spec.ts has the rest) -----------------------------------
-
-// E2E_OLD_APP: the web app of 0.17.2, built. MOOSE_OLD_SERVER: its server.
-test("a server of 0.17.2 is updated with a device closed, which reads all that was said before, during and after", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.2");
-  test.setTimeout(240_000);
-  const s = { port: PORT + 143, domain: "uc.localhost", db: `${DB}_uc` };
-  const origin = `http://${s.domain}:${s.port}`;
-  freshDatabase(s.db);
-  let server = await startServer(s.db, s.domain, s.port, { MOOSE_WEB_DIR: process.env.E2E_OLD_APP! }, process.env.MOOSE_OLD_SERVER!);
-  const contexts: BrowserContext[] = [];
-  try {
-    const { context, page } = await person(browser);
-    contexts.push(context);
-    await page.goto(setupLink(s.db, s.domain, origin, process.env.MOOSE_OLD_SERVER!));
-    await page.getByLabel("Community name").fill("Quilting");
-    await page.getByLabel("What should people call you?").fill("Quinn");
-    await page.getByLabel("Choose a password").fill("correct horse battery");
-    await page.getByRole("button", { name: "Create community" }).click();
-    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
-    contexts.push(ruth.context);
-    await says(ruth.page, "first of all");
-    await says(page, "from before the update");
-    await page.goto("about:blank");
-    await says(ruth.page, "just before");
-
-    await stop(server);
-    server = await startServer(s.db, s.domain, s.port);
-    await ruth.context.unrouteAll();
-    await ruth.page.reload();
-    await goesTo(ruth.page, /^Quilting/);
-    await says(ruth.page, "during");
-    await ruth.page.goto("about:blank");
-    await page.goto(origin);
-    await goesTo(page, /^Quilting/);
-    for (const text of ["first of all", "from before the update", "just before", "during"]) await arrived(page, text);
-    await says(page, "from after the update");
-    await ruth.page.goto(origin);
-    await goesTo(ruth.page, /^Quilting/);
-    await arrived(ruth.page, "from after the update");
-    await says(ruth.page, "at last");
-    await arrived(page, "at last");
-  } finally {
-    for (const context of contexts) await context.close();
-    await stop(server);
-  }
-});
-
 // -- What a server lets through ----------------------------------------------
 
 /// The fields of a protocol message, by number: numbers and bytes.

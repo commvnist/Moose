@@ -78,7 +78,7 @@ impl fmt::Display for Invite {
 }
 
 /// `said` as an address this server may send to: over HTTPS to a host given by
-/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
+/// name, for a client that resolves names by [`crate::public_only::PublicOnly`].
 pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
     address(said, false)
 }
