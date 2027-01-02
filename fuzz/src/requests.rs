@@ -1,8 +1,6 @@
 //! What anyone may send a server before it knows who they are, and what an
 //! account's app sends it.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::Purpose;
 use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
 use moose_proto::Message;
@@ -12,7 +10,6 @@ use moose_server::{delivery, fuzzing};
 use crate::people;
 use crate::reach::reached;
 use crate::records::Records;
-use crate::server::NOW;
 
 /// An `Auth`, the challenge signed by its device.
 pub const SIGN_IN: u8 = 0;
@@ -22,15 +19,13 @@ pub const PAYMENT: u8 = 1;
 pub const BODY: u8 = 2;
 /// A change of a vault.
 pub const VAULT: u8 = 3;
-/// An `InboxItem` its sender signs and posts.
-pub const ITEM: u8 = 4;
-/// A post or a linked device's message as it is.
-pub const POSTED: u8 = 5;
+/// A linked device's message as it is.
+pub const POSTED: u8 = 4;
 /// What OPAQUE seals; which is in the tag.
-pub const PASSWORD: u8 = 6;
+pub const PASSWORD: u8 = 5;
 /// A `PublishKeyPackages`.
-pub const PACKAGES: u8 = 7;
-pub const KINDS: u8 = 8;
+pub const PACKAGES: u8 = 6;
+pub const KINDS: u8 = 7;
 
 pub const NONCE: [u8; 32] = [1; 32];
 pub const HERE: &str = "home.example";
@@ -72,15 +67,7 @@ pub fn requests(data: &[u8]) {
                     reached("vault");
                 }
             }
-            ITEM => {
-                let item = B64.encode(people::item(bytes).encode_to_vec());
-                let post = serde_json::json!({ "item": item }).to_string();
-                if fuzzing::inbox_post(post.as_bytes(), NOW).is_some() {
-                    reached("inbox post");
-                }
-            }
             POSTED => {
-                fuzzing::inbox_post(bytes, NOW);
                 if fuzzing::link_message(bytes).is_some() {
                     reached("link message");
                 }

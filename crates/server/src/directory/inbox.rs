@@ -1,15 +1,18 @@
-//! Inboxes: friend requests, their answers and invitations to
-//! conversations, posted by the apps of people with an account here and
-//! fetched by the recipient's devices; the identities each user lets send more than requests; and
-//! each user's settings.
+//! Inboxes: what somebody asks of a person they share no conversation with yet,
+//! as to be friends.
 //!
-//! JSON over HTTPS. Binary fields are unpadded base64url. The server
-//! checks who sent an item, that they have an account here which lists the
-//! device that signed it, and that it is for the named account and recent;
-//! the recipient's app checks the sender against their account's chain before
-//! showing it.
+//! JSON over HTTPS. Binary fields are unpadded base64url. An item is sealed to
+//! its recipient. The server sees who sends it, and keeps of that a mark of the
+//! two and the day. Nobody tells it who are friends or whom
+//! somebody blocked: their app drops what it doesn't want, and the sender hears
+//! nothing of that.
+//!
+//! An item stays for 30 days, without its content once the recipient has dealt
+//! with it, and while it does its sender sends them no other. So nobody rings
+//! somebody who drops all that comes from them. Whoever somebody wrote to may
+//! answer them, once: by a closed inbox too, and though they wrote before.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,314 +21,206 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
-use moose_identity::inbox::{Item, Kind, open_item};
-use moose_proto::Message;
-use moose_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_identity::inbox::SEALED_BYTES;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
 
-use crate::account::steps;
-use crate::account::{Failure, decode_b64, key, signed_in};
+use crate::account::{Failure, decode_b64, key, not_shut_out, sessions, signed_in};
+use crate::allowances::{Allowance, Wait, What};
 use crate::error::ServerError;
-use crate::gateway::{client_ip, now_seconds};
+use crate::gateway::client_ip;
 use crate::json::Json;
 use crate::limits::Limiter;
 use crate::{App, Outgoing, community, told};
 
-/// How far an item's time may stand from the server's clock.
-const CLOCK_SKEW_SECONDS: u64 = 300;
-/// Items waiting for one recipient from one sender.
-pub const WAITING_PER_SENDER: i64 = 5;
 /// Items waiting for one recipient, all of which its listing shows.
-pub const WAITING_PER_RECIPIENT: i64 = 1000;
-/// Of those, items from senders outside the recipient's contacts, so
-/// strangers can't fill an inbox against friends' answers and invites.
-pub const WAITING_FROM_STRANGERS: i64 = 500;
-/// How long an item is kept, read or not, so a retry is stored once.
+pub const WAITING: i64 = 200;
+/// Items one sender puts into inboxes in a day, answers aside.
+pub const A_DAY: u32 = 20;
+/// How long an item stays.
 const KEEP_DAYS: i32 = 30;
-/// How long an identity asked by a request may answer it: the request's
-/// 7 days of retries, the item's 30 days in the inbox, the answer's 7.
-pub const ASKED_DAYS: i32 = 44;
+const ID_BYTES: usize = 16;
 /// The largest post: an item in base64 inside JSON.
-pub const MAX_POST_BYTES: usize = moose_identity::inbox::MAX_ITEM_BYTES * 3 / 2;
-/// Contacts one account may keep.
-const MAX_CONTACTS: i64 = 10_000;
-/// New items from strangers at one client site that one recipient takes
-/// an hour (and at once): a sixth of what a site may post, so one site
-/// can't keep every stranger out, and filling the stranger quota takes
-/// fifty sites an hour, or one site two days.
-pub const STRANGER_ITEMS_PER_SITE_PER_HOUR: f64 = 10.0;
+pub const MAX_POST_BYTES: usize = SEALED_BYTES * 2;
+/// Items that nobody waits for from one client site, that one recipient takes an
+/// hour (and at once): a sixth of what a site may post, so that one site can't
+/// keep everybody else out.
+pub const PER_SITE_PER_HOUR: f64 = 10.0;
 
 /// Posting limits, kept in memory per process.
 pub struct Limits {
-    /// Items per sender and recipient: 30 an hour. Keyed on
-    /// both, so someone replaying a sender's signed item elsewhere spends
-    /// only that sender's allowance for somebody it never posts to.
-    by_sender: Limiter<(PublicKey, PublicKey)>,
     /// Items per client site (`community::site`: an IPv6 /56): 60 an
     /// hour.
-    by_network: Limiter<String>,
-    /// New items from strangers per recipient name and client site.
-    from_strangers: Limiter<(String, String)>,
+    by_site: Limiter<String>,
+    /// Items per recipient name and client site, answers aside.
+    of_strangers: Limiter<(String, String)>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            by_sender: Limiter::new(30.0 / 3600.0, 30.0),
-            by_network: Limiter::new(60.0 / 3600.0, 60.0),
-            from_strangers: Limiter::new(
-                STRANGER_ITEMS_PER_SITE_PER_HOUR / 3600.0,
-                STRANGER_ITEMS_PER_SITE_PER_HOUR,
-            ),
+            by_site: Limiter::new(60.0 / 3600.0, 60.0),
+            of_strangers: Limiter::new(PER_SITE_PER_HOUR / 3600.0, PER_SITE_PER_HOUR),
         }
     }
 }
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Posted {
-    /// An encoded `Signed` whose body is an `InboxItem`.
-    pub item: String,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct Waiting {
-    /// The server's number for the item, to delete it by.
-    pub id: i64,
-    pub item: String,
-    /// Unix seconds.
-    pub received_at: i64,
+    /// 16 random bytes, the same at each try.
+    pub id: String,
+    pub sealed: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Inbox {
-    pub items: Vec<Waiting>,
+    pub items: Vec<Posted>,
 }
 
+/// Whether an inbox takes what isn't an answer.
 #[derive(Deserialize, Serialize, Debug)]
-pub struct Contact {
-    /// True for a friend, kept until removed; false for someone asked,
-    /// kept 44 days from the first ask.
-    pub friend: bool,
-}
-
-#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FriendRequests {
-    Everyone,
-    Nobody,
-}
-
-#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
-pub struct Settings {
-    pub friend_requests: FriendRequests,
+pub struct Opening {
+    pub open: bool,
 }
 
 fn refused(code: ErrorCode, message: &str) -> Failure {
     let status = match code {
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
-        ErrorCode::NotPermitted => StatusCode::FORBIDDEN,
-        _ => StatusCode::BAD_REQUEST,
+        _ => StatusCode::FORBIDDEN,
     };
     Failure::new(status, code, message)
 }
 
-/// The item a post holds, if its sender signed it about `now`.
-pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Failure> {
-    let signed = Signed::decode(decode_b64(&body.item)?.as_slice())
-        .map_err(|_| Failure::bad_request("That isn't an inbox item."))?;
-    let item = open_item(&signed).map_err(|e| match e {
-        moose_identity::inbox::InboxError::TooLarge => {
-            refused(ErrorCode::TooLarge, "That item is too large.")
-        }
-        moose_identity::inbox::InboxError::Signature(_) => refused(
-            ErrorCode::BadSignature,
-            "That item isn't signed by a device of the account it names.",
-        ),
-        moose_identity::inbox::InboxError::Malformed => {
-            Failure::bad_request("That isn't an inbox item.")
-        }
-    })?;
-    if now.abs_diff(item.sent_at) > CLOCK_SKEW_SECONDS {
-        return Err(refused(
-            ErrorCode::Clock,
-            "Your device's clock is off. Set it to the right time, then try again.",
-        ));
+/// The id and the item a post holds.
+fn read_posted(body: &Posted) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+    let (id, sealed) = (decode_b64(&body.id)?, decode_b64(&body.sealed)?);
+    match (id.len(), sealed.len()) {
+        (ID_BYTES, SEALED_BYTES) => Ok((id, sealed)),
+        _ => Err(Failure::bad_request("That isn't an inbox item.")),
     }
-    Ok((signed, item))
 }
 
-/// `POST /v1/inbox/{id}`: stores a signed item for the account with this id
-/// (unpadded base64url), once per (sender, item id).
+/// The signed-in account.
+async fn who(app: &App, headers: &HeaderMap) -> Result<PublicKey, Failure> {
+    let name = signed_in(&app.pool, headers).await?;
+    let id: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.pool)
+        .await?;
+    PublicKey::from_bytes(&id).map_err(|e| ServerError::Corrupt(e.to_string()).into())
+}
+
+/// `POST /v1/inbox/{account}`: puts an item of the signed-in account into the
+/// inbox of the account with this id.
 pub async fn post(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    Path(to): Path<String>,
     Json(body): Json<Posted>,
 ) -> Result<StatusCode, Failure> {
-    let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.inbox
-        .by_network
+    let ip: IpAddr = client_ip(app.config.behind_proxy, peer, &headers);
+    (app.inbox.by_site)
         .take(&community::site(ip), Instant::now())
         .map_err(Failure::limited)?;
-    let (signed, item) = read_posted(&body, now_seconds())?;
+    let from = who(&app, &headers).await?;
+    let (id, sealed) = read_posted(&body)?;
     let not_here = || refused(ErrorCode::NotFound, "They have no account here.");
-    let to = key(&id).map_err(|_| not_here())?;
-    let sender = item.sender;
-    app.inbox
-        .by_sender
-        .take(&(sender, to), Instant::now())
-        .map_err(Failure::limited)?;
-    crate::account::not_shut_out(&app, &sender).await?;
-    if !steps::holds_account(&app.pool, &sender).await? {
-        return Err(refused(
-            ErrorCode::NotPermitted,
-            "You need an account on this server to write to someone here.",
-        ));
-    }
-    if !steps::lists_device(&app.pool, &sender, &item.device).await? {
-        return Err(refused(
-            ErrorCode::NotPermitted,
-            "The device that sent this is no longer one of its account's.",
-        ));
-    }
-
-    let mut tx = app.pool.begin().await?;
-    // One post per recipient at a time, so the counts below hold.
-    let name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM home_accounts WHERE identity_key = $1 FOR UPDATE")
-            .bind(to.as_bytes().as_slice())
-            .fetch_optional(&mut *tx)
-            .await?;
-    let name = name.ok_or_else(not_here)?;
-    if sender == item.recipient {
+    let to = key(&to).map_err(|_| not_here())?;
+    if from == to {
         return Err(Failure::bad_request("You can't send this to yourself."));
     }
-    if to != item.recipient {
-        return Err(refused(
-            ErrorCode::NotPermitted,
-            "That item is for someone else.",
-        ));
-    }
-    // Whether an earlier try of it was stored, and still waits.
-    let waits: Option<bool> = sqlx::query_scalar(
-        // A deleted item keeps only its id: a retry of it is known by the id.
-        "SELECT NOT deleted FROM inbox_items
-         WHERE recipient = $1 AND item_id = $3 AND (sender = $2 OR deleted)
-         ORDER BY deleted LIMIT 1",
+    not_shut_out(&app, &from).await?;
+    let marks = &app.config.marks_key;
+    let (mark, answered) = (marks.inbox(&from, &to), marks.inbox(&to, &from));
+
+    let mut tx = app.pool.begin().await?;
+    // One for a recipient at a time, so that the count holds.
+    let found: Option<(String, bool)> = sqlx::query_as(
+        "SELECT name, inbox_open FROM home_accounts WHERE identity_key = $1 FOR UPDATE",
     )
-    .bind(&name)
-    .bind(sender.as_bytes().as_slice())
-    .bind(item.id.as_slice())
+    .bind(to.as_bytes().as_slice())
     .fetch_optional(&mut *tx)
     .await?;
-    if waits == Some(false) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    // Whether they are friends already, for someone this one may hear from.
-    let friend: Option<bool> = sqlx::query_scalar(
-        "SELECT until IS NULL FROM inbox_contacts
-         WHERE name = $1 AND identity = $2 AND (until IS NULL OR until > now())",
+    let (name, open) = found.ok_or_else(not_here)?;
+    // The id of what this sender sent them before; whether what they sent this
+    // sender waits still, if they did; and how many wait in all.
+    type Before = (Option<Vec<u8>>, Option<bool>, i64);
+    let (before, theirs, all): Before = sqlx::query_as(
+        "SELECT (SELECT id FROM inbox_items WHERE mark = $1),
+                (SELECT sealed IS NOT NULL FROM inbox_items WHERE mark = $2),
+                (SELECT count(*) FROM inbox_items WHERE recipient = $3 AND sealed IS NOT NULL)",
     )
+    .bind(mark)
+    .bind(answered)
     .bind(&name)
-    .bind(sender.as_bytes().as_slice())
-    .fetch_optional(&mut *tx)
-    .await?;
-    let contact = friend.is_some();
-    // A friend who accepts again tells the person nothing.
-    let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept);
-    let tell = {
-        let (app, name, recipient) = (app.clone(), name.clone(), item.recipient);
-        async move {
-            app.events.send(changed(recipient));
-            if !quiet {
-                app.push
-                    .wake_account(&app, &name, crate::push::Kind::Message)
-                    .await;
-            }
-        }
-    };
-    if waits.is_some() {
-        // Whoever sends it again never heard that it was stored, so nor may
-        // the recipient's open apps have: this server may have stopped in
-        // between. Their phone isn't woken, or anyone could ring it so.
-        drop(tx);
-        app.events.send(changed(item.recipient));
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    match item.kind {
-        Kind::FriendRequest if !contact => {
-            let nobody: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM account_settings WHERE name = $1 AND friend_requests = 'nobody')",
-            )
-            .bind(&name)
-            .fetch_one(&mut *tx)
-            .await?;
-            if nobody {
-                return Err(refused(
-                    ErrorCode::NotPermitted,
-                    "They aren't accepting friend requests.",
-                ));
-            }
-        }
-        Kind::FriendAccept | Kind::ConversationInvite { .. } if !contact => {
-            return Err(refused(
-                ErrorCode::NotPermitted,
-                "They haven't asked to hear from you. Send a friend request instead.",
-            ));
-        }
-        _ => {}
-    }
-    let (from_sender, from_strangers, all): (i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE i.sender = $2),
-                count(*) FILTER (WHERE NOT EXISTS (
-                    SELECT 1 FROM inbox_contacts c WHERE c.name = $1 AND c.identity = i.sender
-                    AND (c.until IS NULL OR c.until > now()))),
-                count(*)
-         FROM inbox_items i WHERE i.recipient = $1 AND NOT i.deleted
-           AND i.received_at >= now() - make_interval(days => $3)",
-    )
-    .bind(&name)
-    .bind(sender.as_bytes().as_slice())
-    .bind(KEEP_DAYS)
     .fetch_one(&mut *tx)
     .await?;
-    if from_sender >= WAITING_PER_SENDER {
+    if before.as_ref() == Some(&id) {
+        drop(tx);
+        // Whoever sends it again may never have heard that it was stored, so nor
+        // may the recipient's open apps have. Their phone isn't woken, or anyone
+        // could keep it ringing.
+        app.events.send(changed(to));
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // One that is dealt with is answered, and a second time by nothing.
+    if before.is_some() && theirs != Some(false) {
         return Err(refused(
-            ErrorCode::RateLimited,
-            "They have several of your messages waiting already. Try again once they've seen them.",
+            ErrorCode::NotPermitted,
+            "You asked them in the last 30 days. Wait for their answer, or have them ask you.",
         ));
     }
-    let full = || {
-        refused(
+    let answers = theirs.is_some();
+    if !answers && !open {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "They take no friend requests.",
+        ));
+    }
+    if all >= WAITING {
+        return Err(refused(
             ErrorCode::RateLimited,
             "Their inbox is full. Try again later.",
-        )
-    };
-    if all >= WAITING_PER_RECIPIENT || (!contact && from_strangers >= WAITING_FROM_STRANGERS) {
-        return Err(full());
+        ));
     }
-    let stranger = if contact {
-        None
-    } else {
-        let key = (name.clone(), community::site(ip));
-        Some(
-            app.inbox
-                .from_strangers
-                .charge(&key, Instant::now())
-                .map_err(Failure::limited)?,
-        )
+    let stranger = match answers {
+        true => None,
+        false => {
+            let asking = Allowance::everywhere(What::InboxItems, f64::from(A_DAY));
+            if let Err(Wait(wait)) = asking.take(&mut tx, &from, 1.0).await? {
+                return Err(Failure::limited(wait));
+            }
+            let site = (name.clone(), community::site(ip));
+            let charged = app.inbox.of_strangers.charge(&site, Instant::now());
+            Some(charged.map_err(Failure::limited)?)
+        }
     };
     sqlx::query(
-        "INSERT INTO inbox_items (recipient, sender, item_id, item) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO inbox_items (mark, recipient, id, sealed) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (mark) DO UPDATE SET id = EXCLUDED.id, sealed = EXCLUDED.sealed,
+             received_on = EXCLUDED.received_on",
     )
+    .bind(mark)
     .bind(&name)
-    .bind(sender.as_bytes().as_slice())
-    .bind(item.id.as_slice())
-    .bind(signed.encode_to_vec())
+    .bind(&id)
+    .bind(&sealed)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM inbox_items WHERE mark = $1 AND sealed IS NULL")
+        .bind(answered)
+        .execute(&mut *tx)
+        .await?;
+    let tell = {
+        let app = app.clone();
+        async move {
+            app.events.send(changed(to));
+            app.push
+                .wake_account(&app, &name, crate::push::Kind::Message)
+                .await;
+        }
+    };
     told::commit_and_tell(&app.pool, tx, tell).await?;
     if let Some(charge) = stranger {
         charge.keep();
@@ -337,186 +232,92 @@ fn changed(of: PublicKey) -> Arc<Outgoing> {
     Outgoing::to_identity(of, pb::event::Event::InboxChanged(pb::InboxChanged {}))
 }
 
-/// `GET /v1/inbox`: the signed-in account's waiting items, oldest first.
+/// `GET /v1/inbox`: the signed-in account's waiting items, in no order.
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Inbox>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, item, extract(epoch FROM received_at)::bigint FROM inbox_items
-         WHERE recipient = $1 AND NOT deleted ORDER BY id LIMIT $2",
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, sealed FROM inbox_items
+         WHERE recipient = $1 AND sealed IS NOT NULL ORDER BY id",
     )
     .bind(&name)
-    .bind(WAITING_PER_RECIPIENT)
     .fetch_all(&app.pool)
     .await?;
+    let items = rows.into_iter().map(|(id, sealed)| Posted {
+        id: B64.encode(id),
+        sealed: B64.encode(sealed),
+    });
     Ok(Json(Inbox {
-        items: rows
-            .into_iter()
-            .map(|(id, item, received_at)| Waiting {
-                id,
-                item: B64.encode(item),
-                received_at,
-            })
-            .collect(),
+        items: items.collect(),
     }))
 }
 
-/// `DELETE /v1/inbox/{id}`: the item is handled. Its record stays 30 days
-/// from arrival, without the item, so a retry isn't stored again.
+/// `DELETE /v1/inbox/{id}`: the signed-in account has dealt with the item. Its
+/// content goes at once. The account's other devices are told, so that none
+/// shows or answers it again.
 pub async fn delete(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
 ) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    // The account's identity, if an item was taken away: its other
-    // devices are told, so none shows or answers it again.
-    let mut tx = app.pool.begin().await?;
-    let of: Option<Vec<u8>> = sqlx::query_scalar(
-        // The sender is forgotten: random bytes keep the row's unique key
-        // apart from any other.
-        "UPDATE inbox_items i SET deleted = true, item = NULL, sender = $3
-         FROM home_accounts a
-         WHERE i.id = $1 AND i.recipient = $2 AND NOT i.deleted AND a.name = i.recipient
-         RETURNING a.identity_key",
+    let own = who(&app, &headers).await?;
+    let waiting = "UPDATE inbox_items i SET sealed = NULL FROM home_accounts a
+         WHERE a.identity_key = $1 AND i.recipient = a.name AND i.id = $2
+           AND i.sealed IS NOT NULL";
+    let id = decode_b64(&id)?;
+    empty(&app, own, sqlx::query(waiting).bind(own.to_vec()).bind(id)).await
+}
+
+/// `DELETE /v1/inbox/to/{account}`: what the signed-in account sent to the one
+/// with this id is withdrawn, if it waits still.
+pub async fn withdraw(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(to): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let (own, to) = (who(&app, &headers).await?, key(&to)?);
+    let sent = "UPDATE inbox_items SET sealed = NULL WHERE mark = $1 AND sealed IS NOT NULL";
+    empty(
+        &app,
+        to,
+        sqlx::query(sent).bind(app.config.marks_key.inbox(&own, &to)),
     )
-    .bind(id)
-    .bind(&name)
-    .bind(moose_crypto::keys::random_bytes::<32>().as_slice())
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some(of) = of {
+    .await
+}
+
+/// Empties the item that `query` finds, and tells its recipient.
+async fn empty(
+    app: &Arc<App>,
+    recipient: PublicKey,
+    query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> Result<StatusCode, Failure> {
+    let mut tx = app.pool.begin().await?;
+    if query.execute(&mut *tx).await?.rows_affected() > 0 {
         let owner = app.clone();
-        told::commit_and_tell(&app.pool, tx, async move {
-            if let Ok(of) = PublicKey::from_bytes(&of) {
-                owner.events.send(changed(of));
-            }
-        })
-        .await?;
+        let tell = async move { owner.events.send(changed(recipient)) };
+        told::commit_and_tell(&app.pool, tx, tell).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn contact_key(identity: &str) -> Result<Vec<u8>, Failure> {
-    let key = decode_b64(identity)?;
-    PublicKey::from_bytes(&key).map_err(|_| Failure::bad_request("That isn't an account."))?;
-    Ok(key)
-}
-
-/// `PUT /v1/inbox/contacts/{identity}`: lets `identity` send this account
-/// accepts and invites: for good as a friend, else for 44 days from the
-/// first ask. A friend stays a friend when asked again.
-pub async fn put_contact(
+/// `PUT /v1/inbox/open`: opens the signed-in account's inbox or closes it. What
+/// waits there stays.
+pub async fn put_open(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Path(identity): Path<String>,
-    Json(body): Json<Contact>,
+    Json(body): Json<Opening>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let key = contact_key(&identity)?;
-    let mut tx = app.pool.begin().await?;
-    crate::account::lock_account(&mut tx, &name, &headers).await?;
-    // Live contacts, and whether this one is among them: changing a
-    // contact already kept adds none.
-    let (kept, present): (i64, bool) = sqlx::query_as(
-        "SELECT count(*), coalesce(bool_or(identity = $2), false) FROM inbox_contacts
-         WHERE name = $1 AND (until IS NULL OR until > now())",
-    )
-    .bind(&name)
-    .bind(&key)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !present && kept >= MAX_CONTACTS {
-        return Err(refused(
-            ErrorCode::RateLimited,
-            "You've reached the most friends and requests an account keeps. Remove some, then try again.",
-        ));
-    }
-    let query = if body.friend {
-        "INSERT INTO inbox_contacts (name, identity, until) VALUES ($1, $2, NULL)
-         ON CONFLICT (name, identity) DO UPDATE SET until = NULL"
-    } else {
-        // A lapsed ask starts again; a live one or a friend is kept.
-        "INSERT INTO inbox_contacts (name, identity, until)
-         VALUES ($1, $2, now() + make_interval(days => $3))
-         ON CONFLICT (name, identity) DO UPDATE SET until = EXCLUDED.until
-         WHERE inbox_contacts.until IS NOT NULL AND inbox_contacts.until <= now()"
-    };
-    sqlx::query(query)
-        .bind(&name)
-        .bind(&key)
-        .bind(ASKED_DAYS)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    sessions::open_inbox(&app.pool, &name, body.open).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /v1/inbox/contacts/{identity}`: unfriended, or the ask withdrawn.
-pub async fn delete_contact(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Path(identity): Path<String>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let key = contact_key(&identity)?;
-    sqlx::query("DELETE FROM inbox_contacts WHERE name = $1 AND identity = $2")
-        .bind(&name)
-        .bind(&key)
-        .execute(&app.pool)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `GET /v1/account/settings`.
-pub async fn settings(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-) -> Result<Json<Settings>, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT friend_requests FROM account_settings WHERE name = $1")
-            .bind(&name)
-            .fetch_optional(&app.pool)
-            .await?;
-    Ok(Json(Settings {
-        friend_requests: if row.as_deref() == Some("nobody") {
-            FriendRequests::Nobody
-        } else {
-            FriendRequests::Everyone
-        },
-    }))
-}
-
-/// `PUT /v1/account/settings`.
-pub async fn put_settings(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<Settings>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let friend_requests = match body.friend_requests {
-        FriendRequests::Everyone => "everyone",
-        FriendRequests::Nobody => "nobody",
-    };
-    sqlx::query(
-        "INSERT INTO account_settings (name, friend_requests) VALUES ($1, $2)
-         ON CONFLICT (name) DO UPDATE SET friend_requests = EXCLUDED.friend_requests",
-    )
-    .bind(&name)
-    .bind(friend_requests)
-    .execute(&app.pool)
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Deletes items 30 days after arrival and asks that lapsed.
+/// Deletes the items that stayed as long as one does.
 pub async fn expire(pool: &sqlx::PgPool) -> Result<(), ServerError> {
-    sqlx::query("DELETE FROM inbox_items WHERE received_at < now() - make_interval(days => $1)")
-        .bind(KEEP_DAYS)
-        .execute(pool)
-        .await?;
-    sqlx::query("DELETE FROM inbox_contacts WHERE until <= now()")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM inbox_items WHERE received_on < (now() AT TIME ZONE 'UTC')::date - $1",
+    )
+    .bind(KEEP_DAYS)
+    .execute(pool)
+    .await?;
     Ok(())
 }

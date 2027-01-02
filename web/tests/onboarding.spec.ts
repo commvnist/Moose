@@ -2714,19 +2714,33 @@ test.describe.serial("friends", () => {
     const asks = bea.getByRole("region", { name: "Friend requests" });
     await expect(asks).toContainText("Erin");
     await screen(bea, "10-friend-request");
-    // The server turns away Bea's answer once; the conversation invite
-    // queued after it waits for it rather than arriving first.
+    // The server turns away Bea's answer once, and a later try brings it.
     let answers = 0;
     await bea.context().route(
       (url) => /^\/v1\/inbox\/[\w-]{43}$/.test(url.pathname),
       (route) => (answers++ === 0 ? route.fulfill({ status: 503 }) : route.continue()),
     );
+    // The server keeps the answer until Erin's app has stored what it says.
+    const answered = erin.context().waitForEvent("response", {
+      predicate: async (r) => r.url().endsWith("/v1/inbox") && r.ok() && ((await r.json()) as { items: unknown[] }).items.length > 0,
+      timeout: 60_000,
+    });
+    const taken: string[] = [];
+    erin.context().on("request", (r) => {
+      if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
+    });
+    await holdShut(erin, "moose", "kv");
     await asks.getByRole("button", { name: "Accept" }).click();
+    await answered;
+    await erin.waitForTimeout(1500);
+    expect(taken).toEqual([]);
+    await letGo(erin);
+    await expect.poll(() => taken.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
     await expect(sent).toHaveCount(0, { timeout: 30_000 });
     const erinFriends = erin.getByRole("region", { name: "Your friends" });
     await expect(erinFriends.getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
-    expect(answers).toBeGreaterThan(2);
+    expect(answers).toBeGreaterThan(1);
     await erinFriends.getByRole("button", { name: "Message" }).click();
 
     const erinBox = erin.getByRole("textbox", { name: "Message Bea" });
@@ -2789,34 +2803,12 @@ test.describe.serial("friends", () => {
     const directs = () => execFileSync("psql", [databaseUrl(a.db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
     expect(directs()).toBe("1");
 
-    // The server is out of reach for the first try of a group's invite, which
-    // is delivered on a later one.
-    let refused = 0;
-    await erin.context().route(
-      (url) => /^\/v1\/inbox\/[\w-]{43}$/.test(url.pathname),
-      (route) => (refused++ === 0 ? route.abort("connectionrefused") : route.continue()),
-    );
     await erin.getByRole("button", { name: "Start a group" }).click();
     const group = erin.getByRole("dialog", { name: "Start a group" });
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
     await screen(erin, "11a-start-group");
-    // The home keeps the invite until Bea's app has stored what it says.
-    const invited = bea.context().waitForEvent("response", {
-      predicate: async (r) => r.url().endsWith("/v1/inbox") && r.ok() && ((await r.json()) as { items: unknown[] }).items.length > 0,
-      timeout: 60_000,
-    });
-    const taken: string[] = [];
-    bea.context().on("request", (r) => {
-      if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
-    });
-    await holdShut(bea, "moose", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
-    await invited;
-    await bea.waitForTimeout(1500);
-    expect(taken).toEqual([]);
-    await letGo(bea);
-    await expect.poll(() => taken.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Say hello!")).toBeVisible({
@@ -2828,7 +2820,6 @@ test.describe.serial("friends", () => {
     await expect(bea.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Saturday?")).toBeVisible({
       timeout: 30_000,
     });
-    expect(refused).toBeGreaterThan(1);
 
     // Both find their conversations again after a reload.
     await bea.reload();
@@ -2851,7 +2842,7 @@ test.describe.serial("friends", () => {
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     const inboxOfBea = () =>
       Number(
-        execFileSync("psql", [databaseUrl(a.db), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND NOT deleted"])
+        execFileSync("psql", [databaseUrl(a.db), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND sealed IS NOT NULL"])
           .toString()
           .trim(),
       );
@@ -2881,8 +2872,6 @@ test.describe.serial("friends", () => {
     await second.getByLabel("Group name").fill("Second group");
     await second.getByLabel("Bea").check();
     await second.getByRole("button", { name: "Start group" }).click();
-    // The invite carries no name (the server would read it): Bea learns it
-    // from the first message she can open, sent once she has joined.
     const secondBox = erin.getByRole("textbox", { name: "Message Second group" });
     await expect
       .poll(
@@ -11234,7 +11223,7 @@ test("a change made as the connection drops is made once, or said not to be wher
   }
 });
 
-test("a stricter choice holds on every device: strangers can't ask to be friends, and notifications tell nothing", async ({ browser }) => {
+test("a stricter choice holds on every device: nobody can ask to be friends, and notifications tell nothing", async ({ browser }) => {
   test.setTimeout(240_000);
   // An address of the server names no port.
   const s = { domain: "strict.localhost", port: PORT + 171 };
@@ -11252,12 +11241,12 @@ test("a stricter choice holds on every device: strangers can't ask to be friends
     await laptop.getByRole("button", { name: "Close" }).click();
     const phone = await signIn();
     const privacy = await settingsOf(laptop, "Privacy and security");
-    for (const name of ["No friend requests from strangers", "Hide text and sender in notifications"]) {
+    for (const name of ["No friend requests", "Hide text and sender in notifications"]) {
       await privacy.getByRole("checkbox", { name }).click();
       await expect(privacy.getByRole("checkbox", { name })).toBeChecked();
     }
     const there = await settingsOf(phone, "Privacy and security");
-    await expect(there.getByRole("checkbox", { name: "No friend requests from strangers" })).toBeChecked({ timeout: 30_000 });
+    await expect(there.getByRole("checkbox", { name: "No friend requests" })).toBeChecked({ timeout: 30_000 });
     await expect(there.getByRole("checkbox", { name: "Hide text and sender in notifications" })).toBeChecked();
     await closeSettings(phone);
 
@@ -11271,19 +11260,12 @@ test("a stricter choice holds on every device: strangers can't ask to be friends
     await other.page.getByRole("button", { name: "Create account" }).click();
     await other.page.getByLabel("Add a friend by their friend link").fill(link, { timeout: 30_000 });
     await other.page.getByRole("button", { name: "Send request" }).click();
-    await expect.poll(() => sql("SELECT count(*) FROM inbox_items"), { timeout: 30_000 }).not.toBe("0");
-    await goesTo(phone, /^Home/);
-    await chatsOn(phone).getByRole("button", { name: /^Friends/ }).click();
-    const requests = phone.getByRole("region", { name: "Friend requests" });
-    await phone.waitForTimeout(5_000);
-    await expect(requests).toHaveCount(0);
-
-    // In one community they aren't strangers any more.
+    await expect(other.page.getByText("They take no friend requests.")).toBeVisible({ timeout: 30_000 });
+    expect(await sql("SELECT count(*) FROM inbox_items")).toBe("0");
     await other.page.goto(invite);
     await other.page.getByRole("button", { name: /^Join/ }).first().click({ timeout: 30_000 });
     await goesTo(other.page, /^Quilting/);
     await expect(other.page.getByRole("textbox", { name: "Message #general" })).toBeVisible({ timeout: 30_000 });
-    await expect(requests).toContainText("Sam", { timeout: 30_000 });
 
     await phone.evaluate(() => {
       const shown: { title: string; body?: string }[] = [];

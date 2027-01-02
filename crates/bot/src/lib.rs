@@ -1167,7 +1167,7 @@ impl Session<'_> {
             Event::Message(m)
                 if matches!(
                     m.kind,
-                    rich::Kind::Deletion { .. } | rich::Kind::Vote { .. }
+                    rich::Kind::Deletion { .. } | rich::Kind::Vote { .. } | rich::Kind::Invite(_)
                 ) => {}
             Event::Message(m) if m.sender != self.me => {
                 let (channel, id) = (m.channel, m.id);

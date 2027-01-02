@@ -85,13 +85,6 @@ pub fn quiet_ends(body: &[u8]) -> Option<i64> {
     serde_json::from_slice::<sessions::Quiet>(body).ok()?.ends()
 }
 
-/// Who sent the item an inbox's post holds.
-pub fn inbox_post(body: &[u8], now: u64) -> Option<PublicKey> {
-    let posted = serde_json::from_slice(body).ok()?;
-    let (_, item) = inbox::read_posted(&posted, now).ok()?;
-    Some(item.sender)
-}
-
 /// The length of the message a device being linked left.
 pub fn link_message(body: &[u8]) -> Option<usize> {
     let message = serde_json::from_slice(body).ok()?;
@@ -143,6 +136,6 @@ bodies! {
     notices: NoticesSeen;
     sessions: DeviceSignIn, Quiet;
     vault: VaultChange;
-    inbox: Contact, Settings;
+    inbox: Posted, Opening;
     device_lock: LockPut, LockOpen;
 }

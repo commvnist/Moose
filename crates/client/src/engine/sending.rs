@@ -204,7 +204,10 @@ impl Engine {
                 after: timer::counted(lasting.after),
                 ..lasting
             },
-            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(channel),
+            // An invite is no different from a text to the server.
+            (Some(pb::content::Kind::Text(_) | pb::content::Kind::SpaceInvite(_)), None) => {
+                self.text_lasting(channel)
+            }
             _ => Lasting::default(),
         };
         let thread = queued.thread;
@@ -284,6 +287,12 @@ impl Engine {
         )
     }
 
+    /// Whether this is a conversation of two.
+    pub(crate) fn of_two(&self) -> bool {
+        let log = self.replay.community.as_ref();
+        log.is_some_and(|c| c.kind == pb::SpaceKind::Direct)
+    }
+
     /// Why `content` can't be sent in `channel` as it is made.
     fn content_problem(
         &self,
@@ -291,6 +300,9 @@ impl Engine {
         content: &pb::Content,
         threaded: bool,
     ) -> Option<String> {
+        if matches!(content.kind, Some(pb::content::Kind::SpaceInvite(_))) && !self.of_two() {
+            return Some("An invite goes into the conversation with who it is for.".into());
+        }
         if self.is_library(channel) {
             if !library_takes(content, threaded) {
                 return Some("A library takes items, their versions and added files.".into());

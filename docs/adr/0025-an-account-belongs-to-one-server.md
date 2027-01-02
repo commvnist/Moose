@@ -30,7 +30,7 @@ Every way in had to answer for strangers too: who may sign in, who may leave som
 Option 3.
 
 - **The server signs in nobody without an account on it,** other than a bot that one of its logs names. A suspended or deleted account is nobody. Every endpoint that takes a person's word asks this.
-- **A friend request, an answer and an invite need an account here on both sides.**
+- **A friend request and its answer need an account here on both sides.**
 - **An account doesn't move.** Its chain is taken by the server it was made on.
 - **The app knows one server:** the one its page is from. An invite of another server opens that server beside it, with an account of its own. The desktop and Android apps list such servers.
 - **Nobody joins under a member key.** What read them is gone too ([record 0028](0028-a-member-is-who-the-log-names.md)).

@@ -6,6 +6,7 @@ syntax = "proto3";
 // key opens the one before it (gateway KeyLink), so new readers reach the past.
 package moose.v1;
 
+import "moose/v1/inbox.proto";
 import "moose/v1/signed.proto";
 
 // What the server sees: the channel (`group_id`, its id, 8 bytes
@@ -106,6 +107,9 @@ message Content {
     PostState post_state = 23;
     PollVote poll_vote = 24;
     NamesKeyWanted names_key_wanted = 25;
+    // In the conversation of two: asks the other into a group. To the server it
+    // is a text like any.
+    SpaceInvite space_invite = 28;
   }
 }
 

@@ -565,6 +565,9 @@ impl Engine {
         if matches!(message.kind, rich::Kind::PostState { .. }) && !self.is_forum(m.channel) {
             return None;
         }
+        if matches!(message.kind, rich::Kind::Invite(_)) && !self.of_two() {
+            return None;
+        }
         message.by_moderator = self.is_moderator(m.channel, &o.identity);
         Some(message)
     }

@@ -315,7 +315,7 @@ test("each stricter choice stands with its cost, and is made alone or with all o
   await expect(boxes).toHaveCount(STRICT_CHOICES.length);
   for (const label of await dialog.locator("label.toggle").all()) await expect(label.locator("small")).not.toBeEmpty();
   await look(page, "162-stricter");
-  await dialog.getByRole("checkbox", { name: "No friend requests from strangers" }).click();
+  await dialog.getByRole("checkbox", { name: "No friend requests" }).click();
   await expect.poll(() => askedFor(page, "strict")).toEqual([{ op: "strict", choices: ["noStrangers"], on: true }]);
   await dialog.getByRole("button", { name: "Turn all on" }).click();
   await expect.poll(async () => (await askedFor(page, "strict")).at(-1)).toEqual({ op: "strict", choices: [...STRICT_CHOICES], on: true });
@@ -325,7 +325,7 @@ test("what another stricter choice sets or keeps back is said where it shows", a
   const strict = strictOf([{ choice: "noStrangers", addedAt: 1 }, { choice: "hidePush", addedAt: 1 }]);
   const notify = { ...off, on: true };
   const text = page.getByRole("checkbox", { name: /^Show message text/ });
-  const untold = page.getByText("you aren't told when someone adds you by it");
+  const untold = page.getByText("nobody can add you by it");
   await open(page, { notify }, link);
   await expect((await privacy(page)).getByRole("region", { name: "Your friend link" })).toBeVisible();
   await expect(untold).toHaveCount(0);
@@ -334,8 +334,8 @@ test("what another stricter choice sets or keeps back is said where it shows", a
   await expect(text).toBeEnabled();
   await page.unrouteAll();
   await open(page, { notify, strict }, link);
-  await expect((await privacy(page)).getByRole("region", { name: "Your friend link" })).toContainText("you aren't told when someone adds you by it");
-  await look(page, "169-friend-link-no-strangers", true);
+  await expect((await privacy(page)).getByRole("region", { name: "Your friend link" })).toContainText("nobody can add you by it");
+  await look(page, "169-friend-link-no-requests", true);
   await page.getByRole("button", { name: "Notifications", exact: true }).click();
   await expect(text).toBeDisabled();
   await expect(text).not.toBeChecked();

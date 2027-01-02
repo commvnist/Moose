@@ -445,7 +445,7 @@ pub enum Event {
     },
     /// Signed in; `member` is false until a join or founding lands.
     SignedIn { member: bool },
-    /// This identity's home inbox changed (an item arrived or another
+    /// This account's inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
     /// What members say of themselves changed, or its time ended

@@ -1047,14 +1047,14 @@ test("a timer that waits is dropped once that isn't chosen any more, and a note 
   const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 2 }] });
   const place = `${HOME}/20`;
   await app.worker.evaluate(
-    ([ann, home]) => {
+    ([ann]) => {
       const g = globalThis as any;
       const { joinConversation, saved } = g.inside;
       const from = saved().friends.find((f: any) => f.identity === ann);
-      joinConversation(from, { host: home, space: "20", root: "AA", inviteCode: "AA", kind: "direct", name: "" }, 2000);
+      joinConversation(from, { space: "20", root: "AA", inviteCode: "AA", namesKey: null, title: "" }, "direct", 2000);
       g.fetch = () => Promise.reject(new TypeError("offline"));
     },
-    [key(1), HOME] as const,
+    [key(1)] as const,
   );
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);
@@ -1995,7 +1995,7 @@ test("a wait of many days, as a wrong clock gives, has the app look again now an
   // Something to deliver that a clock gone wrong put off as long.
   await one.worker.evaluate((month) => {
     const saved = (globalThis as any).inside.saved();
-    saved.outbox = [{ id: "i", name: "Ann", recipient: "r", kind: {}, firstAt: Date.now(), nextAt: Date.now() + 1000 * month, tries: 1 }];
+    saved.outbox = [{ id: "i", name: "Ann", recipient: "r", firstAt: Date.now(), nextAt: Date.now() + 1000 * month, tries: 1 }];
   }, month);
   const seen = await timers();
   expect(seen.over).toBe(0);
@@ -7118,7 +7118,7 @@ const delivers = ({ worker }: Tab) =>
 
 /// A word for a person that waits to be sent.
 const waits = (n: number, name: string) => ({
-  ...{ id: key(100 + n), name, recipient: key(n), kind: { type: "friendAccept" }, firstAt: Date.now(), nextAt: 0, tries: 1 },
+  ...{ id: key(100 + n), name, recipient: key(n), firstAt: Date.now(), nextAt: 0, tries: 1 },
 });
 
 test("what waits for others goes to friends and those asked, and to nobody blocked or removed", async ({ context }) => {
@@ -7146,7 +7146,7 @@ test("a friend's invites never mark a group, or a conversation with somebody els
         const { joinConversation, saved } = (globalThis as any).inside;
         const invite = (space: string, sentAt: number) => {
           const from = saved().friends.find((f: any) => f.identity === ann);
-          joinConversation(from, { space, root: "AA", inviteCode: "AA", kind: "direct" }, null, sentAt);
+          joinConversation(from, { space, root: "AA", inviteCode: "AA", namesKey: null, title: "" }, "direct", sentAt);
         };
         invite("20", 2000);
         for (const at of [1000, 3000]) for (const space of ["7", "8", "20"]) invite(space, at);
@@ -7175,7 +7175,7 @@ test("a friend's invite takes no other log to the place of one known here, nor a
       const { joinConversation, saved } = (globalThis as any).inside;
       const invite = (space: string, kind: string, root: string) => {
         const from = saved().friends.find((f: any) => f.identity === ann);
-        joinConversation(from, { space, root, inviteCode: "AA", kind }, null, 2000);
+        joinConversation(from, { space, root, inviteCode: "AA", namesKey: null, title: "" }, kind, 2000);
         return saved().spaces[`${home}/${space}`].intent;
       };
       const other = [invite("7", "group", "AA"), invite("8", "group", "AA"), invite("8", "direct", "AA"), invite("8", "direct", "root 8")];
@@ -7280,7 +7280,7 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
     async (people) => {
       const g = globalThis as any;
       const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-      const items = people.map(([hex, id, name], at) => ({ id: at + 1, item: sealed({ sender: id, senderHex: hex, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, told: { name, namesKey: null, title: "" } }) }));
+      const items = people.map(([hex, id, name], at) => ({ id: `${at}`, sealed: sealed({ sender: id, senderHex: hex, sentAt: at, name, invite: null }) }));
       // Whose device sent it is what their steps say.
       g.accounts = Object.fromEntries(people.map(([hex, id], at) => [btoa(String.fromCharCode(at + 1)).replace(/=+$/, ""), { id, hex }]));
       const { fetch } = g;
@@ -7300,6 +7300,84 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
     ] as const,
   );
   expect(names).toEqual(["ecila", "No name"]);
+});
+
+test("of the inbox, what somebody blocked sent goes without a word, an answer is taken, and one nobody here asked for waits", async ({ context }) => {
+  const app = await amongFriends(context, {
+    friends: [friendOf(1, "Ann", { addedAt: 5_000 }), friendOf(5, "Eve")],
+    blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }],
+    asked: { [key(3)]: { name: "Cal", at: Date.now() } },
+  });
+  const invite = (space: string) => ({ space, root: "AA", inviteCode: "AA", namesKey: null, title: "" });
+  const sent = (n: number, id: string, more: Record<string, unknown> = {}) => [id, { sender: key(n), senderHex: hex(n), sentAt: 2, name: "one", invite: null, ...more }] as const;
+  const after = await app.worker.evaluate(
+    async (items) => {
+      const g = globalThis as any;
+      const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      const { fetch } = g;
+      const gone: string[] = [];
+      g.fetch = (url: string, init: RequestInit = {}) => {
+        const [, id] = /\/v1\/inbox(?:\/(\w+))?$/.exec(String(url)) ?? [null, null];
+        if (id === null) return fetch(url, init);
+        if (init.method === "DELETE") gone.push(id);
+        return Promise.resolve(init.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ items: items.map(([id, of]) => ({ id, sealed: sealed(of) })) }));
+      };
+      await g.inside.syncInbox();
+      const { friends, asked } = g.inside.saved();
+      return { gone, shown: g.inside.requests().length, friends: friends.map((f: any) => [f.name, f.dm ?? null]), asked: Object.keys(asked).length };
+    },
+    [
+      sent(2, "blocked"),
+      sent(2, "invites", { invite: invite("20") }),
+      sent(3, "answer", { name: "Cal", invite: invite("21") }),
+      sent(4, "nobody", { invite: invite("22") }),
+      // From before she was a friend: it was accepted then.
+      sent(1, "accepted"),
+    ],
+  );
+  expect(after).toEqual({ gone: ["blocked", "invites", "answer", "accepted"], shown: 0, friends: expect.arrayContaining([["Cal", `${HOME}/21`], ["Ann", null]]), asked: 0 });
+});
+
+test("a friend asks into a group by a message in the conversation with them, which is shown nowhere", async ({ context }) => {
+  const listed = (space: string, kind: string, name: string) => ({ conversation: `${HOME}/${space}`, host: HOME, space, kind, name, addedAt: 1 });
+  const conversations = [listed("7", "direct", ""), listed("8", "group", "Hike")];
+  await device(context, false, { blocked: [], places: [], friends: [friendOf(1, "Ann", { dm: ROOM })], conversations });
+  const app = await tab(context);
+  await app.worker.evaluate(
+    ([ann, room, group]) => {
+      const g = globalThis as any;
+      const { saved, sessionOf } = g.inside;
+      saved().spaces[group].untold = [{ identity: ann, name: "Ann", code: "code" }];
+      g.marks = true;
+      g.asks = [];
+      sessionOf(room).session.send_content = (_: number, json: string) => void g.asks.push(JSON.parse(json));
+    },
+    [key(1), ROOM, OTHER] as const,
+  );
+  const signedIn = { type: "signedIn", member: true };
+  const member = (id: string) => ({ id, name: id, named: true, roles: [] });
+  const of = (root: string, members: object[], more = {}) => ({ root, members, bans: [], invited: [], channels: [{ id: 1, name: "chat", topic: "", kind: "text", canView: true, voice: [] }], permissions: "0", ...more });
+  await says(app, HOME, { space: "8", community: of("root 8", [member("me")], { name: "Hike", namesKey: "its key" }), events: [signedIn] } as never);
+  const asks = () => app.worker.evaluate(() => (globalThis as any).asks);
+  expect(await asks()).toEqual([]);
+  await says(app, HOME, { space: "7", community: of("root 7", [member("me"), member(hex(1))]), events: [signedIn] } as never);
+  await expect.poll(asks).toEqual([{ kind: "invite", invite: { space: "8", root: "root 8", inviteCode: "code", namesKey: "its key", title: "Hike" } }]);
+  await says(app, HOME, { space: "8", events: [{ type: "changed" }] } as never);
+  expect(await asks()).toHaveLength(1);
+
+  // And hers to another, and to the one that was joined since.
+  const now = Math.floor(Date.now() / 1000);
+  const hers = (id: number, space: string, serverTime: number) => ({
+    ...{ type: "message", id, channel: 1, sender: hex(1), sentAt: serverTime, serverTime, text: "", attachments: [], emoji: [], history: false },
+    invite: { space, root: "AA", inviteCode: "AA", namesKey: null, title: "Chess" },
+  });
+  await says(app, HOME, { space: "7", events: [hers(5, "30", now), hers(6, "8", 0)] } as never);
+  const after = () =>
+    app.worker.evaluate((room) => {
+      const { saved, sessionOf } = (globalThis as any).inside;
+      return { groups: saved().conversations.filter((e: any) => e.kind === "group").map((e: any) => e.name), shown: sessionOf(room).screen.messages[1]?.length ?? 0, intent: saved().spaces["here.example/8"].intent };
+    }, ROOM);
+  await expect.poll(after).toEqual({ groups: ["Hike", "Chess"], shown: 0, intent: null });
 });
 
 test("an invite link without its community's root is never shown", async ({ context }) => {
@@ -7447,7 +7525,7 @@ for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]])
       ([ann, home]) => {
         const { joinConversation, saved } = (globalThis as any).inside;
         const from = saved().friends.find((f: any) => f.identity === ann);
-        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind, name: "" }, 2000);
+        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { space, root: "AA", inviteCode: "AA", namesKey: null, title: "" }, kind, 2000);
         return ["20", "21"].map((space) => saved().spaces[`${home}/${space}`].timer);
       },
       [key(1), HOME] as const,
@@ -8079,8 +8157,8 @@ test("what a person confirms is what they were shown, or nothing is done", async
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
 
   // A friend request whose place another took.
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1 }])`);
-  await expect(ask(app, { op: "answerRequest", id: 5, identity: hex(1), accept: true })).rejects.toThrow("another request by now");
+  await look(`(i) => void i.waits([{ id: "five", identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1 }])`);
+  await expect(ask(app, { op: "answerRequest", id: "five", identity: hex(1), accept: true })).rejects.toThrow("another request by now");
   expect(await look("(i) => i.requests().length")).toBe(1);
 
   // An account that another link sent.
@@ -8127,7 +8205,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
       g.fetch = async (path: string, how: RequestInit = {}) => {
         const asked = `${how.method ?? "GET"} ${path}`;
         g.asked.push(asked);
-        if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked)) return new Response(null, { status: 204 });
+        if (/^DELETE \/v1\/inbox\/\w+$/.test(asked)) return new Response(null, { status: 204 });
         throw new TypeError("offline");
       };
       g.inside.saved().token = "a session";
@@ -8140,13 +8218,13 @@ test("what a person confirms as they were shown it is done", async ({ context })
 
   // Two friend requests: one refused, one taken.
   const eve = `identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1`;
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
-  await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
-  expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual([6]);
-  await ask(app, { op: "answerRequest", id: 6, identity: hex(4), accept: true });
+  await look(`(i) => void i.waits([{ id: "five", identity: "${key(3)}", hex: "${hex(3)}", name: "Dan", sentAt: 1 }, { id: "six", ${eve} }])`);
+  await ask(app, { op: "answerRequest", id: "five", identity: hex(3), accept: false });
+  expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual(["six"]);
+  await ask(app, { op: "answerRequest", id: "six", identity: hex(4), accept: true });
   expect(await look("(i) => i.requests().length")).toBe(0);
   expect(await look("(i) => i.saved().friends.map((f) => [f.identity, f.removedAt ?? null])")).toEqual([[key(4), null]]);
-  expect(await asked()).toEqual(expect.arrayContaining(["DELETE /v1/inbox/5", `PUT /v1/inbox/contacts/${key(4)}`, "DELETE /v1/inbox/6"]));
+  expect(await asked()).toEqual(expect.arrayContaining(["DELETE /v1/inbox/five", "DELETE /v1/inbox/six"]));
 
   // The recovery key as it is, with the space a paste leaves around it.
   await look('(i) => void i.made("K1")');

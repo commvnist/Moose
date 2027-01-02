@@ -22,7 +22,8 @@ It does know a lot about who does what, and when:
 - when each message was sent, in which channel and thread, and roughly how long
   it is, and the same of files;
 - who sent some messages (see [Messages](#messages));
-- who is friends with whom, for the accounts here;
+- who starts a conversation with whom, and who is in it, so mostly also who is
+  friends with whom, though nobody tells it that;
 - who is in which call;
 - in readable text: the name of the server's own community, the names of its
   bots, and a bot's commands.
@@ -82,12 +83,12 @@ such as your network address, who sends each message signed in, and what is read
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The account is renewed, as with each new password or recovery key and each removal of a device, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
+| `home_accounts` | `inbox_open` | Whether the person takes friend requests. | It is changed, or with the account. |
 | `vault_pieces` | `name`, `piece`, `sealed`, `version` | What an account's devices keep here for each other, such as its keys and saved lists: sealed pieces of one size under random names, and with which change of the whole each came. How many there are can be seen, and which were changed together, but not what is in one. | It is replaced or removed, or with the account. |
 | `vault_versions` | `name`, `version` | How often that changed. | With the account. |
 | `account_wraps` | `name`, `way`, `sealed` | The key to those pieces, sealed once for the password with the account code and once for the recovery key, and for 7 days for a new recovery key that waits. | It is replaced, or with the account. |
 | `device_wraps` | `name`, `device_key`, `sealed` | The key to those pieces, sealed to each device the account had when it was last renewed. | The account is renewed again, the device leaves it, or with the account. |
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
-| `account_settings` | `name`, `friend_requests` | Whether the person takes friend requests. | It is changed, or with the account. |
 | `account_admissions` | `code_hash`, `name` | By which invite the account was made, as a hash of its code. With the log, this tells who made that invite. | With the account. |
 | `account_sessions` | `id`, `name`, `token_hash`, `created_at`, `expires_at`, `signed_in_at`, `used_at` | Each place where the account is signed in: a hash of the secret it shows, when that was last renewed, when it ends, when the person signed in, and the day it was last used. | The device signs out or is removed, a suspension, or with the account. Else 180 days after it was last used. |
 | `account_sessions` | `device_key`, `door_known` | Which device it is, and a hash of the private link it last came in by. | As above. |
@@ -111,10 +112,14 @@ such as your network address, who sends each message signed in, and what is read
 
 ## Friends and invitations
 
+The list of somebody's friends is in their sealed vault alone, and so is whom
+they blocked. The server sees who sends an item at the moment they do, as they
+are signed in, and doesn't note it. An invitation to a group goes as a message
+in the conversation with each friend, and looks to the server like any other.
+
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `inbox_contacts` | `name`, `identity`, `until` | Who the account's friends are and whom it asked to be one, by public key. | Friends: they are removed, or with the account. People asked: 44 days. |
-| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, of which kind it is, and to which conversation an invitation is, with its code. What the sender is called, the conversation's name and the key to its names are sealed for the recipient, and all items of a kind are of one size. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
+| `inbox_items` | `mark`, `recipient`, `id`, `sealed`, `received_on` | That somebody asked the account to be friends, or answered it so, and on which day. All is sealed for the recipient, at one size: who sent it, what they are called, whether it is a request or an answer, and the conversation that an answer leads to. `mark` stands for the sender and the recipient together, under [the key to the marks](#the-key-to-the-marks). `id` is random. | 30 days, or with the account. Once the person has dealt with an item or its sender took it back, `sealed` is empty. |
 
 ## Members and the log
 
@@ -414,7 +419,7 @@ nobody more.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads, a library's files or people joining by their invites, and when it will be whole again. Not what they did, though of a library's files it means that they asked to upload some, in whichever library. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
+| `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads, a library's files, friend requests or people joining by their invites, and when it will be whole again. Not what they did, though of a library's files it means that they asked to upload some, in whichever library. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining and friend requests a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, was given this hour, for which channels and of which kind, and for how much text they sent signed in. Every app asks for the same amounts at the same kind of moments, so those tell where somebody may write, not that they did. Who got more than that for a channel wrote much there. Of reports one is fetched each time; one more means that somebody reported more than once, that tokens ended, or that an app was started anew. Tokens for a library's files aren't listed. | The hour is over. |
 | `places_given` | `member`, `week`, `asked` | That somebody who may publish in a library, named by the same hash, was given their places for a week, and a hash of what they asked with. Every such app asks each week, whether it publishes or not. | The week after is over. |
@@ -468,8 +473,8 @@ gone when it restarts:
 Where the server has to find again what somebody wrote or sent, a mark can stand
 in the database in place of their account: a hash under a key, and another one
 for each use and each channel. The key, `MOOSE_MARKS_KEY`, is in the server's
-settings on its disk and not in the database, which holds only a hash of it. No
-table has such marks yet: those named above are made with other keys.
+settings on its disk and not in the database, which holds only a hash of it. The
+marks named above, in tables other than `inbox_items`, are made with other keys.
 
 The database alone doesn't say whose a mark is. Often it can be worked out all the
 same, from times, from who may write where and who was there, and in a

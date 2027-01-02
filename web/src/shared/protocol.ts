@@ -439,7 +439,7 @@ export type Request =
   | { op: "friendLink" }
   /// Accepts or declines a friend request waiting in the inbox.
   /// Refused where the request isn't by `identity` (hex).
-  | { op: "answerRequest"; id: number; identity: string; accept: boolean }
+  | { op: "answerRequest"; id: string; identity: string; accept: boolean }
   | { op: "removeFriend"; identity: string }
   /// Withdraws a friend request not yet answered.
   | { op: "cancelRequest"; identity: string }
@@ -1534,7 +1534,7 @@ export interface Friend {
 
 export interface FriendRequest {
   /// The inbox item's id.
-  id: number;
+  id: string;
   identity: string;
   /// `identity` in hex, as members are named.
   hex: string;

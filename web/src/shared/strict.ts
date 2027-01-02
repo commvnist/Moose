@@ -20,7 +20,7 @@ export const STRICT_CHOICES = [
   "remoteWipe",
   /// Notifications say only that something came.
   "hidePush",
-  /// Friend requests are taken only from people met in a community or group.
+  /// Nobody can send a friend request. The server holds to it.
   "noStrangers",
   /// Songs lose their title and cover too.
   "stripMusic",

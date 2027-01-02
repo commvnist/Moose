@@ -6923,10 +6923,18 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
 
 /// As [`group_conversation`], with `bob` as Bob.
 async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
+    conversation_with(bob, pb::SpaceKind::Group).await
+}
+
+/// As [`group_conversation_with`], of any kind.
+async fn conversation_with(
+    bob: &Person,
+    kind: pb::SpaceKind,
+) -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
     let (server, owner, mut owner_peer, general) = set_up().await;
     make_home_account(&server, &owner, "owner").await;
     let now = owner_peer.clock();
-    owner_peer.engine.create_space(pb::SpaceKind::Group, now);
+    owner_peer.engine.create_space(kind, now);
     let Event::SpaceCreated { space } = owner_peer
         .until(|e| matches!(e, Event::SpaceCreated { .. }))
         .await
@@ -6934,7 +6942,7 @@ async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64
         unreachable!()
     };
     let start = Intent::Start {
-        kind: pb::SpaceKind::Group,
+        kind,
         name: "chat".into(),
         timer: 0,
         invitees: vec![(bob.id(), b"for-bob".to_vec())],
@@ -6954,6 +6962,52 @@ async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64
     let ready = Event::ChannelReady { channel: chat };
     alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
     (server, owner, owner_peer, general, bob_peer, space, chat)
+}
+
+/// An invite to a group goes to a friend as a text in the conversation with
+/// them: the server stores it as one, and it goes nowhere else.
+#[tokio::test]
+async fn invite_to_a_friend_is_a_text() {
+    use moose_core::inbox::Invite;
+    use moose_proto::v1::content::Kind;
+    let (server, _owner, mut owner_peer, general, mut bob_peer, space, chat) =
+        conversation_with(&Person::new(), pb::SpaceKind::Direct).await;
+    let invite = Invite {
+        space: 7,
+        root: [1; 32],
+        code: vec![2; 16],
+        names_key: Some([3; 32]),
+        title: "Hike".into(),
+    };
+    let content = || pb::Content {
+        kind: Some(Kind::SpaceInvite(invite.to_proto())),
+    };
+    let now = owner_peer.clock();
+    owner_peer.in_space(space).send_text(chat, "hello", now);
+    owner_peer
+        .in_space(space)
+        .send_content(chat, content(), None, now);
+    let asked = |e: &Event| matches!(e, Event::Message(m) if matches!(&m.kind, rich::Kind::Invite(i) if **i == invite));
+    alongside(&mut owner_peer, bob_peer.until_in(space, asked)).await;
+    // All but what differs between any two texts.
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT (to_jsonb(m) - ARRAY['id', 'envelope', 'send_id', 'delete_tag', 'received_at'])::text
+         FROM messages m WHERE space = $1 AND NOT control",
+    )
+    .bind(space as i64)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .send_content(general, content(), None, now);
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { .. }))
+        .await;
 }
 
 /// One founded with a timer has it before there is a channel to write in.
