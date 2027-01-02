@@ -8,6 +8,7 @@ mod common;
 use common::sets::*;
 use common::tokens::*;
 use common::*;
+use moose_core::permissions::Permissions;
 use sha2::{Digest, Sha256};
 
 /// A file of a set: what is sent, which the server can't tell from a sealed
@@ -232,7 +233,7 @@ async fn at_once(
     (a, first): (&mut Client, pb::CreateUpload),
     (b, second): (&mut Client, pb::CreateUpload),
 ) -> [Result<pb::UploadReady, pb::Error>; 2] {
-    let mut held = server.pool.upload().await.unwrap();
+    let mut held = server.pool.begin().await.unwrap();
     sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
         .execute(&mut *held)
         .await
@@ -472,7 +473,7 @@ async fn publisher_is_not_stored() {
     let keys = [
         them.id().to_vec(),
         them.device.public().to_vec(),
-        moose_server::counted_as(&them.id()),
+        moose_server::counted_as(them.id().as_bytes()),
     ];
     let named = async |when: &str| {
         for table in [

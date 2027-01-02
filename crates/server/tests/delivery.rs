@@ -2048,12 +2048,10 @@ async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let read_hash = vec![0; 32];
     let at = |size| pb::CreateUpload {
-        payment: None,
         channel,
         size,
         read_hash: read_hash.clone(),
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     client
         .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
@@ -2326,12 +2324,10 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
     .await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let big = |n: u8| pb::CreateUpload {
-        payment: None,
         channel,
         size: 350_000_000,
         read_hash: vec![n; 32],
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let first = client.create_upload(big(1)).await.unwrap();
     let second = client.create_upload(big(2)).await.unwrap();

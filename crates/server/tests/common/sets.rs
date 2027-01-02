@@ -79,11 +79,7 @@ pub async fn places(client: &mut Client) -> Result<(u64, [Vec<Token>; 2]), pb::E
             .collect(),
     });
     let ask = pb::GetSendTokens {
-        batches: vec![pb::TokenBatch {
-            class: Class::Publish.to_u32(),
-            channel: 0,
-            blinded: Blinded::new(1).blinded,
-        }],
+        batches: Vec::new(),
         places: asked.collect(),
     };
     let Reply::SendTokens(answer) = client.ask(Request::GetSendTokens(ask)).await? else {

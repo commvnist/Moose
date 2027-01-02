@@ -2,9 +2,7 @@
 // and with no page or server.
 
 import { expect, test } from "@playwright/test";
-import { join } from "../src/worker/hub";
-import { Publishing, type PublishingHost } from "../src/worker/publishing";
-import { setConn } from "../src/worker/state";
+import type { PublishingHost } from "../src/worker/publishing";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -12,9 +10,16 @@ watchConsole();
 const PLACE = "a.example";
 
 test("a set given up counts as gone only once the server says so", async () => {
+  // The worker's modules name their own server as they load.
+  Object.assign(globalThis, { location: { protocol: "https:", host: PLACE } });
+  const [{ join }, { Publishing }, { setConn }] = await Promise.all([
+    import("../src/worker/hub"),
+    import("../src/worker/publishing"),
+    import("../src/worker/state"),
+  ]);
   const asked: unknown[][] = [];
   const session = { drop_set: (...of: unknown[]) => asked.push(of) };
-  const conn = { host: PLACE, session, signedIn: true, screen: {} };
+  const conn = { host: PLACE, session, signedIn: true, screen: {}, spaces: new Map() };
   join({ after: () => asked.push(["sent"]) } as unknown as Parameters<typeof join>[0]);
   setConn(conn as unknown as Parameters<typeof setConn>[0]);
   const publishing = new Publishing({} as PublishingHost);
