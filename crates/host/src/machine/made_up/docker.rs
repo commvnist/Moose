@@ -57,8 +57,8 @@ pub struct Dockers {
     pub away: bool,
     pub version: String,
     pub containers: Vec<Container>,
-    /// Those for one task that are left running, by name.
-    pub errands: BTreeSet<String>,
+    /// Those for one task that are left running, by name: what they were told.
+    pub errands: BTreeMap<String, String>,
     /// By id.
     pub images: BTreeMap<String, Stored>,
     /// What `pull` can get, by name: the image's id.
@@ -66,8 +66,16 @@ pub struct Dockers {
     pub volumes: BTreeSet<String>,
     /// Where they say they are; [`FOLDER`] but for a test with real files.
     pub folder: PathBuf,
-    /// By name: what is in each.
+    /// By name: what is in each, of those in the volume that is in use.
     pub databases: BTreeMap<String, Vec<u8>>,
+    /// The volume they are in.
+    pub in_use: String,
+    /// What is in the volumes that PostgreSQL ran on before.
+    pub aside: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    /// Volumes that PostgreSQL doesn't start on, and those on which it starts
+    /// and can't read all.
+    pub damaged: BTreeSet<String>,
+    pub unreadable: BTreeSet<String>,
     pub healthy: Healthy,
     pub starts: Starts,
     pub answers: Vec<Answers>,
@@ -77,6 +85,8 @@ pub struct Dockers {
 
 /// Where the made-up Docker keeps its things.
 pub const FOLDER: &str = "/var/lib/docker";
+/// The volume with the databases, where the settings name no other.
+pub const DATABASES: &str = "moose_postgres";
 
 impl Dockers {
     pub(super) fn new() -> Dockers {
@@ -84,12 +94,16 @@ impl Dockers {
             away: false,
             version: "28.1.1".into(),
             containers: Vec::new(),
-            errands: BTreeSet::new(),
+            errands: BTreeMap::new(),
             images: BTreeMap::new(),
             registry: BTreeMap::new(),
             volumes: BTreeSet::new(),
             folder: FOLDER.into(),
             databases: BTreeMap::new(),
+            in_use: DATABASES.into(),
+            aside: BTreeMap::new(),
+            damaged: BTreeSet::new(),
+            unreadable: BTreeSet::new(),
             healthy: Arc::new(|_| true),
             starts: Arc::new(|_, _| {}),
             answers: Vec::new(),
@@ -140,8 +154,25 @@ impl Dockers {
             .map(|(id, _)| id.clone())
     }
     fn run(&mut self, at: usize, now: Moment) {
+        let is_database = self.containers[at].part.service == "postgres";
+        if is_database {
+            let settings = &self.containers[at].settings;
+            let volume = settings.get("MOOSE_DATABASE_VOLUME");
+            let volume = volume.map_or(DATABASES, String::as_str).to_string();
+            if volume != self.in_use {
+                let now = self.aside.remove(&volume).unwrap_or_default();
+                let before = std::mem::replace(&mut self.databases, now);
+                let before_name = std::mem::replace(&mut self.in_use, volume);
+                self.aside.insert(before_name, before);
+            }
+            // As PostgreSQL's image does in an empty folder.
+            if self.databases.is_empty() {
+                self.databases.insert("moose".into(), Vec::new());
+            }
+        }
         (self.starts)(&self.containers[at], &mut self.databases);
-        let well = (self.healthy)(&self.containers[at]);
+        let well = (self.healthy)(&self.containers[at])
+            && !(is_database && self.damaged.contains(&self.in_use));
         let part = &mut self.containers[at].part;
         (part.running, part.started) = (true, Some(now));
         (part.health, part.failing) = if well {
@@ -231,7 +262,31 @@ fn services(world: &World, project: &Project) -> Done<Vec<Service>> {
             settings: settings.clone(),
         }
     });
-    Ok(services.collect())
+    let mut services: Vec<Service> = services.collect();
+    // The others wait for it.
+    services.sort_by_key(|service| service.name != "postgres");
+    Ok(services)
+}
+
+/// Makes the volumes that the project's files name, where there are none yet.
+fn make_volumes(world: &mut World, project: &Project) {
+    let env = world.disk.text(&project.env).unwrap_or_default();
+    let settings: BTreeMap<String, String> = settings_in(&env)
+        .into_iter()
+        .map(|(name, value)| (name, value.to_string()))
+        .collect();
+    for path in &project.files {
+        let text = world.disk.text(path).unwrap_or_default();
+        let named = text.split_once("\nvolumes:\n").map_or("", |(_, rest)| rest);
+        for line in named.lines().take_while(|line| line.starts_with(' ')) {
+            if let Some(name) = line.trim().strip_prefix("name: ") {
+                let name = filled(name, &settings).expect("a volume's name");
+                if world.docker.volumes.insert(name.clone()) {
+                    world.disk.set_folder(&volume_folder(&name));
+                }
+            }
+        }
+    }
 }
 
 /// `${NAME}`, `${NAME:-else}` and `${NAME:?why}`.
@@ -287,6 +342,7 @@ impl Docker for MadeUp {
         self.long(format!("docker up {}", how.services.join(" ")), |w| {
             w.docker_answers()?;
             let wanted = services(w, project)?;
+            make_volumes(w, project);
             if let Some(name) = how
                 .services
                 .iter()
@@ -371,7 +427,7 @@ impl Docker for MadeUp {
             Ok(())
         })
     }
-    fn down(&self, _project: &Project) -> Done {
+    fn down(&self) -> Done {
         self.long("docker down", |w| {
             w.docker_answers()?;
             w.docker.containers.clear();
@@ -470,6 +526,7 @@ impl Docker for MadeUp {
             if !all.iter().any(|s| s.name == service) {
                 return Err(Fault::failed(format!("No such service: {service}")));
             }
+            make_volumes(w, project);
             w.docker.answer(args, b"", most)
         })
     }
@@ -492,7 +549,9 @@ impl Docker for MadeUp {
         self.long(format!("docker run -d {name}"), |w| {
             w.docker_answers()?;
             secret_free(w, &errand.args.join(" "), "an argument");
-            w.docker.errands.insert(name.to_string());
+            w.docker
+                .errands
+                .insert(name.to_string(), errand.args.join(" "));
             Ok(())
         })
     }
@@ -602,18 +661,28 @@ impl Docker for MadeUp {
             Ok(w.docker.volumes.contains(name).then_some(folder))
         })
     }
-    fn make_volume(&self, name: &str) -> Done {
-        self.long(format!("docker volume create {name}"), |w| {
+    fn volumes(&self) -> Done<Vec<String>> {
+        self.long("docker volume ls", |w| {
             w.docker_answers()?;
-            w.docker.volumes.insert(name.to_string());
-            w.disk.set_folder(&volume_folder(name));
-            Ok(())
+            Ok(w.docker.volumes.iter().cloned().collect())
         })
     }
     fn remove_volume(&self, name: &str) -> Done {
         self.long(format!("docker volume rm {name}"), |w| {
             w.docker_answers()?;
+            if w.docker
+                .containers
+                .iter()
+                .any(|c| c.part.service == "postgres")
+                && w.docker.in_use == name
+            {
+                return Err(Fault::failed(format!("The volume {name} is in use")));
+            }
             w.docker.volumes.remove(name);
+            w.docker.aside.remove(name);
+            if w.docker.in_use == name {
+                w.docker.databases.clear();
+            }
             w.disk.remove(&volume_folder(name), true)
         })
     }
@@ -689,6 +758,9 @@ impl Databases for MadeUp {
     }
     fn dump(&self, name: &str, without: &[&str], out: Sink) -> Done {
         let dump = self.database(&format!("dump {name} without {}", without.join(" ")), |w| {
+            if w.docker.unreadable.contains(&w.docker.in_use) {
+                return Err(Fault::failed("invalid page in block 7"));
+            }
             w.docker
                 .databases
                 .get(name)

@@ -11,6 +11,7 @@ pub enum Command {
         domain: String,
         key_file: Option<Source>,
         without_dns_check: bool,
+        settings: Vec<(String, String)>,
     },
     Update {
         newest: bool,
@@ -29,9 +30,11 @@ pub enum Command {
     Backup,
     BackupKey(Key),
     BackupCopy(Copy),
+    /// Where no server is installed yet, with these settings.
     Restore {
         from: Which,
         key_file: Option<Source>,
+        settings: Vec<(String, String)>,
     },
     Export {
         to: Source,
@@ -40,6 +43,7 @@ pub enum Command {
     Import {
         from: Source,
         key_file: Option<Source>,
+        settings: Vec<(String, String)>,
     },
     /// None: lists the settings. One without a value is asked for.
     Set(Option<(String, Option<String>)>),
@@ -130,6 +134,8 @@ pub enum Work {
 pub const HELP: &str = "\
 sudo moose <command>
 
+  install <domain> [NAME=value]
+                              install a server here, or show the link to set it up again
   doctor                      see how the server is doing, and what to mend
   update                      back up, then update; goes back by itself if it fails
   update --newest             the same, after a rollback
@@ -144,7 +150,8 @@ sudo moose <command>
   backup-copy <user>@<machine>:<folder> [--port <n>]
                               copy each backup to another machine too
   backup-copy now|off         copy them now, or no longer
-  restore [<backup>|<folder>] put a backup's messages and accounts back
+  restore [<backup>|<folder>] put a backup's messages and accounts back; where no server
+                              is installed, install one with them
   export <file>|-             close this server and write all of it into one file
   import <file>|-             go on here with a server that was exported
   set [NAME=value]            list or change settings
@@ -174,9 +181,10 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         "install" => Command::Install {
             key_file: words.value("--key-file")?.map(source),
             without_dns_check: words.flag("--skip-dns-check"),
-            domain: words
-                .next()
-                .ok_or("install needs the server's domain: sudo moose install chat.example.org")?,
+            settings: words.settings()?,
+            domain: words.next().map(domain).ok_or(
+                "install needs the server's domain: sudo moose install chat.example.org",
+            )??,
         },
         "update" => Command::Update {
             newest: words.flag("--newest"),
@@ -204,6 +212,7 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         "backup-copy" => Command::BackupCopy(copy(&mut words)?),
         "restore" => Command::Restore {
             key_file: words.value("--key-file")?.map(source),
+            settings: words.settings()?,
             from: which(words.next()),
         },
         "export" => Command::Export {
@@ -215,6 +224,7 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         },
         "import" => Command::Import {
             key_file: words.value("--key-file")?.map(source),
+            settings: words.settings()?,
             from: words
                 .next()
                 .map(source)
@@ -262,6 +272,30 @@ fn source(word: String) -> Source {
         Source::Dash
     } else {
         Source::File(word.into())
+    }
+}
+
+/// A name that a certificate can be for, in small letters.
+fn domain(word: String) -> Result<String, String> {
+    let word = word.to_ascii_lowercase();
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let last = word.rsplit('.').next().unwrap_or_default();
+    let fine = word.len() <= 253
+        && word.contains('.')
+        && word.split('.').all(is_label)
+        && !last.bytes().all(|b| b.is_ascii_digit());
+    if fine {
+        Ok(word)
+    } else {
+        Err("The server's domain is a name like chat.example.org, without https:// and without a port".into())
     }
 }
 
@@ -402,6 +436,33 @@ impl<'a> Words<'a> {
             .position(|word| word == "-" || !word.starts_with('-'))?;
         Some(self.left.remove(at))
     }
+    /// All the words that set something: NAME=value.
+    fn settings(&mut self) -> Result<Vec<(String, String)>, String> {
+        let is_one = |word: &String| {
+            word.split_once('=').is_some_and(|(name, _)| {
+                name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+        };
+        let (given, left): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.left).into_iter().partition(is_one);
+        self.left = left;
+        let mut all = Vec::new();
+        for word in given {
+            let (name, value) = setting(word)?;
+            let value = value.unwrap_or_default();
+            if name == crate::settings::NOTICE_URL {
+                return Err(format!(
+                    "{name} is asked for once the server runs: sudo moose set {name}"
+                ));
+            }
+            let name = crate::settings::changeable(&name, &value)?;
+            all.push((name.to_string(), value));
+        }
+        Ok(all)
+    }
     fn one_of<T: Clone>(&mut self, known: &[(&str, T)]) -> Result<T, String> {
         let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
         let wrong = || format!("{} takes one of these: {}", self.command, names.join(", "));
@@ -489,6 +550,7 @@ mod tests {
                 Restore {
                     from: Which::Latest,
                     key_file: None,
+                    settings: vec![],
                 },
             ),
             (
@@ -496,6 +558,7 @@ mod tests {
                 Restore {
                     from: Which::Folder("./old".into()),
                     key_file: Some(Source::Dash),
+                    settings: vec![],
                 },
             ),
             (
@@ -510,6 +573,7 @@ mod tests {
                 Import {
                     from: Source::File("/tmp/x".into()),
                     key_file: None,
+                    settings: vec![],
                 },
             ),
             ("set", Set(None)),
@@ -567,6 +631,10 @@ mod tests {
             "accounts delete",
             "accounts ban ann",
             "install",
+            "install https://chat.example.org",
+            "install 203.0.113.7",
+            "install chat.example.org MOOSE_DOMAIN=other.example.org",
+            "install chat.example.org MOOSE_BOTS=maybe",
             "backup-key nwe",
         ] {
             assert!(read(line).is_err(), "{line}");
@@ -596,6 +664,7 @@ mod tests {
             }
         }
         for name in [
+            "install",
             "export",
             "import",
             "set",

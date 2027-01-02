@@ -13,7 +13,7 @@ use crate::{
 use std::{
     io::{Write, pipe},
     os::fd::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -192,6 +192,9 @@ impl Programs for RealPrograms {
             .text(&self.stop, 1_000)?;
         let version = said.trim().strip_prefix("moose-host ").map(str::to_string);
         version.ok_or_else(|| Fault::failed(format!("{} isn't moose-host", program.display())))
+    }
+    fn own(&self) -> Done<PathBuf> {
+        Ok(std::env::current_exe()?)
     }
     fn become_program(&self, program: &Path, args: &[String], lock: Box<dyn Held>) -> Fault {
         if let Err(fault) = keep_open(lock.as_ref()) {

@@ -34,9 +34,16 @@ pub const CALLS_ON_443: &str = "MOOSE_CALLS_ON_443";
 pub const IMAGE: &str = "MOOSE_IMAGE";
 pub const UPDATE_TIME: &str = "MOOSE_UPDATE_TIME";
 pub const NOTICE_URL: &str = "MOOSE_NOTICE_URL";
-const PASSWORD: &str = "POSTGRES_PASSWORD";
-const CALLS_SECRET: &str = "LIVEKIT_API_SECRET";
-const COMPOSE_FILE: &str = "COMPOSE_FILE";
+pub const PUBLIC_IP: &str = "MOOSE_PUBLIC_IP";
+pub const MEMORY: &str = "MOOSE_MEMORY_MB";
+pub const MEDIA_MAX: &str = "MOOSE_MEDIA_MAX_GB";
+/// The volume that PostgreSQL keeps its databases in, where that isn't the first.
+pub const DATABASE_VOLUME: &str = "MOOSE_DATABASE_VOLUME";
+/// The one it has without.
+pub const FIRST_VOLUME: &str = "moose_postgres";
+pub const PASSWORD: &str = "POSTGRES_PASSWORD";
+pub const CALLS_SECRET: &str = "LIVEKIT_API_SECRET";
+pub const COMPOSE_FILE: &str = "COMPOSE_FILE";
 /// The sums of files a container reads as it starts. compose.yaml has each in a
 /// label of its container, so that it is made anew when the file is another.
 const CADDYFILE_SUM: &str = "MOOSE_CADDYFILE_SUM";
@@ -70,18 +77,18 @@ const KNOWN: [Known; 19] = [
     ("MOOSE_OPEN_SIGNUP", Form::Switch, "false", "Whether anyone may make an account here without an invite"),
     ("MOOSE_BOTS", Form::Switch, "false", "Whether admins may add bots"),
     ("MOOSE_MAX_FILE_MB", Form::Number(1, ANY), "100", "The largest file a member may attach, in MB"),
-    ("MOOSE_MEDIA_MAX_GB", Form::Number(1, ANY), "20", "All members' files together, in GB"),
+    (MEDIA_MAX, Form::Number(1, ANY), "20", "All members' files together, in GB"),
     ("MOOSE_MAX_LIBRARY_FILE_MB", Form::Number(1, ANY), "2000", "The largest file in a library, in MB"),
     ("MOOSE_MAX_RELEASE_FILES", Form::Number(1, 1_000), "100", "How many files one release in a library may have, up to 1000"),
     ("MOOSE_NETWORK_BANS", Form::Switch, "false", "Whether a ban also holds the network last connected from; keeps members' addresses for 30 days"),
-    ("MOOSE_MEMORY_MB", Form::Number(256, ANY), "1024", "The most memory each part of the server may take, in MB"),
+    (MEMORY, Form::Number(256, ANY), "1024", "The most memory each part of the server may take, in MB"),
     ("MOOSE_BACKUP_EVERY", Form::Hours, "1", "Every how many hours it is backed up, 1 to 24, or off"),
     ("MOOSE_BACKUP_WEEKS", Form::Number(1, 104), "4", "How many weeks back one backup of each week is kept, 1 to 104"),
     ("MOOSE_COPY_EVERY", Form::Number(1, 168), "1", "Every how many hours backups are copied to the other machine, where there is one"),
     (UPDATE_TIME, Form::Time, "03:30", "When new versions are installed at night, by this machine's clock"),
     ("MOOSE_UPDATE_DAYS", Form::Number(1, 30), "3", "How many days a new version waits before it is installed at night, 1 to 30"),
     (NOTICE_URL, Form::Address, "", "An https address of yours that is told when something is wrong with the server"),
-    ("MOOSE_PUBLIC_IP", Form::Ip, "", "The address apps send calls to: this machine's public one"),
+    (PUBLIC_IP, Form::Ip, "", "The address apps send calls to: this machine's public one"),
     (CALLS_ON_443, Form::YesNo, "no", "Whether calls also work on networks that allow only web pages (yes or no)"),
     ("MOOSE_GROUP_MODE", Form::Words(&["shared", "per-channel"]), "shared", "How channels are encrypted: shared, or per-channel if sharing must be off"),
     (release::SETTING, Form::Source, "", "Where new versions come from, if not from Moose's own page"),
@@ -89,10 +96,10 @@ const KNOWN: [Known; 19] = [
 ];
 
 /// Those that the program sets, or that are there from the install on.
-const OTHERS: [&str; 4] = [DOMAIN, PRIVATE, DOOR, DOOR_BEFORE];
+const OTHERS: [&str; 5] = [DOMAIN, PRIVATE, DOOR, DOOR_BEFORE, DATABASE_VOLUME];
 
 /// Without these nothing starts.
-const NEEDED: [&str; 5] = [DOMAIN, PASSWORD, CALLS_SECRET, DOOR, "MOOSE_PUBLIC_IP"];
+const NEEDED: [&str; 5] = [DOMAIN, PASSWORD, CALLS_SECRET, DOOR, PUBLIC_IP];
 
 pub fn get<'s>(settings: &'s Settings, name: &str) -> &'s str {
     settings.get(name).map_or("", |value| value.as_str())
@@ -105,6 +112,14 @@ pub fn is_private(settings: &Settings) -> bool {
 /// Whether port 443 is shared with calls.
 pub fn shares(settings: &Settings) -> bool {
     get(settings, CALLS_ON_443) == "true"
+}
+
+/// The volume with the databases.
+pub fn volume(settings: &Settings) -> &str {
+    match get(settings, DATABASE_VOLUME) {
+        "" => FIRST_VOLUME,
+        volume => volume,
+    }
 }
 
 /// The link that lets people into a private server.
@@ -287,6 +302,11 @@ pub fn check(owner: &str, ran: Option<&Settings>, files: &[String]) -> Done<Vec<
         if changed(PASSWORD) {
             return refuse(format!(
                 "{PASSWORD} in .env isn't the one the database was made with, so nothing could open it. Put back what it was"
+            ));
+        }
+        if changed(DATABASE_VOLUME) {
+            return refuse(format!(
+                "{DATABASE_VOLUME} in .env says where the database lies, and a change by hand would start the server with an empty one. Put back what it was"
             ));
         }
         if changed(DOOR) || changed(DOOR_BEFORE) {

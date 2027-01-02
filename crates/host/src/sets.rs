@@ -66,6 +66,19 @@ impl Files {
     pub fn of_build(releases: &Releases) -> Done<Files> {
         Files::from(|name| releases.built(name))
     }
+    /// The image that compose.yaml names for a service by itself.
+    pub fn image_of(&self, service: &str) -> Done<String> {
+        let text = String::from_utf8_lossy(&self.compose);
+        let named = text
+            .lines()
+            .skip_while(|line| line.trim_end() != format!("  {service}:"))
+            .skip(1)
+            .take_while(|line| line.starts_with("    ") || line.trim().is_empty())
+            .find_map(|line| line.trim().strip_prefix("image:"));
+        named
+            .map(|image| image.trim().to_string())
+            .ok_or_else(|| Fault::damaged(format!("compose.yaml names no image for {service}")))
+    }
     /// For [`settings::check`]: compose.yaml, and the owner's own beside it.
     pub fn read_by_compose(&self, machine: &Machine, settings: &Settings) -> Done<Vec<String>> {
         let mut texts = vec![String::from_utf8_lossy(&self.compose).into_owned()];
@@ -229,6 +242,7 @@ pub fn take_build(machine: &Machine) -> Done<(String, Version)> {
 /// the server's own comes from the release again, the others from where they are.
 pub fn ensure_images(machine: &Machine, state: &State, set: SetNumber) -> Done {
     let docker = &machine.docker;
+    drop_half_image(machine)?;
     let own = image(machine, set)?;
     if docker.image(&own)?.is_none() {
         let kept = format!("{SET_IMAGE}{set}");
@@ -248,17 +262,36 @@ pub fn ensure_images(machine: &Machine, state: &State, set: SetNumber) -> Done {
         }
     }
     let project = project(machine, &machine.places.set(set))?;
-    let mut pulled = false;
     for planned in docker.plan(&project)? {
-        if docker.image(&planned.image)?.is_none() {
-            docker.pull(&planned.image).map_err(|fault| {
-                fault.during(&format!("Getting the image of {}", planned.service))
-            })?;
-            pulled = true;
-        }
+        have_image(machine, &planned.image, &planned.service)?;
     }
-    if pulled {
-        Releases::new(machine, Source::Ours).flush_images()?;
+    Ok(())
+}
+
+/// Fetches the image of another maker if it isn't there. A power cut leaves half
+/// of one that Docker takes for whole, so it is written down which that may be.
+pub fn have_image(machine: &Machine, image: &str, service: &str) -> Done {
+    drop_half_image(machine)?;
+    if machine.docker.image(image)?.is_some() {
+        return Ok(());
+    }
+    let note = machine.places.fetching();
+    machine.put(&note, image.as_bytes(), Access::SECRET)?;
+    let fetched = machine
+        .docker
+        .pull(image)
+        .map_err(|fault| fault.during(&format!("Getting the image of {service}")))
+        .and_then(|()| Releases::new(machine, Source::Ours).flush_images());
+    // What Docker itself broke off it goes on from.
+    let removed = machine.files.remove(&note);
+    fetched.and(removed)
+}
+
+fn drop_half_image(machine: &Machine) -> Done {
+    let note = machine.places.fetching();
+    if let Some(image) = machine.read_text(&note, 1_000)? {
+        machine.docker.remove_image(image.trim())?;
+        machine.files.remove(&note)?;
     }
     Ok(())
 }

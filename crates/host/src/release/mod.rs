@@ -314,14 +314,23 @@ impl<'m> Releases<'m> {
         self.get(Which::Version(version), state.history.known.as_ref())
     }
 
+    /// Whether its owner builds it.
+    pub fn is_built(&self) -> bool {
+        matches!(self.source, Source::Built(_))
+    }
+
     /// A file of a server that its owner builds, which nobody signed.
     pub fn built(&self, name: &str) -> Done<Vec<u8>> {
+        self.built_of(name, SMALL)
+    }
+
+    fn built_of(&self, name: &str, most: u64) -> Done<Vec<u8>> {
         let Source::Built(folder) = &self.source else {
             return Err(Fault::failed("This server runs signed releases"));
         };
         self.machine
             .files
-            .read(&folder.join(name), SMALL)
+            .read(&folder.join(name), most)
             .map_err(|fault| fault.during(&format!("{name} of your own build")))
     }
 

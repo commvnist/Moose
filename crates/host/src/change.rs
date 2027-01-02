@@ -4,7 +4,7 @@
 use crate::{
     backup,
     fault::{Done, Fault, Kind},
-    log,
+    install, log,
     machine::{Access, Machine, Secret, settings_in},
     output::{Exit, Stands, Talk, Trouble},
     run,
@@ -12,6 +12,7 @@ use crate::{
     settings::{self, Settings},
     state::{State, Store, Wanted, What, locks},
     switch::{self, Ended, Plan},
+    tick,
 };
 
 pub type Told<T = ()> = Result<T, Trouble>;
@@ -362,7 +363,16 @@ fn start_it(machine: &Machine, talk: &Talk, though_moved: bool) -> Told {
         )
         .map_err(|fault| Trouble::new(fault.what, Stands::Stopped))?;
     }
+    if store.state().wanted == Wanted::Gone {
+        return Err(Trouble::new(
+            "The server is being deleted",
+            Stands::HalfDone,
+        ));
+    }
     let (env, runs) = (env(machine)?, set_env(machine, store.state())?);
+    // An uninstall took them away.
+    tick::put_units(machine)?;
+    install::put_command(machine)?;
     let by_hand = !settings::is_same(&env, &runs);
     if by_hand {
         talk.say("Starting the server with what was changed in .env");
@@ -424,8 +434,11 @@ pub fn say_https(machine: &Machine, talk: &Talk, state: &State) {
 pub fn agree(machine: &Machine, question: &str) -> Done {
     match machine.terminal.ask(&format!("{question} Type yes:"))? {
         Some(typed) if typed.trim() == "yes" => Ok(()),
-        Some(_) => Err(Fault::failed("Not done")),
-        None => Err(Fault::failed("This needs an answer typed at a terminal")),
+        Some(_) => Err(Fault::new(Kind::Refused, "Not done")),
+        None => Err(Fault::new(
+            Kind::Refused,
+            "This needs an answer typed at a terminal",
+        )),
     }
 }
 

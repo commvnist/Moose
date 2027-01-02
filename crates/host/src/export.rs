@@ -1,12 +1,13 @@
 //! Going on with the server on another machine: `export` writes all of it as
 //! one encrypted stream, and `import` puts that in the place of a server that
-//! was installed there.
+//! is installed there, or installs one with it ([`install`]).
 //!
 //! Two servers that are open with the same people would damage conversations for
 //! good. So an export first stops this one, and lets go of what makes the
 //! stream whole only once it is written down that this server moved. Until
-//! then whoever has the stream has nothing that opens, and this server starts
-//! again by itself; from then on it starts only by `start --not-moved`.
+//! then nobody can import it: age opens what came so far, piece by piece, and
+//! [`unpack`] refuses a stream without its end. So this server starts again by
+//! itself; from then on it starts only by `start --not-moved`.
 //!
 //! What is in the stream is a backup, made for it and read back, with the
 //! members' files that it names: a tar, encrypted for the key that opens this
@@ -16,7 +17,7 @@ use crate::{
     backup::{self, Backup, Depth, PART},
     change::{self, Told},
     fault::{Done, Fault, Kind},
-    keep,
+    install, keep,
     key::{self, Opener},
     log,
     machine::{Access, Machine},
@@ -24,7 +25,7 @@ use crate::{
     pipe::Out,
     restore::{self, Given},
     run, settings,
-    state::{self, Store, Wanted},
+    state::{Store, Wanted},
     words::Source,
 };
 use std::path::{Path, PathBuf};
@@ -47,7 +48,7 @@ pub fn command(machine: &Machine, to: &Source, keep_running: bool) -> Exit {
 
 /// All of it is written, and nobody can open it or find it yet.
 enum Written {
-    /// Lacks its end, without which none of it opens.
+    /// Lacks its end, without which no import takes it.
     Stream(Box<dyn Out>),
     /// Whole, under another name.
     File { half: PathBuf, path: PathBuf },
@@ -286,8 +287,28 @@ fn open_again(
 
 // ---- import ----
 
-pub fn import(machine: &Machine, from: &Source, key_file: Option<&Source>) -> Exit {
+pub fn import(
+    machine: &Machine,
+    typed: &[String],
+    from: &Source,
+    key_file: Option<&Source>,
+    settings: &[(String, String)],
+) -> Exit {
     let talk = Talk::new(machine);
+    match install::is_nothing(machine) {
+        Ok(true) => {
+            let asked = install::Asked {
+                from: Some(install::From::Export(from)),
+                key_file,
+                settings,
+                ..Default::default()
+            };
+            return install::command(machine, typed, &asked);
+        }
+        Ok(false) if settings.is_empty() => {}
+        Ok(false) => return talk.trouble(&Trouble::as_before(install::ONLY_NEW)),
+        Err(fault) => return talk.trouble(&fault.into()),
+    }
     let told = take_in(machine, &talk, from, key_file).map_err(|trouble| {
         if trouble.server == Stands::AsBefore && trouble.to_do.is_none() {
             trouble.to_do(format!(
@@ -301,14 +322,6 @@ pub fn import(machine: &Machine, from: &Source, key_file: Option<&Source>) -> Ex
 }
 
 fn take_in(machine: &Machine, talk: &Talk, from: &Source, key_file: Option<&Source>) -> Told {
-    match state::read(machine) {
-        Err(fault) if fault.is(Kind::Gone) => {
-            return Err(Trouble::as_before(
-                "No server is installed here yet, and this puts a server in the place of one",
-            ));
-        }
-        read => read.map(drop)?,
-    }
     let opener = opener(machine, talk, from, key_file)?;
     let lock = change::lock(machine, talk, "an import")?;
     let mut store = change::known(machine, talk, &lock)?;
