@@ -46,7 +46,7 @@ mod told;
 mod turns;
 pub mod web;
 
-use account::signin;
+use account::{signin, vault};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -544,10 +544,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
-        .route("/v1/account/vault", get(account::vault_list))
+        .route("/v1/account/vault", get(vault::vault_list))
         .route("/v1/link", post(link::make))
         .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
-        .route("/v1/account/vault/{*item}", put(account::vault_put))
+        .route("/v1/account/vault/{*item}", put(vault::vault_put))
         .route(
             "/v1/account/settings",
             get(inbox::settings).put(inbox::put_settings),
