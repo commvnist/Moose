@@ -5801,8 +5801,7 @@ async function ended(tab: string) {
     }
     return { unsent: all, drafts };
   });
-  // The keys changed meanwhile, which gave up what it was sending
-  // (`takeNewKeys`).
+  // Another account is signed in here by now.
   if (!left || me?.identity !== of) return;
   const { unsent: now, drafts } = left;
   const places = new Set<string>();

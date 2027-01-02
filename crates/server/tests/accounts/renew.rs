@@ -627,6 +627,10 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_signed() {
     assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
 
     let changed = change(&owner.recovery, &stored, &new);
+    let changed = next_document(&owner.identity, &changed, |c| {
+        revoke_device(c, &two.phone_key.public());
+    })
+    .unwrap();
     let refused = put_identity(http, token, &changed).await;
     assert_eq!(refused.status, 403, "{:?}", refused.body);
     let renewing = Renewing::begin(http, token, changed, "pw").await;
@@ -652,6 +656,20 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_signed() {
             .status,
         200
     );
+
+    // Devices that were away come with the document from before: one that
+    // stays gets in, and the one taken off hears that it was.
+    let (_, ready) = Client::login_with(&two.server, owner, stored.clone()).await;
+    ready.unwrap();
+    let phone = Person {
+        identity: SigningKey::from_seed(&owner.identity.to_seed()),
+        device: SigningKey::from_seed(&two.phone_key.to_seed()),
+        recovery: RecoveryKey::generate(),
+    };
+    let (_, refused) = Client::login_with(&two.server, &phone, stored).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::DeviceRevoked);
+    assert!(refused.newest_document.is_some());
 }
 
 /// A server put back to a backup from before a new recovery key knows the one

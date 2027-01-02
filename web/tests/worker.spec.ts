@@ -50,7 +50,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 const INSIDE = `
 import * as stores from "./shared/store";
 import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -2385,35 +2385,6 @@ test("the app keeps its copy where the kept messages don't open, though the acco
   }
 });
 
-test("the device that changes the account's keys has the app delete its copy of what was damaged once the new ones are stored, and says nothing of a sign-out", async ({ context }) => {
-  await device(context);
-  await context.addInitScript(() => Object.assign(globalThis, { ways: { mendStart: { mended: 0, whole: true }, mendDrop: { error: "later" } } }));
-  const app = await tab(context);
-  const told = ({ page }: Tab) => page.evaluate(() => ((globalThis as any).told as string[]).filter((call) => /^mend(Drop|Gone)$/.test(call)));
-  const marked = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.saved().copyGoes ?? false);
-  expect(await told(app)).toEqual([]);
-  // Not while they can't be stored.
-  await fills(app, true);
-  await app.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
-  expect(await told(app)).toEqual([]);
-  expect(await marked(app)).toBe(true);
-  await fills(app, false);
-  await expect.poll(() => told(app), { timeout: 60_000 }).not.toEqual([]);
-  expect(new Set(await told(app))).toEqual(new Set(["mendDrop"]));
-  // It couldn't be deleted then: the next start has it done, and the one after asks no more.
-  expect(await marked(app)).toBe(true);
-  await app.page.close();
-  await context.addInitScript(() => Object.assign(globalThis, { ways: { mendStart: { mended: 0, whole: true }, mendDrop: { mended: 0 } } }));
-  const next = await tab(context);
-  await expect.poll(() => told(next)).toEqual(["mendDrop"]);
-  await expect.poll(() => marked(next)).toBe(false);
-  await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await next.page.close();
-  const last = await tab(context);
-  await save(last);
-  expect(await told(last)).toEqual([]);
-});
-
 test("whoever was shut out is told where the app's copy of what was damaged may still be there", async ({ context }) => {
   for (const [answer, copy] of [
     [{ mended: 0 }, false],
@@ -3724,7 +3695,7 @@ test("a message deleted in one tab takes along its edit that waits in another", 
   expect(await sends(two)).toEqual(["delete 1", "delete 2"]);
 });
 
-test("an edit goes on from an engine that has it, and one no engine has after a key change is there to copy", async ({ context }) => {
+test("an edit goes on from an engine that has it", async ({ context }) => {
   await device(context);
   const one = await tab(context);
   await says(one, HOME, { space: "7", events: [message(1, "was 1", { sender: "me" })] });
@@ -3733,14 +3704,6 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   await one.page.close();
   const next = await tab(context);
   expect(await sends(next)).toEqual(["better 1"]);
-  await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await expect.poll(() => unsaved(next)).toEqual([null]);
-  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
-  await expect.poll(() => unsaved(next)).toEqual(["better 1"]);
-  expect(await notice(next, ROOM)).toContain("your account has new keys");
-  // The message's editor says why too: saved again, it would be refused.
-  const why = await next.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).screen.messages[1][0].unsaved.why, ROOM);
-  expect(why).toContain("your account has new keys");
 });
 
 test("a message goes to the community it was written in, also where another was opened meanwhile", async ({ context }) => {
