@@ -2,21 +2,19 @@
 //! engine is built on that log, takes along what the app set, and replaces
 //! this one.
 //!
-//! This is the engine's own, as no module outlives it. What the server lacks
-//! and whether to go on without it is `restoring`'s to find, and the person's
-//! to say.
+//! This is the engine's own, as no module outlives it. Whether the server's log
+//! counts is `restoring`'s to find.
 
 use crate::groups::opened;
-use crate::restoring::lacking::Chosen;
 use crate::*;
 
 impl Engine {
-    /// The person goes on with the server's own log, `side` from where it parts
-    /// from this one: this engine is rebuilt on the log up to there and on with
+    /// This device goes over to another log, `side` from where it parts from this
+    /// one, and the person is `told` what that means: this engine is rebuilt on the log up to there and on with
     /// `side`, raising [`Event::Superseded`]. What waits to be sent, what is
     /// being written and what was read stay. False, changing nothing, where
     /// `side` doesn't follow on from this log, or this log holds it already.
-    pub(crate) fn go_on_with(&mut self, side: Vec<Signed>, chosen: Chosen) -> bool {
+    pub(crate) fn go_on_with(&mut self, side: Vec<Signed>, told: Vec<String>) -> bool {
         let Some((base, previous_hash)) = side.first().and_then(decode_entry).and_then(|e| {
             let base = usize::try_from(e.sequence.checked_sub(1)?).ok()?;
             Some((base, e.previous_hash))
@@ -52,6 +50,7 @@ impl Engine {
                 state.names.clear();
             }
         }
+        state.starting_over = None;
         // Nor do commits that are lost say anything of the server's groups.
         state.groups_left.clear();
         let Ok(mut next) = Self::restore(&state.encode_to_vec(), self.server_name()) else {
@@ -67,16 +66,7 @@ impl Engine {
         next.deletions_were_lost(&lost);
         next.out.tell_after(&mut self.out);
         next.out.tell(Event::Superseded);
-        for again in chosen.again {
-            let mut again = next.made_now(again);
-            // Of the whole log, which `next` reads on in once it has the
-            // groups' names.
-            if let Some(made) = &mut again.made {
-                (made.on, made.hash) = (rebuilt.head_sequence, rebuilt.head_hash);
-            }
-            next.changes_mut().push_back(again);
-        }
-        for message in chosen.left {
+        for message in told {
             next.out.tell(Event::ChangeLost { message });
         }
         next.keep(Keep::State);

@@ -1,5 +1,6 @@
-//! Whether an app that takes up a server's log in place of its own told its
-//! person of all that somebody gained there who may not, by what it knew. It
+//! Whether an app that takes up a server's log in place of its own did so by the
+//! owner's word, or else told its person of all that somebody gained there who
+//! may not, by what it knew. It
 //! is judged here in a way of its own, from both logs and from what the
 //! person was told.
 //!
@@ -125,6 +126,16 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
         let (entry, author) = open_entry(signed).unwrap();
         let before = c.clone();
         c.apply(signed).unwrap();
+        // Whoever owns it by what the app knew said that it counts, and knew of
+        // that too.
+        if let Some(Change::NewBeginning(said)) = &entry.change
+            && { said.known.chunks(32) }.any(|hash| *hash == ours.head_hash)
+            && ours
+                .key_here(&author, &before)
+                .is_some_and(|key| ours.may_begin_anew(&key))
+        {
+            return BTreeSet::new();
+        }
         let is_foul = match &entry.change {
             Some(Change::Join(join)) => match join.invite_code.is_empty() {
                 true => foul_open,

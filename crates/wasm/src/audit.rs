@@ -57,6 +57,8 @@ struct Then {
     overwrites: HashMap<(u64, Who), (u64, u64)>,
     invites: HashMap<[u8; 32], Vec<u8>>,
     nicknames: HashMap<Vec<u8>, String>,
+    /// When each entry was made.
+    made: HashMap<u64, u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -162,6 +164,7 @@ pub fn read(
         };
         let Some(change) = entry.change else { continue };
         let names_key = entry.names_key.is_some();
+        then.made.insert(entry.sequence, entry.created_at);
         let removed = match &change {
             Change::Kick(c) => Some(hex(&c.member)),
             // Someone removed may have come back and changed keys.
@@ -348,6 +351,22 @@ fn describe(
             vec![say("became the owner in place of "), Member(c.from.clone())],
         )
         .about(&c.from),
+        Change::NewBeginning(c) if c.owner_since.is_some() => line(
+            "community",
+            vec![say(
+                "became the owner, as the community was handed to them before the server was put back to an older state",
+            )],
+        ),
+        Change::NewBeginning(c) => {
+            let after = say(" after the server was put back to an older state");
+            line(
+                "community",
+                match then.made.get(&c.parted_sequence) {
+                    Some(made) => vec![say("started over from "), Part::Until(*made), after],
+                    None => vec![say("started over"), after],
+                },
+            )
+        }
         Change::CreateCategory(c) => {
             let name = text(Field::CategoryName, &c.name, &c.sealed_name);
             then.named.insert(sequence, name.clone());
@@ -923,6 +942,36 @@ mod tests {
             limit: 1,
         };
         assert_eq!(sentences(changes, &bens), ["people: left"]);
+    }
+
+    #[test]
+    fn starting_over_is_told_with_the_day_the_server_went_back_to() {
+        let says = |parted_sequence, owner_since| {
+            Change::NewBeginning(pb::NewBeginning {
+                parted_sequence,
+                owner_since,
+                ..Default::default()
+            })
+        };
+        let changes = vec![
+            (ANA, Change::CreateChannel(pb::CreateChannel::default())),
+            (ANA, says(0, None)),
+            (ANA, says(7, None)),
+            (BEN, says(0, Some(pb::OwnerSince::default()))),
+        ];
+        let all = Query {
+            person: vec![],
+            kind: None,
+            limit: 10,
+        };
+        assert_eq!(
+            sentences(changes, &all)[..3],
+            [
+                "community: became the owner, as the community was handed to them before the server was put back to an older state",
+                "community: started over after the server was put back to an older state",
+                "community: started over from 1000 after the server was put back to an older state",
+            ]
+        );
     }
 
     #[test]

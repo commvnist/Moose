@@ -51,6 +51,8 @@ pub(crate) fn goes_again(
         }
         Pending::Head
         | Pending::Split
+        | Pending::GetLost
+        | Pending::GiveLost
         | Pending::Publish
         | Pending::Commits { .. }
         | Pending::Welcome { .. }

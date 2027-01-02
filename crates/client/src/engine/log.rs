@@ -31,6 +31,7 @@ impl Engine {
         }
         self.tell_restored();
         self.caught_up();
+        self.look_at_lost();
         self.load_if_answered();
         self.fetched_for_catch_up();
         self.asks_who_waits();
@@ -171,6 +172,10 @@ impl Engine {
             }
         };
         self.replay.log.push(entry.clone());
+        if self.restoring.parted.is_some() {
+            // Others know what this log lacks.
+            self.parted_goes_on(entry);
+        }
         if matches!(decoded.change, Some(Change::Kick(_) | Change::Ban(_))) {
             self.groups.rounds_forgotten(self.out.clock.now_ms);
         }

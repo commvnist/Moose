@@ -6,6 +6,7 @@ use moose_identity::identity::{
 };
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
+mod beginning;
 mod parted;
 mod shadows;
 mod signers;
@@ -3986,6 +3987,7 @@ fn measure_hidden_channels_with_10_000_members() {
         sequence += 1;
         let by = Context {
             author: owner.id(),
+            device: owner.device.public(),
             sequence,
             time: state.head_time,
         };

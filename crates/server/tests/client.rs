@@ -14,8 +14,8 @@ use std::time::Duration;
 use common::*;
 use futures_util::future::BoxFuture;
 use moose_client::{
-    Again, Awaits, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice,
-    Place, Restored, Signing, ThreadRef, Trust, rich,
+    Again, Awaits, Decides, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text,
+    Notice, Place, Restored, Signing, ThreadRef, Trust, rich,
 };
 use moose_core::permissions::Permissions;
 use moose_core::secrets::Secrets;
@@ -13911,10 +13911,20 @@ async fn follows(server: &TestServer, mut peer: Peer) -> Peer {
     back(server, peer).await
 }
 
-/// The person goes on with what they are shown.
-fn says_yes(peer: &mut Peer) -> bool {
+/// The owner starts over with what is ticked as they are shown it.
+fn starts_over(peer: &mut Peer) -> bool {
     let shown = peer.engine.went_on().unwrap_or_default();
-    peer.engine.go_on(&shown.id)
+    let ticked = { shown.missing.iter() }.filter(|m| m.again == Again::Here && !m.by_right);
+    let done: Vec<String> = ticked.map(|m| m.id.clone()).collect();
+    peer.engine.start_over(&shown.id, &done)
+}
+
+/// What is missing there, or was done there by somebody who may not.
+fn missing(peer: &Peer) -> Vec<moose_client::MissingChange> {
+    let shown = peer.engine.went_on().expect("it went on");
+    { shown.missing.into_iter() }
+        .filter(|m| !m.by_right)
+        .collect()
 }
 
 fn has_followed(peer: &Peer) -> bool {
@@ -13923,8 +13933,8 @@ fn has_followed(peer: &Peer) -> bool {
 
 /// The owner removed Cleo after the backup, and the server went on without
 /// that before the owner's app came back: it says what is missing, gives
-/// Cleo nothing, and does it again once the owner goes on. So each time the
-/// server goes back.
+/// Cleo nothing, and does it again once the owner starts over. Bob's app waits
+/// for that and follows. So each time the server goes back.
 async fn removes_again(days: i64) {
     let (mut server, _owner, mut a, mut b, general) = with_bob().await;
     let cleo = Person::new();
@@ -13964,10 +13974,11 @@ async fn removes_again(days: i64) {
         }
         assert_eq!(told_of_restore(&a), [Restored::Differs]);
         let lacks = a.engine.went_on().unwrap();
-        let texts: Vec<_> = lacks.missing.iter().map(|m| m.text.as_str()).collect();
+        let removed = missing(&a);
+        let texts: Vec<_> = removed.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["You removed Someone"]);
-        assert!(lacks.readable && lacks.missing[0].is_in);
-        assert_eq!(lacks.missing[0].again, Again::Here);
+        assert!(lacks.readable && removed[0].is_in);
+        assert_eq!(removed[0].again, Again::Here);
         assert_eq!(a.double.commits, 0);
         assert!(!c.heard(&secret) && !n.heard(&secret));
         // Asked again by an app started again meanwhile, with the text kept.
@@ -13975,7 +13986,7 @@ async fn removes_again(days: i64) {
         together(&mut [&mut again, &mut n], 2).await;
         assert_eq!(again.engine.went_on().unwrap().missing, lacks.missing);
 
-        assert!(says_yes(&mut again));
+        assert!(starts_over(&mut again));
         let mut waited = 0;
         while !has_followed(&again) && waited < 10 {
             together(&mut [&mut again, &mut n], 1).await;
@@ -13998,16 +14009,13 @@ async fn removes_again(days: i64) {
         assert!(!c.heard(&secret));
 
         // Bob's app knows of the removal too, and comes once that is
-        // settled: he isn't asked.
+        // settled: it follows the owner's word.
         b = back(&server, b).await;
         let same = |p: &Peer| p.engine.community().unwrap().head_hash;
         for _ in 0..20 {
             together(&mut [&mut a, &mut b, &mut n], 1).await;
-            // Whoever joined before the server went back again is still
-            // to be let in: that alone he is told of.
             if let Some(lacks) = b.engine.went_on() {
-                assert_eq!((round, lacks.missing.len(), lacks.others), (1, 0, 1));
-                assert!(says_yes(&mut b));
+                assert!(lacks.missing.is_empty(), "it isn't his to say");
             }
             if has_followed(&b) {
                 b = follows(&server, b).await;
@@ -14089,10 +14097,10 @@ async fn rights_taken_that_the_server_went_on_without_are_told_and_taken_again()
     together(&mut [&mut n], 1).await;
     let mut a = back(&server, a).await;
     together(&mut [&mut a, &mut n], 3).await;
-    let lacks = a.engine.went_on().unwrap();
-    assert_eq!(lacks.missing.len(), 4, "{lacks:?}");
-    assert!(lacks.missing.iter().all(|m| m.again == Again::Here));
-    assert!(says_yes(&mut a));
+    let lacks = missing(&a);
+    assert_eq!(lacks.len(), 4, "{lacks:?}");
+    assert!(lacks.iter().all(|m| m.again == Again::Here));
+    assert!(starts_over(&mut a));
     for _ in 0..20 {
         together(&mut [&mut a, &mut n], 1).await;
         if has_followed(&a) {
@@ -14118,10 +14126,10 @@ async fn rights_taken_that_the_server_went_on_without_are_told_and_taken_again()
     assert!(told.is_empty(), "{told:?}");
 }
 
-/// Two apps know different changes that the server went on without: each is
-/// told only of what it knows and what is still missing.
+/// Two apps know different changes that the server went on without: the owner
+/// is told of what theirs knows, and the other one waits for them.
 #[tokio::test]
-async fn two_apps_with_different_changes_are_each_asked_about_their_own() {
+async fn an_app_that_knows_less_than_the_owner_follows_their_word() {
     let (server, owner, mut a, mut b, _) = with_bob().await;
     let (cleo, dave) = (Person::new(), Person::new());
     let mut c = Peer::of(&server, &cleo, joining()).await;
@@ -14150,44 +14158,114 @@ async fn two_apps_with_different_changes_are_each_asked_about_their_own() {
     together(&mut [&mut a, &mut b, &mut n], 3).await;
     let (of_a, of_b) = (a.engine.went_on().unwrap(), b.engine.went_on().unwrap());
     // Two of one kind by one person are one line.
-    assert_eq!((of_a.missing.len(), of_a.others), (1, 1), "{of_a:?}");
-    assert_eq!(of_a.missing[0].count, 2, "{of_a:?}");
-    assert_eq!((of_b.missing.len(), of_b.others), (1, 1), "{of_b:?}");
-    assert!(of_a.missing.iter().all(|m| m.again == Again::Here));
-    // The owner may.
-    assert_eq!(of_b.missing[0].again, Again::Ask(vec!["Someone".into()]));
+    let lacks = missing(&a);
+    assert_eq!((lacks.len(), of_a.others), (1, 1), "{of_a:?}");
+    assert_eq!((lacks[0].count, &lacks[0].again), (2, &Again::Here));
+    assert!(of_b.missing.is_empty(), "{of_b:?}");
+    assert_eq!(of_b.decides, Decides::Owner("Someone".into()));
+    assert!(!starts_over(&mut b));
     // The owner settles it for both, with Bob's app open.
-    assert!(says_yes(&mut a));
-    let mut asked = true;
+    assert!(starts_over(&mut a));
+    let mut told = Vec::new();
     for _ in 0..15 {
         together(&mut [&mut a, &mut b, &mut n], 1).await;
         if has_followed(&a) {
             a = follows(&server, a).await;
         }
+        told.extend(b.events.iter().filter_map(|e| match e {
+            Event::ChangeLost { message } => Some(message.clone()),
+            _ => None,
+        }));
         if has_followed(&b) {
-            asked = false;
             b = follows(&server, b).await;
         }
     }
     // Both removals stand again; the channel isn't made again by itself.
-    assert!(asked);
-    let lost = |e: &Event| matches!(e, Event::ChangeLost { .. });
-    assert!(!b.events.iter().any(lost), "{:?}", b.events);
-    let lacks = b.engine.went_on().unwrap();
-    assert_eq!((lacks.missing.len(), lacks.others), (0, 1), "{lacks:?}");
-    assert_eq!(lacks.also, ["Someone made the channel second"]);
-    assert!(says_yes(&mut b));
-    for _ in 0..5 {
-        together(&mut [&mut a, &mut b, &mut n], 1).await;
-    }
-    assert!(has_followed(&b));
+    assert_eq!((a.engine.went_on(), b.engine.went_on()), (None, None));
+    assert!(
+        told[0].contains("This no longer counts: 1 other change."),
+        "{told:?}"
+    );
     let log = &server.app.community;
     assert!(!log.is_member(&cleo.id()).await && !log.is_member(&dave.id()).await);
 }
 
-/// Has `peer` go on with the server's state once it asks, and follow it.
-async fn goes_on(server: &TestServer, mut peer: Peer, others: &mut [&mut Peer]) -> Peer {
-    assert!(says_yes(&mut peer));
+/// The owner's own app was away as they removed Dave and Cleo on another
+/// device, which is lost: what Bob's app hands in reaches it, and they decide
+/// about that, whether their app knew some of it or nothing.
+#[tokio::test]
+async fn what_a_members_app_knows_reaches_the_owner() {
+    for knows_some in [true, false] {
+        println!("knows some: {knows_some}");
+        let (server, owner, mut a, mut b, _) = with_bob().await;
+        let (cleo, dave) = (Person::new(), Person::new());
+        let mut c = Peer::of(&server, &cleo, joining()).await;
+        let mut d = Peer::of(&server, &dave, joining()).await;
+        together(&mut [&mut a, &mut b, &mut c, &mut d], 3).await;
+        back_up(&server).await;
+        let removes = |who: &Person| {
+            Change::Kick(pb::Kick {
+                member: who.id().to_vec(),
+                ..Default::default()
+            })
+        };
+        let mut admin = Client::login(&server, &owner).await.0;
+        if !knows_some {
+            a.engine.disconnected();
+        }
+        submitted(&mut admin, &owner, removes(&cleo)).await;
+        match knows_some {
+            true => together(&mut [&mut a, &mut b], 2).await,
+            false => together(&mut [&mut b], 2).await,
+        }
+        a.engine.disconnected();
+        submitted(&mut admin, &owner, removes(&dave)).await;
+        together(&mut [&mut b], 2).await;
+        b.engine.disconnected();
+
+        let server = waited_out(put_back(server, true).await, 3).await;
+        let mut n = Peer::of(&server, &Person::new(), joining()).await;
+        together(&mut [&mut n], 1).await;
+        let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+        let count = |p: &Peer| {
+            p.engine.went_on().map_or(0, |w| {
+                w.missing
+                    .iter()
+                    .filter(|m| !m.by_right)
+                    .map(|m| m.count)
+                    .sum()
+            })
+        };
+        for _ in 0..10 {
+            together(&mut [&mut a, &mut b, &mut n], 1).await;
+            b.clock_ahead_ms += 1_000;
+            if count(&a) == 2 {
+                break;
+            }
+        }
+        assert_eq!(count(&a), 2, "{:?}", a.engine.went_on());
+        assert_eq!(a.engine.went_on().unwrap().given, !knows_some);
+        assert!(starts_over(&mut a));
+        for _ in 0..15 {
+            together(&mut [&mut a, &mut b, &mut n], 1).await;
+            if has_followed(&a) {
+                a = follows(&server, a).await;
+            }
+            if has_followed(&b) {
+                b = follows(&server, b).await;
+            }
+        }
+        assert_eq!((a.engine.went_on(), b.engine.went_on()), (None, None));
+        let log = &server.app.community;
+        assert!(!log.is_member(&cleo.id()).await && !log.is_member(&dave.id()).await);
+        let same = |p: &Peer| p.engine.community().unwrap().head_hash;
+        assert_eq!(same(&a), same(&b));
+    }
+}
+
+/// Has `peer`, the owner's, start over from the server's state, and follow it.
+async fn started_over(server: &TestServer, mut peer: Peer, others: &mut [&mut Peer]) -> Peer {
+    assert!(starts_over(&mut peer));
     for _ in 0..20 {
         let mut all: Vec<&mut Peer> = others.iter_mut().map(|p| &mut **p).collect();
         all.push(&mut peer);
@@ -14238,11 +14316,13 @@ async fn who_was_removed_and_changed_keys_since_is_told_of_and_removed_again() {
             together(&mut [&mut a, &mut c], 1).await;
         }
         let lacks = a.engine.went_on().expect("it is asked");
-        let texts: Vec<_> = lacks.missing.iter().map(|m| m.text.as_str()).collect();
+        assert!(lacks.readable);
+        let out = missing(&a);
+        let texts: Vec<_> = out.iter().map(|m| m.text.as_str()).collect();
         let did = if bans { "banned" } else { "removed" };
         assert_eq!(texts, [format!("You {did} Someone")]);
-        assert!(lacks.missing[0].is_in && !c.heard("not for cleo"));
-        let mut a = goes_on(&server, a, &mut [&mut c]).await;
+        assert!(out[0].is_in && !c.heard("not for cleo"));
+        let mut a = started_over(&server, a, &mut [&mut c]).await;
         for _ in 0..15 {
             together(&mut [&mut a, &mut c], 1).await;
         }

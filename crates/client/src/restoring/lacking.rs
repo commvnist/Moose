@@ -1,23 +1,25 @@
-//! What a server that was put back to an older state, and went on from there,
-//! lacks of what this device knows, and that the person goes on with it.
+//! What a log lacks of what somebody knows, where the server was put back to an
+//! older state and the log went on from there: what whoever owns the community
+//! is shown before they start over from there ([`super::starting`]).
 //!
-//! Nobody is asked only where both of these hold:
+//! Nobody is asked, and every app follows by itself, only where both of these
+//! hold:
 //!
-//! - Every entry the server lacks is of a kind that takes nothing from anybody
-//!   and decides nothing (names, looks, others' new invites), or what it did
-//!   is so there by now. What is named is found by comparing how things stand
-//!   in both ([`Community::lacked_by`]). A kind of change that nothing here
+//! - Every entry the log lacks is of a kind that takes nothing from anybody
+//!   and decides nothing (names, looks, new invites), or what it did is so
+//!   there by now. What is named is found by comparing how things stand in
+//!   both ([`Community::lacked_by`]). A kind of change that nothing here
 //!   speaks of counts as missing, so that one added later isn't passed over in
 //!   silence.
 //! - Whatever is so there was made so by somebody who may, by what this
-//!   device holds: each entry the server took since is judged by this record
+//!   device holds: each entry since is judged by this record
 //!   ([`moose_core::community::Onward`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::mem::Discriminant;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash as _, Hasher};
 
 use moose_core::community::{
-    By, Hash, JoinPolicy, Lack, Lacked, Member, Onward, Stands, Subject, Undue, entry_hash,
+    By, Hash, JoinPolicy, Lack, Lacked, Member, Onward, Stands, Subject, Undue, Word, entry_hash,
     open_entry,
 };
 use moose_core::keys::PublicKey;
@@ -26,111 +28,112 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::Restoring;
-use super::host::{RestoringHost, RestoringView};
+use super::host::RestoringView;
+use super::starting::Starting;
 use super::words::{GONE, first};
 use crate::messages::deletions::deleted_by;
-use crate::{Community, Event, Id};
+use crate::{Community, Id};
 
-/// The most lines of what weighs least. The others are all there: whoever may
-/// not do something could otherwise hide it behind many small things.
-const LISTED: usize = 20;
 /// The most named on one line, of what weighs least and of the rest.
 const ON_A_LINE: usize = 5;
 const ON_A_HEAVY_LINE: usize = 50;
-/// Of many alike by one person, how many are looked at one by one for who
-/// undoes them, until the person goes on.
-const TRIED: usize = 100;
+/// As many changes are worked out at once; the next once those are made.
+const AT_ONCE: usize = 1000;
 /// Where [`Item::weight`] is this or more, it weighs least.
-const LIGHT: u8 = 5;
+const LIGHT: u8 = 6;
 /// And of what took nothing away.
 const ALSO_LISTED: usize = 5;
-/// The most members asked for whether they may do it again, and named.
-const ASKED: usize = 20;
-const NAMED: usize = 3;
+/// The most told to somebody once the log counts.
+const TOLD: usize = 3;
 
-/// The server's log where it went on without changes that this one holds.
+/// A log that went on without changes that somebody knows.
 pub(crate) struct Parted {
     /// The last entry both hold, and the record there.
-    after: u64,
-    /// The server's next.
-    first: Hash,
-    base: Box<Community>,
-    /// The server's record, and what of it counts here.
-    onward: Box<Onward>,
+    pub(super) after: u64,
+    pub(super) base: Box<Community>,
+    /// The log's entries since, and the record they make.
+    pub(super) entries: Vec<Signed>,
+    pub(super) onward: Box<Onward>,
+    /// What it lacks, and the record with it.
+    pub(super) lost: Vec<Signed>,
+    pub(super) ours: Box<Community>,
+    /// The log is this device's own: others handed in what it lacks.
+    pub(super) given: bool,
     /// The messages moderators deleted there since.
-    deleted: BTreeSet<(Id, u64)>,
-    lacking: Lacking,
+    pub(super) deleted: BTreeSet<(Id, u64)>,
+    pub(super) lacking: Lacking,
 }
 
 #[derive(Default)]
 pub(crate) struct Lacking {
-    is: WentOn,
-    /// All of it, by which the person's yes holds for no more than was shown.
-    all: All,
-    /// What this device does again.
-    again: Vec<Change>,
+    pub(super) is: WentOn,
+    /// Somebody has to say that the log counts all the same.
+    pub(super) weighs: bool,
+    /// What this device does again, of what the person wants.
+    pub(super) again: VecDeque<Change>,
     items: Vec<Item>,
+    /// The things that each line says, by the line's id.
+    said: HashMap<String, Vec<u64>>,
 }
 
-/// With whose doing it is, where that is known and they may not.
-type All = BTreeMap<Missing, Option<Act>>;
-
-/// What the person goes on without, at the server whose log parts from this
-/// one after the entry numbered `after` with `first`.
-#[derive(Default)]
-pub(crate) struct Agreed {
-    after: u64,
-    first: Hash,
-    all: BTreeSet<Missing>,
-    acts: HashSet<Act>,
-}
-
-impl Agreed {
-    fn to(&mut self, all: &All) {
-        self.all.extend(all.keys().cloned());
-        self.acts.extend(all.values().flatten().copied());
+impl Lacking {
+    /// What the person chose by ticking the lines `done`: what of it stays
+    /// undone, and what is undone besides. What they have to see to by hand
+    /// has no tick, and they are told of it in the end.
+    pub(super) fn chosen(&self, done: &[String]) -> (BTreeSet<u64>, BTreeSet<u64>) {
+        let ticked: BTreeSet<u64> = { done.iter() }
+            .filter_map(|id| self.said.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let of = |by_right: bool| {
+            let items = { self.items.iter() }
+                .filter(move |i| i.by_right == by_right && i.again == Again::Here);
+            items.map(|i| i.missing.mark())
+        };
+        (
+            of(false).filter(|mark| !ticked.contains(mark)).collect(),
+            of(true).filter(|mark| ticked.contains(mark)).collect(),
+        )
     }
 
-    fn at(parted: &Parted) -> Self {
-        Self {
-            after: parted.after,
-            first: parted.first,
-            ..Self::default()
-        }
-    }
-
-    fn is_for(&self, parted: &Parted) -> bool {
-        (self.after, self.first) == (parted.after, parted.first)
-    }
-
-    /// Whether `all` is nothing new to somebody who agreed to this: once they
-    /// know that somebody does there what they may not, more of the same
-    /// doesn't ask again. Whoever does it could otherwise keep everybody from
-    /// going on, and so from being removed.
-    fn covers(&self, all: &All) -> bool {
-        all.iter().all(|(what, act)| {
-            self.all.contains(what)
-                || act.is_some_and(|act| {
-                    self.acts.contains(&act)
-                        || !act.weighs && self.acts.iter().any(|known| known.who == act.who)
-                })
+    /// What whoever started over has to see to by hand.
+    pub(super) fn left_to_me(&self) -> Vec<String> {
+        let left = { self.items.iter() }
+            .filter(|item| matches!(item.again, Again::You | Again::Here) && !item.by_right);
+        let all = lines(left, |_| ON_A_HEAVY_LINE).into_iter();
+        all.map(|(_, MissingChange { text, undue, .. })| match undue {
+            true => format!("{text}. That was done after the server was put back to an older state. Look whether it should be so, and change it if not."),
+            false => format!("{text}. That is undone, as the server was put back to an older state. Look whether it should be so, and do it again if so."),
         })
+        .collect()
+    }
+
+    /// What wasn't done again as `who` started over.
+    pub(super) fn no_longer_counts(&self, who: &str) -> Vec<String> {
+        let missing = self.items.iter().filter(|item| !item.undue);
+        let all = lines(missing, |_| ON_A_LINE);
+        let more: usize = all.iter().skip(TOLD).map(|(_, line)| line.count).sum();
+        let more = more + self.is.others;
+        let mut named: Vec<String> = { all.into_iter().take(TOLD) }
+            .map(|(_, line)| line.text)
+            .collect();
+        match more {
+            0 => {}
+            1 => named.push("1 other change".to_owned()),
+            n => named.push(format!("{n} other changes")),
+        }
+        if named.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "{who} started over after the server was put back to an older state. This no longer counts: {}.",
+            named.join("; ")
+        )]
     }
 }
 
-/// A kind of thing done by somebody who may not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Act {
-    /// By the key this record first knew them by. None for all those who came
-    /// there since: each could bring another.
-    who: Option<PublicKey>,
-    kind: Discriminant<Undue>,
-    /// It is about rights over others.
-    manages: bool,
-    weighs: bool,
-}
-
-/// One thing that is missing there, or was done there by whoever may not.
+/// One thing that is missing there, or was done there since.
 pub(crate) struct Item {
     missing: Missing,
     /// Whose doing it is, where the sentence says so.
@@ -143,6 +146,7 @@ pub(crate) struct Item {
     at: u64,
     is_in: bool,
     undue: bool,
+    by_right: bool,
     again: Again,
 }
 
@@ -165,50 +169,31 @@ impl Said {
     }
 }
 
-const MANAGING: [Permissions; 6] = [
-    Permissions::ADMINISTRATOR,
-    Permissions::KICK_MEMBERS,
-    Permissions::BAN_MEMBERS,
-    Permissions::MANAGE_ROLES,
-    Permissions::MANAGE_CHANNELS,
-    Permissions::MANAGE_SERVER,
-];
-
-fn manages(may: Permissions) -> bool {
-    MANAGING.iter().any(|p| may.contains(*p))
-}
-
-/// Who owns it, whom it is offered to, whose keys count, who is in, what they
-/// may, and the rest.
+/// Who is out, who owns it, whom it is offered to, whose keys count, who gets
+/// in, what they may, and the rest.
 fn weight_of(lacked: &Lacked) -> u8 {
     match lacked {
-        Lacked::Owner => 0,
-        Lacked::Offer(_) => 1,
-        Lacked::Keys(..) | Lacked::Recovery(_) | Lacked::Devices(_) => 2,
-        Lacked::Banned(_)
-        | Lacked::Removed(_)
-        | Lacked::Left(_)
-        | Lacked::BannedOut(_)
-        | Lacked::TimedOut(_)
-        | Lacked::Invite(_)
-        | Lacked::Joining
-        | Lacked::Verification => 3,
+        Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_) | Lacked::BannedOut(_) => 0,
+        Lacked::Owner => 1,
+        Lacked::Offer(_) => 2,
+        Lacked::Keys(..) | Lacked::Recovery(_) | Lacked::Devices(_) => 3,
+        Lacked::TimedOut(_) | Lacked::Invite(_) | Lacked::Joining | Lacked::Verification => 4,
         Lacked::Roles(_)
         | Lacked::Grants(_)
         | Lacked::RoleDeleted(_)
         | Lacked::Role(_)
         | Lacked::RoleOrder
         | Lacked::InChannel(..)
-        | Lacked::InCategory(..) => 4,
+        | Lacked::InCategory(..) => 5,
         Lacked::Automod | Lacked::Retention | Lacked::Timer | Lacked::Channel(_) => LIGHT,
     }
 }
 
 fn weight_of_undue(undue: &Undue) -> u8 {
     match undue {
-        Undue::Owner => 0,
-        Undue::Offered(_) => 1,
-        Undue::Keys(_) | Undue::Recovery(_) => 2,
+        Undue::Owner => 1,
+        Undue::Offered(_) => 2,
+        Undue::Keys(_) | Undue::Recovery(_) => 3,
         Undue::Member(_)
         | Undue::Gone(_)
         | Undue::Banned(_)
@@ -217,7 +202,7 @@ fn weight_of_undue(undue: &Undue) -> u8 {
         | Undue::Approved(_)
         | Undue::Invite(_)
         | Undue::Joining
-        | Undue::Verification => 3,
+        | Undue::Verification => 4,
         Undue::Role(..)
         | Undue::RoleTaken(..)
         | Undue::May(_)
@@ -227,7 +212,7 @@ fn weight_of_undue(undue: &Undue) -> u8 {
         | Undue::InChannel(..)
         | Undue::InCategory(..)
         | Undue::Placed(_)
-        | Undue::Grants(_) => 4,
+        | Undue::Grants(_) => 5,
         Undue::ChannelMade(_)
         | Undue::ChannelDeleted(_)
         | Undue::CategoryDeleted(_)
@@ -245,35 +230,49 @@ fn lines<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     names: impl Fn(u8) -> usize,
 ) -> Vec<(u8, MissingChange)> {
+    let all = lines_of(items, names).into_iter();
+    all.map(|(weight, line, _)| (weight, line)).collect()
+}
+
+/// [`lines`] with what each says.
+fn lines_of<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    names: impl Fn(u8) -> usize,
+) -> Vec<(u8, MissingChange, Vec<&'a Item>)> {
     let mut at: HashMap<String, usize> = HashMap::new();
-    let mut all: Vec<Vec<&Item>> = Vec::new();
+    let mut all: Vec<(u64, Vec<&Item>)> = Vec::new();
     for item in items {
         let Said { before, after, .. } = &item.said;
         let by = item.by.filter(|_| !before.is_empty());
         let (undue, is_in, again, weight) = (item.undue, item.is_in, &item.again, item.weight);
-        let key = format!("{weight} {undue} {is_in} {again:?} {by:?}\n{before}\n{after}");
+        let right = item.by_right;
+        let key = format!("{weight} {undue} {is_in} {right} {again:?} {by:?}\n{before}\n{after}");
+        let mut id = DefaultHasher::new();
+        key.hash(&mut id);
         let line = *at.entry(key).or_insert(all.len());
         match all.get_mut(line) {
-            Some(line) => line.push(item),
-            None => all.push(vec![item]),
+            Some((_, line)) => line.push(item),
+            None => all.push((id.finish(), vec![item])),
         }
     }
     let mut lines: Vec<_> = { all.into_iter() }
-        .map(|mut alike| {
+        .map(|(id, mut alike)| {
             alike.sort_by_key(|item| !item.known);
             let one = alike[0];
             let line = MissingChange {
+                id: format!("{id:016x}"),
                 text: together(&alike, names(one.weight)),
                 at: alike.iter().map(|item| item.at).max().unwrap_or(0),
                 count: alike.len(),
                 is_in: one.is_in,
                 undue: one.undue,
+                by_right: one.by_right,
                 again: one.again.clone(),
             };
-            (one.weight, line)
+            (one.weight, line, alike)
         })
         .collect();
-    lines.sort_by_key(|(weight, m)| (*weight, !m.is_in, std::cmp::Reverse(m.at)));
+    lines.sort_by_key(|(weight, m, _)| (*weight, m.by_right, !m.is_in, std::cmp::Reverse(m.at)));
     lines
 }
 
@@ -310,75 +309,68 @@ fn together(alike: &[&Item], most: usize) -> String {
     first(&format!("{before}{what}{after}"))
 }
 
-const LOOK: &str = "That was done after the server was put back to an older state.";
-
-/// What the person hears once they went on: what waits for them, and what they
-/// weren't shown before they `agreed`.
-fn afterwards(items: &[Item], agreed: &Agreed) -> Vec<String> {
-    let by_hand = |item: &&Item| item.again == Again::You;
-    let unseen = |item: &&Item| !by_hand(item) && !agreed.all.contains(&item.missing);
-    let said = lines(items.iter().filter(by_hand), |_| ON_A_HEAVY_LINE);
-    let mut left: Vec<String> = { said.into_iter() }
-        .map(|(_, MissingChange { text, undue, .. })| match undue {
-            true => format!("{text}. {LOOK} Look whether it should be so, and change it if not."),
-            false => format!(
-                "{text}. That is undone, as the server was put back to an older state. Look whether it should be so, and do it again if so."
-            ),
-        })
-        .collect();
-    let said = lines(items.iter().filter(unseen), |_| ON_A_HEAVY_LINE);
-    left.extend(said.into_iter().map(|(_, line)| {
-        let text = line.text;
-        let then = match line.again {
-            Again::Here => "This app undoes it now.".to_owned(),
-            Again::Theirs(who) => format!("The app of {who} undoes it."),
-            Again::Ask(who) => format!("Ask {} to undo it.", who.join(" or ")),
-            _ => "Nobody there can undo it.".to_owned(),
-        };
-        format!("{text}. {LOOK} {then}")
-    }));
-    left
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Missing {
     State(Lacked),
-    /// An entry whose doing isn't so there.
-    Entry(Hash),
-    /// What is so there by nobody who may, and how often.
-    Undue(Undue, u64),
+    /// The messages this moderator deleted.
+    Deletions(PublicKey),
+    /// What is so there and not here.
+    Undue(Undue),
 }
 
-/// What comes with the server's state as the person goes on with it.
-#[derive(Default)]
-pub(crate) struct Chosen {
-    pub(crate) again: Vec<Change>,
-    pub(crate) left: Vec<String>,
+impl Missing {
+    fn mark(&self) -> u64 {
+        let mut mark = DefaultHasher::new();
+        self.hash(&mut mark);
+        mark.finish()
+    }
 }
 
-/// What a server that went back to an older state, and on from there, lacks
-/// of what this device knows.
+/// What a log that went on from an older state lacks of what this device knows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WentOn {
     /// Another one each time that this says something else: what
-    /// [`Engine::go_on`] is told that the person saw.
+    /// [`Engine::start_over`] is told that the person saw.
+    ///
+    /// [`Engine::start_over`]: crate::Engine::start_over
     pub id: String,
+    pub decides: Decides,
     /// What somebody had taken away, or decided, and counts there no more.
     pub missing: Vec<MissingChange>,
     /// How many other changes it lacks that aren't so there by now, and
     /// what a few of them did.
     pub others: usize,
     pub also: Vec<String>,
-    /// How many other things were done there by whoever may not.
-    pub others_done: usize,
     /// It is still being found out: nothing can be decided yet.
     pub looking: bool,
     /// The server's log was read, so that it can be followed.
     pub readable: bool,
+    /// The person started over, and this device is at it.
+    pub starting: bool,
+    /// This device follows the log already: what it lacks is known to others.
+    pub given: bool,
+    /// The owner started over without knowing all that this device does.
+    pub knew_less: bool,
+    /// Who started over without being the owner, or on a device they took off
+    /// their account, by what this device knows.
+    pub not_the_owner: Option<String>,
+}
+
+/// Who says whether the log counts all the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Decides {
+    You,
+    /// Whoever owns it, or the other one in a conversation of two.
+    Owner(String),
+    /// Whoever owns it isn't in there.
+    #[default]
+    Nobody,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingChange {
+    /// Another one for each line. It stays while more of the same comes.
+    pub id: String,
     /// "Ada removed Cara".
     pub text: String,
     /// When, in Unix seconds; 0 where that isn't known. The last time, where
@@ -389,23 +381,25 @@ pub struct MissingChange {
     /// Somebody, or a device, that is out here is in there, and reads along
     /// until removed again.
     pub is_in: bool,
-    /// Nothing is missing: it was done there, by somebody who may not by what
-    /// this device knows. `again` says who undoes it.
+    /// Nothing is missing: it was done there since. `again` says who undoes
+    /// it.
     pub undue: bool,
+    /// By somebody who may: it stays unless the person wants otherwise.
+    pub by_right: bool,
     pub again: Again,
 }
 
 /// Who does it again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Again {
-    /// This device, as soon as the person goes on.
+    /// This device, as the person starts over, if they want it.
     Here,
-    /// The app of who did it, by itself.
+    /// The app of whom it is about, by itself.
     Theirs(String),
     /// The person, by hand.
     You,
-    /// Some who may.
-    Ask(Vec<String>),
+    /// It comes with starting over ([`super::starting`]).
+    Itself,
     Nobody,
 }
 
@@ -419,14 +413,26 @@ pub(crate) struct Both<'a> {
     /// As both last were.
     then: &'a Community,
     onward: &'a Onward,
-    /// Nobody is told to ask them: they did there what they may not, or it
-    /// isn't certain who they are, or that they may be in there.
-    doubted: BTreeSet<PublicKey>,
+    /// What the person chose, once they started over.
+    starting: Option<&'a Starting>,
+}
+
+impl Both<'_> {
+    /// Whether the person wants `missing` done again, or undone. Before they
+    /// said so, whether this device can do it is to be found out.
+    fn wants(&self, missing: &Missing, by_right: bool) -> bool {
+        self.starting.is_none_or(|starting| {
+            let mark = missing.mark();
+            match by_right {
+                true => starting.undo.contains(&mark),
+                false => !starting.leave.contains(&mark),
+            }
+        })
+    }
 }
 
 pub(crate) struct Entry {
     at: Id,
-    hash: Hash,
     made: u64,
     author: PublicKey,
     /// None: of a kind this version doesn't know.
@@ -438,186 +444,90 @@ fn key(bytes: &[u8]) -> Option<PublicKey> {
 }
 
 impl Restoring {
-    /// What the server lacks where it went back to an older state and on
-    /// from there, while the person hasn't said whether to go on with it.
-    /// Until then this device shows what it has, and sends nothing.
-    pub fn went_on(&self) -> Option<WentOn> {
-        if !self.log_differs() || self.restored() != crate::Restored::Differs {
-            return None;
-        }
-        let parted = self.parted.as_ref();
-        Some(parted.map_or_else(
-            || WentOn {
-                looking: !self.unreadable,
-                ..WentOn::default()
-            },
-            |parted| parted.lacking.is.clone(),
-        ))
-    }
-
-    /// The person goes on with the server's state as [`Engine::went_on`] says
-    /// it as `id`: asked again should it lack more by the time it is
-    /// followed. This device does again what they may. False where nothing
-    /// is to be decided, or not yet, or it says something else by now.
-    pub fn go_on(&mut self, host: &mut RestoringHost<'_>, id: &str) -> bool {
-        if !self.log_differs() {
-            return false;
-        }
-        let shown = self.parted.as_ref();
-        let Some(parted) = shown.filter(|parted| parted.lacking.is.id == id) else {
-            return false;
+    /// Who says whether the log counts all the same.
+    fn decides(&self, view: &RestoringView<'_>, parted: &Parted, here: &Community) -> Decides {
+        let (ours, theirs) = (&*parted.ours, parted.onward.there());
+        let me = view.identity();
+        // Whether `who` may say so there as well.
+        let can = |who: &PublicKey| {
+            let there = theirs.key_here(who, ours);
+            there.is_some_and(|there| {
+                theirs.may_begin_anew(&there) || theirs.offered_to == Some(there)
+            }) || ours.owner_since(who, &parted.lost).is_some_and(|since| {
+                let time = view.now().max(theirs.head_time);
+                theirs.handed_to(who, &since, None, time)
+            })
         };
-        let mut agreed = { self.agreed.take() }
-            .filter(|agreed| agreed.is_for(parted))
-            .unwrap_or_else(|| Agreed::at(parted));
-        agreed.to(&parted.lacking.all);
-        self.agreed = Some(agreed);
-        self.read_split_anew(host);
-        true
-    }
-
-    /// The server's log was read from `after` on, where it parts from this
-    /// one, up to where `onward` is.
-    pub(crate) fn parted(
-        &mut self,
-        host: &mut RestoringHost<'_>,
-        after: u64,
-        entries: Vec<Signed>,
-        onward: Box<Onward>,
-    ) {
-        let both = usize::try_from(after)
-            .ok()
-            .and_then(|at| host.log().get(..=at));
-        let Some(Ok(base)) = both.map(Community::replay) else {
-            return self.cannot_read_split(host);
-        };
-        host.names_in_lost(self, &entries);
-        let mut parted = Parted {
-            after,
-            first: entries.first().map(entry_hash).unwrap_or_default(),
-            base: Box::new(base),
-            onward,
-            deleted: entries.iter().filter_map(deletes).collect(),
-            lacking: Lacking::default(),
-        };
-        let agreed = self.agreed.take();
-        let agreed = agreed.filter(|agreed| agreed.is_for(&parted));
-        let lacking = self.lacking(&host.view(), &parted, agreed.is_some());
-        parted.lacking = lacking;
-        // Whom it doesn't know goes on by a new invite.
-        let known = parted.onward.there().is_member(&host.identity());
-        let lacks = &parted.lacking.all;
-        let agrees = agreed.as_ref().is_some_and(|agreed| agreed.covers(lacks));
-        if known && (lacks.is_empty() || agrees) {
-            let chosen = Chosen {
-                again: parted.lacking.again.clone(),
-                left: match &agreed {
-                    Some(agreed) => afterwards(&parted.lacking.items, agreed),
-                    None => Vec::new(),
-                },
+        if ours.may_begin_anew(&me) {
+            return match theirs.is_member(&me) && can(&me) {
+                true => Decides::You,
+                false => Decides::Nobody,
             };
-            if host.go_on_with(self, entries, chosen) {
-                return;
-            }
         }
-        self.agreed = agreed;
-        self.parted = Some(parted);
-        self.tell_restored(host);
-        host.event(Event::CommunityChanged);
-    }
-
-    /// The server took `entry` meanwhile: it may be what was missing.
-    pub(crate) fn parted_goes_on(&mut self, host: &mut RestoringHost<'_>, entry: &Signed) {
-        let Some(mut parted) = self.parted.take() else {
-            return;
-        };
-        if parted.onward.take(entry).is_ok() {
-            parted.deleted.extend(deletes(entry));
-            host.names_in_lost(self, [entry]);
-            let mut lacking = self.lacking(&host.view(), &parted, false);
-            let before = &parted.lacking;
-            let id = std::mem::replace(&mut lacking.is.id, before.is.id.clone());
-            if lacking.is != before.is || lacking.all != before.all {
-                // What was shown can still be agreed to where that holds for
-                // this as well.
-                let mut shown = Agreed::at(&parted);
-                shown.to(&before.all);
-                if !shown.covers(&lacking.all) {
-                    lacking.is.id = id;
-                }
-                host.event(Event::CommunityChanged);
-            }
-            parted.lacking = lacking;
-        }
-        let all = &parted.lacking.all;
-        let agreed = self.agreed.as_ref();
-        let agrees = agreed.is_some_and(|agreed| agreed.is_for(&parted) && agreed.covers(all));
-        let settled = all.is_empty() || agrees;
-        self.parted = Some(parted);
-        if settled && self.split.is_none() {
-            self.read_split_anew(host);
+        match ours.acts_as_owner(&ours.owner) && can(&ours.owner) {
+            true => Decides::Owner(self.who_in(view, here, &ours.owner)),
+            false => Decides::Nobody,
         }
     }
 
-    /// `goes_on`: the person may have agreed to it, so that all is wanted that
-    /// this device does then.
-    pub(super) fn lacking(
-        &self,
-        view: &RestoringView<'_>,
-        parted: &Parted,
-        goes_on: bool,
-    ) -> Lacking {
-        let theirs = parted.onward.there();
+    /// What the log lacks, and what of it this device does again.
+    pub(super) fn lacking(&self, view: &RestoringView<'_>, parted: &Parted) -> Lacking {
+        let (ours, theirs) = (&*parted.ours, parted.onward.there());
         let mut found = Lacking::default();
-        found.is.readable = true;
-        found.is.id = format!("{:x}", crate::random_below(u64::MAX));
-        let Some(ours) = &view.community() else {
-            return found;
-        };
         // With what was removed here still in it, which has its name there.
         let there = names::shown(theirs, view.names_keys());
         let then = names::shown(&parted.base, view.names_keys());
         let here = names::shown(ours, view.names_keys());
-        let me = view.identity();
         let onward = &parted.onward;
-        let lacks = ours.lacked_by(theirs, &parted.base, view.now());
-        let undue = onward.stands(&lacks, view.now());
-        let about = lacks.iter().filter_map(|lack| lack.there);
-        let targets = undue.iter().filter_map(|stands| match stands.what {
-            Undue::Member(who) | Undue::Keys(who) | Undue::Recovery(who) => Some(who),
-            _ => None,
-        });
-        let authors = undue.iter().filter_map(|stands| Some(stands.by?.author));
+        let now = view.now();
+        let starting = self.starting.as_ref().filter(|s| s.is_for(parted));
+        let decides = self.decides(view, parted, &here);
+        let mine = decides == Decides::You;
+        found.is.readable = true;
+        found.is.decides = decides;
+        found.is.starting = starting.is_some();
+        found.is.given = parted.given;
+        match ours.word_on(theirs, &parted.entries) {
+            Word::Nothing | Word::Counts(_) => {}
+            Word::KnewLess(_) => found.is.knew_less = true,
+            Word::NotTheOwner(who) => {
+                found.is.not_the_owner = Some(self.name_of(view, parted, &who));
+            }
+        }
+        let mut lacks = ours.lacked_by(theirs, &parted.base, now);
+        lacks.sort_by_key(|lack| weight_of(&lack.what));
+        let stands = onward.stands(&lacks, now);
         let both = Both {
             onward,
-            doubted: about.chain(targets).chain(authors).collect(),
             base: &parted.base,
             ours,
             theirs,
             here: &here,
             there: &there,
             then: &then,
+            starting,
         };
-        let from = usize::try_from(parted.after + 1).unwrap_or(usize::MAX);
         let opened = |signed: &Signed| {
             let (entry, author) = open_entry(signed).ok()?;
             Some(Entry {
                 at: entry.sequence,
-                hash: entry_hash(signed),
                 made: entry.created_at,
                 author,
                 change: entry.change,
             })
         };
-        let lost: Vec<Entry> = view.log().iter().skip(from).filter_map(opened).collect();
+        let lost: Vec<Entry> = parted.lost.iter().filter_map(opened).collect();
         let mut next = theirs.clone();
         for lack in &lacks {
             let made = lost.iter().rfind(|entry| both.did(entry, &lack.what));
             let by = made.map(|entry| entry.author);
             let said = self.text_of(view, &both, lack, by);
-            let again = self.again(view, &both, lack, &lost, &mut next, &mut found.again);
             let missing = Missing::State(lack.what.clone());
-            found.all.insert(missing.clone(), None);
+            let again = match both.wants(&missing, false) {
+                true => self.again(view, &both, lack, &lost, &mut next, &mut found.again),
+                false => Again::Nobody,
+            };
+            found.weighs = true;
             found.items.push(Item {
                 missing,
                 by,
@@ -634,16 +544,17 @@ impl Restoring {
                         | Lacked::Devices(_)
                 ),
                 undue: false,
+                by_right: false,
                 again,
             });
         }
-        self.deletions_lacked(view, parted, &both, &lost, &mut found);
-        self.undue(view, &both, &undue, &lost, &mut next, &mut found, goes_on);
+        self.deletions_lacked(view, parted, &both, &lost, &mut next, &mut found);
+        self.undue(view, &both, &stands, &lost, &mut next, &mut found);
         for entry in &lost {
-            if both.is_so_there(entry, &me, &lacks) {
+            if both.is_so_there(entry, &lacks) {
                 continue;
             }
-            found.all.insert(Missing::Entry(entry.hash), None);
+            found.weighs = true;
             found.is.others += 1;
             if found.is.also.len() < ALSO_LISTED {
                 let did = entry
@@ -657,53 +568,116 @@ impl Restoring {
             true => ON_A_HEAVY_LINE,
             false => ON_A_LINE,
         };
-        let mut light = 0;
-        for (weight, line) in lines(&found.items, names) {
-            light += usize::from(weight >= LIGHT);
-            if light <= LISTED {
-                found.is.missing.push(line);
-            } else if line.undue {
-                found.is.others_done += line.count;
-            } else {
-                found.is.others += line.count;
-            }
+        if mine {
+            let (shown, marks) = lines_and_marks(&found.items, names);
+            (found.is.missing, found.said) = (shown, marks);
         }
+        let mut is = DefaultHasher::new();
+        for line in &found.is.missing {
+            line.id.hash(&mut is);
+            // More of the same by whoever may not do it doesn't count as
+            // something else: nobody could start over while they go on.
+            (!line.undue).then_some(&line.text).hash(&mut is);
+        }
+        let tip = parted.lost.last().map(entry_hash);
+        (tip, parted.after, found.is.others).hash(&mut is);
+        found.is.id = format!("{:016x}", is.finish());
         found
     }
 
-    /// The messages moderators deleted that nobody deleted there: each app
-    /// deletes its own again.
+    /// Whoever has `key` in the log of `parted`.
+    pub(super) fn name_of(
+        &self,
+        view: &RestoringView<'_>,
+        parted: &Parted,
+        key: &PublicKey,
+    ) -> String {
+        let (ours, theirs) = (&*parted.ours, parted.onward.there());
+        let (c, key) = match ours.key_here(key, theirs) {
+            Some(here) => (ours, here),
+            None => (theirs, *key),
+        };
+        self.who_in(view, &names::shown(c, view.names_keys()), &key)
+    }
+
+    /// The invites this person made that the log lacks.
+    pub(super) fn own_invites_lost(&self, view: &RestoringView<'_>, parted: &Parted) -> usize {
+        let (ours, theirs) = (&*parted.ours, parted.onward.there());
+        let me = view.identity();
+        let lost = parted.lost.iter().filter_map(|signed| {
+            let (entry, author) = open_entry(signed).ok()?;
+            let Some(Change::CreateInvite(i)) = entry.change else {
+                return None;
+            };
+            let hash = Hash::try_from(i.code_hash.as_slice()).ok()?;
+            let stood = ours.invites.get(&hash).is_some_and(|i| !i.revoked);
+            (author == me && stood && !theirs.invites.contains_key(&hash)).then_some(())
+        });
+        lost.count()
+    }
+
+    /// The messages moderators deleted that nobody deleted there. Whoever starts
+    /// over deletes them again for all of them.
     pub(super) fn deletions_lacked(
         &self,
         view: &RestoringView<'_>,
         parted: &Parted,
         both: &Both,
         lost: &[Entry],
+        next: &mut Community,
         found: &mut Lacking,
     ) {
-        let mut of: Vec<(PublicKey, u64, usize, Hash)> = Vec::new();
+        struct Of {
+            at: u64,
+            count: usize,
+            again: Again,
+        }
+        let mut of: Vec<(PublicKey, Of)> = Vec::new();
+        let gone = |id: u64| {
+            let mut lost = view.numbers_lost().iter();
+            lost.any(|lost| id > lost.after && id <= lost.through)
+        };
         for entry in lost {
             let Some(message) = entry.change.as_ref().and_then(deleted_by) else {
                 continue;
             };
-            // Its channel is deleted there.
-            if parted.deleted.contains(&message) || !both.theirs.channels.contains_key(&message.0) {
+            // Its channel is deleted there, or was never made, or the server
+            // lost the message too.
+            let there = message.0 <= parted.after && both.theirs.channels.contains_key(&message.0);
+            if parted.deleted.contains(&message) || !there || gone(message.1) {
                 continue;
             }
-            found.all.insert(Missing::Entry(entry.hash), None);
-            match of.iter_mut().find(|(by, ..)| *by == entry.author) {
-                Some((_, at, n, _)) => (*at, *n) = (entry.made, *n + 1),
-                None => of.push((entry.author, entry.made, 1, entry.hash)),
+            found.weighs = true;
+            let again = match both.wants(&Missing::Deletions(entry.author), false) {
+                true => {
+                    let change = Change::DeleteMessage(pb::DeleteMessage {
+                        channel: message.0,
+                        message_id: message.1.to_be_bytes().to_vec(),
+                    });
+                    self.who_does(view, both, change, true, next, &mut found.again)
+                }
+                false => Again::Nobody,
+            };
+            match of.iter_mut().find(|(by, _)| *by == entry.author) {
+                Some((_, of)) => (of.at, of.count) = (entry.made, of.count + 1),
+                None => of.push((
+                    entry.author,
+                    Of {
+                        at: entry.made,
+                        count: 1,
+                        again,
+                    },
+                )),
             }
         }
-        for (by, at, n, hash) in of {
+        for (by, Of { at, count, again }) in of {
             let who = self.name(view, both, &by);
-            let what = match n {
+            let what = match count {
                 1 => "a message".to_owned(),
                 n => format!("{n} messages"),
             };
             found.items.push(Item {
-                missing: Missing::Entry(hash),
+                missing: Missing::Deletions(by),
                 by: Some(by),
                 weight: LIGHT,
                 known: true,
@@ -711,10 +685,8 @@ impl Restoring {
                 at,
                 is_in: false,
                 undue: false,
-                again: match by == view.identity() {
-                    true => Again::Here,
-                    false => Again::Theirs(who),
-                },
+                by_right: false,
+                again,
             });
         }
     }
@@ -741,7 +713,7 @@ impl Restoring {
         lack: &Lack,
         lost: &[Entry],
         next: &mut Community,
-        again: &mut Vec<Change>,
+        again: &mut VecDeque<Change>,
     ) -> Again {
         let me = view.identity();
         let person = |key: &PublicKey| match both.ours.key_here(key, both.theirs) {
@@ -774,14 +746,7 @@ impl Restoring {
                 };
                 (kept, true)
             }
-            (Lacked::Owner, _) => {
-                let owner = both.theirs.owner;
-                let is_here = both.onward.here().key_here(&owner, both.theirs);
-                return match is_here.is_none() || both.doubted.contains(&owner) {
-                    true => Again::Nobody,
-                    false => Again::Ask(vec![self.name(view, both, &owner)]),
-                };
-            }
+            (Lacked::Owner, _) => return Again::Itself,
             (Lacked::Channel(channel), _) => {
                 let channel = *channel;
                 (Change::DeleteChannel(pb::DeleteChannel { channel }), false)
@@ -795,49 +760,32 @@ impl Restoring {
                 };
             }
         };
-        self.who_does(view, both, change, here, lack.there, next, again)
+        self.who_does(view, both, change, here, next, again)
     }
 
-    /// Who makes `change`: this device by itself if it may (`here`), or else
-    /// somebody by hand, but for `about`.
-    #[allow(clippy::too_many_arguments)]
+    /// Who makes `change`: this device by itself if it may (`here`), or else the
+    /// person by hand.
     pub(super) fn who_does(
         &self,
         view: &RestoringView<'_>,
         both: &Both,
         change: Change,
         here: bool,
-        about: Option<PublicKey>,
         next: &mut Community,
-        again: &mut Vec<Change>,
+        again: &mut VecDeque<Change>,
     ) -> Again {
-        let me = view.identity();
-        if here && self.takes(view, next, &change) {
-            again.push(change);
+        // The rest is found out once these are made.
+        if here && again.len() >= AT_ONCE {
             return Again::Here;
         }
-        let theirs = both.theirs;
-        let time = view.now().max(theirs.head_time);
-        if !here && theirs.takes_from(&me, &change, time) {
-            return Again::You;
+        if here && self.takes(view, next, &change) {
+            again.push_back(change);
+            return Again::Here;
         }
-        let manages =
-            |who: &PublicKey| theirs.acts_as_owner(who) || manages(theirs.base_permissions(who));
-        let others = theirs.members.keys();
-        let others = others.filter(|who| **who != me && Some(**who) != about && manages(who));
-        // Who may there by what somebody gave them who may not is no help.
-        let others =
-            others.filter(|who| !both.doubted.contains(who) && both.onward.is_as_there(who, time));
-        let may = others
-            .take(ASKED)
-            .filter(|who| theirs.takes_from(who, &change, time));
-        let names: Vec<String> = may
-            .take(NAMED)
-            .map(|who| self.name(view, both, who))
-            .collect();
-        match names.is_empty() {
-            true => Again::Nobody,
-            false => Again::Ask(names),
+        let time = view.now().max(both.theirs.head_time);
+        match !here && both.theirs.takes_from(&view.identity(), &change, time) {
+            true => Again::You,
+            false => Again::Nobody,
         }
     }
 
@@ -934,8 +882,8 @@ impl Restoring {
         }
     }
 
-    /// What was done there by nobody who may, by what this device knows.
-    #[allow(clippy::too_many_arguments)]
+    /// What was done there since. What somebody did who may weighs nothing, and
+    /// is only shown to whoever decides.
     pub(super) fn undue(
         &self,
         view: &RestoringView<'_>,
@@ -944,58 +892,39 @@ impl Restoring {
         lost: &[Entry],
         next: &mut Community,
         found: &mut Lacking,
-        goes_on: bool,
     ) {
         let mut whose = HashMap::new();
-        let mut like: HashMap<Act, (usize, Again)> = HashMap::new();
         for stands in all {
             let what = &stands.what;
+            let (by_right, weight) = (stands.by_right(), weight_of_undue(what));
+            if by_right && weight >= LIGHT {
+                continue;
+            }
+            found.weighs |= !by_right;
             let by = stands.by.map(|by| {
                 let author = whose.entry(by.author);
-                let author = author.or_insert_with(|| {
-                    let who = both.ours.first_known_as(&by.author, both.theirs);
-                    (who, self.unentitled(view, both, by, lost))
-                });
-                &*author
+                &*author.or_insert_with(|| self.unentitled(view, both, by, lost))
             });
-            let act = |who| Act {
-                who,
-                kind: std::mem::discriminant(what),
-                manages: match what {
-                    Undue::Role(_, id) | Undue::May(id) | Undue::RoleMade(id) => {
-                        let role = both.theirs.roles.get(id);
-                        role.is_some_and(|role| manages(role.permissions))
-                    }
-                    _ => false,
-                },
-                weighs: weight_of_undue(what) < LIGHT,
+            let missing = Missing::Undue(what.clone());
+            let again = match both.wants(&missing, by_right) {
+                true => self.undoes(view, both, what, next, found),
+                false => Again::Nobody,
             };
-            let act = by.map(|(who, _)| act(*who));
-            let tried = act.filter(|_| !goes_on).and_then(|act| like.get(&act));
-            let again = match tried {
-                Some((n, again)) if *n >= TRIED => again.clone(),
-                _ => self.undoes(view, both, what, next, found),
-            };
-            if let Some(act) = act {
-                let n = like.get(&act).map_or(0, |(n, _)| *n);
-                like.insert(act, (n + 1, again.clone()));
-            }
             let about = match what {
                 Undue::Role(who, _) | Undue::Member(who) | Undue::Gone(who) => Some(who),
                 Undue::Banned(who) | Undue::TimedOut(who) => Some(who),
                 _ => None,
             };
-            let missing = Missing::Undue(what.clone(), stands.by.map_or(0, |by| by.bits));
-            found.all.insert(missing.clone(), act);
             found.items.push(Item {
                 missing,
                 by: stands.by.map(|by| by.author),
-                weight: weight_of_undue(what),
+                weight,
                 known: about.is_some_and(|who| both.ours.knew_person(who, both.theirs)),
-                said: self.done(view, both, stands, by.map_or("somebody", |(_, by)| by)),
+                said: self.done(view, both, stands, by.map_or("somebody", String::as_str)),
                 at: stands.by.map_or(0, |by| by.at),
-                is_in: matches!(what, Undue::Member(_) | Undue::Keys(_)),
+                is_in: !by_right && matches!(what, Undue::Member(_) | Undue::Keys(_)),
                 undue: true,
+                by_right,
                 again,
             });
         }
@@ -1012,15 +941,8 @@ impl Restoring {
     ) -> Again {
         // Whether somebody else has their place is theirs to say.
         let by_hand = matches!(what, Undue::Keys(_) | Undue::Recovery(_));
-        let about = match what {
-            Undue::Member(who) | Undue::Keys(who) | Undue::Recovery(who) => Some(*who),
-            Undue::Role(who, _) | Undue::TimedOut(who) => Some(*who),
-            _ => None,
-        };
         match both.onward.undo(what, next) {
-            Some(change) => {
-                self.who_does(view, both, change, !by_hand, about, next, &mut found.again)
-            }
+            Some(change) => self.who_does(view, both, change, !by_hand, next, &mut found.again),
             None if matches!(what, Undue::Owner) => Again::Nobody,
             None => Again::You,
         }
@@ -1036,6 +958,9 @@ impl Restoring {
     ) -> String {
         let key = by.author;
         let name = self.name(view, both, &key);
+        if by.by_right {
+            return name;
+        }
         if let Some(here) = both.ours.key_here(&key, both.theirs) {
             if here != key {
                 return match name == "You" {
@@ -1044,7 +969,7 @@ impl Restoring {
                 };
             }
             let may = |c: &Community, key: &PublicKey| c.base_permissions(key);
-            let less = may(both.base, &key).minus(may(both.onward.here(), &here));
+            let less = may(both.base, &key).minus(may(both.ours, &here));
             let had = both.base.acts_as_owner(&key) && !both.ours.acts_as_owner(&here);
             return match had || !less.is_empty() {
                 true if name == "You" => "You, who may not do that any more,".to_owned(),
@@ -1107,6 +1032,7 @@ impl Restoring {
             Undue::Member(who) => {
                 let did = match both.ours.bans.contains_key(who) {
                     true => ", who is banned, got in",
+                    false if stands.by_right() => " joined",
                     false => " got in by a way that was closed",
                 };
                 own(self.name(view, both, who), did)
@@ -1234,7 +1160,22 @@ impl Restoring {
     }
 }
 
-fn deletes(signed: &Signed) -> Option<(Id, u64)> {
+/// [`lines`] as they are shown, and the things each says.
+fn lines_and_marks(
+    items: &[Item],
+    names: impl Fn(u8) -> usize,
+) -> (Vec<MissingChange>, HashMap<String, Vec<u64>>) {
+    let mut marks: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut shown = Vec::new();
+    for (_, line, alike) in lines_of(items, names) {
+        let all = alike.iter().map(|item| item.missing.mark()).collect();
+        marks.insert(line.id.clone(), all);
+        shown.push(line);
+    }
+    (shown, marks)
+}
+
+pub(super) fn deletes(signed: &Signed) -> Option<(Id, u64)> {
     deleted_by(&open_entry(signed).ok()?.0.change?)
 }
 
@@ -1324,8 +1265,7 @@ impl Both<'_> {
 
     /// Whether what `entry` gave or made is so there, or what it took is told
     /// by the states compared (`lacks`, or that nothing of it is missing).
-    /// What only its author has to do with counts for nobody else.
-    fn is_so_there(&self, entry: &Entry, me: &PublicKey, lacks: &[Lack]) -> bool {
+    fn is_so_there(&self, entry: &Entry, lacks: &[Lack]) -> bool {
         use pb::set_overwrite::Target;
         let Some(change) = &entry.change else {
             return false;
@@ -1395,6 +1335,8 @@ impl Both<'_> {
             | Change::DeleteRole(_)
             | Change::MoveRole(_)
             | Change::TakeOver(_)
+            // Stated again by whoever starts over now.
+            | Change::NewBeginning(_)
             // By themselves.
             | Change::DeleteMessage(_)
             // Names and places alone.
@@ -1453,14 +1395,8 @@ impl Both<'_> {
                 let mut all = self.there.roles.values();
                 all.any(|o| o.name == made.name)
             }),
-            // Somebody else's says nothing to this person.
-            Change::CreateInvite(i) => {
-                entry.author != *me
-                    || <Hash>::try_from(i.code_hash.as_slice()).is_ok_and(|hash| {
-                        ours.invites.get(&hash).is_none_or(|i| i.revoked)
-                            || theirs.invites.contains_key(&hash)
-                    })
-            }
+            // Whoever made it is told, and makes another.
+            Change::CreateInvite(_) => true,
             Change::Join(_) => {
                 !ours.has_person(&entry.author, theirs) || theirs.knew_person(&entry.author, ours)
             }
@@ -1527,35 +1463,19 @@ impl Both<'_> {
 }
 
 #[cfg(test)]
-impl Restoring {
-    /// The server's log is read from `after` on, `entries` all of it.
-    pub(crate) fn reads_on(
-        &mut self,
-        host: &mut RestoringHost<'_>,
-        after: u64,
-        entries: Vec<Signed>,
-    ) {
-        let at = usize::try_from(after).unwrap();
-        let base = Community::replay(&host.log()[..=at]).unwrap();
-        let ours = host.community().cloned().unwrap();
-        let mut onward = Box::new(Onward::new(base, ours, &host.log()[at + 1..]));
-        for entry in &entries {
-            onward.take(entry).unwrap();
-        }
-        self.parted(host, after, entries, onward);
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use moose_core::community::invite_code_hash;
+    use moose_core::community::{beginning, invite_code_hash};
     use moose_core::identity::{RecoveryKey, sign_recovery_change, sign_rotation};
     use moose_core::keys::SigningKey;
+    use moose_proto::v1::ErrorCode;
+    use moose_proto::v1::client_frame::Request;
+    use moose_proto::v1::response::Result as Reply;
 
     use super::*;
     use crate::names::names_keys::document_for;
     use crate::names::names_keys::{Read, channel};
-    use crate::signing::{first_certificate, sign_entry};
+    use crate::signing::{first_certificate, listing, sign_entry, updates};
+    use crate::{Event, Pending};
 
     const A: Permissions = Permissions::SEND_MESSAGES;
     const B: Permissions = Permissions::ATTACH_FILES;
@@ -1600,9 +1520,65 @@ mod tests {
         r.e.went_on().unwrap()
     }
 
-    fn goes_on(r: &mut Read) -> bool {
-        let shown = r.e.went_on().unwrap_or_default();
-        r.e.go_on(&shown.id)
+    /// The lines ticked unless the person wants otherwise.
+    fn ticked(is: &WentOn) -> Vec<String> {
+        let ticked = { is.missing.iter() }.filter(|m| m.again == Again::Here && !m.by_right);
+        ticked.map(|m| m.id.clone()).collect()
+    }
+
+    /// The person starts over and wants the lines `done`, and the server takes
+    /// each step. What was done again or undone, before they said that the log
+    /// counts.
+    fn starts(r: &mut Read, there: &mut There, done: &[String]) -> Vec<Change> {
+        let id = lacks(r).id;
+        assert!(r.e.start_over(&id, done), "{:?}", lacks(r));
+        let (mut made, mut said) = (Vec::new(), false);
+        while let Some(change) = a_step(r, there) {
+            match change {
+                Change::NewBeginning(_) => said = true,
+                change => {
+                    assert!(!said, "what says that it counts comes last");
+                    made.push(change);
+                }
+            }
+        }
+        assert!(said, "{made:?} {:?}", r.e.events());
+        made
+    }
+
+    /// The server takes the next step, if there is one.
+    fn a_step(r: &mut Read, there: &mut There) -> Option<Change> {
+        // The connection takes so many requests a second.
+        r.e.tick(r.e.now_ms() + 2_000);
+        let mut asked = r.requests().into_iter();
+        let entry = asked.find_map(|(_, request)| match request {
+            Request::SubmitEntry(s) => s.entry,
+            _ => None,
+        })?;
+        there.state.apply(&entry).unwrap();
+        there.entries.push(entry.clone());
+        r.answer(
+            |p| matches!(p, Pending::StartOver),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        open_entry(&entry).unwrap().0.change
+    }
+
+    /// The server's log is read once more; whether this device follows it.
+    fn follows(r: &mut Read, there: &There) -> bool {
+        r.e.restoring.split = None;
+        r.e.reads_on(there.after, there.entries.clone());
+        r.log().head_hash == there.state.head_hash
+    }
+
+    /// The person wants what is ticked, and starts over: what this device did
+    /// before it followed.
+    fn starts_over(r: &mut Read, there: &mut There) -> Vec<Change> {
+        let done = ticked(&lacks(r));
+        let made = starts(r, there, &done);
+        assert!(follows(r, there));
+        assert!(r.e.went_on().is_none());
+        made
     }
 
     fn asked(r: &Read) -> Vec<Change> {
@@ -1739,20 +1715,18 @@ mod tests {
             assert_eq!(followed, again.is_none(), "{case}");
             if again.is_some() {
                 let is = lacks(&r);
-                assert_eq!((is.missing.len(), is.others), (1, 0), "{case} {is:?}");
-                assert_eq!(is.missing[0].again, Again::Here, "{case}");
-                assert!(asked(&r).is_empty(), "{case}");
-                assert!(goes_on(&mut r));
-                r.e.restoring.split = None;
-                r.e.reads_on(there.after, there.entries.clone());
+                let missing: Vec<_> = is.missing.iter().filter(|m| !m.by_right).collect();
+                assert_eq!((missing.len(), is.others), (1, 0), "{case} {is:?}");
+                assert_eq!(missing[0].again, Again::Here, "{case}");
+                let made = starts_over(&mut r, &mut there);
+                assert_eq!(made, Vec::from_iter(again), "{case}");
             }
             assert_eq!(r.log().head_hash, there.state.head_hash, "{case}");
-            assert_eq!(asked(&r), Vec::from_iter(again), "{case}");
+            assert!(asked(&r).is_empty(), "{case}");
         }
     }
 
-    /// Nobody is asked where the server lacks only names, looks and others'
-    /// new invites. Every other kind of change asks.
+    /// Nobody is asked where the server lacks only names, looks and new invites. Every other kind of change asks.
     #[test]
     fn only_what_takes_nothing_and_decides_nothing_is_passed_over() {
         let community = |set| Change::SetCommunity(set);
@@ -1761,7 +1735,7 @@ mod tests {
             ("a look", false),
             ("a channel's name", false),
             ("another's invite", false),
-            ("own invite", true),
+            ("own invite", false),
             ("a new role", true),
             ("a new channel", true),
             ("a role given", true),
@@ -1859,16 +1833,16 @@ mod tests {
             assert_eq!(!there.is_read(&mut r), asks, "{what}");
             if asks {
                 let is = lacks(&r);
+                assert_eq!(is.decides, Decides::You, "{what}");
                 assert_eq!(is.missing.len() + is.others, 1, "{what} {is:?}");
             }
         }
     }
 
-    /// The person's yes is to what was shown: where the server lacks more by
-    /// the time it is followed, they are asked again, and not where it lacks
-    /// less.
+    /// Where the server lacks more by the time the person has started over, it is
+    /// done again as well, and where it lacks less, no more than is missing.
     #[test]
-    fn going_on_holds_for_no_more_than_was_shown() {
+    fn what_goes_on_there_while_somebody_starts_over_is_seen_to() {
         for more in [false, true] {
             let mut r = Read::owned();
             let by = r.owner_key();
@@ -1886,23 +1860,276 @@ mod tests {
             // It has the last of these already.
             there.write(&by, edits(others, Permissions::NONE));
             assert!(!there.is_read(&mut r));
-            let named = |r: &Read| lacks(r).missing.iter().map(|m| m.count).sum::<usize>();
-            assert_eq!(named(&r), 2);
-            assert!(goes_on(&mut r));
-            r.e.restoring.split = None;
+            let is = lacks(&r);
+            let named = is.missing.iter().filter(|m| !m.by_right);
+            assert_eq!(named.map(|m| m.count).sum::<usize>(), 2);
+            assert!(r.e.start_over(&is.id, &ticked(&is)));
+            // Somebody is faster than the first step.
+            let asked = r.requests();
+            let steps = asked
+                .iter()
+                .filter(|(_, r)| matches!(r, Request::SubmitEntry(_)));
+            assert_eq!(steps.count(), 1);
             match more {
-                // By when it is read, the role has that permission again.
                 true => there.write(&by, edits(others, B)),
                 false => there.write(&by, kick(eve.public())),
             };
-            r.e.reads_on(there.after, there.entries.clone());
-            let followed = r.log().head_hash == there.state.head_hash;
-            assert_eq!(followed, !more);
-            if more {
-                assert_eq!(named(&r), 3);
-                // Nor does it hold for the next time it is read.
-                assert!(!there.is_read(&mut r));
+            let stale = pb::Error {
+                code: ErrorCode::StaleHead as i32,
+                ..Default::default()
+            };
+            r.answer(|p| matches!(p, Pending::StartOver), Reply::Error(stale));
+            assert!(!follows(&mut r, &there), "nobody said so yet");
+            let mut made: Vec<Change> = std::iter::from_fn(|| a_step(&mut r, &mut there)).collect();
+            assert!(matches!(made.pop(), Some(Change::NewBeginning(_))));
+            let expected = match more {
+                true => vec![
+                    kick(eve.public()),
+                    edits(role, B),
+                    edits(others, Permissions::NONE),
+                ],
+                false => vec![edits(role, B)],
+            };
+            assert_eq!(made.len(), expected.len(), "{made:?}");
+            assert!(expected.iter().all(|e| made.contains(e)), "{made:?}");
+            assert!(follows(&mut r, &there));
+        }
+    }
+
+    /// What the person leaves out stays as it is there, and what somebody did
+    /// who may is undone where they want it.
+    #[test]
+    fn only_what_the_person_ticks_is_done() {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        let [eve, dave, bea] = [(); 3].map(|()| SigningKey::generate());
+        r.admit(&eve);
+        r.admit(&dave);
+        let mut there = There::at(&r);
+        r.write(&by, kick(eve.public()), None);
+        r.write(
+            &by,
+            Change::Ban(pb::Ban {
+                member: dave.public().to_vec(),
+                ..Default::default()
+            }),
+            None,
+        );
+        there.write(&by, invites(b"bea"));
+        there.write(&bea, joins(&bea, b"bea"));
+        assert!(!there.is_read(&mut r));
+        let is = lacks(&r);
+        let line = |text: &str| {
+            let found = is.missing.iter().find(|m| m.text.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {is:?}"))
+        };
+        assert!(is.missing[0].is_in);
+        assert!(!line("removed").by_right && !line("banned").by_right);
+        let joined = line(" joined");
+        assert!(joined.by_right && joined.again == Again::Here);
+        let done = [line("banned").id.clone(), joined.id.clone()];
+        let made = starts(&mut r, &mut there, &done);
+        assert!(follows(&mut r, &there));
+        assert_eq!(made.len(), 2, "{made:?}");
+        let c = r.log();
+        assert!(c.bans.contains_key(&dave.public()));
+        assert!(c.is_member(&eve.public()) && !c.is_member(&bea.public()));
+    }
+
+    /// An app that was closed half way goes on where it was, with what the
+    /// person chose.
+    #[test]
+    fn an_app_closed_half_way_goes_on() {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        let [eve, dave, ada] = [(); 3].map(|()| SigningKey::generate());
+        for (one, name) in [(&eve, "Eve"), (&dave, "Dave"), (&ada, "Ada")] {
+            comes_as(&mut r, one, name);
+        }
+        r.write(&by, makes_role("helpers", A), None);
+        r.write(&by, of(&dave, &[r.log().head_sequence]), None);
+        let mut there = There::at(&r);
+        let ban = pb::Ban {
+            member: ada.public().to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, kick(eve.public()), None);
+        r.write(&by, Change::Ban(ban), None);
+        r.write(&by, of(&dave, &[]), None);
+        there.write(&by, channel("meanwhile"));
+        assert!(!there.is_read(&mut r));
+        let is = lacks(&r);
+        let ban = is.missing.iter().find(|m| m.text.contains("banned"));
+        assert!(r.e.start_over(&is.id, &[ban.unwrap().id.clone()]));
+        let first = a_step(&mut r, &mut there);
+        assert!(matches!(first, Some(Change::Ban(_))), "{first:?}");
+        // As the app starts again: what it kept, and nothing that is under way.
+        let kept = r.e.restoring.starting.as_ref().unwrap().saved();
+        let kept = crate::restoring::starting::Starting::of(kept).unwrap();
+        (r.e.restoring.starting, r.e.restoring.parted) = (Some(kept), None);
+        r.requests();
+        assert!(!follows(&mut r, &there));
+        assert!(lacks(&r).starting);
+        let next = a_step(&mut r, &mut there);
+        assert!(matches!(next, Some(Change::NewBeginning(_))), "{next:?}");
+        assert!(follows(&mut r, &there));
+        assert!(r.e.restoring.starting.is_none());
+        assert!(r.log().is_member(&eve.public()), "they left that as it is");
+    }
+
+    /// The server went back to before this device was added to the owner's
+    /// account: its document goes first, as the log takes nothing else of it.
+    #[test]
+    fn a_device_the_log_no_longer_lists_puts_its_document_there_first() {
+        let mut r = Read::owned();
+        let (by, mine) = (r.owner_key(), r.e.keys().device.public());
+        let eve = SigningKey::generate();
+        r.admit(&eve);
+        let phone = SigningKey::generate().public();
+        let without = listing(&r.e, 2, &[phone], &[]);
+        r.write(&by, updates(without), None);
+        let mut there = There::at(&r);
+        let with = listing(&r.e, 3, &[phone, mine], &[]);
+        r.e.keys_mut().document = with.clone();
+        r.write(&by, updates(with.clone()), None);
+        r.write(&by, kick(eve.public()), None);
+        let other = Change::SetNickname(pb::SetNickname {
+            member: eve.public().to_vec(),
+            nickname: "still here".into(),
+            ..Default::default()
+        });
+        there.write(&eve, other);
+        assert!(!there.is_read(&mut r));
+        let made = starts_over(&mut r, &mut there);
+        assert_eq!(made, [updates(with), kick(eve.public())]);
+    }
+
+    /// Only whoever owns the community is shown what is missing and can start
+    /// over; a member's app follows once they did, and not before.
+    #[test]
+    fn a_member_waits_for_the_owner_and_then_follows() {
+        let mut r = Read::joined();
+        let by = r.owner_key();
+        let [eve, mallory] = [(); 2].map(|()| SigningKey::generate());
+        comes_as(&mut r, &eve, "Eve");
+        with_mallory(&mut r, &mallory);
+        let mut there = There::at(&r);
+        r.write(&by, kick(eve.public()), None);
+        there.write(&by, channel("meanwhile"));
+        assert!(!there.is_read(&mut r));
+        let is = lacks(&r);
+        assert!(matches!(is.decides, Decides::Owner(_)), "{is:?}");
+        assert!(is.missing.is_empty() && is.readable);
+        assert!(!r.e.start_over(&is.id, &[]), "it isn't theirs to say");
+        let all = r.e.log()[usize::try_from(there.after).unwrap() + 1..].to_vec();
+        let says = |there: &mut There, who: &SigningKey, known: &[Signed]| {
+            for said in beginning::beginnings(there.after, known) {
+                let (next, head) = (there.state.head_sequence + 1, Some(there.state.head_hash));
+                let at = there.state.head_time;
+                let entry = sign_entry(who, next, head, at, Change::NewBeginning(said));
+                there.state.apply(&entry)?;
+                there.entries.push(entry);
             }
+            Ok::<(), moose_core::community::EntryError>(())
+        };
+        // Nobody else can, administrator or not: no log takes it.
+        assert!(says(&mut there, &mallory, &all).is_err());
+        assert!(!there.is_read(&mut r));
+        // The owner, without knowing what this app does.
+        let mut less = There::at(&r);
+        less.write(&by, channel("another"));
+        says(&mut there, &by, &less.entries).unwrap();
+        assert!(!there.is_read(&mut r));
+        assert!(lacks(&r).knew_less);
+        says(&mut there, &by, &all).unwrap();
+        r.e.events_mut().clear();
+        assert!(there.is_read(&mut r));
+        assert!(r.log().is_member(&eve.public()));
+        let told = r.e.events().iter().any(|e| {
+            matches!(e, Event::ChangeLost { message }
+                if message.contains("removed Eve") && message.contains("no longer counts"))
+        });
+        assert!(told, "{:?}", r.e.events());
+    }
+
+    /// The community was handed to this person in what the server lost, or
+    /// offered to them before and taken over in it: they can start over, and
+    /// own it there then.
+    #[test]
+    fn whoever_became_the_owner_in_what_was_lost_starts_over() {
+        for offered_before in [false, true] {
+            let recovery = RecoveryKey::generate();
+            let mut ada = Read::owned_with(&recovery);
+            let by = ada.owner_key();
+            let mut r = ada.beside(crate::engine::tests::engine_of(&RecoveryKey::generate()));
+            for entry in ada.e.log() {
+                r.e.take_entry(entry);
+            }
+            let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
+            let eve = SigningKey::generate();
+            let both = |ada: &mut Read, r: &mut Read, who: &SigningKey, change: Change| {
+                ada.write(who, change, None);
+                let entry = ada.e.log().last().unwrap().clone();
+                r.e.take_entry(&entry);
+            };
+            both(&mut ada, &mut r, &by, invites(b"me"));
+            let join = Change::Join(pb::Join {
+                invite_code: b"me".to_vec(),
+                identity_document: Some(document_for(&r.e, &me)),
+                ..Default::default()
+            });
+            both(&mut ada, &mut r, &me, join);
+            both(&mut ada, &mut r, &by, invites(b"eve"));
+            both(&mut ada, &mut r, &eve, joins(&eve, b"eve"));
+            r.e.set_member(true);
+            r.e.set_signed_in(true);
+            let mut there = There::at(&r);
+            let offer = ada.log().offer(&recovery, &me.public()).unwrap();
+            both(&mut ada, &mut r, &by, Change::SetCommunity(offer));
+            if offered_before {
+                there = There::at(&r);
+            }
+            let from = by.public().to_vec();
+            both(
+                &mut ada,
+                &mut r,
+                &me,
+                Change::TakeOver(pb::TakeOver { from }),
+            );
+            assert_eq!(r.log().owner, me.public());
+            both(&mut ada, &mut r, &me, kick(eve.public()));
+            there.write(
+                &eve,
+                Change::SetNickname(pb::SetNickname {
+                    member: eve.public().to_vec(),
+                    nickname: "still here".into(),
+                    ..Default::default()
+                }),
+            );
+            assert!(!there.is_read(&mut r));
+            let is = lacks(&r);
+            assert_eq!(is.decides, Decides::You, "{is:?}");
+            let owner = is.missing.iter().find(|m| m.text == "You became the owner");
+            assert_eq!(owner.unwrap().again, Again::Itself);
+            let id = is.id.clone();
+            assert!(r.e.start_over(&id, &ticked(&is)));
+            let first = a_step(&mut r, &mut there);
+            match offered_before {
+                true => assert!(matches!(first, Some(Change::TakeOver(_))), "{first:?}"),
+                false => assert!(
+                    matches!(&first, Some(Change::NewBeginning(b)) if b.owner_since.is_some()),
+                    "{first:?}"
+                ),
+            }
+            assert_eq!(there.state.owner, me.public());
+            // That alone says nothing of what the log lacks.
+            assert!(!there.is_read(&mut ada));
+            assert!(!follows(&mut r, &there));
+            let rest: Vec<Change> = std::iter::from_fn(|| a_step(&mut r, &mut there)).collect();
+            assert_eq!(rest[0], kick(eve.public()), "{rest:?}");
+            assert!(follows(&mut r, &there));
+            // And whoever owned it before follows them.
+            assert!(there.is_read(&mut ada));
         }
     }
 
@@ -1925,7 +2152,8 @@ mod tests {
         let later = r.e.now_ms() + crate::restoring::split::LOOKS_MS;
         r.e.tick(later);
         assert!(r.e.went_on().is_some() && looks(&r));
-        assert!(!goes_on(&mut r));
+        let shown = r.e.went_on().unwrap_or_default();
+        assert!(!r.e.start_over(&shown.id, &[]));
         for _ in 0..3 {
             r.e.split_read(None);
             assert!(r.e.restoring.split.is_none() && looks(&r));
@@ -1975,24 +2203,17 @@ mod tests {
         };
         assert_eq!(missing.text, "You removed Cara");
         assert!(missing.is_in && missing.again == Again::Here);
-        assert!(goes_on(&mut r));
-        r.e.restoring.split = None;
-        r.e.reads_on(there.after, there.entries.clone());
-        assert_eq!(asked(&r), [kick(new.public())]);
+        assert_eq!(starts_over(&mut r, &mut there), [kick(new.public())]);
     }
 
-    /// What `r` is told was done by nobody who may, and what it undoes once
-    /// its person goes on.
-    fn undue(there: &There, r: &mut Read) -> (Vec<(String, Again)>, Vec<Change>) {
+    /// What `r` is told was done by nobody who may, and what it does once its
+    /// person starts over.
+    fn undue(there: &mut There, r: &mut Read) -> (Vec<(String, Again)>, Vec<Change>) {
         assert!(!there.is_read(r), "never in silence");
         let is = lacks(r);
-        let told = is.missing.iter().filter(|m| m.undue);
+        let told = is.missing.iter().filter(|m| m.undue && !m.by_right);
         let told = told.map(|m| (m.text.clone(), m.again.clone())).collect();
-        assert!(goes_on(r));
-        r.e.restoring.split = None;
-        r.e.reads_on(there.after, there.entries.clone());
-        assert_eq!(r.log().head_hash, there.state.head_hash);
-        (told, asked(r))
+        (told, starts_over(r, there))
     }
 
     fn invites(code: &[u8]) -> Change {
@@ -2035,9 +2256,10 @@ mod tests {
     }
 
     /// Whoever was offered the community and isn't any more takes it over at
-    /// a server that was put back to before the offer was ended.
+    /// a server that was put back to before the offer was ended. They can't say
+    /// that it counts.
     #[test]
-    fn an_offer_taken_back_and_taken_up_there_is_named() {
+    fn an_offer_taken_back_and_taken_up_there_hands_nothing_over() {
         let recovery = RecoveryKey::generate();
         let mut r = Read::owned_with(&recovery);
         let by = r.owner_key();
@@ -2057,12 +2279,16 @@ mod tests {
             from: by.public().to_vec(),
         };
         there.write(&mallory, Change::TakeOver(takes));
-        let (told, asks) = undue(&there, &mut r);
-        let [(text, again)] = &told[..] else {
-            panic!("{told:?}");
-        };
-        assert!(text.contains("took over the community"), "{text}");
-        assert_eq!((again, asks), (&Again::Nobody, vec![]));
+        assert!(!there.is_read(&mut r));
+        let is = lacks(&r);
+        assert_eq!(is.decides, Decides::Nobody, "{is:?}");
+        assert!(!r.e.start_over(&is.id, &[]));
+        let lost = r.e.log()[usize::try_from(there.after).unwrap() + 1..].to_vec();
+        for said in beginning::beginnings(there.after, &lost) {
+            there.write(&mallory, Change::NewBeginning(said));
+        }
+        assert!(!there.is_read(&mut r), "by somebody who isn't the owner");
+        assert!(lacks(&r).not_the_owner.is_some());
     }
 
     /// Whoever may not manage members any more by what this device knows gives
@@ -2111,7 +2337,7 @@ mod tests {
                 assert!(there.is_read(&mut r), "{case}");
                 continue;
             }
-            let (told, asks) = undue(&there, &mut r);
+            let (told, asks) = undue(&mut there, &mut r);
             let [(text, again)] = &told[..] else {
                 panic!("{case} {told:?}");
             };
@@ -2177,7 +2403,7 @@ mod tests {
         });
         there.write(&new, takes);
         there.write(&new, changes(&new));
-        let (told, _) = undue(&there, &mut r);
+        let (told, _) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
             told[0].0.contains("by a recovery key that was replaced"),
@@ -2219,7 +2445,7 @@ mod tests {
             }
             let code: &[u8] = if case == "anybody" { b"" } else { b"way" };
             there.write(&eve, joins(&eve, code));
-            let (told, asks) = undue(&there, &mut r);
+            let (told, asks) = undue(&mut there, &mut r);
             let is = |text: &str| told.iter().any(|(told, _)| told.contains(text));
             assert!(is("got in by a way that was closed"), "{case} {told:?}");
             assert!(asks.contains(&kick(eve.public())), "{case} {asks:?}");
@@ -2255,7 +2481,7 @@ mod tests {
         there.write(&eve, edits(made + 1, B));
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
-        assert!(is.missing.iter().all(|m| !m.undue), "{is:?}");
+        assert!(is.missing.iter().all(|m| !m.undue || m.by_right), "{is:?}");
     }
 
     /// What was given to somebody by a role that isn't here any more is named
@@ -2275,7 +2501,7 @@ mod tests {
         r.write(&by, Change::DeleteRole(pb::DeleteRole { role }), None);
         r.write(&by, kick(mallory.public()), None);
         there.write(&mallory, edits(role, A.union(B)));
-        let (told, asks) = undue(&there, &mut r);
+        let (told, asks) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
         let last = asks.iter().rfind(|c| matches!(c, Change::EditRole(_)));
         assert_eq!(last, Some(&edits(role, Permissions::NONE)));
@@ -2307,27 +2533,21 @@ mod tests {
     /// was done since and by however many.
     #[test]
     fn what_weighs_is_named_before_the_many_that_do_not() {
-        let recovery = RecoveryKey::generate();
-        let mut r = Read::owned_with(&recovery);
+        let mut r = Read::owned();
         let by = r.owner_key();
-        let [mallory, eve, ada] = [(); 3].map(|()| SigningKey::generate());
+        let [mallory, eve] = [(); 2].map(|()| SigningKey::generate());
         let (admins, helpers) = with_mallory(&mut r, &mallory);
         r.admit(&eve);
-        r.admit(&ada);
         let many: Vec<SigningKey> = (0..22).map(|_| SigningKey::generate()).collect();
         for one in &many {
             r.admit(one);
             r.write(&by, of(one, &[admins]), None);
         }
-        let offer = r.log().offer(&recovery, &ada.public()).unwrap();
-        r.write(&by, Change::SetCommunity(offer), None);
         let mut there = There::at(&r);
         for one in &many {
             r.write(&by, of(one, &[]), None);
         }
         r.write(&by, kick(mallory.public()), None);
-        let from = by.public().to_vec();
-        r.write(&ada, Change::TakeOver(pb::TakeOver { from }), None);
         there.write(&mallory, of(&eve, &[helpers]));
         for n in 0..25 {
             there.write(&mallory, channel(&format!("c{n}")));
@@ -2338,8 +2558,7 @@ mod tests {
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
         let texts: Vec<&str> = is.missing.iter().map(|m| m.text.as_str()).collect();
-        assert!(texts[0].ends_with("became the owner"), "{texts:?}");
-        assert!(texts[2].ends_with(" removed Mallory"), "{texts:?}");
+        assert!(texts[0].ends_with(" removed Mallory"), "{texts:?}");
         assert!(
             texts
                 .iter()
@@ -2355,9 +2574,8 @@ mod tests {
             .iter()
             .filter(|m| m.text.contains(" made the channel "));
         let made: usize = lines.clone().map(|m| m.count).sum();
-        assert_eq!(lines.count(), LISTED, "{texts:?}");
-        assert_eq!((is.others, is.others_done), (0, 25 + 22 - made));
-        assert!(is.others_done > 0);
+        assert_eq!((lines.count(), made), (1 + 22, 25 + 22), "{texts:?}");
+        assert_eq!(is.others, 0);
 
         // By one person they are one line.
         there.entries.truncate(1 + 25);
@@ -2381,14 +2599,14 @@ mod tests {
             made.text.ends_with("the channel c4 and 20 others"),
             "{made:?}"
         );
-        assert_eq!((made.count, is.others, is.others_done), (25, 0, 0));
+        assert_eq!((made.count, is.others), (25, 0));
     }
 
-    /// Whoever goes on doing there what they may not keeps nobody from going
-    /// on, and so from removing them; what they did meanwhile is undone and
-    /// told. Something of another weight is asked about, once.
+    /// Whoever goes on doing there what they may not keeps nobody from starting
+    /// over, and so from removing them: more of the same is undone with the
+    /// rest. Something of another weight is shown before.
     #[test]
-    fn whoever_goes_on_without_a_right_keeps_nobody_from_going_on() {
+    fn whoever_goes_on_without_a_right_keeps_nobody_from_starting_over() {
         let mut r = Read::owned();
         let by = r.owner_key();
         let [mallory, dave, eve] = [(); 3].map(|()| SigningKey::generate());
@@ -2408,57 +2626,54 @@ mod tests {
             r.e.parted_goes_on(&entry);
         }
         assert_eq!(lacks(&r).missing.iter().map(|m| m.count).sum::<usize>(), 12);
-        assert!(r.e.go_on(&shown), "what they saw still holds");
-        // As the server's log is read again.
-        let follows = |r: &mut Read, there: &There| {
-            r.e.restoring.split = None;
-            r.e.reads_on(there.after, there.entries.clone());
-            r.log().head_hash == there.state.head_hash
-        };
-        let again = |r: &mut Read, there: &There, what: &str| {
-            assert!(!follows(r, there), "{what}");
-            assert!(goes_on(r), "{what}");
-        };
-        there.write(&mallory, of(&eve, &[helpers]));
-        again(&mut r, &there, "somebody is made an administrator");
-        there.write(&dave, channel("dave"));
-        again(&mut r, &there, "by somebody else");
+        assert_eq!(lacks(&r).id, shown, "what they saw still holds");
         let one = SigningKey::generate();
-        there.write(&one, joins(&one, &[3]));
-        again(&mut r, &there, "somebody got in");
-        // More of the same, also by others who came by that way.
-        for n in 20..30_u8 {
-            there.write(&mallory, invites(&[n]));
-            let one = SigningKey::generate();
-            there.write(&one, joins(&one, &[n]));
+        let others: [(&SigningKey, Change, &str); 3] = [
+            (
+                &mallory,
+                of(&eve, &[helpers]),
+                "somebody is made an administrator",
+            ),
+            (&dave, channel("dave"), "by somebody else"),
+            (&one, joins(&one, &[3]), "somebody got in"),
+        ];
+        for (who, change, what) in others {
+            let shown = lacks(&r).id;
+            let entry = there.write(who, change);
+            r.e.parted_goes_on(&entry);
+            assert!(!r.e.start_over(&shown, &[]), "{what}");
+            assert_ne!(lacks(&r).id, shown, "{what}");
         }
         there.write(&mallory, channel("light"));
+        assert!(!follows(&mut r, &there));
+        let is = lacks(&r);
+        // More of the same, also by others who came by that way.
+        for n in 20..30_u8 {
+            let one = SigningKey::generate();
+            for (who, change) in [(&mallory, invites(&[n])), (&one, joins(&one, &[n]))] {
+                let entry = there.write(who, change);
+                r.e.parted_goes_on(&entry);
+            }
+        }
+        assert_eq!(lacks(&r).id, is.id);
         r.e.events_mut().clear();
+        let made = starts(&mut r, &mut there, &ticked(&is));
         assert!(follows(&mut r, &there), "{:?}", lacks(&r));
-        let asks = asked(&r);
-        assert_eq!(asks[0], kick(mallory.public()));
-        let kicks = asks.iter().filter(|c| matches!(c, Change::Kick(_)));
+        assert_eq!(made[0], kick(mallory.public()));
+        let kicks = made.iter().filter(|c| matches!(c, Change::Kick(_)));
         assert_eq!(kicks.count(), 12);
-        let ends = asks.iter().filter(|c| matches!(c, Change::RevokeInvite(_)));
+        let ends = made.iter().filter(|c| matches!(c, Change::RevokeInvite(_)));
         assert_eq!(ends.count(), 20);
-        let told: Vec<&String> = { r.e.events().iter() }
-            .filter_map(|e| match e {
-                Event::ChangeLost { message } => Some(message),
-                _ => None,
-            })
-            .collect();
-        let is_told = |text: &str| told.iter().any(|m| m.contains(text));
-        assert!(
-            is_told("made an invite that still works (10 times). That was"),
-            "{told:?}"
-        );
-        assert!(is_told("made the channel light."), "{told:?}");
+        let told = r.e.events().iter().any(|e| {
+            matches!(e, Event::ChangeLost { message } if message.contains("made the channel light."))
+        });
+        assert!(told, "{:?}", r.e.events());
     }
 
-    /// However much was written there, whoever knows what is missing can go
-    /// on: one person could write that much.
+    /// However much was written there, the owner can start
+    /// over: one person could write that much.
     #[test]
-    fn a_server_that_took_more_than_twenty_thousand_entries_since_can_be_gone_on_with() {
+    fn a_server_that_took_more_than_twenty_thousand_entries_since_can_be_started_over_from() {
         let mut r = Read::owned();
         let by = r.owner_key();
         let mallory = SigningKey::generate();
@@ -2473,12 +2688,13 @@ mod tests {
         }
         there.write(&mallory, of(&eve, &[helpers]));
         log.extend(there.entries.iter().cloned());
-        let head = pb::Head {
+        let head_of = |there: &There| pb::Head {
             sequence: there.state.head_sequence,
             hash: there.state.head_hash.to_vec(),
             ..Default::default()
         };
-        let reads = |r: &mut Read| {
+        let head = head_of(&there);
+        let reads = |r: &mut Read, log: &[Signed], head: &pb::Head| {
             let at = std::time::Instant::now();
             while let Some(after) = r.e.split_asks_after() {
                 let from = usize::try_from(after).unwrap() + 1;
@@ -2492,7 +2708,7 @@ mod tests {
         };
         r.e.found_to_differ();
         r.e.read_split_anew();
-        reads(&mut r);
+        reads(&mut r, &log, &head);
         let is = lacks(&r);
         assert!(is.readable);
         assert!(is.missing.iter().any(|m| m.count == 20_500), "{is:?}");
@@ -2501,11 +2717,15 @@ mod tests {
                 .iter()
                 .any(|m| m.text.contains("an administrator"))
         );
-        // A press reads it anew.
-        assert!(goes_on(&mut r));
-        reads(&mut r);
+        // Ending each of those invites would take a day.
+        let most = is.missing.iter().filter(|m| m.count < 20_500);
+        let most: Vec<String> = most.map(|m| m.id.clone()).collect();
+        let before = there.entries.len();
+        let made = starts(&mut r, &mut there, &most);
+        assert_eq!(made[0], kick(mallory.public()));
+        log.extend(there.entries[before..].iter().cloned());
+        reads(&mut r, &log, &head_of(&there));
         assert_eq!(r.log().head_hash, there.state.head_hash);
-        assert_eq!(asked(&r)[0], kick(mallory.public()));
     }
 
     /// Cara replaced their keys, and somebody leaves there by the old ones:
@@ -2537,7 +2757,7 @@ mod tests {
         r.write(&new, rotates, None);
         r.write(&by, of(&mallory, &[]), None);
         there.write(&cara, Change::Leave(pb::Leave::default()));
-        let (told, _) = undue(&there, &mut r);
+        let (told, _) = undue(&mut there, &mut r);
         let [(text, again)] = &told[..] else {
             panic!("{told:?}");
         };
@@ -2558,46 +2778,9 @@ mod tests {
                 }),
             );
         }
-        let (told, _) = undue(&there, &mut r);
+        let (told, _) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].0.ends_with("changed 2 other things"), "{told:?}");
-    }
-
-    /// Nobody is told to ask whoever did there what they may not, nor whom
-    /// they gave the right to help.
-    #[test]
-    fn nobody_is_told_to_ask_whoever_may_not_do_it() {
-        for helps in [false, true] {
-            let mut r = Read::joined();
-            let by = r.owner_key();
-            let [mallory, eve, ada, cara] = [(); 4].map(|()| SigningKey::generate());
-            let (admins, helpers) = with_mallory(&mut r, &mallory);
-            for (one, name) in [(&eve, "Eve"), (&ada, "Ada"), (&cara, "Cara")] {
-                comes_as(&mut r, one, name);
-            }
-            r.write(&by, of(&ada, &[admins]), None);
-            let mut there = There::at(&r);
-            r.write(&by, of(&mallory, &[]), None);
-            r.write(&by, kick(cara.public()), None);
-            if !helps {
-                r.write(&by, of(&ada, &[]), None);
-            }
-            there.write(&mallory, of(&eve, &[helpers]));
-            assert!(!there.is_read(&mut r));
-            let is = lacks(&r);
-            let asked: Vec<&Vec<String>> = { is.missing.iter() }
-                .filter_map(|m| match &m.again {
-                    Again::Ask(who) => Some(who),
-                    _ => None,
-                })
-                .collect();
-            assert!(asked.len() >= 3, "{is:?}");
-            for name in ["Mallory", "Eve", "Ada", "Someone"] {
-                let named = asked.iter().any(|who| who.iter().any(|who| who == name));
-                let may = name == "Someone" || helps && name == "Ada";
-                assert_eq!(named, may, "{name} {is:?}");
-            }
-        }
     }
 
     /// A long log there is judged in a time that a person can wait for.
@@ -2620,7 +2803,7 @@ mod tests {
         }
         there.write(&mallory, of(&eve, &[helpers]));
         there.write(&mallory, Change::Leave(pb::Leave::default()));
-        let (told, _) = undue(&there, &mut r);
+        let (told, _) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
     }
 

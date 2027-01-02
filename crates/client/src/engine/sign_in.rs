@@ -159,6 +159,9 @@ impl Engine {
         self.outbox.sealing_reached();
         self.tokens_ended(ready.tokens_ended);
         self.compare_heads(ready.head.as_ref());
+        if ready.lost_given {
+            self.lost_was_given();
+        }
         self.set_restoring_replaced(ready.keys_replaced);
         self.session.holds_packages(&mut ready);
         // Sent on the last connection, they may have been stored.
