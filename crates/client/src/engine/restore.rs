@@ -179,6 +179,9 @@ impl Engine {
         engine
             .names
             .restore_waiting(&state.names_keys, &state.names_keys_from);
+        engine
+            .names
+            .restore_beside(std::mem::take(&mut state.sealed_names));
         engine.device.import_store(
             std::mem::take(&mut state.store)
                 .into_iter()

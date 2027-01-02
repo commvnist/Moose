@@ -38,6 +38,8 @@ fn name(pending: &Pending) -> &'static str {
         Pending::GiveBack { .. } => "GiveBack",
         Pending::GiveSteps { .. } => "GiveSteps",
         Pending::GiveLost { .. } => "GiveLost",
+        Pending::GiveNames { .. } => "GiveNames",
+        Pending::Names { .. } => "Names",
         Pending::Groups { .. } => "Groups",
         Pending::Head { .. } => "Head",
         Pending::Headlines { .. } => "Headlines",
@@ -192,6 +194,16 @@ fn cases() -> Vec<Case> {
         ),
         (
             || Pending::GiveLost,
+            Some(Reply::Ok(Default::default())),
+            false,
+        ),
+        (
+            || Pending::Names,
+            Some(Reply::Names(Default::default())),
+            false,
+        ),
+        (
+            || Pending::GiveNames,
             Some(Reply::Ok(Default::default())),
             false,
         ),
@@ -453,17 +465,22 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::OpenSet { handle: 1 },
+            || Pending::OpenSet {
+                opening: Box::new(crate::outbox::publishing::tests::opening()),
+            },
             Some(Reply::SetOpened(Default::default())),
             false,
         ),
         (
-            || Pending::Sets { channel: 1 },
+            || Pending::Sets {
+                channel: 1,
+                own: vec![],
+            },
             Some(Reply::Sets(Default::default())),
             false,
         ),
         (
-            || Pending::DropSet,
+            || Pending::DropSet { set: vec![] },
             Some(Reply::Ok(Default::default())),
             false,
         ),
@@ -556,5 +573,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 66, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 68, "a variant has no case: {seen:?}");
 }

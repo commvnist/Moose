@@ -5,6 +5,7 @@ mod engine;
 mod items;
 mod lies;
 mod log;
+mod masks;
 mod messages;
 mod raw;
 mod reaches;
@@ -31,6 +32,7 @@ pub fn all() -> Vec<Target> {
         }),
         ("log_raw", raw::log(), crate::raw::log),
         ("chain", chain::chain(), crate::chain::chain),
+        ("mask_entry", masks::entries(), crate::masks::entry),
         ("text_forms", texts::texts(), crate::texts::text),
         ("mls_in", messages::handed(), crate::group::handed),
         (

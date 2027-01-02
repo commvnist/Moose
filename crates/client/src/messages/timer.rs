@@ -244,6 +244,7 @@ mod tests {
             });
             let event = pb::Event {
                 event: Some(message),
+                names: Vec::new(),
             };
             let frame = Some(pb::server_frame::Frame::Event(event));
             pb::ServerFrame { space: 0, frame }.encode_to_vec()

@@ -393,6 +393,7 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
             });
             let request = Request::GetSendTokens(pb::GetSendTokens {
                 batches: batches.collect(),
+                places: vec![],
             });
             let frame = pb::ClientFrame {
                 request_id: 1_000 + i as u64,

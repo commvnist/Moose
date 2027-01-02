@@ -45,8 +45,17 @@ fn shows(app: &App, name: &str) -> bool {
 
 /// The log as `app` holds it, read with the keys `with` holds.
 fn read_by(app: &App, with: &App) -> Community {
+    shown_with(app, with.engine.kept_names_keys())
+}
+
+/// The same, read with `keys` and the names `app` was given.
+fn shown_with(app: &App, keys: impl IntoIterator<Item = names::NamesKey>) -> Community {
     let log = app.engine.community().unwrap();
-    names::shown(log, &NamesKeys::of(log, with.engine.kept_names_keys()))
+    let mut keys = NamesKeys::of(log, keys);
+    for (place, sealed) in app.engine.names_keys().all_sealed() {
+        keys.keep(place, sealed.to_vec());
+    }
+    names::shown(log, &keys)
 }
 
 fn members(app: &App) -> usize {
@@ -102,8 +111,10 @@ async fn names_written_after_a_ban_are_read_by_all_who_stay_and_not_by_who_went(
     let engine = Engine::restore(&away, DOMAIN).unwrap();
     let mut carol_app = App::connect(&server, engine, 0).await;
     run("the name", [&mut carol_app], |[a]| shows(a, "plans")).await;
-    let shown = carol_app.engine.shown_community().unwrap();
-    assert_eq!(shown.bans[&bob.id()], "spam");
+    let why = |app: &App| app.engine.shown_community().unwrap().bans[&bob.id()].clone();
+    assert_eq!(why(&owner), "spam");
+    // Carol may neither ban nor open the audit log: why isn't for her.
+    assert_eq!(why(&carol_app), PLACEHOLDER);
     // Bob, given the whole log and all his messages, reads neither.
     let read = read_by(&owner, &bob_app);
     assert_eq!(read.bans[&bob.id()], PLACEHOLDER);
@@ -115,8 +126,7 @@ async fn names_written_after_a_ban_are_read_by_all_who_stay_and_not_by_who_went(
 
     // Whoever joins by a link of now reads every name at once.
     let key = owner.engine.newest_names_key_held().unwrap();
-    let log = owner.engine.community().unwrap();
-    let shown = names::shown(log, &NamesKeys::of(log, [key]));
+    let shown = shown_with(&owner, [key]);
     assert!(shown.channels.values().all(|c| c.name != PLACEHOLDER));
     // And the page it opens is given the way to the community's name.
     let page = reqwest::Client::new()
@@ -193,9 +203,8 @@ async fn two_who_ban_two_at_once_name_two_keys_and_everyone_who_stays_reads_both
         a.iter().all(|a| shows(a, "plans"))
     })
     .await;
-    let log = carol_app.engine.community().unwrap();
     let key = carol_app.engine.names_key().unwrap();
-    let shown = names::shown(log, &NamesKeys::of(log, [key]));
+    let shown = shown_with(&carol_app, [key]);
     assert_eq!(shown.bans[&bob.id()], "spam");
     assert_eq!(shown.bans[&dave.id()], "threats");
 }
@@ -220,7 +229,7 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
     let held = NamesKeys::of(log, bob_app.engine.kept_names_keys());
     let (key, step) = names::next_step(owner.secrets.newest(), log, &held);
     let mut change = channel("plans");
-    names::seal_change(&mut change, &key, true);
+    let beside = names::seal_change(&mut change, &key, true);
     let entry = moose_core::community::sign_entry_with(
         owner.signer(),
         log.head_sequence + 1,
@@ -230,7 +239,7 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
         Some(step),
     );
     let mut raw = Client::login(&server, &owner).await.0;
-    let head = raw.submit(entry).await.unwrap().sequence;
+    let head = raw.submit_naming(entry, beside).await.unwrap().sequence;
     run("the entry", [&mut bob_app], |[a]| a.head() == head).await;
     run_for(Duration::from_secs(1), [&mut bob_app]).await;
     assert!(!shows(&bob_app, "plans"));
@@ -923,7 +932,7 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
     let held = NamesKeys::of(&log, [first]);
     for (by, mut change) in [(&owner, channel("plans")), (&bob, nickname)] {
         let (key, step) = names::next_step(by.secrets.newest(), &log, &held);
-        names::seal_change(&mut change, &key, true);
+        let beside = names::seal_change(&mut change, &key, true);
         let entry = moose_core::community::sign_entry_with(
             by.signer(),
             log.head_sequence + 1,
@@ -934,7 +943,7 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
         );
         log.apply(&entry).unwrap();
         let mut raw = Client::login(&server, by).await.0;
-        raw.submit(entry).await.unwrap();
+        raw.submit_naming(entry, beside).await.unwrap();
     }
     // Each tells its own as it is back.
     let back = async |state: &[u8]| {
@@ -975,7 +984,7 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
     let link = owner_app.engine.newest_names_key_held().unwrap();
     let log = owner_app.engine.community().unwrap();
     assert_eq!(log.names_steps.len(), 3);
-    let shown = names::shown(log, &NamesKeys::of(log, [link]));
+    let shown = shown_with(&owner_app, [link]);
     assert!(shown.channels.values().all(|c| c.name != PLACEHOLDER));
 }
 
@@ -1273,8 +1282,10 @@ async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
     let gone = Person::new();
     assert!(bob_app.engine.change(ban(&gone, "spam"), now));
     let reads = |app: &App| {
-        let c = app.engine.shown_community().unwrap();
-        c.bans.get(&gone.id()).is_some_and(|why| why == "spam")
+        // The ban named a new key.
+        let c = app.engine.community().unwrap();
+        let newest = c.names_key_newest.unwrap();
+        c.bans.contains_key(&gone.id()) && app.engine.names_keys().get(&newest).is_some()
     };
     let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
     run("Carol's names", all, |a| reads(a[2])).await;

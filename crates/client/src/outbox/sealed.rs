@@ -100,10 +100,13 @@ pub(crate) struct Upload {
     pub(crate) channel: Id,
     pub(crate) size: u64,
     pub(crate) read_hash: Vec<u8>,
-    /// The release set it is a file of, empty for none, and whether it is
+    /// The release set it is a file of ([`super::publishing`]), as the app names
+    /// it, empty for none, and whether it is
     /// the one that lists the set's files.
     pub(crate) set: Vec<u8>,
     pub(crate) list: bool,
+    /// Bytes its tokens paid for, of a set's.
+    pub(crate) paid: u64,
     /// How often the server refused its tokens.
     pub(crate) refusals: u8,
 }
@@ -170,6 +173,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            Request::OpenSet(o) => o.set.clone(),
             // Whatever is read, as it says the same of the way there.
             _ => Vec::new(),
         };
@@ -219,9 +223,7 @@ impl Outbox {
                 .community()
                 .filter(|c| !c.is_conversation())
                 .and_then(|c| c.channels.get(&channel))
-                .is_some_and(|ch| {
-                    ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0 && !ch.library
-                })
+                .is_some_and(|ch| ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0)
     }
 
     /// The person answered for what waited in `channel`, or it went: whether
@@ -242,9 +244,7 @@ impl Outbox {
             && around
                 .community()
                 .and_then(|c| c.channels.get(&channel))
-                // A library's server knows who publishes, and takes neither its
-                // files nor its texts sealed.
-                .is_some_and(|ch| ch.slowmode_seconds == 0 && !ch.library)
+                .is_some_and(|ch| ch.slowmode_seconds == 0)
     }
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
@@ -269,12 +269,9 @@ impl Outbox {
         pay: &mut Pay,
         signing: Signing,
     ) -> DeletionPlan {
-        // In a conversation and in a library every message is sent signed in,
-        // and so is what deletes one.
-        let signed = |c: &Community| {
-            c.is_conversation() || c.channels.get(&channel).is_some_and(|ch| ch.library)
-        };
-        if around.community().is_none_or(signed) {
+        // In a conversation every message is sent signed in, and so is what
+        // deletes one.
+        if around.community().is_none_or(Community::is_conversation) {
             return DeletionPlan::Signed;
         }
         loop {
@@ -372,8 +369,7 @@ impl Outbox {
                 size: upload.size,
                 read_hash: upload.read_hash.clone(),
                 payment,
-                set: upload.set.clone(),
-                list: upload.list,
+                ..Default::default()
             };
             let pending = Pending::Upload {
                 handle: upload.handle,
@@ -386,6 +382,9 @@ impl Outbox {
     /// The server refused `upload`'s tokens or, with another `code`, the file
     /// itself: whether it is announced again.
     pub(crate) fn sealed_upload_refused(&mut self, mut upload: Upload, code: ErrorCode) -> bool {
+        if !upload.set.is_empty() {
+            return self.set_upload_refused(upload, code);
+        }
         match code {
             ErrorCode::StaleToken => self.sealing.clear_wallet(),
             ErrorCode::NotPermitted | ErrorCode::Malformed => {}
@@ -414,6 +413,7 @@ impl Outbox {
             read_hash,
             set: set.unwrap_or_default(),
             list,
+            paid: 0,
             refusals: 0,
         });
         handle
@@ -426,13 +426,19 @@ impl Outbox {
     }
 
     pub(crate) fn upload(&mut self, upload: Upload) {
-        self.sealing.uploads.push_back(upload);
+        if upload.set.is_empty() {
+            self.sealing.uploads.push_back(upload);
+        } else {
+            self.set_upload(upload);
+        }
     }
 
     /// The files that wait for tokens, which are forgotten.
     pub(crate) fn uploads_dropped(&mut self) -> Vec<u64> {
         let waiting = self.sealing.uploads.drain(..);
-        waiting.map(|u| u.handle).collect()
+        let mut waiting: Vec<u64> = waiting.map(|u| u.handle).collect();
+        waiting.extend(self.set_uploads_dropped());
+        waiting
     }
 
     /// The server took a file; `secret` is empty for one uploaded signed in.
@@ -544,10 +550,11 @@ impl Outbox {
     pub(crate) fn is_sealed(request: &Request) -> bool {
         match request {
             Request::SendMessage(m) => m.payment.is_some(),
-            Request::CreateUpload(c) => c.payment.is_some(),
+            Request::CreateUpload(c) => c.payment.is_some() || !c.set.is_empty(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
             Request::GetKeyLinks(l) => l.pass.is_some(),
+            Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,
             _ => false,
         }
     }
@@ -590,6 +597,7 @@ impl Outbox {
         self.sealing.told = before.told;
         self.sealing.told.extend(before.key);
         self.sealing.uploads = before.uploads;
+        self.publishing.forget_places();
         self.passes.moved();
         CarriesNone
     }
@@ -838,6 +846,7 @@ mod tests {
             ended: 0,
             period,
             batches: batches.collect(),
+            places: Vec::new(),
         };
         r.e.tokens_came(answer);
     }
@@ -1151,6 +1160,7 @@ mod tests {
             ended: 0,
             period,
             batches,
+            places: Vec::new(),
         });
     }
 
@@ -1201,6 +1211,7 @@ mod tests {
             read_hash: vec![1; 32],
             set: Vec::new(),
             list: false,
+            paid: 0,
             refusals: 0,
         });
         (r, hour)
@@ -1219,37 +1230,6 @@ mod tests {
         let told = r.e.events().iter();
         told.filter(|e| matches!(e, Event::UploadRefused { .. }))
             .count()
-    }
-
-    /// A sealed upload would take no set, and a text nobody could be told of.
-    #[test]
-    fn uploads_to_a_library_go_signed_in() {
-        let (mut r, hour) = sender(1800);
-        r.e.outbox_mut().sealing.hourly = Some(hour);
-        let by = r.owner_key();
-        let downloads = pb::CreateChannel {
-            kind: pb::ChannelKind::Text.into(),
-            name: "downloads".into(),
-            library: true,
-            ..Default::default()
-        };
-        r.write(&by, Change::CreateChannel(downloads), None);
-        let all = r.log().channels.iter();
-        let library = all.clone().find(|(_, c)| c.library);
-        let library = *library.expect("it was made").0;
-        assert!(!r.e.seals_in(library));
-        assert!(r.e.seals_in(r.channel), "text channels go on as they did");
-        r.requests();
-        let now = r.e.now_ms();
-        r.e.create_upload(library, 10, vec![1; 32], Some(vec![2; 16]), true, now);
-        assert!(r.e.take_sealed().is_empty());
-        let sent: Vec<_> = (r.requests().into_iter())
-            .filter_map(|(_, request)| match request {
-                Request::CreateUpload(c) => Some((c.payment, c.set, c.list)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sent, [(None, vec![2; 16], true)]);
     }
 
     #[test]
@@ -1506,6 +1486,7 @@ mod tests {
             ended: 0,
             period: hour,
             batches: Vec::new(),
+            places: Vec::new(),
         });
         assert_eq!(synced(&r), [] as [Id; 0]);
     }

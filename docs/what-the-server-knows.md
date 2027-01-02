@@ -38,6 +38,21 @@ which browsers send to no server, so that who joins can read the names and seal
 their own. Somebody who runs the server and gets hold of such a link, as where
 it is posted in public, can open the names with it.
 
+The names of channels, categories and tags, topics, and the reasons of bans,
+kicks and time-outs are kept beside the log, and the server gives each only to
+members who may see it now: a channel's to who sees the channel, a category's
+to who sees a channel in it or manages channels, a reason to who may open the
+audit log and a ban's also to who may ban. Every other member gets only a hash,
+by which they can't find the name, not even by trying names: each is sealed with
+a random part that the hash covers. That a hidden channel exists, when it
+changed and who changed it stays visible to every member.
+
+This rests on the server. All names of a community are sealed under one key, and
+every member has it. So **a member who also controls the server, or gets at its
+database or a backup, can read the names of channels hidden from them,** and the
+reasons. What is written in those channels they can't read: that has keys of its
+own. Who saw a name once may have kept it.
+
 Someone who controls the server while you use it can see more than is stored,
 such as your network address, who sends each message signed in, and what is read
 (see [Reading](#reading)).
@@ -114,15 +129,18 @@ member's account, which hold no name; that a member got another name, when, and
 from whom; members' roles, and what
 each role may do; each channel's kind, place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; bots with their names and commands; and the
-name of the server's own community. Other names, topics and reasons are sealed.
-What each person is called takes the same room for everybody. The rules of
+name of the server's own community. What people are called and the names of roles
+and conversations are sealed in it. The names of channels, categories and tags,
+topics and reasons aren't in it: an entry holds a hash of each, and the sealed
+name itself is in `log_names`. What each person is called takes the same room for everybody. The rules of
 automatic moderation are sealed as one piece: that they were changed, when and
 by whom can be seen, and roughly how long they are.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
-| `lost_entries` | `space`, `hash`, `sequence`, `entry`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with who handed each in and when. | 30 days, or with the space or the account that handed it in. |
+| `log_names` | `space`, `hash`, `place`, `sealed` | The names of channels, categories and tags, topics, and the reasons of bans, kicks and time-outs, each sealed, with the channel, category or entry it is of. Roughly how long each is can be seen. | Another takes its place, or what it is of is deleted; a ban's reason goes with the ban. Reasons of kicks and time-outs stay. All go with the space. |
+| `lost_entries` | `space`, `hash`, `sequence`, `entry`, `names`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with the sealed names that go with each, who handed each in and when. | 30 days, or with the space or the account that handed it in. |
 | `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |
@@ -135,11 +153,10 @@ The content of a message, with the sender's name in it, is sealed. Who sent it
 is stored apart from it, and only for some:
 
 - **Not stored:** messages in direct and group conversations, and texts in a
-  community, also those the app sent signed in, as it does in slow mode or
-  after very many messages.
-- **Stored as long as the message:** all messages in a library, what bots write, lists of
-  pinned messages, and messages from an app that gives them no mark to delete
-  them by.
+  community, those of a library too, also those the app sent signed in, as it
+  does in slow mode or after very many messages.
+- **Stored as long as the message:** what bots write, lists of pinned messages,
+  and messages from an app that gives them no mark to delete them by.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
@@ -203,12 +220,37 @@ from which network address. Beyond that:
 - Few people are in a conversation. Of two, whoever fetches a file is most
   likely the one who didn't send it. No pass changes that.
 
+### Releases in a library
+
+The app opens a release, uploads its files and publishes it without a name: it
+pays with anonymous tokens and shows a secret that it made itself. So the
+database doesn't say who published what, nor does a backup, and not when an
+account is deleted either. Whoever watches the running server can still guess:
+
+- **All of one release belongs together.** The server sees that one and the
+  same somebody opened it, sent each file and published it, which files were
+  added to it later by who can also delete it, and from which network address
+  each part came. An app that is signed in from the same address at that time
+  gives the person away to whoever compares the two.
+- **Tokens are asked for with a name.** Just before a release opens, the app
+  asks for tokens for its files: between what they need and twice that, in
+  steps of 64 MiB. The server sees who asked, for which library, and roughly how
+  much. Where nobody else asks at about that time, that is the publisher.
+- **Two releases open close together can show that they are one person's,** not
+  whose: a person has three places a week, and a place that is free again can
+  come back with their next release.
+- **Few people may publish.** Who may is in the members' log, readable to the
+  server. Of one person who may, it is known.
+- What a bot writes stays under its name, and in slow mode the server sees
+  who publishes as it happens, but doesn't keep it.
+
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `blobs` | `id`, `space`, `channel`, `message`, `size`, `created_at`, `attached_at`, `received`, `complete`, `removed`, `doomed` | Each file: where it was uploaded, with which message, when, how large it is with its padding, and how much of it has come. | With its message. One that was never sent, 24 hours. |
-| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that were sent signed in and don't keep their sender. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. In a library and for bots it is the person's or bot's key. | With the file. |
+| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that were sent signed in and don't keep their sender. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. Empty too for a library's files, whoever published them. For a bot's file in a chat it is the bot's key. | With the file. |
 | `blobs` | `token_hash`, `token_expires`, `read_hash`, `file_set`, `release`, `is_list` | Hashes of what an app shows to upload or fetch it, until when uploading goes on, and which files form one release. | With the file. |
-| `file_sets` | `id`, `space`, `channel`, `thread`, `release`, `adds_to`, `opener`, `opened_at`, `touched_at` | A release in a library that is being uploaded: who by, where, since when, and when a file last came. | It is published or given up, after 24 hours without a file, or after 7 days. |
+| `file_sets` | `id`, `space`, `channel`, `thread`, `release`, `adds_to`, `opener_hash`, `opened_at`, `touched_at`, `credit` | A release in a library that is being uploaded: where, since when, when a file last came, and for how many bytes more it was paid. Not who by: `opener_hash` is a hash of a secret that only the publisher's devices know. | It is published or given up, after 24 hours without a file, or after 7 days. |
+| `set_places` | `place`, `file_set` | Two hashes of anonymous tokens for each release being uploaded, so that nobody has more than three. Nothing ties them to who got them. | With the release's row above. |
 | `media_usage` | `only_row`, `bytes` | How much room all files take together. | For ever. It names nobody. |
 
 ## Encryption groups
@@ -292,9 +334,10 @@ nobody more.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
+| `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads, a library's files or people joining by their invites, and when it will be whole again. Not what they did, though of a library's files it means that they asked to upload some, in whichever library. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
-| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send and read without a name, so this tells where they may write and read, not that they did. Also how many passes for a connection that names nobody. | The hour is over. |
+| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send, publish and read without a name, so this tells where they may, not that they did. Tokens for a library's files are never free and aren't listed. Also how many passes for a connection that names nobody. | The hour is over. |
+| `places_given` | `member`, `week`, `asked` | That somebody who may publish in a library, named by the same hash, was given their places for a week, and a hash of what they asked with. Every such app asks each week, whether it publishes or not. | The week after is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was read with a pass for the community's messages and files, and from which hour it is. Not what, in which channel, nor who got it. Passes for files of conversations leave nothing here. Emptied too if the database stops without warning. | Its hour and the next are over. |
@@ -345,8 +388,8 @@ gone when it restarts:
 A backup is made each hour and is always encrypted, for a key that only whoever
 runs the server has, and not the server itself. Inside it is all that is listed
 above, as it was when the backup was made,
-other than the contents of `allowances`, `sent_sums`, `free_tokens`, `slow_turns`,
-`spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
+other than the contents of `allowances`, `sent_sums`, `free_tokens`, `places_given`,
+`slow_turns`, `spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
 signed in from. Without the key one can see how big the database is, how many
 files there are, their sizes and dates, and which version ran.

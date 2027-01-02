@@ -4,6 +4,16 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/moose.v1.rs"));
 }
 
+/// An event that no names go with.
+impl From<v1::event::Event> for v1::Event {
+    fn from(event: v1::event::Event) -> Self {
+        Self {
+            event: Some(event),
+            names: Vec::new(),
+        }
+    }
+}
+
 pub use prost::Message;
 /// The parts of the wire format, for what reads it field by field.
 pub use prost::encoding;

@@ -94,6 +94,7 @@ pub fn items() -> Seeds {
                 .to_vec(),
             ],
         }],
+        places: vec![],
     };
     let paid = pb::TokenPayment {
         rights: 3,

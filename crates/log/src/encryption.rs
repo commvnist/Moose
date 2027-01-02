@@ -234,7 +234,7 @@ fn member_devices(
     newest: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
 ) -> Option<Vec<PublicKey>> {
     let member = community.members.get(&account)?;
-    Some(newest(&account).unwrap_or_else(|| member.account.devices().keys().copied().collect()))
+    Some(newest(&account).unwrap_or_else(|| member.account.devices().copied().collect()))
 }
 
 /// The MLS group id of the channel's group that starts at channel epoch

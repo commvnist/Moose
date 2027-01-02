@@ -96,8 +96,8 @@ impl Log {
             owner,
             Change::CreateChannel(pb::CreateChannel {
                 forum: false,
-                sealed_name: Default::default(),
-                sealed_topic: Default::default(),
+                name_hash: Default::default(),
+                topic_hash: Default::default(),
                 kind: pb::ChannelKind::Text as i32,
                 name: "general".into(),
                 category: 0,
@@ -2841,8 +2841,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         &owner,
         Change::CreateChannel(pb::CreateChannel {
             forum: false,
-            sealed_name: Default::default(),
-            sealed_topic: Default::default(),
+            name_hash: Default::default(),
+            topic_hash: Default::default(),
             kind: pb::ChannelKind::Text as i32,
             name: "staff".into(),
             category: 0,
@@ -2984,7 +2984,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         &mut tracker,
         &owner,
         Change::CreateCategory(pb::CreateCategory {
-            sealed_name: Default::default(),
+            name_hash: Default::default(),
             name: "private".into(),
             position: 0,
         }),
@@ -4338,8 +4338,8 @@ fn voice_channel(log: &mut Log, owner: &Person) -> Id {
         owner,
         Change::CreateChannel(pb::CreateChannel {
             forum: false,
-            sealed_name: Default::default(),
-            sealed_topic: Default::default(),
+            name_hash: Default::default(),
+            topic_hash: Default::default(),
             kind: pb::ChannelKind::Voice as i32,
             name: "lounge".into(),
             category: 0,

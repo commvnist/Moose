@@ -66,38 +66,29 @@ const MOST_TOLD = 200;
 
 /// What to tell the server of `where` at `now`: the channels with a level of
 /// their own (a muted one at none), and the threads somebody chose to follow or
-/// turned off. Of those followed as this account wrote in them (`inThreads`, as
-/// `threadPlace` with the newest last) only the ones in `libraries` are told,
-/// whose server knows who publishes: anywhere else a thread told of just after
-/// a sealed message came into it would say who sent that. Where there are too
-/// many, those chosen last are kept. Nothing of a place muted for good.
-export function wakePlaces(entries: PlaceEntry[], inThreads: string[], libraries: ReadonlySet<number>, where: string, now: number): WakePlaces {
+/// turned off. Not those followed as this account wrote in them: a thread told of
+/// just after a sealed message came into it would say who sent that. Where there
+/// are too many, those chosen last are kept. Nothing of a place muted for good.
+export function wakePlaces(entries: PlaceEntry[], where: string, now: number): WakePlaces {
   const standing = entries.filter((e) => e.addedAt > (e.removedAt ?? 0)).sort((a, b) => b.addedAt - a.addedAt);
   if (standing.find((e) => e.place === where)?.until === FOR_GOOD) return NO_PLACES;
   const within = `${where}#`;
   const named = (place: string) => (place.startsWith(within) ? /^(\d+)(?::(\d+))?$/.exec(place.slice(within.length)) : null);
   const channels: WakePlaces["channels"] = [];
-  const threads = new Map<string, WakePlaces["threads"][number]>();
-  const thread = (place: string, channel: string, root: string, follow: boolean) => {
-    if (!threads.has(place)) threads.set(place, { channel: Number(channel), thread: Number(root), follow });
-  };
+  const threads: WakePlaces["threads"] = [];
   for (const e of standing) {
     const [, channel, root] = named(e.place) ?? [];
     if (!channel) continue;
     if (root) {
-      if (e.level) thread(e.place, channel, root, e.level !== "none");
+      if (e.level) threads.push({ channel: Number(channel), thread: Number(root), follow: e.level !== "none" });
       continue;
     }
     const level = isMuted(e, now) ? "none" : e.level;
     if (level) channels.push({ channel: Number(channel), level });
   }
-  for (const place of [...inThreads].reverse()) {
-    const [, channel, root] = named(place) ?? [];
-    if (channel && root && libraries.has(Number(channel))) thread(place, channel, root, true);
-  }
   // In one order, so that the same choice reads the same.
   return {
     channels: channels.slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel),
-    threads: [...threads.values()].slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel || a.thread - b.thread),
+    threads: threads.slice(0, MOST_TOLD).sort((a, b) => a.channel - b.channel || a.thread - b.thread),
   };
 }

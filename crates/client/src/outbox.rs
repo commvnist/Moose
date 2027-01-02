@@ -20,6 +20,7 @@ use std::ops::Range;
 use moose_core::community::{
     Community, Id, MAX_SLOWMODE_SECONDS, VERIFICATION_WAIT_SECONDS, Verification,
 };
+use moose_core::secrets::Secrets;
 use moose_core::wait;
 use moose_proto::v1 as pb;
 
@@ -32,6 +33,7 @@ mod allowance;
 pub(crate) mod ended;
 mod handed_back;
 pub(crate) mod passes;
+pub(crate) mod publishing;
 pub(crate) mod queues;
 pub(crate) mod sealed;
 pub(crate) mod wallet;
@@ -40,6 +42,8 @@ pub(crate) mod wallet;
 /// server's, and whether this member appears offline, are arguments of what
 /// asks.
 pub(crate) struct Around<'a> {
+    /// The account's.
+    pub(crate) secrets: &'a Secrets,
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
     pub(crate) clock: Clock,
@@ -76,6 +80,8 @@ pub(crate) struct Outbox {
     sealing: wallet::Sealing,
     /// The passes this device reads with.
     passes: passes::Passes,
+    /// Release sets and their files.
+    publishing: publishing::Publishing,
     /// When this identity's last text in each channel was stored, Unix
     /// seconds, by what this device saw.
     last_sent: BTreeMap<Id, u64>,
@@ -111,6 +117,7 @@ impl Outbox {
         self.sent_with = std::mem::take(&mut before.sent_with);
         self.sealing = std::mem::take(&mut before.sealing);
         self.passes = std::mem::take(&mut before.passes);
+        self.publishing = std::mem::take(&mut before.publishing);
         self.uploads = self.uploads.max(before.uploads);
     }
 
@@ -336,6 +343,7 @@ mod tests {
         let session = Session::new("chat.example", Intent::SignIn);
         let me = built.newcomer.id();
         let device = built.newcomer.device.public();
+        let secrets = &built.newcomer.secrets;
         let mut out = Out::default();
         let now = 1_800_000_000;
         (out.clock.now, out.clock.now_ms) = (now, now * 1000);
@@ -344,6 +352,7 @@ mod tests {
             layout: &'a Layout,
             replay: &'a Replay,
             (me, device): (moose_core::keys::PublicKey, moose_core::keys::PublicKey),
+            secrets: &'a Secrets,
             clock: Clock,
         ) -> Around<'a> {
             let seen = Seen {
@@ -354,6 +363,7 @@ mod tests {
                 now: clock.now,
             };
             Around {
+                secrets,
                 session,
                 seen,
                 clock,
@@ -363,7 +373,7 @@ mod tests {
         outbox.set_sealed_sending(true);
 
         // With no slow mode a text waits for the tokens it then fetches.
-        let lent = around(&session, &layout, &replay, (me, device), out.clock);
+        let lent = around(&session, &layout, &replay, (me, device), secrets, out.clock);
         let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
         assert_eq!(plan, TextPlan::Wait);
         let fetches = |out: &Out| {
@@ -378,7 +388,7 @@ mod tests {
             .get_mut(&channel)
             .unwrap()
             .slowmode_seconds = 60;
-        let lent = around(&session, &layout, &replay, (me, device), out.clock);
+        let lent = around(&session, &layout, &replay, (me, device), secrets, out.clock);
         let plan = outbox.text_plan(&lent, &mut out, channel, false, None, 1);
         assert_eq!(plan, TextPlan::Signed);
         let mut deletion = |mut pay, signing| {

@@ -19,7 +19,7 @@ fn tried(log: &Log, who: Signer<'_>, change: PbChange) -> Result<(), EntryError>
 
 fn devices_of(log: &Log, who: &Person) -> Vec<PublicKey> {
     let account = &log.state.members[&who.id()].account;
-    account.devices().keys().copied().collect()
+    account.devices().copied().collect()
 }
 
 /// A log with Alice, who has a laptop and a phone, both listed there.
@@ -91,7 +91,7 @@ fn steps_known_already_or_parted_are_refused() {
     // Renewed after that, it takes the place of those that weren't.
     other.remove(&lost);
     log.by(&owner, steps(&other, 2));
-    let held = &log.state.members[&alice.id()].account;
+    let held = log.state.account(&alice.id()).unwrap();
     assert_eq!(**held, other.state);
     assert_eq!(bring(&log, steps(&alice, 2)), parted);
 }
@@ -541,7 +541,7 @@ fn a_chain_near_its_most_steps_fits_an_entry_or_is_refused_as_too_large() {
         log.by(&bob, account(&bob, part));
     }
     assert_eq!(
-        log.state.members[&bob.id()].account.steps().len(),
+        log.state.account(&bob.id()).unwrap().steps().len(),
         MAX_STEPS
     );
 

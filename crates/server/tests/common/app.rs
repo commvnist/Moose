@@ -192,7 +192,7 @@ impl App {
     pub fn announce(&mut self, entry: &Signed) {
         let event = pb::event::Event::EntryAppended(entry.clone());
         let frame = pb::ServerFrame {
-            frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+            frame: Some(Frame::Event(event.into())),
             space: 0,
         };
         let now = self.clock();

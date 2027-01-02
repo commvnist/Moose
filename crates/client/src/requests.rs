@@ -221,11 +221,17 @@ impl Requests {
             if *at > now_ms || (uploading && in_parts(request)) {
                 continue;
             }
-            let first = match reads(request) {
-                Some(channel) if !may_read(channel) => continue,
-                Some(channel) if wants_reads(channel) => &mut wanted,
-                Some(_) => &mut read,
-                None => &mut other,
+            let first = match request {
+                _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => continue,
+                Request::GetHistory(pb::GetHistory { channel, .. })
+                | Request::GetKeyLinks(pb::GetKeyLinks { channel, .. }) => {
+                    if wants_reads(*channel) {
+                        &mut wanted
+                    } else {
+                        &mut read
+                    }
+                }
+                _ => &mut other,
             };
             first.get_or_insert(i);
             if other.is_some() && wanted.is_some() {
@@ -256,27 +262,28 @@ impl Requests {
         let i = self.next_request(now_ms, may_read, wants_reads)?;
         let (_, pending, request) = self.queue.remove(i).expect("found above");
         self.tokens -= 1.0;
-        self.since_read = match reads(&request) {
-            Some(_) => 0,
-            None => self.since_read.saturating_add(1),
+        self.since_read = match request {
+            Request::GetHistory(_) | Request::GetKeyLinks(_) => 0,
+            _ => self.since_read.saturating_add(1),
         };
         Some((pending, request))
     }
 
-    /// The channels whose messages are asked for by `now_ms`.
+    /// The channels whose passes are shown by what is due by `now_ms`.
     pub(crate) fn channels_read(&self, now_ms: u64) -> BTreeSet<Id> {
         let due = self.queue.iter().filter(|(at, ..)| *at <= now_ms);
-        due.filter_map(|(_, _, request)| reads(request)).collect()
+        let channels = due.filter_map(|(_, _, request)| by_pass(request));
+        channels.collect()
     }
 
-    /// Takes the queued reads of `channels`' messages.
+    /// Takes the queued requests that show a pass of `channels`.
     pub(crate) fn take_reads(&mut self, channels: &[Id]) -> Vec<(Pending, Request)> {
         if channels.is_empty() {
             return Vec::new();
         }
         let queue = std::mem::take(&mut self.queue).into_iter();
         let (taken, left): (VecDeque<_>, VecDeque<_>) = queue.partition(|(_, _, request)| {
-            reads(request).is_some_and(|channel| channels.contains(&channel))
+            by_pass(request).is_some_and(|channel| channels.contains(&channel))
         });
         self.queue = left;
         taken.into_iter().map(|(_, p, r)| (p, r)).collect()
@@ -293,16 +300,13 @@ impl Requests {
         };
         let uploading = self.uploading();
         let mut waits = false;
-        let may_go = self
-            .queue
-            .iter()
-            .filter(|(_, _, request)| match reads(request) {
-                Some(channel) if !may_read(channel) => {
-                    waits = true;
-                    false
-                }
-                _ => !(uploading && in_parts(request)),
-            });
+        let may_go = self.queue.iter().filter(|(_, _, request)| match request {
+            _ if by_pass(request).is_some_and(|channel| !may_read(channel)) => {
+                waits = true;
+                false
+            }
+            request => !(uploading && in_parts(request)),
+        });
         let at = may_go
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .min();
@@ -310,12 +314,27 @@ impl Requests {
     }
 }
 
-/// The channel whose messages, or what opens them, `request` reads: in the
-/// community by a pass ([`crate::outbox::passes`]).
-pub(crate) fn reads(request: &Request) -> Option<Id> {
+/// The channel whose pass `request` shows, where it shows one: whoever reads
+/// messages or what opens them, or asks about a release set.
+pub(crate) fn by_pass(request: &Request) -> Option<Id> {
     match request {
-        Request::GetHistory(h) => Some(h.channel),
-        Request::GetKeyLinks(l) => Some(l.channel),
+        Request::GetHistory(g) => Some(g.channel),
+        Request::GetKeyLinks(g) => Some(g.channel),
+        Request::GetSets(g) => Some(g.channel),
+        Request::DropSet(d) => Some(d.channel),
+        Request::CreateUpload(c) if !c.set.is_empty() => Some(c.channel),
+        _ => None,
+    }
+}
+
+/// The place for that pass.
+pub(crate) fn pass_in(request: &mut Request) -> Option<&mut Option<pb::TokenPayment>> {
+    match request {
+        Request::GetHistory(g) => Some(&mut g.pass),
+        Request::GetKeyLinks(g) => Some(&mut g.pass),
+        Request::GetSets(g) => Some(&mut g.pass),
+        Request::DropSet(d) => Some(&mut d.pass),
+        Request::CreateUpload(c) if !c.set.is_empty() => Some(&mut c.pass),
         _ => None,
     }
 }

@@ -134,6 +134,7 @@ impl Hub {
             ended: 0,
             period,
             batches: issued.collect(),
+            places: vec![],
         })
     }
 
@@ -299,6 +300,7 @@ impl Hub {
             {
                 refused(code)
             }
+            Request::GetNames(_) => Answer::Names(pb::Names::default()),
             Request::GetEntries(g) => {
                 let from = if g.from_start {
                     0
@@ -309,6 +311,7 @@ impl Hub {
                 Answer::Entries(pb::Entries {
                     entries: all.get(from..).unwrap_or_default().to_vec(),
                     head: self.head(),
+                    names: Vec::new(),
                 })
             }
             Request::SubmitEntry(s) => {
@@ -859,6 +862,7 @@ impl World {
             for event in events {
                 let event = pb::Event {
                     event: Some(event.clone()),
+                    names: Vec::new(),
                 };
                 self.send(side, Frame::Event(event));
             }

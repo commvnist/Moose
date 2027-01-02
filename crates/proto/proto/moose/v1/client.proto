@@ -18,6 +18,9 @@ message ClientState {
   bytes device_seed = 2;
   // The account this device is of, with its whole chain.
   Account account = 350;
+  // The names whose hashes the log holds, as far as this device was given
+  // them; those of changes not yet in the log have `place` 0.
+  repeated SealedName sealed_names = 351;
   // The community log, entry i at sequence i.
   repeated Signed log = 5;
   // The MLS store: every group's state and this device's key package
@@ -458,7 +461,8 @@ message QueuedText {
   // The newest edit of the message a deletion deletes that wasn't known to
   // be stored as it was queued: told of should the deletion not go through.
   Edit edit = 62;
-  // The release set it publishes (SendMessage.set).
+  // The release set it publishes: SendMessage.set and .set_secret, one after
+  // the other.
   bytes set = 65;
   // Its writer agreed that it goes signed in, though the log has no reason
   // for it.

@@ -37,12 +37,13 @@ use std::{
     time::Duration,
 };
 
-/// Tables whose rows stay out of every backup: who wrote, sent or read how much
-/// lately, and which tokens were spent. Nobody needs them back, and a backup
+/// Tables whose rows stay out of every backup: who wrote, sent, read or published
+/// how much lately, and which tokens were spent. Nobody needs them back, and a backup
 /// stays for long. This is the one list of them.
-pub const LEFT_OUT: [&str; 6] = [
+pub const LEFT_OUT: [&str; 7] = [
     "allowances",
     "free_tokens",
+    "places_given",
     "read_passes",
     "sent_sums",
     "slow_turns",

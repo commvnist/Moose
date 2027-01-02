@@ -71,7 +71,7 @@ fn tags(v: &Value) -> Result<Option<pb::ForumTags>, JsError> {
         Ok(pb::ForumTag {
             id: u32::try_from(id).map_err(|_| bad("id"))?,
             name: text(t, "name")?,
-            sealed_name: Default::default(),
+            name_hash: Default::default(),
         })
     };
     let tags = list.iter().map(tag).collect::<Result<_, JsError>>()?;
@@ -197,7 +197,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
     Ok(match kind.as_str() {
         "createCategory" => Change::CreateCategory(pb::CreateCategory {
-            sealed_name: Default::default(),
+            name_hash: Default::default(),
             name: text(action, "name")?,
             position: 0,
         }),
@@ -206,8 +206,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
                 && action["voice"].as_bool() != Some(true),
             library: action["library"].as_bool() == Some(true)
                 && action["voice"].as_bool() != Some(true),
-            sealed_name: Default::default(),
-            sealed_topic: Default::default(),
+            name_hash: Default::default(),
+            topic_hash: Default::default(),
             kind: if action["voice"].as_bool() == Some(true) {
                 pb::ChannelKind::Voice.into()
             } else {
@@ -220,8 +220,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             slowmode_seconds: slowmode(action)?.unwrap_or(0),
         }),
         "editChannel" => Change::EditChannel(pb::EditChannel {
-            sealed_name: Default::default(),
-            sealed_topic: Default::default(),
+            name_hash: Default::default(),
+            topic_hash: Default::default(),
             channel: number(action, "channel")?,
             name: optional_text(action, "name"),
             topic: optional_text(action, "topic"),
@@ -236,7 +236,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             channel: number(action, "channel")?,
         }),
         "editCategory" => Change::EditCategory(pb::EditCategory {
-            sealed_name: Default::default(),
+            name_hash: Default::default(),
             category: number(action, "category")?,
             name: optional_text(action, "name"),
             position: action["position"].as_i64(),
@@ -296,10 +296,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "kick" => Change::Kick(pb::Kick {
             member: member(action)?,
             reason: optional_text(action, "reason").unwrap_or_default(),
-            sealed_reason: Default::default(),
+            reason_hash: Default::default(),
         }),
         "ban" => Change::Ban(pb::Ban {
-            sealed_reason: Default::default(),
+            reason_hash: Default::default(),
             member: member(action)?,
             reason: optional_text(action, "reason").unwrap_or_default(),
             suspend: action["suspend"].as_bool().unwrap_or_default(),
@@ -482,7 +482,7 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "removed"
             } else if i.max_uses != 0 && i.uses >= i.max_uses {
                 "used"
-            } else if i.expires_at != 0 && now > i.expires_at {
+            } else if c.is_late(i, now) {
                 "expired"
             } else {
                 "open"
@@ -585,6 +585,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::SetNickname(c) => ("changed the name of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
+                Change::MaskDevices(_) => ("changed their devices", None),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)
