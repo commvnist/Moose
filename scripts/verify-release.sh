@@ -25,7 +25,7 @@ signatures="$(signature_files)"
 
 is_signed "$dir"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-built="moosed-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz moose-age.tar.gz moose-web.files moose-web.headers install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
+built="moosed-linux-amd64 moose-host-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz moose-age.tar.gz moose-web.files moose-web.headers install.sh compose.yaml Caddyfile livekit.yaml"
 listed() { [ -n "$(listed_sum "$dir" "$1")" ]; }
 must_list() { listed "$1" || { echo "SHA256SUMS doesn't list $1." >&2; exit 1; }; }
 must_list RELEASE

@@ -38,13 +38,14 @@ function maker(needed) {
   for (const name of ["release.sh", "release-lib.sh", "release-log.sh", "verify-release.sh", "same-apps.mjs"]) cpSync(join(repository, "scripts", name), join(mkdirAt(repo, "scripts"), name));
   cpSync(join(repository, "RELEASES"), join(repo, "RELEASES"));
   write("repo/deploy/release-signers", signers);
+  write("repo/deploy/back-to", "# The oldest.\n1.0.0\n");
   write("repo/.gitignore", "dist\n");
   write("repo/scripts/check.sh", "");
   // BUILT is what the apps come out as, so a test can have them differ.
   write("repo/scripts/release-apps.sh", '[ "$1" != --check ] || exit 0\n[ "$1" != --to-compare ] || shift\n[ "${BUILT:-}" != fails ] || exit 1\necho "node 24" > "$2/moose-apps.tools"\nfor f in moose-linux-x64.AppImage moose-linux-amd64.deb moose-windows-x64.exe; do echo "$f of $1${BUILT:-}" > "$2/$f"; done\nnode scripts/apk.mjs "$1" "$2/moose-android.apk"\n');
   // An app signed differently each time.
   write("repo/scripts/apk.mjs", `import { apk } from ${JSON.stringify(new URL("./made-up-apk.mjs", import.meta.url).href)};\nimport { randomBytes } from "node:crypto";\nimport { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], apk(process.argv[2], [[0x7109871a, randomBytes(40)]]));\n`);
-  write("repo/scripts/release-build.sh", 'for f in moosed-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-web.files moose-web.headers moose-image-linux-amd64.tar.gz moose-age.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql; do echo "$f of $1" > "$2/$f"; done\n');
+  write("repo/scripts/release-build.sh", 'for f in moosed-linux-amd64 moose-host-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-web.files moose-web.headers moose-image-linux-amd64.tar.gz moose-age.tar.gz install.sh compose.yaml Caddyfile livekit.yaml; do echo "$f of $1" > "$2/$f"; done\n');
   write("bin/docker", '#!/bin/sh\n[ "$1" != run ] || echo "moosed $(sed -n \'s/^version = "\\(.*\\)"$/\\1/p\' Cargo.toml)"\n');
   // As curl is called in release.sh. Without a page it doesn't answer.
   write("bin/curl", '#!/bin/sh\n[ -d "$PAGE" ] || exit 7\nwhile [ $# -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done\nfile="$PAGE/${1#*/download/}"\nif [ -f "$file" ]; then cp "$file" "$out"; printf 200; else : > "$out"; printf 404; fi\n');
@@ -125,7 +126,7 @@ test("release by one key: each one names all before it, or isn't made", () => {
   mkdirSync(its.page);
   its.publish("1.0.0");
   isDone(its.release("--urgent", "v1.1.0"));
-  assert.match(readFileSync(join(its.made("1.1.0"), "RELEASE"), "utf8"), /^log 1 [0-9a-f]{64}\nurgent yes$/m);
+  assert.match(readFileSync(join(its.made("1.1.0"), "RELEASE"), "utf8"), /^back-to 1\.0\.0\nlog 1 [0-9a-f]{64}\nurgent yes$/m);
   its.git("-c", "gpg.ssh.allowedSignersFile=deploy/release-signers", "tag", "-v", "v1.1.0");
   for (const version of ["1.0.0", "1.1.0"]) isDone(its.run("scripts/verify-release.sh", its.made(version)));
 
@@ -136,6 +137,9 @@ test("release by one key: each one names all before it, or isn't made", () => {
   writeFileSync(join(its.repo, "RELEASES"), list.replace("1 1.0.0 2027-01-20", "1 1.0.0 2027-01-21"));
   its.commit("another day");
   stops(its.release("v1.2.0"), /isn't a whole list/);
+  writeFileSync(join(its.repo, "deploy/back-to"), "1.3.0\n");
+  its.commit("to a version that isn't there yet");
+  stops(its.release("v1.2.0"), /back-to has to name/);
   // And shows at a release that was made before.
   stops(its.run("scripts/verify-release.sh", its.made("1.1.0")), /RELEASES/);
 });

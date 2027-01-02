@@ -13,7 +13,6 @@ FROM rust:1.97-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-COPY deploy/after-restore.sql deploy/
 RUN --mount=type=secret,id=cacert,required=false \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
@@ -29,6 +28,17 @@ RUN --mount=type=secret,id=cacert,required=false \
     if [ -f /run/secrets/cacert ]; then export CARGO_HTTP_CAINFO=/run/secrets/cacert; fi; \
     cargo build --release --locked -p moose-bot \
     && cp target/release/moose-bot /moose-bot
+
+# moose-host, the program for whoever runs a server: one file that needs no
+# library of the machine. It holds the keys that sign releases.
+FROM build AS host
+COPY deploy/release-signers deploy/
+COPY scripts/host-build.sh scripts/
+RUN --mount=type=secret,id=cacert,required=false \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    if [ -f /run/secrets/cacert ]; then export CARGO_HTTP_CAINFO=/run/secrets/cacert; fi; \
+    sh scripts/host-build.sh /moose-host
 
 # The engine as WebAssembly for the web app, with the wasm-bindgen CLI at
 # the version Cargo.lock pins.
@@ -69,7 +79,7 @@ RUN sh /src/scripts/web-files.sh dist /
 # its own program, so the image needs none; it runs as an unprivileged user.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
 
-# age (https://age-encryption.org, BSD-3-Clause), with which install.sh
+# age (https://age-encryption.org, BSD-3-Clause), with which moose-host
 # encrypts backups and opens them. The archives are the ones its maker
 # published for 1.4.0, by their SHA-256. Whoever moves them to another version
 # first checks the new ones' Sigsum proofs, as docs/releases.md says.
@@ -146,10 +156,12 @@ EOF
 
 # A release's files that are built, for `docker build --target artifacts
 # --output type=local,dest=<dir>`: the server and the bot program for
-# linux/amd64, the web app and what a server sends of it, the image that holds both, and age.
+# linux/amd64, moose-host, the web app and what a server sends of it, the image
+# that holds server and web app, and age.
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
 COPY --from=bot /moose-bot /moose-bot-linux-amd64
+COPY --from=host /moose-host /moose-host-linux-amd64
 COPY --from=web /moose-web.tar.gz /moose-web.files /moose-web.headers /
 COPY --from=image /moose-image-linux-amd64.tar.gz /moose-image-linux-amd64.tar.gz
 COPY --from=age-file / /

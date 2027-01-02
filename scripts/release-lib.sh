@@ -26,7 +26,7 @@ is_signed() { # is_signed <folder>
         || { echo "The signatures in $1 are by one key, and it takes another key for each." >&2; return 1; }
 }
 
-# The sum SHA256SUMS gives for a file, as install.sh looks for it.
+# The sum SHA256SUMS gives for a file, as install.sh and moose-host look for it.
 listed_sum() { awk -v f="$2" 'substr($0, 65) == "  " f { print substr($0, 1, 64) }' "$1/SHA256SUMS"; } # listed_sum <folder> <file>
 hash_of() { sha256sum < "$1" | cut -d ' ' -f 1; }
 
