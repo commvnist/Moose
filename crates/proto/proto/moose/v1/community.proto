@@ -2,18 +2,19 @@ syntax = "proto3";
 
 // The signed community log. Every change to a community is an entry signed
 // by a device of the member who made it, over its content and the previous
-// entry's hash. It counts where the member's identity document, as the log
-// knows it there, lists that device and doesn't revoke it. The server and every client replay the log with the
+// entry's hash. It counts where the member's chain of steps, as the log knows it
+// there, lists that device. The server and every client replay the log with the
 // same rules (moose-core `community`), so no party trusts another's account
 // of who may do what.
 package moose.v1;
 
-import "moose/v1/identity.proto";
+import "moose/v1/account.proto";
+import "moose/v1/signed.proto";
 
 message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
   bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
-  bytes author = 3;          // identity key of the member who made this entry
+  bytes author = 3;          // account of the member who made this entry
   uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
   bytes device = 5;          // key of the author's device that signed this entry
   oneof change {
@@ -41,14 +42,12 @@ message CommunityEntry {
     Timeout timeout = 31;
     SetNickname set_nickname = 32;
     DeleteMessage delete_message = 33;
-    RotateIdentity rotate_identity = 34;
-    ChangeRecovery change_recovery = 35;
-    UpdateIdentity update_identity = 36;
     HubMove hub_move = 37;
     ReplicaSet replica_set = 38;
     LostBranch lost_branch = 39;
     TakeOver take_over = 40;
     NewBeginning new_beginning = 42;
+    Account account = 43;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -60,8 +59,8 @@ message CommunityEntry {
   // this key. A step that breaks its rules, or whose author isn't a member
   // before and after the entry, is refused when made and skipped in replay.
   NamesKeyStep names_key = 90;
-  reserved 41, 91;
-  reserved "bind_identity", "identity_commitment";
+  reserved 34, 35, 36, 41, 91;
+  reserved "rotate_identity", "change_recovery", "update_identity", "bind_identity", "identity_commitment";
 }
 
 // A new names key (moose-core `names`), named with the first name written
@@ -99,7 +98,9 @@ enum ChannelKind {
 // Founds the community. The author becomes its owner and its first member.
 message Found {
   string name = 1;
-  Signed owner_document = 2; // the owner's identity document
+  reserved 2;
+  reserved "owner_document";
+  repeated Signed steps = 5; // the owner's whole chain
   SpaceKind kind = 3;
   // What @everyone starts with; absent: `Permissions::EVERYONE_DEFAULT`.
   // Apps leave out the right to make invites.
@@ -324,7 +325,7 @@ message CreateInvite {
   bytes code_hash = 1; // SHA-256 of the secret code
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
-  bytes invitee = 4;     // an identity key: only it may join with this invite; empty: anyone
+  bytes invitee = 4;     // an account: only it may join with this invite; empty: anyone
   // The Ed25519 public key derived from the code: a Join then proves the
   // code with `Join.code_proof` and never reveals it. Empty: the Join
   // reveals the code (invites made before code keys).
@@ -339,9 +340,13 @@ message RevokeInvite {
 // secret code, or, for an invite with a code key, proves it instead.
 message Join {
   bytes invite_code = 1; // empty when `code_proof` is set
-  Signed identity_document = 2;
+  reserved 2;
+  reserved "identity_document";
+  // The joiner's whole chain. Where the log knew them before, what it holds
+  // of it stays, and these may be as old as they like but not part from it.
+  repeated Signed steps = 3;
   // A signature by the invite's code key over the community's root hash,
-  // the joiner's identity key and the hash of the entry before this one.
+  // the joiner's account and the hash of the entry before this one.
   bytes code_proof = 10;
   bytes code_hash = 11; // the invite `code_proof` is for
 }
@@ -395,25 +400,6 @@ message DeleteMessage {
   bytes message_id = 2;
 }
 
-// Carries a member's rotation statement (signed by their recovery key) and
-// the first identity document signed by the new key. Any member may submit
-// it.
-message RotateIdentity {
-  Signed statement = 1;
-  Signed new_document = 2;
-}
-
-// Carries a member's recovery-key change (signed by their recovery key).
-// No app writes one yet.
-message ChangeRecovery {
-  Signed statement = 1;
-}
-
-// Carries a newer identity document of a member (new devices, revocations).
-message UpdateIdentity {
-  Signed document = 1;
-}
-
 // Not taken: a log stays on the server it was founded on.
 message HubMove {
   uint64 space = 1;          // the space's id at `to_domain`
@@ -425,7 +411,7 @@ message HubMove {
 
 // Only within a HubMove.
 message Reachability {
-  bytes member = 1;    // the member's identity key
+  bytes member = 1;    // the member's account
   bytes root_hash = 2; // the conversation's founding entry
   string hub = 3;
   uint64 since = 4;
@@ -441,7 +427,7 @@ message LostBranch {
 // member.
 message HandOver {
   bytes root_hash = 1;
-  bytes from = 2; // the owner's identity key
+  bytes from = 2; // the owner's account
   bytes to = 3;
   // The sequence of the last entry that made an offer or took one back, 0
   // for none: an order serves for one offer.
@@ -454,7 +440,7 @@ message HandOver {
 // not a field: releases before it must stop here and say so rather than go
 // on under an owner who is one no more.
 message TakeOver {
-  bytes from = 1; // the owner's identity key
+  bytes from = 1; // the owner's account
 }
 
 // Signed by the owner, in a conversation of two by either: this log counts
@@ -511,15 +497,17 @@ message Attestation {
   uint64 head_sequence = 2;
   bytes head_hash = 3;
   uint64 created_at = 4;
-  bytes account = 5;         // the member's identity key
+  bytes account = 5;         // the member's account
   bytes device = 6;          // the key that signs this
 }
 
-// A bot's own description of itself, signed by a device its document lists
+// A bot's own description of itself, signed by the device its chain lists
 // (purpose moose.v1 bot-card): what an admin pastes to add it. Only the bot
 // can make one, so an admin adds exactly the keys the bot holds.
 message BotCard {
-  Signed identity_document = 1;
+  reserved 1;
+  reserved "identity_document";
+  repeated Signed steps = 5;        // its whole chain
   string name = 2;                  // 1 to 32 characters, shown with a Bot badge
   bytes command_key = 3;            // X25519 public key commands are sealed to, 32 bytes
   repeated BotCommand commands = 4; // at most 25, names distinct

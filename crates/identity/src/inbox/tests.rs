@@ -1,61 +1,12 @@
 use super::*;
-use crate::address::Address;
-use crate::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, says_it_lists, sign_document,
-};
+use crate::testing::Person;
 use moose_crypto::keys::SigningKey;
 
-struct Sender {
-    key: SigningKey,
-    device: SigningKey,
-    recovery: RecoveryKey,
-}
-
-impl Sender {
-    fn new() -> Self {
-        Self {
-            key: SigningKey::generate(),
-            device: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    fn signer(&self) -> Signer<'_> {
-        self.by(&self.device)
-    }
-
-    fn by<'a>(&self, device: &'a SigningKey) -> Signer<'a> {
-        Signer {
-            account: self.key.public(),
-            device,
-        }
-    }
-
-    fn document(&self) -> Signed {
-        self.document_with(&[&self.device], vec![])
-    }
-
-    fn document_with(&self, devices: &[&SigningKey], revoked: Vec<PublicKey>) -> Signed {
-        let certificate = |d: &&SigningKey| issue_device_certificate(&self.key, d.public(), "", 1);
-        sign_document(
-            &self.key,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("alice@a.example").unwrap(),
-                display_name: "Alice".into(),
-                devices: devices.iter().map(certificate).collect(),
-                revoked,
-                version: 1,
-            },
-        )
-    }
-
-    /// Signs `item` as given, with this sender's document filled in.
-    fn sign(&self, mut item: pb::InboxItem) -> Signed {
-        item.sender_document = Some(self.document());
-        item.device = self.device.public().to_vec();
-        self.device.sign(Purpose::InboxItem, item.encode_to_vec())
-    }
+/// Signs `item` as given, with its sender filled in.
+fn sign(alice: &Person, mut item: pb::InboxItem) -> Signed {
+    item.sender = alice.id().to_vec();
+    item.device = alice.device.public().to_vec();
+    alice.device.sign(Purpose::InboxItem, item.encode_to_vec())
 }
 
 fn invite() -> pb::ConversationInvite {
@@ -72,17 +23,17 @@ fn invite() -> pb::ConversationInvite {
 fn item(kind: inbox_item::Kind) -> pb::InboxItem {
     pb::InboxItem {
         id: vec![5; ID_BYTES],
-        sender_document: None,
         recipient: SigningKey::generate().public().to_vec(),
         sent_at: 1_000,
         kind: Some(kind),
         device: Vec::new(),
+        sender: Vec::new(),
     }
 }
 
 #[test]
 fn each_kind_of_item_opens_with_what_its_sender_signed() {
-    let alice = Sender::new();
+    let alice = Person::new();
     let bob = SigningKey::generate().public();
     let kinds = [
         Kind::FriendRequest,
@@ -96,17 +47,10 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
         },
     ];
     for kind in kinds {
-        let signed = sign_item(
-            alice.signer(),
-            alice.document(),
-            [3; ID_BYTES],
-            bob,
-            1_000,
-            kind.clone(),
-        );
+        let signed = sign_item(alice.signer(), [3; ID_BYTES], bob, 1_000, kind.clone());
         let opened = open_item(&signed).unwrap();
         assert_eq!(opened.id, [3; ID_BYTES]);
-        assert_eq!(opened.sender_key(), alice.key.public());
+        assert_eq!(opened.sender, alice.id());
         assert_eq!(opened.device, alice.device.public());
         assert_eq!(opened.recipient, bob);
         assert_eq!(opened.sent_at, 1_000);
@@ -116,80 +60,44 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
 
 #[test]
 fn an_item_signed_by_anyone_but_the_device_it_names_is_refused() {
-    let alice = Sender::new();
-    let mallory = Sender::new();
-    // Mallory's signature over an item carrying Alice's document.
+    let (alice, mallory) = (Person::new(), Person::new());
     let mut body = item(inbox_item::Kind::FriendRequest(pb::FriendRequest::default()));
-    body.sender_document = Some(alice.document());
+    body.sender = alice.id().to_vec();
     body.device = alice.device.public().to_vec();
-    for other in [&mallory.device, &alice.key] {
-        let forged = other.sign(Purpose::InboxItem, body.encode_to_vec());
-        assert!(matches!(open_item(&forged), Err(InboxError::Signature(_))));
-    }
-    // Nor does one that names no device count as the account's own key's.
+    let forged = mallory
+        .device
+        .sign(Purpose::InboxItem, body.encode_to_vec());
+    assert!(matches!(open_item(&forged), Err(InboxError::Signature(_))));
+    let other = (alice.device).sign(Purpose::CommunityEntry, body.encode_to_vec());
+    assert!(matches!(open_item(&other), Err(InboxError::Signature(_))));
     body.device = Vec::new();
-    let unnamed = alice.key.sign(Purpose::InboxItem, body.encode_to_vec());
+    let unnamed = alice.device.sign(Purpose::InboxItem, body.encode_to_vec());
     assert_eq!(open_item(&unnamed), Err(InboxError::Malformed));
 }
 
 #[test]
-fn inbox_item_by_a_device_its_document_does_not_list_is_refused() {
-    let (alice, mallory) = (Sender::new(), Sender::new());
-    let lost = SigningKey::generate();
+fn an_item_is_its_senders_only_by_a_device_their_chain_lists() {
+    let (mut alice, mallory) = (Person::new(), Person::new());
+    let lost = alice.add_device();
     let bob = SigningKey::generate().public();
-    let refused = Err(InboxError::Document(IdentityError::UnknownDevice));
-    let send = |document: Signed, by: Signer<'_>| {
-        let kind = Kind::FriendRequest;
-        open_item(&sign_item(by, document, [3; ID_BYTES], bob, 1_000, kind))
+    let send = |account: PublicKey, device: &SigningKey| {
+        let signer = Signer { account, device };
+        open_item(&sign_item(
+            signer,
+            [3; ID_BYTES],
+            bob,
+            1_000,
+            Kind::FriendRequest,
+        ))
+        .unwrap()
     };
-    let both = [&alice.device, &lost];
-    assert!(send(alice.document_with(&both, vec![]), alice.by(&lost)).is_ok());
-    // Taken off the account: revoked, or listed no more.
-    let revoked = alice.document_with(&both, vec![lost.public()]);
-    assert_eq!(send(revoked, alice.by(&lost)), refused);
-    assert_eq!(send(alice.document(), alice.by(&lost)), refused);
-    // A device of somebody else, and the account's own key.
-    assert_eq!(send(alice.document(), alice.by(&mallory.device)), refused);
-    assert_eq!(send(alice.document(), alice.by(&alice.key)), refused);
-}
-
-#[test]
-fn what_a_document_says_it_lists_is_what_it_lists_once_verified() {
-    let (alice, lost) = (Sender::new(), SigningKey::generate());
-    let document = alice.document_with(&[&alice.device, &lost], vec![lost.public()]);
-    let id = alice.key.public();
-    let verified = verify_document(&document).unwrap();
-    for device in [&alice.device, &lost, &alice.key] {
-        let said = says_it_lists(&document, &id, &device.public());
-        assert_eq!(said, verified.device(&device.public()).is_ok());
-    }
-    assert!(says_it_lists(&document, &id, &alice.device.public()));
-    let another = lost.public();
-    assert!(!says_it_lists(&document, &another, &alice.device.public()));
-}
-
-#[test]
-fn an_item_signed_for_another_purpose_is_refused() {
-    let alice = Sender::new();
-    let mut body = item(inbox_item::Kind::FriendRequest(pb::FriendRequest::default()));
-    body.sender_document = Some(alice.document());
-    body.device = alice.device.public().to_vec();
-    let other = alice
-        .device
-        .sign(Purpose::CommunityEntry, body.encode_to_vec());
-    assert!(matches!(open_item(&other), Err(InboxError::Signature(_))));
-}
-
-#[test]
-fn an_item_whose_document_does_not_verify_is_refused() {
-    let alice = Sender::new();
-    let mut document = alice.document();
-    document.signature[0] ^= 1;
-    let mut body = item(inbox_item::Kind::FriendRequest(pb::FriendRequest::default()));
-    body.sender_document = Some(document);
-    body.device = alice.device.public().to_vec();
-    let signed = alice.device.sign(Purpose::InboxItem, body.encode_to_vec());
-    assert!(matches!(open_item(&signed), Err(InboxError::Document(_))));
+    let by_lost = send(alice.id(), &lost);
+    assert!(by_lost.is_by(&alice.state));
+    alice.remove(&lost.public());
+    assert!(!by_lost.is_by(&alice.state));
+    // Made up by anybody at all, and sent on as somebody else's.
+    assert!(!send(alice.id(), &mallory.device).is_by(&alice.state));
+    assert!(!send(alice.id(), &mallory.device).is_by(&mallory.state));
 }
 
 #[test]
@@ -210,7 +118,7 @@ fn an_item_over_the_size_limit_is_refused_before_anything_else() {
 
 #[test]
 fn malformed_fields_are_refused_and_their_limits_taken() {
-    let alice = Sender::new();
+    let alice = Person::new();
     let invite_with = |change: fn(&mut pb::ConversationInvite)| {
         let mut c = invite();
         change(&mut c);
@@ -286,7 +194,7 @@ fn malformed_fields_are_refused_and_their_limits_taken() {
         ),
     ];
     for (name, body, ok) in cases {
-        let opened = open_item(&alice.sign(body));
+        let opened = open_item(&sign(&alice, body));
         if ok {
             assert!(opened.is_ok(), "{name}: {opened:?}");
         } else {

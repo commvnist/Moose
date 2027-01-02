@@ -2,8 +2,9 @@ syntax = "proto3";
 
 package moose.v1;
 
+import "moose/v1/account.proto";
 import "moose/v1/community.proto";
-import "moose/v1/identity.proto";
+import "moose/v1/signed.proto";
 import "moose/v1/encryption.proto";
 import "moose/v1/gateway.proto";
 
@@ -11,13 +12,12 @@ import "moose/v1/gateway.proto";
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
-  reserved 15, 31, 66, 69, 330, 332 to 334, 340;
+  reserved 1, 3, 4, 15, 31, 66, 69, 330, 332 to 334, 340;
   reserved "measurements", "unsettled", "sent_before", "times_read_anew", "stay_since";
-  reserved "member_profiles", "introduced", "behind_keys";
-  bytes identity_seed = 1;
+  reserved "identity_seed", "document", "certificate", "member_profiles", "introduced", "behind_keys";
   bytes device_seed = 2;
-  Signed document = 3;
-  Signed certificate = 4;
+  // The account this device is of, with its whole chain.
+  Account account = 350;
   // The community log, entry i at sequence i.
   repeated Signed log = 5;
   // The MLS store: every group's state and this device's key package

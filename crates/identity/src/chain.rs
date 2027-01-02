@@ -629,6 +629,33 @@ impl AccountState {
         })
     }
 
+    /// What all of `other`'s chain is to who holds this one ([`Self::offer`]).
+    pub fn offer_all(&self, other: &Self) -> Result<Offer, StepError> {
+        if self.account == other.account && self.reaches(other.number(), other.head()) {
+            return Ok(Offer::Known);
+        }
+        self.offer(&other.signed())
+    }
+
+    /// The whole chain, as it is sent.
+    pub fn signed(&self) -> Vec<Signed> {
+        self.signed_after(0)
+    }
+
+    /// As it is sent to who holds the first `skip` steps.
+    pub fn to_proto(&self, skip: usize) -> pb::Account {
+        pb::Account {
+            account: self.account.to_vec(),
+            steps: self.signed_after(skip),
+        }
+    }
+
+    /// The chain without its first `skip` steps.
+    pub fn signed_after(&self, skip: usize) -> Vec<Signed> {
+        let steps = self.steps.iter().skip(skip);
+        steps.map(|step| Signed::clone(step)).collect()
+    }
+
     /// This account as it was before step `number`, which isn't 0.
     fn before(&self, number: usize) -> Result<Self, StepError> {
         let (first, rest) = self.steps[..number].split_first().ok_or(StepError::Order)?;
@@ -679,6 +706,11 @@ impl AccountState {
 
     pub fn device(&self, key: &PublicKey) -> Option<&Device> {
         self.devices.get(key)
+    }
+
+    /// Whether `key` is a device that left.
+    pub fn was_device(&self, key: &PublicKey) -> bool {
+        self.gone.contains_key(key)
     }
 
     /// The devices listed now.

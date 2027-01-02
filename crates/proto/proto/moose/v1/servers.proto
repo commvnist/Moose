@@ -1,7 +1,7 @@
 syntax = "proto3";
 
 // What servers say of themselves. Every signed structure travels as `Signed`
-// (the exact bytes signed plus the signature), as in identity.proto.
+// (the exact bytes signed plus the signature), as in signed.proto.
 package moose.v1;
 
 // GET https://{domain}/.well-known/moose/server answers a `Signed`
