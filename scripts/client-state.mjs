@@ -329,6 +329,7 @@ const PINNED_IMPORTED = {
     [42, "singular NewBeginning new_beginning"],
     [43, "singular Account account"],
     [44, "singular NameDeputy deputy"],
+    [45, "singular NewAddress new_address"],
     [80, "singular AddBot add_bot"],
     [81, "singular EditBot edit_bot"],
     [82, "singular RemoveBot remove_bot"],
@@ -498,6 +499,10 @@ const PINNED_IMPORTED = {
   "MarkedText": [[1, "singular uint64 epoch"], [2, "singular bytes nonce"], [3, "singular bytes key_mark"]],
   "MoveRole": [[1, "singular uint64 role"], [2, "singular uint32 position"]],
   "NameDeputy": [[1, "singular bytes member"]],
+  "NewAddress": [
+    [1, "singular string address"],
+    [2, "singular bytes server_key"],
+  ],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
   "NewBeginning": [
     [1, "singular uint64 replaces_sequence"],

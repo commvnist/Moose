@@ -9,6 +9,7 @@ use crate::permissions::{RoleStands, Stands};
 pub(super) enum Kept {
     Nothing,
     Member(PublicKey, BTreeSet<Id>),
+    Address(Option<Addressed>, u64),
     All(Box<Community>),
 }
 
@@ -56,6 +57,7 @@ impl Community {
             owner: self.owner,
             offered: named(self.offered_to, self.offer_changed),
             deputy: named(self.deputy, self.deputy_changed),
+            addressed: self.address_changed,
             begun: self.begun.len(),
             roles: roles.collect(),
             people,
@@ -90,6 +92,9 @@ impl Community {
                 let who = key(&c.member).ok();
                 let member = who.and_then(|who| Some((who, self.members.get(&who)?)));
                 member.map_or(Kept::Nothing, |(who, m)| Kept::Member(who, m.roles.clone()))
+            }
+            PbChange::NewAddress(_) => {
+                Kept::Address(self.new_address.clone(), self.address_changed)
             }
             PbChange::SetCommunity(c) if c.offer_to.as_ref().is_none_or(Vec::is_empty) => {
                 Kept::Nothing
@@ -143,6 +148,9 @@ impl Community {
                 if let Some(member) = self.members.get_mut(&who) {
                     member.roles = roles;
                 }
+            }
+            Kept::Address(was, changed) => {
+                (self.new_address, self.address_changed) = (was, changed);
             }
             Kept::All(was) => *self = *was,
         }

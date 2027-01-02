@@ -1302,6 +1302,10 @@ impl Both<'_> {
             | Change::EditCategory(_)
             // The first entry, which both hold.
             | Change::Found(_) => true,
+            Change::NewAddress(_) => {
+                ours.new_address.as_ref().map(|at| &at.address)
+                    == theirs.new_address.as_ref().map(|at| &at.address)
+            }
             Change::EditRole(r) => may(&r.role),
             Change::SetMemberRoles(s) => {
                 member(&s.member, &|here, there| known(here).is_subset(&known(there)))

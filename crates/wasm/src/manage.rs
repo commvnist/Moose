@@ -186,7 +186,8 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "rename", name}`, `{kind: "closeJoining"}` (people come in by
 /// invite alone), `{kind: "offerCommunity", member}`, `{kind:
 /// "withdrawOffer"}` (takes that back), `{kind: "takeOver", member}` (from the
-/// owner), `{kind: "nameDeputy", member?}` (without one: nobody), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// owner), `{kind: "nameDeputy", member?}` (without one: nobody), `{kind: "newAddress", address?,
+/// serverKey?}` (where the server will be, and its key; without: it stays), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`.
@@ -365,6 +366,17 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
                 false => member(action)?,
             },
         }),
+        "newAddress" => {
+            let address = optional_text(action, "address").unwrap_or_default();
+            let server_key = match address.is_empty() {
+                true => vec![],
+                false => crate::unb64(&text(action, "serverKey")?)?,
+            };
+            Change::NewAddress(pb::NewAddress {
+                address,
+                server_key,
+            })
+        }
         "withdrawOffer" => Change::SetCommunity(pb::SetCommunity {
             offer_to: Some(vec![]),
             ..Default::default()
@@ -593,6 +605,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::Deputy(c) if c.member.is_empty() => ("named no deputy any more", None),
                 Change::Deputy(c) => ("named as their deputy", Some(c.member.clone())),
                 Change::NewBeginning(_) => ("started over", None),
+                Change::NewAddress(_) => ("changed the server's address", None),
             };
             let mut v = json!({
                 "sequence": entry.sequence,

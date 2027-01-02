@@ -943,6 +943,7 @@ impl Community {
                 self.deputy_changed = cx.sequence;
                 Ok(Effect::None)
             }
+            PbChange::NewAddress(c) => self.is_to_be_at(cx, &c),
             PbChange::NewBeginning(c) => self.begin_anew(cx, c),
         }
     }

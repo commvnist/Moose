@@ -39,8 +39,13 @@ pub fn after_restore(
     _: &[u8],
     databases: &mut BTreeMap<String, Vec<u8>>,
 ) -> Option<crate::fault::Done<String>> {
-    let ["after-restore", beside, made] = args else {
-        return None;
+    let (beside, made) = match args {
+        // Nobody named another address.
+        ["where-to"] => return Some(Ok("a line of its log\n".into())),
+        ["after-restore", beside, made] | ["after-restore", beside, made, "renamed"] => {
+            (beside, made)
+        }
+        _ => return None,
     };
     assert!(made.parse::<i64>().is_ok());
     databases.get_mut(*beside)?.extend_from_slice(b" ready");
@@ -512,6 +517,64 @@ fn a_closed_server_stays_so_until_its_owner_says_that_it_never_moved() {
     world.with(|w| assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Moved));
 }
 
+/// The parts that run, by name.
+fn running(w: &World) -> Vec<&str> {
+    let parts = w.docker.containers.iter().map(|c| &c.part);
+    let mut names: Vec<&str> = parts
+        .filter(|part| part.running)
+        .map(|part| part.service.as_str())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Its owner named another address: what says so stays, and nothing else, until
+/// the server runs here again.
+#[test]
+fn closed_server_says_only_where() {
+    let world = with_backup(|w| {
+        w.terminal.types.push_back("yes".into());
+        w.docker.works.insert(
+            0,
+            Arc::new(|args, _, _| {
+                (args == ["where-to"]).then(|| Ok("a line of its log\nmoved c2lnbmVk\n".into()))
+            }),
+        );
+    });
+    let places = Places::default();
+    assert_eq!(
+        world.run(|machine| export_it(machine, false)).ended(),
+        Exit::Done
+    );
+    let only_that = |w: &World| {
+        assert_eq!(known(w).wanted, Wanted::Moved);
+        assert_eq!(running(w), [run::WEB, run::CLOSED]);
+        assert_eq!(w.disk.text(&places.where_to()).unwrap(), "c2lnbmVk");
+    };
+    world.with(|w| {
+        only_that(w);
+        let said = &w.terminal.said;
+        assert!(said.iter().any(|line| line.contains("--new-address")));
+    });
+    // Each minute puts it right: one that ended, and one that isn't to run.
+    world.with(|w| {
+        for container in &mut w.docker.containers {
+            container.part.running = container.part.service == run::CALLS;
+        }
+        w.pass(Duration::from_secs(3_600));
+    });
+    world.run(tick::tick).ended();
+    world.with(|w| only_that(w));
+
+    let start = |machine: &Machine| change::start(machine, true);
+    world.with(|w| w.terminal.types.push_back("yes".into()));
+    assert_eq!(world.run(start).ended(), Exit::Done);
+    world.with(|w| {
+        assert_eq!(whole_with(w, NOW).unwrap().wanted, Wanted::Running);
+        assert!(!running(w).contains(&run::CLOSED));
+    });
+}
+
 /// What the other server sent, and what is here before it.
 const HERE: &str = "nothing much, with dd44";
 
@@ -541,6 +604,7 @@ fn import_it(machine: &Machine) -> Exit {
         &[],
         &words::Source::Dash,
         from_file().as_ref(),
+        None,
         &[],
     )
 }

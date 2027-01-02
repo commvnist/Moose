@@ -1441,7 +1441,7 @@ async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
     let other = other.get_database().unwrap();
     let now = number(&live, "SELECT extract(epoch FROM now())::bigint").await;
     let ready = async |made| {
-        moose_server::db::restored::ready(&url, other, made)
+        moose_server::db::restored::ready(&url, other, made, None)
             .await
             .unwrap()
     };
@@ -1471,15 +1471,19 @@ async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
     // Taken back: what the restored one lacks was left behind, and not ended.
     let url = beside.connect_options().to_url_lossy().to_string();
     let first = live.connect_options();
-    let back =
-        moose_server::db::restored::ready(&url, first.get_database().unwrap(), Some(now - 30))
-            .await
-            .unwrap();
+    let back = moose_server::db::restored::ready(
+        &url,
+        first.get_database().unwrap(),
+        Some(now - 30),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(back.files.is_empty());
     assert_eq!(number(&live, SESSIONS).await, 2);
     // And never the one in use itself.
     assert!(
-        moose_server::db::restored::ready(&url, other, None)
+        moose_server::db::restored::ready(&url, other, None, None)
             .await
             .is_err()
     );
@@ -1500,7 +1504,7 @@ async fn a_backup_for_an_empty_server_keeps_its_sign_ins() {
             .to_string()
             .replace(name, "no_such_database"),
     ] {
-        let lost = moose_server::db::restored::ready(&url, name, Some(1))
+        let lost = moose_server::db::restored::ready(&url, name, Some(1), None)
             .await
             .unwrap();
         assert_eq!(lost, moose_server::db::restored::Lost::default());

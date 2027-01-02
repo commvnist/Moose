@@ -599,8 +599,9 @@ pub async fn keep_domain(
         let stored = String::from_utf8_lossy(&stored);
         if *stored != domain.to_string() {
             return Err(ServerError::Config(format!(
-                "this server is {stored}, and a server's name can't change, since accounts and \
-                 invite links carry it; set MOOSE_DOMAIN back to {stored}"
+                "this server is {stored}, and another name here would strand everybody in it; set \
+                 MOOSE_DOMAIN back to {stored}. To move it, see \"Move to another address\" in \
+                 docs/self-hosting.md"
             )));
         }
         return Ok(());

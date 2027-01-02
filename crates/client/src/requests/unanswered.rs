@@ -281,6 +281,7 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::DeleteMessage(d) => vec![Message(d.channel, d.message_id.clone())],
         // Naming somebody lets go of whoever was named before.
         Change::Deputy(d) => vec![Community, member(&d.member)],
+        Change::NewAddress(_) => vec![Community],
         Change::EditBot(b) => vec![member(&b.bot)],
         Change::RemoveBot(b) => vec![member(&b.bot)],
         Change::CreateWebhook(_)
@@ -386,6 +387,7 @@ fn named(change: &Change) -> &'static str {
         Change::SetMemberRoles(_) => "your change to a member's roles",
         Change::Deputy(d) if d.member.is_empty() => "the end of a deputy",
         Change::Deputy(_) => "the naming of a deputy",
+        Change::NewAddress(_) => "the server's new address",
         Change::SetOverwrite(_) => "your change to who may do what",
         Change::CreateInvite(_) => "the new invite",
         Change::RevokeInvite(_) => "the end of an invite",

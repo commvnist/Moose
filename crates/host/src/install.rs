@@ -55,7 +55,7 @@ pub const ONLY_NEW: &str = "Settings can be given only where no server is instal
 /// What somebody typed.
 #[derive(Default)]
 pub struct Asked<'a> {
-    /// For a new server. One from a backup keeps its name.
+    /// For a new server. One from a backup keeps its name without it.
     pub domain: Option<&'a str>,
     pub from: Option<From<'a>>,
     pub key_file: Option<&'a words::Source>,
@@ -418,6 +418,7 @@ pub fn unmake(machine: &Machine, store: &mut Store) -> Done {
         places.told(),
         places.asked(),
         places.page(),
+        places.moved(),
         places.next(),
     ] {
         files.remove_all(&folder)?;
@@ -506,9 +507,14 @@ fn prepare(
     let given = given.transpose()?;
     let theirs = given.as_ref().map(|given| settings_in(&given.env));
     let domain = match (&theirs, asked.domain) {
-        (Some(theirs), _) => settings::get(theirs, settings::DOMAIN).to_string(),
-        (None, domain) => domain.unwrap_or_default().to_string(),
+        (Some(theirs), None) => settings::get(theirs, settings::DOMAIN).to_string(),
+        (_, domain) => domain.unwrap_or_default().to_string(),
     };
+    if theirs.is_some() && asked.domain.is_some() {
+        talk.say(&format!(
+            "The server goes on as {domain}. People's apps go there by themselves only if its owner signed this address in the app before the export"
+        ));
+    }
 
     let address = find_address(machine, talk, &files, &domain, theirs.as_ref(), asked)?;
     let env = match &given {
@@ -583,7 +589,7 @@ fn prepare(
     talk.say("Getting what it needs beside it: PostgreSQL, LiveKit and Caddy");
     let to = update::set_of(machine, talk, store.state(), &new, &settings_in(&env))?;
     if let Some(given) = &given {
-        restore::into_new(machine, talk, given, to)?;
+        restore::into_new(machine, talk, given, to, asked.domain.is_some())?;
     }
     Ok((to, given))
 }
@@ -925,6 +931,9 @@ fn moved(machine: &Machine, env: &str, address: &str, asked: &Asked) -> Done<Sec
         (settings::COMPOSE_FILE, None),
         (settings::DATABASE_VOLUME, None),
     ];
+    if let Some(domain) = asked.domain {
+        all.push((settings::DOMAIN, Some(domain)));
+    }
     given_over(&mut all, asked);
     Ok(settings::with(env, &all))
 }

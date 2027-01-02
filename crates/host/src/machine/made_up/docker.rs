@@ -219,6 +219,13 @@ struct Service {
     settings: BTreeMap<String, String>,
 }
 
+impl Service {
+    /// Only where it is named, as one with a profile is.
+    fn is_apart(&self) -> bool {
+        self.text.contains("profiles:")
+    }
+}
+
 /// The services of the project's files, with the settings filled in.
 fn services(world: &World, project: &Project) -> Done<Vec<Service>> {
     let missing = |path: &Path| Fault::new(Kind::Gone, format!("{} isn't there", path.display()));
@@ -331,12 +338,17 @@ impl Docker for MadeUp {
     fn plan(&self, project: &Project) -> Done<Vec<Planned>> {
         self.long("docker plan", |w| {
             w.docker_answers()?;
+            let meant = |s: &Service| !s.is_apart();
             let plan = |s: Service| Planned {
                 service: s.name,
                 image: s.image,
                 hash: Sum::of(s.text.as_bytes()).sha256,
             };
-            Ok(services(w, project)?.into_iter().map(plan).collect())
+            Ok(services(w, project)?
+                .into_iter()
+                .filter(meant)
+                .map(plan)
+                .collect())
         })
     }
     fn up(&self, project: &Project, how: &Up) -> Done {
@@ -362,10 +374,10 @@ impl Docker for MadeUp {
                 .map(|file| w.disk.real(file))
                 .unwrap_or_default();
             let from = from.parent().unwrap_or(Path::new("/")).to_path_buf();
-            for service in wanted
-                .into_iter()
-                .filter(|s| how.services.is_empty() || how.services.contains(&s.name.as_str()))
-            {
+            for service in wanted.into_iter().filter(|s| match how.services {
+                [] => !s.is_apart(),
+                named => named.contains(&s.name.as_str()),
+            }) {
                 let hash = Sum::of(service.text.as_bytes()).sha256;
                 let id = w.docker.find(&service.image);
                 let id = id.filter(|id| w.docker.images[id].whole);

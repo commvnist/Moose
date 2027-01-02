@@ -43,6 +43,8 @@ pub enum Command {
     Import {
         from: Source,
         key_file: Option<Source>,
+        /// Where the server goes on under another name.
+        new_address: Option<String>,
         settings: Vec<(String, String)>,
     },
     /// None: lists the settings. One without a value is asked for.
@@ -164,6 +166,8 @@ sudo moose <command>
   export <file>|-             close this server and write all of it into one file
                               (--close: without asking, as in a pipe to import)
   import <file>|-             go on here with a server that was exported
+                              (--new-address <domain>: under another name, which its owner
+                              signed in the app before)
   set [NAME=value]            list or change settings
   private [on|off]            hide the server from anyone without its link
   private link|new-link|forget-old
@@ -241,6 +245,7 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         },
         "import" => Command::Import {
             key_file: words.value("--key-file")?.map(source),
+            new_address: words.value("--new-address")?.map(domain).transpose()?,
             settings: words.settings()?,
             from: words
                 .next()
@@ -597,6 +602,16 @@ mod tests {
                 Import {
                     from: Source::File("/tmp/x".into()),
                     key_file: None,
+                    new_address: None,
+                    settings: vec![],
+                },
+            ),
+            (
+                "import - --new-address Chat.New.org",
+                Import {
+                    from: Source::Dash,
+                    key_file: None,
+                    new_address: Some("chat.new.org".into()),
                     settings: vec![],
                 },
             ),
@@ -661,6 +676,7 @@ mod tests {
             "install chat.example.org MOOSE_DOMAIN=other.example.org",
             "install chat.example.org MOOSE_BOTS=maybe",
             "backup-key nwe",
+            "import - --new-address https://chat.new.org",
         ] {
             assert!(read(line).is_err(), "{line}");
         }

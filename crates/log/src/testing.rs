@@ -127,6 +127,7 @@ pub fn sign_by(
         | PbChange::MoveRole(_)
         | PbChange::SetMemberRoles(_)
         | PbChange::Deputy(_)
+        | PbChange::NewAddress(_)
         | PbChange::NewBeginning(_) => true,
         _ => false,
     };
@@ -217,6 +218,18 @@ pub fn offer(to: PublicKey) -> PbChange {
 pub fn deputy(who: Option<PublicKey>) -> PbChange {
     PbChange::Deputy(pb::NameDeputy {
         member: who.map(|who| who.to_vec()).unwrap_or_default(),
+    })
+}
+
+/// The server is at `address`, or stays where it is.
+pub fn new_address(address: &str, server: &PublicKey) -> PbChange {
+    PbChange::NewAddress(pb::NewAddress {
+        address: address.into(),
+        server_key: if address.is_empty() {
+            Vec::new()
+        } else {
+            server.to_vec()
+        },
     })
 }
 
