@@ -4223,7 +4223,6 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
     const bobLog = bob.getByRole("log", { name: /^Messages in Alice/ });
     await expect(bobLog.getByText("ahoy")).toBeVisible({ timeout: 30_000 });
-    await expect(bobLog.locator("img.avatar").first()).toBeVisible({ timeout: 30_000 });
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
     const friends = bob.getByRole("region", { name: "Your friends" });
     await expect(friends.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
@@ -4243,7 +4242,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await expect(friends.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
     await alice.mouse.move(300, 300);
     await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
-    await expect(friends.locator("img.avatar")).toBeVisible();
+    // Her picture is for members of the community, and he is none.
+    await expect(friends.locator("img.avatar")).toHaveCount(0);
     await screen(bob, "22-friend-profile");
 
     // Bob replaces his recovery key: this device still has the first, so

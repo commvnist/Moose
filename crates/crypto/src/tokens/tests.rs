@@ -189,4 +189,11 @@ fn what_an_account_gets_for_its_lines_is_no_spaces_and_ends_by_its_own_number() 
         }
     }
     assert!(!Class::Send.by_line() && !Class::Read.by_line());
+    for (number, class) in [(9, Class::Pin), (12, Class::Report)] {
+        assert_eq!(
+            (class.to_u32(), Class::from_u32(number)),
+            (number, Some(class))
+        );
+        assert!(!class.by_line());
+    }
 }

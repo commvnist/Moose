@@ -199,6 +199,21 @@ impl Paid {
         self
     }
 
+    /// Whether the first of `payment`'s tokens was spent: what it paid for is
+    /// done, and this is a retry of it.
+    pub(crate) async fn done(
+        pool: &sqlx::PgPool,
+        payment: &pb::TokenPayment,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(first) = payment.tokens.first() else {
+            return Ok(false);
+        };
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spent_tokens WHERE hash = $1)")
+            .bind(Sha256::digest(&first.input).to_vec())
+            .fetch_one(pool)
+            .await
+    }
+
     /// Records the tokens as spent in `tx`, the transaction that stores
     /// what they pay for; refused when any was spent before.
     pub(crate) async fn spend(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {

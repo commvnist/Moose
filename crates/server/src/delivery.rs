@@ -2753,8 +2753,8 @@ impl Delivery {
             return Err(ApiError::malformed().into());
         }
         // A sealed message comes with no sender device, attaches only
-        // uploads whose secrets it shows, and pays in tokens; pins and
-        // slow mode are judged by who sends, so those go signed in.
+        // uploads whose secrets it shows, and pays in tokens; slow mode is
+        // judged by who sends, so a text there goes signed in.
         let (sender_device, uploaders) = match sender {
             Sender::Signed(session) => {
                 // A file uploaded sealed can go with a message that has to
@@ -2861,11 +2861,13 @@ impl Delivery {
                 Some(self.paid_deletion(tokens, community, m, now).await?)
             }
             Sender::Sealed(tokens) => {
-                if m.pins || (!m.control && community.slowmode_on(m.channel).await) {
+                if !m.control && !m.pins && community.slowmode_on(m.channel).await {
                     return Err(crate::sealed::signed_in_only().into());
                 }
                 let class = if m.control {
                     moose_crypto::tokens::Class::Control
+                } else if m.pins {
+                    moose_crypto::tokens::Class::Pin
                 } else if files.is_empty() && m.set.is_empty() {
                     moose_crypto::tokens::Class::Send
                 } else {
@@ -2887,6 +2889,10 @@ impl Delivery {
         // A sealed sender's tokens stand for its right to send: issued for
         // this class and channel, under the rights in force now.
         if let Sender::Signed(session) = sender {
+            // Who pinned is nothing the server is to know, but of a bot.
+            if m.pins && !community.is_bot(&session.identity).await {
+                return Err(ApiError::not_permitted().into());
+            }
             if !self
                 .may_send_signed(community, session, m, files, now)
                 .await

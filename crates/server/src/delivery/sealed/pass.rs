@@ -96,9 +96,25 @@ pub(crate) async fn reader(
     channel: u64,
     now: u64,
 ) -> Result<(Reader, Paid), Failure> {
-    let pass = pass
-        .filter(|pass| pass.channel != 0)
-        .ok_or_else(ApiError::malformed)?;
+    let pass = pass.ok_or_else(ApiError::malformed)?;
+    let paid = passed(tokens, community, pass, now).await?;
+    let reader = community
+        .read_by(pass.rights, pass.channel, channel, pass.older)
+        .await
+        .ok_or_else(stale)?;
+    Ok((reader, paid))
+}
+
+/// Checks `pass`, of any channel, and that it isn't shown too often.
+async fn passed(
+    tokens: &Tokens,
+    community: &CommunityService,
+    pass: &pb::TokenPayment,
+    now: u64,
+) -> Result<Paid, Failure> {
+    if pass.channel == 0 {
+        return Err(ApiError::malformed().into());
+    }
     let class = if pass.older {
         Class::ReadOlder
     } else {
@@ -109,11 +125,7 @@ pub(crate) async fn reader(
         let why = format!("Slow down. Try again {}.", wait::after(wait));
         return Err(ApiError::new(ErrorCode::RateLimited, why).into());
     }
-    let reader = community
-        .read_by(pass.rights, pass.channel, channel, pass.older)
-        .await
-        .ok_or_else(stale)?;
-    Ok((reader, paid))
+    Ok(paid)
 }
 
 /// Counts `bytes` to `pass`, one of the community's. Returns false, and counts
@@ -165,6 +177,27 @@ pub(super) async fn links(
         return Err(stale().into());
     }
     Ok(links)
+}
+
+/// The profiles that `g` asks for, by the pass it shows.
+pub(super) async fn profiles(
+    app: &App,
+    community: &CommunityService,
+    g: &pb::GetProfiles,
+    now: u64,
+) -> Result<pb::Profiles, Failure> {
+    let of = crate::directory::profile::asked(&g.accounts).ok_or_else(ApiError::malformed)?;
+    let pass = g.pass.as_ref().ok_or_else(ApiError::malformed)?;
+    let paid = passed(&app.tokens, community, pass, now).await?;
+    let profiles = crate::directory::profile::of_members(&app.pool, community, of)
+        .await
+        .map_err(ServerError::from)?;
+    let bytes = profiles.encoded_len() as u64;
+    let counted = charge(&app.pool, &paid, bytes).await;
+    if !counted.map_err(ServerError::from)? {
+        return Err(stale().into());
+    }
+    Ok(profiles)
 }
 
 /// Forgets the passes of hours before `open_from`, which are good for nothing.

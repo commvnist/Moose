@@ -11,8 +11,9 @@
 //! any frame ([`Engine::receive_sealed`]). Files are uploaded the same way, each
 //! known to the server by a secret only this device holds, and a text that
 //! mentions people shows one more token, for waking them. Anything the
-//! server takes only signed in (pins, slow mode), and any text or file the
-//! wallet can't pay for, goes on the connection as before; a deletion that
+//! server takes only signed in (texts in slow mode), and any text or file the
+//! wallet can't pay for, goes on the connection as before. Not so a pin list,
+//! which a person's app sends sealed or not at all. A deletion that
 //! can't go sealed does only once the person agreed ([`Signing`]), and so
 //! does a text that the server takes only signed in with no slow mode in the
 //! log to explain it ([`Engine::held_for_signed`]).
@@ -127,6 +128,27 @@ pub(crate) enum TextPlan {
     Wait,
 }
 
+/// What [`Engine::pins_plan`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PinsPlan {
+    Sealed,
+    /// As a bot's, which has nobody to hide.
+    Signed,
+    /// For the tokens being fetched, or for entries still to be read.
+    Wait,
+    /// The server gives no tokens for it, and it would tell who pins.
+    Never,
+}
+
+/// What a report shows beside its token.
+pub(crate) enum ReportPass {
+    With(Box<pb::TokenPayment>),
+    /// Once this device has what it takes.
+    Later,
+    /// It can't be sent, and why.
+    Never(&'static str),
+}
+
 /// What [`Engine::deletion_plan`] found.
 pub(crate) enum DeletionPlan {
     Sealed(Class),
@@ -173,6 +195,7 @@ impl Outbox {
             Request::SendMessage(m) => m.send_id.clone(),
             Request::CreateUpload(c) => c.read_hash.clone(),
             Request::RemoveUpload(r) => r.blob.clone(),
+            Request::SubmitReport(r) => r.body.clone(),
             Request::OpenSet(o) => o.set.clone(),
             // Whatever is read, as it says the same of the way there.
             _ => Vec::new(),
@@ -293,6 +316,66 @@ impl Outbox {
                 None => return DeletionPlan::Wait,
             }
         }
+    }
+
+    /// How a pin list that takes `count` tokens goes out of `channel` now.
+    pub(crate) fn pins_plan(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+        count: usize,
+    ) -> PinsPlan {
+        let Some(c) = around.community() else {
+            return PinsPlan::Wait;
+        };
+        if !self.sealing.on || c.is_bot(&around.seen.me) {
+            return PinsPlan::Signed;
+        }
+        if !self.seals_deletions(around, channel) {
+            return PinsPlan::Never;
+        }
+        match self.held_plan(around, out, channel, Class::Pin, count) {
+            Some(true) => PinsPlan::Sealed,
+            None => PinsPlan::Wait,
+            Some(false) if c.rights < self.sealing.rights => PinsPlan::Wait,
+            Some(false) => PinsPlan::Never,
+        }
+    }
+
+    /// The pass that a report of a message in `channel` shows, where a token
+    /// for it is held too.
+    pub(crate) fn report_pass(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        channel: Id,
+    ) -> ReportPass {
+        if around.session.space() != 0 {
+            return ReportPass::Never("Only messages in a server's channels can be reported.");
+        }
+        match self.holds_report_token(around) {
+            Some(true) => {}
+            None => return ReportPass::Later,
+            Some(false) => {
+                return ReportPass::Never(
+                    "The server takes no more reports from you for now, so this wasn't sent. Try again in an hour.",
+                );
+            }
+        }
+        match self.reads_with(around, out, channel) {
+            super::passes::Reads::With(pass) => ReportPass::With(pass),
+            super::passes::Reads::Later => ReportPass::Later,
+            super::passes::Reads::Never => {
+                ReportPass::Never("You can't read this channel any more, so this wasn't sent.")
+            }
+        }
+    }
+
+    /// The server took the token or the pass of a report no longer.
+    pub(crate) fn report_stale(&mut self) {
+        self.sealing.clear_wallet();
+        self.passes.forget();
     }
 
     /// How long `content` is once it is sealed, or a little longer, never less:
@@ -554,6 +637,7 @@ impl Outbox {
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
             Request::GetKeyLinks(l) => l.pass.is_some(),
+            Request::SubmitReport(_) | Request::GetProfiles(_) => true,
             Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => true,
             _ => false,
         }
@@ -676,6 +760,53 @@ mod tests {
         r.e.tick(until);
         let (again, _) = r.send_queued(head).expect("it goes by itself");
         assert_eq!(again.send_id, first.send_id);
+    }
+
+    /// The owner, who pins `what` with sealed sending on.
+    fn pinning() -> (Read, u64, u64) {
+        let mut r = Read::owned();
+        r.e.outbox_mut().sealing.on = true;
+        let hour = tokens::period(r.e.now()) + 1;
+        at(&mut r, hour, 1800);
+        let (head, channel) = (r.log().head_sequence, r.channel);
+        let pins = Outgoing::Pins(pb::Content::default(), [5; 16]);
+        r.e.outbox_mut().queue_mut(channel).push_back(pins);
+        (r, hour, head)
+    }
+
+    #[test]
+    fn pins_go_with_tokens_of_their_own_and_never_signed_in() {
+        let key = TokenKey::generate();
+        let (mut r, hour, head) = pinning();
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert!(r.send_queued(head).is_none(), "they wait for tokens");
+        let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
+        assert!(matches!(asked[..], [(of, Class::Pin, _)] if of == ch));
+        answer(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none(), "nothing goes signed in");
+        let posted = r.e.take_sealed().pop().expect("they go sealed").1;
+        let frame = pb::ClientFrame::decode(posted.as_slice()).unwrap();
+        let Some(Request::SendMessage(sent)) = frame.request else {
+            panic!("no pins");
+        };
+        assert!(sent.pins && sent.payment.is_some());
+        assert_eq!(sent.send_id, [5; 16]);
+
+        // The server doesn't take the tokens: it isn't told who pins.
+        let refusal = pb::Error {
+            code: ErrorCode::NotPermitted.into(),
+            ..Default::default()
+        };
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.e.events_mut().clear();
+        r.answer(sends, Reply::Error(refusal));
+        r.e.send_next(ch).unwrap();
+        let (_, events) = r.e.take();
+        assert!(r.e.take_sealed().is_empty());
+        assert!(r.e.outbox().front(ch).is_none());
+        let told =
+            |e: &Event| matches!(e, Event::Failed { message, .. } if message == crate::NOT_PINNED);
+        assert!(events.iter().any(told), "{events:?}");
     }
 
     /// A headline costs more than its bytes, and the app asks for that many.

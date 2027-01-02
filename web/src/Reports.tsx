@@ -68,7 +68,8 @@ export function ReportDialog({ message, name, what, onClose }: { message: ChatMe
         </blockquote>
         <p className="muted">
           Moderators will see this {noun} and your reason, but not who reported it. If a moderator {what ? "made" : "wrote"} it,
-          they don't get the report. Whoever runs this server sees that you reported something, but not what.
+          they don't get the report. Whoever runs this server sees that a message here was reported, but not by whom or why. It may take a few
+          minutes to go out.
         </p>
         <fieldset className="choice stack">
           <legend>Reason</legend>
@@ -287,6 +288,9 @@ function ReportItem({
             </>
           )}
         </blockquote>
+      )}
+      {!report.problem && report.misnamed && (
+        <Notice kind="warning" still>Whoever reported this named somebody else as its sender. {who} signed it.</Notice>
       )}
       {edited !== undefined && !libraryEdit && (
         <p className="muted">

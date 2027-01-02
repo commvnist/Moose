@@ -8,7 +8,8 @@ use moose_proto::v1 as pb;
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
-use crate::messages::moderation::{self, Filing};
+use crate::messages::filing::{Filing, ToFile};
+use crate::messages::moderation;
 use crate::messages::{Around, Messages, pages};
 use crate::names::Names;
 use crate::out::{Clock, Out};
@@ -120,6 +121,24 @@ impl Engine {
         moderation::close_report(&mut self.out, id);
     }
 
+    /// Asks for the sealed profiles of `accounts`, [`MAX_PROFILES_ASKED`] at
+    /// most, by a pass that names nobody. They come as
+    /// [`crate::Event::Profiles`].
+    pub fn load_profiles(&mut self, accounts: Vec<PublicKey>, now_ms: u64) {
+        self.set_time(now_ms);
+        if self.space() != 0 || accounts.is_empty() || accounts.len() > MAX_PROFILES_ASKED {
+            let came = None;
+            let asked = accounts;
+            return self.out.tell(Event::Profiles { asked, came });
+        }
+        let asked = pb::GetProfiles {
+            accounts: accounts.iter().map(|a| a.to_vec()).collect(),
+            pass: None,
+        };
+        self.request(Pending::Profiles(accounts), Request::GetProfiles(asked));
+        self.pump();
+    }
+
     /// Reports message `message` of `channel` to the channel's moderators.
     /// Answers [`crate::Event::Reported`], or a failure for the channel.
     pub fn report(
@@ -136,7 +155,7 @@ impl Engine {
     }
 
     /// The reported message came: its sealed bytes are opened with the
-    /// channel's keys, then the moderators' keys asked for.
+    /// channel's keys, and the report waits for its turn.
     pub(crate) fn report_message(&mut self, filing: Filing, messages: Vec<pb::StoredMessage>) {
         let around = around(
             &self.keys,
@@ -147,17 +166,20 @@ impl Engine {
             self.out.clock,
         );
         let groups = &self.groups;
-        moderation::report_message(&mut self.out, filing, messages, |channel, envelope| {
+        let plain = |channel, envelope: &[u8]| {
             groups
                 .groups_of(around.seen.slot_of(channel)?)
                 .find_map(|g| g.sealed_plaintext(envelope).ok())
-        });
+        };
+        let filings = self.messages.filings();
+        moderation::report_message(filings, &mut self.out, filing, messages, plain);
     }
 
-    /// The moderators' report keys came: the report is sealed to them.
-    pub(crate) fn report_to(&mut self, filing: Filing, sealed: Vec<u8>, keys: Vec<pb::Signed>) {
-        let (_, around, out) = self.messages_parts();
-        around.report_to(out, filing, sealed, keys);
+    /// The oldest report, sealed to the moderators; `None` while their keys
+    /// haven't come.
+    pub(crate) fn make_report(&mut self) -> Option<Result<ToFile, &'static str>> {
+        let (messages, around, _) = self.messages_parts();
+        messages.filings().make(&around)
     }
 
     /// The open reports came: a message stored sealed is opened with the
@@ -208,23 +230,29 @@ impl Engine {
             (Pending::ReportMessage(filing), Reply::Messages(m)) => {
                 self.report_message(filing, m.messages);
             }
-            (Pending::ReportKeys(filing, sealed), Reply::ReportKeys(k)) => {
-                self.report_to(filing, sealed, k.keys);
+            (Pending::ReportKeys, Reply::ReportKeys(k)) => {
+                self.messages.filings().keys_came(k.keys);
             }
-            (
-                Pending::Report {
-                    channel,
-                    message,
-                    reached,
-                    moderators,
-                },
-                Reply::Ok(_),
-            ) => self.out.tell(Event::Reported {
-                channel,
-                message,
-                reached,
-                moderators,
-            }),
+            (Pending::Profiles(asked), Reply::Profiles(p)) => {
+                let came = p.profiles.into_iter().filter_map(|p| {
+                    let of = PublicKey::from_bytes(&p.account).ok()?;
+                    asked.contains(&of).then_some((of, p.sealed))
+                });
+                let came = Some(came.collect());
+                self.out.tell(Event::Profiles { asked, came });
+            }
+            (Pending::Report, Reply::Ok(_)) => {
+                if let Some((channel, message, reached, moderators)) =
+                    self.messages.filings().taken()
+                {
+                    self.out.tell(Event::Reported {
+                        channel,
+                        message,
+                        reached,
+                        moderators,
+                    });
+                }
+            }
             (Pending::History { channel, back }, Reply::Messages(m)) => match back {
                 Some(back) => self.read_back(channel, m, back),
                 None => {
@@ -293,10 +321,12 @@ impl Engine {
         match pending {
             // Sent again on the next connection.
             Pending::ReportKey => {}
+            // They come with the next hour's tokens.
+            Pending::ReportKeys => {}
+            Pending::Report => self.report_refused(e),
+            Pending::Profiles(asked) => self.out.tell(Event::Profiles { asked, came: None }),
             Pending::Reports | Pending::CloseReport => self.fail(None, e.message),
-            Pending::ReportMessage(moderation::Filing { channel, .. })
-            | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
-            | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
+            Pending::ReportMessage(Filing { channel, .. }) => self.fail(Some(channel), e.message),
             // Asked again at the next post's notice or sign-in.
             // The slot isn't busy with it: another step may be under way.
             // Of a channel closed to this member the log tells.

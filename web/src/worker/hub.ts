@@ -24,7 +24,7 @@ export interface Hub {
   authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
   /// The same without a sign-in.
   unsigned: (path: string, body: unknown) => Promise<Response>;
-  published: (what: "account" | "profile", id: string) => Promise<Response>;
+  published: (id: string) => Promise<Response>;
   syncList: () => Promise<void>;
   /// This device was taken off the account, or its person deleted it: what it
   /// kept goes.

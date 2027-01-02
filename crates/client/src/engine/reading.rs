@@ -40,8 +40,9 @@ impl Engine {
                     .collect(),
             })),
         };
+        let send_id = moose_core::keys::random_bytes();
         self.messages.know(channel);
-        self.outbox.push(channel, Outgoing::Pins(content));
+        self.outbox.push(channel, Outgoing::Pins(content, send_id));
         self.sync_channel(channel);
         self.pump();
     }

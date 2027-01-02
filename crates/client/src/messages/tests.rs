@@ -6,7 +6,7 @@ use moose_core::report;
 use moose_core::testing::Person;
 use moose_proto::Message as _;
 
-use crate::messages::moderation::Filing;
+use crate::messages::filing::Filing;
 use crate::names::names_keys::Read;
 use crate::*;
 
@@ -50,7 +50,7 @@ fn came(r: &mut Read, messages: Vec<pb::StoredMessage>) {
 }
 
 #[test]
-fn a_report_is_filed_step_by_step_with_these_requests() {
+fn what_a_report_asks_for_and_what_it_waits_for() {
     let mut r = Read::owned();
     let (ch, now) = (r.channel, r.e.now_ms());
     *r.e.slots_mut().entry(ch).or_default().busy_mut() = true;
@@ -86,7 +86,16 @@ fn a_report_is_filed_step_by_step_with_these_requests() {
         assert_eq!(went(&mut r), (vec![], vec![failed(ch, gone)]));
     }
 
-    let keys_asked = Request::GetReportKeys(pb::GetReportKeys { channel: ch });
+    let refused = Reply::Error(pb::Error {
+        code: ErrorCode::NotFound.into(),
+        message: "no".into(),
+        ..Default::default()
+    });
+    r.e.report(ch, 7, pb::ReportReason::Spam, "why", now);
+    went(&mut r);
+    r.answer(|p| matches!(p, Pending::ReportMessage(_)), refused);
+    assert_eq!(went(&mut r), (vec![], vec![failed(ch, "no")]));
+
     let key = report::report_key(&r.e.keys().device);
     for previous in [false, true] {
         if previous {
@@ -96,43 +105,44 @@ fn a_report_is_filed_step_by_step_with_these_requests() {
         r.e.report(ch, 7, pb::ReportReason::Spam, "why", now);
         assert_eq!(went(&mut r), (vec![history_of(ch, 7)], vec![]));
         came(&mut r, vec![stored.clone()]);
-        assert_eq!(went(&mut r), (vec![keys_asked.clone()], vec![]));
-        let keys = Reply::ReportKeys(pb::ReportKeys {
-            keys: vec![key.clone()],
-        });
-        r.answer(|p| matches!(p, Pending::ReportKeys(..)), keys);
+        // Nothing is asked for it, and it is told of once.
+        let waits = vec![Event::ReportWaits { channel: ch }];
+        assert_eq!(went(&mut r), (vec![], waits));
+        assert_eq!(went(&mut r), (vec![], vec![]));
+        if !previous {
+            assert!(r.e.make_report().is_none(), "no keys have come");
+        }
+        r.e.filings().keys_came(vec![key.clone()]);
         // The only moderator wrote it.
         let alone = "No moderator but who wrote this message can receive reports here yet, so this wasn't sent.";
-        assert_eq!(went(&mut r), (vec![], vec![failed(ch, alone)]));
+        assert_eq!(r.e.make_report().unwrap().err(), Some(alone));
+        r.e.filings().give_up();
     }
+}
 
-    let refused = Reply::Error(pb::Error {
-        code: ErrorCode::NotFound.into(),
-        message: "no".into(),
-        ..Default::default()
-    });
-    r.e.report(ch, 7, pb::ReportReason::Spam, "why", now);
-    went(&mut r);
-    r.answer(|p| matches!(p, Pending::ReportMessage(_)), refused.clone());
-    assert_eq!(went(&mut r), (vec![], vec![failed(ch, "no")]));
-
+#[test]
+fn a_report_is_sealed_to_the_moderators_whose_keys_are_held() {
+    let mut r = Read::owned();
+    let ch = r.channel;
+    let filings = r.e.filings();
+    filings.push(Filing::on(ch), b"?".to_vec());
+    filings.keys_came(Vec::new());
     // Nobody here has a key to seal to.
-    r.e.report_to(Filing::on(ch), b"?".to_vec(), Vec::new());
     let none = "No moderator here can receive reports yet, so this wasn't sent.";
-    assert_eq!(went(&mut r), (vec![], vec![failed(ch, none)]));
+    assert_eq!(r.e.make_report().unwrap().err(), Some(none));
 
     // Who wrote what isn't a sealed message is no one to leave out.
-    r.e.report_to(Filing::on(ch), b"?".to_vec(), vec![key]);
-    let sent = went(&mut r).0;
-    let [Request::SubmitReport(submit)] = sent.as_slice() else {
-        panic!("{sent:?}");
-    };
+    let device = SigningKey::from_seed(&r.e.keys().device.to_seed());
+    let stranger = SigningKey::generate();
+    let keys = [&device, &stranger].map(report::report_key);
+    r.e.filings().keys_came(keys.to_vec());
+    let submit = r.e.make_report().unwrap().unwrap().request;
     assert_eq!((submit.channel, submit.message), (ch, 1));
     let [copy] = submit.copies.as_slice() else {
         panic!("{submit:?}");
     };
-    assert_eq!(copy.device, r.e.keys().device.public().to_vec());
-    let body = report::open(&r.e.keys().device, &copy.sealed).unwrap();
+    assert_eq!(copy.device, device.public().to_vec());
+    let body = report::open(&device, &copy.sealed, &submit.body).unwrap();
     let expected = pb::ReportBody {
         channel: ch,
         message: 1,
@@ -141,15 +151,6 @@ fn a_report_is_filed_step_by_step_with_these_requests() {
         comment: String::new(),
     };
     assert_eq!(body, expected);
-    let ok = Reply::Ok(Default::default());
-    r.answer(|p| matches!(p, Pending::Report { .. }), ok);
-    let reported = Event::Reported {
-        channel: ch,
-        message: 1,
-        reached: 1,
-        moderators: 1,
-    };
-    assert_eq!(went(&mut r), (vec![], vec![reported]));
 }
 
 #[test]
@@ -194,6 +195,11 @@ fn author(r: &mut Read) -> Person {
 
 /// A report `by` filed of `said`, which `author` signed.
 fn reported(author: &Person, r: &Read, by: &SigningKey, said: &str) -> pb::Report {
+    named(author, &author.id(), r, by, said)
+}
+
+/// The same, where the report names `name` as who wrote it.
+fn named(author: &Person, name: &PublicKey, r: &Read, by: &SigningKey, said: &str) -> pb::Report {
     let channel = r.channel;
     let body = pb::SealedBody {
         group_id: channel.to_be_bytes().to_vec(),
@@ -209,26 +215,28 @@ fn reported(author: &Person, r: &Read, by: &SigningKey, said: &str) -> pb::Repor
     };
     let sealed = pb::Sealed {
         body: Some(author.device.sign(Purpose::Message, body.encode_to_vec())),
-        account: author.id().to_vec(),
+        account: name.to_vec(),
         device: author.device.public().to_vec(),
         padding: Vec::new(),
     };
-    let (_, seal_key) = report::verify_report_key(&report::report_key(by)).unwrap();
+    let to = report::verify_report_key(&report::report_key(by)).unwrap();
+    let (body, copies) = report::seal(
+        &[to],
+        &pb::ReportBody {
+            channel,
+            message: 42,
+            sealed_message: sealed.encode_to_vec(),
+            reason: pb::ReportReason::Spam.into(),
+            comment: "look".into(),
+        },
+    );
     pb::Report {
         id: 1,
         channel,
         message: 42,
         created_at: 5,
-        sealed: report::seal(
-            &seal_key,
-            &pb::ReportBody {
-                channel,
-                message: 42,
-                sealed_message: sealed.encode_to_vec(),
-                reason: pb::ReportReason::Spam.into(),
-                comment: "look".into(),
-            },
-        ),
+        sealed: copies[0].sealed.clone(),
+        body,
         sender_device: author.device.public().to_vec(),
         epoch: 3,
         ..Default::default()
@@ -271,13 +279,21 @@ fn what_a_moderator_is_shown_of_the_open_reports() {
         id: 5,
         ..reported(&by, &r, &me, "mine")
     };
-    r.e.reports(vec![plain, unsent, unopened, closed, own]);
+    // Whoever reported it says that the owner wrote it.
+    let lied = pb::Report {
+        id: 6,
+        ..named(&author, &by.id(), &r, &me, "buy now")
+    };
+    r.e.reports(vec![plain, unsent, unopened, closed, own, lied]);
     let events = went(&mut r).1;
     let [Event::Reports(reports)] = events.as_slice() else {
         panic!("{events:?}");
     };
     let ids: Vec<u64> = reports.iter().map(|x| x.id).collect();
-    assert_eq!(ids, [1, 2, 3, 4], "one's own message is left out");
+    assert_eq!(ids, [1, 2, 3, 4, 6], "one's own message is left out");
+    let signed = |r: &Report| r.reported.as_ref().map(|m| (m.sender, m.misnamed));
+    assert_eq!(signed(&reports[0]), Some((author.id(), false)));
+    assert_eq!(signed(&reports[4]), Some((author.id(), true)));
     let shown = reports[0].reported.as_ref().unwrap();
     assert_eq!(shown.sender, author.id());
     assert_eq!(shown.text, "buy now");

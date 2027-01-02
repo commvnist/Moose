@@ -25,7 +25,8 @@ use crate::media::sets;
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
 /// `CreateUpload`, `RemoveUpload`, `GetHistory`, `GetKeyLinks`, `OpenSet`,
-/// `GetSets` or `DropSet`) paid with tokens or a pass,
+/// `GetSets`, `DropSet`, `SubmitReport` or `GetProfiles`) paid with tokens or a
+/// pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -45,7 +46,8 @@ pub async fn post(
             Request::GetHistory(_)
             | Request::GetKeyLinks(_)
             | Request::GetSets(_)
-            | Request::DropSet(_),
+            | Request::DropSet(_)
+            | Request::GetProfiles(_),
         ) => true,
         Some(Request::CreateUpload(c)) => !c.set.is_empty(),
         _ => false,
@@ -156,6 +158,18 @@ pub async fn post(
             Ok(links) => to.reply(id, Reply::KeyLinks(links)),
             Err(f) => to.failure(id, f),
         },
+        Some(Request::GetProfiles(g)) => {
+            match super::pass::profiles(&app, community, &g, now).await {
+                Ok(profiles) => to.reply(id, Reply::Profiles(profiles)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Some(Request::SubmitReport(r)) => {
+            match app.reports.submit(&app.tokens, community, &r, now).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
         _ => to.error(id, &ApiError::malformed(), "not a sealed request"),
     };
     answer(reply)

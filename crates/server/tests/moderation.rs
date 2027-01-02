@@ -5,9 +5,10 @@
 
 mod common;
 
+use common::tokens::*;
 use common::*;
 use moose_core::permissions::Permissions;
-use moose_core::report::{MAX_COPY_BYTES, report_key};
+use moose_core::report::{MAX_BODY_BYTES, report_key};
 use moose_server::gateway::MAX_FRAME_BYTES;
 
 // -- Helpers ----------------------------------------------------------------
@@ -48,8 +49,8 @@ impl Client {
         })
     }
 
-    async fn report_keys(&mut self, channel: u64) -> Result<Vec<Signed>, pb::Error> {
-        let request = Request::GetReportKeys(pb::GetReportKeys { channel });
+    async fn report_keys(&mut self) -> Result<Vec<Signed>, pb::Error> {
+        let request = Request::GetReportKeys(pb::GetReportKeys {});
         self.request(request).await.map(|r| match r {
             Reply::ReportKeys(k) => k.keys,
             other => panic!("unexpected reply {other:?}"),
@@ -73,6 +74,8 @@ impl Client {
             channel,
             message,
             copies,
+            body: vec![8; 64],
+            ..Default::default()
         }))
         .await
     }
@@ -393,12 +396,12 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         .await
         .unwrap();
 
-    // Readers get the keys of moderators' devices alone; others nothing.
+    // Members get the keys of moderators' devices alone; others nothing.
     assert_eq!(
-        alice_client.report_keys(channel).await.unwrap(),
+        alice_client.report_keys().await.unwrap(),
         [report_key(&owner.device)]
     );
-    let err = outsider_client.report_keys(channel).await.unwrap_err();
+    let err = outsider_client.report_keys().await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotAMember);
 
     let message = alice_client
@@ -407,18 +410,12 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         .unwrap()
         .id;
     // A copy for a device that moderates nothing here is refused, as is a
-    // report from someone who doesn't read the channel, or of a message
-    // that isn't stored.
+    // report of a message that isn't stored.
     let err = alice_client
         .report(channel, message, &[&owner, &alice])
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
-    let err = outsider_client
-        .report(channel, message, &[&owner])
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = alice_client
         .report(channel, message + 1000, &[&owner])
         .await
@@ -443,7 +440,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         (channel, message, epoch)
     );
     assert_eq!(report.sender_device, alice.device.public().to_vec());
-    assert_eq!(report.sealed, vec![9; 64]);
+    assert_eq!((&report.sealed, &report.body), (&vec![9; 64], &vec![8; 64]));
     // A member who moderates nothing lists none, and can't close it.
     assert!(alice_client.reports().await.is_empty());
     let close = |id| Request::CloseReport(pb::CloseReport { id });
@@ -476,41 +473,160 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
     assert_eq!(stored, 0);
 }
 
+/// A report shows a token and a pass, and no row tells who filed it. One sent
+/// again is stored once, and an eleventh in an hour isn't taken.
 #[tokio::test]
-async fn a_member_files_at_most_ten_reports_an_hour_and_reports_go_after_thirty_days() {
+async fn report_names_nobody_to_the_server() {
     let (server, owner, mut owner_client) = founded().await;
-    let (channel, _alice, mut alice_client, epoch) =
+    let (channel, alice, mut alice_client, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
     let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
         .unwrap()
         .id;
-    for _ in 0..10 {
-        alice_client
-            .report(channel, message, &[&owner])
+    let pass = pass_for(&mut alice_client, channel).await.unwrap();
+    // More at once than an hour holds is none, and takes none of it.
+    let (_, many) = fetch_tokens(&mut alice_client, &[(Class::Report, 0, 64)]).await;
+    assert!(many[0].is_empty());
+    let (answer, tokens) = fetch_tokens(&mut alice_client, &[(Class::Report, 0, 10)]).await;
+    let report = |payment, pass| {
+        Request::SubmitReport(pb::SubmitReport {
+            channel,
+            message,
+            copies: vec![pb::ReportCopy {
+                device: owner.device.public().to_vec(),
+                sealed: vec![9; 64],
+            }],
+            body: vec![8; 64],
+            payment,
+            pass,
+        })
+    };
+    let paid = |n: usize| Some(payment(&answer, &tokens[0][n..=n]));
+
+    // Signed in, or without either of them, it is none.
+    let signed = alice_client.ask(report(paid(0), Some(pass.clone()))).await;
+    assert_eq!(code(&signed.unwrap_err()), ErrorCode::Malformed);
+    for request in [report(None, Some(pass.clone())), report(paid(0), None)] {
+        let err = sealed(&server, request).await.unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+    for _ in 0..2 {
+        let taken = sealed(&server, report(paid(0), Some(pass.clone()))).await;
+        assert!(matches!(taken, Ok(Reply::Ok(_))), "{taken:?}");
+    }
+    assert_eq!(owner_client.reports().await.len(), 1);
+    let (_, more) = fetch_tokens(&mut alice_client, &[(Class::Report, 0, 1)]).await;
+    assert!(more[0].is_empty());
+
+    for key in [alice.id(), alice.device.public()] {
+        for table in ["reports", "report_copies"] {
+            let named: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} t WHERE position(encode($1, 'hex') in t::text) > 0"
+            )))
+            .bind(key.to_vec())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+            assert_eq!(named, 0, "{table}");
+        }
+    }
+
+    // Banned right after, what was reported stays, and no more is taken.
+    let ban = Change::Ban(pb::Ban {
+        member: alice.id().to_vec(),
+        ..Default::default()
+    });
+    owner_client.submit_change(owner.signer(), ban).await;
+    let late = sealed(&server, report(paid(1), Some(pass))).await;
+    assert_eq!(code(&late.unwrap_err()), ErrorCode::StaleToken);
+    assert_eq!(owner_client.reports().await.len(), 1);
+
+    let day = 86_400;
+    for (at, left) in [(30 * day - 60, 1), (30 * day + 60, 0)] {
+        moose_server::reports::expire(&server.pool, now() + at)
+            .await
+            .unwrap();
+        assert_eq!(owner_client.reports().await.len(), left);
+    }
+}
+
+/// Only who manages a channel's messages is given the token that pins there,
+/// and a person's pins aren't taken signed in.
+#[tokio::test]
+async fn pin_needs_its_token() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let (_, given) = fetch_tokens(&mut alice_client, &[(Class::Pin, channel, 1)]).await;
+    assert!(given[0].is_empty());
+    let pins = |payment| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![6; 10],
+            pins: true,
+            payment,
+            ..Default::default()
+        })
+    };
+    let wanted = [Class::Pin, Class::Control].map(|class| (class, channel, 1));
+    let (answer, tokens) = fetch_tokens(&mut owner_client, &wanted).await;
+    let err = owner_client.ask(pins(None)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let other = sealed(&server, pins(Some(payment(&answer, &tokens[1])))).await;
+    assert!(other.is_err());
+    sealed(&server, pins(Some(payment(&answer, &tokens[0]))))
+        .await
+        .unwrap();
+    let who: Vec<u8> = sqlx::query_scalar("SELECT sender_device FROM messages WHERE pins")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(who.is_empty());
+}
+
+/// Profiles come by a pass alone, and of members alone.
+#[tokio::test]
+async fn profile_asks_for_no_name() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, _) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let stranger = Person::new();
+    for (n, who) in [&owner, &alice, &stranger].into_iter().enumerate() {
+        let name = format!("person{n}");
+        make_home_account(&server, who, &name).await;
+        sqlx::query("INSERT INTO profiles (name, sealed) VALUES ($1, $2)")
+            .bind(&name)
+            .bind(vec![n as u8; 40])
+            .execute(&server.pool)
             .await
             .unwrap();
     }
-    let err = alice_client
-        .report(channel, message, &[&owner])
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::RateLimited);
-    assert_eq!(owner_client.reports().await.len(), 10);
-
-    let day = 86_400;
-    moose_server::reports::expire(&server.pool, now() + 30 * day - 60)
-        .await
-        .unwrap();
-    assert_eq!(owner_client.reports().await.len(), 10);
-    moose_server::reports::expire(&server.pool, now() + 30 * day + 60)
-        .await
-        .unwrap();
-    assert!(owner_client.reports().await.is_empty());
+    let pass = pass_of_class(&mut alice_client, Class::Read, channel).await;
+    let accounts = [&owner, &stranger].map(|p| p.id().to_vec()).to_vec();
+    let ask = |pass| {
+        let accounts = accounts.clone();
+        Request::GetProfiles(pb::GetProfiles { accounts, pass })
+    };
+    for refused in [
+        alice_client.ask(ask(pass.clone())).await,
+        sealed(&server, ask(None)).await,
+    ] {
+        assert_eq!(code(&refused.unwrap_err()), ErrorCode::Malformed);
+    }
+    let Ok(Reply::Profiles(got)) = sealed(&server, ask(pass)).await else {
+        panic!("no profiles");
+    };
+    let expected = pb::AccountProfile {
+        account: owner.id().to_vec(),
+        sealed: vec![0; 40],
+    };
+    assert_eq!(got.profiles, [expected]);
 }
 
-/// A listing of reports with copies of the largest size fits in a frame: the
+/// A listing of reports of the largest size fits in a frame: the
 /// newest open ones are in it, and older ones come as those are closed.
 #[tokio::test]
 async fn a_list_of_large_reports_fits_in_a_frame_and_the_rest_come_as_it_shrinks() {
@@ -525,9 +641,9 @@ async fn a_list_of_large_reports_fits_in_a_frame_and_the_rest_come_as_it_shrinks
     // Stored at once, past what one member may file in an hour.
     sqlx::query(
         "WITH filed AS (
-             INSERT INTO reports (space, channel, message, created_at, closed_at, closed_by)
+             INSERT INTO reports (space, channel, message, created_at, closed_at, closed_by, body)
              SELECT 0, $1, $2, $3, CASE WHEN n <= 60 THEN $3::bigint END,
-                    CASE WHEN n <= 60 THEN $4::bytea END
+                    CASE WHEN n <= 60 THEN $4::bytea END, $7
              FROM generate_series(1, 270) n ORDER BY n
              RETURNING id)
          INSERT INTO report_copies (space, report, device, sealed)
@@ -538,7 +654,8 @@ async fn a_list_of_large_reports_fits_in_a_frame_and_the_rest_come_as_it_shrinks
     .bind(now() as i64)
     .bind(owner.id().to_vec())
     .bind(owner.device.public().to_vec())
-    .bind(vec![9u8; MAX_COPY_BYTES])
+    .bind(vec![9u8; 104])
+    .bind(vec![9u8; MAX_BODY_BYTES])
     .execute(&server.pool)
     .await
     .unwrap();
@@ -555,7 +672,7 @@ async fn a_list_of_large_reports_fits_in_a_frame_and_the_rest_come_as_it_shrinks
         assert!(r.encoded_len() < MAX_FRAME_BYTES, "{}", r.encoded_len());
         r.reports.iter().map(|r| r.id as i64).collect::<Vec<_>>()
     };
-    let fit = (10 << 20) / MAX_COPY_BYTES;
+    let fit = (10 << 20) / MAX_BODY_BYTES;
     assert_eq!(listed(&mut owner_client).await, open[..fit]);
     for id in &open[..3] {
         let close = Request::CloseReport(pb::CloseReport { id: *id as u64 });
@@ -1034,7 +1151,7 @@ async fn a_deleted_messages_files_leave_the_disk_unless_it_is_reported_and_no_ot
         ..tagged([50; 32])
     };
     alice.place(channel, epoch, reply).await.unwrap();
-    sqlx::query("INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)")
+    sqlx::query("INSERT INTO reports (space, channel, message, created_at, body) VALUES (0, $1, $2, $3, '\\x01')")
         .bind(channel as i64)
         .bind(messages[2] as i64)
         .bind(now as i64)
@@ -1066,7 +1183,7 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
         .await
         .unwrap();
     // Reported, so the sweep takes the row after the deletion does its part.
-    sqlx::query("INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)")
+    sqlx::query("INSERT INTO reports (space, channel, message, created_at, body) VALUES (0, $1, $2, $3, '\\x01')")
         .bind(channel as i64)
         .bind(first.id as i64)
         .bind(moose_server::gateway::now_seconds() as i64)

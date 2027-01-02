@@ -34,6 +34,12 @@ const MAX_PLACE_ASKS: usize = 4;
 /// them ([`Of::Lines`]): as many as it may have connections, and for the same
 /// reason. An app keeps none over a reload.
 pub const LINES_PER_PERIOD: u32 = 32;
+/// REPORT tokens a member gets in a period, and no more: what bounds the
+/// reports they file, as nobody can say afterwards whose one was.
+pub const REPORTS_PER_PERIOD: u32 = 10;
+/// The same of a period in which tokens ended: those of before are good for
+/// nothing, so as many are given anew, up to this.
+pub const REPORTS_PER_PERIOD_AT_MOST: u32 = 30;
 /// The free tokens a member was given in one period, held until the
 /// transaction ends.
 struct Free(Vec<i64>);
@@ -88,6 +94,26 @@ impl Free {
         take
     }
 
+    /// Whether `count` REPORT tokens may be given still; counts them as given.
+    /// `after` rises each time tokens end.
+    fn take_reports(&mut self, after: u64, count: u32) -> bool {
+        let class = i64::from(Class::Report.to_u32());
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let given = |of: Option<i64>| -> i64 {
+            let rows = self.0.chunks_exact(3);
+            let rows = rows.filter(|g| g[1] == class && of.is_none_or(|of| g[0] == of));
+            rows.map(|g| g[2]).sum()
+        };
+        let count = i64::from(count);
+        if given(Some(after)) + count > i64::from(REPORTS_PER_PERIOD)
+            || given(None) + count > i64::from(REPORTS_PER_PERIOD_AT_MOST)
+        {
+            return false;
+        }
+        self.0.extend([after, class, count]);
+        true
+    }
+
     async fn keep(
         self,
         tx: &mut sqlx::PgConnection,
@@ -123,15 +149,19 @@ fn charged_in(class: Class) -> u8 {
         Class::Inbox => 10,
         Class::Wake => 11,
         Class::ReadTalk => 12,
+        Class::Pin => 13,
+        Class::Report => 14,
     }
 }
 
 /// Charges `member` for the batches asked of each `(class, channel, count)`,
-/// beyond the free tokens, and says which are paid.
+/// beyond the free tokens, and says which are paid. `after` rises each time
+/// tokens end.
 async fn pay(
     app: &App,
     member: &PublicKey,
     (space, period, new): (u64, u64, bool),
+    after: u64,
     batches: &[Option<(Class, u64, u32)>],
 ) -> Result<Vec<bool>, ServerError> {
     let mut paid = vec![false; batches.len()];
@@ -147,6 +177,10 @@ async fn pay(
     let mut tx = app.pool.begin().await?;
     let mut free = Free::of(&mut tx, member, space, period).await?;
     for (at, (class, channel, count)) in asked {
+        if class == Class::Report {
+            paid[at] = free.take_reports(after, count);
+            continue;
+        }
         let charged = count - free.take(class, channel, count);
         paid[at] = charged == 0
             || match class {
@@ -173,8 +207,13 @@ async fn pay(
                     sets.take_within(&mut tx, member, charged.into()).await?
                 }
                 Class::UploadLarge => app.media.charge_large(&mut tx, member, charged).await?,
-                // Never here: [`pay_by_line`].
-                Class::Line
+                Class::Pin => {
+                    let pins = crate::delivery::fair_use::pins(space);
+                    pins.take_within(&mut tx, member, charged.into()).await?
+                }
+                // Never here: taken above, and [`pay_by_line`].
+                Class::Report
+                | Class::Line
                 | Class::Talk
                 | Class::Begin
                 | Class::Inbox
@@ -269,6 +308,22 @@ async fn entitled(
                     .is_member_device_of(&session.identity, &session.device)
                     .await
                 && !community.timed_out(&session.identity, now).await
+        }
+        Class::Pin => {
+            app.delivery
+                .may_send(community, session, channel, now)
+                .await
+                && community
+                    .channel_permissions(&session.identity, channel, now)
+                    .await
+                    .contains(Permissions::MANAGE_MESSAGES)
+        }
+        // Also of who is timed out: they may be the one who is harassed.
+        Class::Report => {
+            channel == 0
+                && community
+                    .is_member_device_of(&session.identity, &session.device)
+                    .await
         }
         Class::MentionAll => {
             app.delivery
@@ -464,7 +519,9 @@ pub(crate) async fn issue(
         vec![true; entitled_to.len()]
     } else {
         let new = community.is_new(&session.identity, now).await;
-        pay(app, &session.identity, (space, period, new), &entitled_to).await?
+        let after = rights.saturating_add(ended);
+        let of = (space, period, new);
+        pay(app, &session.identity, of, after, &entitled_to).await?
     };
     let publishes = !g.places.is_empty()
         && community
@@ -553,4 +610,34 @@ async fn evaluated(
         batches: issued,
         places,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eleventh_report_is_refused() {
+        let mut free = Free(vec![]);
+        assert!(!free.take_reports(5, 64), "more than there are is none");
+        for _ in 0..REPORTS_PER_PERIOD {
+            assert!(free.take_reports(5, 1));
+        }
+        assert!(!free.take_reports(5, 1));
+        // What else they are given is counted apart.
+        assert_eq!(free.take(Class::Send, 5, 9), FREE_PER_PERIOD);
+        assert!(!free.take_reports(5, 1));
+    }
+
+    #[test]
+    fn reports_start_anew_where_tokens_ended_but_not_for_ever() {
+        let mut free = Free(vec![]);
+        // More at once than there are is none at all.
+        assert!(!free.take_reports(5, REPORTS_PER_PERIOD + 1));
+        for after in 5..8 {
+            assert!(free.take_reports(after, REPORTS_PER_PERIOD), "{after}");
+            assert!(!free.take_reports(after, 1), "{after}");
+        }
+        assert!(!free.take_reports(8, 1), "as many as there are in an hour");
+    }
 }
