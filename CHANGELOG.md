@@ -20,6 +20,15 @@ do nothing any more, and the update removes the Valkey container.
   dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
   What they posted before shows as a message of the member whose app passed it
   on.
+- **Passkeys.** You sign in with your name, password and account code, or with
+  your recovery key. If yours has only a passkey, set a password before you
+  update: after that only the recovery key signs it in. A device that a passkey locks
+  doesn't open after the update: lock it with a PIN or password first.
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
+- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Added
 
@@ -96,17 +105,13 @@ do nothing any more, and the update removes the Valkey container.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another
   way. It kept that for 7 days before, and in slow mode as long as the message.
-  Libraries, pin lists, bots and webhooks are as they were.
+  Libraries, pin lists and bots are as they were.
 - In slow mode the app says that the server sees who writes there while it is
   on. Deleting a message doesn't let you write again sooner.
 - Where a server wants to see who writes in a channel without slow mode, your
   message waits until you choose **Send** or **Keep as draft**.
 - Whoever moderates is still told when many messages can't be opened, and can
   remove them. The app no longer says whom the server names as their sender.
-
-### Removed
-
-- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Fixed
 

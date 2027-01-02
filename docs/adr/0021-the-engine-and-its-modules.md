@@ -73,6 +73,7 @@ Option 1.
 | `client-state.mjs` | a field of the saved state is added or changed without saying so |
 | `crate-dependencies.mjs`, `server-dependencies.mjs`, `log-no-openmls.mjs` | a crate uses one it must not |
 | `table-writers.mjs` | a service writes another's table |
+| `host-borders.mjs` | the operator's program (`crates/host`) touches the machine outside of its module `machine`, or starts a shell |
 | `web/scripts/imports.mjs` | the worker and the page import each other, or a new circle of imports appears |
 
 Left as they are on purpose: `deploy/install.sh`, which has to be one signed file; `crates/wasm`, which only translates; copying communities between servers and erasing an account, which have to write several services' tables in one transaction.
