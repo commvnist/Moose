@@ -55,7 +55,8 @@ export function AccountWarning({ screen }: { screen: Screen }) {
         ...(screen.warningEnds ? [{ label: "OK", run: () => client.request({ op: "warningDone" }) }] : []),
         ...(screen.warningEnds && lacking ? [{ label: "Use what this device has…", run: () => useListsHere(lacking) }] : []),
         ...(repairable ? [{ label: "Repair…", dialog: (close: () => void) => <RepairMessages of={repairable} onClose={close} /> }] : []),
-        ...(signIn ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
+        // Set up anew, the server takes this account from nobody.
+        ...(signIn && !screen.startedOver ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
         ...(signIn && screen.startedOver ? [{ label: "Start fresh…", run: () => setOpen("fresh") }] : []),
       ],
       onShown: () => quietly(client.request({ op: "warningSeen", warning })),
@@ -65,7 +66,7 @@ export function AccountWarning({ screen }: { screen: Screen }) {
     <>
       {open === "fresh" && (
         <Dialog title="Start fresh?" onClose={close}>
-          <StartFresh screen={screen} next={null} onKeep={close} keep="Cancel" />
+          <StartFresh next={null} onKeep={close} keep="Cancel" />
         </Dialog>
       )}
       {open === "again" && address && (

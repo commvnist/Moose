@@ -361,7 +361,7 @@ export function App() {
     !oldKept &&
     (linked ? before : screen.startedOver && !leftHere)
   ) {
-    return <StartedOver screen={screen} leftHere={leftHere} next={linked ? openedAt.href : null} onKeep={() => setOldKept(true)} />;
+    return <StartedOver leftHere={leftHere} next={linked ? openedAt.href : null} onKeep={() => setOldKept(true)} />;
   }
   if (account && screen) {
     return (
