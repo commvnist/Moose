@@ -705,8 +705,8 @@ impl Media {
     /// Attaches `blobs` to message `message`, inside the transaction that
     /// stores it, each only if `uploaders` (in the same order) uploaded it,
     /// or in a conversation the person with these `marks`. A conversation's
-    /// files no longer say who did, nor do those of a message that keeps
-    /// its sender only a while (`forget`). Answers with their bytes.
+    /// files no longer say who did, nor do those of a message sent signed in
+    /// and stored without its sender (`forget`). Answers with their bytes.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         tx: &mut sqlx::PgConnection,

@@ -229,9 +229,6 @@ export type Request =
       poll?: Poll;
       /// The key of the draft it was written as, which ends with it.
       draft?: string;
-      /// Set by the worker: whether signed sending was on as it was written.
-      /// One written before asks before it goes signed in.
-      sawSigned?: boolean;
       /// Set by the worker as it first goes: 16 random bytes (base64url)
       /// that make every try of it one message to its server.
       sendId?: string;
@@ -327,7 +324,7 @@ export type Request =
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
-  | SignedRequest
+  | WhoSendsRequest
   /// The person leaves what `leftOpen` or `stillThere` of the community on
   /// `host` names `id` as it is: this device shows it no more.
   | { op: "letBe"; host: string; id: string }
@@ -764,9 +761,6 @@ export type Action =
       /// A forum's tags, in place of those it has.
       tags?: { id: number; name: string }[];
     }
-  /// Has texts there go signed in for a while (0: no more); also for who
-  /// has Manage messages in the channel.
-  | { kind: "signedSending"; channel: number; hours: 0 | 1 | 8 | 24 }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   /// `ref`: the message's own, so that no other is deleted that has its
   /// number since.
@@ -930,8 +924,8 @@ export interface Report {
   closedByName: string | null;
 }
 
-/// What is asked where signed sending is, or may be, required.
-export type SignedRequest =
+/// What is asked where a server wants to see who sends, or nobody can.
+export type WhoSendsRequest =
   /// The person's answer where a channel's view says `signedAsks`: what waits
   /// goes signed in, or nothing of it does, which answers `{ keys }`, those of
   /// the messages to take back (`takeBack`).
@@ -1037,10 +1031,8 @@ export interface Channel {
   publishers?: string[] | null;
   /// The tags a forum's posts may carry.
   tags?: { id: number; name: string }[];
-  /// Until when texts here go signed in, Unix seconds; 0: off.
-  signedUntil?: number;
-  /// Something written here before that came on waits for the person's answer
-  /// (`answerSigned`).
+  /// The server takes what was written here only signed in, with no slow mode
+  /// to explain it: it waits for the person's answer (`answerSigned`).
   signedAsks?: boolean;
   category: number | null;
   position: number;

@@ -131,18 +131,16 @@ The content of a message, with the sender's name in it, is sealed. Who sent it
 is stored apart from it, and only for some:
 
 - **Not stored:** messages in direct and group conversations, and texts in a
-  community that the app sent without a name, as it normally does.
-- **Stored for 7 days:** other texts in a community that were sent signed in,
-  as while a moderator requires it or after very many messages.
-- **Stored as long as the message:** texts in a channel with slow mode, all
-  messages in a library, what bots write or pass on for webhooks, lists of
+  community, also those the app sent signed in, as it does in slow mode or
+  after very many messages.
+- **Stored as long as the message:** all messages in a library, what bots write or pass on for webhooks, lists of
   pinned messages, and messages from an app that gives them no mark to delete
   them by.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `messages` | `space`, `channel`, `id`, `thread`, `server_time`, `epoch`, `envelope` | Each message: where, in which thread, when, to the second, and its content, sealed and padded, so that its rough length shows. | It is deleted, its own time or the community's limit is over, its channel is deleted, or with the space. In a conversation that moved away, 7 days after. A deleted one can leave its place without the content, as while it has replies or an open report. |
-| `messages` | `sender_device`, `sender_until` | Which device sent it, which tells who did, and until when that is kept. Empty where it isn't stored, as listed above. | 7 days where a time is set, else with the message. |
+| `messages` | `sender_device` | Which device sent it, which tells who did. Empty where it isn't stored, as listed above. | With the message. |
 | `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at`, `aside_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Which messages it deletes, a hash of what a deleted one held, when it disappears, and since when it is set aside because the conversation's new server lacks it. | With the message. One set aside goes after 7 days. |
 | `messages` | `control`, `pins`, `headline`, `release`, `unlisted`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
@@ -156,7 +154,7 @@ says what they are or are called.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `blobs` | `id`, `space`, `channel`, `message`, `size`, `created_at`, `attached_at`, `received`, `complete`, `removed`, `doomed` | Each file: where it was uploaded, with which message, when, how large it is with its padding, and how much of it has come. | With its message. One that was never sent, 24 hours. |
-| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that keep their sender for 7 days. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. In a library, in a channel with slow mode, and for bots, it is the person's or bot's key. | With the file. |
+| `blobs` | `uploader` | Who uploaded it. Empty for files of conversations, and of messages that were sent signed in and don't keep their sender. For a file sent without a name it is a hash of a random secret. Until a conversation's file is sent, it is a mark that only the server's memory can tie to a person. In a library and for bots it is the person's or bot's key. | With the file. |
 | `blobs` | `token_hash`, `token_expires`, `read_hash`, `file_set`, `release`, `is_list` | Hashes of what an app shows to upload or fetch it, until when uploading goes on, and which files form one release. | With the file. |
 | `file_sets` | `id`, `space`, `channel`, `thread`, `release`, `adds_to`, `opener`, `opened_at`, `touched_at` | A release in a library that is being uploaded: who by, where, since when, and when a file last came. | It is published or given up, after 24 hours without a file, or after 7 days. |
 | `media_usage` | `only_row`, `bytes` | How much room all files take together. | For ever. It names nobody. |
@@ -230,6 +228,7 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
+| `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
@@ -297,8 +296,8 @@ written to a disk, and are gone when those restart:
 ### Backups
 
 A backup holds all that is listed above, as it was when the backup was made,
-other than the contents of `allowances`, `free_tokens`, `spent_tokens` and
-`read_passes`. It also holds people's files, sealed as they are on the server,
+other than the contents of `allowances`, `free_tokens`, `slow_turns`,
+`spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
 signed in from.
 

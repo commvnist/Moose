@@ -1729,46 +1729,6 @@ impl CommunityService {
             .collect()
     }
 
-    /// Whether a text in `channel` goes only signed in at `now`: it has
-    /// slow mode on, or a moderator asked for signed sending there.
-    pub async fn signed_only(&self, channel: Id, now: u64) -> bool {
-        let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
-        state.is_some_and(|c| {
-            let slow = c.channels.get(&channel).map(|c| c.slowmode_seconds);
-            slow.is_some_and(|s| s > 0) || c.signed_now(channel, now)
-        })
-    }
-
-    /// Whether a moderator asked for signed sending in `channel` at `now`.
-    pub async fn signed_on(&self, channel: Id, now: u64) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| c.signed_now(channel, now))
-    }
-
-    /// Whether `channel` is one whose texts keep their sender: it has slow
-    /// mode on or is a library.
-    pub async fn keeps_senders(&self, channel: Id) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| {
-            let channel = c.channels.get(&channel);
-            channel.is_some_and(|c| c.library || c.slowmode_seconds > 0)
-        })
-    }
-
-    /// The channels in slow mode now, as stored.
-    pub async fn slow_channels(&self) -> Vec<i64> {
-        let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
-        let channels = state.map(|c| &c.channels).into_iter().flatten();
-        channels
-            .filter(|(_, c)| c.slowmode_seconds > 0)
-            .map(|(id, _)| *id as i64)
-            .collect()
-    }
-
     /// Whether waking all that `wake` names takes the right to mention
     /// everyone (moose-client `mentions::needs_all`).
     pub async fn needs_mention_all(&self, wake: &pb::Wake) -> bool {
@@ -1793,21 +1753,15 @@ impl CommunityService {
         })
     }
 
-    /// Seconds `member` must still wait to send text in `channel` under
-    /// its slow mode, their last text there stored at `last_sent`.
-    pub async fn slowmode_wait(
-        &self,
-        member: &PublicKey,
-        channel: Id,
-        last_sent: u64,
-        now: u64,
-    ) -> u64 {
+    /// Seconds between two texts of `member` in `channel` under its slow
+    /// mode; 0 where it is off, or never holds them back.
+    pub async fn slow_interval(&self, member: &PublicKey, channel: Id, now: u64) -> u64 {
         let guard = self.state.read().await;
         let held = self.held.read().expect("held lock");
         held.as_ref()
             .map(|h| &h.access)
             .or(guard.as_ref())
-            .map_or(0, |c| c.slowmode_wait(member, channel, last_sent, now))
+            .map_or(0, |c| c.slowmode_wait(member, channel, now, now))
     }
 
     /// The members holding Manage Messages in `channel` now, each with

@@ -17,7 +17,7 @@ The work is six parts. Each is useful by itself and can be released by itself.
 | 3. Forum | Title edits, pinned posts, close and solved, tags, sorting | nothing |
 | 4. Notifications | Channel levels and followed threads count while the app is closed too | nothing; better after 2 and 3 |
 | 5. Polls, then events | Polls in any channel; an events list | nothing |
-| 6. Fair use | Limits on how much one person sends, and signed sending for a channel in trouble | nothing |
+| 6. Fair use | Limits on how much one person sends | nothing |
 
 Not part of this: download links for people outside the community, editing documents inside Moose, comparing versions, folders within a library, comments under a release, anonymous polls, and publishing by bots (a good next step once part 2 is out).
 
@@ -159,30 +159,20 @@ So the server must be told, and that sentence goes. Library items can be followe
 
 ## Part 6, fair use
 
-Who writes in a community is hidden from its server (record 0006). That stays the default. It also means that the server can't help where somebody misuses a channel, so two things are added.
+Who writes in a community is hidden from its server (record 0006). That stays the default. It also means that the server can't help where somebody misuses a channel, so limits are added. (Signed sending for a channel, which was added with them, is gone since: [record 0023](../adr/0023-signed-sending-for-a-while.md).)
 
-**Limits by number.** A member may send 600 texts an hour in a community, and a new member 200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post or item is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **counting tells the server nothing new**. A text over the limit waits and goes by itself. It goes signed in, so the server sees who sent that one.
+**Limits by number.** A member may send 600 texts an hour in a community, and a new member 200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post or item is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **counting tells the server nothing new**. A text over the limit waits and goes by itself. It goes signed in, so the server sees who sent that one as it arrives, and doesn't keep it.
 
-**Signed sending for a while.** Somebody with Manage messages can require it in one channel for 1, 8 or 24 hours. Texts there then go over the signed-in connection, as in slow mode. Messages that can't be opened then have a sender the moderators can act on.
-
-- **The server learns who writes in that channel, when, for that time alone.** It doesn't learn what they write, nor who wrote anything before. It forgets who sent a message 7 days later, and other servers are never told. Whoever runs it can have noted the sender meanwhile, and can often tell more by the time and the network address, as for any message.
-- The same 7 days holds for every other text an app sends signed in to a channel with neither slow mode nor a library: one over the limit, or one the server gave no token for. Before, the server kept that sender for good. Slow mode, libraries, pins, bots and webhook posts keep it as before.
-- While it is on the server takes sealed only deletions of one's own, and gives out no tokens for texts there. A text sent sealed and refused goes signed in, and is stored once.
-- A takeover, or a server that goes onward, doesn't turn it on again: it is off until somebody asks.
-- Everybody in the channel sees that it is on and until when; the list of changes says who turned it on. A message already waiting asks before it goes: **Send**, or **Keep as draft**. An edit or reaction kept back so is given up.
-- Files chosen while it is on are uploaded signed in at once, so the server sees who chose them, also where the message is then not sent.
-- Whoever moderates is told once 10 messages of the last 10 minutes can't be opened, and can then remove them, and time out whom the server says sent them.
-- Only a member's signed entry turns it on. A server can't, and an app that is asked for it without one says so.
-- What the server says about a sender is its word alone, and the app puts it that way.
+Whoever moderates is told once 10 messages of the last 10 minutes can't be opened, and can remove them.
 
 Considered instead:
 
 | Way | Why not |
 |---|---|
 | A lasting means to trace every sender | Everybody would give up their privacy, always, for the sake of a few |
-| Signed sending everywhere | The same |
+| Sending signed in everywhere | The same |
 | The server reads or scans messages | Ends the encryption. Word rules stay in the apps |
-| The server turns signed sending on by itself | A dishonest one could then find out who writes whenever it likes |
+| The server asks who sends when it likes | A dishonest one could then find out who writes at any time. The app sends nothing so without the person's yes |
 
 Left for later: a mark by which a ban follows an account to a new key. It would tell a community which home server each member uses, and needs a design of its own. Invites and approval of new members serve until then.
 
@@ -201,7 +191,7 @@ Each step is one reviewable change with its tests.
 9. **Forum, small:** title edits, pinned posts, sorting.
 10. **Forum, medium:** closed and solved, then tags.
 11. **Notifications** with the app closed: channel levels and followed threads.
-12. **Fair use:** the limits by number first, before the forum's changes, then signed sending. Tests: the limits hold sealed and signed in alike, no message is lost as signed sending comes on or ends, and a server that asks for it by itself is named.
+12. **Fair use:** the limits by number first, before the forum's changes. Tests: the limits hold sealed and signed in alike.
 13. **Polls.**
 
 Releases fall naturally after steps 4, 8, 10, 11, 12 and 13. Steps 9 and 10 touch little that 2 to 8 do and can go alongside them.
@@ -216,7 +206,7 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 - **An item is deleted only once it has no versions.** Versions are deleted one by one.
 - **Added while building:** an item's name and description can be changed by its maker, a withdrawal can be undone, and versions and items can be reported.
 - **Closed and notifications:** a thread followed only because somebody wrote in it is not told to the server, outside libraries (part 4).
-- **A text over the sending limit goes signed in** once it goes, and the server keeps its sender for 7 days. So it does for every ordinary text sent signed in where neither slow mode nor a library asks who sent it ([record 0023](../adr/0023-signed-sending-for-a-while.md)).
+- **A text over the sending limit goes signed in** once it goes. The server stores it with no sender, as every text a member's app sends signed in outside libraries.
 - **Release files don't count toward the 20 uploads** someone may have waiting to be sent. Their set has limits of its own.
 - **Large files between servers take turns:** a server that sends slowly gives up its place to others and goes on later from where it stood.
 - **Library files are published byte for byte** as chosen, so that their SHA-256 is the publisher's. Hidden data in a photo or document stays in it.
@@ -243,5 +233,5 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 
 1. **May the server learn who publishes?** Recommended: yes. The alternative is thousands of tokens for each large file.
 2. **Is 2 GB the right limit for one file?** The server needs room for every version kept, and again in backups.
-3. **May whoever has Manage messages turn on signed sending,** or only Manage channels? Recommended: Manage messages, as it is moderators who are there when it is needed.
+3. **May whoever has Manage messages turn on signed sending,** or only Manage channels? Recommended: Manage messages, as it is moderators who are there when it is needed. Gone since, with signed sending.
 4. **Is the order right?** The forum's small fixes could go first, as they need none of the rest.

@@ -421,12 +421,9 @@ fn describe(
                     vec![say("set slow mode to "), Part::Seconds(seconds.into())]
                 });
             }
-            if let Some(until) = c.signed_until {
-                said.push(if until == 0 {
-                    vec![say("turned off signed sending")]
-                } else {
-                    vec![say("asked for signed sending until "), Part::Until(until)]
-                });
+            // Of an earlier version's entry, which changes nothing now.
+            if c.signed_until.is_some() {
+                said.push(vec![say("asked for signed sending, or ended it")]);
             }
             match c.category {
                 Some(0) => {

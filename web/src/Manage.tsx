@@ -397,7 +397,7 @@ export function ChannelSettings({
                 </option>
               ))}
             </select>
-            <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+            <small className="muted">How long each member waits between messages here. Moderators are exempt. While it is on, this server sees who writes here.</small>
           </label>
         )}
         {community.categories.length > 0 && (

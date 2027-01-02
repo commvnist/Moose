@@ -207,7 +207,7 @@ test("a message can be written during slow mode, says when it goes, and one that
     fake.set({ view: { ...fake.screen.view!, community: { ...community!, channels: community!.channels.map((c) => ({ ...c, slowmode: 60, slowWait: 45, slowmodeExempt: false })) } } });
     fake.wait({ until: Date.now() + 45_000 });
   });
-  await expect(page.getByText(/^Slow mode: your next message goes in \d+ seconds\.$/)).toBeVisible();
+  await expect(page.getByText(/^Slow mode: your next message goes in \d+ seconds\. While it is on, this server sees who writes here\.$/)).toBeVisible();
   await field(page).fill("later then");
   await field(page).press("Enter");
   await expect(field(page)).toHaveValue("");
