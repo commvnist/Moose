@@ -38,7 +38,7 @@ verifies() { # verifies <version> <file besides those of every release>...
     rm -rf "$WORK/files" && mkdir "$WORK/files"
     printf 'Moose v%s\ncommit 0\n' "$1" > "$WORK/files/RELEASE"
     shift
-    (cd "$WORK/files" && touch moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql "$@" && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
+    (cd "$WORK/files" && touch moosed-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql "$@" && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
     ssh-keygen -Y sign -q -f "$WORK/key" -n moose-release "$WORK/files/SHA256SUMS" 2>/dev/null
     sh "$WORK/checkout/scripts/verify-release.sh" "$WORK/files" > "$WORK/outs" 2>&1
 }

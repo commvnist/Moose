@@ -199,7 +199,6 @@ impl Engine {
         queued.tried = sending.again;
         queued.signed = sending.again;
         queued.set = sending.set.unwrap_or_default();
-        queued.saw_signed = sending.saw_signed;
         queued.lasting = match (&queued.content.kind, sending.lasting) {
             (_, Some(lasting)) => Lasting {
                 after: timer::counted(lasting.after),
@@ -573,9 +572,6 @@ impl Engine {
             text.edit = Some(Box::new(waiting.edit));
         }
         text.queued_at = self.out.clock.now.max(1);
-        if text.saw_signed.is_none() {
-            text.saw_signed = Some(self.outbox.signed_asked(&self.outbox_around(), channel));
-        }
         text.secrets = self.outbox.secrets_of(text.files());
         if text.secrets.iter().all(Vec::is_empty) {
             text.secrets.clear();
@@ -599,9 +595,7 @@ impl Engine {
         self.outbox.done_with(&mut self.out, channel, text);
     }
 
-    /// Drops a queued text that won't be sent, and tells the person why,
-    /// unless it relays a webhook post (which the person didn't write;
-    /// another relayer may send it).
+    /// Drops a queued text that won't be sent, and tells the person why.
     pub(crate) fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
         let me = self.identity();
         self.outbox

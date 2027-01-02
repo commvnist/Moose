@@ -1,8 +1,7 @@
 //! What a server put back to a backup takes until its record is whole again
 //! (src/collecting.rs).
 //!
-//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says, and
-//! MOOSE_TEST_VALKEY_URL as tests/fanout.rs does.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
@@ -285,32 +284,6 @@ async fn a_server_that_lost_nothing_or_went_back_long_ago_takes_changes_at_once(
     assert_eq!(r.join(0).await.unwrap(), r.at + 1);
 }
 
-#[tokio::test]
-async fn what_one_process_heard_counts_for_the_others() {
-    let url = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let mut r = restored(true).await;
-    let pool = r.server.pool.clone();
-    r.server = r
-        .server
-        .restart_with(|config| config.valkey_url = Some(url.clone()))
-        .await;
-    let other = TestServer::start_configured(pool, |config| config.valkey_url = Some(url)).await;
-    assert!(r.is_held(LONGEST + 1).await);
-    // An app that knew less at one, and caught up there, proves nothing at
-    // the other either.
-    drop(app_knows(&r.server, &r.member, Some(0)).await);
-    drop(app_knows(&other, &r.member, Some(r.at)).await);
-    assert!(r.is_held(LONGEST + 1).await, "it only caught up");
-    drop(app_knows(&other, &r.owner, Some(r.at + 1)).await);
-    assert!(r.is_held(LONGEST - 60).await, "a change is still missing");
-    assert_eq!(r.join(LONGEST + 1).await.unwrap(), r.at + 1);
-    // That the wait is over counts for the other as well.
-    r.server = other;
-    r.joiner = Person::new();
-    r.server.app.community.sync().await.unwrap();
-    assert_eq!(r.join(LONGEST + 2).await.unwrap(), r.at + 2);
-}
-
 /// When this server says that it was restored.
 async fn noted(r: &Restored) -> u64 {
     let mark = moose_server::db::setting(&r.server.pool, "restored").await;
@@ -432,25 +405,6 @@ async fn a_lost_change_made_after_the_noted_restore_comes_back() {
             "{after}"
         );
     }
-}
-
-#[tokio::test]
-async fn the_minute_of_who_gives_back_alone_counts_from_what_any_process_heard() {
-    let url = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let mut r = restored(true).await;
-    let pool = r.server.pool.clone();
-    r.server = r
-        .server
-        .restart_with(|config| config.valkey_url = Some(url.clone()))
-        .await;
-    let other = TestServer::start_configured(pool, |config| config.valkey_url = Some(url)).await;
-    let me = &r.member;
-    let mine = r.made(me, calls_themselves(me, "Ada"), now()).await;
-    // Nobody who knew the record came to either.
-    assert!(!r.takes_back(me, &mine, r.vouched(me, &mine), 65).await);
-    drop(app_knows(&other, me, Some(r.at + 1)).await);
-    assert!(!r.takes_back(me, &mine, r.vouched(me, &mine), 30).await);
-    assert!(r.takes_back(me, &mine, r.vouched(me, &mine), 65).await);
 }
 
 #[tokio::test]
@@ -796,8 +750,8 @@ async fn a_new_key_vouches_for_nothing_where_the_account_is_suspended() {
     let r = new_keys_since().await;
     r.hands_in(&r.now, 0, &[], 0).await.unwrap();
     sqlx::query(
-        "INSERT INTO home_accounts (name, identity_key, user_handle, suspended_at)
-         VALUES ('owner', $1, 'owner', now())",
+        "INSERT INTO home_accounts (name, identity_key, suspended_at)
+         VALUES ('owner', $1, now())",
     )
     .bind(r.owner.id().to_vec())
     .execute(&r.server.pool)

@@ -40,7 +40,6 @@ export {
 export type {
   PinWay,
   DeviceWay,
-  PasskeyWay,
   SystemWay,
   SystemPinWay,
   FingerWay,

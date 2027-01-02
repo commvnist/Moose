@@ -452,29 +452,16 @@ impl Client {
         server: &TestServer,
         header: Option<(&'static str, &str)>,
     ) -> (Self, pb::Challenge) {
-        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
         if let Some((name, value)) = header {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        let socket = loop {
-            // In a box, so that no caller's stack has to hold all of it.
-            let connects = Box::pin(tokio_tungstenite::connect_async(request.clone()));
-            match connects.await {
-                Ok((socket, _)) => break socket,
-                // A process that can't reach Valkey says so until it knows
-                // that no other serves the community. Apps come again too.
-                Err(Error::Http(refused))
-                    if refused.status() == 503 && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => panic!("{e:?}"),
-            }
-        };
+        // In a box, so that no caller's stack has to hold all of it.
+        let connects = Box::pin(tokio_tungstenite::connect_async(request));
+        let (socket, _) = connects.await.unwrap();
         let mut client = Client {
             socket,
             next_id: 1,
@@ -845,7 +832,7 @@ pub async fn servers_each(
     for _ in domains {
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
-    let origins: Vec<(moose_core::address::Host, webauthn_rs::prelude::Url)> = domains
+    let origins: Vec<(moose_core::address::Host, url::Url)> = domains
         .iter()
         .zip(&listeners)
         .map(|(d, l)| {
@@ -1061,10 +1048,9 @@ pub async fn make_strangers_account(server: &TestServer, person: &Person, name: 
 }
 
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
-    sqlx::query("INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
         .bind(name)
         .bind(person.id().as_bytes().as_slice())
-        .bind(name.as_bytes())
         .execute(&server.pool)
         .await
         .unwrap();

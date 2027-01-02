@@ -38,6 +38,7 @@ impl Engine {
         self.caught_up();
         self.load_if_answered();
         self.fetched_for_catch_up();
+        self.asks_who_waits();
     }
 
     /// Notes what this device sent, now stored as message `id`: sent again if
@@ -119,9 +120,6 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
-        if self.signed_in() && self.messages.posts.take_wait_for_log() {
-            self.ask_posts();
-        }
         self.names_caught_up(unnamed);
         if self.signed_in() && self.presence.ask_who_is_online() {
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));

@@ -3,7 +3,7 @@ resolver = "3"
 # Built and run by scripts/check.sh fuzz alone: it needs Linux and a C++
 # compiler, which nothing shipped does.
 exclude = ["fuzz"]
-members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
+members = ["crates/proto", "crates/crypto", "crates/identity", "crates/log", "crates/mls-wire", "crates/e2ee", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot", "crates/host"]
 
 [workspace.package]
 edition = "2024"
@@ -46,9 +46,6 @@ opaque-ke = { version = "4.0", default-features = false, features = ["ristretto2
 voprf = { version = "0.5", default-features = false, features = ["ristretto255-ciphersuite", "alloc"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
-webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }
-webauthn-rs-proto = "0.6"
-webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = "0.6"
@@ -59,7 +56,6 @@ serde_json = "1"
 base64 = "0.22"
 # To raise the limit on open files, and to notice connections that are gone.
 rustix = { version = "1", features = ["process", "net"] }
-redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 # Reads QR codes in the Android app, and checks the core's encoder in tests.
 rqrr = { version = "0.11", default-features = false }
 

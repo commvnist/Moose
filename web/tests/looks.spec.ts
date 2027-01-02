@@ -27,7 +27,7 @@ const view = (name: string, channels: Channel[], members: Member[]): View => ({
   community: {
     ...{ name, root: "", namesKey: null, channels, categories: [], members, roles: [], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
     ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
-    ...{ permissions: permissionsOf("manageServer"), webhooks: [] },
+    ...{ permissions: permissionsOf("manageServer") },
   },
 });
 const ada = member(1, "Ada");
@@ -57,7 +57,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
     } as unknown as Screen["home"],
     ...more,
   };
-  const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
+  const lock = { pin: null, idle: 0, remote: false } as unknown as LockState;
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",

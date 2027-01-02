@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Sign-ins that last by a device's key
 
+> **Passkeys removed since 0.19.0.** Passkeys are gone, in the apps and in Settings. Where this record asks for the password, a passkey or the recovery key, it is the password or the recovery key. What follows on passkeys is how it was.
+
 ## Context and Problem Statement
 
 A sign-in ended after 90 days, however much the device was used, and the person had to type a password they had long forgotten. Whoever had forgotten it, with a device still signed in, had only the recovery key left. How long should a sign-in last, and what may it do by itself?

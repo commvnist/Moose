@@ -60,7 +60,7 @@ does_private() { private "$@" || { hide "$WORK/outv"; echo "FAIL private $1"; ex
 # What the newest backup has of a setting.
 backed_up() { printf '%s\n' "$other_key" | "$WORK/stack/.age/age" -d -i - "$(newest)/env.age" | sed -n "s/^$1=//p"; }
 names_gone() { grep -q "^  gone.example.net isn't given the link" "$1" && ! grep -q 'To go on without\|friend.example.net' "$1"; }
-names_what_stops() { grep -q '^Webhooks, bots and open invites' "$1"; }
+names_what_stops() { grep -q '^Bots and open invites' "$1"; }
 as_seen_at() { # as_seen_at <address>: all a stranger gets there
     for how in '' '-I' '-X POST -d x=1' '-X PUT -d x=1' '-X DELETE' '-X OPTIONS -H Origin:https://a.example -H Access-Control-Request-Method:POST' '-H Accept:text/html' \
         '-H Range:bytes=0-1' '-H Range:bytes=0-1 -I' '-H If-None-Match:*' '-H If-None-Match:"x"' "-H If-None-Match:$etag" "-H If-Match:$etag" '-H If-Match:"x"' "-z $WORK/stack/page/index.html" '-z 20200101' '-H Accept-Encoding:gzip' '-X FOO' \
@@ -123,7 +123,7 @@ has_met_a_stranger() { query "INSERT INTO spaces (id, creator, kind, moved_from,
 signs_in() { # signs_in <name> <its key, in hexadecimal>
     head -c 32 /dev/urandom > "$WORK/session"
     query "INSERT INTO identities (identity_key, document, version, recovery_key, address) VALUES ('\\x$2', '', 1, '\\x$2', '$1@$DOMAIN');
-        INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('$1', '\\x$2', '$1');
+        INSERT INTO home_accounts (name, identity_key) VALUES ('$1', '\\x$2');
         INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ('\\x$(sha256sum "$WORK/session" | cut -d ' ' -f 1)', '$1', now() + interval '1 day')" >/dev/null
     printf 'header = "Authorization: Bearer %s"\n' "$(base64 -w0 "$WORK/session" | tr '+/' '-_' | tr -d =)" > "$WORK/$1"
 }

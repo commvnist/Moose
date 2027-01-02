@@ -166,7 +166,7 @@ async fn tell_in(app: &App, community: &CommunityService, number: u64) {
     let members = members.await.unwrap_or_default();
     let event = pb::event::Event::TokensEnded(pb::TokensEnded { number });
     app.events
-        .send_here(crate::Outgoing::to_these(community.space(), members, event));
+        .send(crate::Outgoing::to_these(community.space(), members, event));
 }
 
 /// Tells apps of each rise, and makes those that waited, for as long as the

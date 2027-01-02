@@ -47,7 +47,6 @@ export function electron(desktop: DesktopBridge, env: PlatformEnvironment): Plat
     phonePointer: () => false,
     updates: null,
     finger: null,
-    passkey: null,
     push: null,
     openMoveWindow: async (url) => window.open(url, `move:${crypto.randomUUID()}`),
     moveWindowHandled: false,

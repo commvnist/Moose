@@ -5,9 +5,10 @@ Write a Moose bot in JavaScript or TypeScript. The package runs the
 encryption, and passes messages to and from it as events. It has no
 dependencies.
 
-Build the program from this repository (`cargo build --release -p
-moose-bot`, then put `target/release/moose-bot` on your PATH), and set
-the bot up once:
+Put the program on your PATH: on Linux for x86-64 take
+`moose-bot-linux-amd64` from a release ([docs/bots.md](../../docs/bots.md#running-a-bot)),
+elsewhere build it from this repository (`cargo build --release -p
+moose-bot`). Then set the bot up once:
 
 ```sh
 moose-bot init --name Weather

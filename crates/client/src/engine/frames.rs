@@ -430,8 +430,7 @@ impl Engine {
             | Pending::Groups
             | Pending::AddAnew
             | Pending::KeyringClaim { .. } => self.groups_answered(pending, reply),
-            Pending::WebhookPosts
-            | Pending::ReportKey
+            Pending::ReportKey
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
@@ -502,7 +501,6 @@ impl Engine {
             | Pending::ReportMessage(..)
             | Pending::ReportKeys(..)
             | Pending::Report { .. }
-            | Pending::WebhookPosts
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }

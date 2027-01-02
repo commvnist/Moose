@@ -73,20 +73,8 @@ export function ShutOut({
     <Dialog title="The stranger may still hold your old keys" onClose={onClose}>
       <div className="stack">
         <p>With them they could read new messages and write as you. Only new keys stop that.{later}</p>
-        {home.noPassword ? (
-          <>
-            <p>
-              You sign in with a passkey, so they had your passkey or your recovery key. Secure the account your passkeys are saved in, such as
-              your phone's or browser's.
-            </p>
-            <FormEnd action="OK" onAction={done} />
-          </>
-        ) : (
-          <>
-            <p>A new password at least keeps them from signing in again.</p>
-            <FormEnd action="Set a new password…" onAction={() => setStep("password")} onCancel={onClose} cancel="Not now" />
-          </>
-        )}
+        <p>A new password at least keeps them from signing in again.</p>
+        <FormEnd action="Set a new password…" onAction={() => setStep("password")} onCancel={onClose} cancel="Not now" />
       </div>
     </Dialog>
   );

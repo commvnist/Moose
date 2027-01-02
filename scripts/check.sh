@@ -7,7 +7,7 @@
 # Without a name it runs them all, one after another, and stops at the first
 # that fails; `borders`, the first part of `rust`, is for running by itself.
 # Needs what README.md, "Build and test from source" lists, for the checks
-# named; Node 24 runs all of them. A database, a Valkey and the
+# named; Node 24 runs all of them. A database and the
 # call server are started or fetched with Docker unless the MOOSE_TEST_
 # variables name them.
 set -eu
@@ -21,7 +21,7 @@ done
 
 # The install test takes any container named after Moose for a server's.
 case " $* " in *" install "*)
-    left="$(docker ps -a --format '{{.Names}}' | grep -x -e moose-test-db -e moose-test-valkey | tr '\n' ' ' || :)"
+    left="$(docker ps -a --format '{{.Names}}' | grep -x -e moose-test-db | tr '\n' ' ' || :)"
     [ -z "$left" ] || { echo "The install check needs the test databases gone: ${left% }. Remove them first: docker rm -f $left" >&2; exit 1; } ;;
 esac
 
@@ -34,7 +34,7 @@ finish() {
 }
 trap finish EXIT
 
-# PostgreSQL and Valkey, for the checks that need them. Those started here are
+# PostgreSQL, for the checks that need them. Those started here are
 # removed again, also before the install test, which wants no container named
 # after Moose.
 databases() {
@@ -45,9 +45,9 @@ databases() {
 }
 stop_databases() {
     [ -n "$started" ] || return 0
-    docker rm -f moose-test-db moose-test-valkey >/dev/null 2>&1 || :
+    docker rm -f moose-test-db >/dev/null 2>&1 || :
     started=""
-    unset MOOSE_TEST_DATABASE_URL MOOSE_TEST_VALKEY_URL
+    unset MOOSE_TEST_DATABASE_URL
 }
 
 # The LiveKit server the deployment runs, for the call tests.
@@ -92,6 +92,7 @@ borders() {
     node scripts/log-no-openmls.mjs
     node scripts/table-writers.mjs
     node scripts/engine-borders.mjs
+    node scripts/host-borders.mjs
     node scripts/client-state.mjs
     node --test scripts/check-scripts.test.mjs
 }

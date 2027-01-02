@@ -92,10 +92,6 @@ impl Engine {
             if let Some(until) = self.outbox.held_until(channel, now_ms) {
                 self.groups.look_by(slot, until);
             }
-            // What waits because of signed sending goes by itself as it ends.
-            if let Some(ms) = self.signed_ends_in(channel) {
-                self.groups.look_by(slot, now_ms.saturating_add(ms));
-            }
         }
         let group = self.groups.group_of(slot);
         let queued = self.slot_channels(slot).into_iter().find(|c| {
@@ -182,11 +178,10 @@ impl Engine {
             _ => false,
         };
         // A text goes sealed where the wallet pays for it; one waiting for
-        // tokens goes once they come. A relayed webhook post goes signed in:
-        // the server checks who may relay it. So does one with a file that
-        // was uploaded signed in, whose uploader the server knows.
+        // tokens goes once they come. One with a file that was uploaded signed
+        // in goes signed in, as the server knows who uploaded it.
         let plain = match self.outbox.front(channel) {
-            Some(Outgoing::Text(t)) if t.relay.is_none() && !t.signed => {
+            Some(Outgoing::Text(t)) if !t.signed => {
                 let files = t.files().len();
                 let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
                 let bytes = self.sealed_bytes(&t.content);
@@ -281,7 +276,7 @@ impl Engine {
             Outgoing::Text(text) if !taken_back => text.set.clone(),
             _ => Vec::new(),
         };
-        let (content, send_id, webhook_post) = match next {
+        let (content, send_id) = match next {
             Outgoing::Text(text) => {
                 let mut content = if taken_back {
                     pb::Content::default()
@@ -293,14 +288,10 @@ impl Engine {
                 if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
                     t.profile_key = self.session.profile_key().clone();
                 }
-                (
-                    content,
-                    text.send_id.to_vec(),
-                    text.relay.map_or(0, |(_, post)| post),
-                )
+                (content, text.send_id.to_vec())
             }
-            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![], 0),
-            Outgoing::NamesKey => (pb::Content::default(), vec![], 0),
+            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![]),
+            Outgoing::NamesKey => (pb::Content::default(), vec![]),
         };
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
@@ -311,9 +302,8 @@ impl Engine {
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
         };
         let (delete_tag, deletes) = match next {
-            // Nothing deletes a deletion; a relayed post isn't the relaying
-            // member's own.
-            Outgoing::Text(text) if text.deletes.is_empty() && !text.is_post() => {
+            // Nothing deletes a deletion.
+            Outgoing::Text(text) if text.deletes.is_empty() => {
                 let me = &self.keys.identity;
                 let own = moose_e2ee::encryption::message_ref(&me.public(), &text.send_id);
                 let secret = deletion::secret(me, &own);
@@ -444,7 +434,6 @@ impl Engine {
                 send_id,
                 attachments,
                 wake: wake_hints,
-                webhook_post,
                 quiet,
                 payment,
                 attach_secrets,

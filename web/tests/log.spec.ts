@@ -2,7 +2,6 @@
 // as it is, on a made-up worker (tests/fake/client.ts), with no server.
 
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
@@ -345,71 +344,26 @@ test("what can't be shown is tried again by every button that says so, and shows
   expect(await starts()).toBe(before);
 });
 
-test("what a webhook posted, or was said to have, never shows as its sender's own words", async ({ page }) => {
-  await open(page, "n=30");
-  await tell(page, (fake) => {
+/// What the made-up community has of ways in that stand open again.
+const showOpen = (page: Page, left: readonly string[]) =>
+  page.evaluate((left) => {
+    const { fake } = window as unknown as { fake: Fake };
     const { view } = fake.screen;
-    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [{ id: 7, name: "Deploys" }] as never } } });
-    const me = view!.me!;
-    for (const [text, mark] of [
-      ["my words", {}],
-      ["build 12 is out", { webhook: 7 }],
-      ["the vault is empty", { webhookGone: true }],
-      ["said by none", { webhook: 8 }],
-    ] as const) fake.arrive({ sender: me, text, ...mark } as Parameters<typeof fake.arrive>[0]);
-  });
-  const row = (text: string) => page.locator(".message", { hasText: text });
-  const GONE = "A webhook that was removed";
-  await expect(row("my words").locator(".who")).toHaveText("Alex Reyes");
-  await expect(row("build 12 is out").locator(".who")).toHaveText("Deploys");
-  for (const text of ["the vault is empty", "said by none"]) {
-    await expect(row(text).locator(".who")).toHaveText(GONE);
-    await expect(row(text)).toContainText("relayed by Alex Reyes");
-  }
-  // Deleted afterwards, it is as one that never was.
-  await tell(page, (fake) => {
-    const { view } = fake.screen;
-    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [] } } });
-  });
-  await expect(row("build 12 is out").locator(".who")).toHaveText(GONE);
-  // Only the sender's own words are theirs to change.
-  await row("the vault is empty").hover();
-  await expect(row("the vault is empty").getByRole("button", { name: "Reply", exact: true })).toBeVisible();
-  await expect(row("the vault is empty").getByRole("button", { name: "Edit message" })).toHaveCount(0);
-  await page.getByRole("textbox", { name: "Message #general" }).press("ArrowUp");
-  await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveValue("my words");
-});
-
-/// What the made-up community has of ways in that stand open again, and webhook 7,
-/// "Deploys", whose secret's hash is `hash`.
-const showOpen = (page: Page, left: readonly string[], hash = "old") =>
-  page.evaluate(
-    ([left, tokenHash]) => {
-      const { fake } = window as unknown as { fake: Fake };
-      const { view } = fake.screen;
-      const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, webhook: kind.startsWith("webhook") ? 7 : null, by: "aa", text: `Ben had closed the ${kind}. That was lost when the server failed: it is open again at the server that took over, for anybody who has it.` }));
-      const members = view!.community!.members.map((m) => (m.id === view!.me ? { ...m, owner: true } : m));
-      fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, members, permissions: 1, webhooks: [{ id: 7, name: "Deploys", channel: 1, tokenHash, maker: view!.me }] as never } } });
-    },
-    [left, hash] as const,
-  );
+    const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, by: "aa", text: `Ben had closed the ${kind}. That was lost when the server failed: it is open again at the server that took over, for anybody who has it.` }));
+    const members = view!.community!.members.map((m) => (m.id === view!.me ? { ...m, owner: true } : m));
+    fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, members, permissions: 1 } } });
+  }, left);
 const acted = (page: Page) => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted);
-/// The hash the server keeps of the secret that `action` gave a webhook.
-const hashOf = (action: unknown) =>
-  createHash("sha256")
-    .update(Buffer.from((action as { token: string }).token, "base64url"))
-    .digest("base64url");
 
 test("what stands open again since a server failed is said, one at a time, until each is closed or left so", async ({ page }) => {
   await open(page, "n=30");
   const notices = page.getByRole("region", { name: "Open again", exact: true });
   const notice = notices.getByRole("status");
   await expect(notices).toHaveCount(0);
-  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
-  await showOpen(page, ["invite", "webhook", "joining", "webhookAddress"]);
+  await showOpen(page, ["invite", "joining"]);
   await expect(notice).toHaveCount(1);
   await expect(notice).toContainText("the invite.");
-  await expect(notice).toContainText("3 more");
+  await expect(notice).toContainText("1 more");
   // What can't be undone is asked first, and it stays until the engine says that it is closed.
   const yes = (name: string) => page.getByRole("alertdialog").getByRole("button", { name, exact: true }).click();
   await notice.getByRole("button", { name: "Cancel link" }).click();
@@ -419,35 +373,12 @@ test("what stands open again since a server failed is said, one at a time, until
   await notice.getByRole("button", { name: "Leave it open" }).click();
   expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} the invite`]);
   // The next one has the focus itself, none of its buttons.
-  await showOpen(page, ["webhook", "joining", "webhookAddress"]);
-  await expect(notice).toContainText("the webhook.");
-  await expect(notice).toBeFocused();
-  await notice.getByRole("button", { name: "Delete webhook" }).click();
-  await expect(page.getByRole("alertdialog")).toContainText("Delete the webhook Deploys?");
-  await yes("Delete");
-  await showOpen(page, ["joining", "webhookAddress"]);
+  await showOpen(page, ["joining"]);
   await expect(notice).toContainText("the joining.");
-  await notice.getByRole("button", { name: "Let people in by invite only" }).click();
-  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "deleteWebhook", webhook: 7 }, { kind: "closeJoining" }]);
-  await showOpen(page, ["webhookAddress"]);
+  await expect(notice).toBeFocused();
   await expect(notice).not.toContainText("more");
-  // The old URL is dead now: the new one is there, whatever channel is looked at, until the person has it.
-  await notice.getByRole("button", { name: "Make new URL" }).click();
-  await yes("Make new URL");
-  await expect.poll(async () => (await acted(page)).length).toBe(4);
-  const action = (await acted(page))[3] as unknown as { token: string };
-  await showOpen(page, [], hashOf(action));
-  await expect(notices).toHaveCount(0);
-  const fresh = page.getByRole("region", { name: "New webhook URL" });
-  const url = fresh.getByLabel("URL of Deploys");
-  await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
-  await expect(fresh).toContainText("it is gone once this page is closed, locked or loaded again");
-  await page.getByRole("button", { name: "design", exact: true }).click();
-  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
-  await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
-  await fresh.getByRole("button", { name: "Done" }).click();
-  await expect(fresh).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "design" })).toBeFocused();
+  await notice.getByRole("button", { name: "Let people in by invite only" }).click();
+  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "closeJoining" }]);
 });
 
 /// The page in both themes, on a computer and on a phone.
@@ -474,7 +405,7 @@ const showUndone = (page: Page, items: { kind: string; text: string; takes?: obj
   page.evaluate((items) => {
     const { fake } = window as unknown as { fake: Fake };
     const { view } = fake.screen;
-    const leftOpen = items.map((item) => ({ id: `the ${item.kind}`, invite: null, webhook: null, by: "aa", takes: null, ...item }));
+    const leftOpen = items.map((item) => ({ id: `the ${item.kind}`, invite: null, by: "aa", takes: null, ...item }));
     fake.set({ view: { ...view!, leftOpen: leftOpen as never } });
   }, items);
 const undone = (page: Page) => page.getByRole("region", { name: "Undone", exact: true }).getByRole("status");
@@ -800,7 +731,7 @@ test("a text sent again after a failover says when it was first written, where i
 test("a notice that was read can be answered at once in another channel, and the next one can't", async ({ page }) => {
   await page.clock.install();
   await open(page, "n=30");
-  await showOpen(page, ["invite", "webhook"]);
+  await showOpen(page, ["invite", "joining"]);
   const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
   await expect(leave).not.toHaveAttribute("aria-disabled", "true");
   const pass = await holdClock(page);
@@ -808,8 +739,8 @@ test("a notice that was read can be answered at once in another channel, and the
   await comes(pass, () => page.getByRole("log", { name: "Messages in design" }).isVisible());
   await page.evaluate(() => (document.documentElement.dataset.was = document.querySelector(".left-open button:last-of-type")!.getAttribute("aria-disabled") ?? "none"));
   expect(await page.evaluate(() => document.documentElement.dataset.was)).toBe("false");
-  await showOpen(page, ["webhook"]);
-  await comes(pass, () => page.locator(".left-open", { hasText: "the webhook." }).isVisible());
+  await showOpen(page, ["joining"]);
+  await comes(pass, () => page.locator(".left-open", { hasText: "the joining." }).isVisible());
   await pass(800);
   await expect(leave).toHaveAttribute("aria-disabled", "true");
 });
@@ -817,7 +748,7 @@ test("a notice that was read can be answered at once in another channel, and the
 test("a second press on what stands open doesn't answer the next one, by mouse or by key", async ({ page }) => {
   await page.clock.install();
   await open(page, "n=30");
-  const kinds = ["invite", "webhook", "joining"];
+  const kinds = ["invite", "joining"];
   const left = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.left.length);
   const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
   const pass = await holdClock(page);
@@ -833,7 +764,7 @@ test("a second press on what stands open doesn't answer the next one, by mouse o
       await press();
       await expect.poll(left).toBe(before + 1);
       await showOpen(page, kinds.slice(1));
-      await comes(pass, () => page.locator(".left-open", { hasText: "the webhook." }).isVisible());
+      await comes(pass, () => page.locator(".left-open", { hasText: "the joining." }).isVisible());
       await pass(later);
       await press();
       await page.waitForTimeout(100);
@@ -1359,34 +1290,16 @@ async function typesOn(page: Page, channel: string, thread: boolean, goes: strin
   }
 }
 
-test("a webhook's new URL that wasn't copied is still there once the settings are closed", async ({ page }) => {
-  await open(page, "n=30");
-  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
-  await showOpen(page, []);
-  await page.getByRole("button", { name: "Community settings" }).click();
-  const settings = page.getByRole("dialog").first();
-  await settings.getByRole("button", { name: "Webhooks" }).click();
-  await settings.getByRole("button", { name: "New URL" }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "Make new URL" }).click();
-  await expect.poll(async () => (await acted(page)).length).toBe(1);
-  await showOpen(page, [], hashOf((await acted(page))[0]));
-  await expect(settings.getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
-  // Once on the page, not in the notice behind the settings too.
-  await expect(page.getByLabel("URL of Deploys")).toHaveCount(1);
-  await settings.getByRole("button", { name: "Close", exact: true }).click();
-  await expect(page.getByRole("region", { name: "New webhook URL" }).getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
-});
-
 test("several things that stand open leave a small screen with large text room for the messages", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
-  await showOpen(page, ["invite", "webhook", "webhookAddress", "joining"]);
+  await showOpen(page, ["invite", "joining"]);
   await expect(page.locator(".left-open .notice").first()).toBeVisible();
   const { height } = (await page.getByRole("log").boundingBox())!;
   expect(height).toBeGreaterThan(125);
   // What can be pressed is in view with how many there are; what is said scrolls.
-  for (const kind of ["invite", "webhook", "webhookAddress", "joining"]) {
+  for (const kind of ["invite", "joining"]) {
     await showOpen(page, [kind, "a", "b", "c"]);
     const box = (await page.locator(".left-open").boundingBox())!;
     for (const part of [...(await page.locator(".left-open button").all()), page.locator(".left-open small")]) {
@@ -1399,7 +1312,6 @@ test("several things that stand open leave a small screen with large text room f
 
 test("a notice shows two lines of what it says before its buttons, however little room there is", async ({ page }) => {
   await open(page, "n=30");
-  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
   const says = page.locator(".left-open .says");
   const lines = () =>
@@ -1422,26 +1334,13 @@ test("a notice shows two lines of what it says before its buttons, however littl
     }
   };
   const sizes = [[320, 640], [320, 480], [640, 360]] as const;
-  for (const kind of ["invite", "joining", "webhookAddress"]) {
+  for (const kind of ["invite", "joining"]) {
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height });
       await showOpen(page, []);
-      await showOpen(page, [kind, "webhook"]);
+      await showOpen(page, [kind, "other"]);
       await holds(`${kind} at ${width} x ${height}`);
     }
-  }
-  await page.setViewportSize({ width: 1280, height: 800 });
-  const make = page.locator(".left-open").getByRole("button", { name: "Make new URL" });
-  await expect(make).not.toHaveAttribute("aria-disabled", "true");
-  await make.click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "Make new URL" }).click();
-  await expect.poll(async () => (await acted(page)).length).toBe(1);
-  const hash = hashOf((await acted(page))[0]);
-  for (const [width, height] of sizes) {
-    await page.setViewportSize({ width, height });
-    await showOpen(page, [], hash);
-    await page.locator(".left-open > .notice").evaluate((e) => e.scrollTo(0, 0));
-    await holds(`a new URL at ${width} x ${height}`);
   }
 });
 
@@ -1449,8 +1348,8 @@ test("a notice leaves the message field and a line of the messages on a phone on
   await page.setViewportSize({ width: 568, height: 320 });
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
-  for (const kind of ["invite", "joining", "webhookAddress"]) {
-    await showOpen(page, [kind, "webhook"]);
+  for (const kind of ["invite", "joining"]) {
+    await showOpen(page, [kind, "other"]);
     await expect(page.locator(".left-open .says")).toBeVisible();
     const [box, says, log, field] = await Promise.all([".left-open", ".left-open .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
     expect(field.y + field.height, `${kind}: the field`).toBeLessThanOrEqual(320);
@@ -1465,8 +1364,8 @@ test("a notice leaves two lines of the messages and all of the field on the smal
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
   const line = await page.locator("[data-message] .text").last().evaluate((e) => parseFloat(getComputedStyle(e).lineHeight));
-  for (const kind of ["invite", "joining", "webhookAddress"]) {
-    await showOpen(page, [kind, "webhook"]);
+  for (const kind of ["invite", "joining"]) {
+    await showOpen(page, [kind, "other"]);
     await expect(page.locator(".left-open .says")).toBeVisible();
     const [box, says, log, field] = await Promise.all([".left-open", ".left-open .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
     expect.soft(field.y + field.height, `${kind}: the field`).toBeLessThanOrEqual(480);
@@ -3419,7 +3318,7 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const others = [await other.changeUnsent("bea", () => "changed"), (await store.written("ada")).drafts];
     const secret = crypto.getRandomValues(new Uint8Array(32));
     const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
-    await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
+    await store.relock(null, { pin: { secret, way } }, false, null, null);
     const locked = await Store.open();
     const shut = locked.locked() !== null && !(await readable());
     const names = Object.keys(await raw());

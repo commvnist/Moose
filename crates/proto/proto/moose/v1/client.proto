@@ -580,9 +580,7 @@ message QueuedText {
   // As SendMessage.attach_secrets, one for each of its files; none
   // where all were uploaded signed in.
   repeated bytes attach_secrets = 15;
-  // A webhook post it relays (its webhook, and the post's id), or 0.
-  uint64 webhook = 40;
-  uint64 webhook_post = 41;
+  reserved 40, 41;
   // The messages a deletion deletes, the one it names first.
   repeated QueuedDeletion deletes = 60;
   // Who a deletion may tell the server its messages are from: nobody (0),
@@ -598,9 +596,9 @@ message QueuedText {
   uint64 tried_at = 64;
   // The release set it publishes (SendMessage.set).
   bytes set = 65;
-  // It may go signed in where signed sending asks for that: its writer knew
-  // it was on, or agreed since.
-  bool saw_signed = 66;
+  // Its writer agreed that it goes signed in, though the log has no reason
+  // for it.
+  bool agreed_signed = 66;
 }
 
 message QueuedDeletion {

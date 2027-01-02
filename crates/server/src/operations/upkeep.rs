@@ -20,7 +20,6 @@ use crate::error::ServerError;
 pub(crate) async fn pull_back(pool: &PgPool) -> Result<(), ServerError> {
     crate::doors::pull_back(pool).await?;
     crate::spaces::pull_back(pool).await?;
-    crate::webhooks::pull_back(pool).await?;
     crate::failover::pull_back(pool).await?;
     Ok(())
 }

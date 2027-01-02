@@ -229,9 +229,7 @@ message Text {
   // server's index (SendMessage.thread) only lists it.
   uint64 thread = 11;
   bytes thread_hash = 12;
-  // A webhook's post, relayed by the sender: apps show it under the
-  // webhook's name when the sender may relay that webhook.
-  WebhookMark webhook = 40;
+  reserved 40;
   // A command for a bot, which only the bot can open; `body` is empty.
   Command command = 41;
   // What became of a conversation's call, for which this text stands: its
@@ -261,10 +259,6 @@ enum CallNote {
   CALL_NOTE_NONE = 0;     // an ordinary text
   CALL_NOTE_MISSED = 1;   // the sender called, and no one answered
   CALL_NOTE_DECLINED = 2; // the sender declined the call they were rung for
-}
-
-message WebhookMark {
-  uint64 webhook = 1; // the CreateWebhook entry's sequence
 }
 
 // A slash command sealed to a bot's command key (its card), with the

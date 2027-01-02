@@ -42,7 +42,7 @@ export function backTo(now: Draft | undefined, words: Draft): { draft: Draft; lo
 
 /// What a draft needs of the message it answers.
 export function answered(m: ChatMessage): NonNullable<Draft["replyTo"]> {
-  return { id: m.id, sender: m.sender, ...(m.ref ? { ref: m.ref } : {}), ...(m.webhook != null ? { webhook: m.webhook } : {}), ...(m.webhookGone ? { webhookGone: true } : {}) };
+  return { id: m.id, sender: m.sender, ...(m.ref ? { ref: m.ref } : {}) };
 }
 
 export function keptDraft(key: string): Draft | undefined {

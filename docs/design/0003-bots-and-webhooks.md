@@ -1,5 +1,9 @@
 # Plan: bots and webhooks
 
+Webhooks, which this plan also describes, were removed on 2027-01-01: scripts
+post with `moose-bot post` ([bots.md](../bots.md)). What follows on them is
+history.
+
 - Status: approved (2026-12-15; the owner delegated the plan's choices and preapproved the build, merge and release)
 - Owner: Nick
 - Approvers: Nick

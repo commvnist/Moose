@@ -161,7 +161,7 @@ impl Outbox {
             if let Outgoing::Text(text) = item
                 && send_ids.contains(&text.send_id)
             {
-                text.saw_signed = Some(true);
+                text.agreed = true;
                 agreed.push(text.saved());
             }
         }
@@ -480,9 +480,7 @@ impl Outbox {
         let mut written = Vec::new();
         for (&id, queue) in &mut self.queues {
             for item in queue.drain(..) {
-                if let Outgoing::Text(text) = item
-                    && text.relay.is_none()
-                {
+                if let Outgoing::Text(text) = item {
                     written.push((id, text));
                 }
             }

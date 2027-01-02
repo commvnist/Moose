@@ -28,8 +28,8 @@ export interface PasswordMade {
 export async function ownCode(read: Read): Promise<{ code: string; wrapped: string }> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
   const wrapped = (await read(saved.token)).find((i) => i.item === "wrap/password")?.ciphertext;
-  if (!wrapped) throw new Problem("Your account has no password yet.");
   try {
+    if (!wrapped) throw new Error("no wrap");
     return { code: account_code(wrapped, saved.vaultKey), wrapped };
   } catch {
     throw new Problem("Your server didn't give what belongs to your password. Try again in a moment.");

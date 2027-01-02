@@ -459,7 +459,7 @@ class Engine {
     throw new Error("unreachable");
   }
   view() {
-    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
+    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [] };
     // Those a test has its person out of (`outOf`, by space).
     const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
     return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
@@ -610,7 +610,7 @@ export class PasswordRegistration {
 }
 export const recovery_order = () => "an order";
 export const wrap_for_password = () => "AAAA";
-export const wrap_for_passkey = () => "AAAA";
+export const account_code = () => "0000-0000-0000-0000";
 export const user_name = (typed: string) => typed.toLowerCase();
 export const vault_key = () => "a vault key";
 export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c" });

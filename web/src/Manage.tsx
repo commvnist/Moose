@@ -13,7 +13,7 @@ import { Client } from "./client";
 import { Access } from "./Access";
 import { Audit } from "./Audit";
 import { noTimerHere, TimerChoice } from "./Disappearing";
-import { CopyLink, Invites } from "./Invites";
+import { Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { checkedAs, doubtOf, isDoubted, isUnread } from "./shared/names";
@@ -31,7 +31,6 @@ import { LongList } from "./ui/LongList";
 import { TagSettings } from "./log/PostTags";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
-import { useLists, useWebhookLinks } from "./ui/webhookLinks";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
 import { STATE_NAMES } from "./shared/status";
@@ -397,7 +396,7 @@ export function ChannelSettings({
                 </option>
               ))}
             </select>
-            <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+            <small className="muted">How long each member waits between messages here. Moderators are exempt. While it is on, this server sees who writes here.</small>
           </label>
         )}
         {community.categories.length > 0 && (
@@ -496,7 +495,6 @@ export function CommunitySettings({
   add(P.manageRoles, "roles", "Roles", <Roles {...part} />);
   add(P.banMembers, "bans", "Bans", <Bans {...part} />);
   add(P.manageServer, "bots", "Bots", <Bots {...part} />);
-  add(P.manageChannels, "webhooks", "Webhooks", <Webhooks {...part} />);
   add(P.viewAuditLog, "audit", "Audit log", <Audit {...part} />);
   return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
@@ -657,7 +655,7 @@ function Copies({
   const [asked, setBusy] = useState(false);
   const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
-  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them. Someone who manages it has to have the app open that long. It stays there for a week or more, and its webhooks and bots stop for good.`;
+  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them. Someone who manages it has to have the app open that long. It stays there for a week or more, and its bots stop for good.`;
   const states = useCopyStates(client, copies.named);
   const run = (
     request:
@@ -740,7 +738,7 @@ function Copies({
         disabled={asked}
         waits={waits}
         row={(to, button) => (
-          <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages. Webhooks and bots stop working for good.`}>
+          <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages. Bots stop working for good.`}>
             {button}
           </Setting>
         )}
@@ -1207,7 +1205,7 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
   );
 }
 
-// -- Bots and webhooks --------------------------------------------------------
+// -- Bots ---------------------------------------------------------------------
 
 function textChannels(community: Community): Channel[] {
   return byPosition(community.channels.filter((c) => c.kind === "text"));
@@ -1396,160 +1394,6 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
             stops
             onCancel={() => {
               adding.stop();
-              close();
-            }}
-          />
-        </form>
-          )}
-        </Add>
-      )}
-    </div>
-  );
-}
-
-function Webhooks({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
-  const channels = textChannels(community);
-  const [channel, setChannel] = useState<number>(channels[0]?.id ?? 0);
-  const [name, setName] = useState("");
-  const [relayBot, setRelayBot] = useState("");
-  // Only a bot that may send in the channel can encrypt its posts.
-  const bots = community.members.filter((m) =>
-    m.bot?.grants.some((g) => g.channel === channel && (BigInt(g.permissions) & P.sendMessages) !== 0n),
-  );
-  const relay = bots.some((b) => b.id === relayBot) ? relayBot : "";
-  const { links, issue } = useWebhookLinks(client, screen);
-  useLists();
-  const creating = useSent(screen.failures, (hash) => community.webhooks.some((w) => w.tokenHash === hash));
-  const [problem, setProblem] = useState<string | null>(null);
-  const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
-  return (
-    <div className="stack">
-      <p className="muted">
-        A webhook lets another service post into a channel by sending JSON such as{" "}
-        <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
-        up to a day, until a member's app or the webhook's bot encrypts them into the channel.
-      </p>
-      {screen.moved && <Notice kind="info" still>This community has moved. Its webhooks stayed behind and don't work any more.</Notice>}
-      <Told fresh notice={screen.notice} failures={screen.failures} />
-      {community.webhooks.length > 0 && (
-        <ul className="plain" aria-label="Webhooks">
-          {community.webhooks.map((w) => {
-            const its = links.find((l) => l.webhook.id === w.id);
-            const bot = w.relayBot ? community.members.find((m) => m.id === w.relayBot) : undefined;
-            const maker = community.members.find((m) => m.id === w.maker);
-            return (
-              <li key={w.id} className="stack">
-                <div className="row spread">
-                  <span>
-                    <strong>{w.name}</strong> <span className="muted">in #{channelName(w.channel)}</span>
-                    {bot && <span className="muted"> · encrypted by {bot.name}</span>}
-                    {maker && <span className="muted"> · made by {maker.nickname || maker.name}</span>}
-                    {community.bans.some((b) => b.id === w.maker) && (
-                      <span className="muted"> · stopped: its maker is banned. A new URL starts it again.</span>
-                    )}
-                  </span>
-                  <span className="row">
-                    <button
-                      onClick={async () => {
-                        const yes = await ask({
-                          title: `Make a new URL for ${w.name}?`,
-                          about: "The old one stops working at once.",
-                          act: "Make new URL",
-                        });
-                        if (yes) void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
-                      }}
-                    >
-                      New URL
-                    </button>
-                    <button
-                      onClick={async () => {
-                        const yes = await ask({ title: `Delete the webhook ${w.name}?`, about: "Its URL stops working at once.", act: "Delete" });
-                        if (yes) void act(client, { kind: "deleteWebhook", webhook: w.id });
-                      }}
-                    >
-                      Delete
-                    </button>
-                  </span>
-                </div>
-                {its && (
-                  <>
-                    <CopyLink link={its.url} label={`URL of ${w.name}`} onCopied={its.copy} />
-                    <small className="muted">
-                      Copy it now: it is gone once this page is closed, locked or loaded again. Anyone with it can post here.
-                    </small>
-                  </>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {!screen.moved && (
-        <Add what="New webhook…" empty={community.webhooks.length === 0 && "No webhooks yet."}>
-          {(close) => (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const trimmed = name.trim();
-                if (!trimmed || !channel || creating.waiting) return;
-                setProblem(null);
-                issue(
-                  (token) => ({
-                    kind: "createWebhook",
-                    channel,
-                    name: trimmed,
-                    token,
-                    ...(relay ? { relayBot: relay } : {}),
-                  }),
-                  (hash) =>
-                    creating.sent(hash, () => {
-                      setName("");
-                      close();
-                    }),
-                ).catch((err: Error) => {
-                  creating.stop();
-                  setProblem(err.message);
-                });
-              }}
-            >
-              <h4 className="dialog-section">New webhook</h4>
-              <label>
-                <span>Webhook name</span>
-                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
-              </label>
-              <label>
-                <span>Channel</span>
-                <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
-                  {channels.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      #{c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {bots.length > 0 && (
-                <label>
-                  <span>Encrypted by</span>
-                  <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
-                    <option value="">Members' apps</option>
-                    {bots.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-          )}
-          {problem && <Notice kind="error">{problem}</Notice>}
-          <FormEnd
-            action="Create webhook"
-            disabled={!name.trim() || !channel}
-            busy={creating.waiting && "Creating…"}
-            stops
-            onCancel={() => {
-              creating.stop();
-              setProblem(null);
               close();
             }}
           />

@@ -69,7 +69,7 @@ const screen: Screen = {
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [],
+      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1,
     },
   },
   ready: [1, 2],
@@ -80,7 +80,7 @@ const screen: Screen = {
   },
 };
 
-const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
+const lock = { pin: null, idle: 0, remote: false } as unknown as LockState;
 
 /// `answers`: what the worker answers to requests besides its first ones.
 async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}, heading = "Book club") {
@@ -579,14 +579,12 @@ test("the settings say how each copy of a community is, and another server can s
   }
 });
 
-test("a community that moved says that webhooks and bots stay behind", async ({ page }) => {
+test("a community that moved says that bots stay behind", async ({ page }) => {
   await open(page, { moved: true }, { linkTo: { link: "https://here.example/" } });
   await page.getByRole("button", { name: "Community settings" }).click();
-  for (const [name, add] of [["Webhooks", "New webhook…"], ["Bots", "Add bot…"]]) {
-    await page.locator("dialog[open] nav").getByText(name, { exact: true }).click();
-    await expect(page.getByText(`This community has moved. Its ${name.toLowerCase()} stayed behind and don't work any more.`)).toBeVisible();
-    await expect(page.getByRole("button", { name: add })).toHaveCount(0);
-  }
+  await page.locator("dialog[open] nav").getByText("Bots", { exact: true }).click();
+  await expect(page.getByText("This community has moved. Its bots stayed behind and don't work any more.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add bot…" })).toHaveCount(0);
 });
 
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
@@ -748,7 +746,7 @@ test("a locked device locks again under the Android app's window for a move, onc
 
 /// Keeps tries to move here on this device, as the worker does (moveTries.ts):
 /// each its name, what signs in, and how many days ago it was.
-const keepTries = (page: Page, tries: [string, "password" | "passkey" | "unknown", number][]) =>
+const keepTries = (page: Page, tries: [string, "password" | "unknown", number][]) =>
   page.evaluate(
     (tries) =>
       new Promise<void>((done, failed) => {
@@ -774,9 +772,9 @@ test("the sign-in page says that a move here may have made the account, until to
   // Looking makes nothing.
   expect(await triesKept(page)).toBe(false);
 
-  await keepTries(page, [["ada1111", "password", 3], ["ada1111", "password", 2], ["ada2222", "passkey", 1], ["ada", "password", 31]]);
+  await keepTries(page, [["ada1111", "password", 3], ["ada1111", "password", 2], ["ada2222", "password", 1], ["ada", "password", 31]]);
   await page.reload();
-  await expect(told).toContainText("as ada2222, with the passkey you made when no answer came. If that isn't accepted, sign in as ada1111, with one of the passwords you chose when no answer came.");
+  await expect(told).toContainText("as ada2222, with the password you chose when no answer came. If that isn't accepted, sign in as ada1111, with one of the passwords you chose when no answer came.");
   await expect(told).toContainText("say that you did");
   await expect(told).not.toContainText("as ada,");
   await page.getByRole("button", { name: "Don't show again" }).click();
@@ -994,7 +992,7 @@ async function openWithCopy(page: Page, answers: Record<string, unknown> = {}, s
   return () => page.evaluate(() => (globalThis as any).asked as string[]);
 }
 const COPY_OPEN = "What you set here doesn't protect that copy: it opens as this device did then.";
-const kept = (more: Partial<LockState>) => ({ ...lock, pin: false, digits: false, passkey: null, asks: false, account: false, idle: null, remote: false, remoteOffered: true, ...more });
+const kept = (more: Partial<LockState>) => ({ ...lock, pin: false, digits: false, asks: false, account: false, idle: null, remote: false, remoteOffered: true, ...more });
 
 test("a lock set where there is a copy of what was damaged says that it doesn't protect that, and has it deleted once the lock is stored, if so chosen", async ({ page }) => {
   const asked = await openWithCopy(page, { lockState: kept({}) });
@@ -1034,13 +1032,11 @@ test("a lock set where there is a copy of what was damaged says that it doesn't 
 
 test("each other change of how a device opens says the same of such a copy, and turning one off doesn't", async ({ page }) => {
   const system = { kind: "windows", state: "used" };
-  const passkey = { credentialId: "AQID", salt: "AQID" };
   const settings = page.getByRole("dialog", { name: "Settings" });
   for (const [answers, button, says] of [
     [{ lockState: kept({ pin: true, digits: true, asks: true }) }, "Change PIN or password…", true],
     [{ lockState: kept({ pin: true, digits: true, asks: true }) }, "Turn on remote wipe…", true],
     [{ lockState: kept({ pin: true, digits: true, asks: true, remote: true }) }, "Turn off remote wipe…", false],
-    [{ lockState: kept({ pin: true, digits: true, asks: true, passkey }) }, "Remove the passkey…", true],
     [{ lockState: kept({ pin: true, digits: true, asks: true }) }, "Turn off the lock…", false],
     [{ lockState: kept({ pin: true, digits: true, asks: true }), systemState: system }, "Turn on remote wipe…", true],
   ] as const) {

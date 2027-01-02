@@ -1,9 +1,6 @@
-# The Moose stack: the server, its database, Valkey (which the server's
-# processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
-# install.sh writes .env beside this file; see it for the settings.
-#
-# More server processes, to spread the load, are configuration only: run
-# moose set MOOSE_PROCESSES=2. Updates keep the count.
+# The Moose stack: the server, its database, LiveKit for calls, and Caddy
+# for HTTPS. install.sh writes .env beside this file; see it for the
+# settings.
 name: moose
 
 # Every container's log is kept by Docker's local driver and bounded, so
@@ -48,9 +45,8 @@ services:
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [database]
     logging: *logging
-    # Of a row it refuses it logs which rule, not what is in the row. Each server
-    # process takes up to 20 connections, so its own 100 are for four of them.
-    command: ["postgres", "-c", "log_error_verbosity=terse", "-c", "max_connections=300"]
+    # Of a row it refuses it logs which rule, not what is in the row.
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:
       POSTGRES_USER: moose
       POSTGRES_DB: moose
@@ -62,36 +58,18 @@ services:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "moose", "-d", "moose"]
       <<: *check
 
-  # Events between server processes, their presence, and LiveKit's call
-  # routing: nothing it holds outlives a restart, so nothing is saved.
-  valkey:
-    <<: *rights
-    image: valkey/valkey:9-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
-    user: valkey
-    mem_limit: 256m
-    logging: *logging
-    # Nor does it keep the slowest commands, which name accounts.
-    command: ["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]
-    healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
-      <<: *check
-
   moosed:
     <<: *rights
     image: ${MOOSE_IMAGE:?run sudo moose update, which sets it}
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [default, database]
     logging: *logging
-    scale: ${MOOSE_PROCESSES:-1}
     depends_on:
       postgres:
-        condition: service_healthy
-      valkey:
         condition: service_healthy
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN:?run install.sh, which sets it}
       MOOSE_DATABASE_URL: postgres://moose:${POSTGRES_PASSWORD}@postgres:5432/moose
-      MOOSE_VALKEY_URL: redis://valkey:6379
       MOOSE_BEHIND_PROXY: "true"
       # Where clients reach LiveKit, and the key the server signs call
       # tokens with.
@@ -111,7 +89,7 @@ services:
       # Whether conversations may move between this server and members'
       # home servers.
       MOOSE_HUB_MOVES: ${MOOSE_HUB_MOVES:-true}
-      # Whether admins may add bots and webhooks. Turn on once members'
+      # Whether admins may add bots. Turn on once members'
       # desktop and Android apps are on a release that shows bots.
       MOOSE_BOTS: ${MOOSE_BOTS:-false}
       # Whether this server keeps copies of conversations hosted elsewhere
@@ -169,9 +147,6 @@ services:
     <<: *rights
     image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
-    depends_on:
-      valkey:
-        condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
       LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"

@@ -2537,17 +2537,8 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open = || {
-            moose_server::media::Media::open(
-                pool.clone(),
-                dir.clone(),
-                100,
-                2000,
-                20,
-                [0; 32],
-                None,
-            )
-        };
+        let open =
+            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 2000, 20, [0; 32]);
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
@@ -4344,7 +4335,6 @@ impl Client {
             thread,
             pins,
             wake: None,
-            webhook_post: 0,
             ..Default::default()
         }))
         .await
@@ -6251,7 +6241,13 @@ async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back
     );
     assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
 
-    // Whose device the server knows, only that member deletes.
+    // Whose device the server kept, as in a library, only that member deletes.
+    sqlx::query("UPDATE messages SET sender_device = $1 WHERE id = $2")
+        .bind(owner.device.public().to_vec())
+        .bind(signed.id as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let err = sealed(&server, deletion(signed.id, [9; 32], pay(3)))
         .await
         .unwrap_err();
@@ -6567,7 +6563,7 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
     ] {
         assert!(!claims[0].windows(32).any(|w| w == key.as_bytes()));
     }
-    // A text keeps its device, as slow mode asks for it.
+    // A text with no tag keeps its device, as nothing else shows whose it is.
     let text = pb::SendMessage {
         control: false,
         ..control(8, vec![8; 16])
@@ -7770,14 +7766,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     });
     let entry = o.entry(&owner.identity, ban).await;
     o.submit(entry).await.unwrap();
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: Sha256::digest(b"token").to_vec(),
-        relay_bot: vec![],
-    });
-    let entry = o.entry(&owner.identity, hook).await;
-    let hook = o.submit(entry).await.unwrap().sequence;
     let entries = o.entries().await.unwrap();
     let head = entries.len() as u64 - 1;
     let readers = readers_at(&entries, channel, head);
@@ -7940,35 +7928,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
     out.push(("a sealed mention", outcome(&mention)));
 
-    // A webhook's post, from outside to the channel; an app asks for those
-    // that wait as it opens a community.
-    let ask = || Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    o.request(ask()).await.unwrap();
-    use base64::Engine as _;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
-    let posted = reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{hook}/{token}", server.addr))
-        .body(r#"{"content":"built"}"#)
-        .send()
-        .await
-        .unwrap();
-    out.push(("a webhook's post", posted.status().to_string()));
-    let waits = |e| matches!(e, pb::event::Event::WebhookPostsWaiting(_)).then_some(());
-    told(&mut o, waits, "a post that waits").await;
-    let Ok(Reply::WebhookPosts(posts)) = o
-        .request(Request::GetWebhookPosts(pb::GetWebhookPosts {}))
-        .await
-    else {
-        panic!("no posts");
-    };
-    out.push(("GetWebhookPosts", posts.posts.len().to_string()));
-    let relayed = pb::SendMessage {
-        webhook_post: posts.posts.first().map_or(0, |p| p.id),
-        ..text(epoch)
-    };
-    let relayed = o.request(Request::SendMessage(relayed)).await;
-    out.push(("a post relayed", outcome(&relayed)));
-
     // Changes to it.
     let state = Community::replay(&o.entries().await.unwrap()).unwrap();
     let attestation = sign_attestation(&owner.identity, &state, now());
@@ -7991,10 +7950,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
                 channel,
                 message_id: root.to_be_bytes().to_vec(),
             }),
-        ),
-        (
-            "a webhook ended",
-            Change::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
         ),
     ];
     for (what, change) in changes {
@@ -8154,10 +8109,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             }),
         ),
         ("GetSendTokens", Request::GetSendTokens(Default::default())),
-        (
-            "GetWebhookPosts",
-            Request::GetWebhookPosts(pb::GetWebhookPosts {}),
-        ),
         ("SendMessage", Request::SendMessage(text(epoch))),
     ];
     let mut stranger = Client::login(&server, &Person::new()).await.0;
@@ -8216,115 +8167,12 @@ async fn a_community_under_another_number_does_all_that_one_at_home_does() {
         .filter(|(a, _)| !["GetHostState", "AskHost"].contains(&a.0))
         .collect();
     assert!(differ.is_empty(), "{differ:#?}");
-    for (what, came_of_it) in &home[..24] {
+    for (what, came_of_it) in &home[..20] {
         assert!(
             !came_of_it.starts_with("refused") || what.contains("twice"),
             "{what}: {came_of_it}"
         );
     }
-}
-
-/// A community that moved here takes posts like the server's own, also before
-/// anybody's app asked for them, and gives them to who asks.
-#[tokio::test]
-async fn a_post_to_a_community_that_moved_here_is_taken() {
-    let (server, owner, mut o) = founded_with(|c| c.bots = true).await;
-    let pool = server.pool.clone();
-    let entry = o.entry(&owner.identity, text_channel("ci")).await;
-    let channel = o.submit(entry).await.unwrap().sequence;
-    let hook = |token: &[u8]| {
-        Change::CreateWebhook(pb::CreateWebhook {
-            channel,
-            name: "CI".into(),
-            token_hash: Sha256::digest(token).to_vec(),
-            relay_bot: vec![],
-        })
-    };
-    let entry = o.entry(&owner.identity, hook(b"token")).await;
-    let id = o.submit(entry).await.unwrap().sequence;
-    drop(o);
-    server.stop().await;
-    sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0)")
-        .bind(owner.id().to_vec())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE governance_log SET space = 77")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
-    let (mut o, _) = Client::login(&server, &owner).await;
-    o.open_space(77).await.unwrap();
-    o.space = 77;
-    use base64::Engine as _;
-    let post = async |token: &[u8]| {
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-        let url = format!("http://{}/v1/hooks/{id}/{token}", server.addr);
-        let posted = reqwest::Client::new().post(url);
-        let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
-        posted.status().as_u16()
-    };
-    let kept = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap()
-    };
-    assert_eq!((post(b"token").await, kept().await), (204, 1));
-    let ask = Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    let Reply::WebhookPosts(posts) = o.request(ask).await.unwrap() else {
-        panic!("not the posts");
-    };
-    let posts: Vec<_> = posts.posts.iter().map(|p| p.content.as_str()).collect();
-    assert_eq!(posts, ["built"]);
-    // One nobody passed on goes after its day.
-    sqlx::query("UPDATE webhook_posts SET received_at = received_at - 90000")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    assert_eq!(kept().await, 0);
-
-    // Who tries tokens is told to wait, and keeps nobody else on that
-    // network from posting.
-    let mut told = Vec::new();
-    for _ in 0..80 {
-        told.push(post(b"wrong").await);
-    }
-    assert_eq!((told[0], told[79]), (404, 429), "{told:?}");
-    assert_eq!(post(b"token").await, 204);
-}
-
-/// Where a community's log can't be read, its webhooks aren't said to be
-/// gone, on which some services delete them, and no post stays past its day.
-#[tokio::test]
-async fn a_community_that_cant_be_read_keeps_no_post_and_loses_no_webhook() {
-    let (server, owner, o) = founded_with(|c| c.bots = true).await;
-    let pool = server.pool.clone();
-    drop(o);
-    server.stop().await;
-    for sql in [
-        "INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0), (78, $1, 0)",
-        "INSERT INTO governance_log (space, sequence, hash, entry)
-         SELECT 77, 0, sha256($1), 'x'",
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at, space)
-         SELECT 1, 1, 'x', 1, s FROM unnest(ARRAY[0, 77, 78]) s WHERE $1::bytea IS NOT NULL",
-    ] {
-        let done = sqlx::query(sql).bind(owner.id().to_vec());
-        done.execute(&pool).await.unwrap();
-    }
-    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0);
-    let url = format!("http://{}/v1/hooks/1/dG9rZW4", server.addr);
-    let posted = reqwest::Client::new().post(url);
-    let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
-    assert_eq!(posted.status().as_u16(), 503);
 }
 
 /// A sealed file is nobody's, so beside the server's own community, where
@@ -8369,19 +8217,7 @@ async fn a_claim_is_forgotten_no_sooner_than_the_commit_that_names_it() {
     }
 }
 
-// -- Signed sending for a while ---------------------------------------------
-
-/// Has texts in `channel` go signed in until `until`, or no more with 0.
-async fn signed_until(client: &mut Client, owner: &Person, channel: u64, until: u64) {
-    let edit = pb::EditChannel {
-        channel,
-        signed_until: Some(until),
-        ..Default::default()
-    };
-    client
-        .submit_change(&owner.identity, Change::EditChannel(edit))
-        .await;
-}
+// -- Texts that go signed in ------------------------------------------------
 
 /// A text which `secret` takes back.
 fn tagged_text(channel: u64, epoch: u64, secret: u8) -> pb::SendMessage {
@@ -8395,175 +8231,104 @@ fn tagged_text(channel: u64, epoch: u64, secret: u8) -> pb::SendMessage {
     }
 }
 
-/// Sends `m` signed in: the id it is stored as.
-async fn signed_send(client: &mut Client, m: pb::SendMessage) -> u64 {
-    match client.request(Request::SendMessage(m)).await.unwrap() {
-        Reply::MessageAccepted(a) => a.id,
-        other => panic!("unexpected reply {other:?}"),
+/// A deletion of message `id`, which `secret` takes back.
+fn removal(channel: u64, epoch: u64, id: u64, secret: u8) -> pb::SendMessage {
+    pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![0; 100],
+        send_id: vec![secret + 100; 16],
+        deletes: vec![pb::Deletion {
+            id,
+            secret: vec![secret; 32],
+        }],
+        ..Default::default()
     }
 }
 
-/// The device message `id` says sent it, and until when.
-async fn sender_of(server: &TestServer, id: u64) -> (Vec<u8>, Option<i64>) {
-    sqlx::query_as("SELECT sender_device, sender_until FROM messages WHERE id = $1")
+/// The device message `id` says sent it.
+async fn sender_of(server: &TestServer, id: u64) -> Vec<u8> {
+    sqlx::query_scalar("SELECT sender_device FROM messages WHERE id = $1")
         .bind(id as i64)
         .fetch_one(&server.pool)
         .await
         .unwrap()
 }
 
-/// A sealed deletion of message `id`, which `secret` takes back.
-fn sealed_removal(
-    channel: u64,
-    epoch: u64,
-    id: u64,
-    secret: u8,
-    payment: pb::TokenPayment,
-) -> Request {
-    Request::SendMessage(pb::SendMessage {
-        channel,
-        epoch,
-        envelope: vec![0; 100],
-        deletes: vec![pb::Deletion {
-            id,
-            secret: vec![secret; 32],
-        }],
-        payment: Some(payment),
-        ..Default::default()
-    })
+/// In slow mode, and where an app sends one signed in for another reason, over
+/// its limit or for want of tokens.
+#[tokio::test]
+async fn a_text_sent_signed_in_is_stored_and_told_of_as_a_sealed_one_is() {
+    for slowmode_seconds in [0, 30] {
+        let (server, [(owner, mut o), (_, mut a)], channel, epoch) = two_readers().await;
+        let edit = pb::EditChannel {
+            channel,
+            slowmode_seconds: Some(slowmode_seconds),
+            ..Default::default()
+        };
+        o.submit_change(&owner.identity, Change::EditChannel(edit))
+            .await;
+        let blob = uploaded(&server, &mut a, channel, &File::of(b"a picture")).await;
+        let text = pb::SendMessage {
+            attachments: vec![blob.clone()],
+            ..tagged_text(channel, epoch, 7)
+        };
+        let id = accepted(&mut a, &text).await;
+        assert!(sender_of(&server, id).await.is_empty());
+        let told = o
+            .event_where(|e| match e {
+                pb::event::Event::Message(m) if m.id == id => Some(m),
+                _ => None,
+            })
+            .await;
+        assert!(told.sender_device.is_empty() && !told.control);
+        // Nor does its file say who sent it.
+        let uploader: Vec<u8> = sqlx::query_scalar("SELECT uploader FROM blobs WHERE id = $1")
+            .bind(&blob)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert!(uploader.is_empty());
+
+        // Sent again, its answer lost, it is the one stored.
+        assert_eq!(accepted(&mut a, &text).await, id);
+        // Only its sender has the secret that takes it back, sealed or not.
+        let other = o
+            .request(Request::SendMessage(removal(channel, epoch, id, 8)))
+            .await;
+        let other = other.map(|reply| match reply {
+            Reply::MessageAccepted(a) => a.deleted,
+            other => panic!("unexpected reply {other:?}"),
+        });
+        assert!(other.is_err() || other.is_ok_and(|deleted| deleted.is_empty()));
+        let gone = if slowmode_seconds == 0 {
+            let (answer, tokens) = fetch_tokens(&mut a, &[(Class::Control, channel, 1)]).await;
+            let removal = pb::SendMessage {
+                payment: Some(payment(&answer, &tokens[0])),
+                ..removal(channel, epoch, id, 7)
+            };
+            sealed(&server, Request::SendMessage(removal)).await
+        } else {
+            a.request(Request::SendMessage(removal(channel, epoch, id, 7)))
+                .await
+        };
+        let Ok(Reply::MessageAccepted(gone)) = gone else {
+            panic!("not accepted: {gone:?}");
+        };
+        assert_eq!(gone.deleted, [id]);
+        assert!(sender_of(&server, gone.id).await.is_empty());
+        // And once more, it is told of as deleted.
+        let again = a.request(Request::SendMessage(text)).await;
+        let Ok(Reply::MessageAccepted(again)) = again else {
+            panic!("not accepted: {again:?}");
+        };
+        assert_eq!(again.deleted, [id]);
+    }
 }
 
+/// Whoever moderates one asks its publisher.
 #[tokio::test]
-async fn tokens_from_before_dont_pay_while_it_is_on() {
-    let (server, owner, mut client) = founded().await;
-    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-    let epoch = group.epoch();
-    let wanted = [(Class::Send, channel, 2), (Class::Control, channel, 1)];
-    let (before, mut tokens) = fetch_tokens(&mut client, &wanted).await;
-    let (send, control) = (tokens.remove(0), tokens.remove(0));
-    signed_until(&mut client, &owner, channel, now() + 3600).await;
-
-    let text = |n: usize| {
-        let pay = payment(&before, &send[n..=n]);
-        sealed_text(channel, epoch, vec![1; 10], vec![1; 16], pay)
-    };
-    let err = sealed(&server, text(0)).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::SendSignedIn);
-    // A control message is no deletion of one's own either.
-    let keys = Request::SendMessage(pb::SendMessage {
-        channel,
-        epoch,
-        envelope: vec![1; 10],
-        control: true,
-        payment: Some(payment(&before, &control)),
-        ..Default::default()
-    });
-    let err = sealed(&server, keys).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::SendSignedIn);
-    let wanted = [
-        (Class::Send, channel, 1),
-        (Class::SendFiles, channel, 1),
-        (Class::MentionAll, channel, 1),
-        (Class::Control, channel, 1),
-    ];
-    let (_, tokens) = fetch_tokens(&mut client, &wanted).await;
-    let given: Vec<usize> = tokens.iter().map(Vec::len).collect();
-    assert_eq!(given, [0, 0, 0, 1]);
-
-    // Ended, what was given before it stays refused: the rights moved.
-    signed_until(&mut client, &owner, channel, 0).await;
-    let err = sealed(&server, text(1)).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::StaleToken);
-}
-
-#[tokio::test]
-async fn a_deletion_still_goes_sealed() {
-    let (server, owner, mut client) = founded().await;
-    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-    let epoch = group.epoch();
-    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
-    let text = Request::SendMessage(pb::SendMessage {
-        payment: Some(payment(&answer, &tokens[0])),
-        ..tagged_text(channel, epoch, 7)
-    });
-    let Reply::MessageAccepted(sent) = sealed(&server, text).await.unwrap() else {
-        panic!("not accepted");
-    };
-    let id = sent.id;
-    signed_until(&mut client, &owner, channel, now() + 3600).await;
-    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Control, channel, 1)]).await;
-    let removal = sealed_removal(channel, epoch, id, 7, payment(&answer, &tokens[0]));
-    let Reply::MessageAccepted(gone) = sealed(&server, removal).await.unwrap() else {
-        panic!("not accepted");
-    };
-    assert_eq!(gone.deleted, [id]);
-}
-
-#[tokio::test]
-async fn the_sender_is_forgotten_after_seven_days_and_can_still_delete() {
-    let (server, owner, mut client) = founded().await;
-    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-    let epoch = group.epoch();
-    signed_until(&mut client, &owner, channel, now() + 3600).await;
-    let sent_at = now();
-    let id = signed_send(&mut client, tagged_text(channel, epoch, 7)).await;
-    let (device, until) = sender_of(&server, id).await;
-    assert_eq!(device, owner.device.public().as_bytes());
-    let until = until.expect("kept for a while") as u64;
-    let week = 7 * 24 * 3600;
-    assert!((sent_at + week..=now() + week).contains(&until), "{until}");
-
-    let forget = moose_server::delivery::senders::forget_week_old;
-    forget(&server.pool, until - 1).await.unwrap();
-    assert!(!sender_of(&server, id).await.0.is_empty());
-    forget(&server.pool, until).await.unwrap();
-    assert_eq!(sender_of(&server, id).await, (vec![], None));
-
-    // Sent again, as where its answer was lost, it is still the one stored.
-    let again = signed_send(&mut client, tagged_text(channel, epoch, 7)).await;
-    assert_eq!(again, id);
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
-
-    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Control, channel, 1)]).await;
-    let removal = sealed_removal(channel, epoch, id, 7, payment(&answer, &tokens[0]));
-    let Reply::MessageAccepted(gone) = sealed(&server, removal).await.unwrap() else {
-        panic!("not accepted");
-    };
-    assert_eq!(gone.deleted, [id]);
-}
-
-/// With no signed sending on: a text an app sends signed in for another
-/// reason, over its limit or for want of tokens.
-#[tokio::test]
-async fn a_text_over_the_limit_keeps_its_sender_for_seven_days_and_no_copy_has_it() {
-    let (server, owner, mut client) = founded().await;
-    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-    let epoch = group.epoch();
-    let file = File::of(b"a picture");
-    let blob = uploaded(&server, &mut client, channel, &file).await;
-    let m = pb::SendMessage {
-        attachments: vec![blob.clone()],
-        ..tagged_text(channel, epoch, 7)
-    };
-    let id = signed_send(&mut client, m).await;
-    let (device, until) = sender_of(&server, id).await;
-    assert_eq!(device, owner.device.public().as_bytes());
-    assert!(until.is_some());
-    // Its file never says who sent it, here or in a copy.
-    let uploader: Vec<u8> = sqlx::query_scalar("SELECT uploader FROM blobs WHERE id = $1")
-        .bind(&blob)
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(uploader, Vec::<u8>::new());
-}
-
-#[tokio::test]
-async fn slow_mode_and_libraries_keep_theirs() {
+async fn a_library_keeps_who_published() {
     let (server, owner, mut client) = founded_per_channel().await;
     let library = pb::CreateChannel {
         name: "downloads".into(),
@@ -8571,22 +8336,9 @@ async fn slow_mode_and_libraries_keep_theirs() {
         ..Default::default()
     };
     let (library, _, group, _) = channel_made_with_group(&owner, &mut client, library).await;
-    let id = signed_send(&mut client, tagged_text(library, group.epoch(), 1)).await;
-    let (device, until) = sender_of(&server, id).await;
-    assert_eq!(device, owner.device.public().as_bytes());
-    assert_eq!(until, None);
-
-    let (channel, _, group, _) = channel_with_group(&owner, &mut client).await;
-    let edit = pb::EditChannel {
-        channel,
-        slowmode_seconds: Some(30),
-        ..Default::default()
-    };
-    client
-        .submit_change(&owner.identity, Change::EditChannel(edit))
-        .await;
-    let id = signed_send(&mut client, tagged_text(channel, group.epoch(), 2)).await;
-    let (device, until) = sender_of(&server, id).await;
-    assert_eq!(device, owner.device.public().as_bytes());
-    assert_eq!(until, None);
+    let id = accepted(&mut client, &tagged_text(library, group.epoch(), 1)).await;
+    assert_eq!(
+        sender_of(&server, id).await,
+        owner.device.public().as_bytes()
+    );
 }

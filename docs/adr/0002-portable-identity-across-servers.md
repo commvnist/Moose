@@ -6,6 +6,8 @@ decision-makers: Nick (project owner; chose this option on 2026-12-09; record te
 
 # Portable user identity across independent self-hosted servers
 
+> **Passkeys removed since 0.19.0.** No passkey signs in or opens the vault any more: the password with the account code does, or the recovery key. What follows on passkeys is how it was.
+
 ## Context and Problem Statement
 
 Moose servers are self-hosted by different people, and the owner wants users to "join self hosted servers, and save their lists of servers", and to be "p2p friends and call/text with e2e encryption" (request, 2026-12-09). A user therefore needs one identity that works on many servers no one coordinates, friends who live on other servers, and direct messages and calls between them.

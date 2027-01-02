@@ -19,7 +19,7 @@ const screen = {
   },
 } as unknown as Screen;
 
-const lock: LockState = { pin: true, digits: true, passkey: null, asks: true, account: false, idle: 60, remote: false, remoteOffered: false };
+const lock: LockState = { pin: true, digits: true, asks: true, account: false, idle: 60, remote: false, remoteOffered: false };
 
 interface Phone {
   state: string;

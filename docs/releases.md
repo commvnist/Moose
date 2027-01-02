@@ -21,6 +21,7 @@ release of that tag and made by `scripts/release.sh`:
 | `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
 | `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
+| `moose-bot-linux-amd64` | the program that runs a [bot](bots.md), for Linux on x86-64 |
 | `moose-web.tar.gz` | the web app alone, as it is in the image |
 | `moose-web.files`, `moose-web.headers` | what a server of this release sends of the web app ([below](#what-a-server-sends-of-the-web-app)) |
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
@@ -130,7 +131,7 @@ release that changes the key is signed by the new key.
 
 The desktop installers carry no signature of their own, so Windows warns that
 their maker is unknown. `SHA256SUMS`, which the release key signs, vouches for
-them and for the Android app. With the app's file, `SHA256SUMS`,
+them, for the Android app and for the bot program. With the file, `SHA256SUMS`,
 `SHA256SUMS.sig` and `deploy/release-signers` (from a copy you trust, as above)
 in one folder, on Linux:
 

@@ -220,7 +220,7 @@ async fn owns_a_community(pool: &PgPool, domain: &Host, name: &str) -> Result<bo
             .fetch_all(pool)
             .await?;
     for space in std::iter::once(0).chain(hosted) {
-        let (events, here) = (crate::bus::Events::local(1), Some(domain.clone()));
+        let (events, here) = (crate::events::Events::new(1), Some(domain.clone()));
         let community =
             CommunityService::load_space(pool.clone(), events, space as u64, None, here, None)
                 .await?;

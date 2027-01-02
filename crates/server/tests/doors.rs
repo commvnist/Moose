@@ -38,7 +38,7 @@ struct Gate {
 }
 
 impl Front {
-    async fn start(&self) -> webauthn_rs::prelude::Url {
+    async fn start(&self) -> url::Url {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let front = self.clone();
@@ -462,24 +462,8 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     assert_eq!(ready.door, "", "a stranger was given the door");
     let entry = joining.entry(&guest.identity, join(&guest, b"open")).await;
     joining.submit(entry).await.unwrap();
-    // And a webhook.
-    let text = Change::CreateChannel(pb::CreateChannel {
-        kind: pb::ChannelKind::Text.into(),
-        name: "chat".into(),
-        ..Default::default()
-    });
-    let entry = client.entry(&owner.identity, text).await;
-    let channel = client.submit(entry).await.unwrap().sequence;
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: Sha256::digest(b"token").to_vec(),
-        relay_bot: vec![],
-    });
-    let entry = client.entry(&owner.identity, hook).await;
-    let hook = client.submit(entry).await.unwrap().sequence;
-    let counts = async |server: &TestServer| checked(server).await[..4].join(", ");
-    let outside = "devices: 2, elsewhere: 1, webhooks: 1, invites: 1";
+    let counts = async |server: &TestServer| checked(server).await[..3].join(", ");
+    let outside = "devices: 2, elsewhere: 1, invites: 1";
     assert_eq!(counts(&server).await, outside);
 
     // The app's word counts for this device alone, and for this door.
@@ -496,28 +480,10 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
         .unwrap();
     assert_eq!(refused.status().as_u16(), 401);
 
-    // A member's app that connects, and a post that comes, through it.
-    let front = Front::default();
-    let through = front.start().await;
-    front.set(|gate| {
-        gate.behind = Some(server.addr);
-        gate.doors = vec![FIRST];
-    });
-    let token = B64.encode(b"token");
-    let posted = async |at: String| {
-        let answer = reqwest::Client::new()
-            .post(format!("{at}/v1/hooks/{hook}/{token}"))
-            .body(r#"{"content":"built"}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(answer.status().as_u16(), 204);
-    };
-    posted(format!("http://{}", server.addr)).await;
+    // A member's app that connects, and then through the door.
     Client::login(&server, &guest).await;
-    let one = "devices: 1, elsewhere: 1, webhooks: 1, invites: 1";
+    let one = "devices: 1, elsewhere: 1, invites: 1";
     assert_eq!(counts(&server).await, one);
-    posted(format!("{through}{FIRST}")).await;
     let (mut came, challenge) = Client::open_through(&server, FIRST).await;
     let ready = came
         .sign_in(&guest, guest.document(1, vec![]), challenge)
@@ -525,7 +491,7 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
         .unwrap();
     assert_eq!(ready.door, FIRST);
     until("the member's app is counted in", async || {
-        counts(&server).await == "devices: 1, elsewhere: 0, webhooks: 0, invites: 1"
+        counts(&server).await == "devices: 1, elsewhere: 0, invites: 1"
     })
     .await;
 
@@ -539,10 +505,10 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
         .entry(&owner.identity, invite(b"with the door"))
         .await;
     client.submit(entry).await.unwrap();
-    let one = "devices: 1, elsewhere: 0, webhooks: 0, invites: 1";
+    let one = "devices: 1, elsewhere: 0, invites: 1";
     assert_eq!(counts(&server).await, one);
     let server = server.restart_with(private(SECOND)).await;
-    let all = "devices: 2, elsewhere: 1, webhooks: 1, invites: 2";
+    let all = "devices: 2, elsewhere: 1, invites: 2";
     assert_eq!(counts(&server).await, all);
 }
 
@@ -569,7 +535,7 @@ type Asked = (String, Option<String>);
 #[derive(Clone)]
 struct Other {
     asked: Arc<Mutex<Vec<Asked>>>,
-    origin: webauthn_rs::prelude::Url,
+    origin: url::Url,
 }
 
 impl Other {

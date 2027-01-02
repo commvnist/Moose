@@ -515,8 +515,8 @@ function cyclePath(component) {
 // or a pinned entry that is gone, passes.
 const PINS = {
   "worker": {
-    "lines": 17214,
-    "let": 102,
+    "lines": 16712,
+    "let": 97,
     "var": 0,
     "Map": 26,
     "Set": 23,
@@ -549,7 +549,6 @@ const PINS = {
     "log/Viewer.tsx -> log/opened.ts": 1,
     "main.tsx -> offline.ts": 1,
     "notify.tsx -> phonePush.ts": 1,
-    "passkey.ts -> phonePasskey.ts": 1,
     "phonePush.ts -> shared/disk.ts": 1,
     "shared/moveTries.ts -> shared/disk.ts": 1,
     "shared/store/connection.ts -> shared/disk.ts": 1,
@@ -576,21 +575,17 @@ const PINS = {
   "platformReads": {
     "App.tsx": 12,
     "HomeScreen.tsx": 1,
-    "Passkeys.tsx": 1,
     "PlaceMenu.tsx": 1,
     "Privacy.tsx": 2,
     "Settings.tsx": 2,
     "Setup.tsx": 1,
-    "WayIn.tsx": 1,
     "client.ts": 4,
     "deviceLock.tsx": 2,
     "devices.tsx": 2,
     "entry/Damaged.tsx": 2,
     "entry/Onboarding.tsx": 3,
     "keep.ts": 2,
-    "noPasskeys.ts": 1,
     "notify.tsx": 1,
-    "passkey.ts": 1,
     "system.ts": 2,
     "typedName.ts": 3,
     "ui/Scanner.tsx": 3
@@ -603,8 +598,6 @@ const PINS = {
     "ui/Scanner.tsx -> wasm": 1,
     "ui/listsHere.ts -> shared/protocol.ts": 1,
     "ui/listsHere.ts -> session.ts": 1,
-    "ui/webhookLinks.ts -> client.ts": 1,
-    "ui/webhookLinks.ts -> shared/protocol.ts": 1
   }
 };
 
@@ -615,7 +608,7 @@ const WORKER_BASE = new Set(["worker/state.ts", "worker/conn.ts", "worker/hub.ts
 const PLATFORM_READ_FIELDS = new Set(["name", "inApp", "inPhoneApp", "packaged"]);
 const BRIDGE_MODULES = new Set([
   "appServers.ts", "desktop.ts", "finger.ts", "phoneCall.ts", "phoneMove.ts",
-  "phonePasskey.ts", "phonePush.ts", "system.ts", "log/opened.ts", "offline.ts",
+  "phonePush.ts", "system.ts", "log/opened.ts", "offline.ts",
   "shared/disk.ts", "shared/ways.ts",
 ]);
 

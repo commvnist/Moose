@@ -487,8 +487,6 @@ test("a friend whose checked keys changed hears the link again only once that is
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
   open = new Site("open.localhost", "127.0.0.2", PORT + 21);
   const [adas, eves] = [await browserOf(browser), await browserOf(browser)];
-  // Keys are changed with a password alone, as where there are no passkeys.
-  for (const each of [adas, eves]) await each.addInitScript(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
   const [ada, eve] = [await adas.newPage(), await eves.newPage()];
   // What Ada's app sent to Eve's inbox, and what came of it. She writes
   // nothing meanwhile, so it is the link alone.
@@ -746,27 +744,6 @@ test("an account moves its home from a private server to another one, signs in a
   // The page at the home in between goes on in both.
   await writes(away, "from the home in between");
   expect(told).toEqual([]);
-});
-
-test("a webhook at a private server has the door in its address, and gets nowhere without it", async ({ browser }) => {
-  test.setTimeout(180_000);
-  hidden = await anew(hidden);
-  const ada = await (await browserOf(browser)).newPage();
-  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
-  await ada.getByRole("button", { name: "Community settings" }).click();
-  await ada.getByRole("button", { name: "Webhooks", exact: true }).click();
-  await ada.getByRole("button", { name: "New webhook…" }).click();
-  await ada.getByLabel("Webhook name").fill("Deploys");
-  await ada.getByRole("button", { name: "Create webhook" }).click();
-  const url = await ada.getByLabel("URL of Deploys").inputValue({ timeout: 30_000 });
-  expect(url).toMatch(new RegExp(`^${hidden.origin}/${FIRST}/v1/hooks/`));
-  await ada.getByRole("button", { name: "Close" }).click();
-  const post = (to: string, content: string) =>
-    execFileSync("curl", ["-sk", "-o", "/dev/null", "-w", "%{http_code}", "--resolve", "hidden.localhost:443:127.0.0.1", "-H", "content-type: application/json", "-d", JSON.stringify({ content }), to]).toString();
-  expect(post(url.replace(`/${FIRST}`, ""), "no door")).toBe("404");
-  expect(post(url, "Deploy finished")).toBe("204");
-  await expect(log(ada).locator(".message", { hasText: "Deploy finished" })).toContainText("Deploys", { timeout: 60_000 });
-  await expect(log(ada).getByText("no door")).toHaveCount(0);
 });
 
 test("a file chosen while the server is away waits in the message, and goes with it once the server is back", async ({ browser }) => {

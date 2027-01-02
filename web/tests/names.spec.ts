@@ -32,7 +32,7 @@ const community = (changed: Partial<Community>): Community => ({
   ...{ name: "Book club", root: "", namesKey: null, channels: [channel(1, CLOSED), channel(2, CLOSED), channel(3, CLOSED, "voice")], categories: [] },
   ...{ members: [member(me, "Ada"), member(sam, "Sam")], roles: [role(5, CLOSED), role(0, "everyone")], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
   ...{ verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
-  ...{ permissions: permissionsOf("manageServer", "manageChannels", "manageRoles"), webhooks: [] },
+  ...{ permissions: permissionsOf("manageServer", "manageChannels", "manageRoles") },
   ...changed,
 });
 
@@ -45,7 +45,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
     ready: [1, 2],
     ...more,
   };
-  const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
+  const lock = { pin: null, idle: 0, remote: false } as unknown as LockState;
   await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({

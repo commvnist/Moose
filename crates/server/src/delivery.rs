@@ -12,11 +12,9 @@
 //! and send their event under it, so every device connected to one process
 //! receives a space's commits and messages in the order they were stored,
 //! and a space's message ids are stored in order, which the copies that
-//! read them by id go by. Spaces don't wait for each other. Across
-//! processes the group's row lock keeps them stored in order, while their
-//! events may arrive out of it: a device waits for a commit before opening
-//! a message sealed past its epoch, and opens one sealed before a commit
-//! it has already taken in.
+//! read them by id go by. Spaces don't wait for each other. A device waits
+//! for a commit before opening a message sealed past its epoch, and opens
+//! one sealed before a commit it has already taken in.
 
 pub(crate) mod ended;
 #[doc(hidden)]
@@ -25,10 +23,8 @@ pub mod expiry;
 pub mod fair_use;
 pub mod sealed;
 pub mod senders;
-pub mod webhooks;
+pub mod slow;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use moose_crypto::keys::PublicKey;
 use moose_log::permissions::Permissions;
 use moose_log::wait;
@@ -42,9 +38,9 @@ use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
 use crate::allowances::{Allowance, Wait, What};
-use crate::bus::Events;
 use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
+use crate::events::Events;
 use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
 use crate::told::{self, Stamp};
@@ -329,13 +325,6 @@ impl After {
         let Some(community) = self.community else {
             return;
         };
-        // A removal stored through another process meanwhile leaves the
-        // removed device out of the audience. The message is stored, so a
-        // failure here is logged rather than refused, which would make the
-        // client send it again.
-        if let Err(e) = community.catch_up().await {
-            tracing::warn!(error = %e, "catching up before announcing a message failed");
-        }
         if let Some(readers) = community.readers(self.message.channel) {
             let event = pb::event::Event::Message(self.message);
             self.events
@@ -411,7 +400,7 @@ pub struct Delivery {
     add_anew_asks_by_member: Limiter<(u64, u64, PublicKey)>,
     /// Key packages claimed many at once.
     claims_of_many: Limiter<PublicKey>,
-    /// Messages each bot may still send.
+    /// Messages each bot may still send: 1 a second, 10 at once.
     bot_sends: Limiter<PublicKey>,
     /// Members told of in the log for storing too much while timed out.
     timed_out_refused: Episodes<PublicKey>,
@@ -421,8 +410,6 @@ pub struct Delivery {
     /// Told when a device claimed a keyring request ([`forget_claims`]).
     claimed: tokio::sync::Notify,
     pub clock: crate::expiry::Clock,
-    /// Webhook posts some devices may not relay for a while.
-    pub(crate) posts_kept_back: crate::webhooks::KeptBack,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -915,12 +902,11 @@ pub(crate) fn control_send_id(send_id: &[u8], device: &[u8]) -> Vec<u8> {
 
 /// Whether a message of a conversation keeps its sending device where it is
 /// stored. The sender is judged and charged by it as the message arrives;
-/// after that only slow mode (`slow`: on in its channel) still asks who
-/// sent it, and a deletion of a text with no `delete_tag`, which nothing
-/// else shows to be its sender's. `showing`: a text, not a control message,
-/// a pin list or a deletion, which nobody deletes by a tag.
-pub(crate) fn keeps_sender(slow: bool, showing: bool, delete_tag: &[u8]) -> bool {
-    slow || (showing && delete_tag.len() != 32)
+/// after that only a deletion of a text with no `delete_tag` still asks who
+/// sent it, which nothing else shows. `showing`: a text, not a control
+/// message, a pin list or a deletion, which nobody deletes by a tag.
+pub(crate) fn keeps_sender(showing: bool, delete_tag: &[u8]) -> bool {
+    showing && delete_tag.len() != 32
 }
 
 /// The acceptance of a message stored with `m`'s send id and deletion tag in
@@ -1317,12 +1303,11 @@ impl Delivery {
                 ADD_ANEW_ASKS_PER_MEMBER / 3600.0,
                 ADD_ANEW_ASKS_PER_MEMBER,
             ),
-            bot_sends: crate::webhooks::bot_send_limits(),
+            bot_sends: Limiter::new(1.0, 10.0),
             timed_out_refused: Episodes::default(),
             deleted: Arc::default(),
             claimed: tokio::sync::Notify::new(),
             clock,
-            posts_kept_back: Default::default(),
         }
     }
 
@@ -2087,7 +2072,7 @@ impl Delivery {
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         // It names the group, which must hold the channel its sender sends in now.
         let Some(group) = named_group(community, c.channel, c.group) else {
             return Err(wrong_frame());
@@ -2354,7 +2339,7 @@ impl Delivery {
         session: &Session,
         a: &pb::AddAnew,
     ) -> Result<(), Failure> {
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         let Some(view) = community.group(a.group) else {
             return Err(not_found("group").into());
         };
@@ -2402,8 +2387,7 @@ impl Delivery {
         c: &pb::ClaimCommit,
         now: u64,
     ) -> Result<pb::CommitLease, Failure> {
-        // A head another process stored is known here before it is judged.
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         let Some(view) = community.group(c.group) else {
             return Err(not_found("group").into());
         };
@@ -2633,15 +2617,8 @@ impl Delivery {
         // ordered in between would else be missing from a page that names the
         // step behind it, as if the group had been given up.
         let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-        let mut state = group_state(community, &mut conn, group, "").await?;
+        let state = group_state(community, &mut conn, group, "").await?;
         drop(conn);
-        // Left behind, unless another process stored the entry that moved a
-        // channel on and this one hasn't heard yet.
-        if matches!(state, Some((_, 0, _))) && community.shares_groups() {
-            community.hear_others().await?;
-            let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-            state = group_state(community, &mut conn, group, "").await?;
-        }
         // The page is chosen by size before any commit is read, so a reply
         // never holds more than its 4 MiB (or its one commit) in memory.
         let sizes: Vec<(i64, i32)> = sqlx::query_as(
@@ -3000,7 +2977,7 @@ impl Delivery {
             // Only a person's text or edit changes what a list shows: as
             // anything else a headline would cost nothing.
             || (m.headline
-                && (m.thread == 0 || m.control || !m.deletes.is_empty() || m.webhook_post != 0))
+                && (m.thread == 0 || m.control || !m.deletes.is_empty()))
             // A release set is published by an ordinary message of a thread.
             || (!m.set.is_empty()
                 && (m.set.len() != 16
@@ -3008,13 +2985,12 @@ impl Delivery {
                     || m.control
                     || m.pins
                     || !m.deletes.is_empty()
-                    || m.webhook_post != 0
                     || !files.is_empty()))
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
             || (!m.deletes.is_empty()
-                && (m.control || m.pins || m.webhook_post != 0 || !files.is_empty()))
+                && (m.control || m.pins || !files.is_empty()))
         {
             return Err(ApiError::malformed().into());
         }
@@ -3023,7 +2999,7 @@ impl Delivery {
             return Err(ApiError::malformed().into());
         }
         let _gate = community.write_gate().await?;
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         // A retry of a message stored before is answered before its tokens
         // and its sender's rights are looked at, which may have changed
         // since: it is stored once, and not called refused. Not a sealed one
@@ -3050,13 +3026,10 @@ impl Delivery {
                 Some(self.paid_deletion(tokens, community, m, now).await?)
             }
             Sender::Sealed(tokens) => {
-                // Signed sending takes sealed only deletions of one's own.
                 if m.pins
-                    || m.webhook_post != 0
                     || (!m.control
                         && (community.slowmode_on(m.channel).await
                             || community.is_library(m.channel).await))
-                    || community.signed_on(m.channel, now).await
                 {
                     return Err(crate::sealed::signed_in_only().into());
                 }
@@ -3086,7 +3059,6 @@ impl Delivery {
             if !self
                 .may_send_signed(community, session, m, files, now)
                 .await
-                || (m.webhook_post != 0 && m.control)
             {
                 return Err(ApiError::not_permitted().into());
             }
@@ -3136,43 +3108,13 @@ impl Delivery {
         };
         match check(Class::Control).await {
             Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {
-                if community.signed_only(m.channel, now).await
-                    || community.is_library(m.channel).await
-                {
+                if community.slowmode_on(m.channel).await || community.is_library(m.channel).await {
                     return Err(e.into());
                 }
                 check(Class::Send).await
             }
             paid => paid,
         }
-    }
-
-    /// Lets another relay webhook post `id`, which `device` holds and can't
-    /// post: it isn't given it again for a while, and the others are told.
-    async fn give_up_post(
-        &self,
-        community: &CommunityService,
-        device: &PublicKey,
-        id: u64,
-        now: u64,
-    ) -> Result<(), ServerError> {
-        let mut tx = self.pool.begin().await?;
-        let Some(webhook) =
-            crate::webhooks::give_up(&mut tx, community.space(), device, id).await?
-        else {
-            return Ok(());
-        };
-        self.posts_kept_back.add(id, device, now);
-        let relayers = community
-            .inspect(|c| c.relayers(webhook, now))
-            .await
-            .unwrap_or_default();
-        let (events, space) = (self.events.clone(), community.space());
-        told::commit_and_tell(&self.pool, tx, async move {
-            events.send(crate::webhooks::waiting(space, relayers));
-        })
-        .await?;
-        Ok(())
     }
 
     /// Whether `session` may send `m`, with `files`, in its channel now.
@@ -3226,7 +3168,7 @@ impl Delivery {
         let files = &m.attachments;
         let marks = match sender {
             Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
-                Some(self.shares.uploaders.marks(&session.identity).await)
+                Some(self.shares.uploaders.marks(&session.identity))
             }
             _ => None,
         };
@@ -3279,14 +3221,19 @@ impl Delivery {
         {
             return Ok((accepted, MayMention::NoOne));
         }
-        // A relayed webhook post isn't the relaying member's own words.
         if let Sender::Signed(session) = sender
             && !m.control
             && !m.pins
-            && m.webhook_post == 0
             && m.deletes.is_empty()
         {
-            slow_mode(&mut tx, community, session, m.channel, now).await?;
+            let turn = slow_mode(&mut tx, community, session, m.channel, now).await;
+            if let Err(refused) = turn {
+                // Another try of the same text may have taken the turn.
+                return match self.sent_before(community, sender_device, m).await? {
+                    Some(accepted) => Ok((accepted, MayMention::NoOne)),
+                    None => Err(refused),
+                };
+            }
         }
         if m.thread != 0 {
             // A root: a top-level text of this channel, held while this
@@ -3306,32 +3253,6 @@ impl Delivery {
             .map_err(ServerError::from)?;
             if root.is_none() {
                 return Err(ApiError::new(ErrorCode::NotFound, "That thread is gone.").into());
-            }
-        }
-        if m.webhook_post != 0 {
-            use crate::webhooks::Relay;
-            let Sender::Signed(session) = sender else {
-                return Err(crate::sealed::signed_in_only().into());
-            };
-            match crate::webhooks::check(
-                &mut tx,
-                community,
-                &session.identity,
-                m.webhook_post,
-                m.channel,
-                now,
-            )
-            .await?
-            {
-                Relay::Ok => crate::webhooks::take(&mut tx, m.webhook_post).await?,
-                Relay::Gone => {
-                    return Err(ApiError::new(
-                        ErrorCode::AlreadyDone,
-                        "That webhook post was already posted, or it expired.",
-                    )
-                    .into());
-                }
-                Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
         let (mut freed, mut lost, mut takes_back) = (Vec::new(), false, false);
@@ -3392,59 +3313,42 @@ impl Delivery {
             && disappear_here(&mut tx, community, now).await?
         {
             drop(tx);
-            if m.webhook_post != 0
-                && let Sender::Signed(session) = sender
-            {
-                self.give_up_post(community, &session.device, m.webhook_post, now)
-                    .await?;
-            }
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "Messages here disappear. Update Moose to write here.",
             )
             .into());
         }
-        let slow = community.slowmode_on(m.channel).await;
-        // Slow mode goes by the last text's row, which stays as long as it
-        // can count.
-        let least = if slow {
-            moose_log::community::MAX_SLOWMODE_SECONDS
-        } else {
-            0
-        };
         let expires_at = m
             .disappears_after
             .filter(|after| ordinary && !library && *after > 0)
-            .and_then(|after| crate::expiry::expires_at(now, after.max(least)));
-        // From here on a conversation's message, and a community's control
-        // message, is stored and passed on without its sender.
+            .and_then(|after| crate::expiry::expires_at(now, after));
+        // A community's text or deletion that came signed in is stored as a
+        // sealed one is. Of a bot, in a library, or with no tag to delete it
+        // by, somebody still has to be asked whose it is.
+        let as_sealed = match sender {
+            Sender::Signed(session) => {
+                !community.is_conversation()
+                    && !(m.control || m.pins || library)
+                    && !keeps_sender(ordinary, &m.delete_tag)
+                    && !community.is_bot(&session.identity).await
+            }
+            Sender::Sealed(_) => false,
+        };
+        // From here on such a one, most of a conversation's messages, and a
+        // community's control message are stored and passed on without their
+        // sender.
         let nameless = if community.is_conversation() {
-            !keeps_sender(slow, ordinary, &m.delete_tag)
+            !keeps_sender(ordinary, &m.delete_tag)
         } else {
-            m.control
+            m.control || as_sealed
         };
         let stored_device = if nameless { &[] } else { sender_device };
-        // A community's text sent signed in, where nothing asks to see who
-        // sent it for longer, keeps its sender for a week. A deletion is
-        // stored as a text is. One with no tag keeps it: nothing else would
-        // show whose it is.
-        let sender_until = match sender {
-            Sender::Signed(session)
-                if !community.is_conversation()
-                    && !(m.control || m.pins || m.webhook_post != 0)
-                    && (m.delete_tag.len() == 32 || !m.deletes.is_empty())
-                    && !community.is_bot(&session.identity).await
-                    && !community.keeps_senders(m.channel).await =>
-            {
-                Some(i(now + senders::SENDER_SECONDS))
-            }
-            _ => None,
-        };
         let send_id =
             control_id(community, sender_device, m).or_else(|| stored_send_id(stored_device, m));
         let row: Option<(i64, String)> = sqlx::query_as(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at, headline, sender_until)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13, $14, $15)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at, headline)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id, pg_current_xact_id()::text",
         )
@@ -3462,7 +3366,6 @@ impl Delivery {
         .bind(stored_deletes(&m.deletes))
         .bind(expires_at)
         .bind(m.headline)
-        .bind(sender_until)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -3490,7 +3393,7 @@ impl Delivery {
                 id,
                 now,
                 marks.as_ref(),
-                sender_until.is_some(),
+                as_sealed,
             )
             .await?;
             if let Sender::Signed(session) = sender
@@ -3523,7 +3426,7 @@ impl Delivery {
                         .await?;
                 }
                 // A deletion that takes nothing back is stored as a text is.
-                let counted = !(m.control || m.pins || takes_back || m.webhook_post != 0)
+                let counted = !(m.control || m.pins || takes_back)
                     && !community.is_conversation()
                     && !community.is_bot(&session.identity).await;
                 self.charge_text(&mut tx, community, session, m, counted, now)
@@ -3627,8 +3530,8 @@ impl Delivery {
 
     /// The acceptance of the message already stored here with `m`'s send id
     /// by this device (empty where `m` is sealed) or with no sender, if any:
-    /// a message sent sealed, its answer lost, may come again signed, and a
-    /// conversation's is stored without its sender ([`keeps_sender`]).
+    /// a message sent sealed, its answer lost, may come again signed, and one
+    /// that came signed in is mostly stored without its sender.
     /// A sealed one is by the same sender, which the deletion tag shows
     /// ([`stored_send_id`]), or was stored before there were tags: an app
     /// updated between two tries sends the second with one. One a 0.6 app
@@ -3946,10 +3849,10 @@ impl Delivery {
         }
         // A claim stands for 5 minutes, so a device that goes away after
         // claiming doesn't leave the request unanswered. It holds a mark made
-        // with a key in Valkey's memory alone, so that no copy of the
+        // with a key in the server's memory alone, so that no copy of the
         // database says who answers; once that key is gone, a claim is
         // nobody's until it ends.
-        let device = self.shares.uploaders.marks(&session.device).await;
+        let device = self.shares.uploaders.marks(&session.device);
         let claimed: Option<Vec<u8>> = sqlx::query_scalar(
             "INSERT INTO keyring_answers (space, message_id, device_key) VALUES ($4, $1, $2)
              ON CONFLICT (space, message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
@@ -4209,11 +4112,8 @@ pub(crate) fn stored_deletes(deletes: &[pb::Deletion]) -> Option<Vec<u8>> {
     })
 }
 
-/// Refuses a text message while the channel's slow mode holds its member
-/// back: until the channel's interval has passed since the last text, or
-/// deletion of one, any of their devices stored there (a text deleted is no
-/// longer there to count, so its deletion does). Serialised per member and channel until
-/// `tx` ends, so two sends at once can't both pass.
+/// Takes the sender's turn in a channel with slow mode, or refuses what they
+/// wrote while it holds them back.
 async fn slow_mode(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     community: &CommunityService,
@@ -4221,66 +4121,25 @@ async fn slow_mode(
     channel: u64,
     now: u64,
 ) -> Result<(), Failure> {
-    let member = &session.identity;
-    // Asked as if they had just sent: the channel's whole interval, or zero
-    // where slow mode is off for them, which spares the query.
-    let interval = community.slowmode_wait(member, channel, now, now).await;
-    if interval == 0 {
-        return Ok(());
-    }
-    let key = format!(
-        "slowmode {} {channel} {}",
-        community.space(),
-        URL_SAFE_NO_PAD.encode(member.as_bytes())
-    );
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(key)
-        .execute(&mut **tx)
+    let turn = slow::take(tx, community, &session.identity, channel, now)
         .await
         .map_err(ServerError::from)?;
-    let devices: Vec<Vec<u8>> = community
-        .member_devices(member)
-        .await
-        .iter()
-        .map(|d| d.as_bytes().to_vec())
-        .collect();
-    let last: Option<i64> = sqlx::query_scalar(
-        // A text older than the interval holds nobody back. Without that
-        // bound, PostgreSQL may read every message of the channel to find
-        // the last text of a member who wrote long ago or never. One stored
-        // later than now, before a clock was set back, would hide a later one.
-        "SELECT max(server_time) FROM messages
-         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3)
-           AND NOT control AND NOT pins AND server_time > $4 AND server_time <= $5",
-    )
-    .bind(sp(community))
-    .bind(i(channel))
-    .bind(&devices)
-    .bind(i(now.saturating_sub(interval)))
-    .bind(i(now))
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(ServerError::from)?;
-    let Some(last) = last else {
+    let Err(wait) = turn else {
         return Ok(());
     };
-    let wait = community.slowmode_wait(member, channel, u(last), now).await;
-    if wait > 0 {
-        let mut refused = ApiError::new(
-            ErrorCode::RateLimited,
-            format!(
-                "Slow mode is on here. You can send again {}.",
-                wait::after(wait)
-            ),
-        );
-        refused.slow_mode_seconds = u32::try_from(wait).unwrap_or(u32::MAX);
-        return Err(refused.into());
-    }
-    Ok(())
+    let mut refused = ApiError::new(
+        ErrorCode::RateLimited,
+        format!(
+            "Slow mode is on here. You can send again {}.",
+            wait::after(wait)
+        ),
+    );
+    refused.slow_mode_seconds = u32::try_from(wait).unwrap_or(u32::MAX);
+    Err(refused.into())
 }
 
 /// Devices the sweep has connect again before it pauses: below the returns
-/// a connection may fall behind on (`REVOKED_QUEUE` in bus.rs).
+/// a connection may fall behind on (`REVOKED_QUEUE` in events.rs).
 const SWEPT_AT_ONCE: usize = 100;
 
 /// Deletes what delivery stored for `space`, in the caller's transaction.
@@ -4293,6 +4152,7 @@ pub(crate) async fn purge_space(
         "DELETE FROM file_sets WHERE space = $1",
         "DELETE FROM messages WHERE space = $1",
         "DELETE FROM deleted_sends WHERE space = $1",
+        "DELETE FROM slow_turns WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",
         "DELETE FROM group_segments WHERE space = $1",
         "DELETE FROM commit_leases WHERE space = $1",

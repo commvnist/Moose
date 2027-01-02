@@ -237,15 +237,13 @@ const PINNED = {
     [13, "singular uint32 disappears_after"],
     [14, "singular uint64 target_time"],
     [15, "repeated bytes attach_secrets"],
-    [40, "singular uint64 webhook"],
-    [41, "singular uint64 webhook_post"],
     [60, "repeated QueuedDeletion deletes"],
     [61, "singular uint32 signing"],
     [62, "singular Edit edit"],
     [63, "singular uint64 edited_in"],
     [64, "singular uint64 tried_at"],
     [65, "singular bytes set"],
-    [66, "singular bool saw_signed"],
+    [66, "singular bool agreed_signed"],
   ],
   "SavedGroup": [
     [1, "singular uint64 name"],
@@ -652,7 +650,6 @@ const PINNED_IMPORTED = {
     [10, "singular string title"],
     [11, "singular uint64 thread"],
     [12, "singular bytes thread_hash"],
-    [40, "singular WebhookMark webhook"],
     [41, "singular Command command"],
     [110, "singular CallNote call"],
     [111, "singular uint64 first_sent_at"],
@@ -671,7 +668,6 @@ const PINNED_IMPORTED = {
   ],
   "Unban": [[1, "singular bytes member"]],
   "UpdateIdentity": [[1, "singular Signed document"]],
-  "WebhookMark": [[1, "singular uint64 webhook"]],
 };
 
 /// Enum values of the enums those imported message fields reach.

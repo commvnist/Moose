@@ -850,8 +850,7 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
 /// challenge, and `token` the account's name as it is written. `move`: the
-/// account may move to the server `subject`, a host. `add-passkey` and
-/// `remove-passkey`: of the credential id `subject`. `account`: the vault
+/// account may move to the server `subject`, a host. `account`: the vault
 /// keeps `subject` as the key's word on whose it is. All else but the order,
 /// the key and the host is unpadded base64url.
 #[wasm_bindgen]
@@ -878,8 +877,6 @@ pub fn recovery_order(
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
         "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
-        "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
-        "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
@@ -891,8 +888,7 @@ pub fn recovery_order(
 /// The order `order` signed by the device of `device_seed` for its account's
 /// home at `host`, in answer to that one's `challenge`
 /// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
-/// `link`, the credential id for `add-passkey` and `remove-passkey`, the
-/// OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
+/// `link`, the OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
 /// else empty. All but the order and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn device_order(
@@ -922,8 +918,6 @@ pub fn device_order(
             upload: &subject,
             wrapped: &wrapped,
         },
-        "add-passkey" => DeviceOrder::AddPasskey(&subject),
-        "remove-passkey" => DeviceOrder::RemovePasskey(&subject),
         _ => return Err(JsError::new("no such order")),
     };
     Ok(b64(&order.sign(&device, &host, &challenge)))
@@ -1275,36 +1269,6 @@ pub fn vault_key() -> String {
     b64(VaultKey::generate().as_bytes())
 }
 
-/// The vault key wrapped under a passkey's PRF output.
-#[wasm_bindgen]
-pub fn wrap_for_passkey(
-    vault_key: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::from_bytes(key32(vault_key)?);
-    Ok(b64(&key.wrap_for_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-    )))
-}
-
-/// The vault key from its passkey wrap; fails for another passkey.
-#[wasm_bindgen]
-pub fn unwrap_for_passkey(
-    wrapped: &str,
-    prf_output: &str,
-    credential_id: &str,
-) -> Result<String, JsError> {
-    let key = VaultKey::unwrap_with_passkey(
-        &unb64(prf_output)?,
-        &unb64(credential_id)?,
-        &unb64(wrapped)?,
-    )
-    .map_err(err)?;
-    Ok(b64(key.as_bytes()))
-}
-
 /// The vault key from its password wrap, with a sign-in's export key.
 #[wasm_bindgen]
 pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, JsError> {
@@ -1615,20 +1579,6 @@ impl Session {
     fn changing(&mut self) -> &mut Engine {
         self.changed = true;
         &mut self.engine
-    }
-
-    /// [`event_json`], saying whose device the log holds an unopened
-    /// message's to be, where it knows one.
-    fn with_member(&self, event: &Event) -> Value {
-        let mut json = event_json(event);
-        if let Event::Unopened { device, .. } = event {
-            let member = device.as_ref().and_then(|device| {
-                let mut members = self.engine.community()?.members.iter();
-                members.find(|(_, m)| m.identity.document().device(device).is_ok())
-            });
-            json["member"] = json!(member.map(|(id, _)| hex(id)));
-        }
-        json
     }
 }
 
@@ -2138,11 +2088,6 @@ impl Session {
         Ok(())
     }
 
-    /// Whether this app relays webhook posts it may relay (on by default).
-    pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
-        self.changing().set_relaying(on, now_ms as u64);
-    }
-
     /// As send_text, with uploaded files: `attachments` is a JSON array
     /// of `{blob, readSecret, key, name, type, size, paddedSize?}`, bytes
     /// base64url; `paddedSize` is 0 or absent for a file sent unpadded.
@@ -2428,7 +2373,6 @@ impl Session {
             again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
             lasting,
             set: m["set"].as_str().map(unb64).transpose()?,
-            saw_signed: m["sawSigned"].as_bool(),
             ..Sending::new(content)
         };
         let reference = self.engine.send(channel, sending, now_ms);
@@ -2813,14 +2757,6 @@ impl Session {
     /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        // `{kind: "signedSending", channel, hours: 0 | 1 | 8 | 24}`: texts
-        // there go signed in for so long, or no more.
-        if action["kind"] == "signedSending" {
-            let (channel, hours) = manage::signed_sending(&action)?;
-            self.changing()
-                .signed_sending(channel, hours, now_ms as u64);
-            return Ok(());
-        }
         let change = match (action["kind"].as_str(), self.engine.community()) {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
@@ -3116,7 +3052,7 @@ impl Session {
                 JsValue::from(item)
             })
             .collect();
-        let events = events.iter().map(|event| self.with_member(event));
+        let events = events.iter().map(event_json);
         let events = Value::Array(events.collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
@@ -3262,8 +3198,7 @@ impl Session {
                         "forum": ch.forum,
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
-                        "signedUntil": ch.signed_until,
-                        // Something written before waits to be asked about.
+                        // The server asks who wrote what waits here.
                         "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
                         "category": ch.category,
                         "position": ch.position,
@@ -3484,7 +3419,6 @@ impl Session {
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
-                "webhooks": manage::webhooks(c),
             })
         });
         let clock = self.engine.server_clock();
@@ -4216,10 +4150,7 @@ fn event_json(event: &Event) -> Value {
             "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
             "lastReply": m.last_reply,
-            // A relayed webhook post's webhook (shown under its name), or
-            // null; a command's bot (hex identity), or null.
-            "webhook": m.webhook,
-            "webhookGone": m.webhook_gone,
+            // A command's bot (hex identity), or null.
             "call": match m.call {
                 pb::CallNote::Missed => Some("missed"),
                 pb::CallNote::Declined => Some("declined"),
@@ -4361,7 +4292,6 @@ fn event_json(event: &Event) -> Value {
             channel,
             message,
             server_time,
-            ..
         } => json!({
             "type": "unopened",
             "channel": channel,
@@ -4475,9 +4405,6 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::TrackingSenders) => {
             json!({"type": "notice", "notice": "trackingSenders"})
-        }
-        Event::Notice(Notice::AsksWhoSends) => {
-            json!({"type": "notice", "notice": "asksWhoSends"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})
@@ -4852,7 +4779,6 @@ mod tests {
                 forum: false,
                 library: false,
                 tags: Vec::new(),
-                signed_until: 0,
                 synced,
                 overwrites: rules[id as usize % 4].clone(),
                 slowmode_seconds: 0,

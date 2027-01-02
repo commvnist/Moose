@@ -63,12 +63,12 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
     why: "the test makes a storage write throw",
   },
   {
-    test: /a PIN changed while its proof wasn't kept|a device locked with a PIN opens only with it|a device's lock changes or turns off|a tab that missed a PIN change/,
+    test: /a device locked with a PIN opens only with it|a device's lock changes or turns off|a tab that missed a PIN change/,
     seen: /^uncaught Error: crashed (while re-keying|after the lock changed)|^uncaught AbortError: Uncaught exception in event handler|^uncaught .*This device's lock.* changed in another tab/,
     why: "the test crashes a write mid-lock, as a tab closed then would, which aborts its transaction, and a second tab finds the lock changed",
   },
   {
-    test: /founds the community with one passkey prompt|makes someone an administrator|who becomes an administrator/,
+    test: /founds the community|makes someone an administrator|who becomes an administrator/,
     seen: /^uncaught .*DeviceUnsupportedError/,
     why: "WebKit built for Linux can't encrypt a call, which LiveKit says; every other browser the app runs in can",
   },

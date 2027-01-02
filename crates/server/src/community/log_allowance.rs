@@ -21,8 +21,8 @@
 //!   none, so nothing others write keeps them from ending it.
 //!
 //! What is spent is read back from the log when a space is loaded, so a
-//! restart refills nothing, and entries other processes store are counted
-//! as they arrive. Both go by when this server stored an entry, never by the
+//! restart refills nothing, and entries read back later are counted as they
+//! are taken in. Both go by when this server stored an entry, never by the
 //! time written in it, which its author and a second account that vouches
 //! for it may set back. For the log of a space that moved here, or that this
 //! server took over from one that went away, that says nothing: what was

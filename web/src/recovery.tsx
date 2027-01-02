@@ -16,7 +16,7 @@ export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || s
 /// Beside a field that takes the recovery key, where this device can show it.
 export const KEY_HERE = "This device still has it: “Save…” under Settings › Privacy and security shows it.";
 
-const HELPS = "Nobody can make you another. Keep your passkey, or your password and account code, safe, and stay signed in on a second device.";
+const HELPS = "Nobody can make you another. Keep your password and account code safe, and stay signed in on a second device.";
 
 /// Whether this device can still show a recovery key that nobody saved.
 export const isUnsaved = ({ recoveryState }: Screen) => recoveryState === "plain" || recoveryState === "copy";
@@ -58,8 +58,8 @@ export function RecoverySetting({
   const typed = screen.recoveryTyped;
   const left = {
     plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It gets you back in if you lose your password and your devices."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
-    copy: `${typed ? "You typed it here, but haven't said that you saved it." : "Never saved."} This device has a copy that your password or passkey opens, which doesn't help if you lose that.`,
-    shut: `Never saved. The copy on this device can't be opened any more, as your password or passkey changed. ${HELPS}`,
+    copy: `${typed ? "You typed it here, but haven't said that you saved it." : "Never saved."} This device has a copy that your password opens, which doesn't help if you lose that.`,
+    shut: `Never saved. The copy on this device can't be opened any more, as your password changed. ${HELPS}`,
     gone: `Never saved, and gone from this device. ${HELPS}`,
     held: null,
     unknown: "This device doesn't know whether you saved it. It gets you back in if you lose your password and your devices.",

@@ -116,8 +116,7 @@ export function SearchDialog({
               <li key={hit.pending ? hit.pending.key : `${hit.where}:${hit.channel}:${hit.id}`}>
                 <button type="button" className="search-hit" onClick={() => onPick(hit)}>
                   <span className="meta">
-                    <strong>{hit.relayed ?? hit.name}</strong>
-                    {hit.relayed && <small className="muted">relayed by {hit.name}</small>}
+                    <strong>{hit.name}</strong>
                     {from && <span className="muted">{from}</span>}
                     <time className="muted" dateTime={iso(hit.serverTime)}>
                       {time(hit.serverTime)}

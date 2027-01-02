@@ -18,14 +18,13 @@ use moose_proto::v1::{self as pb, Stay};
 
 use crate::divergence::taken_over::{UNNAMED, target};
 use crate::layout::Seen;
-use crate::out::{Clock, Out};
+use crate::out::Out;
 use crate::session::Session;
 use crate::{Event, Id, Queued, SENT_KEPT, SentText, ServerClock, keep_early};
 use channel::ChannelMessages;
 use channel::first_opening;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT};
 use moderation::Moderation;
-use posts::Posts;
 
 pub(crate) mod channel;
 pub(crate) mod deletions;
@@ -37,7 +36,6 @@ pub(crate) mod pages;
 pub(crate) mod pins;
 pub mod polls;
 pub(crate) mod post_state;
-pub(crate) mod posts;
 pub mod rich;
 #[cfg(test)]
 mod tests;
@@ -47,7 +45,6 @@ pub mod timer;
 pub(crate) struct Around<'a> {
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
-    pub(crate) clock: Clock,
 }
 
 /// The messages work that spans several of the engine's states: what this
@@ -64,8 +61,6 @@ pub(crate) struct Messages {
     /// deletions it heard of: it asks for all of them in each channel it
     /// has no record for.
     deletions_missed: bool,
-    /// The asking for webhook posts.
-    pub(crate) posts: Posts,
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,

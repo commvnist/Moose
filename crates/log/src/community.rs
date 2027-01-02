@@ -58,9 +58,6 @@ const MAX_MEMBERS: usize = 10_000;
 pub const MAX_TAGS: usize = 20;
 /// The longest slow mode: one text per member every 6 hours.
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
-/// How long past an entry's own time it may have a channel's texts go
-/// signed in.
-pub const MAX_SIGNED_SECONDS: u64 = 24 * 3600;
 /// How long a message that disappears may stay, in seconds: a day to a year.
 /// Of any other length it is taken to stay for good.
 pub const MESSAGE_TIMER: std::ops::RangeInclusive<u32> = 86_400..=31_536_000;
@@ -210,8 +207,6 @@ pub struct Channel {
     pub library: bool,
     /// The tags a forum's posts may carry, at most [`MAX_TAGS`].
     pub tags: Vec<Tag>,
-    /// Until when texts here go signed in, Unix seconds; 0: off.
-    pub signed_until: u64,
     /// When true, the channel uses its category's overwrites.
     pub synced: bool,
     pub overwrites: BTreeMap<Subject, Overwrite>,
@@ -449,8 +444,6 @@ pub struct Community {
     /// Every key that was a member's and is no longer: its holder went, or
     /// changed to another key.
     pub gone: BTreeMap<PublicKey, Gone>,
-    /// Incoming webhooks, by the sequence of the entry that created each.
-    pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
     /// the server it was founded on, which no entry names.
     pub hub: Option<Hub>,
@@ -823,7 +816,6 @@ impl Community {
             been_members: BTreeSet::from([author]),
             listings: Arc::default(),
             gone: BTreeMap::new(),
-            webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
             failed_over_at: None,
@@ -1381,15 +1373,24 @@ impl Community {
         let entry =
             CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
         if let Some(PbChange::EditChannel(c)) = &entry.change
-            && c.signed_until
-                .is_some_and(|until| until > entry.created_at.saturating_add(MAX_SIGNED_SECONDS))
+            && c.signed_until.is_some()
         {
-            return Err(EntryError::Limit("signed sending"));
+            return Err(EntryError::Invalid("no channel asks who sends"));
         }
         if let Some(PbChange::DeleteMessage(c)) = &entry.change
             && message_number(&c.message_id).is_none()
         {
             return Err(EntryError::Invalid("no message has this number"));
+        }
+        if matches!(
+            entry.change,
+            Some(
+                PbChange::CreateWebhook(_)
+                    | PbChange::RotateWebhook(_)
+                    | PbChange::DeleteWebhook(_)
+            )
+        ) {
+            return Err(EntryError::Invalid("there are no webhooks"));
         }
         self.check_settings(signed)?;
         self.check_commitment(signed)?;
@@ -1886,13 +1887,6 @@ impl Community {
         (last_sent + u64::from(c.slowmode_seconds)).saturating_sub(now)
     }
 
-    /// Whether texts in `channel` go signed in at `now`, as a moderator
-    /// asked.
-    pub fn signed_now(&self, channel: Id, now: u64) -> bool {
-        let channel = self.channels.get(&channel);
-        channel.is_some_and(|c| c.signed_until > now)
-    }
-
     /// Whether slow mode never holds `member` back in `channel`.
     pub fn slowmode_exempt(&self, member: &PublicKey, channel: Id, now: u64) -> bool {
         self.channel_permissions(member, channel, now)
@@ -2050,9 +2044,11 @@ impl Community {
             PbChange::AddBot(c) => self.add_bot(cx, c),
             PbChange::EditBot(c) => self.edit_bot(cx, c),
             PbChange::RemoveBot(c) => self.remove_bot(cx, c),
-            PbChange::CreateWebhook(c) => self.create_webhook(cx, c),
-            PbChange::RotateWebhook(c) => self.rotate_webhook(cx, c),
-            PbChange::DeleteWebhook(c) => self.delete_webhook(cx, c),
+            // Webhook entries, in older logs alone: replayed as
+            // nothing, and refused as new ones ([`Community::check_new`]).
+            PbChange::CreateWebhook(_)
+            | PbChange::RotateWebhook(_)
+            | PbChange::DeleteWebhook(_) => Ok(Effect::None),
             PbChange::SetCommunity(c) => {
                 self.require(&author, Permissions::MANAGE_SERVER)?;
                 if let Some(name) = &c.name {
@@ -2183,7 +2179,6 @@ impl Community {
                         forum: c.forum && kind == ChannelKind::Text,
                         library: c.library && !c.forum && kind == ChannelKind::Text,
                         tags: Vec::new(),
-                        signed_until: 0,
                         kind,
                         name: c.name,
                         topic: c.topic,
@@ -2203,8 +2198,9 @@ impl Community {
                 Ok(Effect::ChannelsChanged(vec![cx.sequence]))
             }
             PbChange::EditChannel(c) => {
-                // Who moderates a channel may ask for signed sending there,
-                // and change nothing else with it.
+                // An entry of an earlier version may set `signed_until`,
+                // which changes nothing. Who moderates the channel could
+                // write one that sets nothing else.
                 let signed_alone = pb::EditChannel {
                     channel: c.channel,
                     signed_until: c.signed_until,
@@ -2240,7 +2236,7 @@ impl Community {
                 }
                 if c.signed_until.is_some() && (conversation || channel.kind != ChannelKind::Text) {
                     return Err(EntryError::Invalid(
-                        "only a community's text channel has signed sending",
+                        "only a community's text channel had `signed_until`",
                     ));
                 }
                 let access_before = (channel.category, channel.synced);
@@ -2276,9 +2272,6 @@ impl Community {
                     && seconds <= MAX_SLOWMODE_SECONDS
                 {
                     channel.slowmode_seconds = seconds;
-                }
-                if let Some(until) = c.signed_until {
-                    channel.signed_until = until.min(cx.time.saturating_add(MAX_SIGNED_SECONDS));
                 }
                 if channel.category.is_none() {
                     channel.synced = false;
@@ -3229,9 +3222,6 @@ impl Community {
         for invite in self.invites.values_mut().filter(|i| i.creator == old) {
             invite.creator = new;
         }
-        for webhook in self.webhooks.values_mut().filter(|w| w.maker == old) {
-            webhook.maker = new;
-        }
     }
 
     /// The member here who goes by `holder` since `changes` of their keys,
@@ -3420,18 +3410,12 @@ fn open_head(
     })
 }
 
-/// Whether an entry adds or widens a bot or makes or renews a webhook,
-/// which a server takes only with `MOOSE_BOTS` on; removing either is
-/// always taken.
+/// Whether an entry adds or widens a bot, which a server takes only with
+/// `MOOSE_BOTS` on; removing one is always taken.
 pub fn adds_bots(entry: &pb::CommunityEntry) -> bool {
     matches!(
         entry.change,
-        Some(
-            PbChange::AddBot(_)
-                | PbChange::EditBot(_)
-                | PbChange::CreateWebhook(_)
-                | PbChange::RotateWebhook(_)
-        )
+        Some(PbChange::AddBot(_) | PbChange::EditBot(_))
     )
 }
 
@@ -3891,8 +3875,8 @@ pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
 
 mod bots;
 pub use bots::{
-    Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, MAX_WEBHOOKS, MAX_WEBHOOKS_PER_CHANNEL,
-    Webhook, hash_token, open_card, sign_card, valid_bot_name, valid_command_name,
+    Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, open_card, sign_card, valid_bot_name,
+    valid_command_name,
 };
 
 #[cfg(test)]

@@ -735,7 +735,7 @@ async fn endpoint_of(app: &App, session: &[u8]) -> Result<Option<String>, sqlx::
 /// Has the line of a subscription that changed or went look at it.
 fn look_again(app: &App, endpoint: Option<String>) {
     if let Some(line) = endpoint.as_deref().and_then(push_line::of_stored) {
-        push_line::tell(app, &line, push_line::News::Look);
+        app.lines.look(&line);
     }
 }
 

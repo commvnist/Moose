@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
-use webauthn_rs::prelude::Url;
+use url::Url;
 
 /// The most files a release may be allowed.
 pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
@@ -138,16 +138,13 @@ pub struct Config {
     /// (`MOOSE_GROUP_MODE=shared`, the default), or one each
     /// (`per-channel`, the way back if sharing must be turned off).
     pub group_mode: moose_log::encryption::GroupMode,
-    /// Where the web app runs; passkeys are bound to its host. Defaults to
+    /// Where the web app runs. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
     /// The built web app, served at every path the API doesn't use.
     /// Defaults to `/usr/share/moose/web`, where the image puts it; a
     /// missing folder serves no app.
     pub web_dir: std::path::PathBuf,
-    /// Valkey, through which several processes serve one community
-    /// (`redis://host:6379`). Unset, one process serves it alone.
-    pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
     /// The secret first part of this server's addresses' path
@@ -169,10 +166,9 @@ pub struct Config {
     /// is answered, no conversation moves here, and none hosted here
     /// moves away.
     pub hub_moves: bool,
-    /// Whether bots may be added or widened (`AddBot`, `EditBot`) and
-    /// webhooks made, renewed (`CreateWebhook`, `RotateWebhook`) and posted
-    /// to. Off until apps in use replay these entries; removing a bot or
-    /// webhook is always taken.
+    /// Whether bots may be added or widened (`AddBot`, `EditBot`). Off
+    /// until apps in use replay these entries; removing a bot is always
+    /// taken.
     pub bots: bool,
     /// Whether this server keeps copies of conversations hosted elsewhere
     /// for its home accounts among their members, and serves its own
@@ -381,7 +377,6 @@ impl Config {
         let web_dir = lookup("MOOSE_WEB_DIR")
             .unwrap_or_else(|| "/usr/share/moose/web".into())
             .into();
-        let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
         let (door, door_before, private) = private_mode(&lookup)?;
         let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
@@ -479,7 +474,6 @@ impl Config {
             peer_origins,
             push_any_endpoint: false,
             push_look_up: None,
-            valkey_url,
             web_origin,
             web_dir,
             domain,

@@ -23,7 +23,7 @@ import { Part, Row } from "../ErrorBoundary";
 import { ask } from "../ui/ask";
 import { Dialog } from "../ui/Dialog";
 import { Notice, Told, orSay, quietly, say } from "../ui/Notice";
-import { SignedSending } from "./SignedSending";
+import { WhoSends } from "./WhoSends";
 import { NoticeWhileWriting } from "../NoticeBar";
 import { act } from "../community";
 import { ChevronLeftIcon, ForumIcon, HashIcon, LibraryIcon, EllipsisIcon, LockIcon, PinIcon, SearchIcon, ShieldCheckIcon, ThreadIcon, UsersIcon } from "../icons/index";
@@ -52,7 +52,7 @@ import { Library } from "../library/Library";
 import { holdsVersion, itemsOf } from "../shared/library";
 import { pinnedPosts } from "../log/postList";
 import { setForumSort, useForumSort } from "../forumSort";
-import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
+import { LoneMessage, Messages, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "../log/Messages";
 import type { FileRef } from "../log/opened";
 import { Listing } from "../log/listing";
 import { pendingShown, rowKey } from "../log/rows";
@@ -79,7 +79,6 @@ import type {
   TakenBack,
   ThreadRef,
   Verification,
-  Webhook,
 } from "../shared/protocol";
 import { label } from "../memberLabel";
 import { BackButton } from "../ui/pane";
@@ -107,10 +106,6 @@ function listedToo(names: string[], conversation: boolean): string {
   return `This device is also on the device list of ${them}, so the apps of others here may not let it in. That ends once ${conversation ? `${them} is out of this conversation` : `whoever manages this community removes ${them}`}.`;
 }
 
-/// Shared so a conversation with no webhooks passes the same list each
-/// render, and the memoized message list keeps its rows.
-export const NO_WEBHOOKS: Webhook[] = [];
-
 export function Conversation({
   channel,
   screen,
@@ -118,7 +113,6 @@ export function Conversation({
   members,
   roles = [],
   me,
-  webhooks = NO_WEBHOOKS,
   onMembers,
   conversation,
   calls: callsTo,
@@ -144,8 +138,6 @@ export function Conversation({
   onPerson,
 }: {
   channel: Channel;
-  /// The community's webhooks, whose posts show under their names.
-  webhooks?: Webhook[];
   screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "publishing" | "notice" | "connection" | "unopened">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
@@ -292,7 +284,7 @@ export function Conversation({
     if (forum && posts && sort !== posts.sort) quietly(client.request({ op: "sortPosts", channel: channel.id, by: sort }));
   }, [forum, sort, posts?.sort, channelKey]);
   const hidden = useCallback(
-    (m: ChatMessage) => blocked.has(m.sender) && m.webhook == null && !unhidden.has(`${channelKey}#${m.id}`),
+    (m: ChatMessage) => blocked.has(m.sender) && !unhidden.has(`${channelKey}#${m.id}`),
     [blocked, unhidden, channelKey],
   );
   const openBlocked = useCallback(
@@ -748,7 +740,7 @@ export function Conversation({
   }
 
   function editLast(): boolean {
-    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call && !m.message.poll);
+    const mine = messages.findLast((m) => m.message.sender === me && m.text && m.message.ref && !m.message.call && !m.message.poll);
     if (!mine) return false;
     setEditing(rowKey(mine.message));
     list.current?.reveal(mine.message.id, "least");
@@ -835,7 +827,6 @@ export function Conversation({
     () => ({
       members,
       roles: roleById,
-      webhooks,
       where,
       me,
       online,
@@ -854,7 +845,7 @@ export function Conversation({
       partialBelow,
       actions,
     }),
-    [serverAhead, partialBelow, blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [serverAhead, partialBelow, blocked, members, roleById, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -927,7 +918,7 @@ export function Conversation({
                     <ThreadIcon size={20} />
                   </span>
                   <span className="channel-name">
-                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : messages[0]?.title || root.title || "Thread"}
+                    {blocked.has(root.sender) ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : messages[0]?.title || root.title || "Thread"}
                   </span>
                 </h1>
                 <p className="muted">in #{channel.name}</p>
@@ -1055,8 +1046,7 @@ export function Conversation({
           me={me}
           readTo={forumRead}
           nameOf={(m) => label(members.get(m.sender))}
-          relayed={(m) => webhookName(m, webhooks)}
-          isBlocked={(m) => blocked.has(m.sender) && m.webhook == null}
+          isBlocked={(m) => blocked.has(m.sender)}
           reveal={canDelete}
           undone={(m) => !!stillThereOf(stillThere, m)}
           ready={ready}
@@ -1110,7 +1100,7 @@ export function Conversation({
           at={picture}
           opened={shownAll.find((s) => s.message.id === picture.message)}
           messages={messages.filter((s) => !hidden(s.message))}
-          nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
+          nameOf={(m) => label(members.get(m.sender))}
           where={where}
           onClose={() => setPicture(null)}
         />
@@ -1130,7 +1120,7 @@ export function Conversation({
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
       )}
       {community && !conversation && (
-        <SignedSending client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
+        <WhoSends client={client} channel={channel} view={screen.view} unopened={rootId === null ? screen.unopened?.[channel.id] : undefined} onKeep={(keys) => keys.forEach(actions.takeBack)} />
       )}
       <Told notice={screen.notice} />
       {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
@@ -1200,7 +1190,7 @@ export function Conversation({
                             : "You can't send messages here"
             }
             label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
-            nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
+            nameOf={(m) => label(members.get(m.sender))}
             onSend={send}
             onPoll={forum && rootId === null ? undefined : sendPoll}
             onCommand={(c, args) => {
@@ -1236,7 +1226,7 @@ export function Conversation({
                       </p>
                     ) : m === "changed" ? (
                       <Notice kind="warning" still>This pinned message doesn't match the message the server now has under its id.</Notice>
-                    ) : m.message.webhook == null && blocked.has(m.message.sender) ? (
+                    ) : blocked.has(m.message.sender) ? (
                       <p className="muted">A message from someone you blocked.</p>
                     ) : (
                       <Row what={`pinned message ${p.id}`} reset={m}>
@@ -1277,6 +1267,7 @@ export function Conversation({
             : slowWait > 0
             ? `Slow mode: your next message goes in ${slowmodeText(slowWait)}.`
             : `Slow mode is on: one message every ${slowmodeText(channel.slowmode)}.`}
+          {!conversation && " While it is on, this server sees who writes here."}
         </p>
       )}
     </>

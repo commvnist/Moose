@@ -585,11 +585,10 @@ impl History {
         })
     }
 
-    /// Whether something waits in `channel` that the person wrote; a webhook's
-    /// post this device passes on isn't theirs.
+    /// Whether something waits in `channel` that the person wrote.
     fn holds_own(&self, around: &Around<'_>, channel: Id) -> bool {
         let mut queued = around.outbox.in_channel(channel);
-        let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
+        let own = |o: &Outgoing| matches!(o, Outgoing::Text(_));
         let opening = around.groups.opening(channel).is_some();
         let away = self.waits_for_owner(around, channel);
         queued.any(|o| {
@@ -716,7 +715,7 @@ impl History {
 fn own_texts<'a>(around: &Around<'a>, channel: Id) -> impl Iterator<Item = &'a Queued> + use<'a> {
     let queued = around.outbox.in_channel(channel);
     queued.filter_map(|o| match o {
-        Outgoing::Text(t) if t.relay.is_none() && t.deletes.is_empty() => Some(t),
+        Outgoing::Text(t) if t.deletes.is_empty() => Some(t),
         _ => None,
     })
 }

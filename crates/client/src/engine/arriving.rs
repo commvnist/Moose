@@ -97,7 +97,6 @@ impl Engine {
                 self.out.tell(Event::AccountActivity { active: a.active });
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
-            Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
             Some(E::IdentityUpdated(document)) => {
                 let own = moose_core::identity::verify_document(&document)
@@ -295,7 +294,7 @@ impl Engine {
                     // Deleted before the server that has it now took over.
                     self.delete_gone(&m, &opened);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
-                    if message.sender == self.identity() && message.counts_for_slow_mode(&m) {
+                    if message.sender == self.identity() && message.counts_for_slow_mode() {
                         self.sent_at(channel, m.server_time);
                     }
                     let words = polls::judged(&message.text, message.poll.as_ref());
@@ -451,6 +450,5 @@ pub(super) fn told_unopened(channel: Id, m: &pb::StoredMessage) -> Event {
         channel,
         message: m.id,
         server_time: m.server_time,
-        device: PublicKey::from_bytes(&m.sender_device).ok(),
     }
 }

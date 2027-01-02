@@ -172,13 +172,13 @@ EOF
     printf 'FROM %s\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\n' "$IMAGE" | docker build --quiet -t moose:test-broken -f - "$WORK" >/dev/null
 }
 
-# The server that the parts after the first begin with: installed, with two
-# processes and the limits an owner may set.
+# The server that the parts after the first begin with: installed, with the
+# limits an owner may set.
 has_server() {
     echo "127.0.0.1 $DOMAIN" >> /etc/hosts
     MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
     sed -i '/^MOOSE_MEDIA_MAX_GB=/d' "$WORK/stack/.env"
-    printf '%s\n' MOOSE_PROCESSES=2 MOOSE_MEDIA_MAX_GB=3 MOOSE_MAX_FILE_MB=50 MOOSE_BOTS=yes "$@" >> "$WORK/stack/.env"
+    printf '%s\n' MOOSE_MEDIA_MAX_GB=3 MOOSE_MAX_FILE_MB=50 MOOSE_BOTS=yes "$@" >> "$WORK/stack/.env"
 }
 
 # What is typed at a terminal of its own: `asks` waits until the script asks

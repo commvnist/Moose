@@ -182,7 +182,7 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
     community: {
       ...{ name: "Book club", root: "", namesKey: null, channels: [general], categories: [], members: [ada], roles: [], bans: [], invited: [] },
       ...{ replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0 },
-      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [] },
+      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1 },
     },
   },
   ready: [1],
@@ -201,7 +201,7 @@ async function open(page: Page, first: Screen, pane?: "main") {
       contentType: "text/javascript",
       body: `self.show = (set) => postMessage({ type: "screen", change: { set } });
         onmessage = ({ data: { id, request } }) => {
-          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, act: true }[request.op] ?? null;
+          const value = { init: { account: true }, lockState: { pin: null, idle: 0, remote: false }, act: true }[request.op] ?? null;
           (self.asked ??= []).push(request);
           postMessage({ id, reply: { ok: true, value } });
           if (request.op === "init") self.show(${JSON.stringify(first)});

@@ -33,7 +33,6 @@ impl Client {
             wake: None,
             thread: 0,
             pins: false,
-            webhook_post: 0,
             ..Default::default()
         });
         self.request(request).await.map(|r| match r {
@@ -198,7 +197,7 @@ async fn slow_mode_holds_a_member_back_from_their_last_text_but_not_a_retry_or_a
 
     // Past the interval she may send again, and is then held back from
     // that newer text.
-    sqlx::query("UPDATE messages SET server_time = server_time - 61")
+    sqlx::query("UPDATE slow_turns SET wrote_at = wrote_at - 61, ends_at = ends_at - 61")
         .execute(&server.pool)
         .await
         .unwrap();
@@ -213,6 +212,54 @@ async fn slow_mode_holds_a_member_back_from_their_last_text_but_not_a_retry_or_a
     assert_eq!(code(&err), ErrorCode::RateLimited);
 }
 
+/// A new interval holds from when it is set for whoever waits then, and
+/// brings back nobody's wait that is over.
+#[tokio::test]
+async fn a_changed_interval_holds_for_those_who_wait() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 60).await;
+    let slow = |seconds| {
+        Change::EditChannel(pb::EditChannel {
+            channel,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    let passed = |by: i64| {
+        sqlx::query("UPDATE slow_turns SET wrote_at = wrote_at - $1, ends_at = ends_at - $1")
+            .bind(by)
+            .execute(&server.pool)
+    };
+    alice
+        .send_text(channel, epoch, vec![1; 32], false, vec![])
+        .await
+        .unwrap();
+    owner_client
+        .submit_change(&owner.identity, slow(3600))
+        .await;
+    passed(61).await.unwrap();
+    let err = alice
+        .send_text(channel, epoch, vec![2; 32], false, vec![])
+        .await
+        .unwrap_err();
+    let wait = err.slow_mode_seconds;
+    assert!((3_400..=3_539).contains(&wait), "{wait}");
+    owner_client.submit_change(&owner.identity, slow(30)).await;
+    alice
+        .send_text(channel, epoch, vec![3; 32], false, vec![])
+        .await
+        .unwrap();
+    passed(31).await.unwrap();
+    owner_client
+        .submit_change(&owner.identity, slow(3600))
+        .await;
+    alice
+        .send_text(channel, epoch, vec![4; 32], false, vec![])
+        .await
+        .unwrap();
+}
+
 /// A server's clock that was a day ahead and is right again: what was written
 /// meanwhile holds nobody back, and what was written since does, for as long
 /// as the server says.
@@ -222,7 +269,7 @@ async fn slow_mode_lasts_as_long_as_it_says_after_the_servers_clock_was_ahead() 
     let (channel, _alice, mut alice, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 60).await;
     let stored = |by: i64| {
-        sqlx::query("UPDATE messages SET server_time = server_time + $1 WHERE NOT control")
+        sqlx::query("UPDATE slow_turns SET wrote_at = wrote_at + $1, ends_at = ends_at + $1")
             .bind(by)
             .execute(&server.pool)
     };
@@ -235,7 +282,7 @@ async fn slow_mode_lasts_as_long_as_it_says_after_the_servers_clock_was_ahead() 
         .send_text(channel, epoch, vec![2; 32], false, vec![2; 16])
         .await;
     second.expect("a text from tomorrow holds nobody back");
-    // The one of just now counts, whatever is stored for tomorrow.
+    // The one of just now counts.
     let err = alice
         .send_text(channel, epoch, vec![3; 32], false, vec![3; 16])
         .await

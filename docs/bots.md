@@ -1,14 +1,14 @@
-# Bots and webhooks
+# Bots
 
 A community can have **bots**, programs that read and post in the channels
-its admins pick, and **webhooks**, URLs other services post messages to.
-Both keep the community end-to-end encrypted: a bot is a member with keys
-of its own, kept on the machine that runs it, and a webhook's posts are
-encrypted by a member's app or a bot before anyone reads them in the app.
+its admins pick. The community stays end-to-end encrypted: a bot is a member
+with keys of its own, kept on the machine that runs it. For a script or a
+monitoring tool that only posts, see
+[Posting from a script](#posting-from-a-script-or-a-monitoring-tool).
 
-Your server's operator turns both on with `MOOSE_BOTS=true`
-([self-hosting.md](self-hosting.md#bots-and-webhooks)); until then the
-settings below are refused.
+Your server's operator turns bots on with `MOOSE_BOTS=true`
+([self-hosting.md](self-hosting.md#bots)); until then the settings below are
+refused.
 
 ## What a bot can and can't do
 
@@ -29,8 +29,13 @@ settings below are refused.
 
 ## Running a bot
 
-Build the `moose-bot` program from this repository (`cargo build
---release -p moose-bot`; it is `target/release/moose-bot`), then:
+For Linux on x86-64, each release has the program ready:
+`moose-bot-linux-amd64` on the
+[releases page](https://github.com/commvnist/Moose/releases)
+([checking it](releases.md#checking-an-app-you-downloaded)). Save it as
+`moose-bot` and make it executable (`chmod +x moose-bot`). Elsewhere, build
+it from this repository (`cargo build --release -p moose-bot`; it is
+`target/release/moose-bot`). Then:
 
 ```sh
 moose-bot init --name Weather          # its keys, in ./moose-bot
@@ -68,7 +73,7 @@ a second time.
 
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends
-there is refused, as the community's webhooks are (410, below).
+there is refused.
 
 ### From code
 
@@ -76,10 +81,7 @@ there is refused, as the community's webhooks are (410, below).
   and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
   send. Each line it prints is `{"type":"ready","member":true}`,
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
-  (with `"webhook":<id>` for a relayed webhook post, or
-  `"webhookGone":true` where that webhook was removed or can't be told:
-  neither is the sender's own words, and with `"senderDoubt"` where it isn't
-  certain who the sender is, below),
+  (with `"senderDoubt"` where it isn't certain who the sender is, below),
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
   or `{"type":"error","message":…}` for a notice such as a reconnect,
   that its state couldn't be saved, which it tries again, or that posts wait in
@@ -111,35 +113,57 @@ then waiting twice as long each time, up to 30 seconds. If it can't go on, the
 program ends with a code other than 0, also while its input is held open: have
 a service manager start it again.
 
-## Webhooks
+## Posting from a script or a monitoring tool
 
-A member with Manage channels and Send messages in a channel opens
-**Community settings > Webhooks**, names the webhook and picks its channel,
-and copies its URL, which is shown only then. Anyone with the URL can
-post:
+`moose-bot post` sends one message and ends:
 
 ```sh
-curl -X POST -H 'content-type: application/json' \
-  -d '{"content":"Deploy finished"}' https://chat.example.com/v1/hooks/12/<token>
+moose-bot post --server chat.example.com --channel alerts "Disk almost full"
+df -h | moose-bot post --server chat.example.com --channel alerts
+moose-bot post --server chat.example.com --channel alerts --file report.txt
 ```
 
-Slack's `{"text": "..."}` works too. The server answers 204 when it took
-the post, 400 for an empty or malformed body or one over 4,000
-characters, 404 for an unknown webhook, a wrong token or a webhook whose
-maker is banned, 413 for a body over 16 KiB, 410 once the community moved
-to another server (webhooks don't follow a move; posts still waiting then
-are deleted after a day), and 429 (with `Retry-After`) past 10 posts in a
-burst or 30 a minute, while 100 posts wait, or after 60 posts a minute from
-one network that name no webhook (others there keep posting). In a community
-that isn't the server's own (one that moved there), a webhook that names a bot
-answers 503, since bots don't go there: make a new one that names none. The
-server also answers 503 while it can't read a community the webhook may be in.
+It ends with 0 once the server has taken the message. Otherwise it ends with
+another code and says why on standard error: a channel the bot can't read, no
+right to send there, a message too long, or a server it couldn't reach. It
+gives up after 60 seconds (`--timeout <seconds>` changes that) and doesn't try
+that message again later; have your script do so if it matters. `--channel`
+takes the channel's name, or its id where two have one name. A text that
+begins with `--` goes on standard input.
 
-The post waits on the server, unencrypted, until a member's app that may
-send in the channel is online and encrypts it into the channel, shown
-under the webhook's name with "relayed by" that member. Name a bot as the
-webhook's encrypter instead, and only that bot relays it. A post nobody
-relays within a day is deleted. **New URL** replaces the URL (the old one
-stops working at once), and makes whoever chose it the webhook's maker, so
-it also starts one again that stopped with a ban; **Delete** ends the
-webhook, and its waiting posts are deleted within the hour.
+Make a bot for this as [above](#running-a-bot) and grant it Send Messages in
+the channels it posts to. `--state <dir>` names its folder, and `--door <file>`
+is for a private server, as for `run`. One folder serves one program at a time:
+`post` waits for another `post` to end, but can't use the folder of a bot that
+is running. Send through that bot's `--json` input, or make a second bot.
+
+Don't run the bot on the machine your Moose server is on. A bot holds the keys
+of the channels it reads, so whoever has root where it runs can read what those
+channels hold, and on the server's machine that would undo the encryption.
+
+Some services can only call a web address. Put a small program beside the bot
+that takes the call and hands the text on, for example:
+
+```python
+import http.server, os, subprocess
+
+SECRET = os.environ["HOOK_SECRET"]  # long and random; part of the address
+
+class Hook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("content-length", 0))
+        if self.path != "/" + SECRET or not 0 < length <= 4000:
+            self.send_error(404)
+            return
+        posted = subprocess.run(
+            ["moose-bot", "post", "--server", "chat.example.com",
+             "--channel", "alerts"],
+            input=self.rfile.read(length))
+        self.send_response(204 if posted.returncode == 0 else 502)
+        self.end_headers()
+
+http.server.HTTPServer(("127.0.0.1", 8090), Hook).serve_forever()
+```
+
+It posts the request's body as it comes; take the field you want out of it
+first where the service sends JSON. Put it behind a proxy that serves HTTPS.

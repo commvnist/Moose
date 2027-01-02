@@ -46,7 +46,6 @@ import { type Sealed, seal, unseal, openEither } from "./seal";
 import {
   type PinWay,
   type DeviceWay,
-  type PasskeyWay,
   type SystemPinWay,
   type Way,
   type Kind,
@@ -482,7 +481,7 @@ export interface Saved {
   /// has the answer. `at`: the notice's own time, as a home started over from
   /// a backup may give its number to another.
   answered?: { id: number; at: number }[];
-  /// This device asked for a PIN or a passkey at the home the account moved
+  /// This device asked for a PIN or a password at the home the account moved
   /// from, until the person locked it here or has read that it isn't.
   lockLeft?: true;
   /// The system's key store is to keep this device's key: the person proved
@@ -1011,7 +1010,6 @@ export class Store {
     if (this.lock.system) info.kept = true;
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
-      if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
       if (way.kind === "system-pin") info.pin = { digits: true };
       if (way.kind === "finger") info.finger = { sealed: way.sealed };
       if (way.kind === "system") info.system = true;
@@ -1053,11 +1051,6 @@ export class Store {
     return this.way("pin") ?? this.way("system-pin");
   }
 
-  /// The passkey way's credential and salt, for its PRF output.
-  passkeyWay(): PasskeyWay | null {
-    return this.way("passkey");
-  }
-
   /// What the system's key store sealed for this lock.
   system(): SystemSeal | null {
     return this.lock?.system ?? null;
@@ -1084,7 +1077,7 @@ export class Store {
     if (!opened) throw new Error("This device has no such way to open.");
     const unfinished = this.isUnfinished();
     // Open only once re-keying is done, or waits for room, so a failure
-    // there can be tried again with the PIN or passkey.
+    // there can be tried again with the PIN.
     await this.finish(opened.key, history, true);
     const rekeyed = unfinished && !this.isUnfinished();
     this.key = opened.key;
@@ -1118,17 +1111,15 @@ export class Store {
     const way = this.way(proof.kind);
     if (!way) return null;
     const wrong =
-      way.kind === "passkey"
-        ? "That passkey doesn't open this device's lock."
-        : way.kind === "account"
-          ? "That account doesn't open this device."
-          : way.kind === "system"
-            ? "The system's key store doesn't open this device."
-            : way.kind === "finger"
-              ? "Your finger or face doesn't open this device."
-              : way.kind === "system-pin" || way.digits
-                ? "That PIN isn't right."
-                : "That password isn't right.";
+      way.kind === "account"
+        ? "That account doesn't open this device."
+        : way.kind === "system"
+          ? "The system's key store doesn't open this device."
+          : way.kind === "finger"
+            ? "Your finger or face doesn't open this device."
+            : way.kind === "system-pin" || way.digits
+              ? "That PIN isn't right."
+              : "That password isn't right.";
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
     if (this.lock?.server && way.kind !== "system" && way.shared) {
@@ -1255,7 +1246,7 @@ export class Store {
     await this.finish(this.key, history);
     const lock = this.lock!;
     if (!lock.ways.some((w) => w.kind === "device")) {
-      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      if (!current) throw new WrongUnlock("Enter your current PIN or password.");
       await this.check(current, home);
     }
     const took = await this.room();
@@ -1337,10 +1328,10 @@ export class Store {
     if (!(await this.openWith(proof, false, remote))) throw new WrongUnlock("This device isn't locked that way.");
   }
 
-  /// Whether a PIN, a password or a passkey is asked for at each opening,
+  /// Whether a PIN or a password is asked for at each opening,
   /// so a change needs a proof.
   asksProof(): boolean {
-    return !this.way("system") && (this.typedWay() !== null || this.passkeyWay() !== null);
+    return !this.way("system") && this.typedWay() !== null;
   }
 
   /// Every way as it is, for a change of one.
@@ -1381,8 +1372,7 @@ export class Store {
     system?: SystemSeal | null,
   ): Promise<void> {
     if (!this.lock) {
-      const news = [next.passkey, next.pin].filter((n): n is NewWay => !!n && n !== "keep");
-      if (news.length > 0) await this.lockWith(news, history, remote);
+      if (next.pin && next.pin !== "keep") await this.lockWith([next.pin], history, remote);
       return;
     }
     // A first lock cut short is finished first: the record written below
@@ -1395,7 +1385,7 @@ export class Store {
     let oldShare: Uint8Array<ArrayBuffer> | null = null;
     const device = lock.ways.find((w): w is DeviceWay => w.kind === "device");
     if (!device) {
-      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      if (!current) throw new WrongUnlock("Enter your current PIN or password.");
       const opened = await this.openWith(current, true, home);
       if (!opened) throw new WrongUnlock("This device isn't locked that way.");
       key = opened.key;
@@ -1411,7 +1401,7 @@ export class Store {
     const auths: NewAuths = {};
     if (current) auths[current.kind] = await authOf(current.secret);
     let ways: Way[] = [];
-    for (const kind of ["passkey", "finger", "system", "system-pin", "pin", "account"] as const) {
+    for (const kind of ["finger", "system", "system-pin", "pin", "account"] as const) {
       const set = changes[kind];
       if (set === "keep") {
         const way = this.way(kind);

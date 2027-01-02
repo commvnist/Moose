@@ -540,6 +540,7 @@ impl Peer {
                 .bytes()
                 .await
                 .unwrap();
+            note_sealed(self.addr, &answer);
             let now = self.clock();
             self.engine.receive(&answer, now).unwrap();
         }
@@ -3195,11 +3196,15 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
         statement: Some(statement),
         new_document: Some(document_listing(&renewed, &[&renewed.device], 1)),
     });
-    let hook = create_webhook(general, b"token");
-    // An older server refuses the webhook for good, not for now.
+    let added = add_bot(
+        &Person::new(),
+        general,
+        moose_core::permissions::Permissions::VIEW_CHANNEL,
+    );
+    // An older server refuses the bot for good, not for now.
     for (case, by, change, older) in [
-        ("bots are off", &owner, hook.clone(), false),
-        ("bots are off, on an older server", &owner, hook, true),
+        ("bots are off", &owner, added.clone(), false),
+        ("bots are off, on an older server", &owner, added, true),
         ("new keys of who passes it on", &renewed, new_keys, false),
     ] {
         println!("{case}");
@@ -11547,183 +11552,6 @@ async fn a_server_with_bots_off_refuses_adding_one() {
     );
 }
 
-// -- Webhooks -----------------------------------------------------------------
-
-fn create_webhook(channel: u64, token: &[u8]) -> Change {
-    use sha2::Digest;
-    Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(token).to_vec(),
-        relay_bot: vec![],
-    })
-}
-
-/// Posts `body` to webhook `id` with `token`; answers the status.
-async fn post_hook(server: &TestServer, id: u64, token: &[u8], body: &str) -> u16 {
-    use base64::Engine as _;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{id}/{token}", server.addr))
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
-/// Makes a webhook in `channel` by the owner's engine; returns its id.
-async fn made_webhook(peer: &mut Peer, channel: u64, token: &[u8]) -> u64 {
-    assert!(
-        peer.engine
-            .change(create_webhook(channel, token), peer.clock())
-    );
-    loop {
-        peer.run_for(Duration::from_millis(50)).await;
-        if let Some(id) = peer
-            .engine
-            .community()
-            .and_then(|c| c.webhooks.keys().next_back().copied())
-        {
-            return id;
-        }
-    }
-}
-
-async fn waiting_posts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_webhook_takes_posts_only_with_its_current_token() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"first token").await;
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"deploy done"}"#).await,
-        204
-    );
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"text":"slack form"}"#).await,
-        204
-    );
-    assert_eq!(waiting_posts(&server).await, 2);
-    assert_eq!(
-        post_hook(&server, id, b"wrong token", r#"{"content":"x"}"#).await,
-        404
-    );
-    assert_eq!(
-        post_hook(&server, id + 1000, b"first token", r#"{"content":"x"}"#).await,
-        404
-    );
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"   "}"#).await,
-        400
-    );
-    let long = format!(r#"{{"content":"{}"}}"#, "x".repeat(4001));
-    assert_eq!(post_hook(&server, id, b"first token", &long).await, 400);
-    let huge = format!(r#"{{"content":"{}"}}"#, "x".repeat(17 * 1024));
-    assert_eq!(post_hook(&server, id, b"first token", &huge).await, 413);
-    // A new token retires the old URL.
-    use sha2::Digest;
-    let rotate = Change::RotateWebhook(pb::RotateWebhook {
-        webhook: id,
-        token_hash: sha2::Sha256::digest(b"second token").to_vec(),
-    });
-    assert!(owner_peer.engine.change(rotate, owner_peer.clock()));
-    let rotated = loop {
-        owner_peer.run_for(Duration::from_millis(50)).await;
-        if post_hook(&server, id, b"second token", r#"{"content":"after"}"#).await == 204 {
-            break true;
-        }
-    };
-    assert!(rotated);
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"x"}"#).await,
-        404
-    );
-    // Past the burst, posts are refused for a while.
-    let mut statuses = Vec::new();
-    for _ in 0..12 {
-        statuses.push(post_hook(&server, id, b"second token", r#"{"content":"spam"}"#).await);
-    }
-    assert!(statuses.contains(&429), "{statuses:?}");
-}
-
-#[tokio::test]
-async fn no_more_posts_wait_than_may_when_many_come_at_once() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    sqlx::query(
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
-         SELECT $1, $2, 'x', extract(epoch FROM now())::bigint FROM generate_series(1, 99)",
-    )
-    .bind(id as i64)
-    .bind(general as i64)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    // Holds every post back until all of them are there.
-    let mut held = server.pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
-        .execute(&mut *held)
-        .await
-        .unwrap();
-    let posts = futures_util::future::join_all(
-        (0..8).map(|_| post_hook(&server, id, b"token", r#"{"content":"x"}"#)),
-    );
-    let let_go = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        held.commit().await.unwrap();
-    };
-    let (statuses, ()) = tokio::join!(posts, let_go);
-    let taken = statuses.iter().filter(|s| **s == 204).count();
-    assert_eq!(
-        (taken, waiting_posts(&server).await),
-        (1, 100),
-        "{statuses:?}"
-    );
-}
-
-/// Whoever made a webhook knows its address, so it is a way in for them.
-#[tokio::test]
-async fn a_webhook_takes_nothing_while_its_makers_account_is_suspended() {
-    use moose_server::operator;
-    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    make_home_account(&server, &owner, "owner").await;
-    let post = async || post_hook(&server, id, b"token", r#"{"content":"x"}"#).await;
-    operator::suspend(&server.pool, "owner").await.unwrap();
-    assert_eq!(post().await, 404);
-    operator::resume(&server.pool, "owner").await.unwrap();
-    assert_eq!(post().await, 204);
-}
-
-#[tokio::test]
-async fn a_server_with_bots_off_takes_no_webhooks() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    assert!(
-        owner_peer
-            .engine
-            .change(create_webhook(general, b"t"), owner_peer.clock())
-    );
-    let failed = owner_peer
-        .until(|e| matches!(e, Event::Failed { .. }))
-        .await;
-    assert!(
-        format!("{failed:?}").contains("sudo moose set MOOSE_BOTS=yes"),
-        "{failed:?}"
-    );
-    // Every hook path is unknown, whatever it names.
-    assert_eq!(post_hook(&server, 1, b"t", r#"{"content":"x"}"#).await, 404);
-}
-
-/// A bot signed in and added to `channel` with View, Send and Read History,
-/// listing the command `weather`; its peer and command secret.
 async fn bot_in(
     server: &TestServer,
     owner_peer: &mut Peer,
@@ -11750,146 +11578,6 @@ async fn stored_messages(server: &TestServer, channel: u64) -> i64 {
         .fetch_one(&server.pool)
         .await
         .unwrap()
-}
-
-#[tokio::test]
-async fn a_webhook_post_shows_once_when_two_member_apps_may_relay_it() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let alice = Person::new();
-    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
-    alongside(&mut owner_peer, alice_peer.ready(general)).await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    alongside(&mut owner_peer, alice_peer.at_head(id)).await;
-    let before = stored_messages(&server, general).await;
-    for n in 0..3 {
-        let body = format!(r#"{{"content":"post {n}"}}"#);
-        assert_eq!(post_hook(&server, id, b"token", &body).await, 204);
-    }
-    for n in 0..3 {
-        let body = format!("post {n}");
-        let seen = alongside(&mut owner_peer, alice_peer.text(general, &body)).await;
-        assert_eq!(seen.webhook, Some(id));
-        let seen = alongside(&mut alice_peer, owner_peer.text(general, &body)).await;
-        assert_eq!(seen.webhook, Some(id));
-    }
-    // Both apps keep running: neither sends a post the other sent.
-    alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(2))).await;
-    assert_eq!(stored_messages(&server, general).await, before + 3);
-    assert_eq!(waiting_posts(&server).await, 0);
-    let again = |p: &Peer| {
-        p.events
-            .iter()
-            .filter(|e| matches!(e, Event::Message(m) if m.text.starts_with("post ")))
-            .count()
-    };
-    assert_eq!((again(&owner_peer), again(&alice_peer)), (0, 0));
-}
-
-/// Whoever made a webhook knows its URL: it stops with their ban, also
-/// where the one banning may not delete webhooks, and starts again for
-/// whoever gives it a new one.
-#[tokio::test]
-async fn a_webhook_takes_no_posts_while_its_maker_is_banned() {
-    use sha2::Digest;
-    let (server, owner, owner_peer, general) = set_up_with_bots().await;
-    drop(owner_peer);
-    let (mut admin, _) = Client::login(&server, &owner).await;
-    let mallory = Person::new();
-    let (mut theirs, _) = Client::login(&server, &mallory).await;
-    submitted(&mut theirs, &mallory, join(&mallory, b"welcome")).await;
-    let manage = moose_core::permissions::Permissions::MANAGE_CHANNELS.0;
-    given_role(&mut admin, &owner, &mallory, manage).await;
-    let hook = submitted(&mut theirs, &mallory, create_webhook(general, b"theirs")).await;
-    let post = r#"{"content":"hi"}"#;
-    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 204);
-    let ban = Change::Ban(pb::Ban {
-        member: mallory.id().to_vec(),
-        ..Default::default()
-    });
-    submitted(&mut admin, &owner, ban).await;
-    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 404);
-    let rotate = Change::RotateWebhook(pb::RotateWebhook {
-        webhook: hook,
-        token_hash: sha2::Sha256::digest(b"new").to_vec(),
-    });
-    submitted(&mut admin, &owner, rotate).await;
-    assert_eq!(post_hook(&server, hook, b"new", post).await, 204);
-}
-
-#[tokio::test]
-async fn a_webhook_named_for_a_bot_is_relayed_by_the_bot_alone() {
-    use sha2::Digest;
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let (bot, mut bot_peer, _) = bot_in(&server, &mut owner_peer, general).await;
-    let create = Change::CreateWebhook(pb::CreateWebhook {
-        channel: general,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(b"token").to_vec(),
-        relay_bot: bot.identity.public().to_vec(),
-    });
-    assert!(owner_peer.engine.change(create, owner_peer.clock()));
-    let id = loop {
-        owner_peer.run_for(Duration::from_millis(50)).await;
-        if let Some(id) = owner_peer
-            .engine
-            .community()
-            .and_then(|c| c.webhooks.keys().next_back().copied())
-        {
-            break id;
-        }
-    };
-    assert_eq!(
-        post_hook(&server, id, b"token", r#"{"content":"built"}"#).await,
-        204
-    );
-    let seen = alongside(&mut bot_peer, owner_peer.text(general, "built")).await;
-    assert_eq!(seen.sender, bot.identity.public());
-    assert_eq!(seen.webhook, Some(id));
-
-    // Bots don't go to a community that moved here: it is said, and nothing is
-    // taken that nobody would pass on.
-    drop((owner_peer, bot_peer));
-    let server = server
-        .restart_after(async |pool| {
-            for sql in [
-                "INSERT INTO spaces (id, creator, kind) SELECT 77, identity_key, 0 FROM identities LIMIT 1",
-                "UPDATE governance_log SET space = 77",
-            ] {
-                sqlx::query(sql).execute(pool).await.unwrap();
-            }
-        })
-        .await;
-    let post = r#"{"content":"built"}"#;
-    assert_eq!(post_hook(&server, id, b"token", post).await, 503);
-}
-
-#[tokio::test]
-async fn a_post_in_a_community_that_moved_here_is_passed_on_by_a_members_app() {
-    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    drop(owner_peer);
-    let server = server
-        .restart_after(async |pool| {
-            for sql in [
-                "INSERT INTO spaces (id, creator, kind) SELECT 77, identity_key, 0 FROM identities LIMIT 1",
-                "UPDATE governance_log SET space = 77",
-            ] {
-                sqlx::query(sql).execute(pool).await.unwrap();
-            }
-        })
-        .await;
-    let keys = || keys_for(&owner, &owner.device, owner.document(1, vec![]));
-    let mut peer = Peer::connect(&server, keys(), Intent::SignIn).await;
-    let mut moved = Engine::in_space(keys(), DOMAIN, 77, Intent::SignIn).unwrap();
-    moved.open_space(peer.clock());
-    peer.spaces.push(moved);
-    peer.until_in(77, |e| matches!(e, Event::ChannelReady { .. }))
-        .await;
-    let post = r#"{"content":"built"}"#;
-    assert_eq!(post_hook(&server, id, b"token", post).await, 204);
-    let seen = peer.text_in(77, general, "built").await;
-    assert_eq!(seen.webhook, Some(id));
-    assert_eq!(waiting_posts(&server).await, 0);
 }
 
 #[tokio::test]
@@ -11947,44 +11635,6 @@ async fn a_command_for_a_bot_that_never_connected_is_refused_and_not_sent() {
         .await;
     owner_peer.run_for(Duration::from_millis(300)).await;
     assert_eq!(stored_messages(&server, general).await, before);
-}
-
-#[tokio::test]
-async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    // The owner's app would relay the posts this test leaves waiting.
-    owner_peer.engine.set_relaying(false, owner_peer.clock());
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    let now = now_ms() as i64 / 1000;
-    for (webhook, received_at, content) in [
-        (id as i64, now, "fresh"),
-        (id as i64, now - 25 * 3600, "a day old"),
-        // An earlier entry, so a webhook since deleted.
-        (id as i64 - 1, now, "of no webhook"),
-        // Past the log the sweep reads: a webhook made while it runs.
-        (id as i64 + 1000, now, "of a newer webhook"),
-    ] {
-        sqlx::query(
-            "INSERT INTO webhook_posts (webhook, channel, content, received_at) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(webhook)
-        .bind(general as i64)
-        .bind(content)
-        .bind(received_at)
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    }
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    moose_server::webhooks::forget_removed(&server.app)
-        .await
-        .unwrap();
-    let left: Vec<String> =
-        sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
-            .fetch_all(&server.pool)
-            .await
-            .unwrap();
-    assert_eq!(left, ["fresh", "of a newer webhook"]);
 }
 
 #[tokio::test]
@@ -12366,6 +12016,82 @@ async fn noted(dir: &std::path::Path, message: &moose_bot::Incoming) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_bot_posts_one_text_and_says_why_one_cannot_go() {
+    use moose_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| {
+        matches!(e, moose_bot::Incoming::Ready { .. })
+    })
+    .await;
+    bot_reads(&mut owner_peer, &dir, card, general, P::VIEW_CHANNEL).await;
+    let config = moose_bot::Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: None,
+    };
+    let post = |channel: &str, text: String| {
+        let (dir, config, channel) = (dir.clone(), config.clone(), channel.to_owned());
+        async move {
+            let within = Duration::from_secs(60);
+            let posted = moose_bot::post(&dir, config, &channel, &text, within).await;
+            posted.map_err(|e| e.to_string())
+        }
+    };
+    // While the bot runs from the same folder.
+    let busy = moose_bot::post(
+        &dir,
+        config.clone(),
+        "general",
+        "hello",
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(busy, Err(moose_bot::BotError::Running(_))));
+    drop(outgoing);
+    task.await.unwrap().unwrap();
+
+    let refused = alongside(&mut owner_peer, post("general", "hello".into())).await;
+    assert!(refused.unwrap_err().contains("may not send"));
+    let none = alongside(&mut owner_peer, post("nowhere", "hello".into())).await;
+    assert!(none.unwrap_err().contains("no channel nowhere"));
+
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    let grant = Change::EditBot(pb::EditBot {
+        bot: moose_bot::State::load(&dir)
+            .unwrap()
+            .identity()
+            .as_bytes()
+            .to_vec(),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: may.0,
+        }],
+        card: None,
+    });
+    assert!(owner_peer.engine.change(grant, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    let before = stored_messages(&server, general).await;
+    let long = alongside(&mut owner_peer, post("general", "x".repeat(200_000))).await;
+    assert!(long.unwrap_err().contains("too long"));
+    // By name and by id, one after the other though asked at once.
+    let both = async {
+        tokio::join!(
+            post("#general", "disk full\n".into()),
+            post(&general.to_string(), "disk fine".into())
+        )
+    };
+    let (first, second) = alongside(&mut owner_peer, both).await;
+    first.unwrap();
+    second.unwrap();
+    owner_peer.text(general, "disk full").await;
+    owner_peer.text(general, "disk fine").await;
+    assert_eq!(stored_messages(&server, general).await, before + 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A way to `server`'s gateway that keeps back each request for history,
@@ -13168,19 +12894,43 @@ async fn a_key_change_moves_a_member_key_membership_to_a_new_member_key() {
 
 // -- Sealed sending (decision record 0006) -----------------------------------
 
-/// Texts stored with no sender device: those sent sealed.
+/// What each server answered it stored of sealed requests, as what is stored
+/// doesn't tell how it came.
+static CAME_SEALED: std::sync::Mutex<Vec<(SocketAddr, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes what the server at `addr` says it stored in `answer`.
+fn note_sealed(addr: SocketAddr, answer: &[u8]) {
+    if let Ok(pb::ServerFrame {
+        frame:
+            Some(Frame::Response(pb::Response {
+                result: Some(Reply::MessageAccepted(accepted)),
+                ..
+            })),
+        ..
+    }) = pb::ServerFrame::decode(answer)
+    {
+        let stored = (addr, accepted.id as i64);
+        CAME_SEALED.lock().unwrap().push(stored);
+    }
+}
+
+/// The texts stored that came sealed.
 async fn sealed_texts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device = '' AND NOT control")
+    let came: Vec<i64> = {
+        let all = CAME_SEALED.lock().unwrap();
+        let here = all.iter().filter(|(addr, _)| *addr == server.addr);
+        here.map(|(_, id)| *id).collect()
+    };
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = ANY($1) AND NOT control")
+        .bind(came)
         .fetch_one(&server.pool)
         .await
         .unwrap()
 }
 
+/// The texts stored that came signed in.
 async fn signed_texts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device <> '' AND NOT control")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
+    rows(server).await.len() as i64 - sealed_texts(server).await
 }
 
 #[tokio::test]
@@ -13323,7 +13073,7 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
 }
 
 #[tokio::test]
-async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
+async fn a_member_sends_signed_in_in_slow_mode_and_sealed_again_after_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut alice_peer = Peer::of(&server, &alice, joining()).await;
@@ -13332,32 +13082,34 @@ async fn a_member_sends_signed_in_and_sealed_again_after_it_ended() {
     alice_peer.send(general, "before").await;
     owner_peer.text(general, "before").await;
 
-    // Turned on for an hour, which she hasn't heard of as she writes. She
-    // may read it before or after her text leaves: it asks either way.
     let next = owner_peer.engine.community().unwrap().head_sequence + 1;
-    assert!(owner_peer.engine.signed_sending(general, 1, now_ms()));
-    owner_peer.at_head(next).await;
-    alice_peer.engine.send_text(general, "meanwhile", now_ms());
-    let from = tokio::time::Instant::now();
-    while alice_peer.engine.held_for_signed(general).is_empty() {
-        assert!(from.elapsed() < Duration::from_secs(60), "it didn't ask");
-        alice_peer.run_for(Duration::from_millis(50)).await;
+    for (seconds, text, counts) in [(1, "slowly", (1, 1)), (0, "after", (2, 1))] {
+        let slow = Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        });
+        assert!(owner_peer.engine.change(slow, now_ms()));
+        let at = next + counts.0 as u64 - 1;
+        owner_peer.at_head(at).await;
+        alice_peer.at_head(at).await;
+        // What she wrote before counts.
+        alice_peer.run_for(Duration::from_secs(2)).await;
+        alice_peer.send(general, text).await;
+        let read = alongside(&mut alice_peer, owner_peer.text(general, text)).await;
+        assert_eq!(read.sender, alice.id());
+        let stored = (sealed_texts(&server).await, signed_texts(&server).await);
+        assert_eq!(stored, counts, "{text}");
     }
-    assert_eq!(sealed_texts(&server).await, 1);
-    assert_eq!(signed_texts(&server).await, 0);
-    alice_peer.engine.send_signed(general, now_ms());
-    alongside(&mut owner_peer, alice_peer.text(general, "meanwhile")).await;
-    owner_peer.text(general, "meanwhile").await;
-    assert_eq!(sealed_texts(&server).await, 1);
-    assert_eq!(signed_texts(&server).await, 1);
+    assert_eq!(signers(&server).await, 0);
+}
 
-    assert!(owner_peer.engine.signed_sending(general, 0, now_ms()));
-    owner_peer.at_head(next + 1).await;
-    alice_peer.at_head(next + 1).await;
-    alice_peer.send(general, "after").await;
-    owner_peer.text(general, "after").await;
-    assert_eq!(sealed_texts(&server).await, 2);
-    assert_eq!(signed_texts(&server).await, 1);
+/// How many texts are stored with the device that sent them.
+async fn signers(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device <> '' AND NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
 }
 
 /// The texts a member may name people in: everyone, who is online, `member`
@@ -14067,7 +13819,8 @@ async fn send_and_forget(
             gone = true;
             let url = format!("http://{}/v1/sealed", server.addr);
             let post = reqwest::Client::new().post(url).body(frame);
-            post.send().await.unwrap();
+            let answer = post.send().await.unwrap().bytes().await.unwrap();
+            note_sealed(server.addr, &answer);
         }
         if !gone {
             assert!(tokio::time::Instant::now() < deadline, "not sent in 20 s");
@@ -15943,7 +15696,7 @@ async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing
 }
 
 #[tokio::test]
-async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_for_slow_mode() {
+async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_takes_no_turn() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     bob_peer.engine.set_sealed_sending(true);
     bob_peer.send(general, "whistle").await;
@@ -15996,8 +15749,8 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_fo
     let entry = owner_client.entry(&owner.identity, slow).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
     alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
-    // His texts are two seconds old by now, so the wait is shorter than it
-    // is once his deletion counts.
+    // His texts are older than a deletion made now, which would have him
+    // wait longer if it counted.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     bob_peer.engine.tick(bob_peer.clock());
     let before = bob_peer
@@ -16010,7 +15763,7 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_fo
     let after = bob_peer
         .engine
         .slowmode_wait(general, bob_peer.clock() / 1000);
-    assert!(after > before, "{before} then {after}");
+    assert!(after <= before, "{before} then {after}");
 }
 
 #[tokio::test]
@@ -16091,11 +15844,11 @@ async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_delet
     let alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    // Sent signed in: the device that did so knows that the server knows.
+    // Sent signed in, which the server keeps no word of either.
     laptop.engine.set_sealed_sending(false);
     let now = laptop.clock();
     laptop.engine.send_text(general, "signed", now);
-    assert!(laptop.text(general, "signed").await.server_knows);
+    assert!(!laptop.text(general, "signed").await.server_knows);
     laptop.engine.set_sealed_sending(true);
     let now = laptop.clock();
     laptop.engine.send_text(general, "whistle", now);

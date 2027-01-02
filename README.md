@@ -11,8 +11,8 @@ people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
 Electron) and an Android app (built with Capacitor). The server, `moosed`,
-is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
-and Caddy (for HTTPS).
+is written in Rust and runs beside PostgreSQL, LiveKit (for calls) and
+Caddy (for HTTPS).
 
 ## Features
 
@@ -51,10 +51,10 @@ and Caddy (for HTTPS).
   moderators, limits on how much one member sends in an hour, and signed
   sending for a channel that is misused, all without the server reading
   messages.
-- **Bots and webhooks.** Bots are members with keys of their own, so they
-  read and post encrypted messages only in the channels they are granted;
-  other services post into a channel by webhook, and a member's app or a
-  bot encrypts each post. See [docs/bots.md](docs/bots.md).
+- **Bots.** Bots are members with keys of their own, so they read and post
+  encrypted messages only in the channels they are granted; a script or a
+  monitoring tool posts through one with `moose-bot post`. See
+  [docs/bots.md](docs/bots.md).
 - **Friends.** Add a friend on any server by their address
   (`name@chat.example`), then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
@@ -79,22 +79,21 @@ and Caddy (for HTTPS).
   the disk. Files in a library are published as they are. Songs (MP3, FLAC)
   keep their title, artist, album, track number and cover.
 - **Sign-up in one step.** A new user opens an invite link, types a display
-  name and chooses a password, or a passkey instead where the browser
-  supports one. A server's owner can also let anyone sign up without an
-  invite.
+  name and chooses a password. A server's owner can also let anyone sign up
+  without an invite.
 - **Profiles and statuses.** A picture and a description, end-to-end
   encrypted: only people who read your messages can see them. Be online,
   away, not to be disturbed or offline on all your devices at once, with a
   message that clears by itself. Your display name can change too.
-- **Devices and recovery.** Sign in on another device with your passkey, or
-  your password and account code, or link one by QR code from a signed-in device. Remove a lost
-  device, change your account's keys with your recovery key, replace the
+- **Devices and recovery.** Sign in on another device with your
+  password and account code, or link one by QR code from a signed-in device.
+  Remove a lost device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
-- **Device lock.** Lock what a device keeps with a PIN or a passkey, and on
+- **Device lock.** Lock what a device keeps with a PIN or a password, and on
   Android open it with your fingerprint or face.
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
@@ -143,8 +142,7 @@ is wrong, and every setting.
     your community and yourself. **Invite people** gives you a link that
     works for 7 days; **Options** has others, also one that doesn't expire.
   - As a new user, open an invite link, type what people should call you,
-    and choose a password (or **Use a passkey instead**). That server
-    becomes your home. On a server whose owner turned on open sign-up,
+    and choose a password. That server becomes your home. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
   - **Settings** (the gear beside your name, or your picture at the top on a
     phone) edits your profile. **Privacy and security** there shows where
@@ -168,10 +166,8 @@ is wrong, and every setting.
   app icon for **Servers and invites**, where you also take a server off the
   list. See [android/README.md](android/README.md).
 
-The desktop app signs in with a password and account code, or with your passkey through the
-browser: choose "Use your passkey in the browser" there. The Android app takes
-passkeys from Android 14 on, and through the browser before that. On Android, on
-Windows and as an AppImage the app can get its own updates, if you let it
+On Android, on Windows and as an AppImage the app can get its own updates, if
+you let it
 ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Each release
 has both, except for macOS; their READMEs say how to install them, and how to
 build them from source.
@@ -274,9 +270,6 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Not there yet**
 
 - **iPhones** have no app; use the website there.
-- **Passkeys** don't work in the desktop app, in the Android app before Android
-  14, nor there with a [private server](docs/self-hosting.md#private-mode).
-  Those open the browser for them.
 - **macOS** has no ready app; build it from source.
 - **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 
@@ -334,11 +327,11 @@ cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnin
 node scripts/rust-tests.mjs    # or cargo test --workspace --locked, which takes far longer
 ```
 
-The server's tests need a PostgreSQL that may create databases, a Valkey,
+The server's tests need a PostgreSQL that may create databases
 and the `livekit-server` binary at the version
 [deploy/compose.yaml](deploy/compose.yaml) names. With Docker,
-`scripts/test-db.sh` starts throwaway PostgreSQL and Valkey containers and
-prints the variables for them, and the LiveKit binary can be copied out of
+`scripts/test-db.sh` starts a throwaway PostgreSQL container and
+prints the variable for it, and the LiveKit binary can be copied out of
 its image:
 
 ```sh
@@ -429,8 +422,8 @@ machines they can run at once.
   other members' devices, not from the server.
 - **Calls** go through LiveKit, which forwards frames it can't decrypt: each
   device in a call makes its own key and gives it to each other one directly.
-- **Accounts** sign in with a passkey or an OPAQUE password, so the server
-  never learns either. Keys live only on your devices and in a vault
+- **Accounts** sign in with an OPAQUE password, so the server never
+  learns it. Keys live only on your devices and in a vault
   encrypted under them; a recovery key lets you replace keys a thief holds.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own
@@ -472,32 +465,28 @@ machines they can run at once.
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
   mode, of everything written in a library and every file published there
-  (kept with each), of a pin, of a
-  webhook's message that an app passes on, when an app
+  (kept with each), of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
   network address, whoever runs a server can often tell the sender of the
   others too.
 
-  A moderator can also have one channel's texts sent signed in for 1, 8 or 24
-  hours, when somebody misuses it: the server then sees who writes there for
-  that time, not what, and nothing written before. The app sends a text signed
-  in also when it is over its hourly limit or the server gives it no other
-  way. Of every ordinary text a member's app sends signed in, also one over
-  the limit, and with signed sending on or not, the server keeps who sent it
-  for 7 days and then forgets it. Copies on other servers never get it;
-  backups made in those days hold it. Texts in channels with slow mode and in
-  libraries, pin lists, and what bots and webhooks post keep their sender as
-  before. Whoever runs the server can have noted it meanwhile, and what time
-  and network address tell stays as above.
+  The app sends a text signed in where slow mode is on, when it is over its
+  hourly limit, and when the server gives it no other way. The server then
+  sees who sent it as it arrives, and doesn't keep it: it is stored as any
+  other, and backups and copies on other servers don't say who wrote it. In
+  slow mode the server notes until when somebody can't write again in that
+  channel, under a hash, and deletes that once the time is over. The app says
+  so where slow mode is on. A server that wants to see who writes where it is
+  off gets nothing until you say so. Messages in libraries, pin lists, and
+  what bots post keep their sender.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't
   keep it: the stored message, the copies other servers hold and new
   backups don't say who wrote it. Someone who controls the server while
-  you write can still see it. A channel in slow mode is the exception:
-  there the sender is kept with the message.
+  you write can still see it.
   So that nobody fills the server's space for files alone, it remembers, in
   memory only, how many megabytes of files each person sent in the last 30
   to 60 days.

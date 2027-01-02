@@ -2755,7 +2755,7 @@ test("the person's word that they didn't sign out holds from then on, on a locke
   await device(context, false, { token: "a token", identity: JSON.stringify({ document: "AQ" }) });
   const app = await tab(context);
   const { signIn, epoch } = await marksOf(app.page);
-  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" }, passkey: null }));
+  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" } }));
   // Left by a sign-out that the end of the app cut short.
   const at = await app.page.evaluate(
     async ([signIn, epoch]) => {
@@ -2910,7 +2910,7 @@ test("where the account itself went with a damage and only its sign-in is left, 
 test("a device that went back to before a damage says so while it is locked", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  await ask(app, { op: "lockSet", pin: null, passkey: { credentialId: "AQID", salt: Buffer.alloc(32, 1).toString("base64url"), prf: Buffer.alloc(32, 2).toString("base64url") } });
+  await ask(app, { op: "lockSet", pin: { pin: "482913" } });
   await app.page.close();
   for (const [more, back] of [[{}, undefined], [{ back: Date.now() - 86_400_000, kept: "/home/ada/Mended", made: Date.now() - 86_400_000 }, true]] as const) {
     await context.addInitScript((more) => Object.assign(globalThis, { ways: { mendStart: { mended: 1, whole: true, ...more } } }), more);
@@ -3779,7 +3779,7 @@ test("a ban pressed as another community opens bans nobody there, and says so", 
       await serve({ op: "switch", host: home });
       await serve(ban, home);
       await serve({ op: "switch", host: hub });
-      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, webhooks: false, since: null };
+      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, since: null };
       const why = [];
       for (const request of [ban, { op: "remove", removal }]) why.push(await serve(request, home).then(() => "done", (e: Error) => e.message));
       return { acts, why };
@@ -4220,7 +4220,7 @@ test("a move still reaches the new server when the old one is signed in to again
   await app.worker.evaluate(
     ([home, to]) => {
       const { inside } = globalThis as any;
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -4257,7 +4257,7 @@ test("a conversation isn't moved to another server while a call goes on in it", 
         const s = c.spaces.get(room);
         const person = { id: "ana", name: "Ana", nickname: "", address: "ana@there.example" };
         const channel = { id: 1, kind: "text", canView: true, voice: (call?.who ?? []).map((identity) => ({ identity, device: identity })), callStarted: call ? Date.now() - call.began : null };
-        const lists = { categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const lists = { categories: [], roles: [], bans: [], invited: [], automod: [], replicaServers: [] };
         s.screen.view = { member: true, me: "me", community: { ...lists, name: "", channels: [channel], members: [person] } };
         s.screen.messages = { 1: [{ serverTime: Date.now() / 1000 }] };
         let asked = 0;
@@ -4339,7 +4339,7 @@ test("an account that owns its server's community is told how the machine does, 
     app.worker.evaluate(
       ([home, owner, permissions]) => {
         const c = (globalThis as any).inside.conns.get(home);
-        const lists = { channels: [], categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const lists = { channels: [], categories: [], roles: [], bans: [], invited: [], automod: [], replicaServers: [] };
         const view = { member: true, community: { ...lists, name: "Book club", permissions, members: [{ id: "me", owner, name: "Bea" }, { id: "ada", owner: !owner, name: "Ada" }] }, me: "me" };
         c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
         c.screen.view = view;
@@ -4430,7 +4430,7 @@ test("the servers named to keep a community's copy say how it is, and one that d
   await app.worker.evaluate(
     ([home, ...named]) => {
       const { inside } = globalThis as any;
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: named, revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -4460,7 +4460,7 @@ test("copies can still be stopped once the community's server keeps none for its
       if (m?.type === "screen" && m.change?.set && "copies" in m.change.set) (globalThis as any).copies = m.change.set.copies;
       return (post as any).call(globalThis, m, ...rest);
     };
-    const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+    const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
     const community = { ...lists, name: "Book club", permissions: "2", replicaServers: ["one.example"], revealingInvites: 0 };
     const view = { member: true, community, me: "me", hiding: false };
     const c = inside.conns.get(home);
@@ -4486,7 +4486,7 @@ test("a move says while the new server can't be reached, and stops saying it onc
         if (m?.type === "screen" && m.change?.set && "moveWaits" in m.change.set) (globalThis as any).waits = m.change.set.moveWaits;
         return (post as any).call(globalThis, m, ...rest);
       };
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -5358,7 +5358,7 @@ test("a community read from a copy goes back to its server, however often that c
   const app = await tab(context);
   await app.worker.evaluate(
     ([home, copy]) => {
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", root: "root", permissions: "0", replicaServers: [copy], revealingInvites: 0 };
       const s = (globalThis as any).inside.sessionOf(home);
       s.session.view = () => JSON.stringify({ member: true, community, me: "me", hiding: false });
@@ -6941,7 +6941,7 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
       async () => {
         const tab = tabs.find((t) => t.opened && t.asks === 0);
         if (!tab || disk.full || disk.store !== "well") return;
-        did.push(`  ${await tab.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" }, passkey: null }).then(() => "set", (e: any) => e.message))}`);
+        did.push(`  ${await tab.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" } }).then(() => "set", (e: any) => e.message))}`);
       },
     ],
   ];
@@ -7065,8 +7065,11 @@ test("no server is asked to make an account where this device has no room for it
     const g = globalThis as any;
     g.asked = [];
     g.fetch = async (url: string) => {
-      g.asked.push(String(url).split("/").at(-1));
-      return Response.json({ ceremony: "c", options: {}, token: "t" });
+      const step = String(url).split("/").at(-1);
+      g.asked.push(step);
+      // Until the test lets it go on.
+      if (step === "start") await g.held;
+      return Response.json({ ceremony: "c", response: "r", token: "t" });
     };
     await g.inside.serve({ op: "init" });
     g.asked = [];
@@ -7078,17 +7081,22 @@ test("no server is asked to make an account where this device has no room for it
       const said = await g.inside.serve(request).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => /^(start|finish)$/.test(each))];
     }, request);
-  const start = { op: "passkeyStart", displayName: "Ada", admission: { open: true } };
-  const finish = { op: "passkeyFinish", credentialId: "AQ", prfOutput: "AQ", credential: {} };
+  const make = { op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" };
   await free(30e6);
-  expect(await asks(start)).toEqual(["The disk is full.", []]);
+  expect(await asks(make)).toEqual(["The disk is full.", []]);
   await free(3e9);
-  expect(await asks(start)).toEqual(["done", ["start"]]);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.held = new Promise<void>((goOn) => (g.goOn = goOn));
+  });
+  const making = asks(make);
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).asked.includes("start"))).toBe(true);
   // As it has been full before, clearly more is to be free again; what is free is asked for only now and then while there is plenty.
   await app.page.waitForTimeout(2_100);
   await free(30e6);
   await app.page.waitForTimeout(8_100);
-  expect(await asks(finish)).toEqual(["The disk is full.", ["start"]]);
+  await app.worker.evaluate(() => (globalThis as any).goOn());
+  expect(await making).toEqual(["The disk is full.", ["start"]]);
   await free(3e9);
   // Something was made for it by then, so nothing says that nothing was.
   const refused = await app.worker.evaluate(async () => {
@@ -7101,10 +7109,9 @@ test("no server is asked to make an account where this device has no room for it
   });
   expect(refused).toMatch(/^This device is full\. .* on it, then try again\.$/);
   await app.page.evaluate(() => ((globalThis as any).ways.mendNew = { error: "later" }));
-  expect(await asks(finish)).toEqual([expect.stringMatching(/couldn't put away what was stored here before/), ["start"]]);
-  // The passkey made for it is still good.
+  expect(await asks(make)).toEqual([expect.stringMatching(/couldn't put away what was stored here before/), ["start", "start"]]);
   await app.page.evaluate(() => ((globalThis as any).ways.mendNew = { mended: 0 }));
-  expect(await asks(finish)).toEqual(["done", ["start", "finish"]]);
+  expect(await asks(make)).toEqual(["done", ["start", "start", "start", "finish"]]);
 });
 
 test("no server is asked to make an account where the browser doesn't take what one needs", async ({ context }) => {
@@ -7113,7 +7120,7 @@ test("no server is asked to make an account where the browser doesn't take what 
     const g = globalThis as any;
     await g.inside.serve({ op: "init" });
     g.asked = [];
-    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", options: {} }));
+    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ code: "NO", message: "Not today." }, { status: 400 }));
     const { put } = IDBObjectStore.prototype;
     IDBObjectStore.prototype.put = function (...args) {
       if (g.full && args[0]?.length > 500_000) throw new DOMException("No room.", "QuotaExceededError");
@@ -7124,14 +7131,14 @@ test("no server is asked to make an account where the browser doesn't take what 
     app.worker.evaluate(async (full) => {
       const g = globalThis as any;
       g.full = full;
-      const said = await g.inside.serve({ op: "passkeyStart", displayName: "Ada", admission: { open: true } }).then(() => "done", (e: Error) => e.message);
+      const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
       return [said, g.asked.filter((each: string) => each === "start")];
     }, full);
   expect(await asks(true)).toEqual(["This device is full. Free up some space on it, then try again. Nothing was changed.", []]);
   // Nor where this tab's storage was closed for good.
   await app.worker.evaluate(() => (globalThis as any).inside.store().close());
   expect(await asks(true)).toEqual([expect.stringContaining("This device is full."), []]);
-  expect(await asks(false)).toEqual(["done", ["start"]]);
+  expect(await asks(false)).toEqual(["Not today.", ["start"]]);
   // Nothing of the try is left.
   expect(
     await app.page.evaluate(
@@ -7153,13 +7160,13 @@ test("a first page whose storage was closed for good makes no account over one m
     const g = globalThis as any;
     await g.inside.serve({ op: "init" });
     g.asked = [];
-    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", options: {} }));
+    g.fetch = async (url: string) => (g.asked.push(String(url).split("/").at(-1)), Response.json({ ceremony: "c", response: "r" }));
     g.inside.store().close();
   });
   await device(context);
   const said = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const said = await g.inside.serve({ op: "passkeyStart", displayName: "Ada", admission: { open: true } }).then(() => "done", (e: Error) => e.message);
+    const said = await g.inside.serve({ op: "passwordRegister", displayName: "Ada", admission: { open: true }, password: "correct horse battery staple" }).then(() => "done", (e: Error) => e.message);
     return [said, g.asked.includes("start")];
   });
   expect(said).toEqual([expect.not.stringMatching(/^done$/), false]);
@@ -7524,7 +7531,7 @@ test("a vault that never comes holds up neither a move nor what the recovery key
       left,
       checked: await does({ op: "checkRecovery", recovery: "key one" }),
       password: await does({ op: "changePassword", current: "", next: password, recovery: "key one" }),
-      keys: await does({ op: "changeKeysStart", recovery: "key one", passkey: false, password }),
+      keys: await does({ op: "changeKeys", recovery: "key one", password }),
       recovery: await does({ op: "changeRecovery", recovery: "key one" }),
       now: saved().recovery,
       marked: saved().accountUnsure,
@@ -9166,39 +9173,6 @@ test("a deleted thread's replies go before a failover is settled too, also those
   await says(app, HOME, { space: "7", through: [1, 5] });
   await expect.poll(() => settled(app)).toEqual([1]);
   await expect.poll(() => keeps(app)).toEqual(["an old reply", "four", "one", "the last", "three", "two"]);
-});
-
-test("what a webhook that is gone posted is nobody's own words, in a notification, in search and after a start", async ({ context }) => {
-  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, notify: { on: true, text: true, levels: { [HUB]: "all" }, push: null, tokens: {} } });
-  const app = await tab(context);
-  await app.worker.evaluate(() => {
-    const { postMessage: tell } = globalThis;
-    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push([m.title, m.body]), tell(m, ...more))) as typeof tell;
-  });
-  const members = [{ id: "bea", identity: "", name: "Bea", nickname: "", roles: [] }];
-  const community = { name: "Quilting", members, channels: [{ id: 1, kind: "text", name: "general", topic: "", canView: true, voice: [] }], webhooks: [{ id: 7, channel: 1, name: "Weather" }] };
-  await says(app, HUB, { space: "", community, events: [{ type: "signedIn", member: true }] });
-  const now = ago(0);
-  const posts = [message(1, "word own", { serverTime: now }), message(2, "word hook", { serverTime: now, webhook: 7 }), message(3, "word left", { serverTime: now, webhook: 8 }), message(4, "word gone", { serverTime: now, webhook: null, webhookGone: true })];
-  await says(app, HUB, { space: "", events: posts });
-  const removed = "A webhook that was removed";
-  const by = (name: string) => `${name} in #general (Quilting)`;
-  await expect
-    .poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? []))
-    .toEqual([[by("Bea"), "word own"], [by("Weather"), "word hook"], [by(removed), "word left"], [by(removed), "word gone"]]);
-  const relayed = async (at: Tab) => {
-    const { hits } = (await ask(at, { op: "search", query: "word", everywhere: true, limit: 10 })) as { hits: { id: number; relayed: string | null }[] };
-    return hits.map((h) => [h.id, h.relayed]).sort(([a], [b]) => (a as number) - (b as number));
-  };
-  const all = [[1, null], [2, "Weather"], [3, removed], [4, removed]];
-  await expect.poll(() => relayed(app)).toEqual(all);
-  await save(app);
-  await app.page.close();
-  const next = await tab(context);
-  await says(next, HUB, { space: "", community });
-  await expect.poll(() => relayed(next)).toEqual(all);
-  const kept = await next.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).screen.messages[1].map((m: any) => [m.id, m.webhook ?? null, !!m.webhookGone]), HUB);
-  expect(kept).toEqual([[1, null, false], [2, 7, false], [3, 8, false], [4, null, true]]);
 });
 
 test("what a takeover left open stays open once the person says so, also in a community that isn't shown", async ({ context }) => {

@@ -9,10 +9,32 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open the community's files with the new server.
+can't open the community's files with the new server. One server process now
+serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
+do nothing any more, and the update removes the Valkey container.
+
+### Removed
+
+- **Webhooks are gone:** they were the one feature where the server read what
+  was posted. Their addresses answer no more, and posts still waiting are
+  dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
+  What they posted before shows as a message of the member whose app passed it
+  on.
+- **Passkeys.** You sign in with your name, password and account code, or with
+  your recovery key. If yours has only a passkey, set a password before you
+  update: after that only the recovery key signs it in. A device that a passkey locks
+  doesn't open after the update: lock it with a PIN or password first.
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
+- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Added
 
+- `moose-bot post` sends one message, a line or a file's text, as a bot and
+  ends: for scripts and monitoring tools.
+- Each release has the bot program for Linux on x86-64 ready to download.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -36,15 +58,15 @@ can't open the community's files with the new server.
 - **The app asks now and then whether you still have your recovery key:** 30
   days after you saved it, 90 days after that, then twice a year.
 
-### Removed
-
-- **Getting an account back through friends.** You get back in with another
-  device that is signed in, your password or your recovery key. If you chose
-  friends for this, they can't help any more: make sure you have your
-  recovery key.
-
 ### Changed
 
+- A second `moose-bot run` from one bot's folder is refused: the two spoiled
+  each other's saved state.
+- One server process serves a server. A second one started on the same
+  database stops at once and says that another serves it.
+- How many megabytes of files each person sent lately is now kept in the
+  database, under a mark that doesn't name them, so a restart gives nobody
+  more room. Backups leave it out.
 - In a new community, members no longer make invites unless you let them. In
   one you have already, nothing changes: take **Create invites** from
   everyone under **Roles** if you want the same.
@@ -57,6 +79,16 @@ can't open the community's files with the new server.
   One person can open about 200 GB of them an hour, or more where the files are
   very large.
 - Backups no longer hold who used how much of their hourly limits.
+- **The server no longer keeps who wrote a community's text,** also where it was
+  sent signed in: in slow mode, over the hourly limit, or for want of another
+  way. It kept that for 7 days before, and in slow mode as long as the message.
+  Libraries, pin lists and bots are as they were.
+- In slow mode the app says that the server sees who writes there while it is
+  on. Deleting a message doesn't let you write again sooner.
+- Where a server wants to see who writes in a channel without slow mode, your
+  message waits until you choose **Send** or **Keep as draft**.
+- Whoever moderates is still told when many messages can't be opened, and can
+  remove them. The app no longer says whom the server names as their sender.
 
 ### Fixed
 

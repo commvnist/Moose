@@ -67,8 +67,6 @@ export const ORDER = [
   "edit-left",
   "password-changed",
   "key-taken",
-  "passkey-added",
-  "passkey-removed",
   "new-sign-in",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",
@@ -85,7 +83,6 @@ export const ORDER = [
   "low-room",
   "server-trouble",
   "server-needs-owner",
-  "no-password",
   // It never ends in a browser's tab, so all that does goes before it: what
   // gets someone back in once their data is deleted most of all. But it goes
   // before tips.
@@ -95,7 +92,7 @@ export const ORDER = [
 
 /// Those that lose nothing by waiting, on a phone, while something else stands
 /// open in the conversation. One about someone else in the account never waits.
-const WAIT = ["recovery-key-ask", "forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
+const WAIT = ["recovery-key-ask", "forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "notifications"];
 export const canWait = ({ id }: NoticeItem) => WAIT.includes(id.split(":")[0]);
 
 const placeOf = ({ id, place }: NoticeItem) => (ORDER.indexOf(place ?? id.split(":")[0]) + 1 || ORDER.length + 1);

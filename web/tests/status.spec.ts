@@ -365,7 +365,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
     community: {
       ...{ name: "Book club", root: "", namesKey: null, categories: [], members, roles: [], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
       ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false },
-      ...{ offeredTo: null, permissions: 1, webhooks: [] },
+      ...{ offeredTo: null, permissions: 1 },
       channels: [
         {
           ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },
@@ -394,7 +394,7 @@ async function open(page: Page, first: Screen) {
         self.show = (set) => postMessage({ type: "screen", change: { set } });
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);
-          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false } }[request.op] ?? null;
+          const value = { init: { account: true }, lockState: { pin: null, idle: 0, remote: false } }[request.op] ?? null;
           postMessage({ id, reply: { ok: true, value } });
           if (request.op === "init") self.show(${JSON.stringify(first)});
         };`,

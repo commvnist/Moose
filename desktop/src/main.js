@@ -107,7 +107,7 @@ function appHeaders(/** @type {URL} */ url) {
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
     "permissions-policy":
-      "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(self), geolocation=()",
+      "microphone=(self), camera=(self), geolocation=()",
   };
 }
 

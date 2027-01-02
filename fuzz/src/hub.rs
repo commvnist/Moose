@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use moose_client::Engine;
-use moose_log::community::{
-    ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
-    invite_code_hash,
-};
 use moose_crypto::keys::PublicKey;
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
+};
+use moose_log::community::{
+    ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
+    invite_code_hash,
 };
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
@@ -444,7 +444,6 @@ impl Hub {
                     through: vec![],
                 })
             }
-            Request::GetWebhookPosts(_) => Answer::WebhookPosts(Default::default()),
             Request::GatherReports(_) => Answer::GatheredReports(Default::default()),
             Request::GetSendTokens(_) => refused(ErrorCode::Unavailable),
             Request::CreateUpload(_) => Answer::UploadReady(pb::UploadReady {
