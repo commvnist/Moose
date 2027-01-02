@@ -296,6 +296,18 @@ fn a_program_gets_only_its_own_environment_and_gives_what_it_says() {
             .unwrap_err()
             .is(Kind::Gone)
     );
+    // Both of what it says, where both are wanted.
+    let mut both = Bucket::new(1_000);
+    let ending = Program::new("ls", ["/", "/nothing/there"])
+        .all_to_stdout()
+        .pour(&stop, &mut both)
+        .unwrap();
+    let said = String::from_utf8_lossy(&both.take()).into_owned();
+    assert!(!ending.status.success() && ending.said.is_empty());
+    assert!(
+        said.contains("tmp") && said.contains("/nothing/there"),
+        "{said}"
+    );
     // It is no shell: this is one word.
     assert_eq!(
         Program::new("echo", ["$HOME; `id`"])

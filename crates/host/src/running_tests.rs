@@ -7,12 +7,14 @@ use crate::{
         self, VOLUME,
         tests::{KEY, known, opener},
     },
-    change, key,
+    change,
+    fault::Fault,
+    key,
     machine::{
         Access, Machine,
         made_up::{
             End, MadeUp, Page, Way, World,
-            docker::{Container, volume_folder},
+            docker::{Answers, Container, volume_folder},
         },
     },
     output::{Exit, Talk},
@@ -207,10 +209,47 @@ fn settings_of(env: &str) -> settings::Settings {
     crate::machine::settings_in(env)
 }
 
-fn server(make: impl FnOnce(&mut World)) -> MadeUp {
+pub fn server(make: impl FnOnce(&mut World)) -> MadeUp {
     let world = SERVER.another();
     world.with(make);
     world
+}
+
+// ---- For the tests of other modules ----
+
+/// This server, where a program in a container answers so if `word` is among
+/// what it is asked.
+pub fn with_answer(word: &'static str, answer: Result<&str, Fault>) -> MadeUp {
+    let answer = answer.map(str::to_string);
+    server(|w| {
+        let answers: Answers =
+            Arc::new(move |args, _| args.contains(&word).then(|| answer.clone()));
+        w.docker.answers.insert(0, answers);
+    })
+}
+
+/// Whether a line that somebody was told holds this.
+pub fn says_to(world: &MadeUp, text: &str) -> bool {
+    world.with(|w| w.terminal.said.iter().any(|said| said.contains(text)))
+}
+
+/// A setting of the set that runs and of the owner's `.env`, without a change.
+pub fn set_by_hand(world: &MadeUp, name: &str, value: &str) {
+    world.with(|w| {
+        let places = Places::default();
+        let set = places.set(known(w).current.unwrap()).join(".env");
+        for path in [places.env(), set] {
+            let text = w.disk.text(&path).unwrap();
+            let text = format!("{name}={value}\n{text}");
+            w.disk.set_with(&path, text.as_bytes(), Access::SECRET);
+        }
+    });
+}
+
+pub fn in_state(world: &MadeUp, change: impl FnOnce(&mut State)) {
+    let machine = world.machine();
+    let lock = locks::take_now(&machine, "a test").unwrap();
+    Store::open(&machine, &lock).unwrap().write(change).unwrap();
 }
 
 fn owner(w: &World) -> String {

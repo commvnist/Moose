@@ -112,7 +112,11 @@ pub enum Accounts {
     List,
     Suspend(String),
     Resume(String),
-    Delete(String),
+    /// `owner`: also one whose account owns a community here.
+    Delete {
+        name: String,
+        owner: bool,
+    },
 }
 
 /// Long work that the timer starts, in a unit of its own.
@@ -153,6 +157,7 @@ sudo moose <command>
   accounts                    list the accounts on this server
   accounts suspend|resume|delete <name>
                               shut one out, let it back in, or delete it for good
+                              (--owner: also one that owns a community here)
   notice                      send a test to the address that hears of trouble
   uninstall [--delete-data]   stop the server; its data stays, or goes for good
   version                     which version this program is";
@@ -339,19 +344,24 @@ fn accounts(words: &mut Words) -> Result<Accounts, String> {
     let Some(what) = words.next() else {
         return Ok(Accounts::List);
     };
+    let owner = what == "delete" && words.flag("--owner");
     let make = match what.as_str() {
         "suspend" => Accounts::Suspend,
         "resume" => Accounts::Resume,
-        "delete" => Accounts::Delete,
+        "delete" => |name| Accounts::Delete { name, owner: false },
         _ => {
             return Err(format!(
                 "accounts doesn't know {what}, only suspend, resume and delete"
             ));
         }
     };
-    Ok(make(words.next().ok_or(format!(
-        "accounts {what} needs the account's name"
-    ))?))
+    let name = words
+        .next()
+        .ok_or(format!("accounts {what} needs the account's name"))?;
+    Ok(match make(name) {
+        Accounts::Delete { name, .. } => Accounts::Delete { name, owner },
+        other => other,
+    })
 }
 
 /// The words after the command, taken one after another. What is left at the
@@ -518,7 +528,17 @@ mod tests {
             ),
             (
                 "accounts delete ann",
-                Accounts(super::Accounts::Delete("ann".into())),
+                Accounts(super::Accounts::Delete {
+                    name: "ann".into(),
+                    owner: false,
+                }),
+            ),
+            (
+                "accounts delete ann --owner",
+                Accounts(super::Accounts::Delete {
+                    name: "ann".into(),
+                    owner: true,
+                }),
             ),
             ("work backup", Work(super::Work::Backup)),
         ] {

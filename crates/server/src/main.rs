@@ -79,7 +79,9 @@ async fn main() -> std::process::ExitCode {
         Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
         Some("status") => {
-            if moose_server::health::status(&config).await {
+            // For `moose doctor`, which reads the lines whatever they say.
+            let print = std::env::args().nth(2).is_some_and(|arg| arg == "--print");
+            if moose_server::health::status(&config).await || print {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE

@@ -22,10 +22,12 @@
 //!   was cut off and keeps the server as its owner wants it.
 //! - [`settings`], [`change`], [`private`], [`update`]: the owner's `.env`, and
 //!   the commands that change the server.
+//! - [`told`]: what the owner's app says of the machine.
+//! - [`doctor`], [`logs`], [`accounts`], [`notice`]: what an owner looks at and
+//!   asks for at the keyboard.
 //! - [`words`], [`output`], [`log`]: what a person types, and what they are told.
 //!
-//! Still to come, each as a module of its own: `restore` and `export`, `told`
-//! and `doctor`.
+//! Still to come, each as a module of its own: `restore` and `export`.
 //!
 //! Rules for all of it: no shell starts a program, only a list of arguments; no
 //! secret is in an argument, in the log or in a [`fault::Fault`]; a file with a
@@ -34,15 +36,19 @@
 
 #![deny(unsafe_code)]
 
+pub mod accounts;
 pub mod backup;
 pub mod change;
 pub mod commands;
 pub mod copies;
+pub mod doctor;
 pub mod fault;
 pub mod keep;
 pub mod key;
 pub mod log;
+pub mod logs;
 pub mod machine;
+pub mod notice;
 pub mod output;
 pub mod pipe;
 pub mod places;
@@ -55,6 +61,7 @@ pub mod state;
 pub mod switch;
 pub mod tick;
 pub mod time;
+pub mod told;
 pub mod update;
 pub mod words;
 

@@ -23,7 +23,7 @@ use crate::{
     key, log,
     machine::{Access, Machine, Other, Secret},
     output::{Exit, Talk, Trouble},
-    state::{self, Failure, State, Store, locks},
+    state::{self, Failure, State, Store, Word, locks},
     time::Moment,
     words,
 };
@@ -110,14 +110,18 @@ fn place_in(machine: &Machine, folder: &Path) -> Done<Option<Place>> {
     })
 }
 
+/// Every how many hours.
+pub fn every(settings: &BTreeMap<String, Secret>) -> u64 {
+    backup::number(settings, "MOOSE_COPY_EVERY", (1, 168), 1)
+}
+
 /// Whether the run each minute is to start copying: there is a backup that
 /// hasn't got there, and `MOOSE_COPY_EVERY` hours are over. `place` is asked
 /// beside it.
 pub fn is_due(state: &State, settings: &BTreeMap<String, Secret>, now: Moment) -> bool {
-    let hours = backup::number(settings, "MOOSE_COPY_EVERY", (1, 168), 1);
     state.backup.last.is_some()
         && state.backup.last != state.backup.copied_last
-        && is_over(state.backup.copy_tried, hours * 3_600, now)
+        && is_over(state.backup.copy_tried, every(settings) * 3_600, now)
 }
 
 // ---- What is being read ----
@@ -314,7 +318,13 @@ fn note(machine: &Machine, began: Moment, done: &Done<String>) -> Done {
             Err(fault) => {
                 let since = backup.copy_failed.take().map_or(began, |f| f.since);
                 let why = fault.what.clone();
-                backup.copy_failed = Some(Failure { since, why });
+                let word = match fault.kind {
+                    Kind::Full => Word::DiskFull,
+                    Kind::Away => Word::Unreachable,
+                    Kind::Refused => Word::Refused,
+                    _ => Word::Other,
+                };
+                backup.copy_failed = Some(Failure { since, why, word });
                 backup.copy_tried = Some(began);
             }
         }

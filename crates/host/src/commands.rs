@@ -1,8 +1,9 @@
 //! From the words typed to what is done and the number the program ends with.
 
 use crate::{
-    backup, change, copies, key,
+    accounts, backup, change, copies, doctor, key, logs,
     machine::Machine,
+    notice,
     output::{Exit, Talk, Trouble},
     private, release, tick, update,
     words::{self, Command, Work},
@@ -36,6 +37,10 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::Tick => return tick::tick(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
         Command::Releases { forget } => return release::command(machine, forget),
+        Command::Doctor => return doctor::command(machine),
+        Command::Logs { of, follow } => return logs::command(machine, of.as_deref(), follow),
+        Command::Accounts(what) => return accounts::command(machine, &what),
+        Command::Notice => return notice::command(machine),
         _ => {
             return talk.trouble(&Trouble::as_before(
                 "This program can't do that yet: sudo moose does",

@@ -9,8 +9,9 @@ use crate::{
 };
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
+    fs::File,
     io::{self, Read, Write},
-    os::unix::process::CommandExt,
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     thread::{self, JoinHandle},
@@ -43,6 +44,8 @@ pub struct Program {
     name: String,
     input: Vec<u8>,
     limit: Option<Duration>,
+    /// Its stderr goes where its stdout does.
+    together: bool,
 }
 
 /// How a program ended, and what it said to stderr.
@@ -91,6 +94,7 @@ impl Program {
             name,
             input: Vec::new(),
             limit: None,
+            together: false,
         }
     }
     pub fn args<A: AsRef<std::ffi::OsStr>>(mut self, args: impl IntoIterator<Item = A>) -> Program {
@@ -106,6 +110,13 @@ impl Program {
         self.input = input.to_vec();
         self
     }
+    /// What it says to stderr goes where its stdout does, in the order in which
+    /// it was written, and nothing of it into [`Ending::said`]. For
+    /// [`pour`](Program::pour) alone.
+    pub fn all_to_stdout(mut self) -> Program {
+        self.together = true;
+        self
+    }
     /// It is ended after that.
     pub fn limit(mut self, limit: Duration) -> Program {
         self.limit = Some(limit);
@@ -114,6 +125,10 @@ impl Program {
 
     fn start(&mut self) -> Done<Child> {
         self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.spawn()
+    }
+
+    fn spawn(&mut self) -> Done<Child> {
         self.command.spawn().map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => {
                 Fault::new(Kind::Gone, format!("{} isn't installed", self.name))
@@ -133,9 +148,23 @@ impl Program {
         } else {
             Stdio::piped()
         });
-        let mut child = self.start()?;
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let joined = self.together.then(io::pipe).transpose()?;
+        let (mut child, stdout) = match joined {
+            None => {
+                let mut child = self.start()?;
+                let stdout = child.stdout.take().map(OwnedFd::from);
+                (child, stdout)
+            }
+            Some((ours, its)) => {
+                self.command.stdout(its.try_clone()?).stderr(its);
+                let child = self.spawn();
+                // It holds its ends until then, and ours would wait for them.
+                self.command.stdout(Stdio::null()).stderr(Stdio::null());
+                (child?, Some(OwnedFd::from(ours)))
+            }
+        };
+        let stdout = stdout.map(File::from);
+        let (stdin, stderr) = (child.stdin.take(), child.stderr.take());
         let mut guard = Guard { child: Some(child) };
         thread::scope(|scope| {
             let feed = scope.spawn(move || {

@@ -14,10 +14,13 @@ use crate::{
     state::{self, SetNumber, State, Store, Version, What, locks},
     switch::{self, Plan},
     tick,
+    time::Moment,
 };
 
 /// How many nights in a row a call may put a new version off.
 const NIGHTS: u32 = 3;
+/// The button in the app that asks for the next version.
+const UPDATE: &str = "update";
 
 /// Where this server's versions come from.
 fn releases(machine: &Machine) -> Done<Releases<'_>> {
@@ -160,12 +163,19 @@ fn prepare(
 // ---- At night ----
 
 /// When in the night before `now` it is time, by the machine's own clock.
-fn last_time(machine: &Machine, settings: &Settings) -> Done<crate::time::Moment> {
+fn last_time(machine: &Machine, settings: &Settings) -> Done<Moment> {
     const DAY: i64 = 86_400;
     let now = machine.clock.now();
     let local = now.0 + machine.clock.ahead()?;
     let gone = (local - settings::update_time(settings)).rem_euclid(DAY);
-    Ok(crate::time::Moment(now.0 - gone))
+    Ok(Moment(now.0 - gone))
+}
+
+/// The first time at or after `from` at which new versions are installed.
+pub fn next_time(machine: &Machine, settings: &Settings, from: Moment) -> Done<Moment> {
+    let local = from.0 + machine.clock.ahead()?;
+    let wait = (settings::update_time(settings) - local).rem_euclid(86_400);
+    Ok(Moment(from.0 + wait))
 }
 
 /// Whether the run each minute is to start the night's work: once a night, or
@@ -214,13 +224,29 @@ pub fn night(machine: &Machine, talk: &Talk, releases: &Releases, typed: &[Strin
     } else if is_in_call(machine)? {
         return Ok(());
     }
-    let wait = Wait::of(&settings, is_pressed(machine)?);
+    let wait = Wait::of(&settings, run::is_asked(machine, UPDATE)?);
     let Some(release) = releases.waited(store.state(), &wait)? else {
-        return Ok(store.write(|s| s.nights.waits = false)?);
+        let none = store.state().held.is_some()
+            || release::offers(machine, store.state(), &wait)?.is_empty();
+        let in_vain = wait.asked && none;
+        if in_vain {
+            run::forget_button(machine, UPDATE)?;
+        }
+        let now = machine.clock.now();
+        return Ok(store.write(|s| {
+            s.nights.waits = false;
+            if in_vain {
+                s.nights.asked_nothing = Some(now);
+            }
+        })?);
     };
     if let Err(fault) = change::ready(machine, store.state()) {
         let what = format!("{} wasn't installed: {}", release.version(), fault.what);
-        return Ok(store.write(|s| s.say = Some(what))?);
+        let now = machine.clock.now();
+        return Ok(store.write(|s| {
+            s.say = Some(what);
+            s.nights.stuck = s.nights.stuck.or(Some(now));
+        })?);
     }
     if !waits && store.state().nights.put_off < NIGHTS && is_in_call(machine)? {
         log::note(machine, "People are in a call, so the new version waits");
@@ -258,22 +284,23 @@ fn by_itself<'m>(
     let open = matches!(&installed, Err(trouble) if trouble.server == Stands::HalfDone);
     if !open {
         // The button was for this night.
-        let noted = run::forget_button(machine, "update").and(store.write(|s| {
+        let now = machine.clock.now();
+        let noted = run::forget_button(machine, UPDATE).and(store.write(|s| {
             s.say = Some(say);
             (s.nights.waits, s.nights.put_off) = (false, 0);
+            s.nights.asked_nothing = None;
+            let tried = installed.is_ok() || s.update_failed >= Some(version);
+            s.nights.stuck = if tried {
+                None
+            } else {
+                s.nights.stuck.or(Some(now))
+            };
         }));
         if let Err(fault) = noted {
             log::note(machine, &fault.what);
         }
     }
     installed.map(drop)
-}
-
-/// Whether the owner pressed the button for it in the app.
-fn is_pressed(machine: &Machine) -> Done<bool> {
-    let button = machine.places.asked().join("update");
-    let look = machine.files.look(&button)?;
-    Ok(look.is_some_and(|look| look.bytes > 0))
 }
 
 /// The server says so by how `moosed in-call` ends. One that can't say puts
