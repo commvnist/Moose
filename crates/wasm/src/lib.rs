@@ -2280,7 +2280,7 @@ impl Session {
                     json!({
                         "id": hex(id),
                         "name": self.called(id),
-                        "loginName": m.account.login_name(),
+                        "loginName": m.account.known().map_or("", |account| account.login_name()),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,

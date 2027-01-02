@@ -9,7 +9,9 @@ use std::sync::Arc;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 
-use super::{ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key};
+use super::{
+    Behind, ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key,
+};
 use crate::permissions::Permissions;
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
 use moose_identity::chain::AccountState;
@@ -269,8 +271,9 @@ impl Community {
             None if card.account.ahead_of(cx.time) => return Err(EntryError::StepsAhead),
             None => Arc::new(card.account),
         };
-        self.check_devices(&account)?;
         Self::signed_card(&account, signed)?;
+        let account = Behind::Account(account);
+        self.check_devices(&account)?;
         if self.members.len() >= self.member_limit() {
             return Err(EntryError::Limit("members"));
         }
@@ -329,7 +332,8 @@ impl Community {
                 if *card.account.account() != bot {
                     return Err(EntryError::Invalid("the card is another account's"));
                 }
-                Self::signed_card(&self.members[&bot].account, signed)?;
+                let held = self.account(&bot).ok_or(EntryError::NotFound("bot"))?;
+                Self::signed_card(held, signed)?;
                 Some(card)
             }
             None => None,

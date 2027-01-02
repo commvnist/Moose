@@ -198,7 +198,7 @@ impl Community {
     /// they took off their account by what this log knows.
     fn was_owners(&self, theirs: &Self, begun: &Begun, parted: u64, since: &[Signed]) -> bool {
         let who = &begun.by;
-        let there = theirs.members.get(who).map(|there| &*there.account);
+        let there = theirs.members.get(who).map(|there| &there.account);
         if !self.takes_device(who, &begun.device, there) {
             return false;
         }

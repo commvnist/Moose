@@ -1115,6 +1115,7 @@ pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
         name: "Chat".into(),
         steps: owner.state.signed(),
         kind: kind.into(),
+        ..Default::default()
     });
     sign_entry(owner.signer(), 0, None, now(), change)
 }

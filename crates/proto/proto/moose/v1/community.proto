@@ -9,6 +9,7 @@ syntax = "proto3";
 package moose.v1;
 
 import "moose/v1/account.proto";
+import "moose/v1/mask.proto";
 import "moose/v1/signed.proto";
 
 message CommunityEntry {
@@ -17,6 +18,10 @@ message CommunityEntry {
   bytes author = 3;          // account of the member who made this entry
   uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
   bytes device = 5;          // key of the author's device that signed this entry
+  // The key that made `Signed.second` over this body; empty where nothing did.
+  // Where members go by masks it is the author's root, and stands on the
+  // entries that list keys: Found, Join and MaskDevices.
+  bytes approver = 6;
   oneof change {
     Found found = 10;
     SetCommunity set_community = 11;
@@ -48,6 +53,7 @@ message CommunityEntry {
     TakeOver take_over = 40;
     NewBeginning new_beginning = 42;
     Account account = 43;
+    MaskDevices mask_devices = 46;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -112,6 +118,10 @@ message Found {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 31;
+  // Of a conversation whose members go by masks, in place of `steps`: the
+  // founder's root, whose first public key is the mask, and their keys here.
+  bytes root = 40;
+  repeated MaskDevice devices = 41;
 }
 
 // A conversation's entry sets only its name (`name`, `names_key_id`,
@@ -349,6 +359,9 @@ message Join {
   // the joiner's account and the hash of the entry before this one.
   bytes code_proof = 10;
   bytes code_hash = 11; // the invite `code_proof` is for
+  // Where members go by masks, in place of `steps`: as in Found.
+  bytes root = 40;
+  repeated MaskDevice devices = 41;
 }
 
 message Leave {}

@@ -2,6 +2,21 @@
 
 use super::*;
 
+pub(super) const ONLY_NAMES: &str =
+    "only a community has settings besides its name and message timer";
+
+/// Whether `c` sets nothing but what a conversation has too.
+pub(super) fn only_names(c: &pb::SetCommunity) -> bool {
+    let naming = pb::SetCommunity {
+        name: c.name.clone(),
+        sealed_name: c.sealed_name.clone(),
+        names_key_id: c.names_key_id.clone(),
+        message_timer_seconds: c.message_timer_seconds,
+        ..Default::default()
+    };
+    *c == naming
+}
+
 impl Community {
     /// Checks an entry's moderation fields against their limits, and that
     /// a conversation's settings change only its name. These are judged
@@ -68,19 +83,8 @@ impl Community {
                 // it, which must not let one of them have its messages
                 // expire: whatever isn't its name is refused, a setting
                 // added later too.
-                if self.is_conversation() {
-                    let naming = pb::SetCommunity {
-                        name: c.name.clone(),
-                        sealed_name: c.sealed_name.clone(),
-                        names_key_id: c.names_key_id.clone(),
-                        message_timer_seconds: c.message_timer_seconds,
-                        ..Default::default()
-                    };
-                    if *c != naming {
-                        return Err(EntryError::Invalid(
-                            "only a community has settings besides its name and message timer",
-                        ));
-                    }
+                if self.is_conversation() && !only_names(c) {
+                    return Err(EntryError::Invalid(ONLY_NAMES));
                 }
                 if let Some(seconds) = c.message_timer_seconds
                     && !self.sets_timer(&author, seconds)
@@ -191,6 +195,7 @@ impl Community {
             Some(
                 PbChange::Leave(_)
                 | PbChange::Account(_)
+                | PbChange::MaskDevices(_)
                 // Judged by the permissions in its channel.
                 | PbChange::DeleteMessage(_),
             )

@@ -137,7 +137,7 @@ fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
     };
     let owner = built.owner.id();
     let here = &built.state.members[&owner];
-    let name = here.account.display_name().to_owned();
+    let name = here.account.known().unwrap().display_name().to_owned();
     assert_eq!(names.called(&around, &owner), Some(name.clone()));
     // By nobody's record of who is here, what the log last said.
     assert_eq!(names.called_in(&around, None, &owner), Some(name));

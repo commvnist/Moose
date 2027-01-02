@@ -175,7 +175,9 @@ impl Names {
         let name = match c.and_then(|c| c.members.get(member)) {
             Some(m) => {
                 let bot = m.bot.as_ref().map(|b| b.name.as_str());
-                bot.unwrap_or(m.account.display_name()).to_owned()
+                let account = m.account.known();
+                let name = bot.or_else(|| account.map(|account| account.display_name()));
+                name.unwrap_or_default().to_owned()
             }
             None => self.last_said(around, member)?.name,
         };

@@ -484,7 +484,7 @@ impl CommunityService {
             )
             .bind(
                 (next.members.get(member).into_iter())
-                    .flat_map(|m| m.account.devices().keys())
+                    .flat_map(|m| m.account.devices())
                     .map(|d| d.to_vec())
                     .collect::<Vec<_>>(),
             )

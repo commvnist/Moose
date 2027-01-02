@@ -511,7 +511,7 @@ fn a_new_names_key_is_due_for_every_device_removed_however_many_went_before() {
     let mut n = Named::found(&owner);
     n.write(&owner, channel("before", 0));
     let bring = |n: &mut Named, owner: &Person, due: bool| {
-        let held = n.log.state.members[&owner.id()].account.steps().len();
+        let held = n.log.state.account(&owner.id()).unwrap().steps().len();
         n.log.by(owner, steps(owner, held));
         assert_eq!(n.log.state.names_key_due, due);
     };

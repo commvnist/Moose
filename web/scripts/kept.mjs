@@ -18,6 +18,8 @@ const PROTOCOL = [
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
     .concat(",vault-renewed,vault-wrap device,account seal")
+    // A conversation's masks (crates/log/src/community/masks.rs, crates/identity/src/proof.rs, crates/log/src/names.rs).
+    .concat(",mask-consent,conversation-proof,name proof")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")

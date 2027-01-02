@@ -373,7 +373,7 @@ impl Keys {
     /// where the account doesn't list this device, which then signs nothing.
     pub(crate) fn steps_for(&self, c: &Community) -> Option<Change> {
         self.account.device(&self.device.public())?;
-        let there = &c.members.get(&self.id())?.account;
+        let there = c.members.get(&self.id())?.account.known()?;
         accounts::goes_on(there, &self.account).then(|| {
             Change::Account(
                 self.account

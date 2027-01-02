@@ -146,7 +146,7 @@ impl Around<'_> {
     fn whose_device(&self, device: &PublicKey) -> Option<PublicKey> {
         let members = &self.community?.members;
         let of = |m: &moose_core::community::Member| {
-            m.account.device(device).is_some() || m.account.was_device(device)
+            m.account.lists(device) || m.account.was_device(device)
         };
         members.iter().find(|(_, m)| of(m)).map(|(id, _)| *id)
     }

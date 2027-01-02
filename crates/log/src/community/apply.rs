@@ -748,6 +748,7 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
+                self.note_mask(&account);
                 self.been_members.insert(author);
                 self.gone.remove(&author);
                 self.members.insert(
@@ -891,7 +892,10 @@ impl Community {
                 let member = member.ok_or(EntryError::NotFound("member"))?;
                 let was = std::mem::replace(&mut member.account, account);
                 // The recovery key that signed an offer signs for it no more.
-                let recovery = |account: &AccountState| account.way(WayKind::Recovery, cx.time);
+                let recovery = |who: &Behind| {
+                    who.known()
+                        .and_then(|account| account.way(WayKind::Recovery, cx.time))
+                };
                 if who == self.owner && recovery(&was) != recovery(&self.members[&who].account) {
                     self.offered_to = None;
                     self.offer_changed = cx.sequence;
@@ -899,6 +903,7 @@ impl Community {
                 self.relist(&who, Some(&was));
                 Ok(Effect::MemberChanged(who))
             }
+            PbChange::MaskDevices(c) => self.change_mask(cx, &c),
             PbChange::HubMove(_) | PbChange::LostBranch(_) | PbChange::ReplicaSet(_) => Err(
                 EntryError::Invalid("a log stays on its server, which keeps no copies elsewhere"),
             ),

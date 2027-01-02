@@ -583,6 +583,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
+                Change::MaskDevices(_) => ("changed their devices", None),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)

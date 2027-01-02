@@ -257,7 +257,7 @@ fn moderates(state: &Community, who: &PublicKey, channel: u64, now: u64) -> bool
 /// log holds of it. Steps that don't are refused, and count for nothing then.
 fn renews(state: &Community, given: &pb::Account) -> Option<PublicKey> {
     let account = PublicKey::from_bytes(&given.account).ok()?;
-    let held = &state.members.get(&account)?.account;
+    let held = state.members.get(&account)?.account.known()?;
     let (Ok(Offer::Newer(after)) | Ok(Offer::Replaces(after))) = held.offer(&given.steps) else {
         return None;
     };

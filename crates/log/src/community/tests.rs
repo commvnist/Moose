@@ -3,6 +3,7 @@ use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 mod accounts;
 mod beginning;
+mod masks;
 mod parted;
 mod shadows;
 mod signers;

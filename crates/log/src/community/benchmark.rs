@@ -108,6 +108,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
             name: "Friends".into(),
             steps: owner.state.signed(),
             kind: pb::SpaceKind::Community as i32,
+            ..Default::default()
         }),
     );
     let (mut state, _) = Community::found(&first)?;
