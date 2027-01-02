@@ -44,6 +44,7 @@ pub struct Stored {
     pub kept: bool,
 }
 
+#[derive(Clone)]
 pub struct Dockers {
     /// It doesn't run, or doesn't answer.
     pub away: bool,
@@ -56,6 +57,8 @@ pub struct Dockers {
     /// What `pull` can get, by name: the image's id.
     pub registry: BTreeMap<String, String>,
     pub volumes: BTreeSet<String>,
+    /// Where they say they are; [`FOLDER`] but for a test with real files.
+    pub folder: PathBuf,
     /// By name: what is in each.
     pub databases: BTreeMap<String, Vec<u8>>,
     pub healthy: Healthy,
@@ -76,6 +79,7 @@ impl Dockers {
             images: BTreeMap::new(),
             registry: BTreeMap::new(),
             volumes: BTreeSet::new(),
+            folder: FOLDER.into(),
             databases: BTreeMap::new(),
             healthy: Arc::new(|_| true),
             answers: Vec::new(),
@@ -582,7 +586,8 @@ impl Docker for MadeUp {
     fn volume(&self, name: &str) -> Done<Option<PathBuf>> {
         self.long("docker volume", |w| {
             w.docker_answers()?;
-            Ok(w.docker.volumes.contains(name).then(|| volume_folder(name)))
+            let folder = w.docker.folder.join("volumes").join(name).join("_data");
+            Ok(w.docker.volumes.contains(name).then_some(folder))
         })
     }
     fn make_volume(&self, name: &str) -> Done {

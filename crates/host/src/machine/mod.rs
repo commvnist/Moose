@@ -483,11 +483,11 @@ pub trait Net: Send + Sync {
     fn fingerprint(&self, host_key: &str) -> Done<String>;
     /// A new key at `path`, and its public half beside it.
     fn new_login(&self, path: &Path) -> Done;
-    /// Sends what is in `folder` and isn't there by name yet, without what is
-    /// in `except` (names at its top). Nothing there is changed or deleted.
+    /// Sends the folders `only` names in `folder`, as far as what is in them
+    /// isn't there by name yet. Nothing there is changed or deleted.
     /// Which folder it goes to is written there, beside the key. `Away`,
     /// `Refused` and `Full` are the other machine's.
-    fn copy(&self, folder: &Path, except: &[&str], to: &Other) -> Done;
+    fn copy(&self, folder: &Path, only: &[&str], to: &Other) -> Done;
 }
 
 // ---- systemd ----

@@ -298,19 +298,17 @@ impl Net for RealNet {
             .text(&self.stop, 10_000)
             .map(drop)
     }
-    fn copy(&self, folder: &Path, except: &[&str], to: &Other) -> Done {
+    fn copy(&self, folder: &Path, only: &[&str], to: &Other) -> Done {
         let (ssh, there) = (ssh_words(to)?, format!("{}:x", plain(&to.who)?));
-        let except: Vec<String> = except
-            .iter()
-            .map(|name| format!("--exclude=/{name}"))
-            .collect();
+        let only: Vec<String> = only.iter().map(|name| format!("./{name}")).collect();
         let program = Program::new(
             "rsync",
             ["-rt", "--ignore-existing", "--timeout=600", "-e", &ssh],
         )
-        .args(except);
+        .args(["--"]);
         let ending = program
-            .args(["--", "./", &there])
+            .args(only)
+            .args([&there])
             .folder(folder)
             .pour(&self.stop, &mut io::sink())?;
         if ending.status.success() {
