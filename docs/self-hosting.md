@@ -60,7 +60,7 @@ sudo sh install.sh chat.example.org
 ```
 
 This installs the newest [release](https://github.com/commvnist/Moose/releases):
-the server (about 50 MB to download), then PostgreSQL, Valkey, LiveKit and
+the server (about 50 MB to download), then PostgreSQL, LiveKit and
 Caddy (about 210 MB). The script checks that the release is signed with the
 project's key before it uses any of it. Nobody has checked the script
 itself: [Checking what you run](#checking-what-you-run) says how you can,
@@ -136,8 +136,7 @@ Some settings people look for (all are [below](#every-setting)):
   your people mostly write each other directly. Of what is left, no one
   person or other server takes more than a share: what someone sent in
   conversations counts for 30 to 60 days, or until it disappears by itself
-  if that is sooner. It counts no longer once they delete it, or once
-  Valkey, which holds this in memory only, restarts. Files that others
+  if that is sooner. It counts no longer once they delete it. Files that others
   delete, or that go when a report is closed, go on counting for that time,
   since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
@@ -836,9 +835,6 @@ in UTC. What Docker said during the last change is in
 They name another server only where you may have to talk to its owner, and a
 member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
-Valkey warns that "Memory overcommit must be enabled" as it starts. That is for
-those who have it save to the disk, which Moose doesn't, so leave it as it is.
-
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
 that. It has no limit by age, so a quiet server's logs can go back months,
 though `moose logs` shows 2 days. A part's log starts anew whenever its
@@ -1063,7 +1059,6 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
 | `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
-| `MOOSE_PROCESSES` | `1` | How many server processes share the load |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
 | `MOOSE_BACKUP_TIME` | `03:30` | When it is backed up each night, by the machine's clock; within half an hour after |
 | `MOOSE_BACKUP_WEEKS` | `4` | How many weeks back one backup of each week is kept, 1 to 104 |
@@ -1568,16 +1563,8 @@ newcomers for a day.
 
 ### More capacity
 
-To spread the load over several server processes, run
-`sudo moose set MOOSE_PROCESSES=2` (or more). They share events through
-Valkey, and updates keep the count.
-
-If you start the processes yourself, stop those of the old version before
-you start the first of a new one, or of an older one on the way back.
-They take turns bringing the database up to date. If you also run a Valkey
-of your own, turn off its saving and its log of slow commands (`--save ""
---appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
-of files each person sent lately, which is meant to be on no disk.
+One server process serves a server. A second one started on the same
+database stops at once and says so.
 
 If you run the database yourself, the server lets go of one that stops
 answering within about a minute. With a pooler such as PgBouncer between them,
@@ -1590,10 +1577,9 @@ an open file in the server process. As it starts, the server raises its
 limit to the most Docker allows and logs it ("open files"). Where that is
 low, the log warns "nearly out of open files" at four fifths of it; beyond
 it nobody else can connect. Where it is high, as Docker usually has it,
-other limits come first and the log doesn't warn of them: one process takes
+other limits come first and the log doesn't warn of them: the server takes
 about 28,000 connections through Caddy, and a machine with little memory
-fewer. More processes raise the first; only more memory helps with the
-second.
+fewer.
 
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that ever

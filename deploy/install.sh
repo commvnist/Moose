@@ -410,7 +410,6 @@ MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
 MOOSE_MAX_LIBRARY_FILE_MB|2000|The largest file in a library, in MB
 MOOSE_MAX_RELEASE_FILES|100|How many files one release may have, up to 1000
 MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
-MOOSE_PROCESSES|1|How many server processes share the load
 MOOSE_MEMORY_MB|1024|The most memory each part of the server may take, in MB
 MOOSE_BACKUP_TIME|03:30|When it is backed up each night, by this machine's clock; within half an hour after
 MOOSE_BACKUP_WEEKS|4|How many weeks back one backup of each week is kept, 1 to 104
@@ -1123,7 +1122,7 @@ pull() { # pull <compose|compose_next> [--policy missing]
     how="$1"
     shift
     if [ "${MOOSE_PULL:-}" = never ] || is_ours "$(image_name "$how")"; then
-        set -- --policy missing postgres valkey livekit caddy
+        set -- --policy missing postgres livekit caddy
     fi
     said="$("$how" pull --quiet "$@" 2>&1)" && { flush_images; return 0; }
     printf '%s\n' "$said" >> "$LOG"
@@ -1188,21 +1187,19 @@ start_stack() {
         && ! makes_way \
         && caddy_first \
         && first_database \
-        && compose up -d >> "$LOG" 2>&1 \
+        && compose up -d --remove-orphans >> "$LOG" 2>&1 \
         && restart_ill \
         && wait_healthy \
         && use_caddyfile \
         && { use_file livekit livekit.yaml /etc/livekit.yaml || case " $BROKEN " in *' livekit '*) ;; *) false ;; esac; }
 }
 
-# The database and the link between processes, where they run but aren't well
-# yet: they were just started again, or the database is putting itself right.
+# The database, where it runs but isn't well yet: it was just started again,
+# or it is putting itself right.
 wait_for_data() {
-    local s c until_then
-    for s in postgres:600 valkey:60; do
-        until_then=$(($(date +%s) + ${s#*:})) c="$(container "${s%:*}")"
-        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way; do sleep 1; done
-    done
+    local c until_then
+    until_then=$(($(date +%s) + 600)) c="$(container postgres)"
+    while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way; do sleep 1; done
     return 0
 }
 
@@ -1210,15 +1207,15 @@ wait_for_data() {
 # answers. A database that answers "not yet" is putting itself right after a
 # power cut, and needs the time. The parts that need another are left until that
 # one is well: it may be all that is wrong with them. The two at the door
-# and the link between processes need none.
+# need none.
 restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs already>]
     local s c well code
     well=1
-    for s in postgres valkey livekit moosed caddy front; do
+    for s in postgres livekit moosed caddy front; do
         for c in $(containers "$s"); do
             ! is_healthy "$c" || continue
             ! makes_way || return 0
-            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || case "$s" in valkey | caddy | front) ;; *) false ;; esac; }; then
+            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || case "$s" in caddy | front) ;; *) false ;; esac; }; then
                 code=2
                 [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
                 if [ "$code" -gt 1 ]; then
@@ -1227,7 +1224,7 @@ restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs al
                     $HELD docker restart -t 30 "$c" >> "$LOG" 2>&1 && RESTARTED="$RESTARTED $s"
                 fi
             fi
-            case "$s" in postgres | valkey) well="" ;; esac
+            [ "$s" != postgres ] || well=""
         done
     done
     return 0
@@ -1556,7 +1553,7 @@ use_file() { # use_file <service> <file in $DIR> <the file in the container>
 why_not() {
     local s c said code silent
     silent=""
-    for s in postgres valkey livekit moosed caddy front; do
+    for s in postgres livekit moosed caddy front; do
         c="$(container "$s")"
         [ -n "$c" ] || continue
         ! is_healthy "$c" || continue
@@ -1814,7 +1811,7 @@ to_be_started() {
 # The server first: a stop that is cut off before that didn't stop it, and one
 # that is cut off after did. Where Docker doesn't stop that, the rest runs on
 # for it.
-PARTS="moosed caddy front livekit valkey postgres"
+PARTS="moosed caddy front livekit postgres"
 stop_parts() {
     local s
     for s in $PARTS; do
@@ -2312,7 +2309,7 @@ take_backup() {
     # tokens were spent: nobody needs them back, and a backup stays for long.
     # After a restore every limit begins anew, and no token from before counts
     # (after-restore.sql).
-    set -- --exclude-table-data=allowances --exclude-table-data=free_tokens \
+    set -- --exclude-table-data=allowances --exclude-table-data=sent_sums --exclude-table-data=free_tokens \
         --exclude-table-data=spent_tokens --exclude-table-data=read_passes
     # What is read back is all of what is on the disk, so a copy cut short or
     # damaged is found now. A pipe says only how its last part ended: .whole
@@ -2793,7 +2790,7 @@ read_tls() { TLS="${MOOSE_TLS:-$(setting MOOSE_TLS)}"; TLS="${TLS:-public}"; }
 
 # From .env alone from here on: Compose would take these over it.
 forget_environment() {
-    unset MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES MOOSE_CALLS_ON_443
+    unset MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_CALLS_ON_443
 }
 
 install() { # install <domain>
@@ -2912,7 +2909,7 @@ prepare_next() {
 # Whether next/ differs from what runs: in its files, in how Compose would
 # start any container, or in any image.
 differs() {
-    local f hashes line c n
+    local f hashes line c
     for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
     hashes="$(compose_next config --hash '*' 2>> "$LOG")" || return 0
     for line in $(printf '%s\n' "$hashes" | tr ' ' '='); do
@@ -2922,8 +2919,6 @@ differs() {
         [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$c")" = "${line#*=}" ] || return 0
         [ "$(docker inspect -f '{{.Image}}' "$c")" = "$(image_id "$(docker inspect -f '{{.Config.Image}}' "$c")")" ] || return 0
     done
-    n="$(setting MOOSE_PROCESSES "$NEXT/.env")"
-    [ "$(containers moosed | wc -l)" = "${n:-1}" ] || return 0
     return 1
 }
 
@@ -2933,8 +2928,7 @@ differs() {
 runs_the_same() {
     local f was
     for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 1; done
-    [ "$(setting MOOSE_PROCESSES "$NEXT/.env")" = "$(setting MOOSE_PROCESSES)" ] \
-        && was="$(compose config --hash '*' 2>> "$LOG")" && [ -n "$was" ] && [ "$(compose_next config --hash '*' 2>> "$LOG")" = "$was" ]
+    was="$(compose config --hash '*' 2>> "$LOG")" && [ -n "$was" ] && [ "$(compose_next config --hash '*' 2>> "$LOG")" = "$was" ]
 }
 
 # Whether next/ brings other software than runs, so a way back needs a
@@ -4651,7 +4645,7 @@ Nothing was changed." ;;
 
 all_run() {
     local s
-    for s in postgres valkey livekit moosed caddy $(! shares "$DIR" || echo front); do is_healthy "$(container "$s")" || return 1; done
+    for s in postgres livekit moosed caddy $(! shares "$DIR" || echo front); do is_healthy "$(container "$s")" || return 1; done
 }
 
 # start: runs the server as it is, after it or a part of it stopped. With
@@ -5151,7 +5145,7 @@ look_at_parts() {
     # Just after the machine started, they are on their way.
     i=0
     while [ "$i" -lt 30 ] && docker ps --filter label=com.docker.compose.project=moose --format '{{.Status}}' 2>/dev/null | grep -q 'health: starting'; do i=$((i + 1)); sleep 1; done
-    set -- postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"
+    set -- postgres:database livekit:"call server" moosed:server caddy:"web server (HTTPS)"
     ! shares "$DIR" || set -- "$@" front:"way in on port 443"
     for s in "$@"; do
         what="${s#*:}" s="${s%%:*}"
@@ -5166,7 +5160,7 @@ look_at_parts() {
             well=$((well + 1))
         fi
     done
-    [ "$well" != $# ] || ok "All $# parts run: database, process link, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
+    [ "$well" != $# ] || ok "All $# parts run: database, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
     said="$(told restarted)"
     [ -z "$said" ] || [ $(($(date +%s) - $(seconds_of "${said%% *}"))) -gt 604800 ] \
         || attention "On $(day_of "${said%% *}") a part no longer answered and was started again: ${said#* }" "If it happens again, the machine may be too small or too busy. What it said then: sudo $MOOSE logs"
@@ -5195,7 +5189,7 @@ look_at_server() {
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database conversations valkey calls servers clock indexes; do
+    for name in database conversations calls servers clock indexes; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
@@ -5212,7 +5206,6 @@ look_at_server() {
                     "Which, and what to ask their owners: sudo $MOOSE logs | grep 'changed its key'" ;;
             clock/jumped*) attention "The server's clock $value" "If this machine was off for so long and its time is right (to see it: date), there is nothing to do. If not, to have it set itself: sudo timedatectl set-ntp true" ;;
             indexes/[1-9]*) attention "The server is slower than it could be: indexes of its database: $value" "To have them built: sudo $MOOSE stop, then sudo $MOOSE start. If the disk is nearly full, free some space first." ;;
-            valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo $MOOSE logs valkey" ;;
         esac
     done
     errors="$(docker logs --since 24h "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || :)"
@@ -5402,7 +5395,7 @@ logs() { # logs [-f] [<part>]
             database) part=postgres ;;
             calls) part=livekit ;;
             https) part=caddy ;;
-            moosed | postgres | livekit | caddy | valkey | front) part="$a" ;;
+            moosed | postgres | livekit | caddy | front) part="$a" ;;
             *) fail "There are logs of: server, calls, database, https. For example: sudo $MOOSE logs calls" ;;
         esac
     done

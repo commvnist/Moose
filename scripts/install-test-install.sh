@@ -91,7 +91,6 @@ docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 "$CADDY" caddy res
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
 check "every part is asked whether it is well, often until it is up, and seldom from then on" "[ \"\$(docker ps -q --filter name=moose- | xargs docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}} {{.Config.Healthcheck.StartInterval}}{{else}}never{{end}}' | sort -u)\" = '30s 1s' ]"
-check "the database takes the connections of many server processes" "[ \"\$(query 'SHOW max_connections')\" -ge 300 ]"
 check "claim link printed" "grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/out2'"
 check "the script is kept for updates" "[ -f '$WORK/stack/install.sh' ]"
 check "secrets file is private" "[ \"\$(stat -c %a '$WORK/stack/.env')\" = 600 ]"
@@ -99,7 +98,6 @@ check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the server raised its limit on open files" "(cd '$WORK/stack' && docker compose exec -T moosed cat /proc/1/limits) | awk '/^Max open files/ {exit \$4 != \$5}'"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
 check "no part of the server holds rights it doesn't name" "[ -z \"\$(docker ps -q --filter label=com.docker.compose.project=moose | xargs docker inspect -f '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{gt .HostConfig.Memory 0}}' | grep -vxF '[ALL] [no-new-privileges:true] true')\" ]"
-check "valkey saves nothing, and keeps no list of slow commands" "[ \"\$(for of in save appendonly slowlog-log-slower-than; do docker exec moose-valkey-1 valkey-cli config get \$of; done | tr '\n' ' ')\" = 'save  appendonly no slowlog-log-slower-than -1 ' ]"
 check "the database logs no values of a row it refuses" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc 'SHOW log_error_verbosity')\" = terse ]"
 check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
@@ -115,7 +113,7 @@ to_caddy() { docker exec "$1" sh -c "{ printf '$line'; sleep 2; } | nc -w 3 $2 4
 check "a new server shares port 443 between pages and calls" "grep -qx 'MOOSE_CALLS_ON_443=true' '$WORK/stack/.env' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-front-1)\" = healthy ]"
 check "what isn't a call there reaches caddy" "[ \"\$(says_443 printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')\" = 'HTTP/1.0 400' ]"
 check "what begins as a call does isn't answered by caddy" "[ -z \"\$(says_443 stun | tr -d '\\0')\" ]"
-check "caddy believes whom a connection is from inside its own network alone" "[ \"\$(to_caddy moose-valkey-1 caddy)\" = 'HTTP/1.0 400' ] && [ -z \"\$(to_caddy moose-caddy-1 127.0.0.1)\" ]"
+check "caddy believes whom a connection is from inside its own network alone" "[ \"\$(to_caddy moose-livekit-1 caddy)\" = 'HTTP/1.0 400' ] && [ -z \"\$(to_caddy moose-caddy-1 127.0.0.1)\" ]"
 check "a word that is neither yes nor no is refused" "! MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' set MOOSE_CALLS_ON_443=maybe > '$WORK/out443' 2>&1 && grep -q 'neither yes nor no' '$WORK/out443'"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_LIVEKIT_URL=wss://$DOMAIN/livekit'"
@@ -178,20 +176,6 @@ fi
 check "a failed download is explained" "grep -q \"Couldn't download the server. Docker said: \" '$WORK/out5a'"
 check "healthz after a failed update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-# A second server process is configuration only: both join the fan-out,
-# and Caddy serves through them.
-echo MOOSE_PROCESSES=2 >> "$WORK/stack/.env"
-(cd "$WORK/stack" && docker compose up -d --wait --wait-timeout 180 >/dev/null 2>&1) \
-    || { (cd "$WORK/stack" && docker compose logs moosed | tail -40); exit 1; }
-check "two server processes run" "[ \"\$(cd '$WORK/stack' && docker compose ps -q moosed | wc -l)\" = 2 ]"
-processes() {
-    (cd "$WORK/stack" && docker compose exec -T valkey sh -c \
-        'valkey-cli zcard "$(valkey-cli --scan --pattern "moose:*:processes" | head -n 1)"')
-}
-# Each process registers at its first beat, within 5 seconds.
-check "both share events through valkey" "for i in \$(seq 20); do [ \"\$(processes)\" = 2 ] && exit 0; sleep 1; done; processes; exit 1"
-check "healthz through either" "for i in 1 2 3 4 5 6; do curl -fsSk https://$DOMAIN/healthz >/dev/null || exit 1; done"
-check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 https://$DOMAIN/v1/gateway | grep -q 101 || exit 1; done"
 # An update to a server whose call ports are taken (as one installed
 # before calls may find them) says so before changing anything.
 (cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
@@ -234,7 +218,6 @@ fi
 check "healthz after update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$WORK/stack/.env' && grep -qx 'MOOSE_TLS=internal' '$WORK/stack/.env'"
 check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
-check "update keeps two server processes" "[ \"\$(cd '$WORK/stack' && docker compose ps -q moosed | wc -l)\" = 2 ]"
 check "update adds a media cap a server installed before files lacks" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
 sed -i 's/^MOOSE_MEDIA_MAX_GB=.*/MOOSE_MEDIA_MAX_GB=3/' "$WORK/stack/.env"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5c" 2>&1 || { cat "$WORK/out5c"; exit 1; }

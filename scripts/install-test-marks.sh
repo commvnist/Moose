@@ -28,7 +28,7 @@ printf '#!/bin/sh\n' > "$WORK/bin/sleep"
 # $M/db/<database> what is in it.
 cat > "$WORK/bin/docker" <<'EOF'
 #!/bin/sh
-all="postgres valkey livekit moosed caddy"
+all="postgres livekit moosed caddy"
 [ ! -e "$M/c/own" ] || all="$all own" # a service of the owner's own
 is() { cat "$M/c/$1" 2>/dev/null; }
 made_from() { echo "$(sed -n 's/^MOOSE_X=//p' "$MOOSE_DIR/.env") $(cat "$MOOSE_DIR/compose.yaml")"; }
@@ -117,10 +117,10 @@ whole() {
     mkdir -p "$M/c" "$M/db" "$MOOSE_DIR/good" "$MOOSE_DIR/backups/b"
     as "$MOOSE_DIR" old; as "$MOOSE_DIR/good" old
     echo img-old > "$MOOSE_DIR/good/image"; echo 1.0.0 > "$MOOSE_DIR/good/version"; echo ran > "$MOOSE_DIR/good/ran"
-    for s in postgres valkey livekit moosed caddy; do echo running > "$M/c/$s"; done
+    for s in postgres livekit moosed caddy; do echo running > "$M/c/$s"; done
     echo old > "$M/db/moose"; echo 'old old' > "$M/runs"; echo img-old > "$M/tag"
 }
-down() { for s in ${*:-postgres valkey livekit moosed caddy}; do echo exited > "$M/c/$s"; done; }
+down() { for s in ${*:-postgres livekit moosed caddy}; do echo exited > "$M/c/$s"; done; }
 half() { echo new > "$MOOSE_DIR/compose.yaml"; echo 2026-01-01T00:00:00Z > "$MOOSE_DIR/.changing"; }
 to_start() { printf '2026-01-01T00:00:00Z\nstart\n0\n' > "$MOOSE_DIR/$1"; }
 swapped() { : > "$MOOSE_DIR/.loading"; echo 2026-01-01T00:00:00Z > "$MOOSE_DIR/.restoring"; mv "$M/db/moose" "$M/db/moose_before"; echo restored > "$M/db/moose"; }
@@ -211,7 +211,7 @@ put_files_back() { :; }
 load_database() { : > "$DIR/.loading"; drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres; }
 does "$1"
 EOF
-runs_all() { for s in postgres valkey livekit moosed caddy; do [ "$(cat "$M/c/$s")" = running ] || { echo "$s: $(cat "$M/c/$s")"; return 1; }; done; }
+runs_all() { for s in postgres livekit moosed caddy; do [ "$(cat "$M/c/$s")" = running ] || { echo "$s: $(cat "$M/c/$s")"; return 1; }; done; }
 run() { KILL="$1" MOOSE_DIR="$M/moose" setsid -w sh "$WORK/run.sh" "$2" > "$M/out" 2>&1 < /dev/null; } # run <killed before which step> <case>
 is_well() { # nothing is left to be done, and what runs belongs together
     runs_all || return 1

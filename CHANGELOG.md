@@ -9,7 +9,9 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open the community's files with the new server.
+can't open the community's files with the new server. One server process now
+serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
+do nothing any more, and the update removes the Valkey container.
 
 ### Added
 
@@ -22,6 +24,11 @@ can't open the community's files with the new server.
 
 ### Changed
 
+- One server process serves a server. A second one started on the same
+  database stops at once and says that another serves it.
+- How many megabytes of files each person sent lately is now kept in the
+  database, under a mark that doesn't name them, so a restart gives nobody
+  more room. Backups leave it out.
 - In a new community, members no longer make invites unless you let them. In
   one you have already, nothing changes: take **Create invites** from
   everyone under **Roles** if you want the same.

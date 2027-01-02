@@ -390,10 +390,7 @@ rm "$WORK/stack/filler"
 does_here backup
 
 # A part that runs and no longer answers: Docker starts only one that ended.
-# What is first in the link's container only starts the program that does the work.
-hangs() { # hangs <service>
-    if [ "$1" = valkey ]; then docker exec moose-valkey-1 killall -STOP valkey-server; else docker kill -s STOP "moose-$1-1" > /dev/null; fi
-}
+hangs() { docker kill -s STOP "moose-$1-1" > /dev/null; } # hangs <service>
 stops_answering() { # stops_answering [<service>]
     hangs "${1:-moosed}"
     i=0
@@ -413,23 +410,19 @@ MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is restarted, and looked at again" "[ \"\$(tried)\" = 1 ] && flock -n '$WORK/stack/.lock' true && looks_again"
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 # The one door to everything, which needs neither the server nor the database to be well.
-hangs valkey
 stops_answering caddy
-stops_answering valkey
 check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 i=0; until curl -sSk -o /dev/null --max-time 5 "https://$DOMAIN/healthz" 2>/dev/null || [ "$i" -ge 30 ]; do i=$((i + 1)); sleep 1; done
-check "a web server that hangs is started again, whatever else is wrong" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
+check "a web server that hangs is started again" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
 does_here start
 stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
 check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
-hangs valkey
 stops_answering postgres
-stops_answering valkey
 does_here start
-check "so does it where the database and what links the processes hang" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
+check "so does it where the database hangs" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
 docker ps -q --filter label=com.docker.compose.project=moose | xargs docker restart > /dev/null
 check "just after a start, doctor waits for the parts to be up" "moose_here doctor > '$WORK/out' 2>&1 && ! grep -q 'doesn.t answer' '$WORK/out'"
 

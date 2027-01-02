@@ -6,6 +6,12 @@ decision-makers: Nick (project owner)
 
 # Technology stack for Moose
 
+**Since 2027-01-01** one server process serves a server, and Valkey is gone:
+the server keeps in memory what it kept there, but for what each account
+sent, which is in the database (record 0006). LiveKit runs alone. What this
+record says of Valkey, of several processes (choice 8) and of LiveKit's
+multi-node mode is how it was decided then.
+
 ## Context and Problem Statement
 
 Moose is a self-hostable platform for voice calls, video calls and text messaging between user accounts, where calls and messages are end-to-end encrypted: an operator running the server, or anyone who takes it over, cannot read messages or hear and see calls.

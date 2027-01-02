@@ -11,8 +11,8 @@ people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
 Electron) and an Android app (built with Capacitor). The server, `moosed`,
-is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
-and Caddy (for HTTPS).
+is written in Rust and runs beside PostgreSQL, LiveKit (for calls) and
+Caddy (for HTTPS).
 
 ## Features
 
@@ -339,11 +339,11 @@ cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnin
 node scripts/rust-tests.mjs    # or cargo test --workspace --locked, which takes far longer
 ```
 
-The server's tests need a PostgreSQL that may create databases, a Valkey,
+The server's tests need a PostgreSQL that may create databases
 and the `livekit-server` binary at the version
 [deploy/compose.yaml](deploy/compose.yaml) names. With Docker,
-`scripts/test-db.sh` starts throwaway PostgreSQL and Valkey containers and
-prints the variables for them, and the LiveKit binary can be copied out of
+`scripts/test-db.sh` starts a throwaway PostgreSQL container and
+prints the variable for it, and the LiveKit binary can be copied out of
 its image:
 
 ```sh
