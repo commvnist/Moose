@@ -53,8 +53,7 @@ pub fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
 
 /// The identity and the device `auth` signs in with.
 pub fn login(here: &str, nonce: &[u8], auth: &pb::Auth) -> Option<(PublicKey, PublicKey)> {
-    let (_, document, device) = identity::read_login(here, nonce, auth).ok()?;
-    Some((document.identity_key, device))
+    steps::read_login(here, nonce, auth).ok()
 }
 
 /// How many tokens a payment for `count` of them shows.
@@ -83,14 +82,16 @@ pub fn statuses(held: &[pb::StatusRow], have: &[Vec<u8>]) -> pb::Statuses {
 
 /// Until when a body quiets an account's pushes, as stored.
 pub fn quiet_ends(body: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<account::Quiet>(body).ok()?.ends()
+    serde_json::from_slice::<account::sessions::Quiet>(body)
+        .ok()?
+        .ends()
 }
 
 /// Who sent the item an inbox's post holds.
 pub fn inbox_post(body: &[u8], now: u64) -> Option<PublicKey> {
     let posted = serde_json::from_slice(body).ok()?;
     let (_, item) = inbox::read_posted(&posted, now).ok()?;
-    Some(item.sender_key())
+    Some(item.sender)
 }
 
 /// The length of the message a device being linked left.

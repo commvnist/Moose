@@ -32,7 +32,7 @@ pub async fn put(
         ));
     }
     let mut tx = app.pool.begin().await?;
-    // A session a key change or removal ended meanwhile writes nothing.
+    // A session that ended meanwhile writes nothing.
     lock_account(&mut tx, &name, &headers).await?;
     sqlx::query(
         "INSERT INTO profiles (name, sealed) VALUES ($1, $2)

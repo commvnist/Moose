@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
-use moose_identity::identity::{KnownIdentity, verify_document};
+use moose_identity::chain::AccountState;
 use moose_log::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
 use moose_log::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use moose_log::wait;
@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{Mutex, RwLock};
 
+use self::append::{Appended, Brought};
 use self::collecting::{Collecting, Waits};
 use crate::Outgoing;
 use crate::calls;
@@ -242,10 +243,12 @@ pub struct CommunityService {
     /// What each person may still write to this log. Changed only under
     /// the state's write lock.
     allowance: std::sync::Mutex<LogAllowance>,
-    /// Entries given back that [`Self::check_listing`] or [`Self::put_off`]
-    /// refused, by their hash, each with the time it is next looked at:
+    /// Entries given back that [`Self::put_off`] refused, by their hash, each with the time it is next looked at:
     /// every app that holds one offers it each second.
     refused_lately: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    /// Steps that entries brought and that this server lacked, until whoever
+    /// handed the entry in has them told ([`Self::steps_moved`]).
+    moved: std::sync::Mutex<Vec<crate::account::steps::Changed>>,
     /// After a backup was put back: whether new changes wait for what
     /// members' apps give back (collecting.rs).
     collecting: Option<Collecting>,
@@ -314,9 +317,9 @@ pub(crate) fn wide(ip: IpAddr) -> String {
     }
 }
 
-/// Of an identity document whose version is ahead of what changes lead to.
+/// Of steps of an account dated ahead, or back.
 pub(crate) const CLOCK_MAY_BE_WRONG: &str =
-    "This device's clock may be wrong, so its keys can't be saved. Set the clock and try again.";
+    "This device's clock may be wrong, so this change can't be saved. Set the clock and try again.";
 
 pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
@@ -335,7 +338,11 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             ErrorCode::NotPermitted,
             "That would let people into a channel you can't see. Ask someone who can see it.",
         ),
-        EntryError::VersionLeaps => ApiError::new(ErrorCode::EntryRefused, CLOCK_MAY_BE_WRONG),
+        EntryError::StepsAhead => ApiError::new(ErrorCode::EntryRefused, CLOCK_MAY_BE_WRONG),
+        EntryError::StepsParted => ApiError::new(
+            ErrorCode::EntryRefused,
+            "This account was changed in another way here. Sign in again on the device that lacks it.",
+        ),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -343,7 +350,7 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         ),
         EntryError::Invalid("the invite is for someone else") => ApiError::new(
             ErrorCode::EntryRefused,
-            "This invite was made for someone else, or for you before your keys were changed. Ask for a new one.",
+            "This invite was made for someone else. Ask for a new one.",
         ),
         EntryError::NotFound("invite") => ApiError::new(
             ErrorCode::NotFound,
@@ -416,6 +423,7 @@ impl CommunityService {
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
             refused_lately: Default::default(),
+            moved: Default::default(),
             collecting,
         }))
     }
@@ -595,9 +603,6 @@ impl CommunityService {
     /// messages in its channels open, ranking who commits it.
     /// `gone`: who was a member before it, and isn't now.
     fn track(&self, state: &Community, effect: &Effect, gone: &[PublicKey]) {
-        if let Effect::IdentityRotated { old, new } = effect {
-            self.statuses.rotated(old, new);
-        }
         for member in gone {
             self.statuses.removed(member);
         }
@@ -929,9 +934,6 @@ impl CommunityService {
                         *c = next;
                         self.track(c, &applied.effect, &gone);
                         removed.extend(gone);
-                        if let Effect::IdentityRotated { old, .. } = &applied.effect {
-                            removed.push(*old);
-                        }
                         event
                     }
                 };
@@ -1197,7 +1199,7 @@ impl CommunityService {
     }
 
     /// The members holding Manage Messages in `channel` now, each with
-    /// their unrevoked devices: who a report about it reaches.
+    /// their devices: who a report about it reaches.
     pub async fn moderators(
         &self,
         channel: Id,
@@ -1216,16 +1218,7 @@ impl CommunityService {
                 c.channel_permissions(id, channel, now)
                     .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
-            .map(|(id, m)| {
-                let d = m.identity.document();
-                let devices = d
-                    .devices
-                    .iter()
-                    .map(|x| x.device_key)
-                    .filter(|k| !d.revoked.contains(k))
-                    .collect();
-                (*id, devices)
-            })
+            .map(|(id, m)| (*id, m.account.devices().keys().copied().collect()))
             .collect()
     }
 
@@ -1243,23 +1236,6 @@ impl CommunityService {
                     .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
             .collect()
-    }
-
-    /// Every device `member`'s identity document names, revoked ones too.
-    pub async fn member_devices(&self, member: &PublicKey) -> Vec<PublicKey> {
-        let guard = self.state.read().await;
-        guard
-            .as_ref()
-            .and_then(|c| c.members.get(member))
-            .map(|m| {
-                let d = m.identity.document();
-                d.devices
-                    .iter()
-                    .map(|x| x.device_key)
-                    .chain(d.revoked.iter().copied())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Who a message from `sender` in `channel` mentions, by the wake
@@ -1330,48 +1306,31 @@ impl CommunityService {
         })
     }
 
-    /// Whether `device` is an unrevoked device of member `identity` now.
+    /// Whether the account of member `identity` lists `device` now.
     pub async fn is_member_device_of(&self, identity: &PublicKey, device: &PublicKey) -> bool {
         let guard = self.state.read().await;
-        guard
-            .as_ref()
-            .and_then(|c| c.members.get(identity))
-            .is_some_and(|m| {
-                let d = m.identity.document();
-                d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
-            })
+        let c = guard.as_ref();
+        c.is_some_and(|c| c.lists_device(identity, device))
     }
 
-    /// Every member whose document lists `device`, revoked or not. Any
-    /// member can list another's device in their own document, so more
-    /// than one may: the one who holds it is among them, but none of them
-    /// is shown to be it.
-    pub async fn holders_of(&self, device: &[u8]) -> Vec<PublicKey> {
+    /// The member whose `device` is or was: a device is one account's for ever.
+    pub async fn holder_of(&self, device: &[u8]) -> Option<PublicKey> {
+        let device = PublicKey::from_bytes(device).ok()?;
         let guard = self.state.read().await;
-        let Some(c) = guard.as_ref() else {
-            return Vec::new();
+        let members = &guard.as_ref()?.members;
+        let holds = |m: &community::Member| {
+            m.account.device(&device).is_some() || m.account.was_device(&device)
         };
-        c.members
-            .iter()
-            .filter(|(_, m)| {
-                let d = m.identity.document();
-                let mut listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
-                listed.any(|k| k.as_bytes().as_slice() == device)
-            })
-            .map(|(id, _)| *id)
-            .collect()
+        let holder = members.iter().find(|(_, m)| holds(m));
+        holder.map(|(id, _)| *id)
     }
 
-    /// Every device member `identity` has or had, as its document lists
-    /// them.
+    /// Every device member `identity` has or had.
     pub async fn devices_ever(&self, identity: &PublicKey) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;
-        let Some(m) = guard.as_ref().and_then(|c| c.members.get(identity)) else {
-            return Vec::new();
-        };
-        let d = m.identity.document();
-        let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
-        listed.map(|k| k.to_vec()).collect()
+        let member = guard.as_ref().and_then(|c| c.members.get(identity));
+        let devices = member.map(|m| m.account.devices_ever());
+        devices.into_iter().flatten().map(|d| d.to_vec()).collect()
     }
 
     /// Whether `device` belongs to a member now.
@@ -1380,10 +1339,9 @@ impl CommunityService {
         let Some(c) = guard.as_ref() else {
             return false;
         };
-        c.members.values().any(|m| {
-            let d = m.identity.document();
-            d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
-        })
+        c.members
+            .values()
+            .any(|m| m.account.device(device).is_some())
     }
 
     /// The channels that exist now, with the log head they were read at.
@@ -1394,7 +1352,7 @@ impl CommunityService {
         })
     }
 
-    /// Runs `f` with every unrevoked device key of every member, as the log
+    /// Runs `f` with every device key of every member, as the log
     /// lists them, holding the state so no member joins until it finishes.
     pub async fn with_member_devices<F, Fut, T>(&self, f: F) -> T
     where
@@ -1407,15 +1365,8 @@ impl CommunityService {
             .map(|c| {
                 c.members
                     .values()
-                    .flat_map(|m| {
-                        let d = m.identity.document();
-                        d.devices
-                            .iter()
-                            .map(|x| x.device_key)
-                            .filter(|k| !d.revoked.contains(k))
-                            .map(|k| k.to_vec())
-                            .collect::<Vec<_>>()
-                    })
+                    .flat_map(|m| m.account.devices().keys())
+                    .map(|device| device.to_vec())
                     .collect()
             })
             .unwrap_or_default();
@@ -1547,15 +1498,6 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| c.is_member(identity))
     }
 
-    /// Whether a member's key took the place of `identity`.
-    pub async fn is_replaced(&self, identity: &PublicKey) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| {
-            c.member_with_key(identity)
-                .is_ok_and(|member| member != *identity)
-        })
-    }
-
     /// Whether `identity` is the owner here and may act as one.
     pub async fn is_owner(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
@@ -1571,7 +1513,7 @@ impl CommunityService {
         })
     }
 
-    /// The keys banned, as [`Self::is_banned`] tells of each.
+    /// Everyone banned, as [`Self::is_banned`] tells of each.
     pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;
         let bans = guard.iter().flat_map(|c| c.bans.keys());
@@ -1585,15 +1527,16 @@ impl CommunityService {
             .is_some_and(|c| c.bans.contains_key(identity))
     }
 
-    /// What the log knows of a member's identity.
-    pub async fn member_identity(&self, identity: &PublicKey) -> Option<KnownIdentity> {
-        self.state
-            .read()
-            .await
-            .as_ref()?
-            .members
-            .get(identity)
-            .map(|m| m.identity.clone())
+    /// What the log here knows of the account of `who`, a member or one who was.
+    pub(crate) async fn account_of(&self, who: &PublicKey) -> Option<Arc<AccountState>> {
+        self.state.read().await.as_ref()?.account(who).cloned()
+    }
+
+    /// Whether `giver`'s word is enough for steps of somebody else's
+    /// `account` that count by their date alone ([`backs`]).
+    pub(crate) async fn backs(&self, giver: &PublicKey, account: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| backs(c, giver, account))
     }
 
     /// The invite a code hash names, if it can be used. Nobody joins while
@@ -1783,10 +1726,9 @@ impl CommunityService {
             community::check_lengths(&entry, signed.body.len())
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
-        // A new key brings nobody back in whose account here is suspended or
-        // was deleted, and nobody hands the community to them.
+        // Nobody hands the community to somebody whose account here is
+        // suspended or was deleted.
         let concerned = match &entry.change {
-            Some(Change::RotateIdentity(r)) => community::key_replaced(r),
             Some(Change::TakeOver(_)) => Some(signer),
             Some(Change::NewBeginning(c)) if c.owner_since.is_some() => Some(signer),
             Some(Change::SetCommunity(c)) => c
@@ -1796,9 +1738,7 @@ impl CommunityService {
             _ => None,
         };
         if let Some(key) = concerned {
-            let known = self.member_identity(&key).await;
-            let keys = crate::operator::keys_of(&key, known.as_ref());
-            if let Some(why) = crate::operator::shut_out(&self.pool, &keys).await? {
+            if let Some(why) = crate::operator::shut_out(&self.pool, &key).await? {
                 let offers = matches!(entry.change, Some(Change::SetCommunity(_)));
                 let refusal = match relay {
                     Some(_) => self.put_off(signed, now).await,
@@ -1823,9 +1763,9 @@ impl CommunityService {
         }
         self.sync_before_append(&mut guard).await?;
         let Some(c) = guard.as_mut() else {
-            let packages = packages.filter(|_| own).map(|p| (device, p));
+            let submitted = own.then_some((device, packages));
             return self
-                .found(&mut guard, signed, claim_token, packages, accepted)
+                .found(&mut guard, signed, claim_token, submitted, accepted)
                 .await;
         };
         let vouched = match relay.filter(|_| !own) {
@@ -1833,19 +1773,9 @@ impl CommunityService {
             None => None,
         };
         // A device taken off its account vouches for nothing.
-        let vouched = match (vouched, relay) {
-            (Some(v), Some(relay)) => v.still_listed(&self.pool, c, relay).await?.then_some(v),
-            _ => None,
-        };
-        // A new key gets nobody past what was done to their account here.
         let vouched = match vouched {
-            Some(v) if v.key != v.member => {
-                let known = c.members.get(&v.member).map(|m| &m.identity);
-                let keys = crate::operator::keys_of(&v.member, known);
-                let out = crate::operator::shut_out(&self.pool, &keys).await?;
-                out.is_none().then_some(v)
-            }
-            vouched => vouched,
+            Some(v) => v.still_listed(&self.pool, c).await?.then_some(v),
+            None => None,
         };
         let voucher = (!own).then(|| vouched.as_ref().map_or(*author, |v| v.member));
         // What is given back completes the record.
@@ -1889,13 +1819,6 @@ impl CommunityService {
         {
             return Err(refusal.into());
         }
-        // Who changed keys is known here by the old one, and their recovery
-        // key says that it was them.
-        let replaced = match &entry.change {
-            Some(Change::RotateIdentity(r)) => community::key_replaced(r),
-            _ => None,
-        };
-        let writer = replaced.as_ref().unwrap_or(&signer);
         let begins = matches!(entry.change, Some(Change::NewBeginning(_)));
         if own && begins && begun_lately(c, now) >= community::beginning::IN_A_DAY {
             return Err(ApiError::new(
@@ -1906,8 +1829,7 @@ impl CommunityService {
         }
         // A new beginning waits for what others give back, whoever signed it.
         if let (Some(_), Some(collecting)) = (relay, &self.collecting)
-            && (begins
-                || !backed_by_more_than_its_author(c, writer, &signer, author, vouched.as_ref()))
+            && (begins || !backed_by_more_than_its_author(c, &signer, author, vouched.as_ref()))
             && collecting
                 .word_alone_waits(&self.pool, c.head_sequence, c.members.len(), now)
                 .await
@@ -1918,7 +1840,7 @@ impl CommunityService {
             return Err(ApiError::new(ErrorCode::RateLimited, Waits::Minutes.says()).into());
         }
         if voucher.is_some() && self.refused_lately(&hash, now) {
-            return Err(listing_waits().into());
+            return Err(put_off_for_now().into());
         }
         if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
@@ -1967,14 +1889,6 @@ impl CommunityService {
                     .map_err(|e| Failure::from(refused(&e)))?;
             }
         }
-        self.check_listing(
-            c,
-            &next,
-            &applied.effect,
-            voucher.map(|_| (hash, now)),
-            (author, device),
-        )
-        .await?;
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
         match self
             .commit_append(PendingAppend {
@@ -1991,7 +1905,7 @@ impl CommunityService {
             .await
         {
             Err(Failure::Refused(e)) => Err(e.into()),
-            Ok(dropped) => {
+            Ok(Appended { dropped, steps }) => {
                 self.count(c, signed, voucher, &applied.effect, now);
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
@@ -2007,10 +1921,25 @@ impl CommunityService {
                 if let Effect::MemberJoined(member) = &applied.effect {
                     self.events.devices_rejoined(self.space, *member, dropped);
                 }
+                self.have_told(steps);
                 Ok(accepted)
             }
             Err(Failure::Server(e)) => self.reconcile_append(&mut guard, accepted, e).await,
         }
+    }
+
+    /// Closes the connections of devices that left at once, and has the rest
+    /// told ([`Self::steps_moved`]).
+    fn have_told(&self, steps: Option<crate::account::steps::Changed>) {
+        if let Some(steps) = steps {
+            steps.close(&self.events);
+            self.moved.lock().expect("moved lock").push(steps);
+        }
+    }
+
+    /// What is to be told of steps that came in by entries here.
+    pub(crate) fn steps_moved(&self) -> Vec<crate::account::steps::Changed> {
+        std::mem::take(&mut self.moved.lock().expect("moved lock"))
     }
 
     /// The refusal of a new change, or of an invite's use (`None`), while
@@ -2092,106 +2021,6 @@ impl CommunityService {
             ErrorCode::RateLimited,
             "This server doesn't take this change. Try again later.",
         )
-    }
-
-    /// Refuses an entry with `effect`, taking `c` to `next`, that lists
-    /// another member's device as its subject's own. Once such an entry is in
-    /// the log, apps hold the device for whoever listed it first
-    /// (`Community::lists_before`), even where that isn't whose it is: the
-    /// log is all they share, it doesn't show that, and apps that hold
-    /// different readers refuse each other's changes to a group, which stops
-    /// everyone. So what can be known here is asked before: a device signs
-    /// its key packages, and they name the member it belongs to. They decide
-    /// for someone who left too, or their devices could be taken while they
-    /// are out. Where it has none here, the account whose session showed that
-    /// it holds the device's key decides. A device
-    /// with neither is taken as listed, and stays with whoever that lists it
-    /// for until they are out. For a week after a backup was restored, no
-    /// session stops an entry given back: a server from before this rule may
-    /// have taken it, and the log can't go on without it.
-    ///
-    /// The device's own word also counts: `session`, the identity and the
-    /// device that submit the entry, may list itself.
-    ///
-    /// An entry given back (`given_back`: its hash, and the time) is held to
-    /// this too: a member's app gives back whatever entry another member's
-    /// message names, so one refused here would come in that way. Such an
-    /// app stops sending when a server refuses an entry it gives back, as
-    /// that looks like hiding changes, which would let any member silence
-    /// everyone. Told to slow down, it offers the entry again each second
-    /// and carries on.
-    ///
-    /// Entries form a chain: one lost in a restore and refused here blocks
-    /// those after it, and what members still hold of the log never comes
-    /// back. Taking back a restored log has to skip this check, which is
-    /// made in `submit` alone.
-    async fn check_listing(
-        &self,
-        c: &Community,
-        next: &Community,
-        effect: &Effect,
-        given_back: Option<([u8; 32], u64)>,
-        session: (&PublicKey, &PublicKey),
-    ) -> Result<(), Failure> {
-        let (was, is) = match effect {
-            Effect::MemberJoined(m) | Effect::MemberChanged(m) => (m, m),
-            Effect::IdentityRotated { old, new } => (old, new),
-            _ => return Ok(()),
-        };
-        let Some(member) = next.members.get(is) else {
-            return Ok(());
-        };
-        let lists = |m: &community::Member, device: &PublicKey| {
-            let mut devices = m.identity.document().devices.iter();
-            devices.any(|d| d.device_key == *device)
-        };
-        for listed in &member.identity.document().devices {
-            let device = &listed.device_key;
-            if c.members.get(was).is_some_and(|m| lists(m, device)) || session == (is, device) {
-                continue;
-            }
-            let package: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT package FROM key_packages WHERE space = $1 AND device_key = $2
-                 ORDER BY last_resort DESC, id DESC LIMIT 1",
-            )
-            .bind(self.sql_space())
-            .bind(device.as_bytes().as_slice())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
-            let owner = package.and_then(|p| moose_mls_wire::encryption::key_package_owner(&p));
-            let anothers = match owner {
-                Some((owner, signer)) => signer == *device && owner != *was && owner != *is,
-                None if given_back.is_some()
-                    && crate::db::went_back_lately(&self.pool)
-                        .await
-                        .map_err(ServerError::from)? =>
-                {
-                    false
-                }
-                None => crate::operator::signed_in_to_another(&self.pool, device, &[*was, *is])
-                    .await
-                    .map_err(ServerError::from)?,
-            };
-            if !anothers {
-                continue;
-            }
-            tracing::warn!(
-                space = self.space,
-                given_back = given_back.is_some(),
-                "refused a change that lists another member's device, which would stop them reading. If members give it back after an older backup was restored, no later change they hold comes back either"
-            );
-            let Some((hash, now)) = given_back else {
-                return Err(ApiError::new(
-                    ErrorCode::NotPermitted,
-                    "One of these devices belongs to another member here.",
-                )
-                .into());
-            };
-            self.remember_refused(hash, now);
-            return Err(listing_waits().into());
-        }
-        Ok(())
     }
 
     /// The refusal of `entry` while its writer, or everyone who manages
@@ -2334,7 +2163,7 @@ impl CommunityService {
         guard: &mut Option<Community>,
         signed: &Signed,
         claim_token: &str,
-        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
+        submitted: Option<(&PublicKey, Option<&pb::PublishKeyPackages>)>,
         accepted: pb::EntryAccepted,
     ) -> Result<pb::EntryAccepted, Failure> {
         let (community, applied) =
@@ -2370,6 +2199,17 @@ impl CommunityService {
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
+        let chain = community
+            .account(&applied.author)
+            .ok_or_else(ApiError::malformed)?;
+        let brought = Brought {
+            steps: Some(chain.to_proto(0)),
+            known: None,
+            backed: false,
+            author: &applied.author,
+            device: submitted.map(|(device, _)| device),
+        };
+        let steps = append::take_brought(&mut tx, brought).await?;
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)
              RETURNING pg_current_xact_id()::text",
@@ -2392,7 +2232,7 @@ impl CommunityService {
                     .map_err(ServerError::from)?;
             }
         }
-        if let Some((device, p)) = packages {
+        if let Some((device, Some(p))) = submitted {
             store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort)
                 .await
                 .map_err(ServerError::from)?;
@@ -2401,6 +2241,7 @@ impl CommunityService {
             self.sync_once_stored(Stamp::given(stamp), None);
             return Err(ServerError::from(lost).into());
         }
+        self.have_told(steps);
         self.track(&community, &Effect::AccessChanged, &[]);
         let event = Outgoing::to_members(
             self.space,
@@ -2622,30 +2463,12 @@ impl CommunityService {
     }
 }
 
-/// The devices `member`'s document lists that no other member's does: a
-/// document lists devices without their say.
-fn own_devices(c: &Community, member: &PublicKey) -> Vec<PublicKey> {
-    let devices = |m: &community::Member| -> Vec<PublicKey> {
-        let document = m.identity.document();
-        document.devices.iter().map(|d| d.device_key).collect()
-    };
-    let Some(m) = c.members.get(member) else {
-        return Vec::new();
-    };
-    let mut own = devices(m);
-    for (_, m) in c.members.iter().filter(|(other, _)| *other != member) {
-        let theirs = devices(m);
-        own.retain(|d| !theirs.contains(d));
-    }
-    own
-}
-
-/// The refusal of a change given back that lists another member's device:
-/// an app told to slow down offers it again, saying nothing.
-fn listing_waits() -> ApiError {
+/// What an app hears that gives back an entry refused a moment ago: told to
+/// slow down, it offers it again, saying nothing.
+fn put_off_for_now() -> ApiError {
     ApiError::new(
         ErrorCode::RateLimited,
-        "This change lists another member's device. Try again later.",
+        "This server doesn't take this change. Try again later.",
     )
 }
 
@@ -2744,8 +2567,7 @@ fn replay_page(
     Ok(replayed)
 }
 
-/// The members of `before` who are none in `next`, one entry later; none
-/// where a member only changed their key.
+/// The members of `before` who are none in `next`, one entry later.
 fn gone_from(before: &Community, next: &Community) -> Vec<PublicKey> {
     if next.members.len() >= before.members.len() {
         return Vec::new();
@@ -2803,28 +2625,30 @@ fn begun_lately(c: &Community, now: u64) -> usize {
 }
 
 /// Whether an entry by `signer`, given back by `author`, has more behind it
-/// than who wrote it (collecting.rs). `writer` is the signer by the key they
-/// have in `c`.
+/// than who wrote it (collecting.rs).
 fn backed_by_more_than_its_author(
     c: &Community,
-    writer: &PublicKey,
     signer: &PublicKey,
     author: &PublicKey,
     voucher: Option<&Voucher>,
 ) -> bool {
-    let manages = |who: &PublicKey| crate::log_allowance::manages(c, who);
     let voucher = voucher
         .map(|v| v.member)
         .filter(|voucher| signer != author && voucher != signer);
-    manages(writer) || voucher.is_some_and(|v| manages(&v) || c.is_member(signer))
+    crate::log_allowance::manages(c, signer) || voucher.is_some_and(|v| backs(c, &v, signer))
+}
+
+/// Whether the word of `giver`, a member, is enough for what somebody else,
+/// `of`, signed: who manages the community, or anybody of a member.
+fn backs(c: &Community, giver: &PublicKey, of: &PublicKey) -> bool {
+    giver != of
+        && c.is_member(giver)
+        && (crate::log_allowance::manages(c, giver) || c.is_member(of))
 }
 
 /// Who vouches for an entry given back: a member of the record before it.
 struct Voucher {
     member: PublicKey,
-    /// The key they vouched with, another one where they changed it since the
-    /// record ends.
-    key: PublicKey,
     /// The device they vouched with.
     device: PublicKey,
 }
@@ -2833,42 +2657,28 @@ impl Voucher {
     /// Whoever `relay` shows to vouch for exactly the entry at `sequence`
     /// with `hash`, if they are a member of `c`.
     fn of(c: &Community, relay: &pb::Relay, sequence: u64, hash: &[u8; 32]) -> Option<Self> {
-        let key = PublicKey::from_bytes(&relay.attester).ok()?;
-        let vouch = community::open_vouch(c, &key, relay.attestation.as_ref()?).ok()?;
-        if vouch.head_sequence != sequence || vouch.head_hash != *hash {
-            return None;
-        }
-        let member = match c.is_member(&key) {
-            true => key,
-            false => c.member_behind(&key, &relay.replaced)?,
-        };
-        let device = vouch.device;
-        Some(Self {
+        let member = PublicKey::from_bytes(&relay.attester).ok()?;
+        let vouch = community::open_vouch(c, &member, relay.attestation.as_ref()?).ok()?;
+        let of_it = vouch.head_sequence == sequence && vouch.head_hash == *hash;
+        (of_it && c.is_member(&member)).then_some(Self {
             member,
-            key,
-            device,
+            device: vouch.device,
         })
     }
 
-    /// Whether the newest document known of them lists the device they vouched
-    /// with: the record may end before one that lists it or takes it off.
-    async fn still_listed(
-        &self,
-        pool: &PgPool,
-        c: &Community,
-        relay: &pb::Relay,
-    ) -> Result<bool, ServerError> {
-        let known = c.members.get(&self.key).map(|m| m.identity.document());
-        let brought = relay.replaced.last().and_then(|r| r.new_document.as_ref());
-        let brought = brought.and_then(|d| verify_document(d).ok());
-        let known = known.into_iter().chain(&brought);
-        crate::identity::lists_device(pool, &self.key, &self.device, known).await
+    /// Whether the newest chain known of them lists the device they vouched
+    /// with: the record may end before steps that add it or take it off.
+    async fn still_listed(&self, pool: &PgPool, c: &Community) -> Result<bool, ServerError> {
+        match crate::account::steps::held(pool, &self.member).await? {
+            Some(chain) => Ok(chain.device(&self.device).is_some()),
+            None => Ok(c.lists_device(&self.member, &self.device)),
+        }
     }
 
     /// They are a member after the entry too: whoever it removes vouches for
     /// nothing.
     fn stays(&self, after: &Community) -> bool {
-        after.is_member(&self.member) || after.is_member(&self.key)
+        after.is_member(&self.member)
     }
 }
 

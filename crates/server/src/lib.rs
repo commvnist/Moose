@@ -15,7 +15,7 @@ pub mod db;
 pub mod delivery;
 pub use delivery::{expiry, sealed, senders};
 pub mod directory;
-pub use directory::{identity, inbox, profile};
+pub use directory::{inbox, profile};
 pub mod error;
 pub mod front;
 #[cfg(feature = "fuzzing")]
@@ -44,7 +44,7 @@ mod told;
 mod turns;
 pub mod web;
 
-use account::{renew, signin, vault};
+use account::{changes, making, notices, renew, sessions, steps, vault, ways};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -427,21 +427,21 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(health))
         .route(
             "/v1/account/password/register/start",
-            post(account::password_register_start),
+            post(making::password_register_start),
         )
         .route(
             "/v1/account/password/register/finish",
-            post(account::password_register_finish).layer(axum::extract::DefaultBodyLimit::max(
+            post(making::password_register_finish).layer(axum::extract::DefaultBodyLimit::max(
                 vault::MAX_REQUEST_BYTES,
             )),
         )
         .route(
             "/v1/account/password/login/start",
-            post(account::password_login_start),
+            post(ways::password_login_start),
         )
         .route(
             "/v1/account/password/login/finish",
-            post(account::password_login_finish),
+            post(ways::password_login_finish),
         )
         .route("/v1/account/renew/start", post(renew::start))
         .route(
@@ -450,36 +450,28 @@ pub fn router(app: Arc<App>) -> Router {
                 vault::MAX_REQUEST_BYTES,
             )),
         )
-        .route("/v1/account/notices", get(account::notices))
-        .route("/v1/account/notices/seen", post(account::notices_seen))
-        .route("/v1/signup", get(account::signup))
-        .route("/v1/account/me", get(account::me))
+        .route("/v1/account/kept", put(renew::give_kept))
+        .route(
+            "/v1/account/again",
+            post(making::again).layer(axum::extract::DefaultBodyLimit::max(
+                vault::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route("/v1/account/steps", post(changes::send))
+        .route("/v1/account/notices", get(notices::notices))
+        .route("/v1/account/notices/seen", post(notices::notices_seen))
+        .route("/v1/signup", get(making::signup))
+        .route("/v1/account/me", get(sessions::me))
         .route(
             "/v1/account/quiet",
-            put(account::quiet).delete(account::quiet_over),
+            put(sessions::quiet).delete(sessions::quiet_over),
         )
         .route("/v1/account/door", get(doors::own).post(doors::entered))
-        .route("/v1/account/sign-out", post(account::sign_out))
-        .route("/v1/account/identity", put(account::identity_put))
-        .route("/v1/account/session", put(account::session_put))
-        .route("/v1/account/session/proof", put(account::session_prove))
-        .route("/v1/account/challenge", post(signin::challenge))
-        .route("/v1/account/session/renew", post(signin::renew))
-        .route("/v1/account/devices", get(account::devices))
-        .route(
-            "/v1/account/sessions",
-            get(account::sessions).post(account::session_for_device),
-        )
-        .route(
-            "/v1/account/recovery/login/start",
-            post(account::recovery_login_start),
-        )
-        .route(
-            "/v1/account/recovery/login/finish",
-            post(account::recovery_login_finish),
-        )
-        .route("/v1/account/delete", post(account::delete))
-        .route("/v1/account/sessions/{id}", delete(account::session_end))
+        .route("/v1/account/challenge", post(sessions::challenge))
+        .route("/v1/account/session", post(sessions::sign_in))
+        .route("/v1/account/sessions", get(sessions::sessions))
+        .route("/v1/account/recovery/login", post(ways::recovery_login))
+        .route("/v1/account/delete", post(changes::delete))
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
@@ -489,7 +481,6 @@ pub fn router(app: Arc<App>) -> Router {
                 axum::extract::DefaultBodyLimit::max(vault::MAX_REQUEST_BYTES),
             )),
         )
-        .route("/v1/account/vault/wraps/{way}", put(vault::wrap_put))
         .route("/v1/link", post(link::make))
         .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
         .route(
@@ -509,14 +500,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/inbox/contacts/{identity}",
             put(inbox::put_contact).delete(inbox::delete_contact),
         )
-        .route(
-            "/.well-known/moose/rotation/{key}",
-            get(account::rotation_statement),
-        )
-        .route(
-            "/.well-known/moose/word/{identity}/{device}",
-            get(account::account_word),
-        )
+        .route("/.well-known/moose/account/{id}", get(changes::by_id))
         .route(
             "/v1/account/profile",
             put(profile::put).layer(axum::extract::DefaultBodyLimit::max(
@@ -524,11 +508,8 @@ pub fn router(app: Arc<App>) -> Router {
             )),
         )
         .route("/.well-known/moose/profile/{name}", get(profile::get))
-        .route(
-            "/.well-known/moose/id/{name}",
-            get(account::identity_document),
-        )
-        .route("/v1/invite", post(account::invite_preview))
+        .route("/.well-known/moose/id/{name}", get(changes::by_name))
+        .route("/v1/invite", post(making::invite_preview))
         // Sealed files: uploads by a one-time token, fetches by the file's
         // read secret.
         .route(
@@ -591,7 +572,7 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
     }
 }
 
-/// Deletes the identity documents and report keys kept for people and
+/// Deletes the chains and report keys kept for people and
 /// devices no space here lists: none while a space stored here can't be
 /// read, since those it lists would go too.
 pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
@@ -607,7 +588,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
         .map(|space| &**space)
         .chain([&*app.community])
         .collect();
-    identity::expire(&app.pool, &listing).await?;
+    steps::expire(&app.pool, &listing).await?;
     reports::expire_keys(&app.pool, &listing).await?;
     Ok(())
 }
@@ -681,12 +662,12 @@ pub async fn serve(
                     step("expiring network prefixes", expiring.community.expire()).await;
                     step(
                         "expiring account sessions",
-                        account::expire_sessions(&expiring.pool),
+                        sessions::expire(&expiring.pool),
                     )
                     .await;
                     step(
                         "expiring what accounts asked for",
-                        account::expire_others(&expiring.pool),
+                        sessions::expire_others(&expiring.pool),
                     )
                     .await;
                     step("expiring link relays", link::expire(&expiring.pool)).await;
@@ -752,7 +733,7 @@ pub async fn serve(
                 // They are kept while a conversation here can't be read.
                 if sure {
                     step(
-                        "forgetting identity documents and report keys nobody here lists",
+                        "forgetting chains and report keys nobody here lists",
                         forget_unlisted(&expiring),
                     )
                     .await;

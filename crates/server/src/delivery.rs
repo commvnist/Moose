@@ -35,11 +35,11 @@ use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
+use crate::account::steps::Session;
 use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
-use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
 use crate::told::{self, Stamp};
 
@@ -66,9 +66,8 @@ pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
 const COMMIT_DAYS: i32 = moose_mls_wire::encryption::COMMITS_KEPT_DAYS as i32;
 /// How long a deleted message's mark stands (`deleted_sends`). An app keeps
-/// a text it got no answer for, and sends it again whenever it next opens; a
-/// device that stayed away longer signs in anew.
-const DELETED_SENDS_DAYS: i32 = crate::account::signin::RETURN_DAYS;
+/// a text it got no answer for, and sends it again whenever it next opens.
+const DELETED_SENDS_DAYS: i32 = 180;
 /// How long a device holds the change a group needs (`ClaimCommit`).
 pub const COMMIT_LEASE_SECONDS: u64 = 60;
 /// The same to start a group of so many devices again, where that counts
@@ -891,8 +890,7 @@ pub(crate) struct Gone {
 pub(crate) enum Own<'a> {
     /// Signed in: messages these devices sent, where a tag shows them to
     /// be the sender's; one sent with no tag only from `this`, the device
-    /// signed in. Any member can list another's device in their own
-    /// document, so a listing proves nothing a tag doesn't.
+    /// signed in.
     Devices {
         listed: &'a [Vec<u8>],
         this: &'a [u8],
@@ -3151,12 +3149,7 @@ impl Delivery {
             // once for the same message wait for each other, and the second
             // takes nothing back.
             let devices: Vec<Vec<u8>> = match sender {
-                Sender::Signed(session) => community
-                    .member_devices(&session.identity)
-                    .await
-                    .iter()
-                    .map(|d| d.as_bytes().to_vec())
-                    .collect(),
+                Sender::Signed(session) => community.devices_ever(&session.identity).await,
                 Sender::Sealed(_) => Vec::new(),
             };
             let own = match sender {

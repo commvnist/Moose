@@ -68,7 +68,8 @@ pub const fn of(request: &Request) -> Rule {
         Request::SubmitEntry(_) => ANYBODY,
         Request::Attest(_) => MEMBERS,
         Request::GetAttestations(_) => MEMBERS,
-        Request::PublishIdentity(_) => MEMBERS,
+        // Chains are for everybody who signed in, and steps prove themselves.
+        Request::GetSteps(_) | Request::GiveSteps(_) => ANYBODY,
         // By the invite's code.
         Request::PreviewInvite(_) => ANYBODY,
 

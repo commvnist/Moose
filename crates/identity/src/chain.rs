@@ -111,6 +111,8 @@ pub struct Device {
     pub sealed: Vec<u8>,
     /// Unix seconds.
     pub added_at: u64,
+    /// The number of the step that added it.
+    pub added_in: u32,
 }
 
 /// A recovery key that waits for its day.
@@ -284,6 +286,7 @@ impl Brought {
                     kind,
                     sealed: add.sealed.clone(),
                     added_at: step.made_at,
+                    added_in: step.number,
                 };
                 Some((key(&add.key)?, device))
             }
@@ -711,6 +714,11 @@ impl AccountState {
     /// Whether `key` is a device that left.
     pub fn was_device(&self, key: &PublicKey) -> bool {
         self.gone.contains_key(key)
+    }
+
+    /// Every device that is listed now or was.
+    pub fn devices_ever(&self) -> impl Iterator<Item = &PublicKey> {
+        self.devices.keys().chain(self.gone.keys())
     }
 
     /// The devices listed now.

@@ -16,7 +16,7 @@ type Audienced = std::sync::Weak<std::collections::BTreeSet<PublicKey>>;
 /// How many of them are looked through for those no event waits for any more.
 const AUDIENCES: usize = 1024;
 /// Removals a connection may fall behind on before it checks its own
-/// device against the stored document instead; or returns it may fall
+/// device against its account's chain instead; or returns it may fall
 /// behind on before it closes to catch up.
 const REVOKED_QUEUE: usize = 256;
 
@@ -54,8 +54,7 @@ pub struct Events {
     rejoined: broadcast::Sender<Arc<Rejoined>>,
 }
 
-/// Devices an identity's newest document removed, or an identity whose
-/// account here ended.
+/// Devices that left an account, or the end of an account here.
 #[derive(Debug)]
 pub struct Revoked {
     pub identity: PublicKey,
@@ -66,8 +65,7 @@ pub struct Revoked {
 }
 
 impl Revoked {
-    /// Whether this names `device` of `identity`. Only the identity's own
-    /// documents revoke its devices, so another's naming a key ends nothing.
+    /// Whether this names `device` of `identity`.
     pub fn names(&self, identity: &PublicKey, device: &PublicKey) -> bool {
         self.identity == *identity && self.devices.contains(device)
     }

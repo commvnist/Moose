@@ -17,7 +17,6 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use super::{Media, TOKEN_SECONDS, disk_error, i, internal, read_out, status, token_refused};
-use crate::App;
 use crate::gateway::now_seconds;
 
 /// The largest piece taken, in bytes of the sealed file.
@@ -82,7 +81,6 @@ impl Media {
     /// Takes one piece of an upload, or says how far it has come.
     pub(super) async fn put_piece(
         &self,
-        app: &App,
         id: [u8; 16],
         range: PieceRange,
         token: &str,
@@ -104,7 +102,7 @@ impl Media {
             read_out(&mut stream, unread).await;
             return token_refused();
         }
-        if let Some(refused) = self.shut_out(app, &upload.uploader, token).await {
+        if let Some(refused) = self.shut_out(&upload.uploader, token).await {
             read_out(&mut stream, unread).await;
             return refused;
         }

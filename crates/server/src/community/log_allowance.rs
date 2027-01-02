@@ -11,11 +11,10 @@
 //!   joins included: a flood of new identities holds up newcomers only.
 //! - Everyone else shares another. Holding it up takes identities made a
 //!   day ahead; it bounds those together, however many there are.
-//! - Moving to a new key, changing a recovery key and removing a device
-//!   share smaller ones of their own, so spending the rest doesn't hold up
-//!   getting rid of a thief, nor do many such moves hold up the rest. Who
-//!   signed nothing with their recovery key in the last 30 days has another
-//!   to do so from, which takes over a hundred identities to spend.
+//! - Steps that renew an account share smaller ones of their own, so
+//!   spending the rest doesn't hold up taking a device off, nor do many
+//!   renewals hold up the rest. Who renewed nothing in the last 30 days has
+//!   another to do so from, which takes over a hundred accounts to spend.
 //! - Who manages the space, or moderates the channel an entry is for, shares
 //!   none, so nothing others write keeps them from ending it.
 //!
@@ -30,8 +29,8 @@
 use std::collections::HashMap;
 
 use moose_crypto::keys::PublicKey;
-use moose_identity::identity::verify_document;
-use moose_log::community::{Community, EVERYONE, Effect, Member, Subject, decode_entry};
+use moose_identity::chain::Offer;
+use moose_log::community::{Community, EVERYONE, Effect, Subject, decode_entry};
 use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
@@ -71,13 +70,10 @@ static TOGETHER: Allowance = Allowance {
     seconds: 24.0 * HOUR,
 };
 
-/// What each person may write to remove devices the log lists, and as much
-/// again signed by their recovery key, beside the rest: so whoever holds
-/// their identity key can't keep them from either by spending the rest, and
-/// it takes tens of identities to spend [`RECOVERING_TOGETHER`]. Such a
-/// thief can spend the room for removals, by listing devices they made up
-/// and removing those. A move signed by the recovery key then removes all
-/// the thief listed, and the thief can't spend the room for that.
+/// What each person may write to renew their account, beside the rest: so
+/// whoever holds one of their devices can't keep them from it by spending the
+/// rest, as a renewal is approved by the password or the recovery key. It
+/// takes tens of accounts to spend [`RENEWING_TOGETHER`].
 static AGAINST_THIEF: Allowance = Allowance {
     count: 10.0,
     bytes: 24.0 * KIB,
@@ -85,17 +81,16 @@ static AGAINST_THIEF: Allowance = Allowance {
 };
 
 /// What either may write together of that, beside [`TOGETHER`].
-static RECOVERING_TOGETHER: Allowance = Allowance {
+static RENEWING_TOGETHER: Allowance = Allowance {
     count: 1_000.0,
     bytes: 1024.0 * KIB,
     seconds: 24.0 * HOUR,
 };
 
-/// What either may write together, beside all of these, as the first entry
-/// in [`FIRST_AGAIN_SECONDS`] that someone's recovery key signed, of
-/// [`FIRST_BYTES`] at most. Spending it takes over 100 identities that
-/// signed none in that time, each with a move and a dispute of it, and as
-/// many new ones each day to keep it spent. With it, room for 22 MiB and
+/// What either may write together, beside all of these, as the first renewal
+/// of someone's account in [`FIRST_AGAIN_SECONDS`], of [`FIRST_BYTES`] at
+/// most. Spending it takes over 100 accounts that renewed nothing in that
+/// time, and as many new ones each day to keep it spent. With it, room for 22 MiB and
 /// 26,000 entries comes back a day for all who manage nothing, however many
 /// they are, beside one leave for each join.
 static FIRST_TOGETHER: Allowance = Allowance {
@@ -103,8 +98,7 @@ static FIRST_TOGETHER: Allowance = Allowance {
     bytes: 2048.0 * KIB,
     seconds: 24.0 * HOUR,
 };
-/// Room for the longest document, which a move carries on: a thief may have
-/// made it that long.
+/// Room for a renewal with what a thief put before it that day.
 const FIRST_BYTES: usize = 10 * 1024;
 const FIRST_AGAIN_SECONDS: u64 = 30 * 24 * 3600;
 
@@ -141,27 +135,17 @@ enum Purpose {
     /// doesn't. What someone spent of one allowance they don't owe of the
     /// other, so one who was just given a role can use it.
     Rest { manages: bool },
-    /// Removing a device the log lists.
-    Removal,
-    /// Moving to a new key or changing the recovery key: a recovery key
-    /// signed it.
-    Recovery,
+    /// Renewing an account: its password or recovery key approved it.
+    Renewal,
 }
 
 impl Purpose {
-    const ALL: [Purpose; 4] = [
-        Purpose::Rest { manages: false },
-        Purpose::Rest { manages: true },
-        Purpose::Removal,
-        Purpose::Recovery,
-    ];
-
     /// What each person may write for it.
     fn allowance(self) -> &'static Allowance {
         match self {
             Purpose::Rest { manages: false } => &MEMBER,
             Purpose::Rest { manages: true } => &MANAGER,
-            Purpose::Removal | Purpose::Recovery => &AGAINST_THIEF,
+            Purpose::Renewal => &AGAINST_THIEF,
         }
     }
 }
@@ -184,7 +168,7 @@ impl Shared {
     fn allowance(self) -> &'static Allowance {
         match self.part {
             Part::Rest => &TOGETHER,
-            Part::AgainstThief => &RECOVERING_TOGETHER,
+            Part::AgainstThief => &RENEWING_TOGETHER,
             Part::First => &FIRST_TOGETHER,
         }
     }
@@ -201,12 +185,9 @@ struct Way {
 
 /// Who wrote an entry, and what for.
 struct Counted {
-    /// For a move to a new key, who held the one it replaces.
+    /// For a renewal, whose account it is, whoever brings it.
     person: PublicKey,
-    /// Their key in the member list, if they are in it. It differs when a
-    /// thief moved them to a key and they dispute it, as the holder of the
-    /// one before: then what the thief spent isn't theirs.
-    member: Option<PublicKey>,
+    member: bool,
     manages: bool,
     purpose: Purpose,
 }
@@ -214,37 +195,21 @@ struct Counted {
 impl Counted {
     fn new(state: &Community, entry: &CommunityEntry, signer: PublicKey) -> Self {
         let change = entry.change.as_ref();
-        // A statement that names someone else's key is refused when the
-        // entry is applied, and counts for nothing then.
-        let person = match change {
-            Some(Change::RotateIdentity(r)) => {
-                moose_log::community::key_replaced(r).unwrap_or(signer)
-            }
-            Some(Change::ChangeRecovery(c)) => changed(c).unwrap_or(signer),
-            _ => signer,
+        let renewed = match change {
+            Some(Change::Account(account)) => renews(state, account),
+            _ => None,
         };
-        let member = if state.is_member(&person) {
-            Some(person)
-        } else if person != signer {
-            let held = |m: &Member| m.identity.key_history().contains(&person);
-            let mut members = state.members.iter();
-            members.find(|(_, m)| held(m)).map(|(key, _)| *key)
-        } else {
-            None
-        };
-        let manages = manages(state, &member.unwrap_or(person))
+        let person = renewed.unwrap_or(signer);
+        let manages = manages(state, &person)
             || matches!(change, Some(Change::DeleteMessage(d))
                 if moderates(state, &person, d.channel, entry.created_at));
         Counted {
             person,
-            member,
+            member: state.is_member(&person),
             manages,
-            purpose: match change {
-                Some(Change::RotateIdentity(_) | Change::ChangeRecovery(_)) => Purpose::Recovery,
-                Some(Change::UpdateIdentity(u)) if removes_a_device(state, &person, u) => {
-                    Purpose::Removal
-                }
-                _ => Purpose::Rest { manages },
+            purpose: match renewed {
+                Some(_) => Purpose::Renewal,
+                None => Purpose::Rest { manages },
             },
         }
     }
@@ -288,24 +253,15 @@ fn moderates(state: &Community, who: &PublicKey, channel: u64, now: u64) -> bool
         })
 }
 
-/// Whether the new document of `who` removes a device the log lists.
-fn removes_a_device(state: &Community, who: &PublicKey, u: &pb::UpdateIdentity) -> bool {
-    let Some(member) = state.members.get(who) else {
-        return false;
+/// Whose account `given` renews: a member's, by steps that go with what the
+/// log holds of it. Steps that don't are refused, and count for nothing then.
+fn renews(state: &Community, given: &pb::Account) -> Option<PublicKey> {
+    let account = PublicKey::from_bytes(&given.account).ok()?;
+    let held = &state.members.get(&account)?.account;
+    let (Ok(Offer::Newer(after)) | Ok(Offer::Replaces(after))) = held.offer(&given.steps) else {
+        return None;
     };
-    let Some(Ok(new)) = u.document.as_ref().map(verify_document) else {
-        return false;
-    };
-    let held = member.identity.document();
-    held.devices
-        .iter()
-        .any(|d| !held.revoked.contains(&d.device_key) && new.revoked.contains(&d.device_key))
-}
-
-/// Whose recovery key a change replaces, as its statement says.
-fn changed(c: &pb::ChangeRecovery) -> Option<PublicKey> {
-    let statement = pb::RecoveryChange::decode(c.statement.as_ref()?.body.as_slice()).ok()?;
-    PublicKey::from_bytes(&statement.identity_key).ok()
+    (after.secrets() != held.secrets()).then_some(account)
 }
 
 /// What each person spent of their allowances in one space, and those who
@@ -316,9 +272,9 @@ pub struct LogAllowance {
     shared: Budget<Shared>,
     /// When this server stored the joins of the last day or so.
     joined: Lately,
-    /// When it stored the last entry each person's recovery key signed, of
-    /// the last month or so.
-    recovered: Lately,
+    /// When it stored the last renewal of each person's account, of the last
+    /// month or so.
+    renewed: Lately,
 }
 
 /// When something last happened to whom, forgotten some time after it no
@@ -342,12 +298,6 @@ impl Lately {
     fn since(&self, who: &PublicKey, now: u64, within: u64) -> bool {
         let at = self.at.get(who);
         at.is_some_and(|at| now.saturating_sub(*at) < within)
-    }
-
-    fn rename(&mut self, old: &PublicKey, new: PublicKey) {
-        if let Some(at) = self.at.remove(old) {
-            self.at.insert(new, at);
-        }
     }
 }
 
@@ -404,8 +354,8 @@ impl LogAllowance {
             wait,
             who: Whose::Person(counted.person),
             most: vec![],
-            // Anyone may name a key their own is to replace: the owner is
-            // told of a person only by what that person signed.
+            // Anyone may bring another's steps: the owner is told of a person
+            // only by what that person signed.
             tell: counted.person == signer && spent.first_refusal(),
         })
     }
@@ -421,9 +371,8 @@ impl LogAllowance {
         bytes: usize,
         now: u64,
     ) -> (Way, Option<(u64, Way, Option<Shared>)>) {
-        let newcomers = counted
-            .member
-            .is_none_or(|member| self.joined.since(&member, now, NEWCOMER_SECONDS));
+        let newcomers =
+            !counted.member || self.joined.since(&counted.person, now, NEWCOMER_SECONDS);
         let way = |purpose, part| Way {
             person: counted.person,
             purpose,
@@ -431,21 +380,16 @@ impl LogAllowance {
         };
         let first = bytes <= FIRST_BYTES
             && !self
-                .recovered
+                .renewed
                 .since(&counted.person, now, FIRST_AGAIN_SECONDS);
         let rest = Purpose::Rest {
             manages: counted.manages,
         };
         let (one, other) = match counted.purpose {
             Purpose::Rest { .. } => (None, way(rest, Part::Rest)),
-            // Someone who removes many devices goes on as with any change.
-            Purpose::Removal => (
-                Some(way(Purpose::Removal, Part::AgainstThief)),
-                way(rest, Part::Rest),
-            ),
-            Purpose::Recovery => (
-                first.then(|| way(Purpose::Recovery, Part::First)),
-                way(Purpose::Recovery, Part::AgainstThief),
+            Purpose::Renewal => (
+                first.then(|| way(Purpose::Renewal, Part::First)),
+                way(Purpose::Renewal, Part::AgainstThief),
             ),
         };
         let mut refused: Option<(u64, Way, Option<Shared>)> = None;
@@ -503,7 +447,7 @@ impl LogAllowance {
             let part = match purpose {
                 Purpose::Rest { manages: true } => return None,
                 Purpose::Rest { manages: false } => Part::Rest,
-                Purpose::Removal | Purpose::Recovery => Part::AgainstThief,
+                Purpose::Renewal => Part::AgainstThief,
             };
             (state.is_member(person)
                 && (part == Part::Rest) == (shared.part == Part::Rest)
@@ -543,7 +487,7 @@ impl LogAllowance {
         self.each
             .of((way.person, way.purpose), of, now)
             .spend(of, bytes, now);
-        self.note_recovery(&counted, now);
+        self.note_renewal(&counted, now);
     }
 
     /// Counts an entry read from the log at `now`, that this server stored
@@ -557,33 +501,20 @@ impl LogAllowance {
             && let Some(entry) = decode_entry(&signed.body)
             && let Ok(signer) = PublicKey::from_bytes(&entry.author)
         {
-            self.note_recovery(&Counted::new(state, &entry, signer), stored_at);
+            self.note_renewal(&Counted::new(state, &entry, signer), stored_at);
         }
     }
 
-    fn note_recovery(&mut self, counted: &Counted, now: u64) {
-        if counted.purpose == Purpose::Recovery {
-            self.recovered
-                .note(counted.person, now, FIRST_AGAIN_SECONDS);
+    fn note_renewal(&mut self, counted: &Counted, now: u64) {
+        if counted.purpose == Purpose::Renewal {
+            self.renewed.note(counted.person, now, FIRST_AGAIN_SECONDS);
         }
     }
 
     /// Takes in what an entry stored at `now` did.
     pub fn follow(&mut self, effect: &Effect, now: u64) {
-        match effect {
-            Effect::MemberJoined(who) => {
-                self.joined.note(*who, now, NEWCOMER_SECONDS);
-            }
-            // A person who moved to a new key spent what they did under the
-            // old one, is as new, and moved once already.
-            Effect::IdentityRotated { old, new } => {
-                for purpose in Purpose::ALL {
-                    self.each.rename(&(*old, purpose), (*new, purpose));
-                }
-                self.joined.rename(old, *new);
-                self.recovered.rename(old, *new);
-            }
-            _ => {}
+        if let Effect::MemberJoined(who) = effect {
+            self.joined.note(*who, now, NEWCOMER_SECONDS);
         }
     }
 }
@@ -591,56 +522,26 @@ impl LogAllowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_crypto::keys::{Signer, SigningKey};
-    use moose_identity::address::Address;
-    use moose_identity::identity::{
-        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-    };
-    use moose_log::community::{self, first_device, invite_code_hash};
+    use moose_identity::testing::Person;
+    use moose_log::community::{self, invite_code_hash};
 
     const DAY: u64 = 24 * 3600;
 
-    fn sign_entry(
-        by: &SigningKey,
-        at: u64,
-        previous: Option<community::Hash>,
-        made: u64,
-        change: Change,
-    ) -> Signed {
-        let signer = Signer {
-            account: by.public(),
-            device: &first_device(by),
-        };
-        community::sign_entry(signer, at, previous, made, change)
-    }
-
     /// A log of Alice's that Bob joined and renamed himself in 300 times,
     /// at `made`.
-    fn busy(made: u64) -> (SigningKey, Vec<Signed>, Community) {
-        let (alice, bob) = (SigningKey::generate(), SigningKey::generate());
-        let document = |key: &SigningKey| {
-            let device = first_device(key).public();
-            let content = DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![issue_device_certificate(key, device, "Laptop", 1)],
-                revoked: vec![],
-                version: 1,
-            };
-            Some(sign_document(key, &content))
-        };
+    fn busy(made: u64) -> (Person, Vec<Signed>, Community) {
+        let (alice, bob) = (Person::at(made), Person::at(made));
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: document(&alice),
+            steps: alice.state.signed(),
             ..Default::default()
         });
-        let found = sign_entry(&alice, 0, None, made, found);
+        let found = community::sign_entry(alice.signer(), 0, None, made, found);
         let (mut state, _) = Community::found(&found).unwrap();
         let mut log = vec![found];
-        let mut add = |by: &SigningKey, change| {
+        let mut add = |by: &Person, change| {
             let (at, previous) = (state.head_sequence + 1, state.head_hash);
-            let entry = sign_entry(by, at, Some(previous), made, change);
+            let entry = community::sign_entry(by.signer(), at, Some(previous), made, change);
             state.apply(&entry).unwrap();
             log.push(entry);
         };
@@ -651,13 +552,13 @@ mod tests {
         add(&alice, Change::CreateInvite(invite));
         let join = pb::Join {
             invite_code: b"bob".to_vec(),
-            identity_document: document(&bob),
+            steps: bob.state.signed(),
             ..Default::default()
         };
         add(&bob, Change::Join(join));
         for n in 0..300 {
             let nickname = pb::SetNickname {
-                member: bob.public().to_vec(),
+                member: bob.id().to_vec(),
                 nickname: format!("n{n}"),
                 ..Default::default()
             };
@@ -678,7 +579,7 @@ mod tests {
         }
         let entry = CommunityEntry::decode(log.last().unwrap().body.as_slice()).unwrap();
         let bytes = log.last().unwrap().encoded_len();
-        let over = allowance.check(&state, &entry, bob.public(), None, bytes, now);
+        let over = allowance.check(&state, &entry, bob.id(), None, bytes, now);
         over.err().map(|over| over.wait)
     }
 
@@ -706,7 +607,7 @@ mod tests {
         for _ in 0..10_000 {
             allowance.count(&state, &last, None, now);
         }
-        let over = allowance.check(&state, &entry, bob.public(), None, 300, now);
+        let over = allowance.check(&state, &entry, bob.id(), None, 300, now);
         assert!(over.is_err());
     }
 
@@ -722,12 +623,12 @@ mod tests {
         }
         let mut refused = || {
             allowance
-                .check(&state, &entry, bob.public(), None, 300, now)
+                .check(&state, &entry, bob.id(), None, 300, now)
                 .unwrap_err()
         };
         let over = refused();
         assert_eq!((over.who, over.tell), (Whose::Members, true));
-        assert_eq!(over.most, [bob.public()]);
+        assert_eq!(over.most, [bob.id()]);
         assert!(!refused().tell);
     }
 }

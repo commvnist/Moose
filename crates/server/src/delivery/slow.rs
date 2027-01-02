@@ -86,39 +86,6 @@ pub(crate) async fn interval_set(
     Ok(())
 }
 
-/// Who waits under the key `old` does so under `new`, which replaces it.
-pub(crate) async fn pass_on(
-    tx: &mut PgConnection,
-    space: u64,
-    old: &[u8],
-    new: &[u8],
-) -> Result<(), sqlx::Error> {
-    let space = space as i64;
-    let channels: Vec<i64> =
-        sqlx::query_scalar("SELECT DISTINCT channel FROM slow_turns WHERE space = $1")
-            .bind(space)
-            .fetch_all(&mut *tx)
-            .await?;
-    let marks = |key: &[u8]| -> Vec<Vec<u8>> {
-        let of = |channel: &i64| mark(space, *channel, key);
-        channels.iter().map(of).collect()
-    };
-    sqlx::query(
-        "INSERT INTO slow_turns AS t (mark, space, channel, wrote_at, ends_at)
-         SELECT n.new, o.space, o.channel, o.wrote_at, o.ends_at
-         FROM unnest($1::bytea[], $2::bytea[]) AS n(old, new)
-         JOIN slow_turns o ON o.mark = n.old WHERE n.old <> n.new
-         ON CONFLICT (mark) DO UPDATE
-             SET wrote_at = EXCLUDED.wrote_at, ends_at = EXCLUDED.ends_at
-             WHERE t.ends_at < EXCLUDED.ends_at",
-    )
-    .bind(marks(old))
-    .bind(marks(new))
-    .execute(tx)
-    .await?;
-    Ok(())
-}
-
 /// Forgets the turns that came, and those from before the clock was set back.
 pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM slow_turns WHERE ends_at <= $1 OR wrote_at > $1 + $2")

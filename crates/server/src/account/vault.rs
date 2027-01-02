@@ -1,28 +1,26 @@
 //! The encrypted vault: what an account's devices keep here for each other.
 //! It lies here as sealed pieces of one size under random names
 //! ([`moose_identity::pieces`]), so the server sees how many there are and
-//! when they change, and nothing of what they hold. Beside them are the vault
-//! key, sealed for each way into the account, and the recovery key's word on
-//! whose it is.
+//! when they change, and nothing of what they hold. Beside them is the vault
+//! key, sealed for each way into the account and for each device.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
-use moose_identity::account::RecoveryOrder;
+use moose_identity::chain::{AccountState, WayKind};
 use moose_identity::pieces::{self, Name};
 use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::App;
 use crate::account::{
-    Failure, account_document, bearer_hash, check_order, code_name, commit_changed, decode_b64,
-    lock_account, signed_in,
+    Failure, code_name, commit_changed, decode_b64, lock_account, renew, sessions, signed_in, steps,
 };
 use crate::error::ServerError;
 use crate::json::Json;
@@ -30,8 +28,6 @@ use crate::json::Json;
 /// A vault key wrapped under a password is 72 bytes, and its account code
 /// beside it 50.
 const MAX_WRAPPED_KEY_BYTES: usize = 256;
-/// The recovery key's word names a server and an account.
-const MAX_SAID_BYTES: usize = 1024;
 /// The largest request that carries a vault whole: 256 pieces take up
 /// 5.7 MB as text.
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -43,8 +39,7 @@ pub struct VaultPiece {
     pub sealed: String,
 }
 
-/// The vault key sealed for each way into the account, and the recovery
-/// key's word on whose it is (`said`).
+/// The vault key sealed for each way into the account.
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub struct Wraps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,7 +47,9 @@ pub struct Wraps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
+    /// For a recovery key that waits for its day. Given out only from that
+    /// day on, as `recovery`.
+    pub waiting: Option<String>,
     /// For the asking device, by its key: read only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
@@ -63,9 +60,6 @@ pub struct Vault {
     pub version: i64,
     pub pieces: Vec<HeldPiece>,
     pub wraps: Wraps,
-    /// The recovery key that the account had as `wraps.recovery` was stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -107,15 +101,6 @@ pub struct VaultConflict {
     pub code: String,
     pub message: String,
     pub version: i64,
-}
-
-/// What a wrap is replaced by, with the recovery key's order for it
-/// (`RecoveryOrder::Wrap` or `RecoveryOrder::Account`).
-#[derive(Deserialize, Serialize, Debug)]
-pub struct WrapPut {
-    pub sealed: String,
-    #[serde(default)]
-    pub recovery: String,
 }
 
 pub(crate) type Pieces = BTreeMap<Name, Vec<u8>>;
@@ -200,41 +185,95 @@ fn parse_within(sealed: &str, most: usize) -> Result<Vec<u8>, Failure> {
     Ok(sealed)
 }
 
+/// The vault key wrapped for the account's ways, as stored.
+#[derive(Default)]
+pub(crate) struct Ways {
+    pub(crate) password: Option<Vec<u8>>,
+    pub(crate) recovery: Option<Vec<u8>>,
+    pub(crate) waiting: Option<Vec<u8>>,
+}
+
+pub(crate) fn parse_wraps(wraps: &Wraps) -> Result<Ways, Failure> {
+    let read = |way: &Option<String>| way.as_deref().map(parse_wrap).transpose();
+    Ok(Ways {
+        password: read(&wraps.password)?,
+        recovery: read(&wraps.recovery)?,
+        waiting: read(&wraps.waiting)?,
+    })
+}
+
+/// The vault key sealed to devices, by their keys.
+pub(crate) fn parse_devices(
+    devices: &BTreeMap<String, String>,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Failure> {
+    let read =
+        |(device, sealed): (&String, &String)| Ok((decode_b64(device)?, parse_wrap(sealed)?));
+    devices.iter().map(read).collect()
+}
+
+/// Checks that the vault key is `sealed` to each device that `chain` lists.
+pub(super) fn check_sealed(
+    chain: &AccountState,
+    sealed: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<(), Failure> {
+    let listed = chain.devices().keys().map(|d| d.as_bytes().as_slice());
+    match listed.eq(sealed.keys().map(Vec::as_slice)) {
+        true => Ok(()),
+        false => Err(Failure::bad_request(
+            "The vault key is sealed to each of the account's devices, and to no other.",
+        )),
+    }
+}
+
 /// A vault sent whole, with its wraps: a new account's, or a renewal's.
 pub(crate) struct Whole {
     pieces: Pieces,
-    wraps: Vec<(&'static str, Vec<u8>)>,
+    wraps: Ways,
 }
 
 pub(crate) fn parse_whole(vault: &[VaultPiece], wraps: &Wraps) -> Result<Whole, Failure> {
-    let ways = [
-        (PASSWORD, &wraps.password, MAX_WRAPPED_KEY_BYTES),
-        (RECOVERY, &wraps.recovery, MAX_WRAPPED_KEY_BYTES),
-        (SAID, &wraps.said, MAX_SAID_BYTES),
-    ];
-    let wraps = ways
-        .into_iter()
-        .filter_map(|(way, sealed, most)| Some((way, parse_within(sealed.as_deref()?, most))))
-        .map(|(way, sealed)| Ok((way, sealed?)))
-        .collect::<Result<_, Failure>>()?;
     Ok(Whole {
         pieces: parse_pieces(vault)?,
-        wraps,
+        wraps: parse_wraps(wraps)?,
     })
+}
+
+impl Whole {
+    /// Checks that it came with `record` and the newest renewal of `chain`:
+    /// wrapped for each of the account's ways, and nothing put in its place.
+    pub(super) fn fits(
+        &self,
+        chain: &AccountState,
+        record: &[u8],
+        now: u64,
+    ) -> Result<(), Failure> {
+        let wraps = &self.wraps;
+        let waits = chain.waiting(now).is_some();
+        if wraps.password.is_none() || wraps.recovery.is_none() || waits != wraps.waiting.is_some()
+        {
+            return Err(Failure::bad_request(
+                "The vault key is wrapped for each way into the account.",
+            ));
+        }
+        match renew::fits(chain, record, wraps) {
+            true => Ok(()),
+            false => Err(Failure::bad_request(
+                "The password and the wrapped keys aren't those that the account's step names.",
+            )),
+        }
+    }
 }
 
 const PASSWORD: &str = "password";
 const RECOVERY: &str = "recovery";
-const SAID: &str = "said";
+const WAITING: &str = "waiting";
 
 /// Puts `whole` in place of the vault of `name` and of its wraps, with the
-/// vault key sealed to each of `devices`. The account's recovery key is
-/// `recovery`. That key's word on whose it is stays where `whole` has none.
+/// vault key sealed to each of `devices`.
 pub(super) async fn replace(
     conn: &mut sqlx::PgConnection,
     name: &str,
     whole: Whole,
-    recovery: &PublicKey,
     devices: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<(), sqlx::Error> {
     let version = next_version(conn, name).await?;
@@ -244,33 +283,91 @@ pub(super) async fn replace(
     ] {
         sqlx::query(delete).bind(name).execute(&mut *conn).await?;
     }
-    sqlx::query(
-        "DELETE FROM account_wraps
-         WHERE name = $1 AND (way <> 'said' OR recovery_key IS DISTINCT FROM $2)",
-    )
-    .bind(name)
-    .bind(recovery.as_bytes().as_slice())
-    .execute(&mut *conn)
-    .await?;
+    seal_to(conn, name, devices).await?;
+    insert(conn, name, version, &whole.pieces).await?;
+    put_wraps(conn, name, &whole.wraps).await
+}
+
+/// Stores the vault key sealed to `devices`.
+pub(super) async fn seal_to(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    devices: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<(), sqlx::Error> {
     let (keys, sealed): (Vec<&[u8]>, Vec<&[u8]>) = devices
         .iter()
         .map(|(key, sealed)| (key.as_slice(), sealed.as_slice()))
         .unzip();
     sqlx::query(
         "INSERT INTO device_wraps (name, device_key, sealed)
-         SELECT $1, device, sealed FROM unnest($2::bytea[], $3::bytea[]) AS d (device, sealed)",
+         SELECT $1, device, sealed FROM unnest($2::bytea[], $3::bytea[]) AS d (device, sealed)
+         ON CONFLICT (name, device_key) DO UPDATE SET sealed = excluded.sealed",
     )
     .bind(name)
     .bind(keys)
     .bind(sealed)
-    .execute(&mut *conn)
+    .execute(conn)
     .await?;
-    insert(conn, name, version, &whole.pieces).await?;
-    for (way, sealed) in whole.wraps {
-        let of = (way != PASSWORD).then_some(recovery);
-        put_wrap(conn, name, way, &sealed, of).await?;
+    Ok(())
+}
+
+/// Puts `wraps` in place of those of `name`.
+pub(super) async fn put_wraps(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    wraps: &Ways,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM account_wraps WHERE name = $1")
+        .bind(name)
+        .execute(&mut *conn)
+        .await?;
+    for (way, sealed) in [
+        (PASSWORD, &wraps.password),
+        (RECOVERY, &wraps.recovery),
+        (WAITING, &wraps.waiting),
+    ] {
+        let Some(sealed) = sealed else { continue };
+        sqlx::query("INSERT INTO account_wraps (name, way, sealed) VALUES ($1, $2, $3)")
+            .bind(name)
+            .bind(way)
+            .bind(sealed)
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
+}
+
+async fn ways_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<Ways, sqlx::Error> {
+    let held: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT way, sealed FROM account_wraps WHERE name = $1")
+            .bind(name)
+            .fetch_all(conn)
+            .await?;
+    let of = |way: &str| {
+        let held = held.iter().find(|(of, _)| of == way);
+        held.map(|(_, sealed)| sealed.clone())
+    };
+    Ok(Ways {
+        password: of(PASSWORD),
+        recovery: of(RECOVERY),
+        waiting: of(WAITING),
+    })
+}
+
+/// Whether this server holds the password's record and the wraps that the
+/// newest renewal of `chain` names.
+pub(super) async fn keeps(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    chain: &AccountState,
+) -> Result<bool, sqlx::Error> {
+    let record: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
+            .bind(name)
+            .fetch_one(&mut *conn)
+            .await?;
+    let wraps = ways_of(conn, name).await?;
+    Ok(record.is_some_and(|record| renew::fits(chain, &record, &wraps)))
 }
 
 /// The version that a change under way gives the vault of `name`.
@@ -308,35 +405,14 @@ async fn insert(
     Ok(stored.rows_affected())
 }
 
-async fn put_wrap(
-    conn: &mut sqlx::PgConnection,
-    name: &str,
-    way: &str,
-    sealed: &[u8],
-    recovery: Option<&PublicKey>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO account_wraps (name, way, sealed, recovery_key) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (name, way) DO UPDATE
-             SET sealed = excluded.sealed, recovery_key = excluded.recovery_key",
-    )
-    .bind(name)
-    .bind(way)
-    .bind(sealed)
-    .bind(recovery.map(|key| key.as_bytes().as_slice()))
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
-/// `GET /v1/account/vault?after=<version>`: the names of all pieces, and the
+/// `GET /v1/account/vault?after=<version>` (a session or a ticket): the names of all pieces, and the
 /// pieces that came after that version.
 pub async fn vault_list(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Query(asked): Query<VaultAfter>,
 ) -> Result<Json<Vault>, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
+    let (name, asking) = sessions::asking(&app.pool, &headers).await?;
     // All of it as it was at one moment.
     let mut tx = app.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -351,39 +427,42 @@ pub async fn vault_list(
     .bind(asked.after)
     .fetch_all(&mut *tx)
     .await?;
-    let ways: Vec<(String, Vec<u8>, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT way, sealed, recovery_key FROM account_wraps WHERE name = $1")
+    let ways = ways_of(&mut tx, &name).await?;
+    let chain = steps::named(&mut tx, &name).await?;
+    let device: Option<Vec<u8>> = match asking {
+        sessions::Asking::Ticket => None,
+        sessions::Asking::Device(device) => {
+            sqlx::query_scalar(
+                "SELECT sealed FROM device_wraps WHERE name = $1 AND device_key = $2",
+            )
             .bind(&name)
-            .fetch_all(&mut *tx)
-            .await?;
-    let device: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT sealed FROM device_wraps JOIN account_sessions USING (name, device_key)
-         WHERE name = $1 AND token_hash = $2",
-    )
-    .bind(&name)
-    .bind(bearer_hash(&headers)?)
-    .fetch_optional(&mut *tx)
-    .await?;
+            .bind(device.to_vec())
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
     tx.commit().await?;
     let pieces = held.into_iter().map(|(name, sealed)| HeldPiece {
         name: B64.encode(name),
         sealed: sealed.map(|sealed| B64.encode(sealed)),
     });
-    let wrap = |of: &str| {
-        let way = ways.iter().find(|(way, ..)| way == of);
-        way.map(|(_, sealed, key)| (B64.encode(sealed), key.as_ref().map(|key| B64.encode(key))))
+    // The key that waited counts from its day on, and the one before doesn't.
+    let now = crate::gateway::now_seconds();
+    let last = chain.way(WayKind::Recovery, 0);
+    let recovery = match chain.way(WayKind::Recovery, now) == last {
+        true => ways.recovery,
+        false => ways.waiting,
     };
-    let (recovery, recovery_key) = wrap(RECOVERY).unzip();
+    let shown = |sealed: Option<Vec<u8>>| sealed.map(|sealed| B64.encode(sealed));
     Ok(Json(Vault {
         version,
         pieces: pieces.collect(),
         wraps: Wraps {
-            password: wrap(PASSWORD).map(|(sealed, _)| sealed),
-            recovery,
-            said: wrap(SAID).map(|(sealed, _)| sealed),
-            device: device.map(|sealed| B64.encode(sealed)),
+            password: shown(ways.password),
+            recovery: shown(recovery),
+            waiting: None,
+            device: shown(device),
         },
-        recovery_key: recovery_key.flatten(),
     }))
 }
 
@@ -477,45 +556,4 @@ async fn identity_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<Public
             .fetch_one(conn)
             .await?;
     PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()).into())
-}
-
-/// `PUT /v1/account/vault/wraps/{way}`: stores the vault key sealed to the
-/// recovery key (`recovery`), or that key's word on whose it is (`said`), by
-/// its own order. A session alone changes neither. The password's wrap
-/// changes only in a renewal.
-pub async fn wrap_put(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Path(way): Path<String>,
-    Json(body): Json<WrapPut>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let (way, most) = match way.as_str() {
-        RECOVERY => (RECOVERY, MAX_WRAPPED_KEY_BYTES),
-        SAID => (SAID, MAX_SAID_BYTES),
-        PASSWORD => {
-            return Err(Failure::new(
-                StatusCode::FORBIDDEN,
-                ErrorCode::NotPermitted,
-                "That changes only with the password it belongs to.",
-            ));
-        }
-        _ => return Err(Failure::malformed()),
-    };
-    let sealed = parse_within(&body.sealed, most)?;
-    let order = match way {
-        RECOVERY => RecoveryOrder::Wrap(&sealed),
-        _ => RecoveryOrder::Account(&sealed),
-    };
-    let mut tx = app.pool.begin().await?;
-    lock_account(&mut tx, &name, &headers).await?;
-    let session = bearer_hash(&headers)?;
-    check_order(&app, &mut tx, &name, order, &body.recovery, &session).await?;
-    let document = account_document(&mut tx, &name)
-        .await?
-        .ok_or_else(|| ServerError::Corrupt("an account without a document".into()))?;
-    let recovery = &document.recovery.sign_key;
-    put_wrap(&mut tx, &name, way, &sealed, Some(recovery)).await?;
-    commit_changed(&app, tx, document.identity_key).await?;
-    Ok(StatusCode::NO_CONTENT)
 }

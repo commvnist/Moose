@@ -16,10 +16,10 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Re
 use tokio::sync::{broadcast, oneshot};
 
 use crate::App;
+use crate::account::steps::{self, LoginError, Session};
 use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::{ApiError, ServerError};
 use crate::hearing::Hearing;
-use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
 use crate::random_bytes;
@@ -37,8 +37,9 @@ const READ_BUFFER_BYTES: usize = 8 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// How long a socket may take to send its sign-in, after the challenge.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// What a socket may read before it signs in: an `Auth` frame holds an
-/// identity document (at most 8 KiB) and two signatures, well under this.
+/// What a socket may read before it signs in: an `Auth` frame holds a
+/// signature and the steps of its account that the server lacks, some hundred
+/// at most.
 pub const SIGNING_IN_BYTES: usize = 64 * 1024;
 /// Sockets not yet signed in, per client network, per site (an IPv6
 /// /56, else the IPv4 address) and in all: each holds at most
@@ -685,7 +686,7 @@ impl Drop for LargeReply {
 
 /// Sends `event` about `identity` to the members of each space it belongs
 /// to: the community and every conversation.
-async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
+pub(crate) async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
     if app.community.is_member(&identity).await {
         app.community.announce(event.clone()).await;
     }
@@ -769,13 +770,15 @@ async fn opened_ready(
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
-        keys_replaced: !member && community.is_replaced(&session.identity).await,
         // Those of the community alone.
         max_library_file: 0,
         max_release_files: 0,
         tokens_ended: tokens_ended(app).await,
         numbers_lost: numbers_lost(app, member),
         lost_given: member && community.holds_lost().await,
+        // At the sign-in alone.
+        account_number: 0,
+        account_head: Vec::new(),
     }
 }
 
@@ -936,32 +939,11 @@ async fn run(
         let _ = tx.send(try_again(wait, SIGN_INS_FROM_NETWORK)).await;
         return Err("auth rate limited");
     }
-    let (known, bot) = match auth
-        .identity_document
-        .as_ref()
-        .and_then(|d| moose_identity::identity::verify_document(d).ok())
-    {
-        Some(d) => (
-            app.community.member_identity(&d.identity_key).await,
-            app.community.is_bot(&d.identity_key).await,
-        ),
-        None => (None, false),
-    };
     // Before the device is checked, so a removal stored from then on
     // closes this connection.
     let mut revocations = app.events.revocations();
     let said = auth.hidden();
-    let mut session = match identity::login(
-        &app.pool,
-        &app.events,
-        &app.config.domain.to_string(),
-        &nonce,
-        &auth,
-        known,
-        bot,
-    )
-    .await
-    {
+    let (mut session, chain) = match steps::login(&app, &nonce, &auth).await {
         Ok(session) => session,
         Err(LoginError::Api(e)) => {
             let _ = tx
@@ -1023,6 +1005,7 @@ async fn run(
     // entry seen both in the head and as an event is harmless.
     let mut events = Hearing::new(app.events.subscribe(), session.identity, session.device);
     let mut returns = app.events.returns();
+    let bot = app.community.is_bot(&session.identity).await;
     let greeted = async {
         let connected = Connected::new(&app, session.identity, said).await;
         let in_use = (!bot).then(|| InUse::new(&app, session.identity));
@@ -1043,12 +1026,13 @@ async fn run(
             statuses: true,
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),
-            keys_replaced: !member && app.community.is_replaced(&session.identity).await,
             max_library_file: app.media.max_library_file(),
             max_release_files: app.config.max_release_files,
             tokens_ended: tokens_ended(&app).await,
             numbers_lost: numbers_lost(&app, member),
             lost_given: member && app.community.holds_lost().await,
+            account_number: chain.number(),
+            account_head: chain.head().to_vec(),
         };
         if through_door
             && member
@@ -1214,8 +1198,6 @@ async fn run(
                     } else if opened.len() >= MAX_OPEN_SPACES {
                         let e = ApiError::new(ErrorCode::Unavailable, "Too many conversations open at once on this connection.");
                         to.error(request.request_id, &e, "open spaces")
-                    } else if let Err(e) = not_shut_out_of(&app, community, &session.identity).await {
-                        to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
                         if through_door
@@ -1348,45 +1330,22 @@ async fn run(
     }
 }
 
-/// Refuses to open `space` for `identity` whose account here ended under a
-/// key that only this space's log says it had.
-async fn not_shut_out_of(
-    app: &App,
-    space: &CommunityService,
-    identity: &PublicKey,
-) -> Result<(), ApiError> {
-    let known = space.member_identity(identity).await;
-    let keys = crate::operator::keys_of(identity, known.as_ref());
-    if keys.len() == 1 {
-        // As it signed in.
-        return Ok(());
-    }
-    match crate::operator::shut_out(&app.pool, &keys).await {
-        Ok(None) => Ok(()),
-        Ok(Some(why)) => Err(ApiError::new(ErrorCode::NotPermitted, why.message)),
-        Err(e) => {
-            tracing::warn!(error = %e, "checking an account before opening a space failed");
-            Err(ApiError::internal())
-        }
-    }
-}
-
 /// Whether `session` may stay connected, for a connection that missed
-/// removals: its account here isn't suspended or deleted, and the stored
-/// document of its identity still lists its device. Unknown (the database
+/// removals: its account here isn't suspended or deleted, and the newest
+/// chain of its account still lists its device. Unknown (the database
 /// failing) counts as removed: the client reconnects and signs in again.
 async fn still_listed(app: &App, session: &Session) -> bool {
-    let keys = crate::operator::keys_anywhere(app, &session.identity).await;
-    let ended = crate::operator::shut_out(&app.pool, &keys).await;
+    let ended = crate::operator::shut_out(&app.pool, &session.identity).await;
     if !ended.is_ok_and(|why| why.is_none()) {
         return false;
     }
-    match identity::stored_document(&app.pool, &session.identity).await {
-        Ok(Some(signed)) => match moose_identity::identity::verify_document(&signed) {
-            Ok(document) => document.device(&session.device).is_ok(),
-            Err(_) => false,
-        },
-        Ok(None) => true,
+    let held = steps::held(&app.pool, &session.identity).await;
+    let chain = match held {
+        Ok(None) => Ok(app.community.account_of(&session.identity).await),
+        held => held,
+    };
+    match chain {
+        Ok(chain) => chain.is_some_and(|chain| chain.device(&session.device).is_some()),
         Err(e) => {
             tracing::warn!(error = %e, "checking a device after missed removals failed; closing its connection");
             false
@@ -1616,8 +1575,7 @@ async fn handle(
             // Nobody passes on what someone signed since their account here
             // was suspended or deleted. What they signed before goes back.
             if given_back && let Ok((change, signer)) = open_entry(&entry) {
-                let keys = crate::operator::keys_anywhere(app, &signer).await;
-                match crate::operator::shut_out_since(&app.pool, &keys).await {
+                match crate::operator::shut_out_since(&app.pool, &signer).await {
                     Ok(Some((why, since))) if change.created_at >= since => {
                         return refuse(why.into()).await;
                     }
@@ -1641,6 +1599,9 @@ async fn handle(
                     now_seconds(),
                 )
                 .await;
+            for steps in community.steps_moved() {
+                steps.tell(app).await;
+            }
             match result {
                 Ok(accepted) => {
                     // Presence goes only to a space's members, so one who
@@ -1906,37 +1867,32 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::PublishIdentity(u) => {
-            let Some(document) = u.identity_document else {
-                return to.error(id, &ApiError::malformed(), "no document");
+        Request::GetSteps(g) => {
+            let Ok(account) = PublicKey::from_bytes(&g.account) else {
+                return to.error(id, &ApiError::malformed(), "no account");
             };
-            // Only a member's document reaches other members.
-            let Some(known) = community.member_identity(&session.identity).await else {
-                return to.error(id, &ApiError::not_a_member(), "publish by non-member");
+            match steps::held(&app.pool, &account).await {
+                Ok(chain) => to.reply(
+                    id,
+                    Reply::Account(match chain {
+                        Some(chain) => chain.to_proto(g.skip as usize),
+                        None => pb::Account {
+                            account: g.account,
+                            steps: Vec::new(),
+                        },
+                    }),
+                ),
+                Err(e) => to.failure(id, e.into()),
+            }
+        }
+        Request::GiveSteps(g) => {
+            let Some(account) = g.account else {
+                return to.error(id, &ApiError::malformed(), "no steps");
             };
-            let (owner, identity, newest) = (app.clone(), session.identity, document.clone());
-            let late = async move {
-                let event = pb::event::Event::IdentityUpdated(newest);
-                announce_where_member(&owner, identity, event).await;
-            };
-            match identity::publish(
-                &app.pool,
-                &app.events,
-                session,
-                &document,
-                known,
-                Box::pin(late),
-            )
-            .await
-            {
-                Ok(Some(newest)) => {
-                    let event = pb::event::Event::IdentityUpdated(newest);
-                    announce_where_member(app, session.identity, event).await;
-                    to.reply(id, Reply::Ok(pb::Empty {}))
-                }
-                Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(LoginError::Api(e)) => to.error(id, &e, "document refused"),
-                Err(LoginError::Server(e)) => to.error(id, &ApiError::failed(&e), &e.to_string()),
+            match steps::give(app, &session.identity, &account, now_seconds()).await {
+                Ok(further) => to.reply(id, Reply::Account(further)),
+                Err(LoginError::Api(e)) => to.error(id, &e, "steps refused"),
+                Err(LoginError::Server(e)) => to.failure(id, e.into()),
             }
         }
     }

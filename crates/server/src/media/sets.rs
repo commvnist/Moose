@@ -11,16 +11,15 @@
 //! version added to, then `media_usage`, then blobs. Deleting a message takes
 //! none of the first and third.
 
-use moose_crypto::keys::PublicKey;
 use moose_log::attachment::{padme, sealed_len};
 use moose_log::permissions::Permissions;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgConnection, Row};
 
 use crate::App;
+use crate::account::steps::Session;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use crate::identity::Session;
 
 /// Unfinished sets one person may have in a community.
 const MOST_UNFINISHED: i64 = 3;
@@ -128,34 +127,11 @@ pub(crate) async fn additions(
     .await
 }
 
-/// Whether the asker's device, or another of theirs, sent from `sender`. Any
-/// member can list another's device in their own document, so one that two
-/// members list is taken only from itself.
+/// Whether the asker's device, or another that is or was theirs, sent from
+/// `sender`.
 async fn sent_by(community: &CommunityService, session: &Session, sender: &[u8]) -> bool {
-    if sender == session.device.as_bytes() {
-        return true;
-    }
-    let Ok(device) = PublicKey::from_bytes(sender) else {
-        return false;
-    };
-    if !community
-        .member_devices(&session.identity)
-        .await
-        .contains(&device)
-    {
-        return false;
-    }
-    let shared = community
-        .inspect(|c| {
-            c.members.iter().any(|(member, m)| {
-                let document = m.identity.document();
-                *member != session.identity
-                    && (document.devices.iter().any(|d| d.device_key == device)
-                        || document.revoked.contains(&device))
-            })
-        })
-        .await;
-    shared == Some(false)
+    let mut theirs = community.devices_ever(&session.identity).await.into_iter();
+    sender == session.device.as_bytes() || theirs.any(|device| device == sender)
 }
 
 /// Opens a set for a version of the item `thread` of a library, or for files

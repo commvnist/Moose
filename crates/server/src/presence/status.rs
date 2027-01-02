@@ -180,13 +180,6 @@ impl Kept {
         self.note_told(member, false);
     }
 
-    /// `old` goes on as `new`, and stays hidden where they were.
-    pub(crate) fn rotated(&self, old: &PublicKey, new: &PublicKey) {
-        self.note_told(old, false);
-        let was = self.put(old, None);
-        self.put(new, was);
-    }
-
     /// Nobody is shown until who appears offline is read again.
     pub(crate) fn unread(&self) {
         *self.hidden.write().expect("hidden lock") = None;

@@ -17,10 +17,10 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
 use crate::Outgoing;
+use crate::account::steps::Session;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
-use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::told;
 
@@ -184,10 +184,9 @@ impl Reports {
         // A report never reaches who wrote the message. Of a message sent
         // sealed this server doesn't know who did: the reporter's app
         // leaves them out, and an app from before it did may not. Of one
-        // sent signed in, whoever lists the device may be its author, so
-        // none of them gets it.
-        let holders = community.holders_of(&sender).await;
-        let authors: HashSet<&[u8]> = holders
+        // sent signed in it knows whose the device is.
+        let author = community.holder_of(&sender).await;
+        let authors: HashSet<&[u8]> = author
             .iter()
             .filter_map(|a| moderators.get(a))
             .flatten()
@@ -255,7 +254,9 @@ impl Reports {
             .await
             .map_err(ServerError::from)?;
         }
-        let told = moderators.into_keys().filter(|m| !holders.contains(m));
+        let told = moderators
+            .into_keys()
+            .filter(|m| author.as_ref() != Some(m));
         let tell = self.changed(community, told.collect());
         told::commit_and_tell(&self.pool, tx, tell)
             .await
