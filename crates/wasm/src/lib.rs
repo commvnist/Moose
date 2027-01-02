@@ -3693,7 +3693,7 @@ mod tests {
                 overwrites: rules[1].clone(),
             },
         );
-        c.channels.clear();
+        c.channels.retain(|_, _| false);
         for id in 0..16 {
             let synced = id % 5 == 4;
             let channel = Channel {

@@ -89,7 +89,7 @@ impl Community {
 
     /// Whether `who` is a member here or ever was, or is banned.
     pub fn knew_person(&self, who: &PublicKey) -> bool {
-        self.been_members.contains(who) || self.bans.contains_key(who)
+        self.been_members.contains_key(who) || self.bans.contains_key(who)
     }
 
     fn people_lacked_by(&self, theirs: &Self, base: &Self, now: u64, lacks: &mut Vec<Lack>) {
@@ -435,7 +435,7 @@ impl Community {
                 Lacked::Automod,
                 pb::SetCommunity {
                     automod: Some(pb::AutomodRules {
-                        rules: self.automod.clone(),
+                        rules: self.automod.to_vec(),
                     }),
                     ..Default::default()
                 },

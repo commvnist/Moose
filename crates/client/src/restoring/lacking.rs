@@ -1351,7 +1351,7 @@ impl Both<'_> {
                             may.minus(given).is_empty() || !theirs.channels.contains_key(id)
                         })
                     }),
-                    None => theirs.been_members.contains(key),
+                    None => theirs.been_members.contains_key(key),
                 })
             }
             // No log takes one.

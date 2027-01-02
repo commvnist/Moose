@@ -195,7 +195,7 @@ impl Read {
 
     fn names(&self) -> BTreeSet<String> {
         let shown = self.e.shown_community().unwrap();
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 
     /// Forms the channel's group at log head `sequence` and sends what is

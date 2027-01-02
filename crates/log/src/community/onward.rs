@@ -430,7 +430,7 @@ impl Onward {
             (
                 c.automod
                     .as_ref()
-                    .is_some_and(|to| to.rules != there.automod),
+                    .is_some_and(|to| to.rules != *there.automod),
                 Undue::Automod,
             ),
         ];
@@ -585,7 +585,7 @@ impl Onward {
             }
             Undue::Joining => there.join_policy != here.join_policy,
             Undue::Verification => there.verification != here.verification,
-            Undue::Automod => self.rules(&there.automod) != here.automod,
+            Undue::Automod => self.rules(&there.automod) != *here.automod,
             Undue::Retention => there.retention_days != here.retention_days,
             Undue::Timer => there.message_timer != here.message_timer,
             Undue::Messages(_) | Undue::Else(_) => true,

@@ -45,9 +45,9 @@ pub(super) fn level_of(level: i32) -> Option<Verification> {
 impl Community {
     /// Ends the invites of `who`, whom others removed.
     pub(super) fn end_invites_of(&mut self, who: &PublicKey) {
-        for invite in self.invites.values_mut().filter(|i| i.creator == *who) {
-            invite.maker_removed = true;
-        }
+        let theirs = |_: &Hash, invite: &Invite| invite.creator == *who && !invite.maker_removed;
+        self.invites
+            .change_each(theirs, |invite| invite.maker_removed = true);
     }
 
     pub(super) fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
@@ -149,30 +149,45 @@ impl Community {
         let Some(category) = self.categories.remove(&id) else {
             return false;
         };
-        let channels = self.channels.values_mut();
-        for channel in channels.filter(|ch| ch.category == Some(id)) {
+        let within = |_: &Id, channel: &Channel| channel.category == Some(id);
+        self.channels.change_each(within, |channel| {
             if channel.synced {
                 channel.overwrites = category.overwrites.clone();
             }
             channel.category = None;
             channel.synced = false;
-        }
+        });
         true
     }
 
     pub(super) fn drop_role(&mut self, id: Id) {
         self.roles.remove(&id);
         self.role_order.retain(|&role| role != id);
-        for member in self.members.values_mut() {
-            member.roles.remove(&id);
-        }
-        let subject = Subject::Role(id);
-        for channel in self.channels.values_mut() {
-            channel.overwrites.remove(&subject);
-        }
-        for category in self.categories.values_mut() {
-            category.overwrites.remove(&subject);
-        }
+        self.members.change_each(
+            |_, member| member.roles.contains(&id),
+            |member| {
+                member.roles.remove(&id);
+            },
+        );
+        self.change_sets_of(&Subject::Role(id), |set, subject| {
+            set.remove(subject);
+        });
+    }
+
+    /// Changes what every channel and category sets for `whose`, where it does.
+    pub(super) fn change_sets_of(
+        &mut self,
+        whose: &Subject,
+        mut change: impl FnMut(&mut BTreeMap<Subject, Overwrite>, &Subject),
+    ) {
+        self.channels.change_each(
+            |_, channel| channel.overwrites.contains_key(whose),
+            |channel| change(&mut channel.overwrites, whose),
+        );
+        self.categories.change_each(
+            |_, category| category.overwrites.contains_key(whose),
+            |category| change(&mut category.overwrites, whose),
+        );
     }
 
     pub(super) fn change(&mut self, cx: &Context, change: PbChange) -> Result<Effect, EntryError> {
@@ -240,14 +255,15 @@ impl Community {
                     && !self.is_conversation()
                 {
                     if level == Verification::Approval && self.verification != level {
-                        self.members.values_mut().for_each(|m| m.approved = true);
+                        self.members
+                            .change_each(|_, m| !m.approved, |m| m.approved = true);
                     }
                     self.verification = level;
                 }
                 if let Some(rules) = c.automod
                     && self.check_automod(&rules).is_ok()
                 {
-                    self.automod = rules.rules;
+                    self.automod = Arc::new(rules.rules);
                 }
                 if let Some(to) = c.offer_to
                     && self.offer_stands(&author, &to, cx.time)
@@ -689,7 +705,7 @@ impl Community {
                 if self.bans.contains_key(&author) {
                     return Err(EntryError::Invalid("banned"));
                 }
-                if self.removed_bots.contains(&author) {
+                if self.removed_bots.contains_key(&author) {
                     return Err(EntryError::Invalid("a removed bot can't join as a person"));
                 }
                 if self.members.len() >= self.member_limit() {
@@ -749,7 +765,7 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
-                self.been_members.insert(author);
+                self.been_members.insert(author, ());
                 self.gone.remove(&author);
                 self.members.insert(
                     author,
