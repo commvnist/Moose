@@ -4,7 +4,8 @@
 
 use super::{
     restore_tests::{
-        EXPORTED, NOW, READY_ONCE, THEN, WITH_BACKUP, after_restore, from_file, in_volume, key_file,
+        EXPORTED, KEY_NOW, NOW, READY_ONCE, THEN, WITH_BACKUP, after_restore, from_file, in_volume,
+        key_file,
     },
     *,
 };
@@ -328,6 +329,7 @@ fn an_install_shows_the_key_and_the_link_and_asks_about_the_nights() {
         assert_eq!(settings::get(&env, "MOOSE_BOTS"), "true");
         assert_eq!(settings::get(&env, settings::DOMAIN), DOMAIN);
         assert_eq!(settings::get(&env, settings::PUBLIC_IP), ADDRESS);
+        assert_eq!(settings::get(&env, settings::MARKS_KEY).len(), 64);
     });
     // Once more, it shows another link and changes nothing.
     let before = world.with(|w| known(w));
@@ -470,6 +472,7 @@ fn an_import_on_an_empty_machine_holds_wherever_it_breaks() {
         &import_it,
         &|w, case| {
             holds(w, case, &format!("{NOW}{READY_ONCE}"))?;
+            has_marks_key(w, KEY_NOW)?;
             if known_good(w) && in_volume(w) != ["aa11", "ee55"] {
                 return Err(format!("members' files are {:?}", in_volume(w)));
             }
@@ -524,6 +527,15 @@ fn an_import_goes_on_at_another_address() {
     said(&there, "only onto a machine where none is installed");
 }
 
+/// Once there is a server, it has the key that came with its database.
+fn has_marks_key(w: &World, key: &str) -> Result<(), String> {
+    let settings = settings_of(&owner(w));
+    if known_good(w) && settings::get(&settings, settings::MARKS_KEY) != key {
+        return Err("the key isn't that of the database".into());
+    }
+    Ok(())
+}
+
 fn known_good(w: &World) -> bool {
     try_known(w).good.is_some()
 }
@@ -564,6 +576,7 @@ fn a_restore_on_an_empty_machine_holds_wherever_it_breaks() {
         &restore_it,
         &|w, case| {
             holds(w, case, &format!("{THEN}{READY_ONCE}"))?;
+            has_marks_key(w, MARKS_KEY)?;
             if known_good(w)
                 && in_volume(w) != ["aa11", "bb22", "cc33"]
                 && in_volume(w) != ["aa11", "cc33"]
