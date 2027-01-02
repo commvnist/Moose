@@ -127,6 +127,14 @@ impl Waiting {
     }
 }
 
+/// The recovery keys that the account's vault key is sealed for since its last
+/// renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedFor {
+    pub counts: PublicKey,
+    pub waits: Option<PublicKey>,
+}
+
 /// The public traces of the account's newest secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Secrets {
@@ -177,7 +185,10 @@ pub struct AccountState {
     used_vault_ids: BTreeSet<[u8; 16]>,
     password: Option<PublicKey>,
     recovery: Option<PublicKey>,
-    waiting: Option<Waiting>,
+    /// The newest recovery key where the password alone brought it, whether it
+    /// waits or counts by now.
+    by_password: Option<Waiting>,
+    sealed_for: Option<SealedFor>,
     secrets: Option<Secrets>,
     /// The number of the last renewal; 0 where there was none.
     renewal: usize,
@@ -378,7 +389,11 @@ impl AccountState {
             used_vault_ids: BTreeSet::new(),
             password: None,
             recovery: brought.recovery,
-            waiting: None,
+            by_password: None,
+            sealed_for: brought.recovery.map(|counts| SealedFor {
+                counts,
+                waits: None,
+            }),
             secrets: None,
             renewal: 0,
             owes_renewal: false,
@@ -497,19 +512,20 @@ impl AccountState {
             return Err(StepError::UsedBefore);
         }
 
-        let (mut recovery, mut waiting) = (
-            self.way(WayKind::Recovery, step.made_at),
-            self.waiting(step.made_at).copied(),
-        );
-        waiting = waiting.filter(|w| !removed.contains(&w.by));
+        let mut recovery = self.way(WayKind::Recovery, step.made_at);
+        // What still waits goes with the device that brought it.
+        let waits = |w: &Waiting| step.made_at < w.due();
+        let mut by_password = (self.by_password).filter(|w| !(waits(w) && removed.contains(&w.by)));
         match (brought.recovery, approver) {
             (Some(new), Some((_, WayKind::Recovery))) => {
                 recovery = Some(new);
-                waiting = None;
+                by_password = None;
             }
-            (Some(_), _) if waiting.is_some() => return Err(StepError::Waits),
+            (Some(_), _) if by_password.as_ref().is_some_and(waits) => {
+                return Err(StepError::Waits);
+            }
             (Some(key), _) => {
-                waiting = Some(Waiting {
+                by_password = Some(Waiting {
                     key,
                     since: step.made_at,
                     by: signer,
@@ -537,9 +553,13 @@ impl AccountState {
         if removed.contains(&signer) {
             self.owes_renewal = !self.bot;
         }
-        (self.recovery, self.waiting) = (recovery, waiting);
+        (self.recovery, self.by_password) = (recovery, by_password);
         self.used.extend(brought.recovery);
         if brought.secrets.is_some() {
+            self.sealed_for = self.recovery.map(|counts| SealedFor {
+                counts,
+                waits: self.waiting(step.made_at).map(|w| w.key),
+            });
             self.renewal = number;
             self.owes_renewal = false;
         }
@@ -751,7 +771,7 @@ impl AccountState {
     /// The way's key that counts for what is signed at `at`, which isn't
     /// before the newest step. A bot has none.
     pub fn way(&self, kind: WayKind, at: u64) -> Option<PublicKey> {
-        match (kind, &self.waiting) {
+        match (kind, &self.by_password) {
             (WayKind::Password, _) => self.password,
             (WayKind::Recovery, Some(waiting)) if at >= waiting.due() => Some(waiting.key),
             (WayKind::Recovery, _) => self.recovery,
@@ -767,7 +787,19 @@ impl AccountState {
 
     /// The recovery key that still waits at `at`.
     pub fn waiting(&self, at: u64) -> Option<&Waiting> {
-        self.waiting.as_ref().filter(|w| at < w.due())
+        self.by_password.as_ref().filter(|w| at < w.due())
+    }
+
+    /// The account's newest recovery key where the password alone brought it,
+    /// whether it waits or counts by now.
+    pub fn recovery_by_password(&self) -> Option<&Waiting> {
+        self.by_password.as_ref()
+    }
+
+    /// The recovery keys that the newest renewal sealed the vault key for.
+    /// Which of them counts is for [`Self::way`] to say. None for a bot.
+    pub fn sealed_for(&self) -> Option<&SealedFor> {
+        self.sealed_for.as_ref()
     }
 
     /// None for a bot that named none.

@@ -6,6 +6,7 @@ import { Problem } from "../problem";
 import type { GraveKind, Push, WayIn } from "../shared/protocol";
 import { way_public } from "../wasm/moose_wasm.js";
 import { homeName, ownInfo } from "./account";
+import { notTheKey } from "./newKey";
 import { exportKeyOf } from "./renewal";
 import { saved } from "./state";
 import { keyOf, vaultOf } from "./vault";
@@ -34,7 +35,7 @@ export async function opens(way: WayIn): Promise<Opens> {
   } catch {
     // Not a key at all.
   }
-  if (known !== ownInfo(state).ways.recovery) throw new Problem("That isn't your recovery key.");
+  if (known !== ownInfo(state).ways.recovery) throw new Problem(notTheKey(ownInfo(state), recovery));
   return { recovery };
 }
 

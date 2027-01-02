@@ -7,6 +7,7 @@ import { Problem } from "../problem";
 import { b64 } from "../shared/bytes";
 import type { AccountDevice, AccountInfo, LastRenewal } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
+import { isOutdated } from "../shared/newKey";
 import { nameIn } from "../shared/ownName";
 import { refusalOf } from "../shared/refusal";
 import type { Saved } from "../shared/store";
@@ -36,7 +37,7 @@ export function infoOf(account: string, secrets?: string): AccountInfo {
   const of = `${secrets ?? ""} ${account}`;
   let known = infos.get(of);
   if (known) infos.delete(of);
-  else {
+  if (!known || isOutdated(known, Date.now())) {
     const read = JSON.parse(read_account(account, secrets, Date.now())) as Omit<AccountInfo, "all" | "devices"> & { devices: (Omit<AccountDevice, "label"> & { label: string | null })[] };
     const all = read.devices.map((d) => ({ ...d, label: d.label ?? "" })).sort((a, b) => a.addedAt - b.addedAt);
     known = { ...read, all, devices: all.filter((d) => !d.gone) };
@@ -65,9 +66,15 @@ export const ownDevice = (state: Saved): string => public_key_of(keysOf(state).d
 export const isListed = ({ devices }: AccountInfo, device: string) => devices.some((d) => d.device === device);
 
 export function devices(state: Saved): HomeScreen["devices"] {
-  const mine = ownDevice(state);
-  return ownInfo(state).devices.map(({ device, label, addedAt, letInBy }) => ({ device, label, addedAt, letInBy, current: device === mine }));
+  return shownDevices(ownInfo(state), ownDevice(state));
 }
+
+/// The devices that `info` lists, for somebody on the device `own` to look at.
+export const shownDevices = ({ devices, waiting }: AccountInfo, own: string | null): HomeScreen["devices"] =>
+  devices.map(({ device, label, addedAt, letInBy }) => ({
+    ...{ device, label, addedAt, letInBy, current: device === own },
+    ...(waiting?.by === device ? { newKeyDue: waiting.due } : {}),
+  }));
 
 /// The account's names a new password mustn't hold.
 export const ownNames = (state: Saved): string[] => [homeName(state), ownName(state)];

@@ -333,7 +333,7 @@ async fn create_account(
     if chain.device(&device).is_none() {
         return Err(Failure::not_signed_in());
     }
-    whole.fits(&chain, record, now)?;
+    whole.fits(&chain, record)?;
     // The one device of a new account has the key.
     if chain.devices().len() > 1 {
         vault::check_sealed(&chain, &sealed)?;

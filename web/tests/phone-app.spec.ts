@@ -378,6 +378,7 @@ test("the name shows at no other invite, a day at most, and is gone once they ar
 
   await nameField(page).fill("Ada L");
   await expect.poll(() => keptNames(page)).toBe(1);
+  await page.getByLabel("Choose a sign-in name").fill("ada");
   await page.getByLabel("Choose a password").fill("a long secret of hers");
   await page.getByRole("button", { name: "Join Book club" }).click();
   await expect(nameField(page)).toHaveCount(0);

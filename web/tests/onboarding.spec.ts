@@ -2677,7 +2677,6 @@ test.describe.serial("friends", () => {
 
   test("two people become friends, then talk directly and in a group", async ({ browser }) => {
     test.setTimeout(240_000);
-    // Sam's user name is another than Erin's, as hers is taken.
     owner = (await person(browser)).page;
     await enters(owner, setupLink(a.db, "localhost", a.origin), "Book club", "Ada");
     const invite = await inviteFrom(owner);
@@ -2719,7 +2718,7 @@ test.describe.serial("friends", () => {
     // queued after it waits for it rather than arriving first.
     let answers = 0;
     await bea.context().route(
-      (url) => url.pathname.startsWith("/v1/inbox/") && url.pathname.length > 50,
+      (url) => /^\/v1\/inbox\/[\w-]{43}$/.test(url.pathname),
       (route) => (answers++ === 0 ? route.fulfill({ status: 503 }) : route.continue()),
     );
     await asks.getByRole("button", { name: "Accept" }).click();
@@ -2794,7 +2793,7 @@ test.describe.serial("friends", () => {
     // is delivered on a later one.
     let refused = 0;
     await erin.context().route(
-      (url) => url.pathname.startsWith("/v1/inbox/") && url.pathname.length > 50,
+      (url) => /^\/v1\/inbox\/[\w-]{43}$/.test(url.pathname),
       (route) => (refused++ === 0 ? route.abort("connectionrefused") : route.continue()),
     );
     await erin.getByRole("button", { name: "Start a group" }).click();
@@ -2846,7 +2845,7 @@ test.describe.serial("friends", () => {
     // A request isn't shown before the server says whose devices are its
     // sender's, and an answer that never comes holds nothing else up;
     // once it confirms it, it is shown.
-    const sams = execFileSync("psql", [databaseUrl(a.db), "-tAc", "SELECT rtrim(translate(encode(identity_key, 'base64'), '+/', '-_'), '=') FROM home_accounts WHERE name ~ '^erin[0-9]{4}$'"]).toString().trim();
+    const sams = execFileSync("psql", [databaseUrl(a.db), "-tAc", "SELECT rtrim(translate(encode(identity_key, 'base64'), '+/', '-_'), '=') FROM home_accounts WHERE name = 'sam'"]).toString().trim();
     expect(sams).toMatch(/^[\w-]{43}$/);
     const unconfirmed = (url: URL) => url.pathname.endsWith(`/account/${sams}`);
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
@@ -4382,6 +4381,7 @@ const idOf = async (page: Page) => (JSON.parse((await core()).read_account((awai
 async function accountAt(origin: string, sql: (query: string) => string, name: string): Promise<AccountInfo & { account: string }> {
   let shown!: Response;
   const id = () => Buffer.from(sql(`SELECT encode(identity_key, 'hex') FROM home_accounts WHERE name = '${name}'`).trim(), "hex").toString("base64url");
+  await expect.poll(id, { timeout: 30_000 }).not.toBe("");
   await expect
     .poll(async () => (shown = await fetch(`http://127.0.0.1:${new URL(origin).port}/.well-known/moose/account/${id()}`)).status, { timeout: 30_000 })
     .toBe(200);
@@ -5103,6 +5103,7 @@ test("Safari's step comes before an account does, and outlives another card's �
     // Whoever goes on here all the same is told until they put it off, and
     // nothing else put off hides it.
     await name.fill("Rey");
+    await joining.getByLabel("Choose a sign-in name").fill("rey");
     await joining.getByLabel("Choose a password").fill("a seventh horse battery");
     await joining.getByRole("button", { name: /^Join/ }).click();
     await expect(joining.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 60_000 });
@@ -5326,7 +5327,6 @@ test("a new password, a new recovery key and a sign-in by the recovery key each 
     await tablet.goto(origin);
     await tablet.getByRole("button", { name: "Forgot your password?" }).click();
     await tablet.getByRole("button", { name: "Use your recovery key" }).click();
-    await tablet.getByLabel("Sign-in name", { exact: true }).fill("quinn");
     await tablet.getByLabel("Recovery key").fill(recovery);
     await tablet.getByRole("button", { name: "Continue", exact: true }).click();
     await tablet.getByLabel("New password").fill("a horse of another colour");
@@ -5768,7 +5768,8 @@ test("the recovery key alone signs in and sets a new password, and deletes the a
     const phone = await at();
     await phone.getByRole("button", { name: "Forgot your password?" }).click();
     await phone.getByRole("button", { name: "Use your recovery key" }).click();
-    await expect(phone.getByLabel("Sign-in name", { exact: true })).toHaveValue("wren");
+    // The key says by itself whose it is.
+    await expect(phone.getByLabel("Sign-in name", { exact: true })).toHaveCount(0);
     await phone.getByLabel("Recovery key").fill((await core()).new_recovery_key());
     // The recovery key needs no account code.
     await expect(phone.getByLabel("Account code")).toHaveCount(0);
@@ -6433,16 +6434,16 @@ test("a recovery key nobody saved is kept only as a copy that the password opens
     const account = await settingsOf(page, "Recovery");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
-    // Whoever lost the key hears that it takes the key to make a new one.
-    await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
+    // Whoever lost the key hears how to make a new one.
+    await expect(account.getByText("with your password alone after 7 days.")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     await screen(page, "85-phone-copy-shut");
     await page.setViewportSize({ width: 1280, height: 800 });
-    await expect(account.getByText("Nobody can make you another. Keep your password and account code safe, and stay signed in on a second device.")).toBeVisible();
+    await expect(account.getByText("Make a new one under “Advanced” below: with your password it counts after 7 days.")).toBeVisible();
     // The key typed says that its owner has it.
     await account.getByRole("button", { name: "Check recovery key…" }).click();
     const check = page.getByRole("dialog", { name: "Check your recovery key" });
-    await expect(check).toContainText("nobody can make you another");
+    await expect(check).toContainText("make a new one instead");
     await check.getByLabel("Recovery key").fill(key);
     await check.getByRole("button", { name: "Check", exact: true }).click();
     await check.getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
@@ -6993,7 +6994,7 @@ test("a second link opened in a tab that shows an earlier one takes its place, o
     await over(wrong, invite, page.getByLabel("What should people call you?"));
     await over(invite, wrong, page.getByRole("heading", { name: "This invite doesn't work" }));
     const friend = (name: string) => `${origin}/friend#${"A".repeat(43)}&name=${name}`;
-    await over(friend("ada"), friend("bea"), page.getByText("bea@sl.localhost").first());
+    await over(friend("ada"), friend("bea"), page.getByRole("heading", { name: "Add bea as a friend" }));
     // Both pages look the same: that it started again tells.
     const link = (n: string) => `${origin}/claim#not-the-token-${n}`;
     await page.goto("about:blank");
@@ -7245,7 +7246,7 @@ test("a vault without counters gets them at the first start, and a new device si
     await page.unroute("**/*.js");
     await page.reload();
     await expect.poll(async () => (await vault.index())?.items.blocked ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
-    await expect.poll(async () => Object.keys((await vault.index())!.items).sort(), { timeout: 30_000 }).toEqual(["blocked", "last-renewal", "secrets", "servers"]);
+    await expect.poll(async () => Object.keys((await vault.index())!.items).sort(), { timeout: 30_000 }).toEqual(["blocked", "called", "last-renewal", "secrets", "servers"]);
     expect(await vault.read("secrets")).toMatchObject({ ...secrets, later: 1 });
     const phone = await signIn();
     for (const p of [page, phone]) await expect(p.getByRole("region", { name: "Warning" })).toHaveCount(0);
@@ -8197,20 +8198,15 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await other.getByRole("button", { name: "Forgot your PIN?" }).click();
     await expect(other.getByRole("heading", { name: "Erase this device?" })).toBeVisible();
     await screen(other, "lock-2-erase");
-    // Erasing is offered only once the home is seen to have the account.
+    // Erasing is offered only to who says that they are signed in elsewhere.
     const erase = other.getByRole("button", { name: "Erase and sign in again" });
-    await other.getByLabel("Sign-in name", { exact: true }).fill("nobody");
-    await other.getByRole("button", { name: "Look for my account" }).click();
-    await expect(other.getByRole("alert")).toContainText("no account named nobody");
-    await expect(erase).toHaveCount(0);
-    // A server set up anew never has it: they aren't shut out for good.
+    await expect(erase).toBeDisabled();
+    // A server set up anew never has the account: they aren't shut out for good.
     await other.getByRole("button", { name: "Erase it all the same…" }).click();
     await expect(other.getByRole("button", { name: "Erase it for good" })).toBeVisible();
     await expect(other.getByText("it is gone for good")).toBeVisible();
     await other.getByRole("button", { name: "Keep it" }).click();
-    await other.getByRole("button", { name: "Try another name" }).click();
-    await other.getByLabel("Sign-in name", { exact: true }).fill("lou");
-    await other.getByRole("button", { name: "Look for my account" }).click();
+    await other.getByLabel("I'm signed in to this account somewhere else").check();
     await erase.click();
     await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     // Nothing but which sign-in the next one is.
@@ -8896,9 +8892,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     });
     await expect(page.getByRole("button", { name: "Back" })).toHaveCount(0);
     await screen(page, "lock-remote-gone");
-    const name = execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT name FROM home_accounts"]).toString().trim();
-    await page.getByLabel("Sign-in name", { exact: true }).fill(name);
-    await page.getByRole("button", { name: "Look for my account" }).click();
+    await page.getByLabel("I'm signed in to this account somewhere else").check();
     await page.getByRole("button", { name: "Erase and sign in again" }).click();
     await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect(await keptMessages(page)).toBe(0);
