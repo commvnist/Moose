@@ -275,16 +275,21 @@ class Engine {
   leave_call() {
     this.out.push(bytes({ leaves: this.space }));
   }
-  /// Whether its log lists this device, as a test has it, and the wakes it
-  /// was told of since.
-  listed = false;
-  wakes: { token: string; level: string; places: unknown }[] = [];
-  lists_this_device() {
-    return this.listed;
+  /// Whether it knows enough to work out tags, as a test has it; what it was
+  /// told that is chosen, and the tags it was to leave since.
+  knows = false;
+  chosen: unknown[] = [];
+  left: (string[] | null)[] = [];
+  wake_tags(chosen: string) {
+    if (!this.knows) return undefined;
+    const choice = JSON.parse(chosen) as { level: string };
+    this.chosen.push(choice);
+    return JSON.stringify(choice.level === "none" ? [] : [{ tag: `${this.space} ${choice.level}`, needs: 1, urgent: false, period: 1, until: null }]);
   }
-  set_wake(token: string, level: string, places: string) {
-    this.wakes.push({ token, level, places: JSON.parse(places) });
+  leave_tags(tags: string | undefined) {
+    this.left.push(tags === undefined ? null : (JSON.parse(tags) as { tag: string }[]).map((one) => one.tag));
   }
+  wake_now() {}
   /// It knows no one, so no one mentions its person.
   mentions_me() {
     return false;
@@ -404,7 +409,7 @@ class Engine {
 function session(space: string, engine = new Engine(space)): Session {
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "heardAgain" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes" || name === "wakes") return engine[name];
+      if (name === "texts" || name === "heardAgain" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes" || name === "chosen" || name === "left") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

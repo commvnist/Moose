@@ -209,6 +209,8 @@ const HISTORICAL_SQL = new Set([
   "inbox_items",
   "key_packages",
   "media_usage",
+  // Lets go of pushes that waited under what no phone knows now.
+  "push_waiting",
   // Lets go of the senders that were kept for a while only, and of copies
   // of other servers' conversations.
   "messages",

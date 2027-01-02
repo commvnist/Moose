@@ -2719,6 +2719,19 @@ export function keepPushTags(place: string, tags: PushTag[]): Promise<void> {
   });
 }
 
+/// Takes the name out of every row, whoever wrote it.
+export function hidePushNames(): Promise<void> {
+  return changePushNames((names) => {
+    const rows = names.openCursor();
+    rows.onsuccess = () => {
+      const row = rows.result;
+      if (!row) return;
+      if ((row.value as Partial<PushTag>).name) row.update({ ...row.value, name: null });
+      row.continue();
+    };
+  });
+}
+
 /// Changes the service worker's table of what pushes name, or reads it
 /// (`changes`: false). Closed after each change: a connection left open keeps the
 /// table from being deleted. The Android app's page hears of it, as it hands

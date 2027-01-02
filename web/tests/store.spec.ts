@@ -1487,7 +1487,7 @@ test("no way out of a device leaves the names its notifications show", async ({ 
       const held = await new Promise<IDBDatabase>((resolve) => {
         const asked = indexedDB.open("moose-push", 1);
         asked.onupgradeneeded = () =>
-          asked.result.createObjectStore("names", { keyPath: "id" }).put({ id: "token", name: "Ana" });
+          asked.result.createObjectStore("names", { keyPath: "id" }).put({ id: "tag", name: "Ana" });
         asked.onsuccess = () => resolve(asked.result);
       });
       await (way === "forget" ? store.forget() : Store.finishLeaving(store.leaves()));

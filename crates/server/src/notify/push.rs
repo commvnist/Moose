@@ -115,14 +115,14 @@ impl Kind {
 
 /// Where a device's pushes go: its endpoint, browser key and auth secret.
 #[derive(Clone, sqlx::FromRow)]
-pub(crate) struct Address {
+pub struct Address {
     pub endpoint: String,
     pub p256dh: Vec<u8>,
     pub auth: Vec<u8>,
 }
 
 /// One push to send.
-pub(crate) struct Due {
+pub struct Due {
     pub account: String,
     /// The account session (its token's hash) that is pushed.
     pub session: Vec<u8>,
@@ -246,7 +246,7 @@ impl Push {
     /// Sends the pushes of `all` whose turn it is, without waiting for a push
     /// service: to phones with a line here in one statement, the others from
     /// the queue. When the one went that another had to wait for, if one had.
-    pub(crate) async fn go(&self, app: &App, all: Vec<Due>) -> Option<Instant> {
+    pub async fn go(&self, app: &App, all: Vec<Due>) -> Option<Instant> {
         let mut waited_for = None;
         let mut lines = Vec::new();
         for due in all {

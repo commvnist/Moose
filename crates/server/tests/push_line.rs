@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::tags::push_by;
 use common::*;
+use moose_core::wake::Tag;
 use moose_server::push::Kind;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use reqwest::Method;
@@ -72,22 +74,13 @@ impl Phone {
             .0
     }
 
-    /// A wake token, as the phone gives one to each space.
-    async fn wake_token(&self) -> String {
-        let (status, made) = self.call(Method::POST, "/v1/push/tokens", None).await;
-        assert_eq!(status, 200);
-        made["token"].as_str().unwrap().to_owned()
+    /// Wakes the device by `tag`; whether it still gets pushes.
+    async fn wakes(&self, tag: Tag, kind: Kind) -> bool {
+        push_by(&self.app, &self.token, tag, kind).await
     }
 
-    /// Wakes the device of `token`; whether this server knows it.
-    async fn wakes(&self, token: &str, kind: Kind) -> bool {
-        let wake = (B64.decode(token).unwrap(), kind);
-        let unwoken = moose_server::push::wake_tokens(&self.app, &[wake]).await;
-        unwoken.unwrap().gone.is_empty()
-    }
-
-    async fn wake(&self, token: &str, kind: Kind) {
-        assert!(self.wakes(token, kind).await);
+    async fn wake(&self, tag: Tag, kind: Kind) {
+        assert!(self.wakes(tag, kind).await);
     }
 
     async fn ask(&self, line: &str, query: &str) -> reqwest::Response {
@@ -186,9 +179,9 @@ async fn server() -> TestServer {
 async fn a_push_reaches_the_phone_over_its_line() {
     let server = server().await;
     let phone = Phone::new(&server, "erin").await;
-    let token = phone.wake_token().await;
+    let tag = [1; 16];
     let mut line = phone.listen().await;
-    phone.wake(&token, Kind::Message).await;
+    phone.wake(tag, Kind::Message).await;
     let (_, body) = line.soon().await;
     // As a push service gets it: the phone alone opens it.
     assert_eq!(body.len(), 16 + 4 + 1 + 65 + 64 + 1 + 16);
@@ -199,9 +192,9 @@ async fn a_push_reaches_the_phone_over_its_line() {
 async fn what_came_while_the_line_was_down_comes_once_it_is_back() {
     let server = server().await;
     let phone = Phone::new(&server, "erin").await;
-    let (one, other) = (phone.wake_token().await, phone.wake_token().await);
-    phone.wake(&one, Kind::All).await;
-    phone.wake(&other, Kind::Message).await;
+    let (one, other) = ([1; 16], [2; 16]);
+    phone.wake(one, Kind::All).await;
+    phone.wake(other, Kind::Message).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut line = phone.listen().await;
     let (first, _) = line.soon().await;
@@ -228,8 +221,8 @@ async fn a_phone_names_only_what_it_was_sent() {
         Phone::new(&server, "erin").await,
         Phone::new(&server, "bea").await,
     );
-    let token = erin.wake_token().await;
-    erin.wake(&token, Kind::All).await;
+    let tag = [1; 16];
+    erin.wake(tag, Kind::All).await;
     let mut line = erin.listen().await;
     let (old, _) = line.soon().await;
     // A newer one of the same place and kind, under an id of its own.
@@ -263,9 +256,9 @@ async fn a_phone_names_only_what_it_was_sent() {
 async fn of_many_pushes_for_a_place_the_newest_of_each_kind_waits() {
     let server = server().await;
     let phone = Phone::new(&server, "erin").await;
-    let token = phone.wake_token().await;
+    let tag = [1; 16];
     for kind in [Kind::All, Kind::Mention] {
-        phone.wake(&token, kind).await;
+        phone.wake(tag, kind).await;
     }
     let mut line = phone.listen().await;
     line.soon().await;
@@ -280,8 +273,8 @@ async fn a_newer_line_ends_the_older_one() {
     let mut old = phone.listen().await;
     let mut new = phone.listen().await;
     old.ends().await;
-    let token = phone.wake_token().await;
-    phone.wake(&token, Kind::Message).await;
+    let tag = [1; 16];
+    phone.wake(tag, Kind::Message).await;
     new.soon().await;
 }
 
@@ -300,13 +293,13 @@ async fn a_line_ends_with_its_sign_in() {
     line.ends().await;
     assert_eq!(gone.ask(&gone.line, "").await.status(), 401);
     // However else the sign-in goes, the next push finds it gone.
-    let token = stays.wake_token().await;
+    let tag = [1; 16];
     sqlx::query("UPDATE account_sessions SET expires_at = now()")
         .execute(&server.pool)
         .await
         .unwrap();
     assert_eq!(stays.ask(&stays.line, "").await.status(), 401);
-    assert!(!stays.wakes(&token, Kind::Message).await);
+    assert!(!stays.wakes(tag, Kind::Message).await);
     other.nothing().await;
 }
 
@@ -333,7 +326,7 @@ async fn only_the_phone_s_own_token_opens_a_line_and_it_opens_nothing_else() {
     assert_eq!(phone.ask(hash, "").await.status(), 401);
     let answer = phone
         .http
-        .post(format!("{}/v1/push/tokens", phone.base))
+        .delete(format!("{}/v1/push/subscription", phone.base))
         .bearer_auth(&phone.line)
         .send()
         .await
@@ -372,12 +365,12 @@ async fn a_line_belongs_to_one_account() {
     let server = server().await;
     let phone = Phone::new(&server, "ada").await;
     let mut line = phone.listen().await;
-    let token = phone.wake_token().await;
+    let tag = [1; 16];
     // Someone who got hold of the line's token, with an account here.
     let mut other = Phone::new(&server, "eve").await;
     let stolen = format!("moose-line:{}", phone.line);
     assert_eq!(other.subscribe(&stolen).await, 409);
-    phone.wake(&token, Kind::Message).await;
+    phone.wake(tag, Kind::Message).await;
     line.soon().await;
     // Refused, theirs is as it was.
     other.listen().await;

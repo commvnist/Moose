@@ -30,6 +30,7 @@ pub mod kept;
 pub mod line;
 pub mod restore;
 pub mod sets;
+pub mod tags;
 pub mod tokens;
 pub mod unanswered;
 

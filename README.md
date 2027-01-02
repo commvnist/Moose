@@ -454,9 +454,9 @@ machine, and a full disk; with their names it runs only those
   camera or screen is on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
-  and messages that mention someone. The server does learn which members
-  and roles a message names, so that it can notify them, and how large
-  its files are, roughly. It is told the sender in a channel with slow
+  and messages that mention someone. The server isn't told whom a message
+  names. It sees which devices with the app closed a message wakes, by numbers
+  that they left, and how large its files are, roughly. It is told the sender in a channel with slow
   mode, of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to

@@ -46,7 +46,7 @@ async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: b
       body: `self.asked = [];
         self.keyless = ${how.keyless === true};
         self.unfound = ${how.unfound === true};
-        const screen = ${JSON.stringify({ ...screen, notify: { on: true, text: true, levels: {}, push: null, refused: [], ...notify } })};
+        const screen = ${JSON.stringify({ ...screen, notify: { on: true, text: true, levels: {}, push: null, refused: false, ...notify } })};
         const show = () => postMessage({ type: "screen", change: { set: screen } });
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);

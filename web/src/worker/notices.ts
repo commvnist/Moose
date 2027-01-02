@@ -10,13 +10,13 @@ import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
 import { FOR_GOOD, isMuted, levelIn, threadPlace, wakeChoice, type PlaceEntry } from "../shared/levels";
 import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
-import { keepPushTags, keptPushTags, type KeptMessage, type PushTag, type SavedNotify } from "../shared/store";
+import { hidePushNames, keepPushTags, keptPushTags, type KeptMessage, type PushTag, type SavedNotify } from "../shared/store";
 import { WakeAsks } from "../shared/wakeAsks";
 import { blockedIn } from "./blocking";
 import { serverNow, type Conn, type Keeper } from "./conn";
 import { hub } from "./hub";
 import { blocked, conversationTitle, formerly, formerOf, strict } from "./people";
-import { allSpaces, conn, connAt, history, placeOf, saved, store } from "./state";
+import { allSpaces, conn, history, placeOf, saved, store } from "./state";
 
 /// What the notices service asks of the worker around it: what is the
 /// worker's own, beside what it calls through the hub.
@@ -323,12 +323,8 @@ export class NoticesService {
   /// that aren't connected now.
   private async forgetNames() {
     const tags = await this.tagsNow();
-    for (const [place, kept] of tags) {
-      if (kept.every((tag) => tag.name === null)) continue;
-      const nameless = kept.map((tag) => ({ ...tag, name: null }));
-      tags.set(place, nameless);
-      await keepPushTags(place, nameless).catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
-    }
+    for (const [place, kept] of tags) tags.set(place, kept.map((tag) => ({ ...tag, name: null })));
+    await hidePushNames().catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
   }
 
   /// What wakes this device, for every place again: after a change of settings or

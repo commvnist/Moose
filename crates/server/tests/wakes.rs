@@ -1,8 +1,8 @@
-//! Waking devices for messages (design 0011): a device's `SetWake`, the
-//! wakes a stored message makes from its mentions and the device's level,
-//! and their way to the device's home, which pushes; against real servers
-//! on real PostgreSQL (MOOSE_TEST_DATABASE_URL) and a stand-in push
-//! service that decrypts what it receives.
+//! Waking devices by the tags they left (`notify/tags.rs`), and by what they
+//! missed while connected; against a real server on real PostgreSQL
+//! (MOOSE_TEST_DATABASE_URL) and a stand-in push service that decrypts what it
+//! receives. Which tags a device leaves and a text names is the app's to work
+//! out (`moose_client::wake`): here they are made up.
 
 mod common;
 
@@ -13,10 +13,11 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::kept::*;
+use common::tags::{EVERYONE, PERSON, TEXTS, heard, leave, left, names};
 use common::*;
 use hkdf::Hkdf;
 use moose_core::encryption::GroupMode;
-use moose_server::community::{MayMention, Mentioner};
+use moose_core::wake::{Left, Needs, PERIOD_SECONDS, Tag};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -95,10 +96,9 @@ impl Browser {
 }
 
 /// Gives `name`, a home account at `home`, a session with a push
-/// subscription to a fresh stand-in push service; its browser and a new
-/// wake token.
-async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
-    let session = session_of_some_device(home, name).await;
+/// subscription to a fresh stand-in push service; its browser.
+async fn subscribed(home: &TestServer, name: &str, device: &PublicKey) -> Browser {
+    let session = session_of_device(home, name, device).await;
     let (endpoint, pushes) = push_service().await;
     let browser = Browser {
         secret: p256::SecretKey::random(&mut rand_core::OsRng),
@@ -116,37 +116,29 @@ async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
         .unwrap()
         .status();
     assert_eq!(status, 204);
-    let made: Value = http
-        .post(format!("{base}/v1/push/tokens"))
-        .bearer_auth(&session)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    (
-        browser,
-        B64.decode(made["token"].as_str().unwrap()).unwrap(),
-    )
+    browser
 }
 
 // -- Gateway helpers -------------------------------------------------------------
 
-async fn set_wake(
-    client: &mut Client,
-    token: &[u8],
-    level: pb::WakeLevel,
-) -> Result<(), pb::Error> {
-    client
-        .request(Request::SetWake(pb::SetWake {
-            token: token.to_vec(),
-            level: level as i32,
-            channels: Vec::new(),
-            threads: Vec::new(),
-        }))
-        .await
-        .map(|_| ())
+/// Sends a text and names `tags` for it.
+async fn send(client: &mut Client, channel: u64, epoch: u64, shows: Needs, tags: &[Tag]) {
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1, 2, 3],
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        ..Default::default()
+    };
+    let reply = client.request(Request::SendMessage(text)).await.unwrap();
+    let Reply::MessageAccepted(taken) = reply else {
+        panic!("{reply:?}");
+    };
+    let wake = pb::WakeTags {
+        at: taken.server_time,
+        ..names(tags, shows, channel)
+    };
+    client.request(Request::WakeTags(wake)).await.unwrap();
 }
 
 async fn change(client: &mut Client, author: &Person, change: Change) -> u64 {
@@ -154,48 +146,28 @@ async fn change(client: &mut Client, author: &Person, change: Change) -> u64 {
     client.submit(entry).await.unwrap().sequence
 }
 
-async fn send(client: &mut Client, channel: u64, epoch: u64, wake: Option<pb::Wake>) {
-    let reply = client
-        .request(Request::SendMessage(pb::SendMessage {
-            channel,
-            epoch,
-            envelope: vec![1, 2, 3],
-            wake,
-            delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
-            ..Default::default()
-        }))
-        .await
-        .unwrap();
-    assert!(matches!(reply, Reply::MessageAccepted(_)), "{reply:?}");
-}
-
-fn mention(who: &Person) -> Option<pb::Wake> {
-    Some(pb::Wake {
-        identities: vec![who.id().to_vec()],
-        ..Default::default()
-    })
-}
-
 /// A community on one server, which is everyone's home: Bea owns it, and
 /// Erin and Carol joined; `general` has a group; Erin's device has a
-/// push subscription and asked for wakes at `level`, then went offline.
+/// push subscription and left tags for mentions, and of every text if `all`,
+/// then went offline.
 struct Community {
     server: TestServer,
     bea: Person,
     erin: Person,
+    carol: Person,
     at_bea: Client,
     at_carol: Client,
     erin_browser: Browser,
-    erin_token: Vec<u8>,
+    left: Vec<Left>,
     general: u64,
     epoch: u64,
 }
 
-async fn community(level: pb::WakeLevel) -> Community {
-    community_with(level, |_| {}).await
+async fn community(all: bool) -> Community {
+    community_with(all, |_| {}).await
 }
 
-async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) -> Community {
+async fn community_with(all: bool, more: impl FnOnce(&mut Config)) -> Community {
     let (server, bea, mut at_bea) = founded_with(|c| {
         c.push_any_endpoint = true;
         c.group_mode = GroupMode::PerChannel;
@@ -220,8 +192,9 @@ async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) ->
     .await;
     let epoch = start_group(&mut at_bea, &bea, general).await;
     make_home_account(&server, &erin, "erin").await;
-    let (erin_browser, erin_token) = subscribed(&server, "erin").await;
-    set_wake(&mut at_erin, &erin_token, level).await.unwrap();
+    let erin_browser = subscribed(&server, "erin", &erin.device.public()).await;
+    let left = heard(all);
+    assert!(leave(&mut at_erin, &[], &left).await.unwrap().kept);
     drop(at_erin);
     // The connection is gone once the server says Erin is offline.
     until("Erin's connection closing", || {
@@ -234,10 +207,11 @@ async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) ->
         server,
         bea,
         erin,
+        carol,
         at_bea,
         at_carol,
         erin_browser,
-        erin_token,
+        left,
         general,
         epoch,
     }
@@ -246,7 +220,7 @@ async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) ->
 /// The same, where silence ends a connection after `idle`, once all is set
 /// up: on a busy machine that alone takes longer.
 async fn community_idling(idle: Duration) -> Community {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
+    let mut c = community_with(false, within(1)).await;
     c.server = c.server.restart_with(|c| c.idle_timeout = idle).await;
     c.at_bea = Client::login(&c.server, &c.bea).await.0;
     c
@@ -255,37 +229,88 @@ async fn community_idling(idle: Duration) -> Community {
 // -- Tests -----------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_mention_wakes_an_offline_device_and_a_plain_message_does_not() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
+async fn a_device_is_woken_by_a_tag_it_left_and_by_no_other() {
+    let mut c = community(false).await;
+    c.says(Needs::Text, &[TEXTS]).await;
     c.erin_browser.none().await;
-    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    // Shown for less than the tag asks for.
+    c.says(Needs::Text, &[PERSON]).await;
+    c.erin_browser.none().await;
+    c.mention_erin().await;
     let push = c.erin_browser.next().await;
     assert_eq!(push["k"], "mention");
-    assert_eq!(
-        push["t"],
-        B64.encode(&c.erin_token[..8]),
-        "the token's id names this server"
-    );
-    // A mention of someone else wakes no one.
-    send(&mut c.at_carol, c.general, c.epoch, mention(&c.bea)).await;
-    c.erin_browser.none().await;
+    assert_eq!(push["t"], B64.encode(PERSON));
 }
 
+/// Who may mention everyone may wake them, a member any other, and nobody else
+/// anyone; whoever wakes isn't woken on their other devices.
 #[tokio::test]
-async fn at_level_all_every_message_wakes_but_one_that_shows_nothing() {
-    let mut c = community(pb::WakeLevel::All).await;
-    let quiet = pb::SendMessage {
-        channel: c.general,
-        epoch: c.epoch,
-        envelope: vec![1, 2, 3],
-        quiet: true,
-        ..Default::default()
+async fn removed_member_wakes_nobody() {
+    let mut c = community(true).await;
+    let asked = async |client: &mut Client, shows, tag| {
+        let wake = names(&[tag], shows, c.general);
+        let asked = client.request(Request::WakeTags(wake)).await;
+        asked.map(|_| ()).map_err(|e| code(&e))
     };
-    c.at_bea.request(Request::SendMessage(quiet)).await.unwrap();
+    let refused = Err(ErrorCode::NotPermitted);
+    let everyone = asked(&mut c.at_carol, Needs::Everyone, EVERYONE).await;
+    assert_eq!(everyone, refused);
+    let mut at_erin = c.erin_back().await;
+    asked(&mut at_erin, Needs::Text, TEXTS).await.unwrap();
+    drop(at_erin);
+    let kick = Change::Kick(pb::Kick {
+        member: c.carol.id().to_vec(),
+        ..Default::default()
+    });
+    change(&mut c.at_bea, &c.bea, kick).await;
+    for (shows, tag) in [(Needs::Text, TEXTS), (Needs::Mention, PERSON)] {
+        assert!(asked(&mut c.at_carol, shows, tag).await.is_err());
+    }
     c.erin_browser.none().await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    c.says(Needs::Text, &[TEXTS]).await;
     assert_eq!(c.erin_browser.next().await["k"], "all");
+}
+
+/// What a device left stands from one connection to the next, and is changed
+/// only by who knows all of it. What is left of a sign-in that ended goes.
+#[tokio::test]
+async fn what_a_device_left_stands_until_it_or_its_sign_in_goes() {
+    let c = community(false).await;
+    let mut at_erin = c.erin_back().await;
+    assert!(leave(&mut at_erin, &c.left, &c.left).await.unwrap().kept);
+    let told = leave(&mut at_erin, &[], &heard(true)).await.unwrap();
+    assert_eq!((told.kept, told.stands.len()), (false, c.left.len()));
+    let next = [left([9; 16], Needs::Text, false)];
+    assert!(leave(&mut at_erin, &c.left, &next).await.unwrap().kept);
+    assert_eq!(c.rows().await, 1);
+    let sweep = async |now| moose_server::tags::sweep(&c.server.pool, now).await;
+    sweep(now()).await.unwrap();
+    assert_eq!(c.rows().await, 1);
+    sweep(now() + 2 * PERIOD_SECONDS).await.unwrap();
+    assert_eq!(c.rows().await, 0);
+    assert!(leave(&mut at_erin, &[], &next).await.unwrap().kept);
+    sqlx::query("DELETE FROM account_sessions")
+        .execute(&c.server.pool)
+        .await
+        .unwrap();
+    sweep(now()).await.unwrap();
+    assert_eq!(c.rows().await, 0);
+}
+
+/// Whether it is woken is judged as the wake goes.
+#[tokio::test]
+async fn a_vanished_device_is_not_woken_by_a_tag_it_took_back_since() {
+    let mut c = community_with(true, within(3)).await;
+    let _unread = c.erin_back().await;
+    c.says(Needs::Text, &[TEXTS]).await;
+    sqlx::query("DELETE FROM wake_tags WHERE tag = $1::text::uuid")
+        .bind("01".repeat(16))
+        .execute(&c.server.pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        c.erin_browser.none().await;
+    }
 }
 
 async fn set_quiet(server: &TestServer, quiet: bool) {
@@ -299,201 +324,13 @@ async fn set_quiet(server: &TestServer, quiet: bool) {
 /// time is over wakes the device at once.
 #[tokio::test]
 async fn the_first_message_after_a_quiet_time_wakes_at_once() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
+    let mut c = community(false).await;
     set_quiet(&c.server, true).await;
-    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    c.mention_erin().await;
     c.erin_browser.none().await;
     set_quiet(&c.server, false).await;
-    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    c.mention_erin().await;
     assert_eq!(c.erin_browser.next().await["k"], "mention");
-}
-
-/// A message sent with no sender wakes those it names only as far as its
-/// token pays for, and those who asked for every message.
-#[tokio::test]
-async fn a_message_with_no_sender_wakes_whom_its_token_pays_for() {
-    let all = Some(pb::Wake {
-        everyone: true,
-        ..Default::default()
-    });
-    for (level, may, named, wakes) in [
-        (pb::WakeLevel::Mentions, MayMention::NoOne, None, None),
-        (pb::WakeLevel::All, MayMention::NoOne, None, Some("all")),
-        (
-            pb::WakeLevel::Mentions,
-            MayMention::Named,
-            None,
-            Some("mention"),
-        ),
-        (
-            pb::WakeLevel::Mentions,
-            MayMention::Named,
-            all.clone(),
-            None,
-        ),
-        (
-            pb::WakeLevel::Mentions,
-            MayMention::Everyone,
-            all,
-            Some("mention"),
-        ),
-    ] {
-        let mut c = community(level).await;
-        let sent = pb::SendMessage {
-            channel: c.general,
-            epoch: c.epoch,
-            envelope: vec![1, 2, 3],
-            wake: named.or_else(|| mention(&c.erin)),
-            ..Default::default()
-        };
-        // As `/v1/sealed` does once it stored one.
-        let app = &c.server.app;
-        moose_server::push::after_message(app, &app.community, Mentioner::Sealed(may), &sent, 0)
-            .await;
-        match wakes {
-            None => c.erin_browser.none().await,
-            Some(kind) => assert_eq!(c.erin_browser.next().await["k"], kind),
-        }
-    }
-}
-
-/// What someone sends from one device wakes none of their others.
-#[tokio::test]
-async fn a_message_wakes_no_device_of_its_sender_s() {
-    let mut c = community(pb::WakeLevel::All).await;
-    let sent = pb::SendMessage {
-        channel: c.general,
-        epoch: c.epoch,
-        envelope: vec![1, 2, 3],
-        ..Default::default()
-    };
-    // As the gateway does once it stored one from another device of Erin's.
-    let from = c.erin.id();
-    let app = &c.server.app;
-    moose_server::push::after_message(app, &app.community, Mentioner::Known(&from), &sent, 0).await;
-    c.erin_browser.none().await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
-    assert_eq!(c.erin_browser.next().await["k"], "all");
-}
-
-#[tokio::test]
-async fn everyone_and_roles_wake_only_from_senders_entitled_to_them() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let everyone = || {
-        Some(pb::Wake {
-            everyone: true,
-            ..Default::default()
-        })
-    };
-    // Carol lacks Mention @everyone.
-    send(&mut c.at_carol, c.general, c.epoch, everyone()).await;
-    c.erin_browser.none().await;
-    // A role that isn't mentionable, held by Erin: not from Carol.
-    let quiet = change(
-        &mut c.at_bea,
-        &c.bea,
-        Change::CreateRole(pb::CreateRole {
-            name: "quiet".into(),
-            ..Default::default()
-        }),
-    )
-    .await;
-    let loud = change(
-        &mut c.at_bea,
-        &c.bea,
-        Change::CreateRole(pb::CreateRole {
-            name: "loud".into(),
-            mentionable: true,
-            ..Default::default()
-        }),
-    )
-    .await;
-    change(
-        &mut c.at_bea,
-        &c.bea,
-        Change::SetMemberRoles(pb::SetMemberRoles {
-            member: c.erin.id().to_vec(),
-            roles: vec![quiet, loud],
-        }),
-    )
-    .await;
-    // The role changes moved the channel's readers' head, not its readers:
-    // the group stays current.
-    let role = |r: u64| {
-        Some(pb::Wake {
-            roles: vec![r],
-            ..Default::default()
-        })
-    };
-    send(&mut c.at_carol, c.general, c.epoch, role(quiet)).await;
-    c.erin_browser.none().await;
-    send(&mut c.at_carol, c.general, c.epoch, role(loud)).await;
-    assert_eq!(c.erin_browser.next().await["k"], "mention");
-    // The owner may mention anyone; the next wake waits out the 30
-    // seconds, so a fresh community shows it.
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    send(&mut c.at_bea, c.general, c.epoch, everyone()).await;
-    assert_eq!(c.erin_browser.next().await["k"], "mention");
-}
-
-#[tokio::test]
-async fn a_connected_device_is_not_woken_and_a_gone_token_is_forgotten() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    // Erin back online: no wake.
-    let (mut at_erin, _) = Client::try_login(&c.server, &c.erin).await;
-    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
-    c.erin_browser.none().await;
-    drop(at_erin.socket.close(None).await);
-    until("Erin's connection closing", || {
-        let app = c.server.app.clone();
-        let device = c.erin.device.public();
-        async move { !app.events.is_connected(0, &device) }
-    })
-    .await;
-    // Her session ends: the home calls the token gone, and the row goes.
-    sqlx::query("DELETE FROM account_sessions WHERE name = 'erin'")
-        .execute(&c.server.pool)
-        .await
-        .unwrap();
-    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
-    let pool = c.server.pool.clone();
-    until("the gone token's row being deleted", || {
-        let pool = pool.clone();
-        async move {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM push_wakes")
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-                == 0
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
-    let (server, _bea, _at_bea) = founded_with(|c| c.push_any_endpoint = true).await;
-    let outsider = Person::new();
-    let (mut at_outsider, _) = Client::login(&server, &outsider).await;
-    let err = set_wake(&mut at_outsider, &[1; 40], pb::WakeLevel::All)
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotAMember);
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let (mut at_erin, _) = Client::try_login(&c.server, &c.erin).await;
-    let err = set_wake(&mut at_erin, &[1; 39], pb::WakeLevel::All)
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::Malformed);
-    set_wake(&mut at_erin, &c.erin_token, pb::WakeLevel::None)
-        .await
-        .unwrap();
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM push_wakes")
-        .fetch_one(&c.server.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
-    let _ = &mut c.at_carol;
 }
 
 // -- Devices that vanish while connected ------------------------------------------
@@ -513,9 +350,20 @@ impl Community {
         client
     }
 
+    /// Bea writes, and names `tags` for it.
+    async fn says(&mut self, shows: Needs, tags: &[Tag]) {
+        send(&mut self.at_bea, self.general, self.epoch, shows, tags).await;
+    }
+
     async fn mention_erin(&mut self) {
-        let wake = mention(&self.erin);
-        send(&mut self.at_bea, self.general, self.epoch, wake).await;
+        self.says(Needs::Mention, &[TEXTS, PERSON]).await;
+    }
+
+    async fn rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM wake_tags")
+            .fetch_one(&self.server.pool)
+            .await
+            .unwrap()
     }
 }
 
@@ -539,9 +387,9 @@ fn within(seconds: u64) -> impl Fn(&mut Config) + Clone {
 /// that of a phone switched off, is woken once for what it missed.
 #[tokio::test]
 async fn a_device_that_vanished_while_connected_is_woken_once() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
+    let mut c = community_with(false, within(1)).await;
     let _unread = c.erin_back().await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    c.says(Needs::Text, &[TEXTS]).await;
     c.erin_browser.none().await;
     c.mention_erin().await;
     assert_eq!(c.erin_browser.next().await["k"], "mention");
@@ -550,9 +398,9 @@ async fn a_device_that_vanished_while_connected_is_woken_once() {
 
 #[tokio::test]
 async fn a_vanished_device_that_asked_for_every_message_is_woken_for_any() {
-    let mut c = community_with(pb::WakeLevel::All, within(1)).await;
+    let mut c = community_with(true, within(1)).await;
     let _unread = c.erin_back().await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    c.says(Needs::Text, &[TEXTS]).await;
     assert_eq!(c.erin_browser.next().await["k"], "all");
     c.erin_browser.none().await;
 }
@@ -582,7 +430,7 @@ async fn a_device_that_took_the_message_is_not_woken() {
 /// The second message comes too soon after the first for a ping of its own.
 #[tokio::test]
 async fn a_device_whose_app_spoke_after_two_messages_is_not_woken_as_its_connection_breaks_off() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_speaking().await;
     for _ in 0..2 {
         c.mention_erin().await;
@@ -597,7 +445,7 @@ async fn a_device_whose_app_spoke_after_two_messages_is_not_woken_as_its_connect
 /// The same with the app closed before it said anything.
 #[tokio::test]
 async fn a_device_that_got_two_messages_and_closed_its_connection_is_not_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_speaking().await;
     for _ in 0..2 {
         c.mention_erin().await;
@@ -613,7 +461,7 @@ async fn a_device_that_got_two_messages_and_closed_its_connection_is_not_woken()
 /// closed its connection in good order.
 #[tokio::test]
 async fn a_device_whose_app_slept_is_woken_as_its_connection_is_closed_in_good_order() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     for _ in 0..5 {
@@ -630,7 +478,7 @@ async fn a_device_whose_app_slept_is_woken_as_its_connection_is_closed_in_good_o
 /// woken for what its browser got.
 #[tokio::test]
 async fn a_device_whose_older_app_got_the_messages_is_not_woken_as_its_connection_breaks_off() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_back().await;
     for _ in 0..2 {
         c.mention_erin().await;
@@ -671,7 +519,7 @@ async fn a_device_whose_older_app_sleeps_is_not_woken_at_the_idle_end() {
 /// connection.
 #[tokio::test]
 async fn a_device_that_came_back_and_vanished_again_unheard_is_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let _unread = c.erin_back().await;
     c.mention_erin().await;
     let _again = c.erin_back().await;
@@ -683,7 +531,7 @@ async fn a_device_that_came_back_and_vanished_again_unheard_is_woken() {
 /// connection broke off.
 #[tokio::test]
 async fn a_device_whose_connection_broke_off_with_its_app_silent_is_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     read_a_moment(&mut at_erin).await;
@@ -696,7 +544,7 @@ async fn a_device_whose_connection_broke_off_with_its_app_silent_is_woken() {
 /// it stops.
 #[tokio::test]
 async fn a_vanished_device_whose_connection_is_closed_for_it_is_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut unread = c.erin_back().await;
     c.mention_erin().await;
     let away = tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -712,7 +560,7 @@ async fn a_vanished_device_whose_connection_is_closed_for_it_is_woken() {
 /// The same where it had answered for an earlier message.
 #[tokio::test]
 async fn a_device_that_vanished_after_an_answer_and_is_closed_for_it_is_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     for _ in 0..3 {
@@ -729,7 +577,7 @@ async fn a_device_that_vanished_after_an_answer_and_is_closed_for_it_is_woken() 
 
 #[tokio::test]
 async fn a_device_that_came_back_or_closed_its_connection_is_not_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut c = community_with(false, within(2)).await;
     let _unread = c.erin_back().await;
     c.mention_erin().await;
     let mut back = c.erin_back().await;
@@ -749,7 +597,7 @@ async fn a_device_that_came_back_or_closed_its_connection_is_not_woken() {
 /// device is woken.
 #[tokio::test]
 async fn a_device_whose_connection_broke_off_unanswered_is_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(3)).await;
+    let mut c = community_with(false, within(3)).await;
     let unread = c.erin_back().await;
     c.mention_erin().await;
     drop(unread);
@@ -758,53 +606,9 @@ async fn a_device_whose_connection_broke_off_unanswered_is_woken() {
     c.erin_browser.none().await;
 }
 
-/// Whether it is woken is judged as the wake goes.
-#[tokio::test]
-async fn a_vanished_device_is_not_woken_for_what_it_muted_or_may_not_read_since() {
-    let mut c = community_with(pb::WakeLevel::All, within(3)).await;
-    let _unread = c.erin_back().await;
-    send(&mut c.at_bea, c.general, c.epoch, None).await;
-    let level = async |level: i16| {
-        sqlx::query("UPDATE push_wakes SET level = $1")
-            .bind(level)
-            .execute(&c.server.pool)
-            .await
-            .unwrap();
-    };
-    level(pb::WakeLevel::Mentions as i16).await;
-    c.erin_browser.none().await;
-    c.erin_browser.none().await;
-    c.erin_browser.none().await;
-    level(pb::WakeLevel::All as i16).await;
-    c.mention_erin().await;
-    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: c.general });
-    change(&mut c.at_bea, &c.bea, gone).await;
-    c.erin_browser.none().await;
-    c.erin_browser.none().await;
-    c.erin_browser.none().await;
-}
-
-/// The channel is there still, for others.
-#[tokio::test]
-async fn a_vanished_device_is_not_woken_in_a_channel_its_member_may_not_view_since() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(3)).await;
-    let _unread = c.erin_back().await;
-    c.mention_erin().await;
-    let denied = Change::SetOverwrite(pb::SetOverwrite {
-        target: Some(pb::set_overwrite::Target::Channel(c.general)),
-        subject: Some(pb::set_overwrite::Subject::Member(c.erin.id().to_vec())),
-        allow: 0,
-        deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
-    });
-    change(&mut c.at_bea, &c.bea, denied).await;
-    for _ in 0..3 {
-        c.erin_browser.none().await;
-    }
-}
-
 #[tokio::test]
 async fn a_vanished_device_of_someone_removed_since_is_not_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(3)).await;
+    let mut c = community_with(false, within(3)).await;
     let _unread = c.erin_back().await;
     c.mention_erin().await;
     let kick = Change::Kick(pb::Kick {
@@ -821,7 +625,7 @@ async fn a_vanished_device_of_someone_removed_since_is_not_woken() {
 /// since, once that is allowed.
 #[tokio::test]
 async fn a_device_that_vanished_soon_after_a_wake_is_woken_when_it_may_be() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
+    let mut c = community_with(false, within(1)).await;
     c.mention_erin().await;
     c.erin_browser.next().await;
     let _unread = c.erin_back().await;
@@ -858,265 +662,13 @@ async fn an_item_sent_again_rings_no_phone() {
             .json(&json!({ "item": B64.encode(item.encode_to_vec()) }));
         assert_eq!(posted.send().await.unwrap().status(), 204);
     };
-    let (mut rings, _) = subscribed(&server, "bob").await;
+    let mut rings = subscribed(&server, "bob", &SigningKey::generate().public()).await;
     post().await;
     rings.next().await;
     // A new one: one phone rings only every 30 seconds.
-    let (mut stays, _) = subscribed(&server, "bob").await;
+    let mut stays = subscribed(&server, "bob", &SigningKey::generate().public()).await;
     for _ in 0..3 {
         post().await;
     }
     stays.none().await;
-}
-
-// -- Channels and threads a device chose ------------------------------------------
-
-fn at(channel: u64, level: pb::WakeLevel) -> pb::ChannelWake {
-    pb::ChannelWake {
-        channel,
-        level: level as i32,
-    }
-}
-
-fn following(channel: u64, thread: u64, follow: bool) -> pb::ThreadWake {
-    pb::ThreadWake {
-        channel,
-        thread,
-        follow,
-    }
-}
-
-fn choice(
-    token: &[u8],
-    level: pb::WakeLevel,
-    channels: Vec<pb::ChannelWake>,
-    threads: Vec<pb::ThreadWake>,
-) -> Request {
-    Request::SetWake(pb::SetWake {
-        token: token.to_vec(),
-        level: level as i32,
-        channels,
-        threads,
-    })
-}
-
-/// Sends a message of `thread` in general (0: in the channel itself), and
-/// gives its number.
-async fn post(c: &mut Community, thread: u64, wake: Option<pb::Wake>) -> u64 {
-    let sent = pb::SendMessage {
-        channel: c.general,
-        epoch: c.epoch,
-        envelope: vec![1, 2, 3],
-        thread,
-        wake,
-        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
-        ..Default::default()
-    };
-    let reply = c.at_bea.request(Request::SendMessage(sent)).await.unwrap();
-    let Reply::MessageAccepted(accepted) = reply else {
-        panic!("not accepted: {reply:?}");
-    };
-    accepted.id
-}
-
-impl Community {
-    /// Erin's device connects, chooses, and closes again.
-    async fn erin_chooses(
-        &self,
-        level: pb::WakeLevel,
-        channels: Vec<pb::ChannelWake>,
-        threads: Vec<pb::ThreadWake>,
-    ) {
-        let mut at_erin = self.erin_back().await;
-        at_erin
-            .request(choice(&self.erin_token, level, channels, threads))
-            .await
-            .unwrap();
-        at_erin.socket.close(None).await.unwrap();
-        until("Erin's connection closing", || {
-            let app = self.server.app.clone();
-            let device = self.erin.device.public();
-            async move { !app.events.is_connected(0, &device) }
-        })
-        .await;
-    }
-
-    async fn rows(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM push_wakes")
-            .fetch_one(&self.server.pool)
-            .await
-            .unwrap()
-    }
-}
-
-#[tokio::test]
-async fn a_channel_at_none_wakes_nobody_and_one_at_all_wakes_for_everything() {
-    let mut c = community(pb::WakeLevel::All).await;
-    let general = c.general;
-    c.erin_chooses(
-        pb::WakeLevel::All,
-        vec![at(general, pb::WakeLevel::None)],
-        vec![],
-    )
-    .await;
-    let wake = mention(&c.erin);
-    post(&mut c, 0, None).await;
-    post(&mut c, 0, wake).await;
-    c.erin_browser.none().await;
-    c.erin_chooses(
-        pb::WakeLevel::Mentions,
-        vec![at(general, pb::WakeLevel::All)],
-        vec![],
-    )
-    .await;
-    post(&mut c, 0, None).await;
-    assert_eq!(c.erin_browser.next().await["k"], "all");
-}
-
-#[tokio::test]
-async fn a_community_at_none_still_wakes_for_a_channel_at_mentions() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let general = c.general;
-    c.erin_chooses(
-        pb::WakeLevel::None,
-        vec![at(general, pb::WakeLevel::Mentions)],
-        vec![],
-    )
-    .await;
-    assert_eq!(c.rows().await, 1);
-    let wake = mention(&c.erin);
-    post(&mut c, 0, None).await;
-    c.erin_browser.none().await;
-    post(&mut c, 0, wake).await;
-    assert_eq!(c.erin_browser.next().await["k"], "mention");
-    // With no channel left that notifies, nothing is kept.
-    c.erin_chooses(
-        pb::WakeLevel::None,
-        vec![at(general, pb::WakeLevel::None)],
-        vec![],
-    )
-    .await;
-    assert_eq!(c.rows().await, 0);
-}
-
-#[tokio::test]
-async fn a_followed_thread_wakes_and_one_turned_off_doesnt() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let general = c.general;
-    let followed = post(&mut c, 0, None).await;
-    let other = post(&mut c, 0, None).await;
-    c.erin_chooses(
-        pb::WakeLevel::Mentions,
-        vec![],
-        vec![following(general, followed, true)],
-    )
-    .await;
-    post(&mut c, other, None).await;
-    // A headline changes what a list shows and notifies of nothing.
-    let headline = pb::SendMessage {
-        channel: general,
-        epoch: c.epoch,
-        envelope: vec![1, 2, 3],
-        thread: followed,
-        quiet: true,
-        headline: true,
-        ..Default::default()
-    };
-    c.at_bea
-        .request(Request::SendMessage(headline))
-        .await
-        .unwrap();
-    c.erin_browser.none().await;
-    post(&mut c, followed, None).await;
-    assert_eq!(c.erin_browser.next().await["k"], "message");
-
-    // Turned off, not even "all" wakes for it. Its root is sent at
-    // "mentions", so that the device has had no wake yet.
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let general = c.general;
-    let off = post(&mut c, 0, None).await;
-    c.erin_chooses(
-        pb::WakeLevel::All,
-        vec![],
-        vec![following(general, off, false)],
-    )
-    .await;
-    post(&mut c, off, None).await;
-    c.erin_browser.none().await;
-    post(&mut c, 0, None).await;
-    assert_eq!(c.erin_browser.next().await["k"], "all");
-}
-
-#[tokio::test]
-async fn a_mention_wakes_in_a_thread_turned_off() {
-    let mut c = community(pb::WakeLevel::Mentions).await;
-    let general = c.general;
-    let root = post(&mut c, 0, None).await;
-    c.erin_chooses(
-        pb::WakeLevel::All,
-        vec![],
-        vec![following(general, root, false)],
-    )
-    .await;
-    let wake = mention(&c.erin);
-    post(&mut c, root, None).await;
-    c.erin_browser.none().await;
-    post(&mut c, root, wake).await;
-    assert_eq!(c.erin_browser.next().await["k"], "mention");
-}
-
-#[tokio::test]
-async fn a_device_that_missed_it_while_connected_is_woken_by_the_same_rules() {
-    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
-    let general = c.general;
-    let followed = post(&mut c, 0, None).await;
-    let other = post(&mut c, 0, None).await;
-    c.erin_chooses(
-        pb::WakeLevel::Mentions,
-        vec![],
-        vec![following(general, followed, true)],
-    )
-    .await;
-    let _unread = c.erin_back().await;
-    post(&mut c, other, None).await;
-    c.erin_browser.none().await;
-    post(&mut c, followed, None).await;
-    assert_eq!(c.erin_browser.next().await["k"], "message");
-
-    let mut c = community_with(pb::WakeLevel::All, within(1)).await;
-    let general = c.general;
-    c.erin_chooses(
-        pb::WakeLevel::All,
-        vec![at(general, pb::WakeLevel::None)],
-        vec![],
-    )
-    .await;
-    let _unread = c.erin_back().await;
-    let wake = mention(&c.erin);
-    post(&mut c, 0, wake).await;
-    c.erin_browser.none().await;
-}
-
-#[tokio::test]
-async fn two_hundred_and_one_places_are_malformed() {
-    let c = community(pb::WakeLevel::Mentions).await;
-    let mut at_erin = c.erin_back().await;
-    let channels = |n| {
-        (0..n)
-            .map(|i| at(i, pb::WakeLevel::All))
-            .collect::<Vec<_>>()
-    };
-    let threads = |n| (0..n).map(|i| following(1, i, true)).collect::<Vec<_>>();
-    for (some, more) in [(channels(201), vec![]), (vec![], threads(201))] {
-        let chosen = choice(&c.erin_token, pb::WakeLevel::Mentions, some, more);
-        let err = at_erin.request(chosen).await.unwrap_err();
-        assert_eq!(code(&err), ErrorCode::Malformed);
-    }
-    let chosen = choice(
-        &c.erin_token,
-        pb::WakeLevel::Mentions,
-        channels(200),
-        threads(200),
-    );
-    at_erin.request(chosen).await.unwrap();
 }

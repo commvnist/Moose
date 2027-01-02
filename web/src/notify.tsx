@@ -1,7 +1,7 @@
 // System notifications: shown by the page for what arrives while it isn't
 // looked at, and by the service worker (sw/sw.js) for pushes that wake it
-// with the app closed. Pushes carry no content: they name only a wake
-// token, which the worker maps to a place's name (design 0011). In the
+// with the app closed. Pushes carry no content: they name only the tag
+// that woke this device, which the worker maps to a place's name (design 0011). In the
 // Android app, the app itself does both (phonePush.ts).
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";

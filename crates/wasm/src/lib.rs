@@ -114,6 +114,7 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
 /// `{level, until, channels: [{channel, level, until}], threads: [{channel,
 /// thread, follow}]}`; a channel's level and every `until` may be null.
 fn wake_choice(chosen: &str) -> Result<Choice, JsError> {
+    let missing = |what: &str| JsError::new(&format!("what was chosen lacks {what}"));
     let chosen: Value = serde_json::from_str(chosen).map_err(err)?;
     let level = |of: &Value| match of["level"].as_str() {
         Some("all") => Ok(Some(Level::All)),
@@ -145,6 +146,7 @@ fn wake_choice(chosen: &str) -> Result<Choice, JsError> {
 
 /// A tag as [`Session::wake_tags`] gives it.
 fn left_tag(tag: &Value) -> Result<Left, JsError> {
+    let missing = |what: &str| JsError::new(&format!("{what} is missing"));
     let number = |name: &str| tag[name].as_i64().and_then(|n| i32::try_from(n).ok());
     let bytes = unb64(tag["tag"].as_str().ok_or_else(|| missing("a tag"))?)?;
     let (Ok(bytes), Some(needs), Some(period)) = (
