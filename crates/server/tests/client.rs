@@ -14385,8 +14385,7 @@ async fn a_text_deleted_before_its_sender_heard_that_it_was_sent_stays_gone() {
         .unwrap();
         assert_eq!(stored, 1, "only what came after, restored: {restored}");
         let state = pb::ClientState::decode(bob_peer.engine.snapshot().as_slice()).unwrap();
-        let mut kept = state.sent.into_iter().filter_map(|s| s.text);
-        assert!(!kept.any(|s| words(&s) == "unheard"));
+        assert!(state.sent.is_empty());
     }
 }
 
@@ -15132,14 +15131,6 @@ async fn a_deletion_survives_closing_before_the_next_whole_save_and_is_sent_once
     assert_eq!(rows(&server).await.len(), left.len() + 1);
 }
 
-/// What a text that waits says.
-fn words(text: &pb::QueuedText) -> &str {
-    match text.content.as_ref().and_then(|c| c.kind.as_ref()) {
-        Some(pb::content::Kind::Text(text)) => &text.body,
-        _ => "",
-    }
-}
-
 #[tokio::test]
 async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
@@ -15199,10 +15190,9 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
         };
         alongside(&mut owner_peer, alongside(&mut phone, after)).await;
         assert_eq!(texts().await, before + 1, "by a moderator: {by_moderator}");
-        // Nor is it kept to send after a restore.
+        // Nor does the app remember that it sent it.
         let state = pb::ClientState::decode(laptop.engine.snapshot().as_slice()).unwrap();
-        let mut kept = state.sent.into_iter().filter_map(|s| s.text);
-        assert!(!kept.any(|s| words(&s) == "spam"));
+        assert_eq!(state.sent.len(), 1, "what came after alone");
     }
 }
 
@@ -15458,11 +15448,10 @@ async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     let now = laptop.clock();
     laptop.engine.send_text(general, "regretted", now);
     let text = alongside(&mut laptop, phone.text(general, "regretted")).await;
-    // What a server that lost messages has the laptop send again.
+    // What the laptop remembers to have sent.
     let kept = |peer: &Peer| {
         let state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
-        let texts = state.sent.into_iter().filter_map(|t| t.text);
-        texts.filter(|t| words(t) == "regretted").count()
+        state.sent.len()
     };
     laptop.text(general, "regretted").await;
     assert_eq!(kept(&laptop), 1);
@@ -16282,12 +16271,11 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
         .await;
     alongside(&mut owner_peer, bob_peer.text(library, "notes of 1.0")).await;
     let head = owner_peer.engine.community().unwrap().head_sequence;
-    assert!(owner_peer.engine.delete_as_moderator(
-        library,
-        version.id,
-        Some(version.reference),
-        now_ms(),
-    ));
+    assert!(
+        owner_peer
+            .engine
+            .delete_as_moderator(library, version.id, now_ms(),)
+    );
     let gone = Event::MessageDeleted {
         channel: library,
         id: version.id,
@@ -16426,12 +16414,11 @@ async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
         })
     );
 
-    assert!(owner_peer.engine.delete_as_moderator(
-        library,
-        version.id,
-        Some(version.reference),
-        now_ms(),
-    ));
+    assert!(
+        owner_peer
+            .engine
+            .delete_as_moderator(library, version.id, now_ms(),)
+    );
     let gone = Event::MessageDeleted {
         channel: library,
         id: version.id,

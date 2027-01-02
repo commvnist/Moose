@@ -1202,7 +1202,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
     assert!(lost().e.names_lost());
     type Case = (&'static str, bool, fn(&mut Read));
     // Each with whether the person may say that names go anew.
-    let cases: [Case; 22] = [
+    let cases: [Case; 21] = [
         ("another member", true, |r| r.admit(&SigningKey::generate())),
         ("a member with no device in the group", true, |r| {
             r.admit(&SigningKey::generate());
@@ -1303,9 +1303,6 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             r.e.set_hiding_changes(true)
         }),
         ("another log", false, |r| r.e.found_to_differ()),
-        ("a side of a split to carry", false, |r| {
-            r.e.push_lost_branch(Signed::default());
-        }),
     ];
     for (what, may, make) in cases {
         let mut r = lost();
@@ -1374,7 +1371,7 @@ fn names_are_not_given_up_while_this_device_may_be_behind() {
 fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
     type Case = (&'static str, bool, fn(&mut Read));
     // Each with whether they still may.
-    let cases: [Case; 17] = [
+    let cases: [Case; 16] = [
         ("nothing", true, |_| {}),
         ("commits to come", true, |r| {
             let (slot, asked) = (r.channel, pb::GetCommits::default());
@@ -1424,9 +1421,6 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
         ("another log", false, |r| r.e.found_to_differ()),
         ("changes being given back", false, |r| {
             r.e.seem_giving_back()
-        }),
-        ("a side of a split to carry", false, |r| {
-            r.e.push_lost_branch(Signed::default());
         }),
         ("no member", false, |r| r.e.set_member(false)),
     ];

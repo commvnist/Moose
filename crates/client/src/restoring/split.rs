@@ -1,29 +1,23 @@
-//! A server whose log parted from this one. Where a failover explains that,
-//! the rule for such splits says which side counts: a copy that took the
-//! conversation over lacked changes this device holds, and nobody but the
-//! failed hub, which may never come back, could say so. This device then
-//! finds where the two part by itself, and follows the side that won
-//! ([`Engine::give_way`]).
+//! A server whose log parted from this one: it went back to an older state and
+//! on from there without changes this device holds. Following it could undo a
+//! removal, and a server can go back whenever it likes: so this device reads
+//! its log back to where the two part, and the person is told what is missing
+//! and decides ([`Engine::went_on`], lacking.rs).
 //!
-//! Where nothing explains it, the server went back to an older state and on
-//! from there without changes this device holds. Following it could undo a
-//! removal, and a server can go back whenever it likes: so the person is told
-//! what is missing and decides ([`Engine::went_on`], lacking.rs).
+//! [`Engine::went_on`]: crate::Engine::went_on
 
-use moose_core::community::{Onward, Side, entry_hash, winning_side};
+use moose_core::community::{Onward, entry_hash};
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
-use super::Divergence;
-use super::host::{DivergenceHost, DivergenceView};
-use crate::{Community, ENTRIES_PAGE, Pending, decode_entry, is_failover};
+use super::Restoring;
+use super::host::{RestoringHost, RestoringView};
+use crate::{Community, ENTRIES_PAGE, Pending, decode_entry};
 
 /// How far back the first look goes, each next one going four times as far.
 const BACK: u64 = 16;
 
 /// How long the person isn't told that the logs differ while this looks.
 pub(crate) const LOOKS_MS: u64 = 30_000;
-
-const TOO_OLD: &str = "This conversation can't go on at the other server: its copy is from before the conversation was moved or changed hands. Wait until its own server is back.";
 
 /// The server's log read back to where it parts from this one.
 #[derive(Default)]
@@ -35,66 +29,51 @@ pub(crate) struct Split {
     entries: Vec<Signed>,
     found: bool,
     /// This log up to there, and on with those.
-    theirs: Option<Theirs>,
+    theirs: Option<Box<Onward>>,
     /// When the person is told all the same, unless they were.
     pub(crate) tell_at: Option<u64>,
-}
-
-pub(crate) enum Theirs {
-    /// A failover explains it.
-    Won(Box<Community>),
-    /// Nothing does.
-    WentOn(Box<Onward>),
-}
-
-impl Theirs {
-    fn take(&mut self, entry: &Signed) -> bool {
-        match self {
-            Theirs::Won(theirs) => theirs.apply(entry).is_ok(),
-            Theirs::WentOn(theirs) => theirs.take(entry).is_ok(),
-        }
-    }
 }
 
 /// When the server's log is asked for again after it couldn't be had.
 const AGAIN_MS: u64 = 60_000;
 
-impl Divergence {
-    pub(super) fn read_split_anew(&mut self, host: &mut DivergenceHost<'_>) {
-        (self.restoring.split, self.restoring.split_looked) = (None, false);
-        self.restoring.unreadable = false;
+impl Restoring {
+    pub(super) fn read_split_anew(&mut self, host: &mut RestoringHost<'_>) {
+        (self.split, self.split_looked) = (None, false);
+        self.unreadable = false;
         self.look_for_split(host);
     }
 
-    /// The server went on where no failover explains it.
+    /// The server went on from entry `after` with `entry`.
     pub(super) fn went_on_from(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         after: u64,
         entry: &Signed,
-    ) -> Option<Theirs> {
+    ) -> Option<Box<Onward>> {
         let after = usize::try_from(after).ok()?;
         let base = Community::replay(view.log().get(..=after)?).ok()?;
         let ours = view.community().cloned()?;
         let since = view.log().get(after + 1..)?;
-        let mut theirs = Theirs::WentOn(Box::new(Onward::new(base, ours, since)));
-        theirs.take(entry).then_some(theirs)
+        let mut theirs = Box::new(Onward::new(base, ours, since));
+        theirs.take(entry).ok()?;
+        Some(theirs)
     }
 
     /// Reads the server's log back to where it parts from this one, once on
     /// a connection. Whether that is under way.
-    pub(super) fn look_for_split(&mut self, host: &mut DivergenceHost<'_>) -> bool {
-        if self.restoring.split.is_some() {
+    pub(super) fn look_for_split(&mut self, host: &mut RestoringHost<'_>) -> bool {
+        if self.split.is_some() {
             return true;
         }
         let Some(c) = host.community().cloned() else {
             return false;
         };
-        if !host.signed_in() || self.restoring.split_looked {
+        if !host.signed_in() || self.split_looked {
             return false;
         }
-        self.restoring.split_looked = true;
-        self.restoring.split = Some(Split {
+        self.split_looked = true;
+        self.split = Some(Split {
             after: c.head_sequence.saturating_sub(BACK),
             back: BACK,
             tell_at: Some(host.now_ms() + LOOKS_MS),
@@ -104,8 +83,8 @@ impl Divergence {
         true
     }
 
-    pub(super) fn ask_split(&mut self, host: &mut DivergenceHost<'_>) {
-        let Some(split) = &self.restoring.split else {
+    pub(super) fn ask_split(&mut self, host: &mut RestoringHost<'_>) {
+        let Some(split) = &self.split else {
             return;
         };
         let after = split.after + split.entries.len() as u64;
@@ -121,13 +100,13 @@ impl Divergence {
     }
 
     /// More of the server's log, or none (`None`).
-    pub(super) fn split_read(&mut self, host: &mut DivergenceHost<'_>, page: Option<pb::Entries>) {
-        let Some(mut split) = self.restoring.split.take() else {
+    pub(super) fn split_read(&mut self, host: &mut RestoringHost<'_>, page: Option<pb::Entries>) {
+        let Some(mut split) = self.split.take() else {
             return;
         };
         let Some(page) = page else {
-            self.restoring.split_looked = false;
-            self.restoring.split_at = Some(host.now_ms() + AGAIN_MS);
+            self.split_looked = false;
+            self.split_at = Some(host.now_ms() + AGAIN_MS);
             return self.tell_restored(host);
         };
         if !split.found {
@@ -143,7 +122,7 @@ impl Divergence {
                 }
                 split.back = split.back.saturating_mul(4);
                 split.after = split.after.saturating_sub(split.back);
-                self.restoring.split = Some(split);
+                self.split = Some(split);
                 return self.ask_split(host);
             }
             split.found = true;
@@ -158,15 +137,15 @@ impl Divergence {
                     split.after = at;
                     continue;
                 }
-                let theirs = match self.wins_from(host, split.after, &entry) {
-                    Some(theirs) => Some(Theirs::Won(Box::new(theirs))),
-                    None => self.went_on_from(&host.view(), split.after, &entry),
-                };
-                let Some(theirs) = theirs else {
+                let Some(theirs) = self.went_on_from(&host.view(), split.after, &entry) else {
                     return self.cannot_read_split(host);
                 };
                 split.theirs = Some(theirs);
-            } else if !split.theirs.as_mut().is_some_and(|c| c.take(&entry)) {
+            } else if !split
+                .theirs
+                .as_mut()
+                .is_some_and(|c| c.take(&entry).is_ok())
+            {
                 return self.cannot_read_split(host);
             }
             split.entries.push(entry);
@@ -175,23 +154,20 @@ impl Divergence {
         // know what is missing, and whoever writes there could bring it about.
         let read = split.after + split.entries.len() as u64;
         if got > 0 && page.head.is_some_and(|h| h.sequence > read) {
-            self.restoring.split = Some(split);
+            self.split = Some(split);
             return self.ask_split(host);
         }
-        if let Some(Theirs::WentOn(theirs)) = split.theirs {
-            return self.parted(host, split.after, split.entries, theirs);
-        }
-        let gone_way = !split.entries.is_empty() && host.give_way(self, split.entries);
-        if !gone_way {
-            self.cannot_read_split(host);
+        match split.theirs {
+            Some(theirs) => self.parted(host, split.after, split.entries, theirs),
+            None => self.cannot_read_split(host),
         }
     }
 
     /// The server gives its log to members, and doesn't take this one for one:
     /// asking again would bring the same. Known there again, as the join is
     /// looked for or on the next connection, it is read anew.
-    pub(super) fn split_kept_from_me(&mut self, host: &mut DivergenceHost<'_>) {
-        if self.restoring.split.take().is_none() {
+    pub(super) fn split_kept_from_me(&mut self, host: &mut RestoringHost<'_>) {
+        if self.split.take().is_none() {
             return;
         }
         if host.member() {
@@ -204,49 +180,13 @@ impl Divergence {
     /// After which entry the server's log is asked for.
     #[cfg(test)]
     pub(super) fn split_asks_after(&self) -> Option<u64> {
-        let split = self.restoring.split.as_ref()?;
+        let split = self.split.as_ref()?;
         Some(split.after + split.entries.len() as u64)
     }
 
     /// The server's log can't be followed from this one.
-    pub(super) fn cannot_read_split(&mut self, host: &mut DivergenceHost<'_>) {
-        self.restoring.unreadable = true;
+    pub(super) fn cannot_read_split(&mut self, host: &mut RestoringHost<'_>) {
+        self.unreadable = true;
         self.tell_restored(host);
-    }
-
-    /// This log up to `after` and on with `entry`, where that is a failover
-    /// that wins against what this log holds from there.
-    pub(super) fn wins_from(
-        &self,
-        host: &DivergenceHost<'_>,
-        after: u64,
-        entry: &Signed,
-    ) -> Option<Community> {
-        if !is_failover(entry) {
-            return None;
-        }
-        let after = usize::try_from(after).ok()?;
-        let mut at_fork = Community::replay(host.log().get(..=after)?).ok()?;
-        self.failover_wins(&host.view(), &at_fork, entry).ok()?;
-        at_fork.apply(entry).ok()?;
-        Some(at_fork)
-    }
-
-    /// Whether failover `entry`, signed on `copied`, wins against what this
-    /// device's log holds past that: else no other member would follow it.
-    pub(super) fn failover_wins(
-        &self,
-        view: &DivergenceView<'_>,
-        copied: &Community,
-        entry: &Signed,
-    ) -> Result<(), &'static str> {
-        let from = usize::try_from(copied.head_sequence + 1).map_err(|_| TOO_OLD)?;
-        let lost: Vec<Signed> = view.log().iter().skip(from).cloned().collect();
-        let theirs = std::slice::from_ref(entry);
-        if lost.is_empty() || winning_side(copied, &lost, theirs) == Some(Side::Theirs) {
-            Ok(())
-        } else {
-            Err(TOO_OLD)
-        }
     }
 }

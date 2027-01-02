@@ -25,8 +25,8 @@ use moose_core::names;
 use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
-use super::Divergence;
-use super::host::{DivergenceHost, DivergenceView};
+use super::Restoring;
+use super::host::{RestoringHost, RestoringView};
 use super::words::{GONE, first};
 use crate::messages::deletions::deleted_by;
 use crate::{Community, Event, Id};
@@ -437,7 +437,7 @@ fn key(bytes: &[u8]) -> Option<PublicKey> {
     PublicKey::from_bytes(bytes).ok()
 }
 
-impl Divergence {
+impl Restoring {
     /// What the server lacks where it went back to an older state and on
     /// from there, while the person hasn't said whether to go on with it.
     /// Until then this device shows what it has, and sends nothing.
@@ -445,10 +445,10 @@ impl Divergence {
         if !self.log_differs() || self.restored() != crate::Restored::Differs {
             return None;
         }
-        let parted = self.restoring.parted.as_ref();
+        let parted = self.parted.as_ref();
         Some(parted.map_or_else(
             || WentOn {
-                looking: !self.restoring.unreadable,
+                looking: !self.unreadable,
                 ..WentOn::default()
             },
             |parted| parted.lacking.is.clone(),
@@ -459,19 +459,19 @@ impl Divergence {
     /// it as `id`: asked again should it lack more by the time it is
     /// followed. This device does again what they may. False where nothing
     /// is to be decided, or not yet, or it says something else by now.
-    pub fn go_on(&mut self, host: &mut DivergenceHost<'_>, id: &str) -> bool {
+    pub fn go_on(&mut self, host: &mut RestoringHost<'_>, id: &str) -> bool {
         if !self.log_differs() {
             return false;
         }
-        let shown = self.restoring.parted.as_ref();
+        let shown = self.parted.as_ref();
         let Some(parted) = shown.filter(|parted| parted.lacking.is.id == id) else {
             return false;
         };
-        let mut agreed = { self.restoring.agreed.take() }
+        let mut agreed = { self.agreed.take() }
             .filter(|agreed| agreed.is_for(parted))
             .unwrap_or_else(|| Agreed::at(parted));
         agreed.to(&parted.lacking.all);
-        self.restoring.agreed = Some(agreed);
+        self.agreed = Some(agreed);
         self.read_split_anew(host);
         true
     }
@@ -480,7 +480,7 @@ impl Divergence {
     /// one, up to where `onward` is.
     pub(crate) fn parted(
         &mut self,
-        host: &mut DivergenceHost<'_>,
+        host: &mut RestoringHost<'_>,
         after: u64,
         entries: Vec<Signed>,
         onward: Box<Onward>,
@@ -500,7 +500,7 @@ impl Divergence {
             deleted: entries.iter().filter_map(deletes).collect(),
             lacking: Lacking::default(),
         };
-        let agreed = self.restoring.agreed.take();
+        let agreed = self.agreed.take();
         let agreed = agreed.filter(|agreed| agreed.is_for(&parted));
         let lacking = self.lacking(&host.view(), &parted, agreed.is_some());
         parted.lacking = lacking;
@@ -520,15 +520,15 @@ impl Divergence {
                 return;
             }
         }
-        self.restoring.agreed = agreed;
-        self.restoring.parted = Some(parted);
+        self.agreed = agreed;
+        self.parted = Some(parted);
         self.tell_restored(host);
         host.event(Event::CommunityChanged);
     }
 
     /// The server took `entry` meanwhile: it may be what was missing.
-    pub(crate) fn parted_goes_on(&mut self, host: &mut DivergenceHost<'_>, entry: &Signed) {
-        let Some(mut parted) = self.restoring.parted.take() else {
+    pub(crate) fn parted_goes_on(&mut self, host: &mut RestoringHost<'_>, entry: &Signed) {
+        let Some(mut parted) = self.parted.take() else {
             return;
         };
         if parted.onward.take(entry).is_ok() {
@@ -550,11 +550,11 @@ impl Divergence {
             parted.lacking = lacking;
         }
         let all = &parted.lacking.all;
-        let agreed = self.restoring.agreed.as_ref();
+        let agreed = self.agreed.as_ref();
         let agrees = agreed.is_some_and(|agreed| agreed.is_for(&parted) && agreed.covers(all));
         let settled = all.is_empty() || agrees;
-        self.restoring.parted = Some(parted);
-        if settled && self.restoring.split.is_none() {
+        self.parted = Some(parted);
+        if settled && self.split.is_none() {
             self.read_split_anew(host);
         }
     }
@@ -563,7 +563,7 @@ impl Divergence {
     /// this device does then.
     pub(super) fn lacking(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         parted: &Parted,
         goes_on: bool,
     ) -> Lacking {
@@ -675,7 +675,7 @@ impl Divergence {
     /// deletes its own again.
     pub(super) fn deletions_lacked(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         parted: &Parted,
         both: &Both,
         lost: &[Entry],
@@ -719,7 +719,7 @@ impl Divergence {
         }
     }
 
-    pub(super) fn name(&self, view: &DivergenceView<'_>, both: &Both, key: &PublicKey) -> String {
+    pub(super) fn name(&self, view: &RestoringView<'_>, both: &Both, key: &PublicKey) -> String {
         if let Some(key) = both.ours.key_here(key, both.theirs) {
             return self.who_in(view, both.here, &key);
         }
@@ -736,7 +736,7 @@ impl Divergence {
     /// the server's record after those before it.
     pub(super) fn again(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         lack: &Lack,
         lost: &[Entry],
@@ -803,7 +803,7 @@ impl Divergence {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn who_does(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         change: Change,
         here: bool,
@@ -844,7 +844,7 @@ impl Divergence {
     /// What somebody had done, by `by` where that is known.
     pub(super) fn text_of(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         lack: &Lack,
         by: Option<PublicKey>,
@@ -938,7 +938,7 @@ impl Divergence {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn undue(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         all: &[Stands],
         lost: &[Entry],
@@ -1004,7 +1004,7 @@ impl Divergence {
     /// Who undoes `what`; into `found` what this device does.
     pub(super) fn undoes(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         what: &Undue,
         next: &mut Community,
@@ -1029,7 +1029,7 @@ impl Divergence {
     /// Whoever wrote something there, and why it isn't theirs to do.
     pub(super) fn unentitled(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         by: By,
         lost: &[Entry],
@@ -1070,7 +1070,7 @@ impl Divergence {
 
     pub(super) fn done(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         stands: &Stands,
         by: &str,
@@ -1202,7 +1202,7 @@ impl Divergence {
     /// short words.
     pub(super) fn did(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         both: &Both,
         entry: &Entry,
         change: &Change,
@@ -1534,11 +1534,11 @@ impl Both<'_> {
 }
 
 #[cfg(test)]
-impl Divergence {
+impl Restoring {
     /// The server's log is read from `after` on, `entries` all of it.
     pub(crate) fn reads_on(
         &mut self,
-        host: &mut DivergenceHost<'_>,
+        host: &mut RestoringHost<'_>,
         after: u64,
         entries: Vec<Signed>,
     ) {
@@ -1594,12 +1594,9 @@ mod tests {
 
         /// This device reads it; whether it follows it.
         fn is_read(&self, r: &mut Read) -> bool {
-            (
-                r.e.divergence.restoring.parted,
-                r.e.divergence.restoring.split,
-            ) = (None, None);
+            (r.e.restoring.parted, r.e.restoring.split) = (None, None);
             r.e.found_to_differ();
-            r.e.divergence.restoring.split = None;
+            r.e.restoring.split = None;
             r.e.reads_on(self.after, self.entries.clone());
             r.log().head_hash == self.state.head_hash
         }
@@ -1752,12 +1749,11 @@ mod tests {
                 assert_eq!(is.missing[0].again, Again::Here, "{case}");
                 assert!(asked(&r).is_empty(), "{case}");
                 assert!(goes_on(&mut r));
-                r.e.divergence.restoring.split = None;
+                r.e.restoring.split = None;
                 r.e.reads_on(there.after, there.entries.clone());
             }
             assert_eq!(r.log().head_hash, there.state.head_hash, "{case}");
             assert_eq!(asked(&r), Vec::from_iter(again), "{case}");
-            assert!(r.e.divergence.lost_before.is_empty(), "{case}");
         }
     }
 
@@ -1899,7 +1895,7 @@ mod tests {
             let named = |r: &Read| lacks(r).missing.iter().map(|m| m.count).sum::<usize>();
             assert_eq!(named(&r), 2);
             assert!(goes_on(&mut r));
-            r.e.divergence.restoring.split = None;
+            r.e.restoring.split = None;
             match more {
                 // By when it is read, the role has that permission again.
                 true => there.write(&by, edits(others, B)),
@@ -1926,7 +1922,7 @@ mod tests {
         r.admit(&eve);
         r.write(&by, kick(eve.public()), None);
         r.e.found_to_differ();
-        assert!(r.e.divergence.restoring.split.is_some());
+        assert!(r.e.restoring.split.is_some());
         let looks = |r: &Read| {
             let is = r.e.went_on();
             is.is_none_or(|is| is.looking && !is.readable)
@@ -1938,10 +1934,10 @@ mod tests {
         assert!(!goes_on(&mut r));
         for _ in 0..3 {
             r.e.split_read(None);
-            assert!(r.e.divergence.restoring.split.is_none() && looks(&r));
+            assert!(r.e.restoring.split.is_none() && looks(&r));
             let at = r.e.restoring_wakeup().unwrap();
             r.e.tick(at);
-            assert!(r.e.divergence.restoring.split.is_some(), "asked again");
+            assert!(r.e.restoring.split.is_some(), "asked again");
         }
         // What can't be followed is another matter.
         r.e.cannot_read_split();
@@ -1986,7 +1982,7 @@ mod tests {
         assert_eq!(missing.text, "You removed Cara");
         assert!(missing.is_in && missing.again == Again::Here);
         assert!(goes_on(&mut r));
-        r.e.divergence.restoring.split = None;
+        r.e.restoring.split = None;
         r.e.reads_on(there.after, there.entries.clone());
         assert_eq!(asked(&r), [kick(new.public())]);
     }
@@ -1999,7 +1995,7 @@ mod tests {
         let told = is.missing.iter().filter(|m| m.undue);
         let told = told.map(|m| (m.text.clone(), m.again.clone())).collect();
         assert!(goes_on(r));
-        r.e.divergence.restoring.split = None;
+        r.e.restoring.split = None;
         r.e.reads_on(there.after, there.entries.clone());
         assert_eq!(r.log().head_hash, there.state.head_hash);
         (told, asked(r))
@@ -2421,7 +2417,7 @@ mod tests {
         assert!(r.e.go_on(&shown), "what they saw still holds");
         // As the server's log is read again.
         let follows = |r: &mut Read, there: &There| {
-            r.e.divergence.restoring.split = None;
+            r.e.restoring.split = None;
             r.e.reads_on(there.after, there.entries.clone());
             r.log().head_hash == there.state.head_hash
         };
@@ -2753,7 +2749,7 @@ mod tests {
             r.send_queued(head).is_some()
         };
         assert!(sends(&mut r));
-        r.e.divergence.restoring.split_looked = true;
+        r.e.restoring.split_looked = true;
         r.e.found_to_differ();
         assert!(!sends(&mut r));
         r.e.compare_heads(None);

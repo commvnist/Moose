@@ -2073,24 +2073,6 @@ impl Session {
         self.engine.has_newest(channel as Id)
     }
 
-    /// The channels (a JSON array) where what the app keeps by message number
-    /// isn't settled after a failover: right after restoring too.
-    pub fn unsettled_channels(&self) -> String {
-        json!(self.engine.unsettled_channels()).to_string()
-    }
-
-    /// Another number after each failover that has all messages read anew, in
-    /// the same saved state as the numbers of the messages; 0 before the first.
-    pub fn times_read_anew(&self) -> f64 {
-        self.engine.times_read_anew() as f64
-    }
-
-    /// The app has saved what follows from the `copiedThrough` of `channel`
-    /// that named a number: it isn't told again. The state changes with it.
-    pub fn copied_through_kept(&mut self, channel: f64) {
-        self.changing().copied_through_kept(channel as Id);
-    }
-
     /// Fetches messages of `channel` by id: `ids` is a JSON array of
     /// numbers, at most 50 used.
     pub fn load_messages(&mut self, channel: f64, ids: &str) -> Result<(), JsError> {
@@ -2621,12 +2603,8 @@ impl Session {
         if let moose_proto::v1::community_entry::Change::DeleteMessage(d) = &change
             && let Some(id) = action["id"].as_u64()
         {
-            // `ref`: which message that is, should its number come to be
-            // another's before the server has the change.
-            let of = action["ref"].as_str().and_then(|of| unb64(of).ok());
-            let of = of.and_then(|of| of.try_into().ok());
             self.changing()
-                .delete_as_moderator(d.channel, id, of, now_ms as u64);
+                .delete_as_moderator(d.channel, id, now_ms as u64);
         } else if action["anew"].as_bool() == Some(true) {
             self.changing().change_anew(change, now_ms as u64);
         } else {
@@ -2704,21 +2682,6 @@ impl Session {
             return Err(JsError::new("The invite couldn't be made."));
         }
         Ok(b64(&code))
-    }
-
-    /// The person leaves what the view's `leftOpen` or `stillThere` names
-    /// `id` as it is: it isn't shown there again.
-    pub fn let_be(&mut self, id: &str) {
-        if let Ok(id) = unb64(id) {
-            self.changing().let_be(&id);
-        }
-    }
-
-    /// The person takes away again what the view's `leftOpen` names `id`.
-    /// False when that is refused at once (the reason comes as a `failed`
-    /// event), or it isn't there any more.
-    pub fn take_again(&mut self, id: &str, now_ms: f64) -> bool {
-        unb64(id).is_ok_and(|id| self.changing().take_again(&id, now_ms as u64))
     }
 
     /// The person goes on with the state of a server that went back to an
@@ -3255,12 +3218,6 @@ impl Session {
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
-            // Ways in that others closed just before the server failed, and
-            // that stand open since (see [`manage::left_open`]); messages
-            // they deleted then that are there again, each to be marked so
-            // where it is shown.
-            "leftOpen": manage::left_open(&self.engine),
-            "stillThere": manage::still_there(&self.engine),
             // The server went back to an older state (see
             // [`moose_client::WentOn`]).
             "wentOn": self.engine.went_on().map(|w| json!({
@@ -3926,14 +3883,6 @@ fn event_json(event: &Event) -> Value {
             "roots": roots,
             "whole": whole,
         }),
-        Event::ReadAnew => json!({"type": "readAnew"}),
-        Event::CopiedThrough {
-            channel,
-            id,
-            refused,
-        } => {
-            json!({"type": "copiedThrough", "channel": channel, "id": id, "refused": refused})
-        }
         Event::Message(m) => json!({
             "type": "message",
             "channel": m.channel,
@@ -3988,9 +3937,6 @@ fn event_json(event: &Event) -> Value {
             "title": m.title,
             "tags": m.tags,
             "library": library_json(m.library.as_ref()),
-            // Set on one sent again after the server failed: when it was
-            // first sent.
-            "firstSentAt": (m.first_sent_at != 0).then_some(m.first_sent_at),
             "hash": b64(&m.hash),
             "replies": m.replies,
             "serverKnows": m.server_knows,

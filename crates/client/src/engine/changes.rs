@@ -12,34 +12,20 @@ impl Engine {
     /// refuses later gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, None, now_ms, false)
+        self.queue_change(change, now_ms, false)
     }
 
-    /// As [`Engine::change`], of a moderator's deletion of the message with
-    /// ref `of`: should the server fail before it is made, its number may be
-    /// another message's at the next.
-    pub fn delete_as_moderator(
-        &mut self,
-        channel: Id,
-        id: u64,
-        of: Option<[u8; 16]>,
-        now_ms: u64,
-    ) -> bool {
+    /// As [`Engine::change`], of a moderator's deletion of message `id`.
+    pub fn delete_as_moderator(&mut self, channel: Id, id: u64, now_ms: u64) -> bool {
         let change = Change::DeleteMessage(pb::DeleteMessage {
             channel,
             message_id: id.to_be_bytes().to_vec(),
         });
-        self.queue_change(change, of, now_ms, false)
+        self.queue_change(change, now_ms, false)
     }
 
     /// [`Engine::change`], or with `anew` [`Engine::change_anew`].
-    pub(crate) fn queue_change(
-        &mut self,
-        change: Change,
-        of: Option<[u8; 16]>,
-        now_ms: u64,
-        anew: bool,
-    ) -> bool {
+    pub(crate) fn queue_change(&mut self, change: Change, now_ms: u64, anew: bool) -> bool {
         self.set_time(now_ms);
         self.news();
         // Said of one change, it holds for no later one like it.
@@ -69,8 +55,7 @@ impl Engine {
             self.fail(None, change_refused(&e));
             return false;
         }
-        let mut asked = self.made_now(change);
-        asked.of = of.or(asked.of);
+        let asked = self.made_now(change);
         self.changes_mut().push_back(asked);
         self.keep(Keep::Soon);
         self.submit_next();
@@ -129,7 +114,7 @@ impl Engine {
             return;
         }
         self.look_at_changes();
-        let Some(Asked { change, made, of }) = self.changes_mut().pop_front() else {
+        let Some(Asked { change, made }) = self.changes_mut().pop_front() else {
             self.out.requests.clear_changes_landed();
             return;
         };
@@ -145,7 +130,7 @@ impl Engine {
             return self.submit_next();
         }
         let Some(c) = &self.replay.community else {
-            self.changes_mut().push_front(Asked { change, made, of });
+            self.changes_mut().push_front(Asked { change, made });
             return;
         };
         let binds = only_binds(&change);
@@ -217,17 +202,6 @@ impl Engine {
                 n.nickname = core_names::other_placeholder(&n.nickname).to_owned();
             }
         }
-        // What was lost to a failover, which more than one device may bring.
-        let carrying = match &change {
-            Change::LostBranch(_) => true,
-            Change::Kick(_)
-            | Change::Ban(_)
-            | Change::Timeout(_)
-            | Change::RevokeInvite(_)
-            | Change::DeleteChannel(_) => made.is_none(),
-            Change::SetCommunity(s) => made.is_none() && taken_over::only_closes(s),
-            _ => false,
-        };
         let commitment = self.own_commitment();
         let sign = |change: Change, step: Option<pb::NamesKeyStep>| {
             let signed = |commitment| {
@@ -260,14 +234,6 @@ impl Engine {
                 .filter(|e| e.body.len() <= moose_core::community::MAX_ENTRY_BYTES)
                 .unwrap_or_else(|| sign(change, None))
         };
-        let closes = matches!(&plain, Change::SetCommunity(_));
-        let closed = closes && c.join_policy != moose_core::community::JoinPolicy::Open;
-        if carrying && (closed || c.clone().apply(&entry).is_err()) {
-            // Another member's device carried it meanwhile.
-            self.set_retried(false);
-            self.out.requests.set_races(0);
-            return self.submit_next();
-        }
         if renews && !self.names.names_key_stands(c, &entry) {
             return self.submit_next();
         }
@@ -275,7 +241,6 @@ impl Engine {
         *self.out.requests.submitted_mut() = Some(Asked {
             change: plain,
             made,
-            of,
         });
     }
 
@@ -285,21 +250,7 @@ impl Engine {
             return change.into();
         };
         let renews = self.renews_names_key(&change);
-        let mut asked = Asked::as_made(change, c, renews, self.out.clock.now, self.signed_in());
-        let of = messages::deletions::deleted_by(&asked.change);
-        asked.of = of.and_then(|(channel, id)| self.reference_at(channel, id, &self.here()));
-        asked
-    }
-
-    /// Takes the person's deletions as a moderator that wait, made before
-    /// entry `before` or all: they name messages by numbers of the hub then.
-    pub(crate) fn take_waiting_deletions(
-        &mut self,
-        before: Option<u64>,
-    ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
-        self.out
-            .requests
-            .take_waiting_deletions(&self.replay.log, before)
+        Asked::as_made(change, c, renews, self.out.clock.now, self.signed_in())
     }
 
     /// The server found something else in the place of the entry sent: the

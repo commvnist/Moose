@@ -12,7 +12,7 @@ use crate::groups::{Around, Groups, Online};
 use crate::layout::Seen;
 use crate::out::{Clock, Out};
 use crate::presence::Presence;
-use crate::restoring::Divergence;
+use crate::restoring::Restoring;
 use crate::session::Session;
 use crate::*;
 
@@ -23,7 +23,7 @@ fn around<'a>(
     session: &'a Session,
     seen: Seen<'a>,
     presence: &'a Presence,
-    divergence: &Divergence,
+    restoring: &Restoring,
     clock: Clock,
 ) -> Around<'a> {
     let statuses = &presence.statuses;
@@ -39,7 +39,7 @@ fn around<'a>(
             appears_offline: statuses.appears_offline(clock.now_ms),
             undecided_until: statuses.statuses_undecided_until(clock.now_ms),
         },
-        log_differs: divergence.log_differs(),
+        log_differs: restoring.log_differs(),
     }
 }
 
@@ -52,7 +52,7 @@ impl Engine {
             &self.session,
             self.seen(),
             &self.presence,
-            &self.divergence,
+            &self.restoring,
             self.out.clock,
         )
     }
@@ -73,7 +73,7 @@ impl Engine {
             &self.session,
             seen,
             &self.presence,
-            &self.divergence,
+            &self.restoring,
             self.out.clock,
         );
         (&mut self.groups, around, &mut self.out)
@@ -340,20 +340,14 @@ impl Engine {
         )
     }
 
-    /// Whether `next` waits for the person, until it is known what a
-    /// failover left of the messages it may name, or for the member's
-    /// allowance. Asking for keys doesn't: they tell that. Nor does what
+    /// Whether `next` waits for the person, or for the member's allowance. Asking for keys doesn't: they tell that. Nor does what
     /// costs nothing wait for the allowance.
     pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
-        let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
         // An edit that says nothing any more stays before the deletion that
         // names it ([`Engine::send_next`] holds it back).
         let over = self.outbox.over_limit(channel, next, self.out.clock.now_ms)
             && !matches!(next, Outgoing::Text(text) if self.says_nothing(channel, text));
-        (names_others && self.unsettled().holds(channel))
-            || self.waits_for_person(channel, next)
-            || self.waits_before_signing(channel, next)
-            || over
+        self.waits_for_person(channel, next) || self.waits_before_signing(channel, next) || over
     }
 
     /// Whether `next` would tell the server who wrote it only because the
@@ -593,7 +587,7 @@ impl Engine {
             &self.session,
             seen,
             &self.presence,
-            &self.divergence,
+            &self.restoring,
             self.out.clock,
         );
         let ready = |channel| messages.ready(channel);
@@ -701,24 +695,15 @@ impl Engine {
         for ids in ids.chunks(MAX_PINS) {
             self.load_messages(channel, ids.to_vec());
         }
-        self.unsettled_mut().keys_came(channel);
         self.ask_deletions(channel);
     }
 }
 
-// -- For the Host of divergence, and what a losing side leaves --------------
+// -- For the Host of restoring, and what a lost part of the log leaves ------
 
 impl Engine {
-    /// [`Groups::group_of`], for the Host of divergence, which is handed the
-    /// whole engine (docs/adr/0021). The same holds for the five below.
-    pub(crate) fn hosts_group(&self, slot: Id) -> Option<&Group> {
-        self.groups.group_of(slot)
-    }
-
-    pub(crate) fn hosts_group_mut(&mut self, slot: Id) -> Option<&mut Group> {
-        self.groups.group_mut(slot)
-    }
-
+    /// For the Host of restoring, which is handed the whole engine
+    /// (docs/adr/0021); so is the one below.
     pub(crate) fn hosts_ordered_group(&self, slot: Id) -> Option<&Group> {
         self.groups.ordered_group(slot)
     }
@@ -727,16 +712,8 @@ impl Engine {
         self.groups.forget_out_at(slot);
     }
 
-    pub(crate) fn hosts_forget_every_out_at(&mut self) {
-        self.groups.forget_every_out_at();
-    }
-
-    pub(crate) fn hosts_forget_missing_keys(&mut self) {
-        self.groups.forget_all_missing();
-    }
-
-    /// Lets go of every group that stood at a head past `base`, on a side of
-    /// the log that lost: it can't follow the winner's.
+    /// Lets go of every group that stood at a head past `base`, in a part of
+    /// the log that is lost: it can't follow the server's.
     pub(crate) fn let_go_of_groups_past(&mut self, base: u64) {
         for slot in self.groups.headed_past(base) {
             self.groups.doubt_keys(slot);

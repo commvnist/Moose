@@ -7,7 +7,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 use crate::engine::tests::member;
 use crate::messages::moderation;
-use crate::{Candidate, ClientError, Pending, Reply, Request, call, taken_over};
+use crate::{Candidate, ClientError, Pending, Reply, Request, call};
 
 /// Adding a variant of `Pending` fails to compile here, and then the test
 /// until it has a case below.
@@ -47,7 +47,6 @@ fn name(pending: &Pending) -> &'static str {
         Pending::LeftSegments { .. } => "LeftSegments",
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
-        Pending::Numbers { .. } => "Numbers",
         Pending::OpenSet { .. } => "OpenSet",
         Pending::OwnKeys { .. } => "OwnKeys",
         Pending::OwnKeysHead { .. } => "OwnKeysHead",
@@ -326,14 +325,6 @@ fn cases() -> Vec<Case> {
         (
             || Pending::Groups,
             Some(Reply::Groups(Default::default())),
-            false,
-        ),
-        (
-            || Pending::Numbers {
-                channel: 1,
-                ask: taken_over::Ask::Copied,
-            },
-            Some(Reply::Messages(Default::default())),
             false,
         ),
         (

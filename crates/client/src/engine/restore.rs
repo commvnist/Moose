@@ -95,7 +95,6 @@ impl Engine {
         self.names.save(community, &mut state);
         self.groups.save(&mut state);
         self.history.save(&mut state);
-        self.save_unsettled(&mut state);
         self.messages.save(&mut state);
         self.outbox.save(
             &mut state,
@@ -143,14 +142,6 @@ impl Engine {
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let mut state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
         let plan = restore::RestorePlan::prepare(&state);
-        let unsettled = pb::ClientState {
-            unsettled: state.unsettled.take(),
-            times_read_anew: state.times_read_anew,
-            stay_since: state.stay_since,
-            deleted_lately: std::mem::take(&mut state.deleted_lately),
-            sent_before: std::mem::take(&mut state.sent_before),
-            ..Default::default()
-        };
         let outbox = outbox::Outbox::restored(&state);
         let groups = groups::Groups::restored(&state);
         let history = history::History::restored(&state);
@@ -255,6 +246,7 @@ impl Engine {
             engine.outbox.remove_channel(g.channel);
         }
         engine.messages.restore_saved(&state);
+        engine.messages.deleted_mut().restore(&mut state);
         for g in &state.groups {
             engine.messages.know(g.channel);
         }
@@ -264,7 +256,6 @@ impl Engine {
         }
         engine.out.drop_events();
         engine.outbox.give_way_to(outbox);
-        engine.restore_unsettled(unsettled);
         Ok(engine)
     }
 }

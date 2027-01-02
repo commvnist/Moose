@@ -8,13 +8,13 @@
 //!
 //! - A name is certain only by a binding that counts now and a profile that
 //!   opens it, or because this app held it as certain before. Nothing else makes
-//!   it so: no failover, no time gone by, and not that it was the first seen.
+//!   it so: no backup put back, no time gone by, and not that it was the first seen.
 //! - That somebody else was seen under a key is a lasting fact about that key,
 //!   wherever its member is. It is saved and never taken back; a new key begins
 //!   clean. Whom signed changes of keys show to be the same person never was
 //!   somebody else.
-//! - After a failover without the binding, what was held before stays, and all
-//!   else is as unconfirmed or as doubted as it was.
+//! - Where the server lost the binding, put back to an older backup, what was
+//!   held before stays, and all else is as unconfirmed or as doubted as it was.
 //!
 //! A member who joined before 0.18 is bound by an entry their app writes by
 //! itself: within ten minutes, or, where they appear offline, as they write what
@@ -37,8 +37,8 @@ use crate::{Id, Keep, Queued, decode_entry, entry_hash};
 /// Within this of signing in, each at another time, as everybody's app is new
 /// at once after an update. Any entry the member writes meanwhile does it too.
 const BIND_WITHIN_MS: u64 = 600_000;
-/// The same at a server that took over: what was lost with the one before may
-/// have bound the key, and whoever holds it could bind it first.
+/// The same where the server lost what bound the key: whoever holds it could
+/// bind it first.
 const BIND_AGAIN_WITHIN_MS: u64 = 5_000;
 /// For how long after they wrote a member who appears offline is there for all to
 /// see, so that binding their key shows nothing more.
@@ -49,7 +49,7 @@ const DAY_MS: u64 = 86_400_000;
 /// How many others seen under one key are kept to be asked about: past that
 /// only that there were more.
 const OTHERS_KEPT: usize = 4;
-/// How many bindings of one key are kept that failovers lost.
+/// How many bindings of one key are kept that the server lost.
 const LOST_KEPT: usize = 4;
 
 /// What the log bound a member key to.
@@ -155,7 +155,7 @@ impl Behind {
         bound(&self.profile, &self.before, member, by)
     }
 
-    /// `lost`: what the log bound the key to before failovers undid it.
+    /// `lost`: what the log bound the key to before the server lost it.
     fn stands(&self, member: &PublicKey, by: Option<&Commitment>, lost: &[Commitment]) -> Stands {
         match self.bound(member, by) {
             Bound::Theirs => Stands::Bound,
@@ -725,19 +725,16 @@ impl Names {
             && !self.own_commitment(around).is_empty()
     }
 
-    /// Draws when, once for each connection; soon where another server took
-    /// over, whose log may lack what bound the key at the one before, and where
-    /// somebody who appears offline wrote what all can see. After a refusal it
-    /// waits as long as that takes.
+    /// Draws when, once for each connection; soon where the server lost what
+    /// bound the key, and where somebody who appears offline wrote what all can
+    /// see. After a refusal it waits as long as that takes.
     pub(crate) fn plan_binding(&mut self, around: &Around<'_>, offline: Option<bool>) {
         let binds = around.session.member()
             && around.community().is_some()
             && !self.own_commitment(around).is_empty();
         let now_ms = around.clock.now_ms;
-        let anew = around
-            .community()
-            .is_some_and(|c| c.failover_base.is_some())
-            && self.binds_refused == 0;
+        let me = around.me();
+        let anew = !self.lost_by(&me).is_empty() && self.binds_refused == 0;
         self.bind_at = match self.bind_at {
             _ if !binds => None,
             Some(at) if at > now_ms + BIND_WITHIN_MS => Some(at),
@@ -797,7 +794,7 @@ impl Names {
             self.plan_binding(around, offline);
         } else {
             // They may appear offline for long: it isn't looked at again every few
-            // seconds, also where another server took over.
+            // seconds, also where the server lost what bound the key.
             self.bind_at = Some(now_ms + random_below(BIND_WITHIN_MS));
         }
         ToSubmit::Nothing

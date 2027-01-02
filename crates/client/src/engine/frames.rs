@@ -61,7 +61,7 @@ impl Engine {
         self.session.set_packages_dated(None);
         self.presence.disconnected();
         self.calls_disconnected();
-        self.divergence_disconnected();
+        self.restoring_disconnected();
         self.groups.slots_disconnected();
         self.outside_paused();
         self.messages.channels_disconnected();
@@ -128,8 +128,6 @@ impl Engine {
                             // Its channel's texts wait as long as it says,
                             // and what costs nothing goes on meanwhile.
                             && !self.outbox.over_allowance(&pending, &e)
-                            // Every other change would wait behind it.
-                            && !carries_lost(&pending)
                             // Any answer to it will do.
                             && !matches!(pending, Pending::TokensOverdue(_))
                             // Made anew: there may be a newer one by then.
@@ -272,7 +270,7 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::OwnKeysHead
-            | Pending::OwnKeys => self.divergence_answered(pending, reply),
+            | Pending::OwnKeys => self.restoring_answered(pending, reply),
             Pending::TokensOverdue(..)
             | Pending::Send { .. }
             | Pending::Tokens
@@ -312,7 +310,6 @@ impl Engine {
             | Pending::Posts { .. }
             | Pending::Thread { .. }
             | Pending::Headlines { .. }
-            | Pending::Numbers { .. }
             | Pending::ControlRows { .. }
             | Pending::Deletions { .. }
             | Pending::PinLists { .. } => self.messages_answered(pending, reply),
@@ -353,7 +350,7 @@ impl Engine {
             | Pending::GiveBack
             | Pending::LostJoin
             | Pending::OwnKeysHead
-            | Pending::OwnKeys => self.divergence_refused(pending, e),
+            | Pending::OwnKeys => self.restoring_refused(pending, e),
             Pending::TokensOverdue(..)
             | Pending::Upload { .. }
             | Pending::RemoveUpload
@@ -372,7 +369,6 @@ impl Engine {
             | Pending::Posts { .. }
             | Pending::Thread { .. }
             | Pending::Headlines { .. }
-            | Pending::Numbers { .. }
             | Pending::PinLists { .. }
             | Pending::ControlRows { .. }
             | Pending::Deletions { .. } => self.messages_refused(pending, e),

@@ -1,5 +1,6 @@
 //! Tests of the engine as a whole, and what other modules' tests share.
 
+use crate::restoring::lacking::Chosen;
 use crate::*;
 
 #[test]
@@ -1705,7 +1706,6 @@ fn what_another_engine_left_to_send_is_taken_over_once_and_kept() {
 fn the_log_says_after_a_restart_which_messages_moderators_deleted() {
     let mut r = crate::names::names_keys::Read::owned();
     let (channel, by) = (r.channel, r.owner_key());
-    assert_eq!(r.e.deleted_by_log(), []);
     let gone = pb::DeleteMessage {
         channel,
         message_id: 7u64.to_be_bytes().to_vec(),
@@ -1789,7 +1789,7 @@ fn a_queued_reaction_stays_one_across_a_restore_and_an_older_saved_text_keeps_it
 }
 
 #[test]
-fn another_side_of_a_split_no_rule_picks_is_not_given_way_to() {
+fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
     let mut e = engine();
     let me = &SigningKey::from_seed(&e.keys().identity.to_seed());
     let at = 1_700_000_000;
@@ -1820,15 +1820,13 @@ fn another_side_of_a_split_no_rule_picks_is_not_given_way_to() {
             }),
         )
     };
-    // Two entries a member signed at one sequence: the one this log
-    // accepted stays.
     let (accepted, other) = (channel(at + 1, "accepted"), channel(at + 2, "other"));
     let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
     state.log = vec![found.clone(), accepted.clone()];
     state.space = 3;
     e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
     e.take();
-    assert!(!e.give_way(vec![other]));
+    assert!(!e.go_on_with(vec![other], Chosen::default()));
     // A side starting past this log's head waits for the log to
     // reach it.
     let past = sign_entry(
@@ -1838,11 +1836,10 @@ fn another_side_of_a_split_no_rule_picks_is_not_given_way_to() {
         at + 3,
         Change::CreateChannel(Default::default()),
     );
-    assert!(!e.give_way(vec![past]));
+    assert!(!e.go_on_with(vec![past], Chosen::default()));
     assert!(!e.take().1.iter().any(|ev| matches!(ev, Event::Superseded)));
     assert_eq!((e.server_name(), e.space()), ("chat.example", 3));
     assert_eq!(e.log(), vec![found, accepted]);
-    assert!(e.lost_branch().is_empty());
 }
 
 fn head_requests(engine: &mut Engine, n: usize) {
@@ -1930,21 +1927,6 @@ fn an_edit_with_the_server_as_its_message_goes_says_nothing_should_it_go_again()
         Request::GetHead(pb::GetHead::default()),
     );
     e.pump();
-    // One the server has, to go again should a split drop it.
-    let Outgoing::Text(text) = edit(4, "had") else {
-        panic!("an edit is a text");
-    };
-    e.sent_mut().push_back(SentText {
-        hub: "chat.example".into(),
-        space: 0,
-        since: 0,
-        id: 9,
-        channel: 1,
-        text,
-        taken_at: 0,
-        earlier: Vec::new(),
-        unread: false,
-    });
     // Another device's deletion; the server may keep the first edit.
     assert!(e.forget_sent(1, &[4; 16]));
     let left = |e: &Engine| -> Vec<String> {
@@ -1957,7 +1939,6 @@ fn an_edit_with_the_server_as_its_message_goes_says_nothing_should_it_go_again()
             .collect()
     };
     assert_eq!(left(&e), ["", "of another"]);
-    assert!(e.sent().is_empty());
     let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
     assert_eq!(left(&restored), ["", "of another"]);
     // Nor does the same request go again, words and all, as the server

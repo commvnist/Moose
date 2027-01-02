@@ -59,7 +59,7 @@ fn everybody_is_called_the_same_wherever_they_are_and_with_what_is_uncertain() {
     enum Is {
         Here,
         Left,
-        /// Only a log that lost to this one knew them.
+        /// Only entries that the log lost knew them.
         Lost,
     }
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,22 +133,10 @@ fn everybody_is_called_the_same_wherever_they_are_and_with_what_is_uncertain() {
     }
 }
 
-#[test]
-fn whoever_was_let_in_again_by_a_log_that_lost_is_named_as_they_are_to_be_invited() {
-    let (mut r, [key]) = (Read::owned(), people());
-    comes(&mut r, &key, document(&key, "Alice", "al@a.example", 1));
-    r.write(&key, Change::Leave(pb::Leave {}), None);
-    let c = r.log().clone();
-    let said =
-        r.e.stays_out(&c, &joining(&[1; 32], Signed::default()), &key.public());
-    let said = said.unwrap();
-    assert!(said.starts_with("Alice had been let in again"), "{said}");
-}
-
-/// Entries that lost are checked by nobody else: whoever carries them over could
+/// Entries that the log lost are checked by nobody else: whoever gives them could
 /// else name anybody by a bot's card.
 #[test]
-fn only_a_card_that_a_bot_signed_names_it_where_a_log_lost() {
+fn only_a_card_that_a_bot_signed_names_it_in_what_the_log_lost() {
     let (r, [bot, other]) = (Read::owned(), people());
     let own = document(&bot, "News", "news@bot.invalid", 1);
     for (signs, name) in [(&other, "nobody"), (&bot, "Weather")] {

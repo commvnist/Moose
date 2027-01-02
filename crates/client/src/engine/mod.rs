@@ -7,6 +7,7 @@ mod calls;
 mod changes;
 mod clock;
 mod commits;
+mod deletions;
 mod frames;
 mod groups;
 #[cfg(test)]
@@ -46,8 +47,8 @@ pub struct Engine {
     calls: call::Calls,
     /// Sign-in, and the server and space followed.
     session: crate::session::Session,
-    /// What to do when two records of the log disagree.
-    pub(crate) divergence: restoring::Divergence,
+    /// What to do where the server went back to an older state.
+    pub(crate) restoring: restoring::Restoring,
     /// Names keys and what members are called.
     names: crate::names::Names,
     /// Who is online, and their statuses.
@@ -84,7 +85,7 @@ impl Engine {
             device,
             calls: call::Calls::default(),
             session: crate::session::Session::new(server_name, intent),
-            divergence: Default::default(),
+            restoring: Default::default(),
             names: Default::default(),
             presence: Default::default(),
             outbox: Default::default(),

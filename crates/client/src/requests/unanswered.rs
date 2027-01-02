@@ -77,18 +77,11 @@ pub(crate) struct Asked {
     /// None for what this device does by itself: it does that again where
     /// the log lacks it.
     pub(crate) made: Option<Made>,
-    /// The ref of the message a moderator's deletion is of, where the app or
-    /// this device knows it: after a failover its number may be another's.
-    pub(crate) of: Option<[u8; 16]>,
 }
 
 impl From<Change> for Asked {
     fn from(change: Change) -> Self {
-        Self {
-            change,
-            made: None,
-            of: None,
-        }
+        Self { change, made: None }
     }
 }
 
@@ -432,8 +425,7 @@ impl Asked {
                 | Change::Leave(_)
                 | Change::RotateIdentity(_)
                 | Change::UpdateIdentity(_)
-                | Change::BindIdentity(_)
-                | Change::LostBranch(_) => true,
+                | Change::BindIdentity(_) => true,
                 Change::CreateInvite(_) => c.is_conversation(),
                 // A community's first names key.
                 Change::SetCommunity(s) => s.names_key_id.is_some(),
@@ -446,11 +438,7 @@ impl Asked {
             dropped: !signed_in,
             refused: None,
         });
-        Self {
-            change,
-            made,
-            of: None,
-        }
+        Self { change, made }
     }
 }
 
@@ -496,49 +484,6 @@ impl Requests {
             asked: asked.clone(),
             refused: false,
         })
-    }
-
-    /// Takes the person's deletions as a moderator that wait, made before
-    /// entry `before` or all: they name messages by numbers of the hub then.
-    pub(crate) fn take_waiting_deletions(
-        &mut self,
-        log: &[Signed],
-        before: Option<u64>,
-    ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
-        let of = |asked: &Asked| {
-            let old = |made: &Made| before.is_none_or(|before| made.on < before);
-            let deletion = crate::messages::deletions::deleted_by(&asked.change);
-            let deletion = deletion.filter(|_| asked.made.as_ref().is_none_or(old));
-            deletion.map(|(channel, id)| (channel, id, asked.of))
-        };
-        let mut taken = Vec::new();
-        let mut deletion = None;
-        if let Some(sent) = &self.unanswered
-            && !self.is_in_the_log(log, &sent.entry)
-        {
-            deletion = of(&sent.asked);
-        }
-        if let Some(deletion) = deletion {
-            taken.push(deletion);
-            self.unanswered = None;
-        }
-        // One on its way was signed before the log named this hub, which so
-        // refuses it.
-        if let Some(deletion) = self.submitted.as_ref().and_then(of) {
-            taken.push(deletion);
-            self.submitted = None;
-            (self.submitting, self.retried, self.races) = (false, false, 0);
-            self.requests
-                .retain(|_, (p, _)| !matches!(p, Pending::Submit(_)));
-            self.queue
-                .retain(|(_, p, _)| !matches!(p, Pending::Submit(_)));
-        }
-        self.changes.retain(|asked| {
-            let deletion = of(asked);
-            taken.extend(deletion);
-            deletion.is_none()
-        });
-        taken
     }
 
     /// The connection dropped: what waits goes on only for so long.
@@ -739,8 +684,6 @@ impl Requests {
                 let by = { entry.as_ref() }.and_then(|e| {
                     let by = PublicKey::from_bytes(&e.author).ok()?;
                     match e.change {
-                        // It holds what others decided.
-                        Some(Change::LostBranch(_)) => return None,
                         Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
                         _ => {}
                     }
@@ -842,7 +785,7 @@ impl Requests {
         let sent = sent.map(|u| (Some(u.entry), u.asked, u.refused));
         let queued = self.changes.iter().map(|a| (None, a.clone(), false));
         let all = sent.into_iter().chain(queued);
-        all.filter_map(|(entry, Asked { change, made, of }, refused)| {
+        all.filter_map(|(entry, Asked { change, made }, refused)| {
             let made = made?;
             Some(pb::UnansweredChange {
                 entry,
@@ -854,7 +797,6 @@ impl Requests {
                 made_at: made.at,
                 made_on: made.on,
                 made_on_hash: made.hash.to_vec(),
-                message_ref: of.map_or_else(Vec::new, |of| of.to_vec()),
             })
         })
         .collect()
@@ -878,7 +820,6 @@ impl Requests {
             let asked = Asked {
                 change,
                 made: Some(made),
-                of: saved.message_ref.as_slice().try_into().ok(),
             };
             match saved.entry {
                 Some(entry) if open_change(&entry).is_some() => {
