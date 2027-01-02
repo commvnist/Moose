@@ -8,7 +8,6 @@
 import type { MooseFinger } from "../finger";
 import type { PhoneCall } from "../phoneCall";
 import type { MooseMove } from "../phoneMove";
-import type { MoosePasskey } from "../phonePasskey";
 import type { MoosePush } from "../phonePush";
 
 /// The Android app's bridge for saving files into Downloads, whose WebView
@@ -32,5 +31,4 @@ export const filesBridge = (): SaveBridge | undefined => (globalThis as { mooseF
 export const callBridge = (): PhoneCall | undefined => (globalThis as { mooseCall?: PhoneCall }).mooseCall;
 export const moveBridge = (): MooseMove | undefined => (globalThis as { mooseMove?: MooseMove }).mooseMove;
 export const movingBridge = (): MooseMoving | undefined => (globalThis as { mooseMoving?: MooseMoving }).mooseMoving;
-export const passkeyBridge = (): MoosePasskey | undefined => (globalThis as { moosePasskey?: MoosePasskey }).moosePasskey;
 export const pushBridge = (): MoosePush | undefined => (globalThis as { moosePush?: MoosePush }).moosePush;

@@ -30,8 +30,6 @@ export const FORUM_SORT = "moose.forumSort";
 export const FORGETS_TOLD = "moose.forgetsTold";
 /// That the offer to turn notifications on was answered, or isn't needed.
 export const NOTIFY_OFFER = "moose-notify-offer";
-/// When the question for a password was put off.
-export const PASSWORD_LATER = "moose.passwordLater";
 /// What was read of the state of the server's machine.
 export const MACHINE = "moose.machine";
 /// The steps the card for a new community has shown, and until when it is put off.

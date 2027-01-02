@@ -53,7 +53,7 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
     route.fulfill({
       contentType: "text/javascript",
       body: `self.asked = [];
-        const values = { init: { account: ${account} }, lockState: { pin: null, passkey: null, idle: 0, remote: false },
+        const values = { init: { account: ${account} }, lockState: { pin: null, idle: 0, remote: false },
           preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" }, linkTo: { link: "https://here.example/", needsDoor: false },
           userName: "ada", passwordRegister: "ada", ...${JSON.stringify(more)} };
         onmessage = ({ data }) => {
@@ -99,14 +99,13 @@ test("every page of the app before sign-in leads back to the choice of a server,
   await expect(another(website)).toHaveCount(0);
 });
 
-test("the app says how a passkey still leads in, and the website offers an invite to those signed in only in the app", async ({ page, context }) => {
+test("the website, and not the app, offers an invite to those signed in only in the app", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await open(page, "/join?server=b.example#abc", false);
-  await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in to join" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
   const website = await context.newPage();
   await open(website, "/join?server=b.example#abc", false, false, { linkTo: { link: "x", needsDoor: false } });
-  await expect(website.getByRole("button", { name: "Use your passkey in the browser" })).toHaveCount(0);
   await website.getByRole("button", { name: "Copy the invite" }).click();
   await expect.poll(() => website.evaluate(() => navigator.clipboard.readText())).toBe("http://b.example/invite#abc");
   // A private server's, whose door this page doesn't have, would open nothing.
@@ -162,40 +161,6 @@ test("an invite that doesn't work still lets someone with an account sign in", a
   await expect.poll(() => told(page)).toEqual(["signed in"]);
   expect(await asked(page, "signInPassword")).toEqual([{ op: "signInPassword", name: "ada", password: "a long secret of hers", code: "0000-0000-0000-0000" }]);
   expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe("/");
-});
-
-test("someone with only a passkey is told in the app to set a password, once a month at most", async ({ page, context }) => {
-  const needs = { keyChangeNeeds: { password: false, names: ["ada"], keyHere: true }, passkeys: { passkeys: [], password: false } };
-  await open(page, "/", true, true, needs, { noPassword: true });
-  const banner = page.getByRole("region", { name: "You have no password" });
-  await expect(banner).toContainText("You sign in with a passkey, which this app can't use.");
-  await page.setViewportSize({ width: 390, height: 800 });
-  await page.screenshot({ path: "test-results/phone-no-password.png" });
-  await banner.getByRole("button", { name: "Set a password…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Set a password" });
-  await expect(dialog.getByLabel("Current password")).toHaveCount(0);
-  await expect(dialog.getByText("This device still has it")).toBeVisible();
-  await dialog.getByLabel("Recovery key").fill("the key");
-  await dialog.getByLabel("New password").fill("lantern harbour quiet 9");
-  await page.screenshot({ path: "test-results/phone-set-password.png" });
-  await dialog.getByRole("button", { name: "Set password" }).click();
-  await expect(dialog).toHaveCount(0);
-  expect(await asked(page, "changePassword")).toEqual([{ op: "changePassword", current: "", next: "lantern harbour quiet 9", recovery: "the key", compared: false }]);
-  await banner.getByRole("button", { name: "Not now" }).click();
-  await expect(banner).toHaveCount(0);
-  await page.reload();
-  await expect.poll(() => told(page)).toEqual(["signed in"]);
-  await expect(banner).toHaveCount(0);
-  const later = await context.newPage();
-  await later.clock.install({ time: Date.now() + 31 * 24 * 60 * 60 * 1000 });
-  await open(later, "/", true, true, needs, { noPassword: true });
-  await expect(later.getByRole("region", { name: "You have no password" })).toBeVisible();
-  // On the website the passkey works.
-  await page.evaluate(() => localStorage.clear());
-  const website = await context.newPage();
-  await open(website, "/", true, false, needs, { noPassword: true });
-  await expect(website.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
-  await expect(website.getByRole("region", { name: "You have no password" })).toHaveCount(0);
 });
 
 test("after a move the app leads to its first page with the new server filled in, and to paste a private one's link", async ({ page, context }) => {

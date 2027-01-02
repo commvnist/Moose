@@ -72,8 +72,6 @@ async function found(page: Page) {
   await page.goto(claim());
   await page.getByLabel("Community name").fill("Garden club");
   await page.getByLabel("What should people call you?").fill("Ada");
-  const password = page.getByRole("button", { name: "Use a password instead" });
-  if (await password.count()) await password.click();
   await page.getByLabel("Choose a password").fill("correct horse battery");
   await page.getByRole("button", { name: "Create community" }).click();
 }
@@ -150,8 +148,6 @@ test("a password is suggested and checked once what that needs loads, however of
   await page.goto(claim());
   await page.getByLabel("Community name").fill("Garden club");
   await page.getByLabel("What should people call you?").fill("Ada");
-  const instead = page.getByRole("button", { name: "Use a password instead" });
-  if (await instead.count()) await instead.click();
   const said = page.getByRole("alert").filter({ hasText: "Part of the app didn't load. Check your connection, then try again." });
   const suggest = page.getByRole("button", { name: "Suggest a password" });
   const create = page.getByRole("button", { name: "Create community" });

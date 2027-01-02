@@ -45,7 +45,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
     ready: [1, 2],
     ...more,
   };
-  const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
+  const lock = { pin: null, idle: 0, remote: false } as unknown as LockState;
   await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({

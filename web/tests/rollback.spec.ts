@@ -13,7 +13,7 @@ import type { Duplex } from "node:stream";
 import { expect as expects, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import config, { PORT, PREFERENCES } from "../playwright.config";
 import { watchConsole } from "./console";
-import { CHROMIUM, FIREFOX, passkeys, WEBKIT } from "./engine";
+import { CHROMIUM, FIREFOX, WEBKIT } from "./engine";
 
 watchConsole();
 
@@ -197,7 +197,6 @@ async function person(browser: Browser, who: string, contexts: BrowserContext[])
   contexts.push(context);
   context.setDefaultTimeout(60_000);
   const page = await context.newPage();
-  await passkeys(page);
   page.on("pageerror", (e) => troubles.push(`${who} uncaught ${e.message}`));
   page.on("console", (m) => {
     if (m.type() !== "error" && m.type() !== "warning") return;
@@ -258,11 +257,10 @@ async function founds(page: Page, link: string, community: string, name: string)
   await expect(box(page)).toBeVisible();
 }
 
-async function joins(page: Page, invite: string, name: string, passkey = false) {
+async function joins(page: Page, invite: string, name: string) {
   await page.goto(invite);
   await page.getByLabel("What should people call you?").fill(name);
-  if (passkey) await page.getByRole("button", { name: "Use a passkey instead" }).click();
-  else await page.getByLabel("Choose a password").fill(PASSWORD);
+  await page.getByLabel("Choose a password").fill(PASSWORD);
   await page.getByRole("button", { name: "Join Quilting" }).click();
   await expect(box(page)).toBeVisible();
 }
@@ -344,18 +342,13 @@ async function signsIn(page: Page, origin: string, name: string, password = PASS
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
-/// Forgets on `page` whatever the app kept, and signs in with the passkey.
-async function comesBack(page: Page, origin: string) {
+/// Forgets on `page` whatever the app kept, and signs in as `name`.
+async function comesBack(page: Page, origin: string, name: string) {
   await page.goto(`${origin}/healthz`);
   await page.evaluate(async () => {
     for (const { name } of await indexedDB.databases()) await new Promise((done) => (indexedDB.deleteDatabase(name!).onsuccess = done));
   });
-  await page.goto(origin);
-  const instead = page.getByRole("button", { name: "Sign in with a passkey instead" });
-  const use = page.getByRole("button", { name: "Sign in with your passkey" });
-  await expect(instead.or(use)).toBeVisible();
-  if (await instead.isVisible()) await instead.click();
-  await use.click();
+  await signsIn(page, origin, name);
   await expect(box(page)).toBeVisible();
 }
 
@@ -384,12 +377,12 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       await person(browser, "Pam", contexts),
       await person(browser, "Dot", contexts),
     ];
-    // -- With 0.17.2: a password, a passkey, and a friend on another server.
+    // -- With 0.17.2: a password, and a friend on another server.
     await founds(ada, a.setupLink("old"), "Quilting", "Ada");
     await founds(cleo, b.setupLink("old"), "Rook club", "Cleo");
     const invite = await inviteOf(ada);
     await joins(ben, invite, "Ben");
-    await joins(pam, invite, "Pam", true);
+    await joins(pam, invite, "Pam");
     await joins(dot, invite, "Dot");
     await says(ada, "the very first");
     const pin = "482913";
@@ -581,7 +574,7 @@ test("a server goes from 0.17.2 to this version, and nobody on it loses anything
       const laptop = (everyone["Ben's laptop"] = await person(browser, "Ben's laptop", contexts));
       await signsIn(laptop, a.origin, "ben");
       await expect(box(laptop)).toBeVisible();
-      await comesBack(pam, a.origin);
+      await comesBack(pam, a.origin, "pam");
       // Dot's new password counts once its days are over.
       a.sql("UPDATE password_requests SET due_at = now() - interval '1 second'");
       const dots = await person(browser, "Dot's phone", contexts);

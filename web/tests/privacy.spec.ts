@@ -34,7 +34,7 @@ const server = (connection: string) =>
   ({ host: "here.example", name: "Book club", connection, unread: false, mentions: 0, home: true, member: false, out: "never", confirmed: true, heard: true }) as unknown as Screen["servers"][number];
 
 const STORES: (KeyStoreState | "unknown" | null)[] = [
-  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "own", "noPassword", "moved", "passkey", "room",
+  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "moved", "room",
 ];
 const notice = (level: NoticeItem["level"]): NoticeItem => ({ id: level, level, name: level, text: level, actions: [] });
 
@@ -71,7 +71,7 @@ test("every combination of states gives the right line, unknowns included", () =
                         (recoveryState === "held" && vaultLocked === "signedOut") ||
                         (["shut", "gone"].includes(recoveryState) && devices.length < 2) ||
                         (connection === "online" && !!signIns && signIns.length > 1) ||
-                        ["waits", "signedOut", "password", "own", "noPassword", "room"].includes(store ?? "") ||
+                        ["waits", "signedOut", "password", "room"].includes(store ?? "") ||
                         (store === "none" && asks === false) ||
                         forgets ||
                         lacking !== null);
@@ -83,7 +83,7 @@ test("every combination of states gives the right line, unknowns included", () =
                     if (line.is === "protected") well++;
                   }
   expect(wrong.slice(0, 3)).toEqual([]);
-  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 13 * 2 * 3 * 2 * 2 * 4);
+  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 10 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
 });
@@ -99,7 +99,7 @@ test("the recovery key is asked about 30 days after it was saved, then after 90,
 
 // -- The page ------------------------------------------------------------------
 
-const lock = { pin: false, digits: false, passkey: null, asks: false, account: false, idle: null, remote: false, remoteOffered: true };
+const lock = { pin: false, digits: false, asks: false, account: false, idle: null, remote: false, remoteOffered: true };
 
 async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
   const screen = {
@@ -266,16 +266,13 @@ test("the most serious notice shows alone over the app, and all of them on the p
   await look(page, "161-notices");
 });
 
-test("a question about the account doesn't wait behind the disk, the server or a missing password", async ({ page }) => {
+test("a question about the account doesn't wait behind the disk or the server", async ({ page }) => {
   await inDesktopApp(page, () => ({ freeSpace: async () => ({ bytes: 1e8 }) }));
-  const at = { ...home([me], null), noPassword: true } as unknown as NonNullable<Screen["home"]>;
+  const at = home([me], null);
   await open(page, { home: at });
-  // Both stand: the more urgent one over the app, the other on the page.
   await expect(page.getByRole("region", { name: "This computer's disk" })).toBeVisible();
   await expect(page.locator(".shell > .banner")).toHaveCount(1);
-  const its = await privacy(page);
-  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("disk is almost full");
-  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("password");
+  await expect((await privacy(page)).getByRole("region", { name: "How you're protected" })).toContainText("disk is almost full");
   for (const change of ["newSignIns", "passwordChanged"]) {
     await page.unrouteAll();
     await open(page, { home: { ...at, [change]: { ids: [1], at: 1_700_000_000, device: "Phone" } } as unknown as Screen["home"] });

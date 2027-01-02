@@ -42,7 +42,7 @@ test("one notice shows, the most serious first, whatever order they came in", ()
 });
 
 test("only what loses nothing by it waits for something else", () => {
-  expect(ORDER.filter((id) => canWait(item(id, "ask")))).toEqual(["battery", "recovery-key-ask", "low-room", "server-trouble", "server-needs-owner", "no-password", "forgets-unvisited", "notifications"]);
+  expect(ORDER.filter((id) => canWait(item(id, "ask")))).toEqual(["battery", "recovery-key-ask", "low-room", "server-trouble", "server-needs-owner", "forgets-unvisited", "notifications"]);
   expect(canWait(item("new-sign-in:7", "ask"))).toBe(false);
   expect(canWait(item("not-named", "tip"))).toBe(false);
 });

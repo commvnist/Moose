@@ -1,7 +1,7 @@
 // Messages between the page and the worker that holds the keys. The page
-// never sees a secret other than a passkey's PRF output and what the
-// system's key store keeps for this device, which only the page can obtain
-// and which it hands straight to the worker.
+// never sees a secret other than what the system's key store keeps for this
+// device, which only the page can obtain and which it hands straight to the
+// worker.
 
 import type { Unopened } from "./unopened";
 import type { Range } from "./ranges";
@@ -82,7 +82,7 @@ export interface Handover {
   recoverySays?: string;
   /// `Saved.accountUnsure`, for the new home's device.
   accountUnsure?: true;
-  /// Its device asks for a PIN or a passkey, which stays with that page.
+  /// Its device asks for a PIN or a password, which stays with that page.
   locked?: true;
   /// Notifications are on in the Android app, which shows them for the new
   /// home as well. In a browser each site is allowed them by itself.
@@ -100,10 +100,8 @@ export type Request =
   | { op: "init"; step?: string; stays?: boolean }
   /// Keeps where the person is, by that step.
   | { op: "remember"; step: string; place: Spot }
-  /// Opens a locked device with its PIN or password, or its passkey's
-  /// PRF output (base64url) for the lock's salt.
+  /// Opens a locked device with its PIN or password.
   | { op: "unlock"; pin: string }
-  | { op: "unlock"; prf: string }
   /// By a finger or face: the bytes the phone opened for it (base64).
   | { op: "unlock"; finger: string }
   /// Asks the system's key store again; answers as `init` does.
@@ -122,15 +120,13 @@ export type Request =
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
   | { op: "lockIdle"; idle: number | null }
-  /// Sets how this device unlocks: each of the PIN or password and the
-  /// passkey (its credential, the lock's salt and the PRF output for it,
-  /// base64url) set anew, kept, or dropped (null); neither turns the lock
-  /// off. `current` proves a way set now, when one is.
+  /// Sets how this device unlocks: its PIN or password set anew, kept, or
+  /// dropped (null), which turns the lock off. `current` proves a way set
+  /// now, when one is.
   | {
       op: "lockSet";
-      current?: { pin: string } | { prf: string } | { finger: string };
+      current?: { pin: string } | { finger: string };
       pin: { pin: string } | "keep" | null;
-      passkey: LockPasskey | "keep" | null;
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
@@ -142,10 +138,8 @@ export type Request =
   /// person for a password first.
   | { op: "systemState" }
   /// Has the system's key store keep this device's key from its next start
-  /// on: `password` is the account's, or `current` proves the device's own
-  /// where the account has none.
+  /// on: `password` is the account's.
   | { op: "systemUse"; password: string }
-  | { op: "systemUse"; current: { pin: string } }
   /// Changes how a device whose key the system's key store keeps opens: its
   /// own PIN or password set anew, kept, or dropped (null), and whether it
   /// is asked for each time the app opens. `current` proves it where it is
@@ -162,9 +156,9 @@ export type Request =
   /// Puts the device's key back beside its data, or under its PIN or
   /// password alone where that is asked for each time.
   | { op: "systemStop"; current?: { pin: string } }
-  /// Checks the proof a lock change will carry, before a passkey is made
-  /// for it, so a wrong one leaves no passkey behind.
-  | { op: "lockCheck"; current: { pin: string } | { prf: string } }
+  /// Checks the proof a lock change will carry, before the phone is asked for
+  /// a finger or face.
+  | { op: "lockCheck"; current: { pin: string } }
   /// Deletes everything this device keeps: its unlock was lost.
   | { op: "eraseDevice" }
   /// The same where the account here can't be read, at the person's word, and
@@ -198,8 +192,6 @@ export type Request =
   | { op: "userName"; typed: string }
   /// `name`, here and below: the user name the person chose; without it, the
   /// one their display name gives. Both ways answer the one they got.
-  | { op: "passkeyStart"; displayName: string; name?: string; admission: Admission; communityName?: string }
-  | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; name?: string; admission: Admission; communityName?: string; password: string }
   /// Sends in a community's channel, or in a conversation's. `community`,
   /// here and below: the host of the one the page showed, where another may
@@ -381,10 +373,9 @@ export type Request =
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   /// The person has saved `key`, the recovery key they were shown.
   | { op: "recoverySaved"; key: string }
-  /// Answers the recovery key this device keeps, by the account's password or
-  /// its passkey's output. Where it is here plain, this makes the copy that
-  /// stays after it.
-  | { op: "recoveryOpen"; by: { password: string } | { prfOutput: string; credentialId: string } }
+  /// Answers the recovery key this device keeps, by the account's password.
+  /// Where it is here plain, this makes the copy that stays after it.
+  | { op: "recoveryOpen"; password: string }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
@@ -446,16 +437,7 @@ export type Request =
   | { op: "callChecked" }
   /// What someone with `role` and no other may do in each channel: `RoleSees`.
   | { op: "viewAs"; role: number }
-  /** Signs this browser in to an existing account by passkey (the page
-   * runs the passkey prompt between start and finish) or by password. */
-  | { op: "signInPasskeyStart" }
-  | {
-      op: "signInPasskeyFinish";
-      credential: unknown;
-      prfOutput: string | null;
-      credentialId: string;
-      inviteCode?: string;
-    }
+  /// Signs this browser in to an existing account by password.
   | { op: "signInPassword"; name: string; password: string; code: string; inviteCode?: string }
   /// Answers the account code, for a sign-in elsewhere.
   | { op: "accountCode" }
@@ -677,14 +659,12 @@ export type Request =
   /// `recovery`: the recovery key as typed, in place of `current`. Answers
   /// the recovery key where nobody saved it and this device couldn't keep a
   /// copy for `next`: string | null.
-  /// `passkey`: one just used, as `passkeyAsk` asked, in place of either.
   | {
       op: "changePassword";
       current: string;
       next: string;
       recovery?: string;
       compared?: boolean;
-      passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
     }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
@@ -698,24 +678,12 @@ export type Request =
   /// Asks for the password `next` without the old one, which counts three
   /// days later unless somebody objects; answers when. `current` proves this
   /// device's lock, where it has one.
-  | { op: "askPassword"; next: string; current?: { pin: string } | { prf: string } }
+  | { op: "askPassword"; next: string; current?: { pin: string } }
   /// Drops the password that waits.
   | { op: "cancelPassword" }
-  /// The options for a passkey of the account, and their ceremony, for a
-  /// `WayIn`.
-  | { op: "passkeyAsk" }
   /// Has this home let the account move to `host`; false where it can't be
   /// reached.
   | { op: "moveAllow"; host: string; way: WayIn }
-  /// The account's passkeys: OwnPasskeys.
-  | { op: "passkeys" }
-  | { op: "addPasskeyStart" }
-  | { op: "addPasskeyFinish"; adding: string; passkey: { credential: unknown; prfOutput: string; credentialId: string }; way: WayIn }
-  | { op: "removePasskey"; id: string; way: WayIn }
-  /// In a browser signed in to nothing: takes an app's link, then signs that
-  /// app in with a passkey used here, once the code typed matches.
-  | { op: "linkOpen"; link: string }
-  | { op: "linkByPasskey"; code: string; ceremony: string; passkey: { credential: unknown; prfOutput: string | null; credentialId: string } }
   /// The person read that the last copy of the recovery key ended.
   | { op: "copyEndSeen" }
   /// Leaves what it can reach, then deletes the account by the recovery key,
@@ -731,21 +699,15 @@ export type Request =
   /// The person changed the keys this device heard were changed: it deletes
   /// what it kept.
   | { op: "followKeys" }
-  /// What a key change must make: a new password when the account has one.
-  /// `keyHere`: this device can show the recovery key it takes.
+  /// Whether this device can show the recovery key a key change takes:
+  /// `{ keyHere: boolean }`.
   | { op: "keyChangeNeeds" }
   /// How many messages written on this device weren't sent, or not yet.
   | { op: "unsentCount" }
-  /// Starts a key change: checks the recovery key and asks the home for
-  /// the new credentials' ceremonies; answers the passkey's creation
-  /// options, or null when no passkey is made.
-  | { op: "changeKeysStart"; recovery: string; compared?: boolean; passkey: boolean; password: string | null; anyway?: boolean }
-  /// Answers the recovery key where nobody saved it and this device couldn't
-  /// keep a copy for the new sign-in: string | null.
-  | {
-      op: "changeKeysFinish";
-      passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;
-    };
+  /// Changes the account's keys by the recovery key, and its password to
+  /// `password`. Answers the recovery key where nobody saved it and this
+  /// device couldn't keep a copy for the new sign-in: string | null.
+  | { op: "changeKeys"; recovery: string; compared?: boolean; password: string; anyway?: boolean };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -1670,8 +1632,8 @@ export interface Screen {
   recovery: string | null;
   recoveryUntil: number;
   /// What this device has or knows of the recovery key: the key, not saved
-  /// yet; a copy that only the password or passkey opens; one that they
-  /// don't open any more; that it went unsaved; that the person has it; or
+  /// yet; a copy that only the password opens; one that it
+  /// doesn't open any more; that it went unsaved; that the person has it; or
   /// nothing ("unknown"), as after linking.
   recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
   /// The person typed it here while this device could show it, so it may come
@@ -1683,8 +1645,8 @@ export interface Screen {
   wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
   recoveryLost?: boolean;
-  /// What opens the copy that is left once the key goes, where there is one.
-  recoveryCopied: "password" | "passkey" | null;
+  /// A copy that the password opens is left once the key goes.
+  recoveryCopied: boolean;
   /// Whether the recovery key opens what the home keeps for the account:
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
@@ -2037,14 +1999,7 @@ export type Deleted = { deleted: true; listing: string[] } | { deleted: false; u
 /// What shows that the person has a way into their account.
 export type WayIn =
   | { password: string }
-  | { recovery: string }
-  | { passkey: { credential: unknown }; ceremony: string };
-
-/// The account's passkeys (Unix seconds), and whether it has a password too.
-export interface OwnPasskeys {
-  passkeys: { id: string; created: number }[];
-  password: boolean;
-}
+  | { recovery: string };
 
 /// Where the account is signed in, as its home says. `device`, where that
 /// sign-in showed that it is this one; else it only `claims` to be one of
@@ -2085,9 +2040,6 @@ export interface HomeScreen {
   passwordChanged: AccountChange | null;
   /// The sign-ins since this device's own that it hasn't answered.
   newSignIns: AccountChange | null;
-  /// The passkeys other devices added and removed since.
-  passkeyAdded?: AccountChange | null;
-  passkeyRemoved?: AccountChange | null;
   /// A new password asked for without the old one, from `at` on, which
   /// counts from `due` on (Unix seconds): by this device (`mine`), or by the
   /// one that calls itself `device`.
@@ -2117,9 +2069,6 @@ export interface HomeScreen {
   /// For another administrator there: something has been wrong with it for a
   /// week, and only its owner, called so, can mend it.
   needsOwner?: { owner: string };
-  /// The account has no password: only its passkeys sign in to it, which the
-  /// desktop app can't use, nor every Android phone.
-  noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
   /// When to ask whether the recovery key is still at hand (Unix ms); absent
@@ -2257,13 +2206,11 @@ export interface Remembered {
   steps: [string, Spot][];
 }
 
-/// The ways a locked device opens: its PIN's kind, and its passkey's
-/// credential and the lock's salt (base64url).
+/// The ways a locked device opens: its PIN's kind, and the others.
 export interface LockedWays {
   /// With remote wipe on: the home that must be reached to unlock.
   remote?: string;
   pin?: { digits: boolean };
-  passkey?: { credentialId: string; salt: string };
   /// A finger or face the phone knows, by what it sealed (base64url).
   finger?: { sealed: string };
   /// Signing in to the account does.
@@ -2280,19 +2227,11 @@ export interface LockedWays {
 /// password it asks for each time can be set anew now.
 export type OpenedByAccount = Opened & { ask: boolean; wrongTries: number; totalTries: number };
 
-/// A passkey made to lock this device, with its PRF output.
-export interface LockPasskey {
-  credentialId: string;
-  salt: string;
-  prf: string;
-}
-
 /// What `lockState` answers.
 export interface LockState {
   pin: boolean;
   /// That is a PIN, of digits only.
   digits: boolean;
-  passkey: { credentialId: string; salt: string } | null;
   /// A finger or face opens it too.
   finger?: true;
   /// Something is asked for each time the app opens.
@@ -2324,12 +2263,9 @@ export interface SystemState {
 ///   failed      it, or the account's server, didn't do its part this time
 ///   signedOut   not before the person signed in again
 ///   password    not before they entered their account's password here
-///   own         not before they entered the device's own, as the account has none
-///   noPassword  not before they set one, as neither has any
 ///   moved       not here: the account is another server's now
-///   passkey     not while a passkey locks this device
 ///   room        not before the disk has more room
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "moved" | "room";
 
 export interface Envelope {
   id: number;

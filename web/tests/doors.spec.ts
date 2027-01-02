@@ -487,8 +487,6 @@ test("a friend whose checked keys changed hears the link again only once that is
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
   open = new Site("open.localhost", "127.0.0.2", PORT + 21);
   const [adas, eves] = [await browserOf(browser), await browserOf(browser)];
-  // Keys are changed with a password alone, as where there are no passkeys.
-  for (const each of [adas, eves]) await each.addInitScript(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
   const [ada, eve] = [await adas.newPage(), await eves.newPage()];
   // What Ada's app sent to Eve's inbox, and what came of it. She writes
   // nothing meanwhile, so it is the link alone.

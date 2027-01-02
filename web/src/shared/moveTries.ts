@@ -25,7 +25,7 @@ export interface MoveTry {
   name: string;
   /// What signs in. "unknown": the server said that the account is here, and
   /// nothing on this device says how that came; `name` is the one wanted now.
-  by: "password" | "passkey" | "unknown";
+  by: "password" | "unknown";
   /// The account code that goes with that password.
   code?: string;
   at: number;

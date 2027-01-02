@@ -16,7 +16,6 @@ import { client } from "../session";
 import { Centered, Logo } from "../ui/Card";
 import { FormEnd } from "../ui/FormEnd";
 import { Notice, orSay, wordsOf } from "../ui/Notice";
-import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "../passkey";
 import { AddFirst } from "../HomeScreen";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
 import { domainOf, isServer, joinLink, serverName } from "../shared/links";
@@ -33,12 +32,6 @@ import { INPUTS } from "../inputs";
 const { inApp } = platform;
 
 const wasReloaded = () => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "reload";
-
-type Stage =
-  | { step: "form" }
-  | { step: "passkey" }
-  | { step: "working" }
-  | { step: "password"; reason: string };
 
 /// The name a new account signs in with, which fills itself in: `wanted`, the
 /// one the person chose, or else `shown`, the one they'd get. A field, so that
@@ -135,14 +128,9 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   const [tries, lookAtTries] = useMoveTries(moving !== null);
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
-  const [stage, setStage] = useState<Stage>({ step: "form" });
+  const [busy, setBusy] = useState(false);
   const checking = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  // A password first, which works in every browser and app; a passkey
-  // where this browser likely makes one, if the person picks it.
-  const [usePassword, setUsePassword] = useState(true);
-  const [passkeyOffered, setPasskeyOffered] = useState(false);
-
   function lookUp(inviteCode: string) {
     setLooking(true);
     client
@@ -167,7 +155,6 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
         .request<boolean>({ op: "setupLinkWorks", token: route.token })
         .then(setLinkWorks, () => setLinkWorks(true));
     }
-    void passkeysLikely().then(setPasskeyOffered);
   }, [route]);
   useEffect(() => {
     if (!previewError?.waits || route.page !== "invite") return;
@@ -198,8 +185,8 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   }, [name, moving !== null]);
 
   /// The account is made, under the name `got`.
-  function made(got: string, password?: string) {
-    if (password !== undefined && got !== (chosen ?? given)) offerToKeep(got, password);
+  function made(got: string) {
+    if (got !== (chosen ?? given)) offerToKeep(got, password);
     // In the field before it goes: some password managers read it then.
     flushSync(() => {
       setGiven(got);
@@ -237,56 +224,25 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     if (!ready || checking.current) return;
     setError(null);
     const extra = { ...(founding ? { communityName: community } : {}), ...(chosen?.trim() ? { name: chosen.trim() } : {}) };
-    if (usePassword || stage.step === "password") {
-      // At once, but for the list it is checked against, which may take a while.
-      checking.current = true;
-      const slow = setTimeout(() => setStage({ step: "working" }), 300);
-      const problem = await passwordProblem(password, [name, chosen ?? ""]).catch(wordsOf);
-      clearTimeout(slow);
-      checking.current = false;
-      if (problem) {
-        setStage(stage);
-        setError(problem);
-        return;
-      }
-      setStage({ step: "working" });
-      try {
-        made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
-      } catch (e) {
-        const said = await notMade(e);
-        if (linkSpent(e)) return;
-        setStage({ step: "password", reason: "" });
-        setError(said ?? (e as Error).message);
-      }
+    // At once, but for the list it is checked against, which may take a while.
+    checking.current = true;
+    const slow = setTimeout(() => setBusy(true), 300);
+    const problem = await passwordProblem(password, [name, chosen ?? ""]).catch(wordsOf);
+    clearTimeout(slow);
+    checking.current = false;
+    if (problem) {
+      setBusy(false);
+      setError(problem);
       return;
     }
+    setBusy(true);
     try {
-      setStage({ step: "working" });
-      const options = await client.request<Parameters<typeof makePasskey>[0]>({
-        op: "passkeyStart",
-        displayName: name,
-        admission,
-        ...extra,
-      });
-      setStage({ step: "passkey" });
-      const passkey = await makePasskey(options);
-      setStage({ step: "working" });
-      made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
+      made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }));
     } catch (e) {
       const said = await notMade(e);
       if (linkSpent(e)) return;
-      if (e instanceof NoPrf) {
-        setUsePassword(true);
-        setPasskeyOffered(false);
-        setStage({ step: "password", reason: "Your browser's passkeys can't protect an encrypted account here." });
-        if (said) setError(said);
-      } else if (e instanceof Cancelled) {
-        setStage({ step: "form" });
-        setError(said ?? "The passkey prompt was closed. Try again, or use a password instead.");
-      } else {
-        setStage({ step: "form" });
-        setError(said ?? (e instanceof WorkerError || e instanceof Error ? e.message : String(e)));
-      }
+      setBusy(false);
+      setError(said ?? (e as Error).message);
     }
   }
 
@@ -335,8 +291,6 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
     );
   }
 
-  const busy = stage.step === "working" || stage.step === "passkey";
-  const passwordMode = usePassword || stage.step === "password";
   // A move has a window of its own.
   const Page = moving ? Centered : SignedOut;
   return (
@@ -348,7 +302,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
           <h1>Make {location.hostname} your home</h1>
           <p className="muted">
             {moving.address} moves here from {new URL(moving.from).hostname}. Your friends, servers and conversations
-            come along. Choose how you'll sign in here.
+            come along. Choose the password you'll sign in with here.
           </p>
         </>
       ) : founding ? (
@@ -407,17 +361,9 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
         {(given || chosen !== null) && (
           <SignInName shown={tries?.find((t) => t.by !== "unknown")?.name ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
         )}
-        {passwordMode && (
-          <>
-            <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, chosen ?? ""]} disabled={busy}>
-              <small className="muted">
-                {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
-                It unlocks your account on other devices; nobody else can see it, not even the server.
-                {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
-              </small>
-            </NewPassword>
-          </>
-        )}
+        <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, chosen ?? ""]} disabled={busy}>
+          <small className="muted">It unlocks your account on other devices; nobody else can see it, not even the server.</small>
+        </NewPassword>
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
@@ -430,38 +376,17 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
           </Notice>
         )}
         <button className="primary" type="submit" disabled={!ready || busy}>
-          {stage.step === "passkey"
-            ? "Waiting for your passkey…"
-            : stage.step === "working"
-              ? "Setting things up…"
-              : moving
-                ? "Move here"
-                : founding
-                  ? "Create community"
-                  : signingUp
-                    ? "Create account"
-                    : `Join${preview ? ` ${preview.name}` : ""}`}
+          {busy
+            ? "Setting things up…"
+            : moving
+              ? "Move here"
+              : founding
+                ? "Create community"
+                : signingUp
+                  ? "Create account"
+                  : `Join${preview ? ` ${preview.name}` : ""}`}
         </button>
-        {!passwordMode && !busy && (
-          <button type="button" className="link" onClick={() => setUsePassword(true)}>
-            Use a password instead
-          </button>
-        )}
-        {passwordMode && passkeyOffered && !busy && (
-          <button
-            type="button"
-            className="link"
-            onClick={() => {
-              setUsePassword(false);
-              setStage({ step: "form" });
-              setError(null);
-            }}
-          >
-            Use a passkey instead
-          </button>
-        )}
       </form>
-      {!passwordMode && <p className="fine">In the desktop app, choose “Use your passkey in the browser” to sign in.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>

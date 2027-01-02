@@ -32,7 +32,7 @@ export function baseScreen(): Screen {
     recoveryUntil: 0,
     recoveryState: "held",
     wrote: true,
-    recoveryCopied: null,
+    recoveryCopied: false,
     vaultLocked: "unknown",
     renamed: null,
     stuckIn: [],

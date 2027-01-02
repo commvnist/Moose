@@ -11,7 +11,7 @@ import { holdsVersion, itemsOf, mayDeleteReported, type LibraryNote, type NotedF
 import type { ChatMessage } from "../src/shared/protocol";
 import { fold } from "../src/shared/rich";
 import { watchConsole } from "./console";
-import { CHROMIUM, passkeys } from "./engine";
+import { CHROMIUM } from "./engine";
 import { accountCode, signInCode } from "./settings";
 
 watchConsole();
@@ -226,7 +226,6 @@ async function person(browser: Browser): Promise<{ context: BrowserContext; page
     Object.assign(window, { Worker: tapped });
   });
   const page = await context.newPage();
-  await passkeys(page);
   return { context, page };
 }
 
@@ -246,13 +245,12 @@ const asks = (page: Page, name: string, request: object) =>
     [name, request] as const,
   );
 
-async function enters(page: Page, link: string, name: string, password?: string) {
+async function enters(page: Page, link: string, name: string, password = "correct horse battery") {
   await page.goto(link);
   const founds = link.includes("/claim#");
   if (founds) await page.getByLabel("Community name").fill("Book club");
   await page.getByLabel("What should people call you?").fill(name);
-  if (password) await page.getByLabel("Choose a password").fill(password);
-  else await page.getByRole("button", { name: "Use a passkey instead" }).click();
+  await page.getByLabel("Choose a password").fill(password);
   await page.getByRole("button", { name: founds ? "Create community" : "Join Book club" }).click();
   await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
 }
@@ -528,7 +526,6 @@ test.describe.serial("a library's pages", () => {
     };
     const again = async () => {
       const page = await erins.newPage();
-      await passkeys(page);
       await page.goto(ORIGIN);
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
       return page;
