@@ -537,5 +537,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 62, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 63, "a variant has no case: {seen:?}");
 }

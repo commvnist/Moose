@@ -45,7 +45,9 @@ pub async fn challenge(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Challenge>, Failure> {
-    limit(&app, peer, &headers)?;
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    let limits = &app.accounts.challenges;
+    limits.take(ip, Instant::now()).map_err(Failure::limited)?;
     let challenge: [u8; 32] = random_bytes();
     let ceremony = put_ceremony(&app.pool, "challenge", None, &challenge).await?;
     Ok(Json(Challenge {

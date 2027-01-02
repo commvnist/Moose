@@ -64,6 +64,8 @@ pub struct Accounts {
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_client: ClientLimiter,
+    /// Challenges per client network, as many again: each sign-in takes one.
+    challenges: ClientLimiter,
     wrong: ways::WrongPasswords,
     open: making::OpenSignUps,
     /// The link relay's limits and wake-ups.
@@ -91,6 +93,7 @@ impl Accounts {
         Ok(Self {
             opaque,
             by_client: ClientLimiter::new(10.0 / 60.0, 20.0),
+            challenges: ClientLimiter::new(10.0 / 60.0, 20.0),
             wrong: ways::WrongPasswords::new(),
             open: making::OpenSignUps::default(),
             link: link::Relay::default(),

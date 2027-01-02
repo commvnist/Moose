@@ -7,8 +7,8 @@ use moose_crypto::keys::PublicKey;
 use moose_proto::v1 as pb;
 
 use crate::{
-    account, account::renew, calls, device_lock, doors, gateway, identity, inbox, link, media,
-    push, sealed, status, vault,
+    account, calls, changes, device_lock, doors, gateway, inbox, link, making, media, notices,
+    push, renew, sealed, sessions, status, steps, vault, ways,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -51,7 +51,7 @@ pub fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
     gateway::sized(part, each)
 }
 
-/// The identity and the device `auth` signs in with.
+/// The account and the device `auth` signs in with.
 pub fn login(here: &str, nonce: &[u8], auth: &pb::Auth) -> Option<(PublicKey, PublicKey)> {
     steps::read_login(here, nonce, auth).ok()
 }
@@ -82,9 +82,7 @@ pub fn statuses(held: &[pb::StatusRow], have: &[Vec<u8>]) -> pb::Statuses {
 
 /// Until when a body quiets an account's pushes, as stored.
 pub fn quiet_ends(body: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<account::sessions::Quiet>(body)
-        .ok()?
-        .ends()
+    serde_json::from_slice::<sessions::Quiet>(body).ok()?.ends()
 }
 
 /// Who sent the item an inbox's post holds.
@@ -138,14 +136,13 @@ fn again<T: serde::Serialize + serde::de::DeserializeOwned>(body: &[u8]) -> Opti
 }
 
 bodies! {
-    account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish;
-    renew: RenewStart, Renewal;
-    account: RecoveryLoginStart, RecoveryLoginFinish, AccountDeletion, NoticesSeen, InviteCode,
-        SessionDevice, SessionProof;
+    making: PasswordRegisterStart, PasswordRegisterFinish, Again, InviteCode;
+    ways: PasswordLoginStart, PasswordLoginFinish, RecoveryLogin;
+    renew: RenewStart, Renewal, LastRenewal;
+    changes: StepPut, AccountDeletion;
+    notices: NoticesSeen;
+    sessions: DeviceSignIn, Quiet;
     vault: VaultChange;
-    account: SessionRequest, IdentityPut;
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
-    account: Quiet;
-    vault: WrapPut;
 }
