@@ -538,8 +538,7 @@ impl Engine {
     }
 
     pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
-        let (groups, around, _) = self.groups_parts();
-        groups.no_longer_there(&around, channel, ids, came);
+        self.groups.no_longer_there(channel, ids, came);
     }
 
     pub(crate) fn tell_lacking(&mut self) {
@@ -549,8 +548,7 @@ impl Engine {
 
     pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
         let ready = |channel| self.messages.ready(channel);
-        self.groups
-            .missing_keys_wakeup(&self.groups_around(), ready)
+        self.groups.missing_keys_wakeup(ready)
     }
 
     pub(crate) fn missing_keys_tick(&mut self) {
@@ -925,8 +923,6 @@ impl Engine {
                         self.groups.held_back(slot, at, until);
                         self.idle(slot);
                     }
-                    // Looked at again once the move is through.
-                    ErrorCode::SpaceMoving | ErrorCode::SpaceMoved => self.offer_later(slot),
                     _ => {
                         self.idle(slot);
                         self.fail(Some(self.lead(slot)), e.message);

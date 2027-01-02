@@ -612,34 +612,6 @@ async fn a_device_the_log_doesnt_list_gets_into_no_call() {
     assert_eq!(code(&refused), ErrorCode::NotPermitted);
 }
 
-/// A community that went on at another server takes no file here any more,
-/// whoever asks without a name too.
-#[tokio::test]
-async fn a_community_that_moved_takes_no_sealed_upload() {
-    let mut scene = scene(1).await;
-    let (_, theirs) = &mut scene.others[0];
-    let (answer, tokens) = fetch_tokens(theirs, &[(Class::Upload, 0, 2)]).await;
-    let upload = |token: &Token| {
-        Request::CreateUpload(pb::CreateUpload {
-            size: 100,
-            read_hash: vec![7; 32],
-            payment: Some(payment(&answer, std::slice::from_ref(token))),
-            ..Default::default()
-        })
-    };
-    sealed(&scene.server, upload(&tokens[0][0])).await.unwrap();
-    let side = pb::Superseded {
-        domain: "other.example".into(),
-        space: 5,
-        ..Default::default()
-    };
-    scene.server.app.community.supersede(side).await;
-    let refused = sealed(&scene.server, upload(&tokens[0][1]))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
-}
-
 // -- Slow mode --------------------------------------------------------------
 
 /// A channel with slow mode of `seconds`, its group's epoch, and somebody on

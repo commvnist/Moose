@@ -10,7 +10,6 @@ import { TimerDialog } from "../Disappearing";
 import { SearchDialog } from "../SearchDialog";
 import { conversationChannel } from "../shared/protocol";
 import type { Contacts, ConversationCall, HomeScreen } from "../shared/protocol";
-import { ConversationServer } from "./MoveConversation";
 import { Away, GroupDetails } from "../group/GroupDetails";
 import { former } from "../memberLabel";
 import { Conversation, type Focus } from "./Conversation";
@@ -30,12 +29,9 @@ export function ConversationPane({
   contacts,
   friends,
   banners,
-  moveWaits,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   banners: React.ReactNode;
-  /// Why moves under way wait, by the server each goes to.
-  moveWaits: Record<string, string>;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
@@ -95,8 +91,6 @@ export function ConversationPane({
               ? "gone"
               : conversation.blocked
                 ? "blocked"
-              : conversation.reading
-                ? "reading"
                 : null
       }
       screen={conversation}
@@ -141,7 +135,6 @@ export function ConversationPane({
       )}
       {details && conversation.kind === "direct" && (
         <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
-          <ConversationServer conversation={conversation} waits={moveWaits} />
           <Away community={community} />
         </TimerDialog>
       )}
@@ -151,7 +144,6 @@ export function ConversationPane({
           group={conversation}
           community={community}
           friends={friends}
-          waits={moveWaits}
           onClose={() => setDetails(false)}
         />
       )}

@@ -1,28 +1,20 @@
-//! Session: this engine's sign-in, the server and space it follows, and
-//! whether it reads a replica.
+//! Session: this engine's sign-in, and the server and space it follows.
 //!
-//! The connection's server name, space and replica, what signing in leads to
+//! The connection's server name and space, what signing in leads to
 //! and whether this device is signed in or a member, the server's ready state
 //! and key packages, and the documents offered to the app are private here.
-//! What the session logic decides by is lent to it ([`Around`]), and what it
-//! asks and tells goes to [`Out`]. Where the connection is dropped or what was
-//! asked is sent in the middle, a method stops there. The engine's part is in
+//! What the session asks and tells goes to [`Out`]. Where what was asked is
+//! sent in the middle, a method stops there. The engine's part is in
 //! `engine/session.rs`.
 
-use std::collections::BTreeMap;
-
-use moose_core::community::{Community, Hub, Id, sign_entry};
-use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_core::community::{Community, Id};
+use moose_core::keys::{PublicKey, SigningKey};
 use moose_e2ee::encryption::ReaderTracker;
-use moose_proto::Message as _;
-use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
+use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use crate::ServerClock;
 use crate::out::{Clock, Out};
-use crate::{
-    COPY_GRANT_SECONDS, ClientError, Event, FAILOVER_RETRY_MS, FAILOVER_SOON_SECONDS, Intent,
-    LATEST_SECONDS, Pending, change_refused,
-};
+use crate::{Event, Intent, LATEST_SECONDS, Pending};
 
 /// One engine's session: sign-in and the server and space it follows.
 pub(crate) struct Session {
@@ -31,15 +23,7 @@ pub(crate) struct Session {
     /// other a conversation hosted beside it. Only space 0's engine signs
     /// in; the others open their space on the signed-in connection.
     space: u64,
-    /// Reading a replica ([`Engine::read_at`]): the server and space this
-    /// conversation was followed at before, which `server_name` and
-    /// `space` return to. Nothing is written meanwhile.
-    reading: Option<(String, u64)>,
     intent: Intent,
-    /// Signs in for the other spaces on its connection, and follows no log
-    /// of its own: the server's community moved away, and its engine
-    /// follows it at its hub ([`Engine::sign_in_only`]).
-    only_signs_in: bool,
     signed_in: bool,
     member: bool,
     /// Was a member and no longer is: kicked, banned or left.
@@ -51,9 +35,6 @@ pub(crate) struct Session {
     /// The server forms its groups the other way since: signing in goes on
     /// once what the groups held still need is known.
     before_switch: Option<Box<BeforeSwitch>>,
-    /// How often in a row the server said that the conversation is still on
-    /// its way there.
-    moving_tries: u8,
     /// Whether this server deletes messages by their timer, as it said when
     /// this device signed in.
     hub_clears: bool,
@@ -106,15 +87,12 @@ impl Default for Session {
         Self {
             server_name: String::new(),
             space: 0,
-            reading: None,
             intent: Intent::SignIn,
-            only_signs_in: false,
             signed_in: false,
             member: false,
             removed: false,
             pinned_root: None,
             before_switch: None,
-            moving_tries: 0,
             hub_clears: false,
             max_file: 0,
             max_library_file: 0,
@@ -133,71 +111,9 @@ impl Default for Session {
     }
 }
 
-/// What the session goes by, and may not change.
-pub(crate) struct Around<'a> {
-    pub(crate) community: Option<&'a Community>,
-    /// This identity's key: a report and a grant are signed with it.
-    pub(crate) identity: &'a SigningKey,
-    /// Entries were asked for and haven't come: the log held may be short.
-    pub(crate) fetching: bool,
-    /// The time as last given.
-    pub(crate) clock: Clock,
-}
-
-impl Around<'_> {
-    /// The change that adds `add` to the servers keeping copies of this
-    /// conversation and removes `remove`, leaving the copies on homes as the
-    /// log has them.
-    pub(crate) fn replica_servers(&self, add: &[String], remove: &[String]) -> Change {
-        let homes = match self.community.map(|c| c.replicas_on_homes) {
-            Some(false) => pb::ReplicaHomes::Off,
-            _ => pb::ReplicaHomes::On,
-        };
-        Change::ReplicaSet(pb::ReplicaSet {
-            add: add.to_vec(),
-            remove: remove.to_vec(),
-            homes: homes.into(),
-        })
-    }
-
-    /// The change that moves this conversation to `domain`, as `space` there,
-    /// from the log's head.
-    pub(crate) fn hub_move(&self, domain: &str, space: u64) -> Change {
-        let base = self.community.map_or(0, |c| c.head_sequence);
-        Change::HubMove(pb::HubMove {
-            space,
-            to_domain: domain.to_owned(),
-            reason: pb::MoveReason::Manual as i32,
-            base_sequence: base,
-            reachability: vec![],
-        })
-    }
-}
-
-/// The change that turns the replicas on members' homes on or off.
-pub(crate) fn replicas_on_homes(on: bool) -> Change {
-    let homes = if on {
-        pb::ReplicaHomes::On
-    } else {
-        pb::ReplicaHomes::Off
-    };
-    Change::ReplicaSet(pb::ReplicaSet {
-        homes: homes.into(),
-        ..Default::default()
-    })
-}
-
 /// Something was asked, and is to be sent now.
 #[must_use = "what was asked is still to be sent"]
 pub(crate) struct Asked;
-
-/// The server and space to go back to from a copy, once the connection to it
-/// is dropped ([`Session::back_at`]).
-#[must_use = "the session is still to go back"]
-pub(crate) struct Left {
-    hub: String,
-    space: u64,
-}
 
 /// How far the log read ahead has got against the server's head.
 pub(crate) enum Ahead {
@@ -267,91 +183,13 @@ impl Session {
         self.space
     }
 
-    pub(crate) fn sign_in_only(&mut self) {
-        self.only_signs_in = true;
-    }
-
-    /// This conversation's own server: the one left while reading a replica
-    /// (`server_name` is then the replica's), else `server_name`.
-    pub(crate) fn hub_name(&self) -> &str {
-        self.reading
-            .as_ref()
-            .map_or(&self.server_name, |(hub, _)| hub)
-    }
-
-    /// This conversation's space at its own server ([`Session::hub_name`]).
-    pub(crate) fn hub_space(&self) -> u64 {
-        self.reading
-            .as_ref()
-            .map_or(self.space, |(_, space)| *space)
-    }
-
-    /// The hub this conversation's log names, if it isn't this engine's
-    /// server and space (the ones left, while reading a replica).
-    pub(crate) fn moved_away(&self, community: Option<&Community>) -> Option<Hub> {
-        let hub = community?.hub.clone()?;
-        let space = self
-            .reading
-            .as_ref()
-            .map_or(self.space, |(_, space)| *space);
-        let here = moose_core::address::Host::parse(self.hub_name()).ok();
-        (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
-    }
-
-    /// Asks to open this space, or tells that it moved. Space 0 is signed in
-    /// to, not opened.
+    /// Asks to open this space. Space 0 is signed in to, not opened.
     #[must_use]
-    pub(crate) fn open_space(&self, around: &Around<'_>, out: &mut Out) -> Option<Asked> {
-        if let Some(hub) = self.moved_away(around.community) {
-            out.tell(Event::Moved {
-                domain: hub.domain.to_string(),
-                space: hub.space,
-            });
-            return None;
-        }
+    pub(crate) fn open_space(&self, out: &mut Out) -> Option<Asked> {
         (self.space != 0).then(|| {
             out.ask(Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
             Asked
         })
-    }
-
-    /// Whether a replica at `server_name` may be read.
-    pub(crate) fn may_read_at(
-        &self,
-        around: &Around<'_>,
-        server_name: &str,
-    ) -> Result<(), ClientError> {
-        if self.reading.is_some()
-            || around.community.is_none()
-            || self.moved_away(around.community).is_some()
-            || moose_core::address::Host::parse(server_name).is_err()
-        {
-            return Err(ClientError::Malformed);
-        }
-        Ok(())
-    }
-
-    /// Follows the replica, `space` on `server_name`, from now on, once the
-    /// connection to the hub is dropped.
-    pub(crate) fn reads_at(&mut self, out: &mut Out, server_name: &str, space: u64) {
-        let hub = std::mem::replace(&mut self.server_name, server_name.to_owned());
-        let hub_space = std::mem::replace(&mut self.space, space);
-        self.reading = Some((hub, hub_space));
-        out.requests.set_reads_only(self.is_reading());
-    }
-
-    /// Starts back from a replica. The server and space stay until the
-    /// connection there is dropped.
-    #[must_use]
-    pub(crate) fn leaves_copy(&mut self, out: &mut Out) -> Option<Left> {
-        let (hub, space) = self.reading.take()?;
-        out.requests.set_reads_only(self.is_reading());
-        Some(Left { hub, space })
-    }
-
-    pub(crate) fn back_at(&mut self, left: Left) {
-        self.server_name = left.hub;
-        self.space = left.space;
     }
 
     pub(crate) fn signed_in(&self) -> bool {
@@ -372,276 +210,8 @@ impl Session {
         self.member
     }
 
-    pub(crate) fn is_reading(&self) -> bool {
-        self.reading.is_some()
-    }
-
-    pub(crate) fn ask_replica(
-        &self,
-        out: &mut Out,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-    ) {
-        out.ask(
-            Pending::KeepReplica {
-                from: from.to_owned(),
-                space,
-            },
-            Request::KeepReplica(pb::KeepReplica {
-                from: from.to_owned(),
-                space,
-                root_hash: root.to_vec(),
-            }),
-        );
-    }
-
-    /// The hub this conversation's log names, if it is `server_name` and
-    /// `space`, where it may then be followed to.
-    pub(crate) fn may_move_to(
-        &self,
-        around: &Around<'_>,
-        server_name: &str,
-        space: u64,
-    ) -> Result<Hub, ClientError> {
-        let hub = self
-            .moved_away(around.community)
-            .ok_or(ClientError::Malformed)?;
-        let named = moose_core::address::Host::parse(server_name).ok();
-        if named.as_ref() != Some(&hub.domain) || space != hub.space {
-            return Err(ClientError::Malformed);
-        }
-        Ok(hub)
-    }
-
-    /// Follows `hub` from now on, once the connection left is dropped.
-    pub(crate) fn moves_to(&mut self, out: &mut Out, hub: &Hub) {
-        self.reading = None;
-        out.requests.set_reads_only(self.is_reading());
-        self.server_name = hub.domain.to_string();
-        self.space = hub.space;
-    }
-
-    pub(crate) fn ask_move(
-        &self,
-        around: &Around<'_>,
-        out: &mut Out,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-    ) {
-        let grant = pb::CopyGrant {
-            hub: from.to_owned(),
-            space,
-            to: self.server_name.clone(),
-            expires: around.clock.now + COPY_GRANT_SECONDS,
-            member: around.identity.public().to_vec(),
-        };
-        let grant = around
-            .identity
-            .sign(Purpose::CopyGrant, grant.encode_to_vec());
-        out.ask(
-            Pending::MoveSpace {
-                from: from.to_owned(),
-                space,
-            },
-            Request::MoveSpace(pb::MoveSpace {
-                from: from.to_owned(),
-                space,
-                root_hash: root.to_vec(),
-                grant: Some(grant),
-            }),
-        );
-    }
-
-    /// Asks for the reports other members left, where a failover may be due.
-    #[must_use]
-    pub(crate) fn fail_over(
-        &self,
-        around: &Around<'_>,
-        out: &mut Out,
-        since_ms: u64,
-    ) -> Option<Asked> {
-        let since = since_ms / 1000;
-        if !self.may_report(around, since) || around.fetching {
-            return None;
-        }
-        out.ask(
-            Pending::GatherReports { since },
-            Request::GatherReports(pb::GatherReports {}),
-        );
-        Some(Asked)
-    }
-
-    #[must_use]
-    pub(crate) fn leave_report(
-        &self,
-        around: &Around<'_>,
-        out: &mut Out,
-        since_ms: u64,
-    ) -> Option<Asked> {
-        let since = since_ms / 1000;
-        let report = self.own_report(around, since)?;
-        out.ask(
-            Pending::LeaveReport,
-            Request::LeaveReport(pb::LeaveReport {
-                report: Some(report),
-            }),
-        );
-        Some(Asked)
-    }
-
     pub(crate) fn keep_open(&self, out: &mut Out) {
         out.ask(Pending::KeepOpen, Request::GetHead(pb::GetHead::default()));
-    }
-
-    fn may_report(&self, around: &Around<'_>, since: u64) -> bool {
-        around.community.is_some()
-            && self.signed_in
-            && self.member
-            && self.is_reading()
-            && moose_core::address::Host::parse(self.hub_name()).is_ok()
-            && around.clock.now.saturating_sub(since)
-                >= moose_core::community::FAILOVER_AFTER_SECONDS
-    }
-
-    fn own_report(&self, around: &Around<'_>, since: u64) -> Option<Signed> {
-        if !self.may_report(around, since) {
-            return None;
-        }
-        let c = around.community?;
-        let hub = moose_core::address::Host::parse(self.hub_name()).ok()?;
-        Some(moose_core::community::sign_reachability(
-            around.identity,
-            c,
-            &hub,
-            since,
-            around.clock.now,
-        ))
-    }
-
-    pub(crate) fn fail_over_again(&self, around: &Around<'_>, out: &mut Out, refused: &Signed) {
-        let me = around.identity.public().to_vec();
-        let Some(Change::HubMove(m)) = crate::decode_entry(refused).and_then(|e| e.change) else {
-            return;
-        };
-        let reports = m.reachability.iter();
-        let mut reports = reports.filter_map(|r| pb::Reachability::decode(r.body.as_slice()).ok());
-        let Some(own) = reports.find(|r| r.member == me) else {
-            return;
-        };
-        let gathers =
-            |(_, p, _): &(u64, Pending, Request)| matches!(p, Pending::GatherReports { .. });
-        if around.clock.now >= own.since + FAILOVER_SOON_SECONDS
-            || out.requests.queued_requests().iter().any(gathers)
-        {
-            return;
-        }
-        out.ask_at(
-            around.clock.now_ms + FAILOVER_RETRY_MS,
-            Pending::GatherReports { since: own.since },
-            Request::GatherReports(pb::GatherReports {}),
-        );
-    }
-
-    pub(crate) fn ask_copy_head(&self, out: &mut Out, since: u64, reports: Vec<Signed>) {
-        out.ask(
-            Pending::CopyHead { since, reports },
-            Request::GetHead(pb::GetHead::default()),
-        );
-    }
-
-    /// This member's report that the hub has been out of reach, where a
-    /// failover may be signed with it: never from a log that may be short.
-    pub(crate) fn failover_report(&self, around: &Around<'_>, since: u64) -> Option<Signed> {
-        if around.fetching {
-            return None;
-        }
-        self.own_report(around, since)
-    }
-
-    /// The failover move from `c`, the log as the copy holds it, carrying
-    /// `own` and the `gathered` reports that verify and that the move takes;
-    /// an error says what to tell the person.
-    pub(crate) fn failover_entry(
-        &self,
-        around: &Around<'_>,
-        c: &Community,
-        own: Signed,
-        gathered: Vec<Signed>,
-    ) -> Result<Signed, String> {
-        let hub = self.hub_name().to_owned();
-        let me = around.identity.public();
-        let mut others: BTreeMap<PublicKey, (u64, Signed)> = BTreeMap::new();
-        for signed in gathered {
-            let Ok(report) = moose_core::community::verify_reachability(c, &signed) else {
-                continue;
-            };
-            if report.member == me || report.hub.to_string() != hub {
-                continue;
-            }
-            if others
-                .get(&report.member)
-                .is_none_or(|(at, _)| *at < report.at)
-            {
-                others.insert(report.member, (report.at, signed));
-            }
-        }
-        let now = around.clock.now;
-        let move_with = |key: &SigningKey, reports: Vec<Signed>| {
-            sign_entry(
-                key,
-                c.head_sequence + 1,
-                Some(c.head_hash),
-                now.max(c.head_time),
-                Change::HubMove(pb::HubMove {
-                    space: self.space,
-                    to_domain: self.server_name.clone(),
-                    reason: pb::MoveReason::Failover as i32,
-                    base_sequence: c.head_sequence,
-                    reachability: reports,
-                }),
-            )
-        };
-        let others: Vec<Signed> = others.into_values().map(|(_, s)| s).collect();
-        let with_own = |reports: &[Signed]| -> Vec<Signed> {
-            std::iter::once(own.clone())
-                .chain(reports.iter().cloned())
-                .collect()
-        };
-        let key = around.identity;
-        let mut entry = move_with(key, with_own(&others));
-        if c.clone().apply(&entry).is_err() {
-            // A gathered report the move refuses (out of date by now, say)
-            // costs only itself: each is tried alone beside the signer's,
-            // and those the move takes are kept.
-            let takes = |report: &Signed| {
-                c.clone()
-                    .apply(&move_with(key, with_own(std::slice::from_ref(report))))
-                    .is_ok()
-            };
-            let kept: Vec<Signed> = others.into_iter().filter(|r| takes(r)).collect();
-            entry = move_with(key, with_own(&kept));
-            if !kept.is_empty() && c.clone().apply(&entry).is_err() {
-                entry = move_with(key, vec![own]);
-            }
-        }
-        if let Err(e) = c.clone().apply(&entry) {
-            return Err(change_refused(&e));
-        }
-        Ok(entry)
-    }
-
-    /// The server answered the sign-in.
-    pub(crate) fn answered(&mut self) {
-        self.moving_tries = 0;
-    }
-
-    /// Whether this engine only signs in for others. Where it does, that
-    /// answer completes it, so this also marks the session signed in.
-    pub(crate) fn signed_in_only(&mut self) -> bool {
-        self.signed_in |= self.only_signs_in;
-        self.only_signs_in
     }
 
     /// Takes what the answer says of the server.
@@ -738,16 +308,6 @@ impl Session {
         self.removed
     }
 
-    pub(crate) fn only_signs_in(&self) -> bool {
-        self.only_signs_in
-    }
-
-    /// While reading a replica: the server and space this
-    /// conversation was followed at before.
-    pub(crate) fn reading(&self) -> Option<&(String, u64)> {
-        self.reading.as_ref()
-    }
-
     pub(crate) fn published(&self) -> bool {
         self.published
     }
@@ -810,13 +370,6 @@ impl Session {
 
     pub(crate) fn pinned_root(&self) -> Option<moose_core::community::Hash> {
         self.pinned_root
-    }
-
-    /// One more refusal of a conversation still on its way: how many came in a
-    /// row.
-    pub(crate) fn count_moving_try(&mut self) -> u8 {
-        self.moving_tries = self.moving_tries.saturating_add(1);
-        self.moving_tries
     }
 
     pub(crate) fn hub_clears(&self) -> bool {
@@ -924,12 +477,6 @@ impl Session {
         self.unlisted_at
     }
 
-    /// For tests of what reading a replica changes.
-    #[cfg(test)]
-    pub(crate) fn seem_reading(&mut self, reading: Option<(String, u64)>) {
-        self.reading = reading;
-    }
-
     #[cfg(test)]
     pub(crate) fn seem_holding_packages(&mut self, held: (Vec<u8>, u32)) {
         self.packages_held = held;
@@ -944,6 +491,9 @@ pub(crate) struct ToTell;
 mod tests {
     use moose_core::address::Address;
     use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
+
+    use moose_core::community::sign_entry;
+    use moose_proto::v1::community_entry::Change;
 
     use super::*;
 
@@ -996,57 +546,5 @@ mod tests {
             at(sequence, vec![0; 32]),
             Ahead::There { same: false }
         ));
-    }
-
-    /// A copy is read and left by the session alone: what it may do follows
-    /// from where it reads.
-    #[test]
-    fn a_copy_is_read_and_left_by_what_the_session_is_lent_alone() {
-        const SINCE_MS: u64 = 1_000_000;
-        let (log, identity) = (founded(), SigningKey::generate());
-        let now = SINCE_MS / 1000 + moose_core::community::FAILOVER_AFTER_SECONDS;
-        let around = |community, fetching| Around {
-            community,
-            identity: &identity,
-            fetching,
-            clock: Clock {
-                now,
-                now_ms: now * 1000,
-                set_back_ms: 0,
-            },
-        };
-        let (held, unheld) = (around(Some(&log), false), around(None, false));
-        let mut session = Session::new("hub.example", Intent::SignIn);
-        session.set_space(3);
-        session.seem_signed_in();
-        session.set_member(true);
-        let mut out = Out::default();
-        let at = |s: &Session| (s.server_name().to_owned(), s.space());
-
-        // Only with the log, and once.
-        assert!(session.may_read_at(&unheld, "home.example").is_err());
-        assert!(session.may_read_at(&held, "home.example").is_ok());
-        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_none());
-        session.reads_at(&mut out, "home.example", 9);
-        assert_eq!(at(&session), ("home.example".into(), 9));
-        assert!(session.may_read_at(&held, "home.example").is_err());
-        assert!(out.requests.reads_only());
-
-        // A failover takes the whole log and a hub long out of reach.
-        let fetching = around(Some(&log), true);
-        assert!(session.fail_over(&fetching, &mut out, SINCE_MS).is_none());
-        let later = SINCE_MS + 1000;
-        assert!(session.fail_over(&held, &mut out, later).is_none());
-        assert!(out.requests.queued_requests().is_empty());
-        assert!(session.fail_over(&held, &mut out, SINCE_MS).is_some());
-        assert_eq!(out.requests.queued_requests().len(), 1);
-
-        // The replica is left only once the caller has dropped the connection.
-        let left = session.leaves_copy(&mut out).unwrap();
-        assert!(!out.requests.reads_only());
-        assert_eq!(at(&session), ("home.example".into(), 9));
-        session.back_at(left);
-        assert_eq!(at(&session), ("hub.example".into(), 3));
-        assert!(session.leaves_copy(&mut out).is_none());
     }
 }

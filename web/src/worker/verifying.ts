@@ -17,7 +17,6 @@ import { Problem } from "../problem";
 import { mark_entry } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedChanged, describeBlocked } from "./blocking";
-import { engineOf } from "./conn";
 import { movedTo } from "./document";
 import { hub as up } from "./hub";
 import { checkKeysSoon, keyChecks } from "./keyDoubts";
@@ -270,12 +269,11 @@ export function settleDoubts(session: Session, view: View) {
     const { held, fresh } = doubt;
     const shows = () => {
       // It may have closed, or been read again, while the home answered.
-      const c = [...conns.values()].find((one) => engineOf(one) === session);
+      const c = [...conns.values()].find((one) => one.session === session);
       if (!c) return;
-      up.flush(c);
+      up.after(c);
       // Nothing the engine tells of changed where only the wait is over.
-      if (engineOf(c) === session) c.screen.view = up.viewOf(session);
-      if (c.community) c.community.screen.view = c.screen.view;
+      if (c.session === session) c.screen.view = up.viewOf(session);
       up.push();
     };
     const aloud = () => {
@@ -299,7 +297,7 @@ export function settleDoubts(session: Session, view: View) {
           // takes nothing from it, and that one's view asks for itself.
           if (verdict !== "same" && verdict !== "moved") return aloud();
           // Freed with its connection, it would throw.
-          if (![...conns.values()].some((c) => engineOf(c) === session)) return;
+          if (![...conns.values()].some((c) => c.session === session)) return;
           if (session.settle_doubt(id, held.key, seen.key, verdict === "moved")) shows();
         })
         .catch((e: unknown) => {

@@ -91,15 +91,7 @@ macro_rules! named_files {
 /// each start, as an earlier version run meanwhile, or a backup put back,
 /// stores them again; and hourly until none is left.
 pub async fn forget(pool: &PgPool) -> Result<bool, ServerError> {
-    let mut done = true;
-    // This server's own, and the copies kept here of others'.
-    let communities: Vec<i64> =
-        sqlx::query_scalar("SELECT 0::bigint UNION SELECT id FROM spaces WHERE kind = 0")
-            .fetch_all(pool)
-            .await?;
-    for space in communities {
-        done &= forget_in(pool, space, Kind::Community).await?;
-    }
+    let mut done = forget_in(pool, 0, Kind::Community).await?;
     let conversations: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM spaces WHERE kind <> 0 ORDER BY id")
             .fetch_all(pool)

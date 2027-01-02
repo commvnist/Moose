@@ -525,12 +525,11 @@ pub fn still_there(engine: &Engine) -> Vec<Value> {
 }
 
 /// Every invite the log holds, newest first: `[{id, maker, made,
-/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, at}]}]`.
+/// expiresAt, maxUses, state, invitee, joined: [{member, at}]}]`.
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
 /// `state` is "open", or why nobody can join with it: "cancelled",
-/// "banned" (its maker is), "used" up or "expired". `revealing` marks one
-/// whose code its joins leave in the log. `joined` are those who came by
-/// it, oldest first, under the keys they have now.
+/// "banned" (its maker is), "used" up or "expired". `joined` are those who
+/// came by it, oldest first, under the keys they have now.
 pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
@@ -588,7 +587,6 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "expiresAt": i.expires_at,
                 "maxUses": i.max_uses,
                 "state": state,
-                "revealing": i.reveals(),
                 "invitee": i.invitee.as_ref().map(hex),
                 "joined": joined.remove(hash).unwrap_or_default(),
             })
@@ -729,12 +727,10 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
                 Change::BindIdentity(_) => ("got their key here tied to an account", None),
-                Change::HubMove(_) => ("moved the conversation to another server", None),
-                Change::ReplicaSet(c) if c.homes == pb::ReplicaHomes::Off as i32 => {
-                    ("stopped copies on members' servers", None)
+                // No log takes one.
+                Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
+                    ("changed the community's server", None)
                 }
-                Change::ReplicaSet(_) => ("turned on copies on members' servers", None),
-                Change::LostBranch(_) => ("carried over what changed during a split", None),
                 Change::TakeOver(c) => ("took over the community from", Some(c.from.clone())),
             };
             let mut v = json!({

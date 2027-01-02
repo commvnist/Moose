@@ -1,135 +1,19 @@
-//! What reaches the server from other servers, browsers and services, up to
-//! the database.
+//! What reaches the server from browsers and services, up to the database.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use moose_crypto::keys::Purpose;
 use moose_e2ee::status::SEALED_BYTES;
-use moose_identity::address::Host;
-use moose_log::community::Hub;
 use moose_proto::Message;
+use moose_proto::v1 as pb;
 use moose_proto::v1::client_frame::Request;
-use moose_proto::v1::{self as pb, Signed};
-use moose_server::servers::public_address;
-use moose_server::{calls, failover, fuzzing};
+use moose_server::public_only::public_address;
+use moose_server::{calls, fuzzing};
 
-use crate::log::{GROUP, start};
-use crate::people::{PEOPLE, Person, people};
+use crate::people::{Person, people};
 use crate::reach::reached;
 use crate::records::Records;
 
-/// A `Moose-Peer` header, whose `now` is the time it is read.
-pub const HEADER: u8 = 0;
-/// An entry that may be a failover.
-pub const FAILOVER: u8 = 1;
-/// An IP address, as 4 or 16 bytes.
-pub const ADDRESS: u8 = 2;
-/// A grant to copy a conversation, signed by its member.
-pub const GRANT: u8 = 3;
-pub const GRANT_HEADER: u8 = 4;
-/// A server's card, signed by the key it names.
-pub const CARD: u8 = 5;
-/// The list of a network, signed by its keeper.
-pub const LIST: u8 = 6;
-/// The header that says which door a request came through.
-pub const DOOR: u8 = 7;
-const PEER_KINDS: u8 = 8;
-
-pub const HERE: &str = "home.example";
-pub const FROM: &str = "other.example";
 pub const SPACE: u64 = 5;
-pub const NETWORK: &str = "network";
-
-fn host(name: &str) -> Host {
-    Host::parse(name).expect("a host")
-}
-
-fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.expect("after 1970").as_secs()
-}
-
-pub fn peer(data: &[u8]) {
-    for (tag, bytes) in Records(data).take(8) {
-        match tag % PEER_KINDS {
-            HEADER => {
-                let header =
-                    String::from_utf8_lossy(bytes).replace(" now ", &format!(" {} ", now()));
-                if fuzzing::peer_header(header.as_bytes()).is_some() {
-                    reached("header");
-                }
-            }
-            FAILOVER => {
-                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
-                let entry = who.key.sign(Purpose::CommunityEntry, bytes.to_vec());
-                if let Some((entry, of)) = failover::failover_move(&entry) {
-                    assert_eq!(entry.change, Some(pb::community_entry::Change::HubMove(of)));
-                    reached("failover");
-                }
-                if let Ok(any) = Signed::decode(bytes) {
-                    failover::failover_move(&any);
-                }
-            }
-            GRANT => {
-                if let Ok(mut grant) = pb::CopyGrant::decode(bytes) {
-                    // Short of a day, as from now.
-                    grant.expires = grant.expires.min(1 << 32) + now();
-                    let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
-                    let signed = who.key.sign(Purpose::CopyGrant, grant.encode_to_vec());
-                    let me = people()[0].key.public();
-                    if fuzzing::own_grant(&signed, &me, &host(FROM), SPACE, &host(HERE)) {
-                        assert_eq!(grant.member, me.to_vec());
-                        assert_eq!(who.key.public(), me, "another's grant was taken");
-                        reached("grant");
-                    }
-                }
-            }
-            DOOR => {
-                if fuzzing::door(bytes) {
-                    let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
-                    assert!(bytes.len() == 32 && bytes.iter().all(hex));
-                    reached("door");
-                }
-            }
-            GRANT_HEADER => {
-                if fuzzing::grant(bytes).is_some() {
-                    reached("grant header");
-                }
-            }
-            CARD => {
-                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
-                let card = who.key.sign(Purpose::ServerCard, bytes.to_vec());
-                if fuzzing::card(&card.encode_to_vec(), &host(FROM)).is_some() {
-                    reached("card");
-                }
-            }
-            LIST => {
-                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
-                let list = who.key.sign(Purpose::NetworkList, bytes.to_vec());
-                let keeper = people()[0].key.public();
-                let read = fuzzing::network_list(&list.encode_to_vec(), NETWORK, &keeper);
-                assert!(read.is_none() || who.key.public() == keeper);
-                if read.is_some() {
-                    reached("list");
-                }
-            }
-            _ => {
-                let v4 = <[u8; 4]>::try_from(bytes).map(Ipv4Addr::from);
-                let v6 = <[u8; 16]>::try_from(bytes).map(Ipv6Addr::from);
-                if let Ok(v4) = v4 {
-                    assert_eq!(
-                        public_address(IpAddr::V4(v4)),
-                        public_address(IpAddr::V6(v4.to_ipv6_mapped())),
-                    );
-                } else if let Ok(v6) = v6 {
-                    public_address(IpAddr::V6(v6));
-                    reached("address");
-                }
-            }
-        }
-    }
-}
 
 /// What a LiveKit token says, signed with this server's secret.
 pub const CLAIMS: u8 = 0;
@@ -140,7 +24,11 @@ pub const SUBSCRIPTION: u8 = 3;
 pub const BEARER: u8 = 4;
 pub const BLOB: u8 = 5;
 pub const PARTICIPANT: u8 = 6;
-const HTTP_KINDS: u8 = 7;
+/// The header that says which door a request came through.
+pub const DOOR: u8 = 7;
+/// An IP address, as 4 or 16 bytes.
+pub const ADDRESS: u8 = 8;
+const HTTP_KINDS: u8 = 9;
 
 pub const LIVEKIT: &str = "livekit";
 pub const NOW: u64 = 1_800_000_000;
@@ -184,6 +72,26 @@ pub fn http_in(data: &[u8]) {
             PARTICIPANT => {
                 if fuzzing::participant(bytes) {
                     reached("participant");
+                }
+            }
+            DOOR => {
+                if fuzzing::door(bytes) {
+                    let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+                    assert!(bytes.len() == 32 && bytes.iter().all(hex));
+                    reached("door");
+                }
+            }
+            ADDRESS => {
+                let v4 = <[u8; 4]>::try_from(bytes).map(Ipv4Addr::from);
+                let v6 = <[u8; 16]>::try_from(bytes).map(Ipv6Addr::from);
+                if let Ok(v4) = v4 {
+                    assert_eq!(
+                        public_address(IpAddr::V4(v4)),
+                        public_address(IpAddr::V6(v4.to_ipv6_mapped())),
+                    );
+                } else if let Ok(v6) = v6 {
+                    public_address(IpAddr::V6(v6));
+                    reached("address");
                 }
             }
             BEARER => {
@@ -256,46 +164,4 @@ fn statuses(request: &Request) {
         }
         _ => {}
     }
-}
-
-/// A conversation's log as its hub sends it: each record a change by the
-/// member its tag names, the input's first byte how much a copy may hold.
-pub fn copy(data: &[u8]) {
-    let Some((&most, rest)) = data.split_first() else {
-        return;
-    };
-    let most = u64::from(most) * 64;
-    let begun = start(GROUP);
-    let mut log = begun.clone();
-    let mut entries = vec![];
-    for (tag, bytes) in Records(rest).take(16) {
-        if let Some(entry) = log.next(tag, bytes) {
-            let _ = log.state.apply(&entry);
-            entries.push(entry);
-        }
-    }
-    let here = Hub {
-        domain: host(HERE),
-        space: 9,
-    };
-    let (taken, state) = fuzzing::copied(&begun.state, here.clone(), &entries, most);
-    if taken > 0 {
-        reached("taken");
-    }
-    if state.hub.as_ref() == Some(&here) {
-        reached("moved here");
-    }
-    let holds: usize = entries[..taken].iter().map(Message::encoded_len).sum();
-    // Twice as much where what it holds moves here; an entry it has no room
-    // for may have moved on.
-    let mut held = begun.state.clone();
-    for entry in &entries[..taken] {
-        held.apply(entry).expect("it was taken");
-    }
-    let twice = if held.hub.as_ref() == Some(&here) {
-        2
-    } else {
-        1
-    };
-    assert!(holds as u64 <= most * twice, "a copy holds {holds} bytes");
 }

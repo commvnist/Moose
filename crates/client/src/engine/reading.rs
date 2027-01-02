@@ -28,9 +28,6 @@ impl Engine {
                 format!("A channel holds at most {MAX_PINS} pins. Unpin one first."),
             );
         }
-        if self.is_reading() {
-            return self.fail(Some(channel), READING);
-        }
         let content = pb::Content {
             kind: Some(pb::content::Kind::Pins(pb::PinList {
                 messages: pins

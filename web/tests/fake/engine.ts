@@ -252,7 +252,6 @@ class Engine {
   status_kept() {
     return JSON.stringify({ served: true, hidden: null });
   }
-  sign_in_only() {}
   /// Nobody here shows an address asked about.
   claims() {
     return "[]";
@@ -260,7 +259,6 @@ class Engine {
   disconnected() {}
   open_space() {}
   tick() {}
-  read_at() {}
   /// The keys it had, and those handed to it.
   epoch_keys() {
     return `{"of":"${this.space}"}`;
@@ -308,11 +306,6 @@ class Engine {
   }
   leave_call() {
     this.out.push(bytes({ leaves: this.space }));
-  }
-  ask_replica() {}
-  set_replica_servers(add: string[], remove: string[]) {
-    this.out.push(bytes({ names: add, drops: remove }));
-    return true;
   }
   /// Whether its log lists this device, as a test has it, and the wakes it
   /// was told of since.
@@ -458,10 +451,10 @@ class Engine {
     throw new Error("unreachable");
   }
   view() {
-    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [] };
+    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], automod: [] };
     // Those a test has its person out of (`outOf`, by space).
     const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
-    return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
+    return JSON.stringify({ me: "me", member, removed: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
   }
 }
 

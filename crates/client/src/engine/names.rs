@@ -85,12 +85,10 @@ impl Engine {
     fn log_is_settled(&self) -> bool {
         self.signed_in()
             && self.member()
-            && !self.is_reading()
             && !self.fetching_entries()
             && !self.giving_back()
             && !self.log_differs()
             && self.lost_branch_empty()
-            && self.offered_branch_empty()
             && self.history.heads_settled()
     }
 
@@ -300,8 +298,7 @@ impl Engine {
         if !self.names.names_ask_due(now) {
             return;
         }
-        let may =
-            self.signed_in() && self.member() && !self.is_reading() && !self.fetching_entries();
+        let may = self.signed_in() && self.member() && !self.fetching_entries();
         let mut channels = self.text_channel_ids().into_iter();
         let channel = channels.find(|&ch| may && self.may_answer(ch));
         let device = self.device_key();

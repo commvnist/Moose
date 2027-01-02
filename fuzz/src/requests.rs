@@ -1,18 +1,15 @@
-//! What anyone may send a server before it knows who they are, what an
-//! account's app sends it, and the pages it copies from other servers.
+//! What anyone may send a server before it knows who they are, and what an
+//! account's app sends it.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_crypto::keys::{PublicKey, Purpose};
-use moose_e2ee::status::SEALED_BYTES;
-use moose_identity::address::Host;
+use moose_crypto::keys::Purpose;
 use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
 use moose_proto::Message;
-use moose_proto::v1::{self as pb, Signed};
-use moose_server::{delivery, failover, fuzzing, network};
+use moose_proto::v1 as pb;
+use moose_server::{delivery, fuzzing};
 
 use crate::items::signed_item;
-use crate::log::{GROUP, start};
 use crate::people::{self, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
@@ -20,30 +17,24 @@ use crate::server::NOW;
 
 /// An `Auth`, the challenge signed by its device.
 pub const SIGN_IN: u8 = 0;
-/// A network's invite.
-pub const INVITE: u8 = 1;
 /// A `TokenPayment` for as many as the tag says.
-pub const PAYMENT: u8 = 2;
+pub const PAYMENT: u8 = 1;
 /// A request's JSON after a byte that says which.
-pub const BODY: u8 = 3;
+pub const BODY: u8 = 2;
 /// A change of a vault.
-pub const VAULT: u8 = 4;
+pub const VAULT: u8 = 3;
 /// An `InboxItem` its sender signs and posts.
-pub const ITEM: u8 = 5;
+pub const ITEM: u8 = 4;
 /// A post or a linked device's message as it is.
-pub const POSTED: u8 = 6;
+pub const POSTED: u8 = 5;
 /// What OPAQUE seals; which is in the tag.
-pub const PASSWORD: u8 = 7;
+pub const PASSWORD: u8 = 6;
 /// A `PublishKeyPackages`.
-pub const PACKAGES: u8 = 8;
-pub const KINDS: u8 = 9;
+pub const PACKAGES: u8 = 7;
+pub const KINDS: u8 = 8;
 
 pub const NONCE: [u8; 32] = [1; 32];
 pub const HERE: &str = "home.example";
-
-fn host(name: &str) -> Host {
-    Host::parse(name).expect("a host")
-}
 
 fn by_device(key: &[u8]) -> Option<&'static Person> {
     people()
@@ -56,13 +47,6 @@ pub fn requests(data: &[u8]) {
         let choice = tag / KINDS;
         match tag % KINDS {
             SIGN_IN => sign_in(bytes),
-            INVITE => {
-                if let Some(invite) = network::Invite::parse(&String::from_utf8_lossy(bytes)) {
-                    let again = network::Invite::parse(&invite.to_string());
-                    assert_eq!(again, Some(invite));
-                    reached("invite");
-                }
-            }
             PAYMENT => {
                 if let Ok(payment) = pb::TokenPayment::decode(bytes)
                     && let Some(shown) = fuzzing::payment(&payment, usize::from(choice))
@@ -145,150 +129,5 @@ fn sign_in(bytes: &[u8]) {
             let replayed = fuzzing::login(here, &nonce, &auth);
             assert!(replayed.is_none(), "a sign-in serves twice");
         }
-    }
-}
-
-/// Pages of a copy, asked for after the id in the tag's rest.
-pub const GROUPS: u8 = 0;
-pub const MESSAGES: u8 = 1;
-pub const IDS: u8 = 2;
-/// A `PeerFailover`, its entry signed by whom it names.
-pub const TOLD: u8 = 3;
-/// A refusal, after a byte that says with which status.
-pub const REFUSED: u8 = 4;
-/// What is stored or compared as it came: every other page.
-pub const OTHER: u8 = 5;
-/// The members' statuses.
-pub const STATUSES: u8 = 6;
-pub const PAGE_KINDS: u8 = 7;
-
-pub fn pages(data: &[u8]) {
-    for (tag, bytes) in Records(data).take(8) {
-        let after = u64::from(tag / PAGE_KINDS);
-        match tag % PAGE_KINDS {
-            GROUPS => {
-                if let Some(mut groups) = fuzzing::page::<pb::PeerGroups>(bytes) {
-                    fuzzing::keep_known(&mut groups, after);
-                    let known = |name: u64| name <= 2 * after;
-                    assert!(groups.groups.iter().all(|g| known(g.name)));
-                    if !groups.segments.is_empty() {
-                        reached("groups");
-                    }
-                }
-            }
-            MESSAGES => {
-                if let Some(page) = fuzzing::page::<pb::PeerMessages>(bytes)
-                    && fuzzing::messages_page(&page, after)
-                {
-                    let ids = || page.messages.iter().map(|m| m.id);
-                    assert!(ids().all(|id| after < id && id <= page.through));
-                    assert!(page.blobs.iter().all(|b| ids().any(|id| id == b.message)));
-                    reached("messages");
-                    if !page.blobs.is_empty() {
-                        reached("files");
-                    }
-                }
-            }
-            IDS => {
-                if let Some(page) = fuzzing::page::<pb::PeerMessageIds>(bytes)
-                    && fuzzing::ids_page(&page, after)
-                {
-                    assert!(page.ids.iter().all(|&id| after < id && id <= page.through));
-                    reached("ids");
-                }
-            }
-            TOLD => told(bytes),
-            STATUSES => {
-                if let Some(page) = fuzzing::page::<pb::PeerStatuses>(bytes) {
-                    // A hub gives 500; a little is left for later versions.
-                    assert!(page.statuses.len() <= 600, "too many are taken");
-                    statuses(page);
-                } else if pb::PeerStatuses::decode(bytes).is_ok() {
-                    reached("too many rows");
-                }
-            }
-            REFUSED => {
-                if let Some((&status, body)) = bytes.split_first() {
-                    let status = 400 + u16::from(status);
-                    let wait = Some(u64::MAX);
-                    if fuzzing::refused(status, body, wait) == Some(true) {
-                        reached("refusal");
-                    }
-                }
-            }
-            _ => {
-                if fuzzing::page::<pb::PeerCommits>(bytes).is_some_and(|p| !p.commits.is_empty()) {
-                    reached("commits");
-                }
-                if fuzzing::page::<pb::PeerHeads>(bytes).is_some_and(|p| !p.heads.is_empty()) {
-                    reached("heads");
-                }
-                if pb::PeerReach::decode(bytes).is_ok_and(|r| r.out_of_reach) {
-                    reached("reach");
-                }
-                if let Some(answer) = fuzzing::page::<pb::PeerFailoverAnswer>(bytes)
-                    && answer.lost
-                {
-                    reached("answer");
-                }
-            }
-        }
-    }
-}
-
-fn statuses(page: pb::PeerStatuses) {
-    let state = &start(GROUP).state;
-    let said = page.clone().statuses;
-    for (member, hidden, tag, sealed) in fuzzing::copied_statuses(state, page) {
-        let whose = PublicKey::from_bytes(&member).expect("a member's key");
-        assert!(state.is_member(&whose), "a stranger's status is kept");
-        let row = pb::StatusRow {
-            member,
-            tag: tag.clone().unwrap_or_default(),
-            sealed: sealed.clone().unwrap_or_default(),
-        };
-        let of = |s: &&pb::PeerStatus| s.row.as_ref().is_some_and(|r| r.member == row.member);
-        if let (Some(tag), Some(sealed)) = (&tag, &sealed) {
-            assert!(tag.len() == 8 && sealed.len() == SEALED_BYTES);
-            let row = Some(row);
-            assert!(said.iter().any(|s| s.row == row && s.hidden == hidden));
-            reached("status copied");
-        } else {
-            assert!(tag.is_none() && sealed.is_none(), "half a status");
-            assert!(said.iter().filter(of).any(|s| s.hidden == hidden));
-            reached("only who appears offline");
-        }
-    }
-}
-
-fn told(bytes: &[u8]) {
-    let mut body = bytes.to_vec();
-    if let Ok(mut told) = pb::PeerFailover::decode(bytes) {
-        if let Some(entry) = &mut told.entry
-            && let Ok(named) = pb::CommunityEntry::decode(entry.body.as_slice())
-            && let Some(author) = people::person(&named.author)
-        {
-            let said = std::mem::take(&mut entry.body);
-            *entry = author.key.sign(Purpose::CommunityEntry, said);
-        }
-        body = told.encode_to_vec();
-    }
-    if fuzzing::told(&body, &host("other.example")).is_some() {
-        reached("told");
-        let passed_on = fuzzing::told(&body, &host("third.example"));
-        assert!(passed_on.is_none(), "told of by another server");
-        let entry = pb::PeerFailover::decode(&body[..])
-            .expect("it was read")
-            .entry;
-        // By a failover or by hand.
-        let named = pb::CommunityEntry::decode(&entry.unwrap_or_default().body[..]);
-        let change = named.expect("it was read").change;
-        assert!(matches!(
-            change,
-            Some(pb::community_entry::Change::HubMove(_))
-        ));
-    }
-    if let Ok(any) = Signed::decode(bytes) {
-        failover::failover_move(&any);
     }
 }

@@ -3,10 +3,10 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
 use super::{Seeds, input};
-use crate::log::{COMMUNITY, GROUP, SPLIT, failover, ids, start};
+use crate::log::{COMMUNITY, GROUP, ids, start};
 use crate::people::{people, unsigned};
 use crate::raw::{
-    ATTESTATION, ENTRY, LATER_FIELD, LOST, PASSED_ON, REPORT, SIGNED, VOUCH, attestation, tag,
+    ATTESTATION, ENTRY, LATER_FIELD, LOST, PASSED_ON, SIGNED, VOUCH, attestation, tag,
 };
 
 fn entry(who: usize, which: u8, change: Change) -> Vec<u8> {
@@ -34,18 +34,6 @@ fn edited(channel: u64, slowmode: u32) -> Change {
     })
 }
 
-fn report(which: u8, who: usize) -> Vec<u8> {
-    let log = start(which);
-    pb::Reachability {
-        member: people()[who].id(),
-        root_hash: log.state.root_hash.to_vec(),
-        hub: "home.example".into(),
-        since: log.time - 1_000,
-        at: log.time,
-    }
-    .encode_to_vec()
-}
-
 /// `change` by the owner with a later field of wire type `wire`, in the
 /// settings it makes if `timer`.
 fn later(change: Change, timer: bool, wire: u8, value: &[u8]) -> (u8, Vec<u8>) {
@@ -63,12 +51,8 @@ pub fn log() -> Seeds {
     let head = |which| attestation(which, start(which).time);
     let signed: Signed = unsigned(&pb::Attestation::default());
     let passed = |n: usize| (tag(PASSED_ON, 0), made(["one", "two", "three"][n]));
-    let moved = |which| {
-        let log = start(which);
-        entry(0, which, failover(&log.state, &[0, 1, 2], log.time + 5))
-    };
     let lost = pb::Entries {
-        entries: start(SPLIT).entries[1..3].to_vec(),
+        entries: start(GROUP).entries[1..3].to_vec(),
         head: None,
     };
     let settings = || {
@@ -114,7 +98,6 @@ pub fn log() -> Seeds {
                     (tag(ATTESTATION, 0), head(COMMUNITY)),
                     (tag(ATTESTATION, 1), head(COMMUNITY)),
                     (tag(VOUCH, 1), head(COMMUNITY)),
-                    (tag(REPORT, 2), report(COMMUNITY, 2)),
                 ],
             ),
         ),
@@ -138,23 +121,12 @@ pub fn log() -> Seeds {
             ),
         ),
         (
-            "failover",
+            "left side",
             input(
                 &[GROUP],
                 &[
-                    (tag(PASSED_ON, 0), moved(GROUP)),
-                    (tag(ENTRY, 0), entry(1, GROUP, named("more"))),
-                    (tag(REPORT, 0), report(GROUP, 0)),
-                ],
-            ),
-        ),
-        (
-            "left side",
-            input(
-                &[SPLIT],
-                &[
                     (tag(LOST, 0), lost.encode_to_vec()),
-                    (tag(ENTRY, 0), entry(0, SPLIT, named("more"))),
+                    (tag(ENTRY, 0), entry(0, GROUP, named("more"))),
                 ],
             ),
         ),

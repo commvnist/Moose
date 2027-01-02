@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: superseded
 date: 2026-12-12
 decision-makers: Nick (project owner; chose option 2 on 2026-12-12)
 ---
 
 # Federation with movable hubs, replicas on members' servers, and measured server choice
 
-> **Parts removed since 0.19.0.** Choosing servers by measurement (item 5), calls on another server than the conversation's, and passing a device's traffic on through its home are gone. A device connects to the server that hosts a conversation, and a member moves it by hand. What follows on these is how it was.
+> **Replaced by [record 0024](0024-a-server-stands-alone.md) since 0.19.0.** A server stands alone: it keeps no copies of other servers' conversations, none moves or is taken over, there are no networks of servers, nothing is measured, and a call runs on the server its conversation is on. What follows is how it was.
 
 ## Context and Problem Statement
 

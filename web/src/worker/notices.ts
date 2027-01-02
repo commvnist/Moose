@@ -19,7 +19,7 @@ import { blockedIn } from "./blocking";
 import { serverNow, type Keeper } from "./conn";
 import { hub } from "./hub";
 import { blocked, conversationTitle, formerly, formerOf, strict } from "./people";
-import { allConns, conns, history, placeOf, saved, sessionIn, store } from "./state";
+import { allConns, conns, history, placeOf, saved, store } from "./state";
 
 /// What the notices service asks of the worker around it: what is the
 /// worker's own, beside what it calls through the hub.
@@ -33,7 +33,6 @@ export interface NoticesHost {
 const NOTIFY_FRESH_SECONDS = 120;
 
 /// How often a wake refused for a move that hasn't landed yet is asked again.
-const WAKE_TRIES = 7;
 
 /// Threads remembered as written in, and library items as made.
 const IN_THREADS = 500;
@@ -101,7 +100,7 @@ export class NoticesService {
     saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
     const c = conns.get(place);
     // Once the events at hand are dealt with, as it goes through the session.
-    if (c) queueMicrotask(() => void this.wake(c.host, c.community ?? c, false));
+    if (c) queueMicrotask(() => void this.wake(c.host, c, false));
   }
 
   /// Whether replies in the thread `root` count as mentions: as chosen for
@@ -152,7 +151,7 @@ export class NoticesService {
     if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
     const level = levelIn((p) => this.placesNow().get(p), place, m.channel, this.levelOf(place, conversation), Date.now());
     if (level === "none") return;
-    const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+    const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
     const answer = !mention && !!m.thread && this.follows(place, k, m.channel, m.thread);
     if (!mention && !answer && m.thread) {
       const key = threadPlace(place, m.channel, m.thread.id);
@@ -213,25 +212,12 @@ export class NoticesService {
   /// Signed in: the wake is to be asked for.
   wakeAgain(k: Keeper) {
     k.wakeAsked = "due";
-    k.wakeTries = 0;
   }
 
-  /// The server of `place` refused this device's wake: for good, or `again`,
-  /// as a move there hasn't landed yet, which takes seconds. Then it is asked
-  /// again after 1 s, 2 s and so on, for about two minutes.
-  wakeFailed(place: string, k: Keeper, conversation: boolean, again: boolean) {
+  /// The server of `place` refused this device's wake.
+  wakeFailed(place: string, k: Keeper) {
     k.wakeAsked = "failed";
-    const tries = (k.wakeTries = (k.wakeTries ?? 0) + 1);
-    if (!again || tries > WAKE_TRIES) {
-      this.wakeRefused.add(place);
-      return;
-    }
-    setTimeout(
-      () => {
-        if (k.wakeAsked === "failed") void this.wake(place, k, conversation);
-      },
-      1000 * 2 ** (tries - 1),
-    );
+    this.wakeRefused.add(place);
   }
 
   /// Gives the server of `place` (a community's host or a conversation's
@@ -361,8 +347,8 @@ export class NoticesService {
   wakeAll() {
     if (this.hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) this.forgetNames();
     for (const c of allConns()) {
-      void this.wake(c.host, c.community ?? c, false);
-      for (const s of c.spaces.values()) if (s.of === null) void this.wake(s.key, s, true);
+      void this.wake(c.host, c, false);
+      for (const s of c.spaces.values()) void this.wake(s.key, s, true);
     }
   }
 }

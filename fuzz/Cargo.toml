@@ -119,13 +119,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "peer"
-path = "fuzz_targets/peer.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "http_in"
 path = "fuzz_targets/http_in.rs"
 test = false
@@ -135,20 +128,6 @@ bench = false
 [[bin]]
 name = "client_frame"
 path = "fuzz_targets/client_frame.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "copy"
-path = "fuzz_targets/copy.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "pages"
-path = "fuzz_targets/pages.rs"
 test = false
 doc = false
 bench = false

@@ -38,13 +38,6 @@ pub(crate) fn expires_at(server_time: u64, after: u32) -> Option<i64> {
     at.checked_add(HOUR - 1).map(|at| at / HOUR * HOUR)
 }
 
-/// The lifetime a server copying a message from here is told, which makes
-/// the same time of it there.
-pub(crate) fn lifetime(server_time: i64, expires_at: Option<i64>) -> u32 {
-    let left = expires_at.map_or(0, |at| at.saturating_sub(server_time).max(1));
-    u32::try_from(left).map_or(LONGEST_SECONDS, |left| left.min(LONGEST_SECONDS))
-}
-
 /// The setting that keeps, for the next start, when the clock was last looked
 /// at and what waits since it jumped ([`Kept`]).
 pub const CLOCK: &str = "expiry_clock";
@@ -203,7 +196,7 @@ impl Clock {
         }));
         if clock.look(pool, now).await? && known {
             tracing::warn!(
-                "this server was off for more than an hour, or its clock is ahead: messages that disappear or are past their community's limit stay for an hour more, and what else goes by its age (conversations that moved away, devices taken out, servers not met any more) until the server has run for three days. Check the clock before then"
+                "this server was off for more than an hour, or its clock is ahead: messages that disappear or are past their community's limit stay for an hour more, and what else goes by its age (accounts that were deleted, devices taken out) until the server has run for three days. Check the clock before then"
             );
         }
         Ok(clock)
@@ -224,12 +217,6 @@ impl Clock {
         looked.holds.later(now.saturating_sub(looked.then))
     }
 
-    /// Whether a message that goes at `at` is over at `now`, by a clock that
-    /// can be right.
-    pub(crate) fn over(&self, at: Option<i64>, now: u64) -> bool {
-        at.is_some_and(|at| at <= i64::try_from(now).unwrap_or(i64::MAX)) && self.is_likely(now)
-    }
-
     /// Whether the clock, at `now`, can be right: enough for what people
     /// count on going.
     pub(crate) fn is_likely(&self, now: u64) -> bool {
@@ -242,37 +229,11 @@ impl Clock {
         self.is_likely(now) && self.holds(now).rest.is_none()
     }
 
-    /// Whether only a jump keeps the clock, at `now`, from being sure, which
-    /// another server's word ends ([`Clock::agreed`]).
-    pub(crate) fn waits(&self, now: u64) -> bool {
-        self.ahead(now).is_none() && self.holds(now).rest.is_some()
-    }
-
     /// Whether the clock, at `now`, went so far ahead that its owner should
     /// look, and still waits.
     pub(crate) fn is_far_ahead(&self, now: u64) -> bool {
         let rest = self.holds(now).rest;
         rest.is_some_and(|hold| hold.by >= FAR) || self.ahead(now).is_some_and(|by| by >= FAR)
-    }
-
-    /// Another server, on another machine, signed something just now by a
-    /// clock that says the same: what waited for three days needn't.
-    pub(crate) async fn agreed(&self, pool: &PgPool, now: u64) -> Result<(), ServerError> {
-        let mut tx = pool.begin().await?;
-        let kept = Kept::locked(&mut tx).await?;
-        if self.ahead(now).is_some() {
-            return Ok(());
-        }
-        let mut holds = match &kept {
-            Some(kept) => kept.holds.later(now.saturating_sub(kept.at)),
-            None => self.holds(now),
-        };
-        (holds.rest, holds.without) = (None, None);
-        Kept::keep(&mut tx, now, holds).await?;
-        tx.commit().await?;
-        let mut looked = self.0.lock().expect("clock lock");
-        (looked.holds.rest, looked.holds.without) = (None, None);
-        Ok(())
     }
 
     /// Keeps for the next start that the clock was looked at, `now`, so that
@@ -374,20 +335,20 @@ pub(crate) async fn note(app: &App) {
 }
 
 /// Deletes the messages due at `now` with their files, in every space here,
-/// open or not, copies among them. One under an open report stays until
+/// open or not. One under an open report stays until
 /// that closes, and the root of a thread stays emptied while replies do.
 pub async fn sweep(app: &App, now: u64) -> Result<(), ServerError> {
     if app.delivery.clock.look(&app.pool, now).await? {
         tracing::error!(
-            "this server's clock went more than an hour further than the time that passed: messages that disappear or are past their community's limit stay for an hour more, and what else goes by its age (conversations that moved away, devices taken out, servers not met any more) until the server has run for three days. Check the clock before then, or they go by it"
+            "this server's clock went more than an hour further than the time that passed: messages that disappear or are past their community's limit stay for an hour more, and what else goes by its age (accounts that were deleted, devices taken out) until the server has run for three days. Check the clock before then, or they go by it"
         );
     }
     if !app.delivery.clock.is_likely(now) {
         return Ok(());
     }
     while mark_due(&app.pool, now).await? {}
-    // Asked of the rows, so that what a sweep cut short left marked, or a
-    // copy stored so, is cleared too.
+    // Asked of the rows, so that what a sweep cut short left marked is
+    // cleared too.
     let mut conn = app.pool.acquire().await?;
     let spaces: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT space FROM messages m
@@ -434,19 +395,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lifetime_ends_at_the_full_hour_here_and_on_a_copy() {
+    fn a_lifetime_ends_at_the_full_hour() {
         let at = 1_800_000_123;
         for after in [1, 300, 86_400, 31_536_000, LONGEST_SECONDS] {
             let ends = expires_at(at, after).unwrap();
             let exact = at as i64 + i64::from(after);
             assert!(ends % HOUR == 0 && ends >= exact && ends - exact < HOUR);
-            let told = lifetime(at as i64, Some(ends));
-            assert_eq!(expires_at(at, told), Some(ends), "{after}");
         }
         assert_eq!(expires_at(at, 0), None);
         assert_eq!(expires_at(at, LONGEST_SECONDS + 1), None);
         assert_eq!(expires_at(u64::MAX, 1), None);
-        assert_eq!(lifetime(at as i64, None), 0);
     }
 
     fn waiting(disappearing: Option<u64>, then: u64) -> Clock {
@@ -469,13 +427,11 @@ mod tests {
     #[test]
     fn no_message_is_over_while_deleting_is_held_off() {
         let now = 1_800_000_000;
-        let over = |ran, at: u64| waiting(ran, now).over(Some(at as i64), now);
-        assert!(over(None, now) && !over(None, now + 1));
-        assert!(!over(Some(3_599), now));
-        assert!(waiting(Some(3_599), now - 1).over(Some(now as i64), now));
+        assert!(waiting(None, now).is_likely(now));
+        assert!(!waiting(Some(3_599), now).is_likely(now));
+        assert!(waiting(Some(3_599), now - 1).is_likely(now));
         // By a clock that is further on than it can be.
-        assert!(!waiting(None, now).over(Some(1), now + 3_700));
-        assert!(!waiting(None, now).over(None, now));
+        assert!(!waiting(None, now).is_likely(now + 3_700));
     }
 
     #[test]

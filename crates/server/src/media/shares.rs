@@ -1,8 +1,7 @@
 //! What files outside this server's community may take of the media cap: a
 //! part is kept for the community, one of the rest for its members, and no
-//! holder (a person, a server copied from) takes more than a share of what
-//! is left, so that nobody's files, meant to or not, leave the others no
-//! room.
+//! person takes more than a share of what is left, so that nobody's files,
+//! meant to or not, leave the others no room.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,21 +22,17 @@ use crate::uploaders::Uploaders;
 /// still has most of the cap for that.
 const COMMUNITY_PART: u64 = 4;
 /// The part of the rest kept for members of the community, so accounts
-/// anyone may open, or another server's copies, never leave them nothing
-/// for their conversations: a quarter.
+/// anyone may open never leave them nothing for their conversations: a
+/// quarter.
 const MEMBERS_PART: u64 = 4;
 /// What one member of the community may hold outside it, as a multiple of
 /// what is free there then: one alone up to four fifths of it, two up to
 /// 4/9 each.
 const MEMBER_HOLDS: f64 = 4.0;
-/// The same for someone who isn't a member (anyone who signed up, or a
-/// contact from another server), of what isn't kept for members: a fifth
-/// alone, 2 GB at the default cap, and twenty such accounts together leave
-/// a sixth.
+/// The same for someone who isn't a member (anyone who signed up), of what
+/// isn't kept for members: a fifth alone, 2 GB at the default cap, and twenty
+/// such accounts together leave a sixth.
 const OTHER_HOLDS: f64 = 0.25;
-/// As `OTHER_HOLDS`, for all copies of conversations from one other server,
-/// which may be the home of many people here: half alone.
-const SERVER_HOLDS: f64 = 1.0;
 /// How long the sums of files outside the community serve, and how long to
 /// refuse by: over a million files, reading them takes a quarter of a
 /// second.
@@ -50,32 +45,12 @@ const FIRST_MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
 /// The file in the media folder noting since when there are parts.
 const PARTS_SINCE: &str = ".parts-since";
 
-/// Whose files outside the community are counted together.
-pub enum Holder<'a> {
-    /// What this person uploaded, sent or not; whether they are in the
-    /// community.
-    Person(&'a PublicKey, bool),
-    /// The files in copies from this server, as it sent them, and the
-    /// member of the community the copy is charged to, if one is.
-    Server(&'a str, Option<&'a PublicKey>),
-}
-
-impl Holder<'_> {
-    /// Whether the files are a member's of this server's community.
-    fn member(&self) -> bool {
-        matches!(self, Self::Person(_, true) | Self::Server(_, Some(_)))
-    }
-}
-
-/// As the log names them. Which person or server it is would tell, with what
-/// is stored, who sent the files there.
-impl std::fmt::Display for Holder<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Person(..) => f.write_str("one person"),
-            Self::Server(..) => f.write_str("one server"),
-        }
-    }
+/// Whose files outside the community are counted together: what this person
+/// uploaded, sent or not.
+pub struct Holder<'a> {
+    pub who: &'a PublicKey,
+    /// Whether they are in the community.
+    pub member: bool,
 }
 
 /// Why a file outside the community isn't taken.
@@ -86,13 +61,11 @@ pub enum NoRoom {
     Share,
 }
 
-/// What is held outside the community: by all, by a holder, and by the
-/// account a copy is charged to.
+/// What is held outside the community: by all, and by a holder.
 #[derive(Clone, Copy, Default)]
 struct Held {
     all: u64,
     own: u64,
-    account: u64,
 }
 
 /// What one holds, and of it what they held before there were parts.
@@ -120,8 +93,6 @@ struct Sums {
     /// By what the rows hold of them ([`crate::uploaders`]), and what was
     /// taken since by the account.
     people: HashMap<Vec<u8>, Sum>,
-    servers: HashMap<String, Sum>,
-    accounts: HashMap<Vec<u8>, Sum>,
     /// What was taken since that the next reading may miss.
     taken: Vec<Counted>,
     /// Whether rows are being read just now.
@@ -133,9 +104,7 @@ struct Sums {
 /// What a [`Taken`] counts in.
 struct Counted {
     nth: u64,
-    person: Option<Vec<u8>>,
-    server: Option<String>,
-    account: Option<Vec<u8>>,
+    person: Vec<u8>,
     size: u64,
     /// Stored while rows were being read, which may not have found it.
     stored: bool,
@@ -189,15 +158,7 @@ impl Sums {
     /// Does `change` to each sum that `taken` counts in.
     fn change(&mut self, taken: &Counted, change: impl Fn(&mut Sum)) {
         change(&mut self.all);
-        if let Some(person) = &taken.person {
-            change(self.people.entry(person.clone()).or_default());
-        }
-        if let Some(server) = &taken.server {
-            change(self.servers.entry(server.clone()).or_default());
-        }
-        if let Some(account) = &taken.account {
-            change(self.accounts.entry(account.clone()).or_default());
-        }
+        change(self.people.entry(taken.person.clone()).or_default());
     }
 
     /// Rows are about to be read: they hold all that is stored by now.
@@ -219,10 +180,9 @@ impl Sums {
         *self = read;
     }
 
-    /// What `holder` holds, where what was held before the parts doesn't
-    /// count if `spared`.
-    /// `theirs`: what the rows hold of a person.
-    fn held(&self, holder: &Holder<'_>, theirs: &[Vec<u8>], spared: bool) -> Held {
+    /// What the person whose uploads the rows hold as `theirs` holds, where
+    /// what was held before the parts doesn't count if `spared`.
+    fn held(&self, theirs: &[Vec<u8>], spared: bool) -> Held {
         let of = |sum: Option<&Sum>| {
             let sum = sum.copied().unwrap_or_default();
             if spared {
@@ -231,17 +191,9 @@ impl Sums {
                 sum.all
             }
         };
-        let account = |a: &PublicKey| of(self.accounts.get(a.as_bytes().as_slice()));
         Held {
             all: self.all.all,
-            own: match holder {
-                Holder::Person(..) => theirs.iter().map(|mark| of(self.people.get(mark))).sum(),
-                Holder::Server(s, _) => of(self.servers.get(*s)),
-            },
-            account: match holder {
-                Holder::Server(_, Some(a)) => account(a),
-                _ => 0,
-            },
+            own: theirs.iter().map(|mark| of(self.people.get(mark))).sum(),
         }
     }
 }
@@ -343,23 +295,93 @@ impl Shares {
 
     /// Counts `size` more bytes outside the community as `holder`'s, if they
     /// fit at `now` beside what is there and within what `holder` may hold of it:
-    /// from now on, so that of many at once no more are taken than fit.
+    /// from now on, so that of many at once no more are taken than fit. Reads
+    /// without the `media_usage` row's lock, so uploads never wait for each
+    /// other's sums.
     pub async fn take(
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
         now: u64,
     ) -> Result<Result<Taken, NoRoom>, ServerError> {
-        self.room(holder, size, now, |sums| self.count(sums, holder, size))
-            .await
+        // Most uploads stop here: were every file here this holder's, they
+        // would still be within their share, those being stored included.
+        let before = *self.storing.lock().expect("storing lock");
+        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
+            .fetch_one(&self.pool)
+            .await?;
+        let used = used as u64;
+        {
+            let mut sums = self.sums.lock().expect("sums lock");
+            let since = self.storing.lock().expect("storing lock").ever - before.ever;
+            let most = used + before.now + since;
+            let all_theirs = Held {
+                all: most,
+                own: most,
+            };
+            if self.fits(holder, size, used, all_theirs, false).is_ok() {
+                return Ok(Ok(self.count(&mut sums, holder, size)));
+            }
+        }
+        let mut no = NoRoom::Full;
+        let mut held = Held::default();
+        // A refusal goes by sums as they are now.
+        for within in [None, Some(SUMS_KEPT_TO_REFUSE), Some(Duration::ZERO)] {
+            match (within, self.age()) {
+                (None, Some(age)) => {
+                    if age >= SUMS_KEPT {
+                        self.read_behind();
+                    }
+                }
+                _ => self.read(within.unwrap_or(SUMS_KEPT_TO_REFUSE)).await?,
+            }
+            let theirs = self.uploaders.marks(holder.who).theirs;
+            let _judging = self.judging.read().await;
+            let sent = self.sent.by(holder.who, now).await;
+            let mut sums = self.sums.lock().expect("sums lock");
+            let past = self.was_past(&sums, holder.member, now);
+            held = sums.held(&theirs, self.first_month(now));
+            let way = self.way().get(holder.who).copied().unwrap_or_default();
+            held.own = held.own.saturating_add(sent).saturating_add(way);
+            // What they sent may be gone, deleted by others: they are
+            // refused for no more than conversations hold just now.
+            let most = held.all.saturating_add(way);
+            let again = held.own > most || sums.doubtful;
+            if within == Some(Duration::ZERO) {
+                held.own = held.own.min(most);
+            }
+            match self.fits(holder, size, used, held, past) {
+                Ok(()) => return Ok(Ok(self.count(&mut sums, holder, size))),
+                Err(e) => no = e,
+            }
+            if within.is_some() && !again {
+                break;
+            }
+        }
+        let full = matches!(no, NoRoom::Full);
+        let whose = match full {
+            true => String::new(),
+            false => hex(holder.who.as_bytes()),
+        };
+        if self.refused.first(whose, Instant::now()) {
+            if full {
+                tracing::warn!(
+                    used = held.all,
+                    of = self.part(holder.member),
+                    "files outside the community are refused: the media cap (MOOSE_MEDIA_MAX_GB) has no room left for them beside what is kept for the community and its members"
+                );
+            } else {
+                tracing::warn!(
+                    used = held.all,
+                    of = self.part(holder.member),
+                    "files outside the community are refused for one person, who has their share of what is left; raise MOOSE_MEDIA_MAX_GB for more room"
+                );
+            }
+        }
+        Ok(Err(no))
     }
 
     fn count(self: &Arc<Self>, sums: &mut Sums, holder: &Holder<'_>, size: u64) -> Taken {
-        let key = |k: &PublicKey| k.as_bytes().to_vec();
-        let (person, server, account) = match holder {
-            Holder::Person(p, _) => (Some(key(p)), None, None),
-            Holder::Server(s, account) => (None, Some((*s).to_owned()), account.map(key)),
-        };
         let nth = {
             let mut storing = self.storing.lock().expect("storing lock");
             storing.now += size;
@@ -369,9 +391,7 @@ impl Shares {
         };
         let counted = Counted {
             nth,
-            person,
-            server,
-            account,
+            person: holder.who.as_bytes().to_vec(),
             size,
             stored: false,
         };
@@ -442,117 +462,6 @@ impl Shares {
         });
     }
 
-    /// Whether [`Shares::take`] would take `size` more bytes of `holder`'s.
-    pub async fn fit(
-        self: &Arc<Self>,
-        holder: &Holder<'_>,
-        size: u64,
-        now: u64,
-    ) -> Result<bool, ServerError> {
-        Ok(self.room(holder, size, now, |_| ()).await?.is_ok())
-    }
-
-    /// Reads without the `media_usage` row's lock, so uploads never wait for
-    /// each other's sums.
-    async fn room<T>(
-        self: &Arc<Self>,
-        holder: &Holder<'_>,
-        size: u64,
-        now: u64,
-        take: impl Fn(&mut Sums) -> T,
-    ) -> Result<Result<T, NoRoom>, ServerError> {
-        // Most uploads stop here: were every file here this holder's, they
-        // would still be within their share, those being stored included.
-        let before = *self.storing.lock().expect("storing lock");
-        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
-            .fetch_one(&self.pool)
-            .await?;
-        let used = used as u64;
-        {
-            let mut sums = self.sums.lock().expect("sums lock");
-            let since = self.storing.lock().expect("storing lock").ever - before.ever;
-            let most = used + before.now + since;
-            let all_theirs = Held {
-                all: most,
-                own: most,
-                account: most,
-            };
-            if self.fits(holder, size, used, all_theirs, false).is_ok() {
-                return Ok(Ok(take(&mut sums)));
-            }
-        }
-        let mut no = NoRoom::Full;
-        let mut held = Held::default();
-        let mut again = false;
-        // A refusal goes by sums as they are now.
-        for within in [None, Some(SUMS_KEPT_TO_REFUSE), Some(Duration::ZERO)] {
-            match (within, self.age()) {
-                (None, Some(age)) => {
-                    if age >= SUMS_KEPT {
-                        self.read_behind();
-                    }
-                }
-                _ => self.read(within.unwrap_or(SUMS_KEPT_TO_REFUSE)).await?,
-            }
-            let theirs = match holder {
-                Holder::Person(p, _) => self.uploaders.marks(p).theirs,
-                Holder::Server(..) => Vec::new(),
-            };
-            let _judging = self.judging.read().await;
-            let sent = match holder {
-                Holder::Person(p, _) => self.sent.by(p, now).await,
-                Holder::Server(..) => 0,
-            };
-            let mut sums = self.sums.lock().expect("sums lock");
-            let past = self.was_past(&sums, holder.member(), now);
-            held = sums.held(holder, &theirs, self.first_month(now));
-            if let Holder::Person(p, _) = holder {
-                let way = self.way().get(*p).copied().unwrap_or_default();
-                held.own = held.own.saturating_add(sent).saturating_add(way);
-                // What they sent may be gone, deleted by others: they are
-                // refused for no more than conversations hold just now.
-                let most = held.all.saturating_add(way);
-                again = held.own > most;
-                if within == Some(Duration::ZERO) {
-                    held.own = held.own.min(most);
-                }
-            }
-            again |= sums.doubtful;
-            match self.fits(holder, size, used, held, past) {
-                Ok(()) => return Ok(Ok(take(&mut sums))),
-                Err(e) => no = e,
-            }
-            if within.is_some() && !again {
-                break;
-            }
-        }
-        let full = matches!(no, NoRoom::Full);
-        let whose = match holder {
-            _ if full => String::new(),
-            Holder::Person(p, _) => hex(p.as_bytes()),
-            Holder::Server(s, _) => (*s).to_owned(),
-        };
-        if self.refused.first(whose, Instant::now()) {
-            if full {
-                tracing::warn!(
-                    used = held.all,
-                    of = self.part(holder.member()),
-                    "files outside the community are refused: the media cap (MOOSE_MEDIA_MAX_GB) has no room left for them beside what is kept for the community and its members"
-                );
-            } else {
-                tracing::warn!(
-                    %holder,
-                    // Of a person, it would tell what they sent.
-                    holds = matches!(holder, Holder::Server(..)).then_some(held.own),
-                    used = held.all,
-                    of = self.part(holder.member()),
-                    "files outside the community are refused for one holder, who has their share of what is left; raise MOOSE_MEDIA_MAX_GB for more room"
-                );
-            }
-        }
-        Ok(Err(no))
-    }
-
     /// What of the cap files outside the community may fill: a member's, or
     /// anyone else's.
     fn part(&self, member: bool) -> u64 {
@@ -592,23 +501,17 @@ impl Shares {
         } else {
             // What would stay free, of the cap too: the community may have
             // filled more than the part kept for it.
-            self.part(holder.member()).saturating_sub(held.all)
+            self.part(holder.member).saturating_sub(held.all)
         };
         let free = part
             .min(self.cap.saturating_sub(used))
             .checked_sub(size)
             .ok_or(NoRoom::Full)? as f64;
-        let within = |own: u64, holds: f64| own.saturating_add(size) as f64 <= free * holds;
-        let fits = match holder {
-            Holder::Person(_, true) => within(held.own, MEMBER_HOLDS),
-            Holder::Person(_, false) => within(held.own, OTHER_HOLDS),
-            // A stranger may have had a member's conversation copied: what
-            // is charged to one member leaves the others room too.
-            Holder::Server(_, account) => {
-                within(held.own, SERVER_HOLDS)
-                    && (account.is_none() || within(held.account, SERVER_HOLDS))
-            }
+        let holds = match holder.member {
+            true => MEMBER_HOLDS,
+            false => OTHER_HOLDS,
         };
+        let fits = held.own.saturating_add(size) as f64 <= free * holds;
         if fits { Ok(()) } else { Err(NoRoom::Share) }
     }
 
@@ -637,23 +540,13 @@ impl Shares {
         if self.age().is_some_and(|age| age < within) {
             return Ok(());
         }
-        // A copied file never had an upload token; who the other server
-        // says uploaded it, and when, is only its word. One with neither is
-        // a copy's note of a file it lacks, and takes no room. One sent in a
-        // conversation names nobody, and is among all of them alone.
-        type Row = (Option<Vec<u8>>, Option<String>, Option<Vec<u8>>, bool, i64);
+        // One sent in a conversation names nobody, and is among all of them
+        // alone.
+        type Row = (Option<Vec<u8>>, bool, i64);
         self.sums.lock().expect("sums lock").reading();
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT CASE WHEN b.token_expires <> 0 THEN nullif(b.uploader, '') END,
-               CASE WHEN b.token_expires = 0 THEN s.moved_from END,
-               CASE WHEN b.token_expires = 0 THEN s.creator END,
-               CASE WHEN b.token_expires <> 0 THEN b.created_at
-                    ELSE coalesce(extract(epoch FROM s.created_at)::bigint, 0) END < $1,
-               sum(b.size)::bigint
-             FROM blobs b LEFT JOIN spaces s ON s.id = b.space
-             WHERE b.space <> 0 AND NOT b.removed AND NOT b.doomed
-               AND (b.complete OR b.token_expires <> 0)
-             GROUP BY 1, 2, 3, 4",
+            "SELECT nullif(uploader, ''), created_at < $1, sum(size)::bigint FROM blobs
+             WHERE space <> 0 AND NOT removed AND NOT doomed GROUP BY 1, 2",
         )
         .bind(self.since.as_secs() as i64)
         .fetch_all(&self.pool)
@@ -662,17 +555,11 @@ impl Shares {
             read_at: Some(Instant::now()),
             ..Sums::default()
         };
-        for (person, server, account, before, size) in rows {
+        for (person, before, size) in rows {
             let size = size as u64;
             sums.all.add(size, before);
             if let Some(person) = person {
                 sums.people.entry(person).or_default().add(size, before);
-            }
-            if let Some(server) = server {
-                sums.servers.entry(server).or_default().add(size, before);
-            }
-            if let Some(account) = account {
-                sums.accounts.entry(account).or_default().add(size, before);
             }
         }
         self.sums.lock().expect("sums lock").now(sums);
@@ -697,7 +584,7 @@ impl Shares {
                 used = all,
                 of,
                 days_left = left.as_secs().div_ceil(86_400),
-                "files in conversations fill more of the media cap than they may from this version on: three quarters, and nine sixteenths before those of people outside the community and copies from other servers are refused. They are still taken for the days left, and refused after that until they fit: raise MOOSE_MEDIA_MAX_GB if the disk has room"
+                "files in conversations fill more of the media cap than they may from this version on: three quarters, and nine sixteenths before those of people outside the community are refused. They are still taken for the days left, and refused after that until they fit: raise MOOSE_MEDIA_MAX_GB if the disk has room"
             );
         }
         Ok(())
@@ -738,14 +625,7 @@ mod tests {
         shares.sums.lock().unwrap().people.insert(key, sum);
         let sending = shares.sending(&who, 3);
         assert_eq!(sending.unsent, [(who.as_bytes().to_vec(), 0)]);
-        let held = |sums: &Sums| {
-            sums.held(
-                &Holder::Person(&who, false),
-                &[who.as_bytes().to_vec()],
-                true,
-            )
-            .own
-        };
+        let held = |sums: &Sums| sums.held(&[who.as_bytes().to_vec()], true).own;
         assert_eq!(held(&shares.sums.lock().unwrap()), 0);
     }
 
@@ -755,7 +635,10 @@ mod tests {
     async fn a_file_taken_while_the_sums_are_read_counts() {
         let shares = shares().await;
         let who = moose_crypto::keys::SigningKey::from_seed(&[1; 32]).public();
-        let holder = Holder::Person(&who, false);
+        let holder = Holder {
+            who: &who,
+            member: false,
+        };
         let sums = || shares.sums.lock().unwrap();
         let take = |size| shares.count(&mut sums(), &holder, size);
         let (before, dropped) = (take(1), take(2));

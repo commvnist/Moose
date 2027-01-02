@@ -18,7 +18,7 @@ interface Invite {
 }
 
 /// Whether this account is at `host` already: at home there, or as a member.
-const isIn = (host: string) => host === location.host || !!client.screen()?.servers.some((s) => s.host.split("!")[0] === host);
+const isIn = (host: string) => host === location.host || !!client.screen()?.servers.some((s) => s.host === host);
 
 /// Has the worker keep the door that `invite` holds, if any.
 const keepDoor = ({ host, door }: Invite) => (door ? client.request({ op: "door", host, door }) : Promise.resolve());

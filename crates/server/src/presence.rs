@@ -82,7 +82,7 @@ impl Connected {
                 let decided = tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
                     if !status::hides(&app, &identity).await {
-                        for space in status::hosted(&app, &identity).await {
+                        for space in status::among(&app, &identity).await {
                             space.statuses.note_shown(&identity);
                         }
                     }
@@ -102,7 +102,7 @@ impl Connected {
 /// How long members aren't told yet of `identity`, signing in, if at all.
 /// Stores that they appear offline where nothing is known.
 async fn undecided(app: &App, identity: &PublicKey, said: Hidden) -> Option<Duration> {
-    let spaces = status::hosted(app, identity).await;
+    let spaces = status::among(app, identity).await;
     match said {
         Hidden::No => {
             if !status::hides(app, identity).await {
@@ -198,7 +198,7 @@ pub(crate) fn is_shown(app: &App, identity: &PublicKey) -> bool {
 /// learn nothing of who uses the server's conversations.
 pub(crate) async fn announce(app: &App, identity: PublicKey, online: bool) {
     let hides = status::hides(app, &identity).await;
-    for space in status::hosted(app, &identity).await {
+    for space in status::among(app, &identity).await {
         app.events.room().await;
         // Meanwhile it may have come or gone again, which is told by itself:
         // this, told later, would be what members go on seeing.
@@ -236,13 +236,8 @@ pub(crate) async fn joined(app: &App, space: &CommunityService, identity: Public
     }
 }
 
-/// The members of `space` who are connected and don't appear offline; none
-/// where this server only keeps a copy, since who is there is its hub's to
-/// tell.
+/// The members of `space` who are connected and don't appear offline.
 pub(crate) async fn online(app: &App, space: &CommunityService) -> Vec<PublicKey> {
-    if space.moved_refusal().await.is_some() {
-        return Vec::new();
-    }
     status::settle(app, space).await;
     let connected = shown(app).into_iter().collect();
     let mut online = space.members_among(&connected).await;

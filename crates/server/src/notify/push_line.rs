@@ -166,7 +166,7 @@ pub(crate) async fn keep(
     .bind(random_bytes::<16>().as_slice())
     .execute(&mut *tx)
     .await?;
-    let (owner, line) = (app.peers.owner(), *line);
+    let (owner, line) = (app.owned(), *line);
     told::commit_and_tell(&app.pool, tx, async move {
         if let Some(app) = owner {
             app.lines.look(&line);

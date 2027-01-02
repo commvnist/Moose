@@ -983,7 +983,7 @@ impl Statuses {
 
     fn post_status(&mut self, around: &Around<'_>, out: &mut Out) {
         let now_ms = around.clock.now_ms;
-        if self.posting || now_ms < self.again_at || around.session.is_reading() {
+        if self.posting || now_ms < self.again_at {
             return;
         }
         let hidden = self.hidden_to_post();
@@ -1097,7 +1097,7 @@ impl Statuses {
             Reading::Rest { at, asked, .. } if !asked => Some(*at),
             _ => None,
         };
-        let posts = (!self.posting && !around.session.is_reading())
+        let posts = (!self.posting)
             .then(|| {
                 let hidden = self.hidden_to_post();
                 if hidden.is_some_and(|h| h || self.own_known()) {

@@ -3,8 +3,7 @@ use super::*;
 use moose_identity::address::Address;
 use moose_identity::identity::{self, DocumentContent, sign_document, sign_rotation};
 use moose_log::community::{
-    EntryError, FAILOVER_AFTER_SECONDS, check_lengths, invite_code_hash, open_entry, sign_entry,
-    sign_entry_with,
+    EntryError, check_lengths, invite_code_hash, open_entry, sign_entry, sign_entry_with,
 };
 use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change as PbChange;
@@ -510,82 +509,6 @@ fn an_entry_whose_names_key_breaks_its_rules_is_still_given_back() {
         let entry = with_step(&owner, &entry, pb::NamesKeyStep::default());
         n.log.state.check_relayed(&entry, &owner.id()).unwrap();
         assert!(n.log.state.check_new(&entry).is_err());
-    }
-}
-
-#[test]
-fn a_ban_reason_carried_from_a_lost_side_stays_readable_under_the_key_named_there() {
-    let (at_fork, [owner, bob, carol, _]) = community_kept_on_b();
-    let mut n = Named::on(at_fork, &owner);
-    let at_fork = n.log.clone();
-    let mut new = at_fork.clone();
-    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
-    let head = at_fork.state.head_sequence;
-    new.by(&owner, failover("b.example", 7, head, reports));
-    // An invite revoked there: its link may hold the key used here.
-    let mut revoking = at_fork.clone();
-    let code_hash = revoking.state.invites.keys().next().unwrap().to_vec();
-    let revoke = PbChange::RevokeInvite(pb::RevokeInvite { code_hash });
-    revoking.by(&owner, revoke);
-    let mut with_revoked = new.clone();
-    assert!(!with_revoked.state.names_key_due);
-    let entries = after_fork(&revoking, &at_fork);
-    with_revoked.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
-    assert!(with_revoked.state.names_key_due);
-
-    let entry = n.signed(&owner, ban_for(&carol, "spam"), true);
-    n.take(entry);
-    let entries = after_fork(&n.log, &at_fork);
-    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
-    let c = &new.state;
-    // That key opens what it sealed there, and seals nothing written here.
-    assert_eq!(c.names_key_newest, at_fork.state.names_key_newest);
-    assert!(c.names_key_due);
-    let shown = shown(c, &NamesKeys::of(c, [n.key]));
-    assert_eq!(shown.bans[&carol.id()], "spam");
-}
-
-/// A link carries the key of the side that went on, which opens the names
-/// written there.
-#[test]
-fn the_newest_key_held_is_the_logs_own_whatever_a_lost_side_named() {
-    let (at_fork, [owner, bob, carol, _]) = community_kept_on_b();
-    let mut lost = Named::on(at_fork, &owner);
-    let at_fork = lost.log.clone();
-    let mut new = Named {
-        log: at_fork.clone(),
-        key: lost.key,
-    };
-    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
-    let head = at_fork.state.head_sequence;
-    new.log.by(&owner, failover("b.example", 7, head, reports));
-    let entry = new.signed(&owner, channel("plans", 0), true);
-    new.take(entry);
-    let entry = lost.signed(&owner, ban_for(&carol, "spam"), true);
-    lost.take(entry);
-    let entries = after_fork(&lost.log, &at_fork);
-    new.log
-        .by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
-    let c = &new.log.state;
-    for given in [[lost.key, new.key], [new.key, lost.key]] {
-        let mut keys = NamesKeys::of(c, given);
-        assert_eq!(keys.newest(c), Some(new.key));
-        // The next key opens both.
-        let (key, step) = next_step(&owner.key, c, &keys);
-        let entry = sign_entry_with(
-            &owner.key,
-            c.head_sequence + 1,
-            Some(c.head_hash),
-            c.head_time + 10,
-            channel("next", 0),
-            Some(step),
-            Vec::new(),
-        );
-        let mut c = c.clone();
-        c.check_new(&entry).unwrap();
-        c.apply(&entry).unwrap();
-        assert!(keys.learn(&c, key));
-        assert_eq!(keys.roots(), [key]);
     }
 }
 

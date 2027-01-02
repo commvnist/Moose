@@ -2,15 +2,12 @@
 //! do next, and a reference that matches the server's log line, so a person
 //! reporting a problem can quote it.
 
-use moose_log::community::Hub;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
-    /// With `SpaceMoved`: where the space's log names its hub now.
-    pub moved_to: Option<Box<Hub>>,
     /// With `DeviceRevoked` at sign-in: the document that leaves it out.
     pub newest_document: Option<Box<Signed>>,
     /// With `RateLimited` to a change of a group: when to come back.
@@ -26,7 +23,6 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
-            moved_to: None,
             newest_document: None,
             wait_ms: 0,
             slow_mode_seconds: 0,
@@ -82,14 +78,6 @@ impl ApiError {
         }
     }
 
-    /// A write to, or the opening of, a conversation still moving here.
-    pub fn landing() -> Self {
-        Self::new(
-            ErrorCode::SpaceMoving,
-            "This conversation is moving to this server. The app will open it here in a moment.",
-        )
-    }
-
     /// A conversation set aside here (`ServerError::SetAside`).
     pub fn set_aside() -> Self {
         Self::new(
@@ -111,12 +99,6 @@ impl ApiError {
             code: self.code as i32,
             message: self.message.clone(),
             reference,
-            moved_domain: self
-                .moved_to
-                .as_ref()
-                .map(|h| h.domain.to_string())
-                .unwrap_or_default(),
-            moved_space: self.moved_to.as_ref().map_or(0, |h| h.space),
             newest_document: self.newest_document.as_deref().cloned(),
             wait_ms: self.wait_ms,
             slow_mode_seconds: self.slow_mode_seconds,

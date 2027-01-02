@@ -12,7 +12,7 @@ import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
 import type { Keeper, Space } from "./conn";
 import { info, keysOf } from "./document";
-import { findSpace, me, saved, sessionIn } from "./state";
+import { findSpace, me, saved } from "./state";
 
 /// Who an address or a friend link names.
 export type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
@@ -76,7 +76,7 @@ export function forgetHomeAway(domain: string) {
 
 /// Who `id` was in `k`, as last known, where they aren't a member now.
 export function formerOf(k: Keeper, id: string): Former | undefined {
-  const session = sessionIn(k);
+  const { session } = k;
   if (!session) return undefined;
   return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
 }

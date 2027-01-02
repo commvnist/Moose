@@ -84,7 +84,6 @@ class Server {
       MOOSE_WEB_ORIGIN: this.origin,
       MOOSE_WEB_DIR: this.app,
       MOOSE_MEDIA_DIR: media,
-      MOOSE_PEER_ORIGINS: this.world.servers.map((s) => `${s.host}=http://127.0.0.1:${s.port}`).join(","),
     };
   }
 

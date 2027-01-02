@@ -188,36 +188,11 @@ impl TestServer {
         Self::start_listening(listener, pool, configure).await
     }
 
-    /// As [`TestServer::start_configured`], on `listener`: servers that
-    /// must reach each other are each given the other's address first.
+    /// As [`TestServer::start_configured`], on `listener`.
     pub async fn start_listening(
         listener: tokio::net::TcpListener,
         pool: PgPool,
         configure: impl FnOnce(&mut Config),
-    ) -> Self {
-        let (_, go) = tokio::sync::watch::channel(true);
-        let server = Self::start_listening_once(listener, pool, configure, go).await;
-        server.swept().await;
-        server
-    }
-
-    /// Waits until the upkeep at start, which is the hourly one, is over, so
-    /// that it deletes nothing of what a test stores and nobody lists yet.
-    async fn swept(&self) {
-        let mut swept = self.app.swept.subscribe();
-        let over = swept.wait_for(|swept| *swept);
-        let over = tokio::time::timeout(PATIENCE, over).await;
-        over.expect("the upkeep at start ends within 2 minutes")
-            .unwrap();
-    }
-
-    /// As [`TestServer::start_listening`], serving (and running its rounds
-    /// with other servers) only once `go` is true.
-    async fn start_listening_once(
-        listener: tokio::net::TcpListener,
-        pool: PgPool,
-        configure: impl FnOnce(&mut Config),
-        mut go: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         let mut config = Config::from_lookup(|name| match name {
             "MOOSE_DOMAIN" => Some(DOMAIN.into()),
@@ -243,23 +218,32 @@ impl TestServer {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let app = started.app.clone();
         let task = tokio::spawn(async move {
-            if go.wait_for(|go| *go).await.is_err() {
-                return;
-            }
             moose_server::serve(listener, app, async {
                 let _ = stopped.await;
             })
             .await
             .unwrap();
         });
-        TestServer {
+        let server = TestServer {
             addr,
             pool,
             claim_token: started.claim_token,
             app: started.app,
             stop: Some(stop),
             task,
-        }
+        };
+        server.swept().await;
+        server
+    }
+
+    /// Waits until the upkeep at start, which is the hourly one, is over, so
+    /// that it deletes nothing of what a test stores and nobody lists yet.
+    async fn swept(&self) {
+        let mut swept = self.app.swept.subscribe();
+        let over = swept.wait_for(|swept| *swept);
+        let over = tokio::time::timeout(PATIENCE, over).await;
+        over.expect("the upkeep at start ends within 2 minutes")
+            .unwrap();
     }
 
     /// Starts a server on a fresh database with `configure`'s settings,
@@ -682,7 +666,6 @@ impl Client {
                 after: all.len().saturating_sub(1) as u64,
                 from_start: all.is_empty(),
                 limit: 500,
-                reads_take_over: true,
             });
             let page = match self.request(request).await? {
                 Reply::Entries(e) => e.entries,
@@ -806,93 +789,6 @@ pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, P
     (server, owner, client)
 }
 
-/// Makes `person`, signed in here at least once, a home account of
-/// `server`, as registering would.
-/// Servers named `domains`, with hub moves on, each reaching the others
-/// at their test addresses.
-pub async fn servers(domains: &[&str]) -> Vec<TestServer> {
-    servers_with(domains, |_| {}).await
-}
-
-/// As [`servers`], each also configured by `configure`.
-pub async fn servers_with(
-    domains: &[&str],
-    configure: impl Fn(&mut Config) + Clone,
-) -> Vec<TestServer> {
-    servers_each(domains, |_, _, c| configure(c)).await
-}
-
-/// As [`servers`], started in order, the `i`th also configured by
-/// `configure(i, the servers started before it, its config)`.
-pub async fn servers_each(
-    domains: &[&str],
-    configure: impl Fn(usize, &[TestServer], &mut Config),
-) -> Vec<TestServer> {
-    let mut listeners = Vec::new();
-    for _ in domains {
-        listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
-    }
-    let origins: Vec<(moose_core::address::Host, url::Url)> = domains
-        .iter()
-        .zip(&listeners)
-        .map(|(d, l)| {
-            let origin = format!("http://{}", l.local_addr().unwrap());
-            (
-                moose_core::address::Host::parse(d).unwrap(),
-                origin.parse().unwrap(),
-            )
-        })
-        .collect();
-    // None serves before all are started: a server's rounds with the
-    // others start as it serves, and a peer's card that can't be read
-    // while that peer is still starting isn't read again for a minute.
-    let (go, waiting) = tokio::sync::watch::channel(false);
-    let mut started: Vec<TestServer> = Vec::new();
-    for (i, (domain, listener)) in domains.iter().zip(listeners).enumerate() {
-        let origins = origins.clone();
-        let server = TestServer::start_listening_once(
-            listener,
-            fresh_database().await,
-            |c| {
-                c.domain = moose_core::address::Host::parse(domain).unwrap();
-                c.hub_moves = true;
-                c.peer_origins = origins.into_iter().collect();
-                configure(i, &started, c);
-            },
-            waiting.clone(),
-        )
-        .await;
-        started.push(server);
-    }
-    go.send_replace(true);
-    for server in &started {
-        server.swept().await;
-    }
-    started
-}
-
-/// Waits until each of `servers` set in a network holds its list: one
-/// kept there holds it from the start, one joined once its rounds, which
-/// start as it serves, read it from the keeper. Until then it takes no
-/// server for a network peer.
-pub async fn until_networks_held(servers: &[TestServer]) {
-    let started = std::time::Instant::now();
-    for server in servers.iter().filter(|s| s.app.config.network.is_some()) {
-        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM network_lists)")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap()
-        {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "{} didn't read its network's list within 30 seconds",
-                server.app.config.domain
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-}
-
 /// What the server logs, kept for the test to read.
 #[derive(Clone, Default)]
 pub struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -962,76 +858,6 @@ impl Log {
     }
 }
 
-/// Stores, for `space` on `server`, a group with two commits (one with a
-/// welcome and a tree), a segment, three messages from `first_id` on (one
-/// carrying a file) and the file itself, as delivery would have.
-pub async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag: u8) {
-    let pool = &server.pool;
-    let space = space as i64;
-    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 3, 3, 0)")
-        .bind(space)
-        .execute(pool)
-        .await
-        .unwrap();
-    for (epoch, welcome, tree) in [
-        (1i64, None, None),
-        (2, Some(vec![tag, 2]), Some(vec![tag, 3])),
-    ] {
-        sqlx::query(
-            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence)
-             VALUES ($1, 5, $2, $3, $4, $5, 3)",
-        )
-        .bind(space)
-        .bind(epoch)
-        .bind(vec![tag, epoch as u8])
-        .bind(welcome)
-        .bind(tree)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
-         VALUES ($1, 5, 0, 5, 0)",
-    )
-    .bind(space)
-    .execute(pool)
-    .await
-    .unwrap();
-    for n in 0..3 {
-        sqlx::query(
-            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control, send_id)
-             VALUES ($1, $2, 5, $3, 2, $4, $5, $6, $7)",
-        )
-        .bind(first_id + n)
-        .bind(space)
-        .bind(vec![tag; 32])
-        .bind(vec![tag, n as u8, 9])
-        .bind(1_700_000_000 + n)
-        .bind(n == 1)
-        .bind((n == 0).then(|| vec![tag; 16]))
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    let blob = [tag; 16];
-    sqlx::query(
-        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash,
-                            complete, message, attached_at, created_at)
-         VALUES ($1, $2, 5, $3, 4, '\\x00', 0, $4, true, $5, 1700000001, 1700000000)",
-    )
-    .bind(blob.as_slice())
-    .bind(space)
-    .bind(vec![tag; 32])
-    .bind(vec![tag; 32])
-    .bind(first_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(server.app.config.media_dir.join(hex), [tag, 1, 2, 3]).unwrap();
-}
-
 /// As [`make_home_account`], for `person` who may have come here only once.
 pub async fn make_strangers_account(server: &TestServer, person: &Person, name: &str) {
     sqlx::query(
@@ -1047,6 +873,8 @@ pub async fn make_strangers_account(server: &TestServer, person: &Person, name: 
     make_home_account(server, person, name).await;
 }
 
+/// Makes `person`, signed in here at least once, a home account of
+/// `server`, as registering would.
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
     sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
         .bind(name)

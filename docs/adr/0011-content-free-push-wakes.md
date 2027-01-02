@@ -24,7 +24,7 @@ Facts the options meet:
 
 - A browser's push subscription (`PushManager.subscribe`) belongs to one origin's service worker and accepts pushes signed by one VAPID key (RFC 8292); Chrome refuses subscriptions without a key. The app's keys live only at the home's origin (design 0001), so the subscription is the home's.
 - UnifiedPush distributors (ntfy and others) accept the same Web Push requests (RFC 8030 with RFC 8291 encryption) at a URL the distributor gives each app.
-- Messages for a device are stored at many servers: the community servers it joined and conversation hubs, which it reaches directly or through its home (record 0005).
+- Messages for a device are stored at many servers: the servers of the communities and conversations it is in, which it reaches directly.
 
 ## Decision Drivers
 

@@ -173,16 +173,8 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             new_document: _,
         })
         | C::ChangeRecovery(pb::ChangeRecovery { statement }) => statements(statement),
-        C::HubMove(pb::HubMove {
-            space: _,
-            to_domain: _,
-            reason: _,
-            base_sequence: _,
-            reachability,
-        }) => statements(reachability),
         // Nothing of any length that replay takes: ids, keys, a document,
-        // a card or lists it checks item by item. A lost branch holds
-        // entries taken before, at any length they had.
+        // a card or lists it checks item by item; or a kind no log takes.
         C::SetMemberRoles(_)
         | C::DeleteCategory(_)
         | C::DeleteChannel(_)
@@ -198,6 +190,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::DeleteMessage(_)
         | C::UpdateIdentity(_)
         | C::BindIdentity(_)
+        | C::HubMove(_)
         | C::ReplicaSet(_)
         | C::LostBranch(_)
         | C::TakeOver(_)

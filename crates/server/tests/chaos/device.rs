@@ -1,7 +1,7 @@
 //! People's devices, each running the app's engines as the web app's worker
 //! does (web/src/worker.ts): what an engine asks to have saved is saved
 //! before what it sends goes out, a lost connection is tried again, and what
-//! a server tells of moves, documents and keys is acted on.
+//! the server tells of documents and keys is acted on.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -45,7 +45,6 @@ pub struct Row {
 pub struct Disk {
     pub state: Vec<u8>,
     pub queued: Vec<Vec<u8>>,
-    pub host: usize,
     pub space: u64,
 }
 
@@ -57,28 +56,19 @@ pub struct CallKeys {
     pub opens: BTreeMap<(PublicKey, u8), [u8; 16]>,
 }
 
-/// One engine of a device: of the community, a conversation, or one that
-/// only signs in at a server for the conversations there.
+/// One engine of a device: of the community or a conversation.
 pub struct Seat {
     /// Its own number, which no other has: answers to an engine that is no
     /// more go nowhere.
     pub number: u64,
-    /// Which of the world's places it is of; `None`: it only signs in.
-    pub place: Option<usize>,
-    pub host: usize,
+    /// Which of the world's places it is of.
+    pub place: usize,
     pub space: u64,
     pub engine: Box<Engine>,
     /// How this device gets in, until it is.
     pub intent: Option<Intent>,
     pub disk: Option<Disk>,
     unsaved_since: Option<u64>,
-    /// What the engine said as it went to another server.
-    events: Vec<Event>,
-    /// Its hub and space there, while it is read from a copy instead.
-    pub reading: Option<(usize, u64)>,
-    /// The space of the copy this person's home keeps.
-    pub replica: Option<u64>,
-    pub replica_asked: u64,
     pub rows: BTreeMap<(u64, Reference), Row>,
     /// What moderators deleted.
     pub gone: HashSet<(u64, u64)>,
@@ -92,8 +82,6 @@ pub struct Seat {
     /// When it is opened again, not having been let in.
     pub again_at: Option<u64>,
     pub tries: u32,
-    pub failed_over_at: u64,
-    pub reported_at: u64,
     pub taken_from_older: bool,
     /// What the app last said of its server having been put back.
     pub restored: Restored,
@@ -112,27 +100,16 @@ pub struct Seat {
 pub const IN_VAIN: u32 = 1_000;
 
 impl Seat {
-    pub fn new(
-        place: Option<usize>,
-        host: usize,
-        space: u64,
-        engine: Engine,
-        intent: Option<Intent>,
-    ) -> Self {
+    pub fn new(place: usize, space: u64, engine: Engine, intent: Option<Intent>) -> Self {
         static NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             number: NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            events: Vec::new(),
             place,
-            host,
             space,
             engine: Box::new(engine),
             intent,
             disk: None,
             unsaved_since: None,
-            reading: None,
-            replica: None,
-            replica_asked: 0,
             rows: BTreeMap::new(),
             gone: HashSet::new(),
             shown: BTreeMap::new(),
@@ -143,8 +120,6 @@ impl Seat {
             agreed: Vec::new(),
             again_at: None,
             tries: 0,
-            failed_over_at: 0,
-            reported_at: 0,
             restored: Restored::Over,
             taken_from_older: false,
             joined_after: 0,
@@ -152,22 +127,11 @@ impl Seat {
         }
     }
 
-    /// The server and space of its place, wherever it is reached.
-    pub fn hub(&self) -> (usize, u64) {
-        self.reading.unwrap_or((self.host, self.space))
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        self.reading.is_some()
-    }
-
     pub fn save(&mut self) {
-        let (host, space) = self.hub();
         self.disk = Some(Disk {
             state: self.engine.snapshot(),
             queued: Vec::new(),
-            host,
-            space,
+            space: self.space,
         });
         self.unsaved_since = None;
     }
@@ -248,7 +212,7 @@ struct Socket {
     reader: tokio::task::JoinHandle<()>,
 }
 
-/// A device's connection to one server.
+/// A device's connection to the server.
 pub struct Line {
     socket: Option<Socket>,
     pub signed_in: bool,
@@ -260,7 +224,6 @@ pub struct Line {
     outgoing: Vec<Vec<u8>>,
     said_at: u64,
     pub unanswered: BTreeMap<(u64, u64), &'static str>,
-    pub lost_at: Option<u64>,
 }
 
 impl Line {
@@ -275,7 +238,6 @@ impl Line {
             outgoing: Vec::new(),
             said_at: 0,
             unanswered: BTreeMap::new(),
-            lost_at: None,
         }
     }
 
@@ -308,7 +270,7 @@ pub struct Device {
     pub certificate: pb::Signed,
     pub document: pb::Signed,
     pub seats: Vec<Seat>,
-    pub lines: Vec<Line>,
+    pub line: Line,
     /// Its app is closed or it has no network.
     pub away: bool,
     /// Counts the times its app started: an answer for an earlier one goes
@@ -324,7 +286,7 @@ pub struct Device {
 }
 
 pub struct Net {
-    pub hosts: Vec<std::net::SocketAddr>,
+    pub host: std::net::SocketAddr,
     pub wake: Arc<Notify>,
     pub posted: mpsc::UnboundedSender<Posted>,
     pub http: reqwest::Client,
@@ -345,23 +307,20 @@ pub fn name_of(request: &Request) -> &'static str {
 }
 
 impl Device {
-    /// The engine that signs in at `host`.
-    pub fn base(&self, host: usize) -> Option<usize> {
-        let at = |s: &Seat| s.space == 0 && s.host == host && s.reading.is_none();
-        self.seats.iter().position(at)
+    /// The engine that signs in.
+    pub fn base(&self) -> Option<usize> {
+        self.seats.iter().position(|s| s.space == 0)
     }
 
     /// The engine for `place`, while its server can be reached: only then
     /// does the app let a person change anything (worker.ts, `unreachable`).
     pub fn online_at(&mut self, place: usize) -> Option<&mut Seat> {
         let seat = self.seat_of(place)?;
-        self.lines[self.seats[seat].host]
-            .signed_in
-            .then(|| &mut self.seats[seat])
+        self.line.signed_in.then(|| &mut self.seats[seat])
     }
 
     pub fn seat_of(&self, place: usize) -> Option<usize> {
-        self.seats.iter().position(|s| s.place == Some(place))
+        self.seats.iter().position(|s| s.place == place)
     }
 
     fn note(&mut self, said: String) {
@@ -379,12 +338,12 @@ impl Device {
         format!("10.{}.{}.7", n / 250, n % 250)
     }
 
-    pub async fn connect(&mut self, host: usize, net: &Net) -> bool {
+    pub async fn connect(&mut self, net: &Net) -> bool {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let from = self.address();
-        let line = &mut self.lines[host];
+        let line = &mut self.line;
         let now = clock::now_ms();
-        let mut request = format!("ws://{}/v1/gateway", net.hosts[host])
+        let mut request = format!("ws://{}/v1/gateway", net.host)
             .into_client_request()
             .unwrap();
         request
@@ -393,7 +352,6 @@ impl Device {
         let Ok((socket, _)) = tokio_tungstenite::connect_async(request).await else {
             line.retry_at = now + line.backoff;
             line.backoff = (line.backoff * 2).min(30_000);
-            line.lost_at.get_or_insert(now);
             return false;
         };
         let (sink, mut stream) = socket.split();
@@ -426,18 +384,18 @@ impl Device {
         true
     }
 
-    /// Ends the connection to `host`, to be made again at once.
-    pub fn hang_up(&mut self, host: usize) {
-        self.drop_line(host);
-        let line = &mut self.lines[host];
+    /// Ends the connection, to be made again at once.
+    pub fn hang_up(&mut self) {
+        self.drop_line();
+        let line = &mut self.line;
         line.retry_at = 0;
         line.backoff = 1_000;
     }
 
-    /// The connection to `host` is gone, and what was on its way with it.
-    pub fn drop_line(&mut self, host: usize) {
+    /// The connection is gone, and what was on its way with it.
+    pub fn drop_line(&mut self) {
         let now = clock::now_ms();
-        let line = &mut self.lines[host];
+        let line = &mut self.line;
         let Some(socket) = line.socket.take() else {
             return;
         };
@@ -448,31 +406,24 @@ impl Device {
         line.outgoing.clear();
         line.unanswered.clear();
         line.cut = None;
-        line.lost_at.get_or_insert(now);
-        for seat in self.seats.iter_mut().filter(|s| s.host == host) {
+        for seat in &mut self.seats {
             seat.engine.disconnected();
         }
     }
 
-    pub fn signed_in(&mut self, host: usize) {
-        let line = &mut self.lines[host];
+    pub fn signed_in(&mut self) {
+        let line = &mut self.line;
         line.signed_in = true;
         line.backoff = 1_000;
-        line.lost_at = None;
     }
 
     /// Takes what arrived, and lets what is due happen. Whether anything did.
     pub async fn receive(&mut self) -> bool {
         let now = clock::now_ms();
         let mut moved = false;
-        for host in 0..self.lines.len() {
-            let line = &mut self.lines[host];
-            if line.slow_until > now {
-                continue;
-            }
-            let Some(socket) = &mut line.socket else {
-                continue;
-            };
+        if let Some(socket) = &mut self.line.socket
+            && self.line.slow_until <= now
+        {
             let mut ended = false;
             let mut taken = Vec::new();
             while taken.len() < 32 {
@@ -490,7 +441,7 @@ impl Device {
                 let decoded = pb::ServerFrame::decode(frame.as_slice()).unwrap();
                 if let Some(pb::server_frame::Frame::Response(r)) = &decoded.frame {
                     let asked = (decoded.space, r.request_id);
-                    let name = self.lines[host].unanswered.remove(&asked);
+                    let name = self.line.unanswered.remove(&asked);
                     if let Some(pb::response::Result::Error(e)) = &r.result {
                         let what = format!("{} {:?}", name.unwrap_or("?"), e.code());
                         *self.refused.entry((decoded.space, what)).or_default() += 1;
@@ -503,7 +454,7 @@ impl Device {
                         self.note(format!("  {}: {said}", r.request_id));
                     }
                 }
-                for seat in self.seats.iter_mut().filter(|s| s.host == host) {
+                for seat in &mut self.seats {
                     if let Err(e) = seat.engine.receive(&frame, now) {
                         eprintln!("{}: a frame refused: {e:?}", self.name);
                         ended = true;
@@ -512,7 +463,7 @@ impl Device {
             }
             if ended {
                 moved = true;
-                self.drop_line(host);
+                self.drop_line();
             }
         }
         for seat in &mut self.seats {
@@ -530,11 +481,10 @@ impl Device {
         let mut told = Vec::new();
         for i in 0..self.seats.len() {
             let seat = &mut self.seats[i];
-            let (frames, mut events) = seat.engine.take();
-            events.splice(0..0, std::mem::take(&mut seat.events));
+            let (frames, events) = seat.engine.take();
             let sealed = seat.engine.take_sealed();
             seat.keep(now);
-            let (host, engine) = (seat.host, seat.number);
+            let engine = seat.number;
             if !events.is_empty() {
                 let said: String = format!("{events:?}").chars().take(300).collect();
                 told.push((engine, events));
@@ -550,63 +500,45 @@ impl Device {
                 let said: String = format!("{request:?}").chars().take(160).collect();
                 if name != "GetHead" {
                     self.note(format!(
-                        "{} in {} at {host}: {said}",
+                        "{} in {}: {said}",
                         decoded.request_id, decoded.space
                     ));
                 }
                 self.largest = self.largest.max(frame.len());
-                let line = &mut self.lines[host];
+                let line = &mut self.line;
                 if line.is_up() {
                     line.unanswered
                         .insert((decoded.space, decoded.request_id), name);
                 }
             }
-            let line = &mut self.lines[host];
+            let line = &mut self.line;
             if line.is_up() {
                 line.outgoing.extend(frames);
             }
             for (id, frame) in sealed {
                 *self.requests.entry("Sealed").or_default() += 1;
-                self.post(host, engine, id, frame, net);
+                self.post(engine, id, frame, net);
             }
         }
-        for host in 0..self.lines.len() {
-            self.send(host, now).await;
-        }
+        self.send(now).await;
         told
     }
 
-    /// Takes `seat` to `space` at `host`; what it has to say where it was
-    /// goes out first.
-    pub fn move_seat(&mut self, seat: usize, host: usize, space: u64) {
-        let seat = &mut self.seats[seat];
-        let (frames, events) = seat.engine.take();
-        seat.events.extend(events);
-        let line = &mut self.lines[seat.host];
-        if line.is_up() {
-            line.outgoing.extend(frames);
-        }
-        (seat.host, seat.space) = (host, space);
-        if self.lines[host].signed_in {
-            seat.engine.open_space(clock::now_ms());
-        }
-    }
-
-    fn post(&mut self, host: usize, engine: u64, id: u64, frame: Vec<u8>, net: &Net) {
+    fn post(&mut self, engine: u64, id: u64, frame: Vec<u8>, net: &Net) {
         self.posts += 1;
-        let cut = match self.lines[host].cut {
+        let cut = match self.line.cut {
             Some(cut) => {
-                self.lines[host].cut = None;
+                self.line.cut = None;
                 Some(cut)
             }
-            None if !self.lines[host].is_up() => Some(Cut::Before),
+            None if !self.line.is_up() => Some(Cut::Before),
             None => None,
         };
         let (posted, wake) = (net.posted.clone(), net.wake.clone());
         let (device, run) = (self.number, self.run);
         let ask = net
             .http
-            .post(format!("http://{}/v1/sealed", net.hosts[host]))
+            .post(format!("http://{}/v1/sealed", net.host))
             .header("x-forwarded-for", self.address())
             .body(frame);
         tokio::spawn(async move {
@@ -653,8 +585,8 @@ impl Device {
         }
     }
 
-    async fn send(&mut self, host: usize, now: u64) {
-        let line = &mut self.lines[host];
+    async fn send(&mut self, now: u64) {
+        let line = &mut self.line;
         if line.slow_until > now || line.outgoing.is_empty() {
             return;
         }
@@ -670,7 +602,7 @@ impl Device {
             None
         };
         if cut == Some(Cut::Before) {
-            return self.drop_line(host);
+            return self.drop_line();
         }
         let mut ended = false;
         for frame in frames {
@@ -702,20 +634,18 @@ impl Device {
             ended = true;
         }
         if ended {
-            self.drop_line(host);
+            self.drop_line();
         }
     }
 
-    /// Asks something of each server it said nothing to in a while.
+    /// Asks something of the server if it said nothing to it in a while.
     pub fn keep_open(&mut self) {
         let now = clock::now_ms();
-        for host in 0..self.lines.len() {
-            let line = &mut self.lines[host];
-            if line.signed_in && now >= line.said_at + KEEP_OPEN_MS {
-                line.said_at = now;
-                if let Some(base) = self.base(host) {
-                    self.seats[base].engine.keep_open(now);
-                }
+        let line = &mut self.line;
+        if line.signed_in && now >= line.said_at + KEEP_OPEN_MS {
+            line.said_at = now;
+            if let Some(base) = self.base() {
+                self.seats[base].engine.keep_open(now);
             }
         }
     }
@@ -736,30 +666,21 @@ impl Device {
             .iter()
             .filter_map(|s| s.unsaved_since.map(|at| at + SOON_MS));
         let again = self.seats.iter().filter_map(|s| s.again_at);
-        let lines = self
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(host, line)| match line {
-                _ if self.base(host).is_none() => None,
-                line if line.slow_until > clock::now_ms() => Some(line.slow_until),
-                line if !line.is_up() => Some(line.retry_at),
-                line => Some(line.said_at + KEEP_OPEN_MS),
-            });
+        let line = self.base().map(|_| match &self.line {
+            line if line.slow_until > clock::now_ms() => line.slow_until,
+            line if !line.is_up() => line.retry_at,
+            line => line.said_at + KEEP_OPEN_MS,
+        });
         engines
             .chain(saves)
             .chain(again)
-            .chain(lines)
+            .chain(line)
             .min()
             .unwrap_or(u64::MAX)
     }
 
     pub fn is_waiting(&self) -> bool {
         let now = clock::now_ms();
-        self.posts > 0
-            || self
-                .lines
-                .iter()
-                .any(|l| l.slow_until <= now && !l.unanswered.is_empty())
+        self.posts > 0 || self.line.slow_until <= now && !self.line.unanswered.is_empty()
     }
 }

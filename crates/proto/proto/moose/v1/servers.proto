@@ -12,36 +12,10 @@ message ServerCard {
   string domain = 1;     // as addresses name the server
   bytes server_key = 2;  // Ed25519 public key, 32 bytes
   uint64 version = 3;    // increases when the card changes
-  repeated string networks = 4; // the id of each network it joined (Network)
-  ServerAccepts accepts = 5;
+  reserved 4, 5;
+  reserved "networks", "accepts";
   // When the server made its key, in Unix seconds. The key is made with the
   // server's database, so an account from before was never in that one.
   // 0: the server, up to 0.9.0, doesn't say.
   uint64 key_made_at = 6;
-}
-
-message ServerAccepts {
-  reserved 3;
-  reserved "calls";
-  bool hosting = 1;  // hosts conversations its home accounts start
-  bool replicas = 2; // keeps copies of spaces hosted elsewhere
-  bool members = 4;  // hosts conversations all of whose members belong to its community
-  // Keeps and serves copies of communities, its own and other servers', and
-  // reads the entries they bring (keyed invites, proven joins).
-  bool community_copies = 90;
-  // Its people's apps take the door a friend's item brings (InboxItem).
-  bool friends_doors = 91;
-}
-
-// GET https://{domain}/.well-known/moose/network answers a `Signed`
-// Network, the list of a server network, signed by the key its id names:
-// the server that keeps the list, whose own server key that is. A server
-// joins by its invite, `moose-network:{id}#{keeper domain}`, which its
-// operator pastes; it is in the network while the list names it and its
-// card names the id. Servers in one network keep copies of each other's
-// conversations whose logs name them (ReplicaSet).
-message Network {
-  string id = 1;              // the keeper's server key, base64url without padding
-  repeated string servers = 2; // domains, the keeper's among them
-  uint64 version = 3;         // Unix seconds when signed; a newer list replaces an older one
 }

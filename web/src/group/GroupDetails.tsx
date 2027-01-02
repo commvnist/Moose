@@ -17,7 +17,6 @@ import { P } from "../shared/permissions";
 import { GROUP_SIZE } from "../shared/protocol";
 import { NameInList } from "../unnamed";
 import type { HomeScreen } from "../shared/protocol";
-import { ConversationServer } from "../conversation/MoveConversation";
 import { label } from "../memberLabel";
 import { plural } from "../counts";
 
@@ -39,14 +38,11 @@ export function GroupDetails({
   group,
   community,
   friends,
-  waits,
   onClose,
 }: {
   group: NonNullable<HomeScreen["conversation"]>;
   community: Community;
   friends: HomeScreen["friends"];
-  /// Why moves under way wait, by the server each goes to.
-  waits: Record<string, string>;
   onClose: () => void;
 }) {
   // What was typed and not yet saved; the field follows the name otherwise.
@@ -57,7 +53,7 @@ export function GroupDetails({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = community.members.find((m) => m.id === group.view?.me);
-  const fixed = group.gone || group.replaced || group.reading !== null || !group.view?.member;
+  const fixed = group.gone || group.replaced || !group.view?.member;
   const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
     setBusy(true);
     setError(null);
@@ -212,7 +208,6 @@ export function GroupDetails({
             <ConversationTimer client={client} conversation={group} />
           </div>
         )}
-        <ConversationServer conversation={group} waits={waits} />
         <Away community={community} />
         {!fixed && (
           <div className="stack apart">

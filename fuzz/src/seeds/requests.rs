@@ -1,6 +1,5 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_e2ee::status::SEALED_BYTES;
 use moose_identity::pieces;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
@@ -8,8 +7,7 @@ use moose_proto::v1 as pb;
 use super::{Seeds, input};
 use crate::people::{people, unsigned};
 use crate::requests::{
-    BODY, GROUPS, HERE, IDS, INVITE, ITEM, KINDS, MESSAGES, NONCE, OTHER, PACKAGES, PAGE_KINDS,
-    PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, STATUSES, TOLD, VAULT,
+    BODY, HERE, ITEM, KINDS, NONCE, PACKAGES, PASSWORD, PAYMENT, POSTED, SIGN_IN, VAULT,
 };
 use crate::server::NOW;
 
@@ -69,10 +67,6 @@ pub fn requests() -> Seeds {
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     vec![
         ("sign-in", one(SIGN_IN, auth.encode_to_vec())),
-        (
-            "invite",
-            one(INVITE, format!("moose-network:{key}#{HERE}").into_bytes()),
-        ),
         ("payment", one(PAYMENT + KINDS, payment.encode_to_vec())),
         ("uploader", one(PAYMENT, vec![9; 32])),
         (
@@ -171,135 +165,5 @@ pub fn requests() -> Seeds {
             ),
         ),
         ("packages", one(PACKAGES, packages.encode_to_vec())),
-    ]
-}
-
-pub fn pages() -> Seeds {
-    let message = |id| pb::PeerMessage {
-        id,
-        channel: 7,
-        epoch: 2,
-        envelope: vec![1; 40],
-        server_time: NOW,
-        delete_tag: vec![3; 32],
-        ..Default::default()
-    };
-    let messages = pb::PeerMessages {
-        messages: vec![message(5), message(9)],
-        through: 9,
-        blobs: vec![pb::PeerBlob {
-            id: vec![4; 16],
-            channel: 7,
-            size: 100,
-            read_hash: vec![5; 32],
-            message: 9,
-            ..Default::default()
-        }],
-    };
-    let ids = pb::PeerMessageIds {
-        ids: vec![5, 9],
-        through: 9,
-    };
-    let group = |name| pb::PeerGroup {
-        name,
-        epoch: 3,
-        ..Default::default()
-    };
-    let groups = pb::PeerGroups {
-        groups: vec![group(5), group(50)],
-        segments: vec![pb::PeerSegment {
-            channel: 5,
-            channel_start: 1,
-            group_name: 5,
-            group_start: 1,
-            ..Default::default()
-        }],
-    };
-    let commits = pb::PeerCommits {
-        commits: vec![pb::PeerCommit {
-            epoch: 3,
-            commit: vec![1; 40],
-            ..Default::default()
-        }],
-    };
-    let heads = pb::PeerHeads {
-        heads: vec![pb::PeerHead {
-            space: 5,
-            log_head: 6,
-            messages_through: 9,
-            groups: vec![group(5)],
-            statuses: vec![6; 32],
-        }],
-    };
-    let status = |member, tag, hidden| pb::PeerStatus {
-        row: Some(pb::StatusRow {
-            member,
-            tag,
-            sealed: vec![1; SEALED_BYTES],
-        }),
-        hidden,
-    };
-    let statuses = pb::PeerStatuses {
-        statuses: vec![
-            status(people()[0].id(), vec![1; 8], false),
-            status(people()[1].id(), vec![], true),
-            status(vec![9; 32], vec![1; 8], false),
-        ],
-        more: true,
-    };
-    let reach = pb::PeerReach {
-        out_of_reach: true,
-        reports: vec![unsigned(&pb::Reachability::default())],
-    };
-    let answer = pb::PeerFailoverAnswer {
-        lost: true,
-        domain: HERE.into(),
-        space: 5,
-        ..Default::default()
-    };
-    let moved = pb::CommunityEntry {
-        sequence: 4,
-        previous_hash: vec![1; 32],
-        author: people()[0].id(),
-        created_at: NOW,
-        change: Some(pb::community_entry::Change::HubMove(pb::HubMove {
-            to_domain: "other.example".into(),
-            space: 5,
-            reason: pb::MoveReason::Failover as i32,
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    let told = pb::PeerFailover {
-        from_domain: HERE.into(),
-        from_space: 4,
-        space: 5,
-        entry: Some(unsigned(&moved)),
-        messages_through: 9,
-        superseded: None,
-        entries: vec![unsigned(&moved)],
-    };
-    let refused = [
-        &[29][..],
-        br#"{"code":"RATE_LIMITED","message":"Later.","reference":"","moved_to":{"domain":"a.example","space":5}}"#,
-    ]
-    .concat();
-    let after = |kind: u8, id: u8| kind + PAGE_KINDS * id;
-    let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
-    vec![
-        (
-            "messages",
-            one(after(MESSAGES, 4), messages.encode_to_vec()),
-        ),
-        ("ids", one(after(IDS, 4), ids.encode_to_vec())),
-        ("groups", one(after(GROUPS, 6), groups.encode_to_vec())),
-        ("told", one(TOLD, told.encode_to_vec())),
-        ("refused", one(REFUSED, refused)),
-        ("commits", one(OTHER, commits.encode_to_vec())),
-        ("statuses", one(STATUSES, statuses.encode_to_vec())),
-        ("too many statuses", one(STATUSES, [0x0a, 0].repeat(601))),
-        ("heads", one(OTHER, heads.encode_to_vec())),
-        ("reach", one(OTHER, reach.encode_to_vec())),
-        ("answer", one(OTHER, answer.encode_to_vec())),
     ]
 }

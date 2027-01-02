@@ -12,19 +12,6 @@ test("a call through the hub names what was called too early, and reaches the wo
     push: () => void called.push("push"),
     after: () => void called.push("after"),
     afterSpace: () => void called.push("afterSpace"),
-    flush: () => void called.push("flush"),
-    lookAnew: () => void called.push("lookAnew"),
-    startSpace: () => void called.push("startSpace"),
-    callHolds: () => false,
-    connAt: () => {
-      throw new Error("not called");
-    },
-    connFor: () => {
-      throw new Error("not called");
-    },
-    close: () => void called.push("close"),
-    returnCommunity: () => void called.push("returnCommunity"),
-    readFrom: () => void called.push("readFrom"),
     published: async () => null,
     tellFriends: async () => void called.push("tellFriends"),
     syncInbox: async () => void called.push("syncInbox"),

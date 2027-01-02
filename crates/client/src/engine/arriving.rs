@@ -11,16 +11,6 @@ impl Engine {
     pub(crate) fn event(&mut self, event: Option<pb::event::Event>) {
         use pb::event::Event as E;
         match event {
-            Some(E::Superseded(side)) => {
-                self.give_way(side);
-            }
-            Some(E::LostBranch(side)) => {
-                self.offered_lost_branch(side);
-                if !self.fetching_entries() && self.member() {
-                    self.carry_lost_branch();
-                    self.submit_next();
-                }
-            }
             // While fetching, the fetch brings it, but for one in the place of
             // an entry this log holds: only what follows that is fetched.
             Some(E::EntryAppended(entry)) if self.fetching_entries() => {

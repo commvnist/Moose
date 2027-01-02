@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, ReadPass,
-    Restored, Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
+    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, Notice, Place, ReadPass, Restored, Sending,
+    Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
 };
 use moose_core::account::{AccountCode, Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
@@ -1669,12 +1669,6 @@ impl Session {
         self.engine.space().to_string()
     }
 
-    /// Makes this space 0 session sign in only, for conversations on its
-    /// connection, once its server's community moved to another hub.
-    pub fn sign_in_only(&mut self) {
-        self.changing().sign_in_only();
-    }
-
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
@@ -1687,122 +1681,6 @@ impl Session {
         self.changing()
             .create_space(inbox::space_kind(kind)?, now_ms as u64);
         Ok(())
-    }
-
-    /// Asks this server (a space 0 session) to copy the conversation
-    /// `space` hosted at `from`, whose founding entry's hash is `root`
-    /// (base64url), for a move here; `moveProgress` events say how far it
-    /// got, `moveRefused` why not.
-    pub fn ask_move(
-        &mut self,
-        from: &str,
-        space: &str,
-        root: &str,
-        now_ms: f64,
-    ) -> Result<(), JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        let root: [u8; 32] = unb64(root)?
-            .try_into()
-            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.changing().ask_move(from, space, root, now_ms as u64);
-        Ok(())
-    }
-
-    /// Signs and submits the move of this conversation to `domain`, where
-    /// its copy is ready as `space`: a `moved` event follows once it lands,
-    /// a `moveRefused` one if it doesn't.
-    pub fn move_hub(&mut self, domain: &str, space: &str, now_ms: f64) -> Result<bool, JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        Ok(self.changing().move_hub(domain, space, now_ms as u64))
-    }
-
-    /// While reading a copy of this conversation (its home's replica, or
-    /// one kept for the hub's network) because its hub can't be reached
-    /// (since `since_ms`, Unix ms, 15 minutes or more ago): gathers other
-    /// members' reports from the copy's server, then signs and submits the
-    /// failover to the copy, after which a `moved` event follows to it.
-    /// False when not reading a copy as a member, or too soon.
-    pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.changing().fail_over(since_ms as u64, now_ms as u64)
-    }
-
-    /// While reading a copy of this conversation because its hub has been
-    /// out of reach since `since_ms` (Unix ms), 15 minutes or more: leaves
-    /// this member's signed report of it with the copy's server, for a
-    /// failover elsewhere to carry. False when not reading a copy as a
-    /// member, or too soon.
-    pub fn leave_report(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.changing().leave_report(since_ms as u64, now_ms as u64)
-    }
-
-    /// Follows this conversation to the hub its log names (a `moved`
-    /// event's `domain` and `space`); open it on that server's connection
-    /// next.
-    pub fn move_to(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.changing().move_to(domain, space).map_err(err)
-    }
-
-    /// Asks this server (a space 0 session) to keep a replica of the
-    /// conversation `space` hosted at `from`, whose founding entry's hash
-    /// is `root` (base64url); `replicaProgress` events say how far it got,
-    /// `replicaRefused` why it keeps none.
-    pub fn ask_replica(
-        &mut self,
-        from: &str,
-        space: &str,
-        root: &str,
-        now_ms: f64,
-    ) -> Result<(), JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        let root: [u8; 32] = unb64(root)?
-            .try_into()
-            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.changing()
-            .ask_replica(from, space, root, now_ms as u64);
-        Ok(())
-    }
-
-    /// Reads this conversation from its replica `space` on `domain` while
-    /// its hub can't be reached, read-only: open it on that server's
-    /// connection next; `back_to_hub` returns.
-    pub fn read_at(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
-        let space: u64 = space
-            .parse()
-            .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.changing().read_at(domain, space).map_err(err)
-    }
-
-    /// Stops reading a replica: open this session on its hub's connection
-    /// next. False when it reads none.
-    pub fn back_to_hub(&mut self) -> bool {
-        self.changing().back_to_hub()
-    }
-
-    /// Signs the change that turns copies of this conversation on its
-    /// members' homes on or off.
-    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: f64) -> bool {
-        self.changing().set_replicas_on_homes(on, now_ms as u64)
-    }
-
-    /// Signs the change that adds `add` to the servers keeping copies of
-    /// this conversation and removes `remove` (domains).
-    pub fn set_replica_servers(
-        &mut self,
-        add: Vec<String>,
-        remove: Vec<String>,
-        now_ms: f64,
-    ) -> bool {
-        self.changing()
-            .set_replica_servers(&add, &remove, now_ms as u64)
     }
 
     /// The founding entry's hash of this session's log (base64url), once
@@ -2850,25 +2728,6 @@ impl Session {
         self.changing().go_on(id)
     }
 
-    /// Revokes each live invite for anyone that reveals its code, which
-    /// must go before servers keep copies of the community. False when one
-    /// is refused at once (the reason comes as a `failed` event).
-    pub fn revoke_revealing_invites(&mut self, now_ms: f64) -> bool {
-        let hashes = self
-            .engine
-            .community()
-            .map(|c| c.revealing_invites((now_ms / 1000.0) as u64))
-            .unwrap_or_default();
-        hashes.into_iter().all(|hash| {
-            let change = moose_proto::v1::community_entry::Change::RevokeInvite(
-                moose_proto::v1::RevokeInvite {
-                    code_hash: hash.to_vec(),
-                },
-            );
-            self.changing().change(change, now_ms as u64)
-        })
-    }
-
     /// What `identity` (hex) is called, also once they left, as JSON `{name,
     /// keysChanged}`, both as in [`Session::view`]; None where nothing here gives a
     /// name or a doubt.
@@ -3386,11 +3245,6 @@ impl Session {
                 "messageTimer": c.message_timer,
                 "mayChangeTimer": c.may_set_timer(&me),
                 "moderates": self.engine.moderates(),
-                "replicasOnHomes": c.replicas_on_homes,
-                "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
-                // Live invites for anyone that reveal their code: none may
-                // stand while servers keep copies of a community.
-                "revealingInvites": c.revealing_invites(now).len(),
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
@@ -3401,7 +3255,6 @@ impl Session {
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
-            "reading": self.engine.is_reading(),
             // Ways in that others closed just before the server failed, and
             // that stand open since (see [`manage::left_open`]); messages
             // they deleted then that are there again, each to be marked so
@@ -3884,7 +3737,7 @@ fn edit_json(u: &UnsentEdit) -> Value {
 
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
-/// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
+/// updateFailed: {at, version}?, updateStuck, undone,
 /// gap: {from, until}?, diskUsed,
 /// libraryUsed, libraryMost, copied, away, nightly: bool?, encrypted: bool?, backupAt,
 /// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
@@ -3913,9 +3766,6 @@ fn host_state_json(s: &pb::HostState) -> Value {
             .then(|| json!({"at": s.update_failed_at, "version": s.update_failed})),
         "updateStuck": s.update_stuck,
         "undone": s.undone,
-        "goesOnAt": s.goes_on_at.iter()
-            .map(|g| json!({"domain": g.domain, "space": g.space.to_string()}))
-            .collect::<Vec<_>>(),
         "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
         "diskUsed": s.disk_used_percent,
         "libraryUsed": s.library_used,
@@ -4239,8 +4089,8 @@ fn event_json(event: &Event) -> Value {
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         }),
-        Event::WakeRefused { message, again } => {
-            json!({"type": "wakeRefused", "message": message, "again": again})
+        Event::WakeRefused { message } => {
+            json!({"type": "wakeRefused", "message": message})
         }
         Event::DeletedRoot {
             channel,
@@ -4341,60 +4191,7 @@ fn event_json(event: &Event) -> Value {
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})
         }
-        Event::Moved { domain, space } => {
-            json!({"type": "moved", "domain": domain, "space": space.to_string()})
-        }
-        Event::JoinMoved { domain, space } => {
-            json!({"type": "joinMoved", "domain": domain, "space": space.to_string()})
-        }
-        Event::Superseded { domain, space } => {
-            json!({"type": "superseded", "domain": domain, "space": space.to_string()})
-        }
-        Event::MoveProgress {
-            from,
-            space,
-            stage,
-            to,
-        } => json!({
-            "type": "moveProgress",
-            "from": from,
-            "space": space.to_string(),
-            "stage": match stage {
-                MoveStage::Copying => "copying",
-                MoveStage::Ready => "ready",
-                MoveStage::Moved => "moved",
-            },
-            "to": to.to_string(),
-        }),
-        Event::ReplicaProgress {
-            from,
-            space,
-            stage,
-            to,
-        } => json!({
-            "type": "replicaProgress",
-            "from": from,
-            "space": space.to_string(),
-            "stage": match stage {
-                MoveStage::Copying => "copying",
-                MoveStage::Ready => "ready",
-                MoveStage::Moved => "hub",
-            },
-            "to": to.to_string(),
-        }),
-        Event::ReplicaRefused {
-            from,
-            space,
-            message,
-        } => json!({
-            "type": "replicaRefused",
-            "from": from,
-            "space": space.to_string(),
-            "message": message,
-        }),
-        Event::MoveRefused { message, again } => {
-            json!({"type": "moveRefused", "message": message, "again": again})
-        }
+        Event::Superseded => json!({"type": "superseded"}),
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
         }

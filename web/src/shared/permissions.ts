@@ -46,7 +46,7 @@ const of = (at: number, group: Permission["group"], channels: Permission["channe
 
 export const PERMISSIONS: Permission[] = [
   of(0, "General", [], "Administrator", "Everything below, in every channel, private ones too."),
-  of(1, "General", [], "Manage community", "Change its name, moderation, bots and where copies of it are kept, and cancel anyone's invite link."),
+  of(1, "General", [], "Manage community", "Change its name, moderation and bots, and cancel anyone's invite link."),
   of(2, "General", [], "Manage roles", "Change roles below their own, give them to people, and set who can do what in a channel."),
   of(3, "General", [], "Manage channels", "Create, change, order and delete channels."),
   of(4, "General", [], "View audit log", "See who changed what."),

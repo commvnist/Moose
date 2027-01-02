@@ -84,7 +84,6 @@ impl Names {
         (c.names_key_due || self.names_keys_parted(around, c))
             && around.session.signed_in()
             && around.session.member()
-            && !around.session.is_reading()
             && offline != Some(true)
             && c.members.len() > 1
             && !self.names_keys.roots().is_empty()

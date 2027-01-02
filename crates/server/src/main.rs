@@ -1,6 +1,5 @@
 //! `moosed`: the server. `moosed claim-link` prints a fresh link that
-//! finishes setting the server up; `moosed network-invite` prints the
-//! invite to the server network this server keeps (`MOOSE_NETWORK_SERVERS`);
+//! finishes setting the server up;
 //! `moosed check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
 //! `moosed accounts` lists, suspends and deletes the accounts at home here;
@@ -26,15 +25,14 @@ usage: moosed [command]
 commands:
   serve           run the server (the default)
   claim-link      print a fresh link that finishes setting the server up
-  network-invite  print the invite to this server's network
   check-config    exit 0 when the settings can work; else say which can't
   accounts        list the accounts here; with suspend, resume or delete and
                   a name, do that to one
   status          say how the server stands: database, calls, disk, counts
   in-call         exit 0 while somebody is in a call, 1 while nobody is, and
                   2 when the call server can't be asked
-  private-check   say how many devices, members, invites and which
-                  servers wouldn't get in if only the server's door led here
+  private-check   say how many devices, members and invites wouldn't get in
+                  if only the server's door led here
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs
   notice          send a test to the address in MOOSE_NOTICE_URL
@@ -81,7 +79,6 @@ async fn main() -> std::process::ExitCode {
     match command.as_deref() {
         None | Some("serve") => serve(config).await,
         Some("claim-link") => claim_link(&config).await,
-        Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
         Some("status") => {
             // For `moose doctor`, which reads the lines whatever they say.
@@ -293,25 +290,6 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
         }
         Err(e) => {
             eprintln!("moosed: could not make a link: {e}");
-            std::process::ExitCode::FAILURE
-        }
-    }
-}
-
-async fn network_invite(config: &Config) -> std::process::ExitCode {
-    match moose_server::network::invite(config).await {
-        Ok(Some(invite)) => {
-            println!("{invite}");
-            std::process::ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            eprintln!(
-                "moosed: this server keeps no network; list the servers to invite in MOOSE_NETWORK_SERVERS first"
-            );
-            std::process::ExitCode::from(3)
-        }
-        Err(e) => {
-            eprintln!("moosed: could not make the invite: {e}");
             std::process::ExitCode::FAILURE
         }
     }

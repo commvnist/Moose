@@ -85,9 +85,7 @@ impl Around<'_> {
     /// go by another log.
     pub(crate) fn may_commit(&self, slot: Id) -> bool {
         let may_send = |c| self.seen.may_send(c);
-        !self.session.is_reading()
-            && !self.log_differs
-            && self.seen.slot_channels(slot).into_iter().any(may_send)
+        !self.log_differs && self.seen.slot_channels(slot).into_iter().any(may_send)
     }
 
     /// A group started here at group epoch `at` under `head`: one carrying

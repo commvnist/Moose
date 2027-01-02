@@ -167,17 +167,7 @@ impl Engine {
                     }
                 }
             }
-            // Nothing of the community is followed here.
-            Some(Frame::Event(_)) if self.session.only_signs_in() => Ok(()),
             Some(Frame::Event(e)) => {
-                // A server the log no longer names as the hub is followed
-                // only for log entries: messages, commits and the rest
-                // come from the hub alone.
-                if self.moved_away().is_some()
-                    && !matches!(e.event, Some(pb::event::Event::EntryAppended(_)))
-                {
-                    return Ok(());
-                }
                 self.news();
                 self.event(e.event);
                 Ok(())
@@ -270,12 +260,7 @@ impl Engine {
             Pending::Auth | Pending::LogAhead | Pending::LeftSegments { .. } => {
                 self.sign_in_answered(pending, reply)
             }
-            Pending::MoveSpace { .. }
-            | Pending::KeepReplica { .. }
-            | Pending::GatherReports { .. }
-            | Pending::CopyHead { .. }
-            | Pending::LeaveReport
-            | Pending::KeepOpen
+            Pending::KeepOpen
             | Pending::CreateSpace
             | Pending::Head
             | Pending::Publish
@@ -355,11 +340,6 @@ impl Engine {
             | Pending::Attestations
             | Pending::Attest(..) => self.history_refused(pending, e),
             Pending::CreateSpace
-            | Pending::MoveSpace { .. }
-            | Pending::KeepReplica { .. }
-            | Pending::GatherReports { .. }
-            | Pending::CopyHead { .. }
-            | Pending::LeaveReport
             | Pending::KeepOpen
             | Pending::Auth
             | Pending::SetWake

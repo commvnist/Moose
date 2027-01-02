@@ -2,30 +2,18 @@
 //! each takes what came as bytes and stops before the database. Built only
 //! with the feature `fuzzing`, which no release turns on.
 
-use std::net::{IpAddr, Ipv4Addr};
-
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use moose_crypto::keys::PublicKey;
-use moose_identity::address::Host;
-use moose_log::community::{Community, Hub};
 use moose_proto::v1 as pb;
 
-use crate::peer::{self, PeerHeader};
 use crate::{
-    account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
-    network, push, sealed, servers, status, vault,
+    account, calls, device_lock, doors, gateway, identity, inbox, link, media, push, sealed,
+    status, vault,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
     let value = HeaderValue::from_bytes(value).ok()?;
     Some(HeaderMap::from_iter([(name, value)]))
-}
-
-/// The server a request's `Moose-Peer` header names.
-pub fn peer_header(value: &[u8]) -> Option<Host> {
-    let headers = with(HeaderName::from_static(peer::HEADER), value)?;
-    let read = PeerHeader::read(&headers, IpAddr::V4(Ipv4Addr::LOCALHOST)).ok()?;
-    Some(read.from().clone())
 }
 
 /// The hash of the session token an `Authorization` header carries.
@@ -59,51 +47,8 @@ pub fn door(value: &[u8]) -> bool {
     doors::door_in(&headers, doors::CAME_THROUGH).is_some_and(|d| d.as_str().as_bytes() == value)
 }
 
-/// The grant a `Moose-Grant` header carries.
-pub fn grant(value: &[u8]) -> Option<pb::Signed> {
-    peer::grant_of(&with(HeaderName::from_static(peer::GRANT_HEADER), value)?)
-}
-
-pub fn own_grant(
-    grant: &pb::Signed,
-    identity: &PublicKey,
-    from: &Host,
-    space: u64,
-    here: &Host,
-) -> bool {
-    moves::own_grant(grant, identity, from, space, here)
-}
-
-/// The networks a server's card names, if it is `domain`'s.
-pub fn card(body: &[u8], domain: &Host) -> Option<Vec<String>> {
-    servers::read_card(body, domain).ok().map(|c| c.networks)
-}
-
-/// How many servers a network's list names.
-pub fn network_list(signed: &[u8], id: &str, key: &PublicKey) -> Option<usize> {
-    network::read_list(signed, id, key)
-        .ok()
-        .map(|held| held.servers.len())
-}
-
 pub fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
     gateway::sized(part, each)
-}
-
-/// How many of `entries` a copy to land at `here` takes on from `state`
-/// within `max_bytes`, and what it holds then.
-pub fn copied(
-    state: &Community,
-    here: Hub,
-    entries: &[pb::Signed],
-    max_bytes: u64,
-) -> (usize, Community) {
-    let mut copy = moves::Copied::of(state.clone(), here);
-    let taken = entries
-        .iter()
-        .take_while(|e| copy.take(e, max_bytes).is_ok());
-    let taken = taken.count();
-    (taken, copy.state)
 }
 
 /// The identity and the device `auth` signs in with.
@@ -121,29 +66,6 @@ pub fn uploader(secret: &[u8]) -> bool {
     sealed::uploader_of(secret).is_ok()
 }
 
-/// The server a failover `peer` tells of moved from.
-pub fn told(body: &[u8], peer: &Host) -> Option<Host> {
-    failover::read_told(body, peer).ok().map(|(.., from)| from)
-}
-
-/// What another server answers in rows, unless it has too many.
-pub fn page<T: peer::Page>(body: &[u8]) -> Option<T> {
-    peer::read_page(body).ok()
-}
-
-/// Whether a page of messages asked for after id `after` is taken.
-pub fn messages_page(page: &pb::PeerMessages, after: u64) -> bool {
-    moves::check_page(page, after).is_ok()
-}
-
-pub fn ids_page(page: &pb::PeerMessageIds, after: u64) -> bool {
-    moves::ids_ordered(page, after)
-}
-
-pub fn keep_known(groups: &mut pb::PeerGroups, head: u64) {
-    moves::keep_known(groups, head);
-}
-
 /// Whether a member's own status is taken as `s` says it.
 pub fn status_set(s: &pb::SetStatus) -> bool {
     status::well_formed(s)
@@ -159,30 +81,9 @@ pub fn statuses(held: &[pb::StatusRow], have: &[Vec<u8>]) -> pb::Statuses {
     status::but_held(held.iter().map(row).collect(), have, vec![])
 }
 
-/// What a copy whose log says `state` stores of a page of its hub's
-/// statuses: whose, whether they appear offline, and the tag and the sealed.
-pub type StoredStatus = (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
-pub fn copied_statuses(state: &Community, page: pb::PeerStatuses) -> Vec<StoredStatus> {
-    let mut all = status::Columns::default();
-    all.add(state, page.statuses);
-    let sealed = all.tags.into_iter().zip(all.sealed);
-    let rows = all.members.into_iter().zip(all.hidden).zip(sealed);
-    rows.map(|((member, hidden), (tag, sealed))| (member, hidden, tag, sealed))
-        .collect()
-}
-
 /// Until when a body quiets an account's pushes, as stored.
 pub fn quiet_ends(body: &[u8]) -> Option<i64> {
     serde_json::from_slice::<account::Quiet>(body).ok()?.ends()
-}
-
-/// Whether a copier reads `body`, which came with `status`, as another
-/// server's refusal.
-pub fn refused(status: u16, body: &[u8], retry_after: Option<u64>) -> Option<bool> {
-    let status = reqwest::StatusCode::from_u16(status).ok()?;
-    let pulled = peer::refusal(status, body, retry_after);
-    let _ = moves::later(&pulled);
-    Some(matches!(pulled, peer::PullError::Refused { .. }))
 }
 
 /// Who sent the item an inbox's post holds.

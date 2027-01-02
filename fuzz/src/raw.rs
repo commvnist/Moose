@@ -1,10 +1,10 @@
-//! What else tells of a log: whole signed entries, attestations, vouches,
-//! reports of a hub out of reach, and what members and servers pass on.
+//! What else tells of a log: whole signed entries, attestations, vouches, and
+//! what members and servers pass on.
 
 use moose_crypto::keys::{PublicKey, Purpose};
 use moose_log::community::{
     Attested, Community, entry_hash, equivocation, open_entry, sign_attestation,
-    verify_attestation, verify_reachability, verify_vouch, winning_side,
+    verify_attestation, verify_vouch, winning_side,
 };
 use moose_log::gossip::{
     Heard, MemberChain, answer, catch_up, moderator_last_seen, need, sending_paused, trust,
@@ -24,17 +24,16 @@ use crate::records::Records;
 pub const ENTRY: u8 = 0;
 pub const ATTESTATION: u8 = 1;
 pub const VOUCH: u8 = 2;
-pub const REPORT: u8 = 3;
 /// A `Signed` as it is.
-pub const SIGNED: u8 = 4;
+pub const SIGNED: u8 = 3;
 /// An entry a member or the other side passes on.
-pub const PASSED_ON: u8 = 5;
-/// Entries of the side a failover left.
-pub const LOST: u8 = 6;
+pub const PASSED_ON: u8 = 4;
+/// Entries of the other of two sides of a log.
+pub const LOST: u8 = 5;
 /// An entry, and in its signature's place a field of a later release: how
 /// it is added, then its bytes.
-pub const LATER_FIELD: u8 = 7;
-pub const KINDS: u8 = 8;
+pub const LATER_FIELD: u8 = 6;
+pub const KINDS: u8 = 7;
 
 pub fn tag(kind: u8, who: usize) -> u8 {
     kind + KINDS * who as u8
@@ -71,14 +70,9 @@ pub fn log(data: &[u8]) {
                 let vouch = signed(Purpose::Vouch);
                 let _ = read("vouch", verify_vouch(&log.state, &signer, &vouch));
             }
-            REPORT => {
-                let report = signed(Purpose::Reachability);
-                let _ = read("report", verify_reachability(&log.state, &report));
-            }
             SIGNED => {
                 if let Ok(any) = Signed::decode(bytes) {
                     let _ = verify_attestation(&log.state, &signer, &any);
-                    let _ = verify_reachability(&log.state, &any);
                     let _ = take(&mut log, any);
                     reached("signed");
                 }

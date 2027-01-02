@@ -196,11 +196,11 @@ async fn a_space_never_founded_is_swept_after_a_day() {
 }
 
 /// Nobody is told that a conversation is gone because the database can't be
-/// asked for it now, nor because this process doesn't serve it yet.
+/// asked for it now, nor because the server doesn't serve it yet.
 #[tokio::test]
 async fn a_space_that_cant_be_read_now_isnt_said_to_be_missing() {
     let (server, _alice, _a, _bob, mut b, space) = group_with_bob().await;
-    server.app.spaces.forget(space).await;
+    let space = copied(&server.pool, space).await;
     let rename = async |sql: &'static str| {
         sqlx::query(sql).execute(&server.pool).await.unwrap();
     };
@@ -505,31 +505,38 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
     b.submit(entry).await.unwrap();
 }
 
+/// A copy of the conversation `space` in the database, which the server hasn't
+/// loaded.
+async fn copied(pool: &PgPool, space: u64) -> u64 {
+    let copy = space ^ 1;
+    for sql in [
+        "INSERT INTO spaces (id, creator, kind) SELECT $2, creator, kind FROM spaces WHERE id = $1",
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $2, sequence, hash, entry FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(space as i64)
+            .bind(copy as i64)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    copy
+}
+
 /// A conversation whose log is being read holds up no other: its log is held
 /// back here, as a very long one is by its length.
 #[tokio::test]
 async fn a_conversation_being_loaded_holds_up_no_other() {
     let (server, .., space) = group_with_bob().await;
-    let unloaded = space ^ 1;
-    for copy in [
-        "INSERT INTO spaces (id, creator, kind) SELECT $2, creator, kind FROM spaces WHERE id = $1",
-        "INSERT INTO governance_log (space, sequence, hash, entry)
-         SELECT $2, sequence, hash, entry FROM governance_log WHERE space = $1",
-    ] {
-        sqlx::query(copy)
-            .bind(space as i64)
-            .bind(unloaded as i64)
-            .execute(&server.pool)
-            .await
-            .unwrap();
-    }
+    let unloaded = copied(&server.pool, space).await;
     let mut held_back = server.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE governance_log IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *held_back)
         .await
         .unwrap();
     let app = server.app.clone();
-    let loading = tokio::spawn(async move { app.spaces.lookup(unloaded).await.is_ok() });
+    let loading = tokio::spawn(async move { app.spaces.get(unloaded).await.is_ok() });
     let within = std::time::Duration::from_secs(10);
     let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
          WHERE datname = current_database() AND wait_event_type = 'Lock'
@@ -1140,7 +1147,7 @@ fn holding(held: &[(&'static str, i64)]) -> Vec<&'static str> {
 }
 
 /// Two conversations with a row in every table: one Alice and Bob both left,
-/// to purge, and one of Alice's to keep.
+/// to delete, and one of Alice's to keep.
 async fn two_filled() -> (TestServer, u64, u64) {
     let (server, alice, mut a, bob, mut b, gone) = group_with_bob().await;
     let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
@@ -1154,17 +1161,10 @@ async fn two_filled() -> (TestServer, u64, u64) {
         .unwrap();
     for space in [gone, kept] {
         fill(&server.pool, space).await;
-        assert_eq!(holding(&stored(&server.pool, space).await), tables_but(&[]));
+        let all = STORED.map(|(table, _)| table);
+        assert_eq!(holding(&stored(&server.pool, space).await), all);
     }
     (server, gone, kept)
-}
-
-fn tables_but(left_out: &[&str]) -> Vec<&'static str> {
-    STORED
-        .iter()
-        .map(|(table, _)| *table)
-        .filter(|table| !left_out.contains(table))
-        .collect()
 }
 
 #[tokio::test]
@@ -1174,28 +1174,5 @@ async fn deleting_an_unused_conversation_empties_every_table_of_it_alone() {
     let service = server.app.spaces.get(gone).await.unwrap().unwrap();
     assert!(service.delete_if_unused(false).await.unwrap());
     assert!(holding(&stored(&server.pool, gone).await).is_empty());
-    assert_eq!(stored(&server.pool, kept).await, before);
-}
-
-#[tokio::test]
-async fn purging_a_conversation_moved_long_ago_keeps_its_log_and_attestations() {
-    let (server, gone, kept) = two_filled().await;
-    let before = stored(&server.pool, kept).await;
-    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
-    service.adopt_superseded(Some(pb::Superseded {
-        domain: "b.example".into(),
-        space: 1,
-        ..Default::default()
-    }));
-    sqlx::query("UPDATE spaces SET superseded_at = now() - interval '8 days' WHERE id = $1")
-        .bind(gone as i64)
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    service.purge_if_moved_long_ago().await.unwrap();
-    assert_eq!(
-        holding(&stored(&server.pool, gone).await),
-        ["attestations", "ban_prefixes", "governance_log", "spaces"]
-    );
     assert_eq!(stored(&server.pool, kept).await, before);
 }

@@ -135,14 +135,11 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   function lookUp(inviteCode: string) {
     setLooking(true);
     client
-      .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode })
+      .request<{ name: string; member_count: number }>({ op: "preview", inviteCode })
       .then(
         (p) => {
           setPreviewError(null);
-          // The community moved to another server: its account is made
-          // there, by the same invite.
-          if (p.movedTo) location.replace(p.movedTo);
-          else setPreview(p);
+          setPreview(p);
         },
         (e: Error) => setPreviewError({ says: e.message, refused: isRefusedInvite(e), waits: isToWait(e) }),
       )

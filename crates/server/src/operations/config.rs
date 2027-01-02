@@ -3,9 +3,6 @@
 use std::fmt;
 use std::net::SocketAddr;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -14,7 +11,6 @@ use url::Url;
 pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
 /// The longest endpoint taken for a push or a notice.
 const MAX_ENDPOINT: usize = 2048;
-const INVITE_SCHEME: &str = "moose-network:";
 
 /// The addresses of a name.
 pub type LookUp = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
@@ -42,38 +38,6 @@ impl Door {
 impl fmt::Debug for Door {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Door(..)")
-    }
-}
-
-/// A network's invite: its id, the key of the server keeping its list,
-/// and that server's domain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Invite {
-    pub id: PublicKey,
-    pub keeper: Host,
-}
-
-impl Invite {
-    /// Reads `moose-network:{id}#{keeper}`, the id a 32-byte key in
-    /// base64url without padding; `None` for anything else.
-    pub fn parse(text: &str) -> Option<Invite> {
-        let (id, keeper) = text.trim().strip_prefix(INVITE_SCHEME)?.split_once('#')?;
-        let id = PublicKey::from_bytes(&B64.decode(id).ok()?).ok()?;
-        Some(Invite {
-            id,
-            keeper: Host::parse(keeper).ok()?,
-        })
-    }
-}
-
-impl fmt::Display for Invite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{INVITE_SCHEME}{}#{}",
-            B64.encode(self.id.as_bytes()),
-            self.keeper
-        )
     }
 }
 
@@ -156,28 +120,10 @@ pub struct Config {
     /// Whether nobody gets in without the door (`MOOSE_PRIVATE`), so that
     /// links carry it. Caddy sees to it that nobody does.
     pub private: bool,
-    /// Whether conversations may move between this server and others
-    /// (`MOOSE_HUB_MOVES`, default on): off, no other server's request
-    /// is answered, no conversation moves here, and none hosted here
-    /// moves away.
-    pub hub_moves: bool,
     /// Whether bots may be added or widened (`AddBot`, `EditBot`). Off
     /// until apps in use replay these entries; removing a bot is always
     /// taken.
     pub bots: bool,
-    /// Whether this server keeps copies of conversations hosted elsewhere
-    /// for its home accounts among their members, and serves its own
-    /// conversations' copies to their members' homes (`MOOSE_REPLICAS`,
-    /// default on); its card then says it keeps copies of communities for
-    /// its network too. Off, it keeps none, and answers other servers only
-    /// as `hub_moves` allows.
-    pub replicas: bool,
-    /// Whether a conversation may move here when none of its members has
-    /// an account here but every one is a member of this server's
-    /// community (`MOOSE_HOST_FOR_MEMBERS`, default off), so members who
-    /// share it can talk through it. It costs this server's bandwidth
-    /// and storage for people it isn't home to. Needs `hub_moves`.
-    pub host_for_members: bool,
     /// Whether anyone may make an account here without an invite
     /// (`MOOSE_OPEN_SIGNUP`, default off), once the server's owner has
     /// claimed it. Such an account joins no community: joining one still
@@ -189,42 +135,6 @@ pub struct Config {
     /// from a banned network need an invite made after the ban. Off, it
     /// keeps no member's address and deletes those it kept at start.
     pub network_bans: bool,
-    /// Whether this server makes accounts, and takes home moves, for the
-    /// communities whose hub it is besides its own, by their invites and
-    /// their members, as it does for its own community
-    /// (`MOOSE_ACCOUNTS_FOR_HOSTED`, default on). A community becomes
-    /// hosted here only by a move to the copy this server keeps of it for
-    /// its network; its founding server admits no one by it after that.
-    pub accounts_for_hosted: bool,
-    /// Whether a member may fail a conversation over to its replica here
-    /// once its hub has been out of reach from here for `failover_after`
-    /// (`MOOSE_FAILOVER`, default on). Off, such moves are refused here,
-    /// and moves made by hand still go through the old hub. Needs
-    /// `replicas` and `hub_moves`.
-    pub failover: bool,
-    /// How long a replica's hub must have been out of reach from here
-    /// before a failover to it is taken (15 minutes). Not read from the
-    /// environment.
-    pub failover_after: std::time::Duration,
-    /// The server network this server is in, if any: the one it keeps the
-    /// list of (`MOOSE_NETWORK_SERVERS`, the other servers' domains,
-    /// comma-separated), or the one it joined by the invite pasted into
-    /// `MOOSE_NETWORK`. Servers in one network keep copies of each
-    /// other's conversations whose logs name them (network.rs).
-    pub network: Option<NetworkConfig>,
-    /// How often a server in a network asks its peers which conversations
-    /// to copy (30 seconds). Not read from the environment.
-    pub network_every: std::time::Duration,
-    /// How often what each replica holds is counted again, so files and
-    /// messages expired since don't count against its bounds, and whether
-    /// it is still kept here is asked again: this server, or its hub, may
-    /// have left the network (an hour). Not read from the environment.
-    pub recount_every: std::time::Duration,
-    /// For tests and development only: where to reach named servers
-    /// (`MOOSE_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
-    /// instead of `https://{domain}` at a public address. Empty in any
-    /// deployment.
-    pub peer_origins: std::collections::BTreeMap<Host, Url>,
     /// Whether push subscriptions may name any endpoint, `http` and
     /// private addresses included. Not read from the environment: only
     /// tests, whose stand-in push service listens on 127.0.0.1, set it.
@@ -259,38 +169,6 @@ pub struct Config {
     /// (`MOOSE_MEDIA_MAX_GB`, default 20; the installer sets it from the
     /// disk's free space).
     pub media_max_gb: u64,
-    /// The most one conversation moved here from another server may
-    /// store, in bytes: its log, commits, messages and files together. A
-    /// tenth of `media_max_gb`, not a setting of its own.
-    pub move_max_bytes: u64,
-    /// How long a complete copy of a conversation moving here waits for
-    /// the move naming it, and its old hub may stay unreachable, before
-    /// it is given up (10 minutes). Not read from the environment.
-    pub move_wait: std::time::Duration,
-    /// How long after this server last told a conversation's old hub that
-    /// its copy is complete a move naming the copy may still be stored
-    /// there (2 minutes): the old hub's ask is bounded by 30 seconds, and
-    /// it stores the move once the writes under way when it asked finish.
-    /// Not read from the environment.
-    pub move_answer_window: std::time::Duration,
-    /// How long a server a file is copied from may send nothing of it before
-    /// it is given up (a minute): one that keeps sending is waited for,
-    /// however long it takes. Not read from the environment.
-    pub copy_file_idle: std::time::Duration,
-    /// How long a file being copied may hold its places at a time (10
-    /// minutes): one still coming then gives them back, and goes on once it
-    /// has them again. Not read from the environment.
-    pub copy_file_turn: std::time::Duration,
-}
-
-/// The network a server is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NetworkConfig {
-    /// This server keeps the network's list, naming these servers besides
-    /// itself; the network's id is this server's key.
-    Keep(std::collections::BTreeSet<Host>),
-    /// This server joined the network `id`, whose list `keeper` keeps.
-    Join(Invite),
 }
 
 /// Where LiveKit is and the key the server signs its tokens with.
@@ -366,16 +244,9 @@ impl Config {
             .into();
         let livekit = livekit(&lookup)?;
         let (door, door_before, private) = private_mode(&lookup)?;
-        let hub_moves = switch(&lookup, "MOOSE_HUB_MOVES", true)?;
-        let replicas = switch(&lookup, "MOOSE_REPLICAS", true)?;
-        let host_for_members = switch(&lookup, "MOOSE_HOST_FOR_MEMBERS", false)?;
         let open_signup = switch(&lookup, "MOOSE_OPEN_SIGNUP", false)?;
         let network_bans = switch(&lookup, "MOOSE_NETWORK_BANS", false)?;
-        let accounts_for_hosted = switch(&lookup, "MOOSE_ACCOUNTS_FOR_HOSTED", true)?;
-        let failover = switch(&lookup, "MOOSE_FAILOVER", true)?;
         let bots = switch(&lookup, "MOOSE_BOTS", false)?;
-        let peer_origins = peer_origins(&lookup)?;
-        let network = network(&lookup, &domain)?;
         let media_dir = lookup("MOOSE_MEDIA_DIR")
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| "/var/lib/moose/media".into())
@@ -431,30 +302,13 @@ impl Config {
             max_library_file_mb,
             max_release_files,
             media_max_gb,
-            move_max_bytes: media_max_gb.saturating_mul(100_000_000),
-            move_wait: std::time::Duration::from_secs(600),
-            move_answer_window: std::time::Duration::from_secs(120),
-            copy_file_idle: std::time::Duration::from_secs(60),
-            copy_file_turn: std::time::Duration::from_secs(600),
             livekit,
             door,
             door_before,
             private,
-            hub_moves,
-            replicas,
-            host_for_members,
             open_signup,
             network_bans,
-            accounts_for_hosted,
-            failover,
             bots,
-            failover_after: std::time::Duration::from_secs(
-                moose_log::community::FAILOVER_AFTER_SECONDS,
-            ),
-            network,
-            network_every: std::time::Duration::from_secs(30),
-            recount_every: std::time::Duration::from_secs(3600),
-            peer_origins,
             push_any_endpoint: false,
             push_look_up: None,
             web_origin,
@@ -556,74 +410,6 @@ fn switch(
     }
 }
 
-/// `domain=origin` pairs, comma-separated: each domain a server name, each
-/// origin an `http://` or `https://` address with no path.
-fn peer_origins(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<std::collections::BTreeMap<Host, Url>, ConfigError> {
-    const NAME: &str = "MOOSE_PEER_ORIGINS";
-    let mut origins = std::collections::BTreeMap::new();
-    let Some(value) = lookup(NAME) else {
-        return Ok(origins);
-    };
-    for pair in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let invalid = |why: String| ConfigError::Invalid(NAME, format!("{pair:?}: {why}"));
-        let (domain, origin) = pair
-            .split_once('=')
-            .ok_or_else(|| invalid("not domain=origin".into()))?;
-        let domain = Host::parse(domain).map_err(|e| invalid(e.to_string()))?;
-        let origin = Url::parse(origin).map_err(|e| invalid(e.to_string()))?;
-        if !matches!(origin.scheme(), "http" | "https")
-            || origin.host_str().is_none()
-            || origin.path() != "/"
-            || origin.query().is_some()
-        {
-            return Err(invalid("the origin must be http(s)://host[:port]".into()));
-        }
-        origins.insert(domain, origin);
-    }
-    Ok(origins)
-}
-
-/// The network to keep (`MOOSE_NETWORK_SERVERS`) or to join
-/// (`MOOSE_NETWORK`), at most one of them; none when both are unset or
-/// empty.
-fn network(
-    lookup: &impl Fn(&str) -> Option<String>,
-    domain: &Host,
-) -> Result<Option<NetworkConfig>, ConfigError> {
-    const KEEP: &str = "MOOSE_NETWORK_SERVERS";
-    const JOIN: &str = "MOOSE_NETWORK";
-    let keep = lookup(KEEP).filter(|v| !v.trim().is_empty());
-    let join = lookup(JOIN).filter(|v| !v.trim().is_empty());
-    match (keep, join) {
-        (None, None) => Ok(None),
-        (Some(_), Some(_)) => Err(ConfigError::Invalid(
-            JOIN,
-            format!("a server keeps a network ({KEEP}) or joins one, not both"),
-        )),
-        (None, Some(invite)) => Invite::parse(&invite)
-            .map(|i| Some(NetworkConfig::Join(i)))
-            .ok_or_else(|| {
-                ConfigError::Invalid(
-                    JOIN,
-                    "not an invite: paste the moose-network:… line the keeping server's operator gave".into(),
-                )
-            }),
-        (Some(servers), None) => {
-            let mut listed = std::collections::BTreeSet::new();
-            for server in servers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let host = Host::parse(server)
-                    .map_err(|e| ConfigError::Invalid(KEEP, format!("{server:?}: {e}")))?;
-                if host != *domain {
-                    listed.insert(host);
-                }
-            }
-            Ok(Some(NetworkConfig::Keep(listed)))
-        }
-    }
-}
-
 /// A whole number above 0, or `default` when unset or empty.
 fn positive(
     lookup: &impl Fn(&str) -> Option<String>,
@@ -718,9 +504,6 @@ mod tests {
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
-        assert!(config.hub_moves);
-        assert!(config.replicas);
-        assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.max_library_file_mb, 2000);
         assert_eq!(config.max_release_files, 100);
@@ -926,47 +709,6 @@ mod tests {
             err.to_string()
                 .starts_with("MOOSE_LIVEKIT_API_SECRET is invalid")
         );
-    }
-
-    #[test]
-    fn peer_origins_name_a_server_and_its_origin() {
-        let with = |pairs: &[(&'static str, &'static str)]| {
-            let mut all = vec![
-                ("MOOSE_DOMAIN", "a.example"),
-                ("MOOSE_DATABASE_URL", "postgres://x"),
-            ];
-            all.extend_from_slice(pairs);
-            Config::from_lookup(lookup(&all))
-        };
-        let config = with(&[(
-            "MOOSE_PEER_ORIGINS",
-            "B.example=http://127.0.0.1:8092, c.example=https://c.example:8443",
-        )])
-        .unwrap();
-        let origins: Vec<(String, String)> = config
-            .peer_origins
-            .iter()
-            .map(|(d, o)| (d.to_string(), o.to_string()))
-            .collect();
-        assert_eq!(
-            origins,
-            [
-                ("b.example".into(), "http://127.0.0.1:8092/".into()),
-                ("c.example".into(), "https://c.example:8443/".into()),
-            ]
-        );
-        for wrong in [
-            "b.example",
-            "b.example=ftp://b.example",
-            "b.example=http://b.example/path",
-            "not a domain=http://b.example",
-        ] {
-            let err = with(&[("MOOSE_PEER_ORIGINS", wrong)]).unwrap_err();
-            assert!(
-                err.to_string().starts_with("MOOSE_PEER_ORIGINS is invalid"),
-                "{wrong}: {err}"
-            );
-        }
     }
 
     #[test]

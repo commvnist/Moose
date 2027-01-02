@@ -528,7 +528,6 @@ impl History {
     /// - this member's vouch counts for nothing where the entry gives them
     ///   another key, which no member has yet;
     /// - it holds this member's own entries to the lengths of new ones;
-    /// - once the log names another hub, it takes nothing more.
     ///
     /// A removal by another member, this member's own too, is never among
     /// them at the hub: a server that refuses that is caught.
@@ -544,11 +543,7 @@ impl History {
             }
             _ => false,
         };
-        around.moved_away()
-            || adds_bots(&opened)
-            || matches!(opened.change, Some(Change::HubMove(_)))
-            || too_long
-            || ends_vouch
+        adds_bots(&opened) || too_long || ends_vouch
     }
 
     /// Whether `request` gives back an entry whose refusal is final here

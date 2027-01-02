@@ -560,8 +560,7 @@ impl Groups {
         wrong_key: Option<u64>,
         failed_from: BTreeSet<PublicKey>,
     ) -> Option<Ask> {
-        // A replica takes no request: they are made anew at the hub.
-        if around.session.is_reading() || !around.seen.reads_history(channel) {
+        if !around.seen.reads_history(channel) {
             return None;
         }
         let now = around.clock.now_ms;
@@ -587,17 +586,7 @@ impl Groups {
 
     /// The hub answered a request for the messages `ids` with those that
     /// `came`: no key is waited for to open one it no longer has.
-    pub(crate) fn no_longer_there(
-        &mut self,
-        around: &Around<'_>,
-        channel: Id,
-        ids: &[u64],
-        came: &pb::Messages,
-    ) {
-        // A copy may only be behind.
-        if around.session.is_reading() {
-            return;
-        }
+    pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
         let Some(ch) = self.channels.get_mut(&channel) else {
             return;
         };
@@ -659,19 +648,14 @@ impl Groups {
         }
     }
 
-    pub(crate) fn missing_keys_wakeup(
-        &self,
-        around: &Around<'_>,
-        ready: impl Fn(Id) -> bool,
-    ) -> Option<u64> {
+    pub(crate) fn missing_keys_wakeup(&self, ready: impl Fn(Id) -> bool) -> Option<u64> {
         let all = self
             .channels
             .iter()
             .filter(|(id, _)| ready(**id))
             .map(|(_, c)| c);
-        let reads = around.session.is_reading();
         let look_at = |c: &crate::ChannelKeys| {
-            let looks = !reads && !c.groups.missing.messages.is_empty();
+            let looks = !c.groups.missing.messages.is_empty();
             c.groups.missing.look_at.filter(|_| looks)
         };
         all.flat_map(|c| {
@@ -775,8 +759,7 @@ impl Groups {
         around: &Around<'_>,
         ready: impl Fn(Id) -> bool,
     ) -> Vec<(Id, Vec<u64>)> {
-        // A copy may only be behind.
-        if around.session.is_reading() || !around.session.signed_in() {
+        if !around.session.signed_in() {
             return Vec::new();
         }
         let now = around.clock.now_ms;

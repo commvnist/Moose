@@ -40,8 +40,7 @@ impl Engine {
             if page.epoch == 0 {
                 return self.start_group(slot);
             }
-            let reading = self.is_reading();
-            let elsewhere = self.groups.out_of_group(slot, &page, reading);
+            let elsewhere = self.groups.out_of_group(slot, &page);
             // A name formed again: the group the server keeps under it is
             // the one that ended before the log formed this one, which no
             // commit carries yet.
@@ -59,14 +58,6 @@ impl Engine {
                 return Ok(());
             }
             self.try_page(slot, &page);
-            return Ok(());
-        }
-        if self.group_forked(slot, &page) {
-            // At once: what is sealed in it opens for nobody here.
-            self.doubt_group(slot);
-            self.let_go(slot)?;
-            self.groups.forget_out_at(slot);
-            self.try_welcomes(slot, Vec::new());
             return Ok(());
         }
         if self.group_lost(slot, &page) {
@@ -164,14 +155,11 @@ impl Engine {
                     if self.may_commit(slot) {
                         return self.replace_in_turn(slot, page.epoch);
                     }
-                    // One that went on at a hub that failed can't follow.
-                    if !self.moved_between(before, commit.head_sequence) {
-                        self.fail(
-                            Some(self.lead(slot)),
-                            format!("A change to this channel's encryption was refused ({e})."),
-                        );
-                    }
-                    if self.is_reading() || self.log_differs() {
+                    self.fail(
+                        Some(self.lead(slot)),
+                        format!("A change to this channel's encryption was refused ({e})."),
+                    );
+                    if self.log_differs() {
                         self.idle(slot);
                         return Ok(());
                     }

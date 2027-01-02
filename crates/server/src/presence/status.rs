@@ -5,6 +5,7 @@
 //! everything that tells who is connected (presence.rs) asks it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use moose_crypto::keys::PublicKey;
@@ -15,7 +16,6 @@ use sqlx::PgPool;
 
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use crate::peer::Served;
 use crate::{App, random_bytes, told};
 
 /// Rows in one page, and tags one request may name.
@@ -32,9 +32,6 @@ pub(crate) struct Kept {
     hidden: std::sync::RwLock<Option<HashMap<PublicKey, bool>>>,
     /// Held while one is stored, or read again, and told to the members.
     turn: tokio::sync::Mutex<()>,
-    /// What `PeerHead.statuses` says, until something changes, and how
-    /// often something did.
-    digest: std::sync::Mutex<(u64, Option<Vec<u8>>)>,
     /// Whom members connected to this process were last told are online.
     told: std::sync::Mutex<HashSet<PublicKey>>,
 }
@@ -108,7 +105,6 @@ impl Kept {
         Self {
             hidden: std::sync::RwLock::new(Some(hidden)),
             turn: tokio::sync::Mutex::default(),
-            digest: std::sync::Mutex::default(),
             told: std::sync::Mutex::default(),
         }
     }
@@ -170,7 +166,6 @@ impl Kept {
     }
 
     fn put(&self, member: &PublicKey, now: Option<bool>) -> Option<bool> {
-        self.changed();
         let mut hidden = self.hidden.write().expect("hidden lock");
         let hidden = hidden.as_mut()?;
         match now {
@@ -199,7 +194,6 @@ impl Kept {
 
     /// Takes in what is stored for all, read again.
     fn take_in(&self, mut now: Hidden) {
-        self.changed();
         let mut hidden = self.hidden.write().expect("hidden lock");
         for (member, was) in hidden.take().unwrap_or_default() {
             if !was {
@@ -208,55 +202,20 @@ impl Kept {
         }
         *hidden = Some(now);
     }
-
-    fn changed(&self) {
-        let mut digest = self.digest.lock().expect("digest lock");
-        *digest = (digest.0 + 1, None);
-    }
-
-    /// What differs once any row of `space` does, for the servers that keep
-    /// copies of it.
-    pub(crate) async fn digest(&self, pool: &PgPool, space: u64) -> Result<Vec<u8>, sqlx::Error> {
-        let (changes, known) = self.digest.lock().expect("digest lock").clone();
-        if let Some(known) = known {
-            return Ok(known);
-        }
-        let read = digest(pool, space).await?;
-        let mut digest = self.digest.lock().expect("digest lock");
-        if digest.0 == changes {
-            digest.1 = Some(read.clone());
-        }
-        Ok(read)
-    }
 }
 
-/// [`Kept::digest`], of what is stored here for `space`; empty for nothing.
-pub(crate) async fn digest(pool: &PgPool, space: u64) -> Result<Vec<u8>, sqlx::Error> {
-    let digest: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT sha256(string_agg(
-             member || int8send(joined)
-                 || (CASE WHEN hidden THEN '\\x01' ELSE '\\x00' END)::bytea
-                 || coalesce(tag, ''::bytea), ''::bytea ORDER BY member))
-         FROM member_statuses WHERE space = $1",
-    )
-    .bind(space as i64)
-    .fetch_one(pool)
-    .await?;
-    Ok(digest.unwrap_or_default())
-}
-
-/// The spaces hosted here, not copies of others', that `identity` is a
-/// member of.
-pub(crate) async fn hosted<'a>(app: &'a App, identity: &PublicKey) -> Vec<Served<'a>> {
-    let mut all = vec![Served::Community(&app.community)];
-    all.extend(app.spaces.all().await.into_iter().map(Served::Space));
-    let mut hosted = Vec::new();
-    for space in all {
-        if space.is_member(identity).await && space.moved_refusal().await.is_none() {
-            hosted.push(space);
+/// The spaces here that `identity` is a member of.
+pub(crate) async fn among(app: &App, identity: &PublicKey) -> Vec<Arc<CommunityService>> {
+    let mut among = Vec::new();
+    for space in [app.community.clone()]
+        .into_iter()
+        .chain(app.spaces.all().await)
+    {
+        if space.is_member(identity).await {
+            among.push(space);
         }
     }
-    hosted
+    among
 }
 
 /// Whether `identity` appears offline in a space that knows nothing of it:
@@ -273,8 +232,7 @@ pub(crate) async fn hiding(app: &App, identities: Vec<PublicKey>) -> HashSet<Pub
     let (mut hiding, mut left): (HashSet<_>, HashSet<_>) = identities
         .into_iter()
         .partition(|k| crate::presence::said_hidden(app, k));
-    let served = async |space: &CommunityService| space.moved_refusal().await.is_none();
-    if !left.is_empty() && served(&app.community).await {
+    if !left.is_empty() {
         for member in app.community.members_among(&left).await {
             left.remove(&member);
             if app.community.statuses.hidden(&member) == Some(true) {
@@ -288,7 +246,7 @@ pub(crate) async fn hiding(app: &App, identities: Vec<PublicKey>) -> HashSet<Pub
     let mut hidden = HashSet::new();
     for space in app.spaces.all().await {
         let there = space.members_among(&left).await;
-        if there.is_empty() || !served(&space).await {
+        if there.is_empty() {
             continue;
         }
         for member in there {
@@ -520,7 +478,7 @@ fn told_anew(
     identity: PublicKey,
     sealed: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let owner = app.peers.owner();
+    let owner = app.owned();
     async move {
         let Some(app) = owner else { return };
         let here = online(&app, &identity).await;
@@ -631,11 +589,11 @@ fn unread(space: &CommunityService, e: &ServerError) {
     space.statuses.unread();
 }
 
-async fn loaded(app: &App, space: u64) -> Option<Served<'_>> {
+async fn loaded(app: &App, space: u64) -> Option<Arc<CommunityService>> {
     if space == 0 {
-        return Some(Served::Community(&app.community));
+        return Some(app.community.clone());
     }
-    app.spaces.loaded(space).await.map(Served::Space)
+    app.spaces.loaded(space).await
 }
 
 /// Reads again who appears offline in `space`.
@@ -643,10 +601,7 @@ pub(crate) async fn read_again(pool: &PgPool, space: &CommunityService) {
     let _turn = space.statuses.turn.lock().await;
     match stored(pool, space.space() as i64).await {
         Ok(now) => space.statuses.take_in(now),
-        Err(e) => {
-            space.statuses.changed();
-            unread(space, &e);
-        }
+        Err(e) => unread(space, &e),
     }
 }
 
@@ -655,13 +610,6 @@ pub(crate) async fn settle(app: &App, space: &CommunityService) {
     let unread = space.statuses.hidden.read().expect("hidden lock").is_none();
     if unread {
         read_again(&app.pool, space).await;
-    }
-}
-
-/// [`read_again`] for `space` once a move copied into it.
-pub(crate) async fn heard_all(app: &App, space: u64) {
-    if let Some(space) = loaded(app, space).await {
-        read_again(&app.pool, &space).await;
     }
 }
 
@@ -748,95 +696,6 @@ pub(crate) fn but_held(rows: Vec<Row>, have: &[Vec<u8>], through: Vec<u8>) -> pb
         kept,
         through,
     }
-}
-
-/// The rows of `space` after `after`, for a server that keeps a copy.
-pub(crate) async fn peer_page(
-    pool: &PgPool,
-    space: u64,
-    after: &[u8],
-) -> Result<pb::PeerStatuses, sqlx::Error> {
-    type Held = (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
-    let mut rows: Vec<Held> = sqlx::query_as(
-        "SELECT member, hidden, tag, sealed FROM member_statuses
-         WHERE space = $1 AND member > $2 ORDER BY member LIMIT $3",
-    )
-    .bind(space as i64)
-    .bind(after)
-    .bind(PAGE as i64 + 1)
-    .fetch_all(pool)
-    .await?;
-    let more = rows.len() > PAGE;
-    rows.truncate(PAGE);
-    let status = |(member, hidden, tag, sealed): Held| pb::PeerStatus {
-        row: Some(pb::StatusRow {
-            member,
-            tag: tag.unwrap_or_default(),
-            sealed: sealed.unwrap_or_default(),
-        }),
-        hidden,
-    };
-    Ok(pb::PeerStatuses {
-        statuses: rows.into_iter().map(status).collect(),
-        more,
-    })
-}
-
-/// What a copy stores of its members' statuses, a row across.
-#[derive(Default)]
-pub(crate) struct Columns {
-    pub(crate) members: Vec<Vec<u8>>,
-    joined: Vec<i64>,
-    pub(crate) hidden: Vec<bool>,
-    pub(crate) tags: Vec<Option<Vec<u8>>>,
-    pub(crate) sealed: Vec<Option<Vec<u8>>>,
-}
-
-impl Columns {
-    /// Adds what is stored of `rows` in a copy whose log says `state`.
-    pub(crate) fn add(&mut self, state: &Community, rows: Vec<pb::PeerStatus>) {
-        for status in rows {
-            let Some(row) = status.row else { continue };
-            let member = PublicKey::from_bytes(&row.member).ok();
-            let Some(joined) = member.and_then(|m| joined_by(state, &m)) else {
-                continue;
-            };
-            let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
-            self.members.push(row.member);
-            self.joined.push(joined);
-            self.hidden.push(status.hidden);
-            self.tags.push(whole.then_some(row.tag));
-            self.sealed.push(whole.then_some(row.sealed));
-        }
-    }
-}
-
-/// Stores `all` that a hub gave as all that is said of statuses in the copy
-/// `space`.
-pub(crate) async fn replace(
-    tx: &mut sqlx::PgConnection,
-    space: u64,
-    all: &Columns,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM member_statuses WHERE space = $1")
-        .bind(space as i64)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO member_statuses (space, member, joined, hidden, tag, sealed)
-         SELECT $1, * FROM
-           unnest($2::bytea[], $3::bigint[], $4::boolean[], $5::bytea[], $6::bytea[])
-         ON CONFLICT (space, member) DO NOTHING",
-    )
-    .bind(space as i64)
-    .bind(&all.members)
-    .bind(&all.joined)
-    .bind(&all.hidden)
-    .bind(&all.tags)
-    .bind(&all.sealed)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

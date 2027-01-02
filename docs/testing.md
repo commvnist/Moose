@@ -24,7 +24,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 
 `scripts/rust-tests.mjs` builds all test programs and runs each test in a
 process of its own, many at once: a server's test mostly waits, for a
-heartbeat, a time limit or another server. It runs only what the build just
+heartbeat or a time limit. It runs only what the build just
 named, so a test never speaks for older code. Failures come with the lines
 that say why and the command that runs the one test again. `--repeat 20` with
 a test's name shows whether it fails now and then.

@@ -361,10 +361,10 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
   status: { ...own, ...status },
   servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
   view: {
-    ...{ me, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0 },
+    ...{ me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0 },
     community: {
-      ...{ name: "Book club", root: "", namesKey: null, categories: [], members, roles: [], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
-      ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false },
+      ...{ name: "Book club", root: "", namesKey: null, categories: [], members, roles: [], bans: [], invited: [] },
+      ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false },
       ...{ offeredTo: null, permissions: 1 },
       channels: [
         {

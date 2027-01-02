@@ -124,10 +124,6 @@ impl ChannelMessages {
         self.newest_read = read;
     }
 
-    pub(crate) fn seen(&self) -> &BTreeSet<u64> {
-        &self.seen
-    }
-
     pub(crate) fn seen_mut(&mut self) -> &mut BTreeSet<u64> {
         &mut self.seen
     }

@@ -24,7 +24,6 @@ import { LOCK_CHANGED } from "../settingsState";
 import { LastSight } from "../Setup";
 import { keyHere } from "../recovery";
 import { KeyDoubtNotices, openedLink } from "../KeyDoubts";
-import { invitedTo } from "../shared/links";
 import { platform } from "../platform";
 import { NotificationOffer } from "../notify";
 import type { LockState, Screen } from "../shared/protocol";
@@ -99,7 +98,7 @@ export function Shell({
   const [joining, setJoining] = useState(join);
   // Join was pressed: the dialog stays until the join is answered.
   const [taken, setTaken] = useState(false);
-  const invited = hosted && joining ? screen.servers.find((s) => s.host === invitedTo(joining.host, joining.code)) : undefined;
+  const invited = hosted && joining ? screen.servers.find((s) => s.host === joining.host) : undefined;
   const [adding, setAdding] = useState(false);
   const [linkingFrom, setLinkingFrom] = useState(link);
   useEffect(() => {

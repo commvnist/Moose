@@ -54,9 +54,7 @@ pub(crate) struct Out {
 impl Out {
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     pub(crate) fn ask(&mut self, pending: Pending, request: Request) {
-        if let Some(told) = self.requests.request(self.clock.now_ms, pending, request) {
-            self.tell(told);
-        }
+        self.requests.request(self.clock.now_ms, pending, request);
     }
 
     /// Queues a request to go no earlier than `at` (ms).

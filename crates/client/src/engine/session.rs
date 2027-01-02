@@ -1,24 +1,9 @@
-//! The engine's part in the session: what it lends it, and the order of what
-//! it does together with other modules.
+//! The engine's part in the session: the order of what it does together with
+//! other modules.
 
-use moose_core::community::Hub;
-
-use crate::session::{self, Around, Session};
 use crate::*;
 
 impl Engine {
-    /// The session, to be changed, with what it may see and where what it asks
-    /// and tells goes.
-    fn session_parts(&mut self) -> (&mut Session, Around<'_>, &mut Out) {
-        let around = Around {
-            fetching: self.fetching_entries(),
-            community: self.replay.community.as_ref(),
-            identity: &self.keys.identity,
-            clock: self.out.clock,
-        };
-        (&mut self.session, around, &mut self.out)
-    }
-
     /// An engine for a space other than the community (a conversation),
     /// which [`Engine::open_space`] opens once space 0's engine has
     /// signed in on the same connection.
@@ -33,191 +18,21 @@ impl Engine {
         Ok(engine)
     }
 
+    pub(crate) fn server_name(&self) -> &str {
+        self.session.server_name()
+    }
+
     pub fn space(&self) -> u64 {
         self.session.space()
     }
 
-    /// Makes this space 0 engine sign in only, for the other spaces on its
-    /// connection: it reads and writes nothing of the server's community,
-    /// whose log moved it to another hub, where another engine follows it.
-    pub fn sign_in_only(&mut self) {
-        self.session.sign_in_only();
-    }
-
     /// Opens this engine's space on a connection space 0's engine has
-    /// signed in on; its answer signs this engine in. A conversation whose
-    /// log names another hub raises [`Event::Moved`] instead.
+    /// signed in on; its answer signs this engine in.
     pub fn open_space(&mut self, now_ms: u64) {
         self.set_time(now_ms);
-        let (session, around, out) = self.session_parts();
-        if session.open_space(&around, out).is_some() {
+        if self.session.open_space(&mut self.out).is_some() {
             self.pump();
         }
-    }
-
-    pub(crate) fn hub_name(&self) -> &str {
-        self.session.hub_name()
-    }
-
-    pub(crate) fn hub_space(&self) -> u64 {
-        self.session.hub_space()
-    }
-
-    /// The hub this conversation's log names, if it isn't this engine's
-    /// server and space (the ones left, while reading a replica).
-    pub(crate) fn moved_away(&self) -> Option<Hub> {
-        self.session.moved_away(self.replay.community.as_ref())
-    }
-
-    /// Reads this conversation or community from a replica, `space` on
-    /// `server_name` (a member's home or a server its log names that
-    /// keeps one, [`Engine::ask_replica`]), while its hub can't be
-    /// reached: call [`Engine::open_space`] on that server's connection
-    /// next. Everything read is checked as it is from the hub (entries
-    /// against the log held, messages by their groups); nothing is
-    /// written, and a text sent meanwhile fails at once.
-    /// [`Engine::back_to_hub`] returns, to space 0 for a community at its
-    /// founding server, signed in on its connection again. Refused for a
-    /// log not yet held, and while reading.
-    pub fn read_at(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        let (session, around, _) = self.session_parts();
-        session.may_read_at(&around, server_name)?;
-        self.disconnected();
-        self.session.reads_at(&mut self.out, server_name, space);
-        Ok(())
-    }
-
-    /// Stops reading a replica ([`Engine::read_at`]) and returns to the
-    /// conversation's hub: call [`Engine::open_space`] on its connection
-    /// next. False when it reads none.
-    pub fn back_to_hub(&mut self) -> bool {
-        let Some(left) = self.session.leaves_copy(&mut self.out) else {
-            return false;
-        };
-        self.disconnected();
-        self.session.back_at(left);
-        true
-    }
-
-    /// Whether this engine reads a replica ([`Engine::read_at`]), and
-    /// sends nothing.
-    pub fn is_reading(&self) -> bool {
-        self.session.is_reading()
-    }
-
-    /// Asks this server (space 0's engine) to keep a replica of the
-    /// conversation hosted at `from` as `space`, whose founding entry is
-    /// `root`, for its members at home here to read when the hub can't be
-    /// reached; [`Event::ReplicaProgress`] says how far it got, or
-    /// [`Event::ReplicaRefused`] why it keeps none.
-    pub fn ask_replica(
-        &mut self,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-        now_ms: u64,
-    ) {
-        self.set_time(now_ms);
-        self.session.ask_replica(&mut self.out, from, space, root);
-        self.pump();
-    }
-
-    /// Signs the change that turns this conversation's replicas on its
-    /// members' homes on or off (any member may); off, its history is on
-    /// its hub alone, and the homes delete theirs.
-    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: u64) -> bool {
-        self.change(session::replicas_on_homes(on), now_ms)
-    }
-
-    /// Signs the change that adds `add` to the servers keeping copies of
-    /// this conversation besides its members' homes, and removes `remove`
-    /// (any member may); copies on homes stay as they are. A server added
-    /// copies it only if it shares a network with the hub.
-    pub fn set_replica_servers(&mut self, add: &[String], remove: &[String], now_ms: u64) -> bool {
-        let (_, around, _) = self.session_parts();
-        let change = around.replica_servers(add, remove);
-        self.change(change, now_ms)
-    }
-
-    /// Follows this conversation to the hub its log names, `server_name`
-    /// and `space` there, keeping its log, groups and keys: call
-    /// [`Engine::open_space`] on that server's connection next. Refused
-    /// for any other server or space, since only the log says where it is.
-    pub fn move_to(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        let (session, around, _) = self.session_parts();
-        let hub = session.may_move_to(&around, server_name, space)?;
-        self.disconnected();
-        let from = self.here();
-        self.session.moves_to(&mut self.out, &hub);
-        self.moved_from(&from);
-        Ok(())
-    }
-
-    /// Asks this server (space 0's engine) to copy the conversation
-    /// hosted at `from` as `space`, whose founding entry is `root`, for a
-    /// move here; [`Event::MoveProgress`] says how far it got. Ask again
-    /// until it is ready. It carries this member's grant to copy it here,
-    /// for a week, which a server that is no member's home needs.
-    pub fn ask_move(
-        &mut self,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-        now_ms: u64,
-    ) {
-        self.set_time(now_ms);
-        let (session, around, out) = self.session_parts();
-        session.ask_move(&around, out, from, space, root);
-        self.pump();
-    }
-
-    /// Signs and submits the move of this conversation to `domain`, where
-    /// a copy is ready as `space` ([`Engine::ask_move`]). Once it lands,
-    /// [`Event::Moved`] follows; a refusal raises [`Event::MoveRefused`].
-    pub fn move_hub(&mut self, domain: &str, space: u64, now_ms: u64) -> bool {
-        let (_, around, _) = self.session_parts();
-        let change = around.hub_move(domain, space);
-        self.change(change, now_ms)
-    }
-
-    /// While reading a copy of this conversation ([`Engine::read_at`]: the
-    /// replica at this device's home, or one a server keeps for the hub's
-    /// network) because its hub can't be reached: asks the copy's server
-    /// for the reports other members left there and at the other servers
-    /// the log names (`GatherReports`), then signs this member's report
-    /// that the hub has been out of reach since `since_ms`, and the
-    /// failover move to the copy carrying it and the gathered reports that
-    /// verify and the move takes (its own alone where the server gathers
-    /// none, or the move takes none of them), and submits it to the copy's server, which
-    /// takes it once it too has found the hub out of reach for 15 minutes.
-    /// Once it lands, [`Event::Moved`] follows to the copy, now the hub; a
-    /// refusal raises [`Event::Failed`]. False, sending nothing, unless
-    /// reading a copy as a member with the whole log, or with the report
-    /// under 15 minutes.
-    pub fn fail_over(&mut self, since_ms: u64, now_ms: u64) -> bool {
-        self.set_time(now_ms);
-        let (session, around, out) = self.session_parts();
-        let asked = session.fail_over(&around, out, since_ms).is_some();
-        if asked {
-            self.pump();
-        }
-        asked
-    }
-
-    /// While reading a copy of this conversation because its hub has been
-    /// out of reach since `since_ms`, 15 minutes or more: signs this
-    /// member's report of it and leaves it with the copy's server
-    /// (`LeaveReport`), which keeps it an hour, so a member failing over
-    /// elsewhere can carry it. False, sending nothing, unless reading a
-    /// copy as a member, or with the report under 15 minutes.
-    pub fn leave_report(&mut self, since_ms: u64, now_ms: u64) -> bool {
-        self.set_time(now_ms);
-        let (session, around, out) = self.session_parts();
-        let asked = session.leave_report(&around, out, since_ms).is_some();
-        if asked {
-            self.pump();
-        }
-        asked
     }
 
     /// Asks the server for its head, answer unread, so a connection that has
@@ -227,35 +42,6 @@ impl Engine {
     pub fn keep_open(&mut self, now_ms: u64) {
         self.set_time(now_ms);
         self.session.keep_open(&mut self.out);
-        self.pump();
-    }
-
-    pub(crate) fn fail_over_again(&mut self, refused: &Signed) {
-        let (session, around, out) = self.session_parts();
-        session.fail_over_again(&around, out, refused);
-    }
-
-    /// Signs the failover to the copy read and submits it, once the copy's
-    /// head is heard, or the server gave none.
-    fn sign_failover(&mut self, since: u64, gathered: Vec<Signed>, head: Option<&pb::Head>) {
-        let (session, around, _) = self.session_parts();
-        let Some(own) = session.failover_report(&around, since) else {
-            return;
-        };
-        let c = match self.as_copied(head) {
-            Ok(c) => c,
-            Err(why) => return self.fail(None, why),
-        };
-        let (session, around, _) = self.session_parts();
-        let entry = match session.failover_entry(&around, &c, own, gathered) {
-            Ok(entry) => entry,
-            Err(why) => return self.fail(None, why),
-        };
-        if let Err(why) = self.failover_wins(&c, &entry) {
-            return self.fail(None, why);
-        }
-        // Nothing else is submitted while reading, so nothing is in flight.
-        self.submit(entry, String::new());
         self.pump();
     }
 
@@ -346,39 +132,6 @@ impl Engine {
         reply: Reply,
     ) -> Result<(), ClientError> {
         match (pending, reply) {
-            (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
-                let stage = match pb::move_state::State::try_from(m.state) {
-                    Ok(pb::move_state::State::Ready) => MoveStage::Ready,
-                    Ok(pb::move_state::State::Moved) => MoveStage::Moved,
-                    _ => MoveStage::Copying,
-                };
-                self.out.tell(Event::MoveProgress {
-                    from,
-                    space,
-                    stage,
-                    to: m.space,
-                })
-            }
-            (Pending::KeepReplica { from, space }, Reply::ReplicaState(r)) => {
-                let stage = match pb::replica_state::State::try_from(r.state) {
-                    Ok(pb::replica_state::State::Ready) => MoveStage::Ready,
-                    Ok(pb::replica_state::State::Hub) => MoveStage::Moved,
-                    _ => MoveStage::Copying,
-                };
-                self.out.tell(Event::ReplicaProgress {
-                    from,
-                    space,
-                    stage,
-                    to: r.space,
-                })
-            }
-            (Pending::GatherReports { since }, Reply::GatheredReports(g)) => {
-                self.session.ask_copy_head(&mut self.out, since, g.reports);
-            }
-            (Pending::CopyHead { since, reports }, Reply::Head(head)) => {
-                self.sign_failover(since, reports, Some(&head));
-            }
-            (Pending::LeaveReport, Reply::Ok(_)) => {}
             (Pending::KeepOpen, _) => {}
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
                 self.out.tell(Event::SpaceCreated {
@@ -405,41 +158,11 @@ impl Engine {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
             Pending::CreateSpace => self.out.tell(Event::SpaceRefused { message: e.message }),
-            Pending::MoveSpace { .. } => self.out.tell(Event::MoveRefused {
-                message: e.message,
-                again: false,
-            }),
-            Pending::KeepReplica { from, space } => self.out.tell(Event::ReplicaRefused {
-                from,
-                space,
-                message: e.message,
-            }),
-            // A server that gathers none (an older version, say): the
-            // failover carries this member's report alone.
-            Pending::GatherReports { since } => {
-                self.session.ask_copy_head(&mut self.out, since, Vec::new())
-            }
-            Pending::CopyHead { since, reports } => self.sign_failover(since, reports, None),
-            // Left again with the next round; a failover elsewhere then
-            // counts this member's report only if it was left before.
-            Pending::LeaveReport => {}
             // The next one is sent a minute later.
             Pending::KeepOpen => {}
-            // Being moved here: opened once its move lands.
-            Pending::Auth if code == ErrorCode::SpaceMoving => {
-                let at = self.out.clock.now_ms + MOVING_RETRY_MS;
-                let tries = self.session.count_moving_try();
-                if tries == LEFT_TRIES {
-                    self.fail(None, STILL_MOVING);
-                }
-                self.queue_request_at(at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
-            }
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
-            Pending::SetWake => self.out.tell(Event::WakeRefused {
-                message: e.message,
-                again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
-            }),
+            Pending::SetWake => self.out.tell(Event::WakeRefused { message: e.message }),
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.set_fetching_entries(false);
                 // What leaves it out, for the app to look into.
@@ -448,19 +171,6 @@ impl Engine {
                 }
                 self.out.tell(Event::DeviceRevoked);
                 self.fail(None, e.message);
-            }
-            // A community moved before this device joined it: joined at
-            // its hub instead, with the same invite.
-            Pending::Head
-                if code == ErrorCode::SpaceMoved
-                    && !self.member()
-                    && !e.moved_domain.is_empty() =>
-            {
-                self.out.requests.set_submitting(false);
-                self.out.tell(Event::JoinMoved {
-                    domain: e.moved_domain,
-                    space: e.moved_space,
-                });
             }
             Pending::Auth | Pending::Head | Pending::Publish => {
                 if matches!(pending, Pending::Publish) {

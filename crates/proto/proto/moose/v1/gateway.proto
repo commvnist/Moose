@@ -20,8 +20,8 @@ import "moose/v1/community.proto";
 // any other a conversation hosted beside it. A connection signs in once
 // (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
-  reserved 37, 40;
-  reserved "call_presence", "to_hub";
+  reserved 37, 38, 39, 40, 90, 91;
+  reserved "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports";
   uint64 request_id = 1;
   uint64 space = 2;
   oneof request {
@@ -52,8 +52,6 @@ message ClientFrame {
     ClaimCommit claim_commit = 34;
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
-    MoveSpace move_space = 38;
-    KeepReplica keep_replica = 39;
     SetWake set_wake = 50;
     SetReportKey set_report_key = 60;
     GetReportKeys get_report_keys = 61;
@@ -61,8 +59,6 @@ message ClientFrame {
     GetReports get_reports = 63;
     CloseReport close_report = 64;
     GetSendTokens get_send_tokens = 70;
-    LeaveReport leave_report = 90;
-    GatherReports gather_reports = 91;
     SetStatus set_status = 100;
     GetStatuses get_statuses = 101;
     SetIdle set_idle = 102;
@@ -123,6 +119,8 @@ message LoginChallenge {
 }
 
 message Ready {
+  reserved 6, 7, 26;
+  reserved "superseded", "lost_branch", "takeovers";
   bytes session = 1;      // opaque id, for support logs
   bool member = 2;        // false: send a Join entry to become one
   Head head = 3;          // empty before the community is founded
@@ -130,18 +128,6 @@ message Ready {
   // Text channels share groups by readers (else one group per channel,
   // named by it).
   bool shared_groups = 5;
-  // A failover settled a split of this conversation against this
-  // server's copy: writes here are refused SPACE_MOVED.
-  Superseded superseded = 6;
-  // At the hub a failover moved this conversation to: the old hub's side
-  // of the split, as it answered when it gave way, while some of it is
-  // yet to be carried here (by any member, as LostBranch entries). Until
-  // then this server holds members to what that side narrows: a member
-  // removed or banned there is served as no member here (their requests
-  // and entries refused, their devices sent no messages), and a timeout
-  // or permission taken there holds for what members send and for calls.
-  // Who may read a channel otherwise changes only once carried.
-  LostBranch lost_branch = 7;
   // The key packages held here for this device, so it publishes only when
   // it must: the reference of its last-resort one (empty: none, or a
   // server before this field) and how many others are left.
@@ -161,11 +147,6 @@ message Ready {
   // The largest file it takes, in bytes before padding, so that an app needn't
   // work on a larger one first. 0: a server before this field.
   uint64 max_file = 25;
-  // The failovers in this conversation's log this server knows the message
-  // ids of, oldest first; for members. One in the log and not here: a server
-  // before this field took it, or nobody passed it on. Its ids may then name
-  // other messages than those the hub before gave them to.
-  repeated Takeover takeovers = 26;
   // For somebody who is no member by the key they signed in with: that key was
   // changed for another, which is a member's now.
   bool keys_replaced = 27;
@@ -176,44 +157,6 @@ message Ready {
   uint32 max_release_files = 29;
   // SendTokens.ended as it is now; 0 in a conversation.
   uint64 tokens_ended = 30;
-}
-
-// Where a failover's new hub goes on in the message ids of the one before.
-message Takeover {
-  uint64 entry = 1;   // the sequence of its HubMove in the log
-  // Every message the hub before listed up to this id is held, but those
-  // deleted since. The copy may hold some above it, too.
-  uint64 copied = 2;
-  // The new hub's own ids begin here or later. One between `copied` and this
-  // is either held, and the message the hub before gave it to, or lost: a
-  // request that names it is refused NOT_FOUND, and it is never given again.
-  uint64 first = 3;
-}
-
-// The side of a split of a conversation's log that won against this
-// server's copy, by the rule of failovers (moose-core
-// `community::winning_side`): it is hosted at `domain` as `space`, and
-// `entries` are its entries after the split, as far as this server holds
-// them (the failover's move, or the old hub's entries). Each member's app
-// settles the split against its own log by the same rule, follows the
-// side that wins there, and sends again its own texts the losing side
-// stored after `messages_after` (the message ids that side's hub gave out
-// before the split are at most that).
-//
-// `refused`, where this side won not by the rule but because the hub a
-// failover left refused that failover once back (another member reached
-// it while the failover's signer reported it out of reach, or the signer
-// wrote to it since): the failover itself, which this server took, and
-// `entries` are the old hub's after the split, possibly none. An app
-// gives way to such a side only where its log holds that failover right
-// after the split and the failover moved the conversation to the server
-// it is connected to as hub: only the failover's own server undoes it.
-message Superseded {
-  string domain = 1;
-  uint64 space = 2;
-  repeated Signed entries = 3;
-  uint64 messages_after = 4;
-  Signed refused = 5;
 }
 
 message Head {
@@ -235,10 +178,8 @@ message GetEntries {
   uint64 after = 1; // returns sequences after this; 0 with from_start to include the founding entry
   bool from_start = 2;
   uint32 limit = 3; // at most 500
-  // Whether the app reads TakeOver, as every one from 0.9 on does. One that
-  // doesn't is told to update where the log holds one, since it would ask
-  // for that entry again and again.
-  bool reads_take_over = 4;
+  reserved 4;
+  reserved "reads_take_over";
 }
 
 message Entries {
@@ -571,7 +512,7 @@ message SendMessage {
   // `secret` is made from the sender's identity key and the message's ref
   // (moose-core `deletion`), so any device of theirs can make it again.
   // It names no one and differs for every message. 32 bytes, or empty.
-  // Servers give it to no reader, only to the space's other servers.
+  // Servers give it to no reader.
   bytes delete_tag = 60;
   // This message takes back earlier ones of its sender's in the channel
   // (a message and its edits), at most 50: deleted in the transaction
@@ -616,11 +557,6 @@ message SendMessage {
 message Deletion {
   uint64 id = 1;
   bytes secret = 2; // 32 bytes
-}
-
-// What a deletion message deletes, as a server stores it.
-message Deletions {
-  repeated Deletion deletions = 1;
 }
 
 // The mentions a message's text names (design 0011). Identities and roles
@@ -871,8 +807,8 @@ message Groups {
 }
 
 message Response {
-  reserved 31;
-  reserved "call_ticket";
+  reserved 31, 32, 33, 90;
+  reserved "call_ticket", "move_state", "replica_state", "gathered_reports";
   uint64 request_id = 1;
   oneof result {
     Error error = 2;
@@ -897,12 +833,9 @@ message Response {
     CommitLease commit_lease = 28;
     Segments segments = 29;
     Groups groups = 30;
-    MoveState move_state = 32;
-    ReplicaState replica_state = 33;
     ReportKeys report_keys = 60;
     Reports reports = 61;
     SendTokens send_tokens = 70;
-    GatheredReports gathered_reports = 90;
     StatusKept status_kept = 100;
     Statuses statuses = 101;
     HostState host_state = 110;
@@ -1079,10 +1012,8 @@ message Error {
   ErrorCode code = 1;
   string message = 2;   // shown to people; says what to do next
   string reference = 3; // matches the server's log line
-  // With SPACE_MOVED: the server and space its log names as the hub now,
-  // for one who can't read the log (a joiner, an invite's preview).
-  string moved_domain = 90;
-  uint64 moved_space = 91;
+  reserved 90, 91;
+  reserved "moved_domain", "moved_space";
   // With DEVICE_REVOKED at sign-in: the newest document this server knows
   // of the identity, which leaves the device out. Absent up to 0.6.2.
   Signed newest_document = 92;
@@ -1099,8 +1030,9 @@ message Error {
 }
 
 enum ErrorCode {
-  reserved 19, 20, 21, 27;
+  reserved 19 to 27;
   reserved "ERROR_CODE_TICKET_EXPIRED", "ERROR_CODE_TICKET_FORGED", "ERROR_CODE_TICKET_NOT_SERVED", "ERROR_CODE_RELAY_UNSIGNED";
+  reserved "ERROR_CODE_PEER_UNKNOWN", "ERROR_CODE_PEER_CLOCK", "ERROR_CODE_PEER_NOT_NAMED", "ERROR_CODE_SPACE_MOVED", "ERROR_CODE_SPACE_MOVING";
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_MALFORMED = 1;
   ERROR_CODE_BAD_SIGNATURE = 2;
@@ -1120,17 +1052,13 @@ enum ErrorCode {
   ERROR_CODE_ALREADY_DONE = 16;
   ERROR_CODE_TOO_LARGE = 17;
   ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
-  ERROR_CODE_PEER_UNKNOWN = 22;      // a server's request whose sender's card couldn't be read, or whose signature its card's key doesn't verify
-  ERROR_CODE_PEER_CLOCK = 23;        // a server's request signed more than 5 minutes from now
-  ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
-  ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
-  ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
   ERROR_CODE_STALE_TOKEN = 28;       // a sealed request's tokens were issued before rights narrowed, or their period passed: fetch new ones
   ERROR_CODE_SEND_SIGNED_IN = 29;    // a sealed request this server takes only signed in (pins, slow mode): send it on the connection
 }
 
 message Event {
-  reserved 121;
+  reserved 10, 11, 121;
+  reserved "superseded", "lost_branch";
   oneof event {
     Signed entry_appended = 1;
     AttestationEvent attestation = 2;
@@ -1141,8 +1069,6 @@ message Event {
     Presence presence = 7;
     InboxChanged inbox_changed = 8;
     VoiceChanged voice_changed = 9;
-    Superseded superseded = 10; // a conversation's: see Ready.superseded
-    LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
     ReportsChanged reports_changed = 60; // to moderators: fetch GetReports again
     StatusChanged status_changed = 100;
     AccountActivity account_activity = 101;
@@ -1176,84 +1102,6 @@ message CreateSpace {
 
 message SpaceCreated {
   uint64 space = 1;
-}
-
-// Space 0, at the server a conversation is to move to: copy the
-// conversation `space` hosted at `from` here, from its hub, server to
-// server. Asked again, it answers how far the copy got. Once READY, a
-// member signs a HubMove naming this server and `MoveState.space` and
-// submits it at the old hub, which accepts it only while this server
-// holds the copy ready; this server then takes the last of it and serves
-// it. A copy no move follows within 10 minutes is dropped.
-// NOT_PERMITTED when this server doesn't take the conversation: moves are
-// off here, or no member of it calls this server home and this server
-// doesn't host conversations for its community's members, or not all
-// members belong to its community.
-message MoveSpace {
-  string from = 1;
-  uint64 space = 2;
-  bytes root_hash = 3; // the conversation's founding entry's hash
-  Signed grant = 4;    // a CopyGrant (peers.proto) to this server, by the asker
-}
-
-message MoveState {
-  enum State {
-    STATE_COPYING = 0;
-    STATE_READY = 1;   // copied: sign the move
-    STATE_MOVED = 2;   // the move landed and this server serves it
-  }
-  State state = 1;
-  uint64 space = 2;    // its id here
-}
-
-// Space 0, at a member's home server: keep a copy of the conversation
-// `space` hosted at `from` here, pulled from its hub and kept in step, so
-// members read its history here when its hub can't be reached. Asked
-// again, it answers how far the copy got; once READY, `ReplicaState.space`
-// opens it here, read-only (writes are refused SPACE_MOVED, naming the
-// hub). The copy is kept for this server's home accounts among its
-// members while its log keeps copies on homes (ReplicaSet), and deleted
-// once it doesn't.
-// NOT_PERMITTED when this server keeps no copies, no member of the
-// conversation has an account here, or its log turned copies on homes off.
-message KeepReplica {
-  string from = 1;
-  uint64 space = 2;
-  bytes root_hash = 3; // the conversation's founding entry's hash
-}
-
-message ReplicaState {
-  enum State {
-    STATE_COPYING = 0;
-    STATE_READY = 1;  // complete, and followed: open `space` to read it
-    STATE_HUB = 2;    // the conversation is hosted here, as `space`
-  }
-  State state = 1;
-  uint64 space = 2;   // its id here
-}
-
-// On a replica's space (a copy this server keeps of a conversation hosted
-// elsewhere), by a member whose device reads it because the hub is out of
-// reach: leaves `report`, a Reachability the member signed naming the hub
-// that replica follows and made within 5 minutes of now, for the server a
-// failover goes to to gather (GatherReports). Kept an hour, one per member
-// and conversation; a newer replaces it. Answered `ok`; NOT_PERMITTED for
-// another member's report, ENTRY_REFUSED for one that doesn't verify or
-// names another hub, CLOCK for one made more than 5 minutes from now.
-message LeaveReport {
-  Signed report = 1;
-}
-
-// On a replica's space, by a member: the reachability reports left within
-// the hour, here and at each other server its log names as a member's
-// home or among those keeping copies (asked by GET /v1/peer/reach, 5
-// seconds each), that verify against this copy's log and name the hub it
-// follows, the newest of each member; answered `gathered_reports`. The
-// member's app carries those it takes in its failover.
-message GatherReports {}
-
-message GatheredReports {
-  repeated Signed reports = 1;
 }
 
 message Online {
@@ -1479,6 +1327,8 @@ message GetHostState {}
 // so but the clock and the disk where the machine notes nothing (an older
 // installer, or none).
 message HostState {
+  reserved 16;
+  reserved "goes_on_at";
   uint64 now = 1;      // the server's clock, to tell how old the rest is
   uint64 written = 2;  // when the machine last noted anything
   uint64 backup = 3;   // the newest whole backup
@@ -1501,9 +1351,6 @@ message HostState {
   uint64 gap_until = 14;
   // Of the fullest disk the server or, lately, the machine sees.
   uint32 disk_used_percent = 15;
-  // Servers a community was taken over from by this one more than a week
-  // ago, which are back and may still have it.
-  repeated GoesOn goes_on_at = 16;
   // With updates_at_night, when an update last ended before the new version
   // was even started, while it stays so.
   uint64 update_stuck = 17;
@@ -1585,12 +1432,6 @@ enum HostWish {
   HOST_WISH_UNSPECIFIED = 0;
   HOST_WISH_BACKUP = 1;
   HOST_WISH_UPDATE = 2;
-}
-
-// A server that may go on with the community that is `space` here.
-message GoesOn {
-  string domain = 1;
-  uint64 space = 2;
 }
 
 message HostFailure {

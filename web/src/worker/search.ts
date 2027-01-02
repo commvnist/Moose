@@ -15,7 +15,7 @@ import { blockedIn } from "./blocking";
 import { isGivenAgain, numbered, type Keeper } from "./conn";
 import { devices } from "./document";
 import { blocked, conversationTitle, peopleOf } from "./people";
-import { conns, findSpace, history, placeOf, saved, sessionIn } from "./state";
+import { conns, findSpace, history, placeOf, saved } from "./state";
 import { nameOf } from "./verifying";
 
 /// What the search service asks of the worker around it: what of a place's
@@ -42,7 +42,7 @@ export class SearchService {
     if (!k || !place || shown.length === 0) return null;
     // What automod hides is found only by those who may show it.
     const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
-    const session = sessionIn(k);
+    const { session } = k;
     // Gone from view already, and found again only if the server refuses.
     const queued = JSON.parse(session?.deletions_queued() || "[]") as [number, number][];
     const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));

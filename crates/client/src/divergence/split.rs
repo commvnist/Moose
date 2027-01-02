@@ -116,7 +116,6 @@ impl Divergence {
                 after,
                 from_start: false,
                 limit: ENTRIES_PAGE,
-                reads_take_over: true,
             }),
         );
     }
@@ -161,8 +160,6 @@ impl Divergence {
                 }
                 let theirs = match self.wins_from(host, split.after, &entry) {
                     Some(theirs) => Some(Theirs::Won(Box::new(theirs))),
-                    // A replica is judged by its hub's log alone.
-                    None if host.is_reading() => None,
                     None => self.went_on_from(&host.view(), split.after, &entry),
                 };
                 let Some(theirs) = theirs else {
@@ -184,14 +181,7 @@ impl Divergence {
         if let Some(Theirs::WentOn(theirs)) = split.theirs {
             return self.parted(host, split.after, split.entries, theirs);
         }
-        let gone_way = !split.entries.is_empty()
-            && host.give_way(
-                self,
-                pb::Superseded {
-                    entries: split.entries,
-                    ..Default::default()
-                },
-            );
+        let gone_way = !split.entries.is_empty() && host.give_way(self, split.entries);
         if !gone_way {
             self.cannot_read_split(host);
         }
@@ -242,25 +232,6 @@ impl Divergence {
         Some(at_fork)
     }
 
-    /// The conversation as the copy whose log ends at `head` has it, which
-    /// may lack changes this device holds: a failover to it is signed on that.
-    /// Err where this device's log rules one out.
-    pub(super) fn as_copied(
-        &self,
-        view: &DivergenceView<'_>,
-        head: Option<&pb::Head>,
-    ) -> Result<Community, &'static str> {
-        let c = view.community().ok_or(TOO_OLD)?;
-        let Some(head) = head.filter(|h| h.sequence < c.head_sequence) else {
-            return Ok(c.clone());
-        };
-        let at = usize::try_from(head.sequence).map_err(|_| TOO_OLD)?;
-        if entry_hash(&view.log()[at]).as_slice() != head.hash.as_slice() {
-            return Err(TOO_OLD);
-        }
-        Community::replay(&view.log()[..=at]).map_err(|_| TOO_OLD)
-    }
-
     /// Whether failover `entry`, signed on `copied`, wins against what this
     /// device's log holds past that: else no other member would follow it.
     pub(super) fn failover_wins(
@@ -277,24 +248,5 @@ impl Divergence {
         } else {
             Err(TOO_OLD)
         }
-    }
-
-    /// The copy took this device's own failover `entry`, signed on a log
-    /// shorter than this one: gives way to it.
-    pub(super) fn took_over_a_shorter_log(
-        &mut self,
-        host: &mut DivergenceHost<'_>,
-        entry: &Signed,
-    ) -> bool {
-        let shorter = decode_entry(entry).is_some_and(|e| e.sequence < host.log().len() as u64);
-        shorter
-            && is_failover(entry)
-            && host.give_way(
-                self,
-                pb::Superseded {
-                    entries: vec![entry.clone()],
-                    ..Default::default()
-                },
-            )
     }
 }

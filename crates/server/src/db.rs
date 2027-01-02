@@ -378,10 +378,9 @@ const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
 /// (moose-client's `restored`).
 ///
 /// How far goes by the clock, 2^20 steps for each minute since 2026, so
-/// that the same backup put back twice repeats none either. The groups of
-/// replicas, and of copies still under way, go by their hub's steps and
-/// stay. A group past the last
-/// step taken from another server (`MAX_STEP` in moves.rs) stays where it is.
+/// that the same backup put back twice repeats none either. A group past
+/// step 2^62 stays where it is, so that no step goes past what the database
+/// can hold.
 const MOVE_STEPS: &str = r"
 DO $$
 DECLARE
@@ -389,7 +388,7 @@ DECLARE
         floor(extract(epoch FROM now() - TIMESTAMPTZ '2026-01-01 00:00:00+00') / 60)::bigint) << 20;
 BEGIN
     UPDATE groups SET epoch = epoch + further
-        WHERE epoch BETWEEN 1 AND 1::bigint << 62 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+        WHERE epoch BETWEEN 1 AND 1::bigint << 62;
     UPDATE server_settings
         SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{steps_moved}', 'true')::text, 'UTF8')
         WHERE name = 'restored';
@@ -397,29 +396,21 @@ END
 $$";
 
 /// The other half of what a restore does to message numbers, for a backup that
-/// lacked the tables for it until it was migrated: [`AFTER_RESTORE`] does the
-/// same in one that has them. Each conversation here keeps the last number that may have been
-/// given ([`crate::moves::note_given`]), for whoever goes on from it, even
-/// where nobody writes there again. A copy may be taken over here once more,
-/// where it was before the restore: it goes on as much further.
+/// lacked the column for it until it was migrated: [`AFTER_RESTORE`] does the
+/// same in one that has it. Each conversation keeps the last number that may
+/// have been given, even where nobody writes there again.
 ///
 /// Done once for each mark.
 const NOTE_NUMBERS: &str = r"
 DO $$
 DECLARE
-    -- 0.17.2 went on by this much, and its mark doesn't say so.
-    leap CONSTANT BIGINT := coalesce((SELECT (convert_from(value, 'UTF8')::jsonb->>'leap')::bigint
-        FROM server_settings WHERE name = 'restored'), 1 << 26);
     last CONSTANT BIGINT := nextval('messages_id_seq');
 BEGIN
     INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
         SELECT s.id, last, 0, '', 0, '', 0, sha256('')
-        FROM (SELECT id FROM spaces WHERE landed
+        FROM (SELECT id FROM spaces
               UNION SELECT 0 WHERE EXISTS (SELECT 1 FROM governance_log WHERE space = 0)) s
         ON CONFLICT DO NOTHING;
-    UPDATE spaces SET given_through = greatest(given_through,
-            greatest(replica_checked, (SELECT max(id) FROM messages WHERE space = spaces.id)) + leap)
-        WHERE NOT landed;
     UPDATE server_settings
         SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{numbers_noted}', 'true')::text, 'UTF8')
         WHERE name = 'restored';
@@ -620,19 +611,17 @@ pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// The step at which a group of `space` begins that this database holds
-/// nothing of, if it went back in time: as far on as [`MOVE_STEPS`] moved
-/// the others, and with the same exceptions. However long ago that was: a
-/// device may hold the lost group until it connects again.
-pub async fn steps_lost(conn: &mut PgConnection, space: i64) -> Result<Option<u64>, sqlx::Error> {
+/// The step at which a group begins that this database holds nothing of, if
+/// it went back in time: as far on as [`MOVE_STEPS`] moved the others.
+/// However long ago that was: a device may hold the lost group until it
+/// connects again.
+pub async fn steps_lost(conn: &mut PgConnection) -> Result<Option<u64>, sqlx::Error> {
     let further: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT greatest(1, floor((at
                     - extract(epoch FROM TIMESTAMPTZ '2026-01-01 00:00:00+00')::float8) / 60)::bigint) << 20
          FROM (SELECT ({WENT_BACK}) AS at) AS back
-         WHERE at IS NOT NULL
-           AND ($1 = 0 OR $1 IN (SELECT id FROM spaces WHERE landed))"
+         WHERE at IS NOT NULL"
     )))
-    .bind(space)
     .fetch_optional(conn)
     .await?;
     Ok(further.map(|f| f as u64))

@@ -27,7 +27,7 @@ For uploading: signed in, or without saying who, paid with one anonymous token f
 
 ## Decision Outcome
 
-**A library is a text channel with a flag.** An item is a top-level message and a version is a message in its thread, so encryption, history for new members, paging, copies on other servers and deletion work as they do for forums. Entries in the log would let the server read names and versions unless each were sealed, and every release would lengthen what every member's app replays. A store of its own would need a second system of keys.
+**A library is a text channel with a flag.** An item is a top-level message and a version is a message in its thread, so encryption, history for new members, paging and deletion work as they do for forums. Entries in the log would let the server read names and versions unless each were sealed, and every release would lengthen what every member's app replays. A store of its own would need a second system of keys.
 
 **Publishing is signed in.** A file of 2 GB would take 2,000 tokens. Library uploads and the messages that publish are sent signed in instead: the server learns which member publishes, when, how many files and of what sizes, and not their names, notes or contents. Downloads are as for any file.
 
@@ -37,7 +37,7 @@ For uploading: signed in, or without saying who, paid with one anonymous token f
 
 ### Consequences
 
-- The server learns which messages are versions of one item, how many there are, which files are one version's, and their padded sizes. Servers that keep copies learn it too.
+- The server learns which messages are versions of one item, how many there are, which files are one version's, and their padded sizes.
 - The list of a version's files, with names and keys, is sealed in its message, or where it is too long for one, in a sealed file of the same set. An app fetches that when the version is opened.
 - An app can't tell whether someone could publish at the time they did, only whether they can now, and says so beside versions of those who can't.
 - A publication that broke off can go on only on the device that began it, which alone has the keys of what is up.

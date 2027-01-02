@@ -1392,11 +1392,6 @@ impl Groups {
         slot: Id,
         writes: bool,
     ) -> Then {
-        if around.session.is_reading() {
-            // A replica adds nobody and takes no group: the wait goes on
-            // once the hub is back.
-            return Then::Idle;
-        }
         let log = around.log_head();
         let needs_look = {
             let s = self.slots.entry(slot).or_default();

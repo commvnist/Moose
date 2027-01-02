@@ -18,8 +18,10 @@ DECLARE
     newest BIGINT := nullif(current_setting('moose.backup_made', true), '')::bigint;
     since DOUBLE PRECISION;
     further BIGINT;
-    -- Whether each conversation notes here how far numbers went.
-    noted CONSTANT BOOLEAN := to_regclass('takeovers') IS NOT NULL;
+    -- Whether each conversation notes here how far numbers went: where a
+    -- deleted message leaves its place.
+    noted CONSTANT BOOLEAN := to_regclass('spaces') IS NOT NULL AND EXISTS (
+        SELECT FROM pg_attribute WHERE attrelid = to_regclass('messages') AND attname = 'deleted_hash' AND NOT attisdropped);
     -- Whether the database is known to lack what was written after the
     -- backup: `moose restore` and `moose restored yes` say so. A server
     -- that only finds its database in a new place can't know: moving it to
@@ -29,15 +31,12 @@ DECLARE
                         AND convert_from(value, 'UTF8')::json->>'steps_moved' = 'false'
                      FROM server_settings WHERE name = 'restored'), false);
 BEGIN
-    -- Past every message written since the backup, also where this server took
-    -- a conversation over meanwhile: at least twice what that leaves free
-    -- (`FAILOVER_GAP` in moves.rs, up to 2^25). Past what it gave after an
-    -- earlier restore of the same backup too: so it goes further the longer
-    -- ago the backup is, by 1024 for each second of the first 24 days and 64
-    -- for each after, more than any server takes. Where `moose restore`
+    -- Past every message written since the backup, by 2^26 at least. Past what
+    -- it gave after an earlier restore of the same backup too: so it goes
+    -- further the longer ago the backup is, by 1024 for each second of the
+    -- first 24 days and 64 for each after, more than any server takes. Where `moose restore`
     -- replaces a database in use, it names that one's last number as well.
-    -- A message dated later than now says nothing: a server up to 0.17.2 stored
-    -- whatever another one gave it.
+    -- A message dated later than now says nothing of when the backup was made.
     -- Of two restores of one backup the second must go further than the first,
     -- or apps that read on from the highest number they know miss what is
     -- written then. That holds wherever the clock is right the second time.
@@ -58,20 +57,15 @@ BEGIN
             nullif(current_setting('moose.numbered', true), '')::bigint) + further);
     END IF;
 
-    -- The same for each conversation, for whoever goes on from here: where it
-    -- lives here, the place of a deleted message, in no channel, says how far
-    -- numbers were given. A copy may be taken over here again, with the same
-    -- numbers left free as before the restore. Here, not at the server's start:
-    -- after `moose rollback --with-data` one starts that doesn't do it.
+    -- The same for each conversation: the place of a deleted message, in no
+    -- channel, says how far numbers were given. Here, not at the server's
+    -- start: after `moose rollback --with-data` one starts that doesn't do it.
     IF noted THEN
         INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
             SELECT s.id, (SELECT last_value FROM messages_id_seq), 0, '', 0, '', 0, sha256('')
-            FROM (SELECT id FROM spaces WHERE landed
+            FROM (SELECT id FROM spaces
                   UNION SELECT 0 WHERE EXISTS (SELECT 1 FROM governance_log WHERE space = 0)) s
             ON CONFLICT DO NOTHING;
-        UPDATE spaces SET given_through = greatest(given_through,
-                greatest(replica_checked, (SELECT max(id) FROM messages WHERE space = spaces.id)) + further)
-            WHERE NOT landed;
     END IF;
 
     -- One-time keys, of which the devices have thrown the used ones away.
@@ -106,14 +100,13 @@ BEGIN
     -- but only where the database went back: each device then has to get into
     -- each group again. Otherwise `moose doctor` asks. How far
     -- numbers went is noted then too (db.rs, `NOTE_NUMBERS`) where the
-    -- database lacks the tables for that until the server has started.
+    -- database lacks the column for that until the server has started.
     INSERT INTO server_settings (name, value)
         SELECT 'restored', convert_to(json_build_object(
             'at', floor(extract(epoch FROM now())),
             'backup', nullif(current_setting('moose.backup_made', true), '')::bigint,
             'went_back', went_back,
             'steps_moved', false,
-            'leap', further,
             'numbers_noted', noted)::text, 'UTF8')
         ON CONFLICT (name) DO UPDATE SET value = excluded.value;
 

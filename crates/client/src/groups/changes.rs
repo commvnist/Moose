@@ -8,7 +8,7 @@ use super::place::{OutAt, Seek};
 use super::{Around, Groups};
 use crate::AssignmentChange;
 use crate::out::Out;
-use crate::{ClientError, Keep, LEFT_TRIES, MOVING_RETRY_MS, REFUSED_WAITS_MS, STILL_MOVING};
+use crate::{ClientError, Keep, REFUSED_WAITS_MS};
 
 impl Groups {
     /// Drops a group started here whose first commit another commit beat
@@ -75,7 +75,7 @@ impl Groups {
     /// commit refused as behind is tried again now.
     pub(crate) fn moved_on(&mut self, slot: Id, now: u64) {
         if let Some(s) = self.slots.get_mut(&slot) {
-            (s.refusals, s.moving) = (0, 0);
+            s.refusals = 0;
             if s.retry_at.take().is_some() {
                 s.turn_at = Some(now);
             }
@@ -89,18 +89,6 @@ impl Groups {
         let wait = REFUSED_WAITS_MS[s.refusals.min(REFUSED_WAITS_MS.len() - 1)];
         s.refusals += 1;
         s.retry_at = (wait > 0).then_some(now + wait);
-    }
-
-    /// The server is still being given the conversation: the slot's turn
-    /// comes again in a moment. Where that goes on, the person is told what
-    /// it waits for.
-    pub(crate) fn offer_later(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
-        let s = self.slots.entry(slot).or_default();
-        s.turn_at = Some(around.clock.now_ms + MOVING_RETRY_MS);
-        s.moving = s.moving.saturating_add(1);
-        if s.moving == LEFT_TRIES {
-            out.fail(Some(around.seen.lead(slot)), STILL_MOVING);
-        }
     }
 
     /// Takes in what one entry changed in the groups: a channel that left a

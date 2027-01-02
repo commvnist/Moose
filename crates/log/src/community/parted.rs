@@ -58,9 +58,6 @@ pub enum Lacked {
     Retention,
     Timer,
     Channel(Id),
-    /// A server keeps a copy there.
-    Copy(Host),
-    CopiesOnHomes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -459,28 +456,6 @@ impl Community {
             if !self.channels.contains_key(id) {
                 lacks_this(Lacked::Channel(*id), None);
             }
-        }
-        let copy = |host: Option<&Host>, homes: bool| {
-            let homes = match homes {
-                true => pb::ReplicaHomes::On,
-                false => pb::ReplicaHomes::Off,
-            };
-            PbChange::ReplicaSet(pb::ReplicaSet {
-                remove: host.into_iter().map(ToString::to_string).collect(),
-                homes: homes as i32,
-                ..Default::default()
-            })
-        };
-        for host in base.replica_servers.intersection(&theirs.replica_servers) {
-            // What holds the whole of it is no copy.
-            let hub = theirs.hub.as_ref().is_some_and(|hub| hub.domain == *host);
-            if !hub && !self.replica_servers.contains(host) {
-                let again = copy(Some(host), theirs.replicas_on_homes);
-                lacks_this(Lacked::Copy(host.clone()), Some(again));
-            }
-        }
-        if base.replicas_on_homes && theirs.replicas_on_homes && !self.replicas_on_homes {
-            lacks_this(Lacked::CopiesOnHomes, Some(copy(None, false)));
         }
     }
 

@@ -466,9 +466,7 @@ enum Gone {
 
 #[tokio::test]
 async fn deleting_a_version_takes_its_additions_and_all_files() {
-    let ways = [Gone::BySender, Gone::ByEntry, Gone::WithItsItem];
-    // Also where a failover numbered the additions below their version.
-    for (how, renumbered) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+    for how in [Gone::BySender, Gone::ByEntry, Gone::WithItsItem] {
         let (server, owner, mut client, downloads, epoch) = with_library(100).await;
         let root = item(&mut client, downloads, epoch).await;
         let secret = [7; 32];
@@ -478,7 +476,7 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
             delete_tag: moose_core::deletion::tag(&secret).to_vec(),
             ..publishing(downloads, epoch, root, &set)
         };
-        let mut version = send(&mut client, version).await.unwrap();
+        let version = send(&mut client, version).await.unwrap();
         let mut additions = Vec::new();
         for n in [2, 3] {
             let opened = open_set(&mut client, downloads, root, version)
@@ -489,18 +487,6 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
             additions.push(send(&mut client, publish).await.unwrap());
         }
         assert_eq!(media_bytes(&server).await, 3 * 64);
-
-        if renumbered {
-            sqlx::query(
-                "WITH files AS (UPDATE blobs SET message = 1000 WHERE message = $1)
-                 UPDATE messages SET id = 1000 WHERE id = $1",
-            )
-            .bind(version as i64)
-            .execute(&server.pool)
-            .await
-            .unwrap();
-            version = 1000;
-        }
 
         // An addition goes alone.
         let delete = |id: u64| {
@@ -518,7 +504,7 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-        assert_eq!(kept, 2, "{how:?} {renumbered}");
+        assert_eq!(kept, 2, "{how:?}");
 
         match how {
             Gone::BySender => {
@@ -546,7 +532,7 @@ async fn deleting_a_version_takes_its_additions_and_all_files() {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-        assert_eq!(left, 0, "{how:?} {renumbered}");
+        assert_eq!(left, 0, "{how:?}");
     }
 }
 
