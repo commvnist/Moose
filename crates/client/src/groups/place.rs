@@ -1700,9 +1700,9 @@ pub(crate) mod tests {
     use crate::names::names_keys::Read;
     use crate::out::Clock;
     use crate::session::Session;
-    use crate::signing::sign_entry;
+    use crate::signing::{first_certificate, sign_entry};
     use moose_core::address::Address;
-    use moose_core::community::invite_code_hash;
+    use moose_core::community::{first_device, invite_code_hash};
     use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
@@ -1986,6 +1986,64 @@ pub(crate) mod tests {
         (r, them)
     }
 
+    /// Somebody new comes in, with a device that the log lists.
+    fn newcomer(r: &mut Read) -> SigningKey {
+        let who = SigningKey::generate();
+        r.admit(&who);
+        who
+    }
+
+    /// A key package of `who`'s first device.
+    pub(crate) fn package_of(who: &SigningKey) -> Vec<u8> {
+        let device = Device::new(first_device(who), first_certificate(who)).unwrap();
+        device.key_package().unwrap()
+    }
+
+    /// Gives `r` each key package it claims, all of them of `whose` first
+    /// devices.
+    pub(crate) fn hand_out(r: &mut Read, whose: &[&SigningKey]) {
+        r.e.pump();
+        let claimed = |r: &Read| {
+            let mut asked = r.e.inflight_requests().values();
+            asked.find_map(|(p, _)| match p {
+                Pending::Claim { device, .. } => Some(*device),
+                _ => None,
+            })
+        };
+        while let Some(device) = claimed(r) {
+            let mut whose = whose.iter();
+            let who = whose.find(|who| first_device(who).public() == device);
+            let package = package_of(who.expect("one of those who came in"));
+            r.answer(
+                |p| matches!(p, Pending::Claim { device: d, .. } if *d == device),
+                Reply::KeyPackage(pb::KeyPackage { package }),
+            );
+        }
+    }
+
+    /// As [`stands`], and the server has packages of `whose` devices.
+    fn stands_with(r: &mut Read, whose: &[&SigningKey]) -> Vec<Request> {
+        let mut asked = stands(r);
+        hand_out(r, whose);
+        asked.extend(r.requests().into_iter().map(|(_, asked)| asked));
+        asked
+    }
+
+    /// The server takes `r`'s change.
+    fn change_taken(r: &mut Read) {
+        r.answer(
+            |p| matches!(p, Pending::Commit { .. }),
+            Reply::CommitAccepted(pb::CommitAccepted::default()),
+        );
+    }
+
+    /// Whether `r`'s group holds the first device of `who`.
+    fn is_in(r: &Read, who: &SigningKey) -> bool {
+        let group = r.e.slots()[&r.channel].group.as_ref().unwrap();
+        let device = first_device(who).public();
+        group.members().into_iter().any(|(_, d)| d == device)
+    }
+
     /// What the engine asks for once the server told it that the group of
     /// `channel` stands where it does here: the devices whose key packages it
     /// claims.
@@ -2145,12 +2203,14 @@ pub(crate) mod tests {
     fn a_claim_that_newer_entries_overtook_keeps_nobody_out() {
         let (mut r, them) = four();
         let _ = asked_by_a_reader(&mut r, &them);
-        r.admit(&SigningKey::generate());
+        let who = newcomer(&mut r);
         let head = is_first(&mut r);
         assert_eq!(claimed(&looks(&mut r)), [head]);
         overtaken(&mut r);
-        let asked = stands(&mut r);
+        let asked = stands_with(&mut r, &[&who]);
         assert_eq!((claimed(&asked), changed(&asked)), (vec![], 1));
+        change_taken(&mut r);
+        assert!(is_in(&r, &who));
     }
 
     /// Nobody hears that the other's change was refused, which ends its claim.
@@ -2175,19 +2235,19 @@ pub(crate) mod tests {
     fn a_claim_goes_for_what_comes_until_a_change_is_made() {
         let (mut r, them) = four();
         let _ = asked_by_a_reader(&mut r, &them);
-        r.admit(&SigningKey::generate());
+        let first = newcomer(&mut r);
         let head = is_first(&mut r);
         assert_eq!(claimed(&looks(&mut r)), [head]);
-        r.admit(&SigningKey::generate());
+        let second = newcomer(&mut r);
         let lease = Reply::CommitLease(pb::CommitLease::default());
         r.answer(|p| matches!(p, Pending::Lease { .. }), lease);
-        let asked = stands(&mut r);
+        let asked = stands_with(&mut r, &[&first, &second]);
         assert_eq!((claimed(&asked), changed(&asked)), (vec![], 1));
         // The next change is anybody's again.
         r.admit(&SigningKey::generate());
         let head = is_first(&mut r);
-        let taken = Reply::CommitAccepted(pb::CommitAccepted::default());
-        r.answer(|p| matches!(p, Pending::Commit { .. }), taken);
+        change_taken(&mut r);
+        assert!(is_in(&r, &first) && is_in(&r, &second));
         assert_eq!(claimed(&stands(&mut r)), [head]);
     }
 
@@ -2198,7 +2258,7 @@ pub(crate) mod tests {
         let (mut r, them) = four();
         let _ = asked_by_a_reader(&mut r, &them);
         let by = r.owner_key();
-        r.admit(&SigningKey::generate());
+        let who = newcomer(&mut r);
         let head = is_first(&mut r);
         assert_eq!(claimed(&looks(&mut r)), [head]);
         let kick = pb::Kick {
@@ -2207,14 +2267,14 @@ pub(crate) mod tests {
         };
         r.write(&by, Change::Kick(kick), None);
         overtaken(&mut r);
-        stands(&mut r);
-        let taken = Reply::CommitAccepted(pb::CommitAccepted::default());
-        r.answer(|p| matches!(p, Pending::Commit { .. }), taken);
+        stands_with(&mut r, &[&who]);
+        change_taken(&mut r);
         let group = r.e.slots()[&r.channel].group.as_ref().unwrap();
         let held: Vec<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
         assert_eq!(group.head().unwrap().sequence, head + 1);
         let holds = |n: usize| held.contains(&them[n].device().device_key());
         assert_eq!([holds(0), holds(1), holds(2)], [false, true, true]);
+        assert!(is_in(&r, &who));
     }
 
     #[test]
@@ -2366,18 +2426,12 @@ pub(crate) mod tests {
     /// No event comes between them, only the server's answers.
     #[test]
     fn changes_that_get_somewhere_follow_each_other_at_once() {
-        let taken = |r: &mut Read| {
-            r.answer(
-                |p| matches!(p, Pending::Commit { .. }),
-                Reply::CommitAccepted(pb::CommitAccepted::default()),
-            );
-        };
         let (mut r, them) = four();
         let channel = r.channel;
         let _ = asked_by_a_reader(&mut r, &them);
         for n in 0..30 {
             r.e.set_time(r.e.now_ms() + 1_000);
-            r.admit(&SigningKey::generate());
+            let who = newcomer(&mut r);
             let head = r.e.current_readers(channel).unwrap().head.sequence;
             r.e.slots_mut().get_mut(&channel).unwrap().lease = Some(head);
             r.e.sync_slot(channel);
@@ -2393,8 +2447,10 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
             );
+            hand_out(&mut r, &[&who]);
             assert_eq!(commits(&mut r), 1, "{n}");
-            taken(&mut r);
+            change_taken(&mut r);
+            assert!(is_in(&r, &who), "{n}");
         }
         // Each is taken, and the group is where it was.
         let mut went = 0;
@@ -2411,7 +2467,7 @@ pub(crate) mod tests {
                 break;
             }
             went += 1;
-            taken(&mut r);
+            change_taken(&mut r);
         }
         assert!((1..=11).contains(&went), "{went}");
     }
