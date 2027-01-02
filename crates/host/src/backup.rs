@@ -27,7 +27,7 @@ use crate::{
     machine::{Access, Form, Look, Machine, Secret, Uptime, beside, settings_in},
     output::{Exit, Talk, Trouble},
     pipe::{Bucket, Nowhere, Out, Sink, Sum, Tally},
-    state::{Failure, State, Store, Version, Wanted, locks},
+    state::{Failure, State, Store, Version, Wanted, Word, locks},
     time::Moment,
 };
 use serde::{Deserialize, Serialize};
@@ -176,7 +176,7 @@ fn one_file(line: &str) -> Option<(Sum, &str)> {
 
 /// Members' files are named by letters and digits. Nothing else in their folder
 /// is one, or belongs into a backup: uploads under way, and the server's notes.
-fn is_plain(name: &str) -> bool {
+pub fn is_plain(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && !name.ends_with(PART)
@@ -222,6 +222,8 @@ pub struct All {
     pub others: Vec<(String, String)>,
     /// One couldn't be looked at, so nothing is cleared away.
     pub unsure: bool,
+    /// One that is being restored, which stays until that is done.
+    pub restoring: Option<String>,
 }
 
 /// Looks at each backup, without reading databases.
@@ -405,7 +407,7 @@ pub fn files(machine: &Machine, folder: &Path) -> Done<Vec<Listed>> {
 
 /// Ends `out` after what was pushed into it, and gives the cause where the one
 /// of the two ended for the other's sake.
-fn ended<T>(pushed: Done<T>, out: Box<dyn Out>) -> Done<T> {
+pub fn ended<T>(pushed: Done<T>, out: Box<dyn Out>) -> Done<T> {
     match pushed {
         Ok(it) => out.finish().map(|()| it),
         Err(fault) if fault.is(Kind::Failed) => Err(out.finish().err().unwrap_or(fault)),
@@ -521,6 +523,7 @@ pub fn take(machine: &Machine, store: &mut Store, depth: Depth) -> Done<Backup> 
         Err(fault) => {
             let _ = keep::sweep(machine, &[]);
             let why = fault.what.clone();
+            let word = word_of(machine, &fault);
             let _ = store.write(|s| {
                 let backup = &mut s.backup;
                 if fault.is(Kind::Stopped) {
@@ -528,11 +531,21 @@ pub fn take(machine: &Machine, store: &mut Store, depth: Depth) -> Done<Backup> 
                     backup.tried = before.tried;
                 } else {
                     let since = before.failed.map_or(now, |failure| failure.since);
-                    backup.failed = Some(Failure { since, why });
+                    backup.failed = Some(Failure { since, why, word });
                 }
             });
             Err(fault)
         }
+    }
+}
+
+fn word_of(machine: &Machine, fault: &Fault) -> Word {
+    match fault.kind {
+        Kind::Full => Word::DiskFull,
+        Kind::Away if machine.docker.about().is_err() => Word::Docker,
+        Kind::Away => Word::Database,
+        _ if key::read(machine).is_err() => Word::KeyDamaged,
+        _ => Word::Other,
     }
 }
 
@@ -542,7 +555,14 @@ fn make(machine: &Machine, store: &mut Store, through: bool) -> Done<(Backup, Al
     machine.ensure_folder(&machine.places.backups(), Access::SECRET)?;
     keep::sweep(machine, &[])?;
     wake(machine, store)?;
-    let mut all = all(machine, &keeper)?;
+    let restoring = &store.state().restoring;
+    let look = || {
+        all(machine, &keeper).map(|all| All {
+            restoring: restoring.clone(),
+            ..all
+        })
+    };
+    let mut all = look()?;
     let databases = machine.databases.list()?;
     let database = databases.iter().find(|database| database.name == DATABASE);
     let need = database
@@ -552,7 +572,7 @@ fn make(machine: &Machine, store: &mut Store, through: bool) -> Done<(Backup, Al
         let settings = settings_now(machine, store.state())?;
         let wants = need.saturating_add(SPARE);
         keep::clear(machine, &settings, all, None, wants)?;
-        all = self::all(machine, &keeper)?;
+        all = look()?;
         has_room(machine, need)?;
     }
     let (now, uptime) = (machine.clock.now(), machine.clock.uptime()?);

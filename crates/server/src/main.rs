@@ -12,6 +12,8 @@
 //! `moosed front` shares port 443 between the web server and the call server
 //! (`MOOSE_CALLS_ON_443`), and `moosed front check` exits 0 while it runs;
 //! `moosed notice` sends the owner's own address a test (`moose notice` asks);
+//! `moosed after-restore` readies a database that a backup was loaded into
+//! (`moose restore` asks);
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
 
@@ -36,6 +38,9 @@ commands:
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs
   notice          send a test to the address in MOOSE_NOTICE_URL
+  after-restore   ready the database named after it, which a backup was loaded
+                  into, to take this server's place; then the Unix time at
+                  which the backup was made. Says what it lacks
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -79,7 +84,9 @@ async fn main() -> std::process::ExitCode {
         Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
         Some("status") => {
-            if moose_server::health::status(&config).await {
+            // For `moose doctor`, which reads the lines whatever they say.
+            let print = std::env::args().nth(2).is_some_and(|arg| arg == "--print");
+            if moose_server::health::status(&config).await || print {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -88,6 +95,7 @@ async fn main() -> std::process::ExitCode {
         Some("private-check") => private_check(&config).await,
         Some("accounts") => accounts(&config).await,
         Some("notice") => notice(&config).await,
+        Some("after-restore") => after_restore(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some("in-call") => in_call(&config).await,
         Some(other) => {
@@ -239,6 +247,36 @@ async fn notice(config: &Config) -> std::process::ExitCode {
         None => {
             eprintln!("moosed: no address is set");
             std::process::ExitCode::from(3)
+        }
+    }
+}
+
+/// `moosed after-restore <database> [<made>]`. Prints what the one in use holds
+/// and the restored one doesn't: a count for each kind, and each file by name.
+async fn after_restore(config: &Config) -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let (beside, made) = match &args[..] {
+        [beside] => (beside, None),
+        [beside, made] if made.parse::<i64>().is_ok() => (beside, made.parse().ok()),
+        _ => {
+            eprintln!("usage: moosed after-restore <database> [<when the backup was made>]");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match db::restored::ready(&config.database_url, beside, made).await {
+        Ok(lost) => {
+            println!("messages {}", lost.messages);
+            println!("accounts {}", lost.accounts);
+            println!("changes {}", lost.changes);
+            println!("devices {}", lost.devices);
+            for file in lost.files {
+                println!("file {file}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("moosed: the restored database couldn't be readied: {e}");
+            std::process::ExitCode::FAILURE
         }
     }
 }

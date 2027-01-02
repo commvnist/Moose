@@ -22,7 +22,7 @@ export function YourServer({ state }: { state: HostState }) {
   }, []);
   const wish = (wish: "backup" | "update") => void run(() => client.request({ op: "hostState", wish }));
   // Nothing hears the wish for an update where nothing runs at night.
-  const mayUpdate = state.hears && state.nightly === true && !!state.offer && !state.held;
+  const mayUpdate = state.hears && (state.nightly === true || !!state.updateAt) && !!state.offer && !state.held;
   return (
     <>
       <p className="muted">What your server's machine says of itself. To change something, type its command there.</p>

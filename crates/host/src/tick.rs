@@ -10,10 +10,12 @@ use crate::{
     log,
     machine::{Access, Machine, beside},
     output::Exit,
-    release, run, sets,
+    release, restore, run, sets,
     settings::Settings,
-    state::{Store, Tries, Wanted, locks},
-    switch, update,
+    state::{Store, Tries, Wanted, What, locks},
+    switch,
+    told::{self, Seen},
+    update,
 };
 
 /// At most so often a backup is made for the button in the app.
@@ -24,7 +26,11 @@ const WELL: i64 = 600;
 const ALL: &str = "server";
 
 pub fn tick(machine: &Machine) -> Exit {
-    match run(machine) {
+    let mut seen = Seen::default();
+    let ran = run(machine, &mut seen);
+    // Whatever went wrong: that is what its owner has to hear.
+    told::tell(machine, &seen);
+    match ran {
         Ok(()) => Exit::Done,
         Err(fault) => {
             // Docker may be away for hours, and `doctor` says so.
@@ -36,9 +42,10 @@ pub fn tick(machine: &Machine) -> Exit {
     }
 }
 
-fn run(machine: &Machine) -> Done {
+fn run(machine: &Machine, seen: &mut Seen) -> Done {
     let what = "the run each minute";
     let Some(lock) = locks::try_take(machine, locks::Which::Changes, what)? else {
+        seen.under_way = true;
         return Ok(());
     };
     let mut store = match Store::open(machine, &lock) {
@@ -51,7 +58,10 @@ fn run(machine: &Machine) -> Done {
         if !switch::is_time_again(store.state(), machine) {
             return Ok(());
         }
-        switch::settle(machine, &mut store)?;
+        let what = store.state().change.as_ref().map(|change| change.what);
+        let stays = switch::settle(machine, &mut store)?;
+        // Of an update the version is told that didn't start.
+        seen.undone = !stays && what != Some(What::Update);
     }
     if store.state().current.is_none() {
         return Ok(());
@@ -137,13 +147,16 @@ fn clear(machine: &Machine, lock: &locks::Lock, store: &mut Store) -> Done {
         places.page().join("index.html"),
         places.asked().join("backup"),
         places.asked().join("update"),
+        told::place(machine),
     ];
     for half in halves {
         machine.files.remove(&beside(&half))?;
     }
+    run::bound_asked(machine)?;
     release::clear(machine, lock)?;
     let sets = sets::clear(machine, store.state());
-    backup::tidy(machine, store).and(sets)
+    let restored = restore::tidy(machine, store);
+    backup::tidy(machine, store).and(restored).and(sets)
 }
 
 fn start_work(machine: &Machine, store: &mut Store, settings: &Settings) -> Done {
@@ -154,10 +167,8 @@ fn start_work(machine: &Machine, store: &mut Store, settings: &Settings) -> Done
         store.write(|s| s.nights.last = Some(now))?;
     }
     if store.state().wanted == Wanted::Running {
-        let button = machine.places.asked().join("backup");
-        let pressed = machine.files.look(&button)?;
         let rested = backup::is_over(store.state().nights.button, BUTTON as u64, now);
-        if pressed.is_some_and(|look| look.bytes > 0) && rested {
+        if rested && run::is_asked(machine, "backup")? {
             store.write(|s| s.nights.button = Some(now))?;
             run::forget_button(machine, "backup")?;
             return start("backup");
@@ -179,7 +190,7 @@ fn start_work(machine: &Machine, store: &mut Store, settings: &Settings) -> Done
 
 // ---- systemd ----
 
-const TIMER: &str = "moose-tick.timer";
+pub const TIMER: &str = "moose-tick.timer";
 
 const UNITS: [(&str, &str); 3] = [
     (

@@ -9,7 +9,7 @@ use crate::{
     fault::{Done, Fault, Kind},
     machine::Machine,
     output::{Exit, Talk, Trouble},
-    state::{self, State, Store, locks},
+    state::{self, State, Store, Version, locks},
     time::Moment,
 };
 
@@ -68,18 +68,37 @@ impl Named {
     }
 }
 
-/// What the owner is to know of the releases, for `doctor` and for a notice.
-pub fn warnings(state: &State, now: Moment) -> Vec<String> {
+/// The release that runs, if the page has been without it for long.
+fn missing(state: &State, now: Moment) -> Option<&Named> {
     let past = &state.history;
-    let missing = past.runs.as_ref().filter(|_| {
+    past.runs.as_ref().filter(|_| {
         past.missing
             .is_some_and(|since| now.since(since) >= PATIENCE)
-    });
-    past.hides
+    })
+}
+
+/// What the owner is to know of the releases, for `doctor`.
+pub fn warnings(state: &State, now: Moment) -> Vec<String> {
+    state
+        .history
+        .hides
         .iter()
         .map(Hides::words)
-        .chain(missing.map(Named::is_missing))
+        .chain(missing(state, now).map(Named::is_missing))
         .collect()
+}
+
+/// The releases that [`warnings`] speaks of, for the owner's app.
+pub struct Doubts {
+    pub hides: Option<Version>,
+    pub missing: Option<Version>,
+}
+
+pub fn doubts(state: &State, now: Moment) -> Doubts {
+    Doubts {
+        hides: state.history.hides.as_ref().map(|hides| hides.version),
+        missing: missing(state, now).map(|runs| runs.version),
+    }
 }
 
 /// After a look at the page: `shown` is the newest release there, if it gave

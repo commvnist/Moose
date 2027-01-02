@@ -27,6 +27,10 @@ pub type Healthy = Arc<dyn Fn(&Container) -> bool + Send + Sync>;
 pub type Starts = Arc<dyn Fn(&Container, &mut BTreeMap<String, Vec<u8>>) + Send + Sync>;
 /// What a program in a container answers; None lets the next one try.
 pub type Answers = Arc<dyn Fn(&[&str], &[u8]) -> Option<Done<String>> + Send + Sync>;
+/// The same for one that reads or changes the databases. Asked first.
+pub type Works = Arc<
+    dyn Fn(&[&str], &[u8], &mut BTreeMap<String, Vec<u8>>) -> Option<Done<String>> + Send + Sync,
+>;
 
 #[derive(Clone)]
 pub struct Container {
@@ -67,6 +71,7 @@ pub struct Dockers {
     pub healthy: Healthy,
     pub starts: Starts,
     pub answers: Vec<Answers>,
+    pub works: Vec<Works>,
     pub(super) made: u64,
 }
 
@@ -88,6 +93,7 @@ impl Dockers {
             healthy: Arc::new(|_| true),
             starts: Arc::new(|_, _| {}),
             answers: Vec::new(),
+            works: Vec::new(),
             made: 0,
         }
     }
@@ -626,8 +632,11 @@ fn shown(id: &str, image: &Stored) -> Image {
 }
 
 impl Dockers {
-    fn answer(&self, args: &[&str], input: &[u8], most: usize) -> Done<String> {
-        let answer = self.answers.iter().find_map(|answers| answers(args, input));
+    fn answer(&mut self, args: &[&str], input: &[u8], most: usize) -> Done<String> {
+        let (works, databases) = (&self.works, &mut self.databases);
+        let worked = works.iter().find_map(|works| works(args, input, databases));
+        let answer =
+            worked.or_else(|| self.answers.iter().find_map(|answers| answers(args, input)));
         let answer = answer.unwrap_or_else(|| {
             Err(Fault::failed(format!(
                 "Nothing made up answers to: {}",

@@ -98,10 +98,18 @@ pub fn env(machine: &Machine) -> Done<Secret> {
 /// The settings of the set that runs, and the owner's `.env` with nothing in it
 /// that doesn't count yet. Only of a server that is to run.
 pub fn ready(machine: &Machine, state: &State) -> Done<(Settings, Secret)> {
-    if state.wanted != Wanted::Running {
-        return Err(Fault::failed(
-            "The server is stopped. First: sudo moose start",
-        ));
+    match state.wanted {
+        Wanted::Running => {}
+        Wanted::Moved => {
+            return Err(Fault::failed(
+                "This server went on to another machine. Only if it never ran there, first: sudo moose start --not-moved",
+            ));
+        }
+        _ => {
+            return Err(Fault::failed(
+                "The server is stopped. First: sudo moose start",
+            ));
+        }
     }
     let (env, runs) = (env(machine)?, set_env(machine, state)?);
     if !settings::is_same(&env, &runs) {
@@ -186,6 +194,7 @@ pub fn change_settings<'m>(
         to,
         databases: None,
         env: Some((was, is)),
+        answered: false,
     };
     talk.say("Changing the settings, which takes the server away for some seconds");
     told(switch::change(machine, lock, store, &plan)).map_err(|trouble| {
@@ -224,6 +233,7 @@ fn prepare(
         },
         image: &sets::image(machine, set)?,
         version: sets::version(machine, set)?,
+        back_to: sets::back_to(machine, set)?,
     };
     // Its image may have gone from Docker, and the new set needs the same.
     sets::ensure_images(machine, state, set)?;
@@ -379,7 +389,8 @@ fn to_run(store: &mut Store) -> Done {
     })
 }
 
-fn start_current(machine: &Machine, state: &State) -> Done {
+/// Starts the set that is current, and waits until it is well.
+pub fn start_current(machine: &Machine, state: &State) -> Done {
     let set = state.current.expect("its .env was read");
     sets::ensure_images(machine, state, set)?;
     let project = sets::project(machine, &machine.places.current())?;

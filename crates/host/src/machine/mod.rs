@@ -557,6 +557,8 @@ pub trait Terminal: Send + Sync {
     fn ask_secret(&self, question: &str) -> Done<Option<Secret>>;
     /// All of stdin: a key from a script, or what `import -` takes.
     fn input(&self, out: Sink) -> Done<u64>;
+    /// Whether stdout is a screen, which is no place for data.
+    fn is_screen(&self) -> bool;
     /// Stdout for data, as `export -` needs it.
     fn output(&self) -> Box<dyn Out>;
 }

@@ -3888,13 +3888,17 @@ fn edit_json(u: &UnsentEdit) -> Value {
 /// gap: {from, until}?, diskUsed,
 /// libraryUsed, libraryMost, copied, away, nightly: bool?, encrypted: bool?, backupAt,
 /// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
-/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing, certificateEnds}`: times in Unix seconds, 0
+/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing, certificateEnds,
+/// backupEvery, backupRests, copyEvery, updateAt, moved, changing: {since, what}?, ill: {since, what}?,
+/// quietSince, releaseHides, releaseMissing}`: times in Unix seconds, 0
 /// or "" where not known, null where there is nothing to tell or it isn't known; `diskUsed` in
 /// percent, the libraries' in bytes.
 fn host_state_json(s: &pb::HostState) -> Value {
     let failure =
         |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
-    json!({
+    let lasting =
+        |since: u64, what: &str| (since > 0).then(|| json!({"since": since, "what": what}));
+    let mut state = json!({
         "type": "hostState",
         "now": s.now,
         "written": s.written,
@@ -3936,7 +3940,24 @@ fn host_state_json(s: &pb::HostState) -> Value {
         "updateAsked": s.update_asked,
         "askedNothing": s.asked_nothing,
         "certificateEnds": s.certificate_ends,
-    })
+    });
+    // In two parts: the macro takes no more at once.
+    let each_minute = json!({
+        "backupEvery": s.backup_every,
+        "backupRests": s.backup_rests,
+        "copyEvery": s.copy_every,
+        "updateAt": s.update_at,
+        "moved": s.moved,
+        "changing": lasting(s.changing_since, &s.changing),
+        "ill": lasting(s.ill_since, &s.ill),
+        "quietSince": s.quiet_since,
+        "releaseHides": s.release_hides,
+        "releaseMissing": s.release_missing,
+    });
+    if let (Value::Object(all), Value::Object(more)) = (&mut state, each_minute) {
+        all.extend(more);
+    }
+    state
 }
 
 /// What a server that went back lacks, and who does it again.
