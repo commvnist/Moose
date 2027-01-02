@@ -175,10 +175,11 @@ impl Community {
             let Some(member) = member.and_then(|who| known.members.get_mut(&who)) else {
                 continue;
             };
-            if let Ok(Offer::Newer(newer) | Offer::Replaces(newer)) =
-                member.account.offer(&account.steps)
-            {
-                member.account = Arc::new(newer);
+            let Behind::Account(held) = &mut member.account else {
+                continue;
+            };
+            if let Ok(Offer::Newer(newer) | Offer::Replaces(newer)) = held.offer(&account.steps) {
+                *held = Arc::new(newer);
             }
         }
         for since in &moved.handed {
