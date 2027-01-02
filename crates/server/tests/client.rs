@@ -13439,46 +13439,60 @@ fn told_of_restore(peer: &Peer) -> Vec<Restored> {
     told.collect()
 }
 
-/// The backup holds both messages, and neither deletion.
+/// The backup holds both messages, and neither deletion. The apps stay open
+/// meanwhile, or start again.
 #[tokio::test]
 async fn what_was_deleted_since_the_backup_is_deleted_again_and_shown_to_nobody() {
-    let (server, _owner, mut a, mut b, general) = with_bob().await;
-    b.send(general, "regretted").await;
-    let regretted = a.text(general, "regretted").await;
-    b.send(general, "spam").await;
-    let spam = a.text(general, "spam").await;
-    back_up(&server).await;
-    let named = [(regretted.id, regretted.reference)];
-    b.engine
-        .delete_message(general, &named, None, Signing::IfNeeded, now_ms());
-    alongside(&mut b, a.until(|e| deletes(e, &regretted))).await;
-    assert!(a.engine.delete_as_moderator(general, spam.id, now_ms()));
-    let gone = Event::MessageDeleted {
-        channel: general,
-        id: spam.id,
-    };
-    alongside(&mut a, b.until(|e| *e == gone)).await;
+    for start_again in [false, true] {
+        let (server, _owner, mut a, mut b, general) = with_bob().await;
+        a.engine.set_sealed_sending(true);
+        b.engine.set_sealed_sending(true);
+        b.send(general, "regretted").await;
+        let regretted = a.text(general, "regretted").await;
+        b.send(general, "spam").await;
+        let spam = a.text(general, "spam").await;
+        back_up(&server).await;
+        let named = [(regretted.id, regretted.reference)];
+        b.engine
+            .delete_message(general, &named, None, Signing::IfNeeded, now_ms());
+        alongside(&mut b, a.until(|e| deletes(e, &regretted))).await;
+        assert!(a.engine.delete_as_moderator(general, spam.id, now_ms()));
+        let gone = Event::MessageDeleted {
+            channel: general,
+            id: spam.id,
+        };
+        alongside(&mut a, b.until(|e| *e == gone)).await;
 
-    let server = put_back(server, true).await;
-    let ids = [regretted.id as i64, spam.id as i64];
-    let held = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = ANY($1) AND envelope <> ''")
+        let server = put_back(server, true).await;
+        let ids = [regretted.id as i64, spam.id as i64];
+        let held = async || -> i64 {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM messages WHERE id = ANY($1) AND envelope <> ''",
+            )
             .bind(ids.as_slice())
             .fetch_one(&server.pool)
             .await
             .unwrap()
-    };
-    assert_eq!(held().await, 2);
-    let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
-    for _ in 0..20 {
-        together(&mut [&mut a, &mut b], 1).await;
-        if held().await == 0 {
-            break;
+        };
+        assert_eq!(held().await, 2);
+        if start_again {
+            for peer in [&mut a, &mut b] {
+                let state = peer.engine.snapshot();
+                *peer.engine = Engine::restore(&state, DOMAIN).unwrap();
+                peer.engine.set_sealed_sending(true);
+            }
         }
-    }
-    assert_eq!(held().await, 0);
-    for peer in [&a, &b] {
-        assert!(!peer.heard("regretted") && !peer.heard("spam"));
+        let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+        for _ in 0..20 {
+            together(&mut [&mut a, &mut b], 1).await;
+            if held().await == 0 {
+                break;
+            }
+        }
+        assert_eq!(held().await, 0);
+        for peer in [&a, &b] {
+            assert!(!peer.heard("regretted") && !peer.heard("spam"));
+        }
     }
 }
 
@@ -13895,7 +13909,7 @@ async fn waited_out(server: TestServer, days: i64) -> TestServer {
 /// As the app does once an engine says that it follows another log.
 async fn follows(server: &TestServer, mut peer: Peer) -> Peer {
     let state = peer.engine.snapshot();
-    peer.engine = Box::new(Engine::restore(&state, DOMAIN).unwrap());
+    *peer.engine = Engine::restore(&state, DOMAIN).unwrap();
     back(server, peer).await
 }
 

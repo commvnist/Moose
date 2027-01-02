@@ -34,9 +34,7 @@ impl Engine {
         let lost = self.messages.numbers_lost();
         let undeleted = self.messages.deleted().undeleted(&me, lost);
         for (channel, ids) in undeleted {
-            for ids in ids.chunks(MAX_PINS) {
-                self.load_messages(channel, ids.to_vec());
-            }
+            self.messages.load_again(channel, ids, &mut self.out);
         }
     }
 
@@ -78,7 +76,7 @@ impl Engine {
         let stays = self.messages.deleted_mut().stays(channel, id);
         if stays {
             self.keep(Keep::State);
-            self.load_messages(channel, vec![id]);
+            self.messages.load_again(channel, vec![id], &mut self.out);
         }
         stays
     }
