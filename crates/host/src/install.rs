@@ -31,7 +31,8 @@ use crate::{
     tick, uninstall, update,
     words::{self, Which},
 };
-use std::{net::IpAddr, time::Duration};
+use core::net::IpAddr;
+use std::time::Duration;
 
 /// The container that answers on the server's ports before it is there, to see
 /// whether its name leads here.
