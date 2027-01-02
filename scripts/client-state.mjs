@@ -363,6 +363,7 @@ const PINNED_IMPORTED = {
     [23, "singular PostState post_state"],
     [24, "singular PollVote poll_vote"],
     [25, "singular NamesKeyWanted names_key_wanted"],
+    [28, "singular SpaceInvite space_invite"],
   ],
   "CreateCategory": [[1, "singular string name"], [2, "singular int64 position"], [40, "singular bytes name_hash"]],
   "CreateChannel": [
@@ -584,6 +585,13 @@ const PINNED_IMPORTED = {
     [1, "singular bytes body"],
     [2, "singular bytes signature"],
     [3, "singular bytes second"],
+  ],
+  "SpaceInvite": [
+    [1, "singular uint64 space"],
+    [2, "singular bytes root"],
+    [3, "singular bytes code"],
+    [4, "singular bytes names_key"],
+    [5, "singular string title"],
   ],
   "TakeOver": [[1, "singular bytes from"]],
   "Text": [

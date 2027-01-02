@@ -6981,11 +6981,12 @@ async fn invite_to_a_friend_is_a_text() {
     };
     let content = || pb::Content {
         kind: Some(Kind::SpaceInvite(invite.to_proto())),
-        ..Default::default()
     };
     let now = owner_peer.clock();
     owner_peer.in_space(space).send_text(chat, "hello", now);
-    owner_peer.in_space(space).send_content(chat, content(), None, now);
+    owner_peer
+        .in_space(space)
+        .send_content(chat, content(), None, now);
     let asked = |e: &Event| matches!(e, Event::Message(m) if matches!(&m.kind, rich::Kind::Invite(i) if **i == invite));
     alongside(&mut owner_peer, bob_peer.until_in(space, asked)).await;
     // All but what differs between any two texts.
@@ -7001,7 +7002,9 @@ async fn invite_to_a_friend_is_a_text() {
     assert_eq!(rows[0], rows[1]);
 
     let now = owner_peer.clock();
-    owner_peer.engine.send_content(general, content(), None, now);
+    owner_peer
+        .engine
+        .send_content(general, content(), None, now);
     owner_peer
         .until(|e| matches!(e, Event::Failed { .. }))
         .await;

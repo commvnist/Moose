@@ -1312,8 +1312,8 @@ server stays with that address until you set it to nothing. To go back, use `sud
 [What the server knows](what-the-server-knows.md) lists all that is in its
 database. In short: by default the server keeps as little as it can about who
 uses it. It writes
-no client's network address to its logs or its database, and when someone
-deletes a friend request or invite from their inbox, it forgets who sent it.
+no client's network address to its logs or its database, and doesn't note who
+sent a friend request.
 Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
 never who asked or the address asked for. Its rate limits
@@ -1331,11 +1331,10 @@ there.
 
 Of each sign-in the server keeps when it was made and on which day (UTC) it
 was last used, not at what time. One that wasn't used for 180 days is
-deleted. While a friend request or invite waits in
-someone's inbox, their server can see who sent it, as the item itself says so.
-It also keeps, readable, whose answers and invites each account takes: its
-friends, and for 44 days those it asked. Only by that can it refuse them from
-strangers while the person's apps are closed. For a week it keeps whose device
+deleted. A friend request is sealed for whoever it is for. The server keeps for
+30 days that they got one and on which day, with a mark that stands for the two,
+so that nobody asks the same person again and again. Who is friends with whom,
+and who blocked whom, it is never told. For a week it keeps whose device
 sent each change to a channel's encryption, which happens as people and devices
 come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.

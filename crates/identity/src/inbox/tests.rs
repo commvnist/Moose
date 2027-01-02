@@ -119,7 +119,9 @@ fn what_no_honest_app_says_isnt_taken() {
     assert!(opens(&|i| i.asks = Some(Asks::Friend(pb::FriendRequest {}))));
     assert!(asking(&|i| i.names_key.clear()));
     assert!(!opens(&|i| i.recipient = alice.id().to_vec()));
-    assert!(!opens(&|i| i.device = SigningKey::generate().public().to_vec()));
+    assert!(!opens(
+        &|i| i.device = SigningKey::generate().public().to_vec()
+    ));
     assert!(!opens(&|i| i.sender.clear()));
     assert!(!opens(&|i| i.name = "a\nb".into()));
     assert!(!opens(&|i| i.name = "a".repeat(MAX_NAME + 1)));
@@ -127,7 +129,7 @@ fn what_no_honest_app_says_isnt_taken() {
     assert!(!asking(&|i| i.space = 0));
     assert!(!asking(&|i| i.code.clear()));
     assert!(!asking(&|i| i.code = vec![1; MAX_INVITE_CODE + 1]));
-    assert!(!asking(&|i| drop(i.names_key.pop())));
-    assert!(!asking(&|i| drop(i.root.pop())));
+    assert!(!asking(&|i| i.names_key.truncate(31)));
+    assert!(!asking(&|i| i.root.truncate(31)));
     assert!(!asking(&|i| i.title = "a".repeat(MAX_TITLE + 1)));
 }

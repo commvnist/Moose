@@ -328,32 +328,25 @@ fn an_inbox_item_is_by_a_device_its_senders_account_lists() {
     use crate::inbox::{inbox_item, inbox_item_is_by, open_inbox_item};
     let mut me = Somebody::new();
     let (phone, eve) = (me.let_in(), Somebody::new());
-    let kind = json!({"type": "friendRequest"}).to_string();
-    let told = json!({"name": "Ann", "namesKey": null, "title": ""});
-    let item = |id: &str, device: &SigningKey| {
-        let seed = b64(&device.to_seed());
-        inbox_item(
-            id,
-            &seed,
-            &b64(&[1; 16]),
-            &eve.account,
-            NOW,
-            &kind,
-            &told.to_string(),
-        )
-        .ok()
-        .unwrap()
+    let invite = json!({"space": "9007199254740993", "root": b64(&[1; 32]), "inviteCode": b64(&[2; 16]), "namesKey": null, "title": "Hike"});
+    let item = |device: &SigningKey| {
+        let (seed, invite) = (b64(&device.to_seed()), Some(invite.to_string()));
+        let sealed = inbox_item(&me.id, &seed, &eve.account, NOW, "Ann", invite);
+        let sealed = sealed.ok().unwrap();
+        open_inbox_item(&sealed, &eve.id, &eve.secrets)
+            .ok()
+            .unwrap()
     };
     let is_by = |item: &str, account: &str| inbox_item_is_by(item, account, NOW).ok().unwrap();
-    let mine = item(&me.id, &phone);
-    let opened = read(&open_inbox_item(&mine, &eve.secrets).ok().unwrap());
-    assert_eq!((&opened["sender"], &opened["told"]), (&json!(me.id), &told));
-    // Nobody but the recipient reads what its sender is called.
-    let others = read(&open_inbox_item(&mine, &me.secrets).ok().unwrap());
-    assert_eq!(others["told"], Value::Null);
+    let mine = item(&phone);
+    let opened = read(&mine);
+    assert_eq!(
+        (&opened["sender"], &opened["name"], &opened["invite"]),
+        (&json!(me.id), &json!("Ann"), &invite)
+    );
     assert!(is_by(&mine, &me.account));
     assert!(!is_by(&mine, &eve.account));
-    assert!(!is_by(&item(&me.id, &eve.device), &me.account));
+    assert!(!is_by(&item(&eve.device), &me.account));
     let out = sign_out_step(&me.account, &b64(&phone.to_seed()), NOW);
     let out = text(&read(&out.ok().unwrap())["account"]);
     assert!(!is_by(&mine, &out), "the phone is gone");

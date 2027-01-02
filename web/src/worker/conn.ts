@@ -15,6 +15,7 @@ import type {
   ThreadRef,
   View,
 } from "../shared/protocol";
+import type { SpaceInvite } from "../shared/store";
 import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
 import type { Session } from "../wasm/moose_wasm.js";

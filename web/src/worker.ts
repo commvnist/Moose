@@ -281,7 +281,7 @@ import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, mendFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./shared/keyStore";
 import { brokenWords } from "./breaking";
 import { P } from "./shared/permissions";
-import { noAnswer } from "./shared/refusal";
+import { noAnswer, refusalOf } from "./shared/refusal";
 import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, fetch, way } from "./shared/ways";
 import { account, isBySender, HOME_TIMEOUT_MS, ACCOUNT_TIMEOUT_MS, limitOf, refusal, newestOf, setFriend } from "./worker/friends";
@@ -7013,7 +7013,7 @@ function syncInbox(): Promise<void> {
 
 /// An inbox item, opened (`open_inbox_item`). Without an invite it asks to be
 /// friends.
-type Opened = { sender: string; senderHex: string; sentAt: number; name: string; invite: SpaceInvite | null };
+type OpenedItem = { sender: string; senderHex: string; sentAt: number; name: string; invite: SpaceInvite | null };
 
 async function inboxOnce() {
   if (!saved?.token || !me) return;
@@ -7031,12 +7031,12 @@ async function inboxOnce() {
   };
   // Answers from people this account knows come first; strangers' requests,
   // about whom the server must be asked, after.
-  const strangers: { id: string; opened: Opened }[] = [];
+  const strangers: { id: string; opened: OpenedItem }[] = [];
   /// Nobody said yet who sent some of them, or they can't be answered yet.
   let waits = false;
   try {
     for (const { id, sealed } of items) {
-      const opened = JSON.parse(open_inbox_item(sealed, me.identity, keysOf(saved).secrets)) as Opened | null;
+      const opened = JSON.parse(open_inbox_item(sealed, me.identity, keysOf(saved).secrets)) as OpenedItem | null;
       if (!opened) {
         drop(id, false);
         continue;
@@ -7110,7 +7110,7 @@ async function inboxOnce() {
 }
 
 /// Who sent an item, by what they say they are called.
-const senderOf = ({ sender, senderHex, name }: Opened): Found => ({ identity: sender, hex: senderHex, name: personName(name) });
+const senderOf = ({ sender, senderHex, name }: OpenedItem): Found => ({ identity: sender, hex: senderHex, name: personName(name) });
 
 /// The strangers' requests that the inbox held when last read, by its ids,
 /// without those answered since.

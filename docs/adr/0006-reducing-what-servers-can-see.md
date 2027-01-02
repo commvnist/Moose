@@ -16,6 +16,8 @@ decision-makers: Nick (project owner; approved the four changes on 2026-12-15, c
 
 > **Everybody's name is sealed since 0.19.0.** An account's steps name nobody. Each place has one name for each member, sealed at one size, from the entry they join with on, and there is no second name beside it. Automod's rules are sealed too. Invite links carry the names key. The server alone knows what people sign in with, and answers nobody who asks for it (design 0001, "Sealed names"). What follows on addresses, display names, nicknames beside them and plain automod terms is how it was.
 
+> **Inbox items are sealed since 0.19.0.** The server keeps a mark of sender and recipient and the day, and neither the sender nor whom an account befriended or asked. What follows on the inbox and on `inbox_contacts` is how it was ([design 0001](../design/0001-architecture-services-and-ux.md), "Conversations and friends").
+
 ## Context and Problem Statement
 
 Message content, call media and attachments are end-to-end encrypted, but every server still learns a great deal around them. Before this record, a community's server:

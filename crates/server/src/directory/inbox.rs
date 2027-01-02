@@ -3,7 +3,7 @@
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url. An item is sealed to
 //! its recipient. The server sees who sends it, and keeps of that a mark of the
-//! two and the day ([`between`]). Nobody tells it who are friends or whom
+//! two and the day. Nobody tells it who are friends or whom
 //! somebody blocked: their app drops what it doesn't want, and the sender hears
 //! nothing of that.
 //!
@@ -26,7 +26,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::account::{Failure, decode_b64, key, not_shut_out, sessions, signed_in};
-use crate::allowances::{self, Allowance, Wait, What};
+use crate::allowances::{Allowance, Wait, What};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::json::Json;
@@ -83,11 +83,6 @@ pub struct Opening {
     pub open: bool,
 }
 
-/// What an item from `sender` to `recipient` is known by.
-fn between(sender: &PublicKey, recipient: &PublicKey) -> Vec<u8> {
-    allowances::mark(&[b"inbox", &sender.as_bytes()[..], recipient.as_bytes()].concat())
-}
-
 fn refused(code: ErrorCode, message: &str) -> Failure {
     let status = match code {
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -137,7 +132,8 @@ pub async fn post(
         return Err(Failure::bad_request("You can't send this to yourself."));
     }
     not_shut_out(&app, &from).await?;
-    let (mark, answered) = (between(&from, &to), between(&to, &from));
+    let marks = &app.config.marks_key;
+    let (mark, answered) = (marks.inbox(&from, &to), marks.inbox(&to, &from));
 
     let mut tx = app.pool.begin().await?;
     // One for a recipient at a time, so that the count holds.
@@ -156,8 +152,8 @@ pub async fn post(
                 (SELECT sealed IS NOT NULL FROM inbox_items WHERE mark = $2),
                 (SELECT count(*) FROM inbox_items WHERE recipient = $3 AND sealed IS NOT NULL)",
     )
-    .bind(&mark)
-    .bind(&answered)
+    .bind(mark)
+    .bind(answered)
     .bind(&name)
     .fetch_one(&mut *tx)
     .await?;
@@ -206,14 +202,14 @@ pub async fn post(
          ON CONFLICT (mark) DO UPDATE SET id = EXCLUDED.id, sealed = EXCLUDED.sealed,
              received_on = EXCLUDED.received_on",
     )
-    .bind(&mark)
+    .bind(mark)
     .bind(&name)
     .bind(&id)
     .bind(&sealed)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM inbox_items WHERE mark = $1 AND sealed IS NULL")
-        .bind(&answered)
+        .bind(answered)
         .execute(&mut *tx)
         .await?;
     let tell = {
@@ -280,7 +276,12 @@ pub async fn withdraw(
 ) -> Result<StatusCode, Failure> {
     let (own, to) = (who(&app, &headers).await?, key(&to)?);
     let sent = "UPDATE inbox_items SET sealed = NULL WHERE mark = $1 AND sealed IS NOT NULL";
-    empty(&app, to, sqlx::query(sent).bind(between(&own, &to))).await
+    empty(
+        &app,
+        to,
+        sqlx::query(sent).bind(app.config.marks_key.inbox(&own, &to)),
+    )
+    .await
 }
 
 /// Empties the item that `query` finds, and tells its recipient.

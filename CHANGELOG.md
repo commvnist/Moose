@@ -197,8 +197,15 @@ or before isn't carried over by it: install anew.
   their account's id.
 - **An invite link also holds the key to the community's names,** so that who
   joins can read them.
-- Friend requests and invitations to conversations no longer tell the server the
-  names in them.
+- **The server isn't told any more who your friends are,** whom you asked or whom
+  you blocked. A friend request is sealed for whoever it is for, and the server
+  keeps only a mark of the two and the day, for 30 days. An invitation to a group
+  goes as a message in your conversation with each friend.
+- **You can ask the same person once in 30 days** to be friends, also when they
+  declined or you took it back. If they ask you, you can answer at once.
+  Requests from somebody you blocked are dropped, and they aren't told.
+- **"No friend requests"** takes the place of "No friend requests from
+  strangers": the server turns away everybody but those you asked yourself.
 - **The server isn't told any more who reads which channel of your community.** Apps
   ask for messages without signing in, with a pass that says only that its holder
   may read there. What the server can still see is in

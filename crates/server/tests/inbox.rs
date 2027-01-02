@@ -255,11 +255,11 @@ async fn a_full_inbox_refuses() {
     let filled = |from: i64, to: i64| {
         sqlx::query(
             "INSERT INTO inbox_items (mark, recipient, id, sealed)
-             SELECT sha256(g::text::bytea), 'bob', '\\x00', $3 FROM generate_series($1, $2) g",
+             SELECT sha256(g::text::bytea), 'bob', '\\x00', $3::bytea FROM generate_series($1, $2) g",
         )
         .bind(from)
         .bind(to)
-        .bind(vec![7; moose_core::inbox::SEALED_BYTES])
+        .bind(vec![7u8; moose_core::inbox::SEALED_BYTES])
         .execute(&here.server.pool)
     };
     filled(1, WAITING - 1).await.unwrap();

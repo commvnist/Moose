@@ -1051,7 +1051,7 @@ test("a timer that waits is dropped once that isn't chosen any more, and a note 
       const g = globalThis as any;
       const { joinConversation, saved } = g.inside;
       const from = saved().friends.find((f: any) => f.identity === ann);
-      joinConversation(from, { host: home, space: "20", root: "AA", inviteCode: "AA", kind: "direct", name: "" }, 2000);
+      joinConversation(from, { space: "20", root: "AA", inviteCode: "AA", namesKey: null, title: "" }, "direct", 2000);
       g.fetch = () => Promise.reject(new TypeError("offline"));
     },
     [key(1), HOME] as const,
@@ -7340,20 +7340,23 @@ test("of the inbox, what somebody blocked sent goes without a word, an answer is
 
 test("a friend asks into a group by a message in the conversation with them, which is shown nowhere", async ({ context }) => {
   const listed = (space: string, kind: string, name: string) => ({ conversation: `${HOME}/${space}`, host: HOME, space, kind, name, addedAt: 1 });
-  const app = await amongFriends(context, { friends: [friendOf(1, "Ann", { dm: ROOM })], conversations: [listed("7", "direct", ""), listed("8", "group", "Hike")] });
+  const conversations = [listed("7", "direct", ""), listed("8", "group", "Hike")];
+  await device(context, false, { blocked: [], places: [], friends: [friendOf(1, "Ann", { dm: ROOM })], conversations });
+  const app = await tab(context);
   await app.worker.evaluate(
     ([ann, room, group]) => {
       const g = globalThis as any;
       const { saved, sessionOf } = g.inside;
       saved().spaces[group].untold = [{ identity: ann, name: "Ann", code: "code" }];
+      g.marks = true;
       g.asks = [];
       sessionOf(room).session.send_content = (_: number, json: string) => void g.asks.push(JSON.parse(json));
     },
     [key(1), ROOM, OTHER] as const,
   );
   const signedIn = { type: "signedIn", member: true };
-  const member = (id: string) => ({ id, name: id, roles: [] });
-  const of = (root: string, members: object[], more = {}) => ({ root, members, bans: [], invited: [], channels: [{ id: 1, name: "chat", kind: "text", canView: true, voice: [] }], permissions: 0, ...more });
+  const member = (id: string) => ({ id, name: id, named: true, roles: [] });
+  const of = (root: string, members: object[], more = {}) => ({ root, members, bans: [], invited: [], channels: [{ id: 1, name: "chat", topic: "", kind: "text", canView: true, voice: [] }], permissions: "0", ...more });
   await says(app, HOME, { space: "8", community: of("root 8", [member("me")], { name: "Hike", namesKey: "its key" }), events: [signedIn] } as never);
   const asks = () => app.worker.evaluate(() => (globalThis as any).asks);
   expect(await asks()).toEqual([]);
@@ -7522,7 +7525,7 @@ for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]])
       ([ann, home]) => {
         const { joinConversation, saved } = (globalThis as any).inside;
         const from = saved().friends.find((f: any) => f.identity === ann);
-        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind, name: "" }, 2000);
+        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { space, root: "AA", inviteCode: "AA", namesKey: null, title: "" }, kind, 2000);
         return ["20", "21"].map((space) => saved().spaces[`${home}/${space}`].timer);
       },
       [key(1), HOME] as const,
@@ -8215,8 +8218,8 @@ test("what a person confirms as they were shown it is done", async ({ context })
 
   // Two friend requests: one refused, one taken.
   const eve = `identity: "${key(4)}", hex: "${hex(4)}", name: "Eve", sentAt: 1`;
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", name: "Dan", sentAt: 1 }, { id: "six", ${eve} }])`);
-  await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
+  await look(`(i) => void i.waits([{ id: "five", identity: "${key(3)}", hex: "${hex(3)}", name: "Dan", sentAt: 1 }, { id: "six", ${eve} }])`);
+  await ask(app, { op: "answerRequest", id: "five", identity: hex(3), accept: false });
   expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual(["six"]);
   await ask(app, { op: "answerRequest", id: "six", identity: hex(4), accept: true });
   expect(await look("(i) => i.requests().length")).toBe(0);
