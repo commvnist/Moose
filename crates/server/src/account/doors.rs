@@ -284,7 +284,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let bots: Vec<Vec<u8>> = bots.into_iter().collect();
     // Bots, which have no account, whose program hasn't come through the door
     // yet.
-    let elsewhere: i64 = sqlx::query_scalar(
+    let waiting: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM unnest($2::bytea[]) AS bot (key)
          LEFT JOIN identities i ON i.identity_key = bot.key
          WHERE i.door_known IS DISTINCT FROM $1",
@@ -310,7 +310,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .await?;
     Ok(vec![
         format!("devices: {devices}"),
-        format!("elsewhere: {elsewhere}"),
+        format!("bots: {waiting}"),
         format!("invites: {invites}"),
         format!("banned: {banned}"),
     ])
