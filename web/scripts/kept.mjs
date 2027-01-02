@@ -37,16 +37,14 @@ const PROTOCOL = [
 /// holds it: the text must stand there as it is.
 const KEPT = {
   // Between servers, and between app and server.
-  "crates/server/src/lib.rs": ["account/{id}", "profile/{id}", "server"]
+  "crates/server/src/lib.rs": ["account/{id}", "server"]
     .map((path) => `"/.well-known/moose/${path}"`),
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],
-  "web/src/worker/profiles.ts": [`/.well-known/moose/profile/`],
-  "web/src/worker/hub.ts": [`"account" | "profile"`],
   // In the account's vault, which every device of it reads.
   "web/src/worker/renewal.ts": [`secrets: JSON.stringify(own)`, `"last-renewal": JSON.stringify(last)`],
-  "web/src/worker.ts": ["server", "${what}/"]
+  "web/src/worker.ts": ["server", "account/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)

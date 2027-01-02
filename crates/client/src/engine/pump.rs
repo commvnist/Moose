@@ -3,7 +3,7 @@
 
 use crate::outbox::Outbox;
 use crate::requests::failed::{self, Standing};
-use crate::requests::in_parts;
+use crate::requests::{ANY_CHANNEL, in_parts};
 use crate::*;
 
 impl Engine {
@@ -13,6 +13,7 @@ impl Engine {
         self.sealing_tick();
         self.line_tick();
         self.start_uploads();
+        self.file_reports();
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);
         let by_pass = self.reads_by_pass();
@@ -44,14 +45,23 @@ impl Engine {
             }
             // What is kept to ask again has no pass: it goes with that of then.
             let mut sent = request.clone();
-            if let Request::GetHistory(h) = &mut sent {
-                h.pass = passes.get(&h.channel).cloned();
+            let mut shown = None;
+            match &mut sent {
+                Request::GetHistory(h) => {
+                    h.pass = passes.get(&h.channel).cloned();
+                    shown.clone_from(&h.pass);
+                }
+                Request::GetProfiles(p) => {
+                    p.pass = passes.get(&ANY_CHANNEL).cloned();
+                    shown.clone_from(&p.pass);
+                }
+                _ => {}
             }
             let space = self.space();
             let id = if Outbox::is_sealed(&sent) {
                 let id = self.out.requests.allocate_posted_id();
-                if let Request::GetHistory(pb::GetHistory { pass: Some(p), .. }) = &sent {
-                    self.outbox.pass_shown(id, p);
+                if let Some(pass) = &shown {
+                    self.outbox.pass_shown(id, pass);
                 }
                 self.outbox.post(space, id, sent);
                 id

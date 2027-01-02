@@ -1,17 +1,16 @@
 // Profiles: sealing, reading and keeping them, and the keys that open them.
 // What the account's person is called is called.ts's.
 
-import { b64, b64OfHex, hexOf, unb64 } from "../shared/bytes";
+import { b64, unb64 } from "../shared/bytes";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX, PROFILE_PICTURE_TYPES, PROFILE_STATUS_MAX, type Profile, type Push, type View } from "../shared/protocol";
 import { refusalOf } from "../shared/refusal";
-import { present } from "../shared/standing";
+import { profileBatches } from "../shared/profileBatches";
 import { olderIn, type VaultSync } from "../shared/vault";
-import { fetch } from "../shared/ways";
 import { Problem } from "../problem";
 import { vault_key, vault_open, vault_seal } from "../wasm/moose_wasm.js";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
-import { allSpaces, conn, findSpace, me, saved } from "./state";
+import { allSpaces, conn, me, saved } from "./state";
 
 /// What reading and storing profiles asks of worker.ts.
 interface Doors {
@@ -46,7 +45,16 @@ const profiles = new Map<string, { at: number; profile: Profile | null }>();
 /// What has been read, for who only looks.
 export const profilesRead: ReadonlyMap<string, { at: number; profile: Profile | null }> = profiles;
 
-const profileReads = new Set<string>();
+/// Members whose profile is to be asked for, and with what key and when those
+/// asked for now were. One whose answer never came is asked for again.
+const due = new Set<string>();
+const asked = new Map<string, { key: string; at: number }>();
+const ASKED_FOR_MS = 60_000;
+
+/// How long those to be asked for are gathered: at least this, and as much
+/// again at random. Asked for one by one, the server would see each name by
+/// itself, right after the message that brought its key.
+const PROFILES_GATHER_MS = 1500;
 
 /// What a profile is sealed for: the account it belongs to, so one
 /// account's sealed profile never opens as another's.
@@ -136,38 +144,30 @@ export function learnProfileKey(id: string, key: string) {
     return;
   }
   profiles.delete(id);
-  void readProfile(id);
+  askProfile(id);
 }
 
-/// Reads the profiles of the people shown (this account, friends, the
-/// members of `view` and of the open conversation) that aren't fresh.
-export function wantProfiles(view: View | null, selected: string | null) {
+/// Reads this account's profile, and those of the members of the community
+/// `view`, that aren't fresh. The server gives no others'.
+export function wantProfiles(view: View | null) {
   if (!saved || !me) return;
-  const wanted = new Set<string>([me.hex]);
-  for (const f of present(saved.friends)) wanted.add(hexOf(f.identity));
-  for (const m of view?.community?.members ?? []) wanted.add(m.id);
-  const open = selected ? findSpace(selected) : null;
-  for (const m of open?.screen.view?.community?.members ?? []) wanted.add(m.id);
   const now = Date.now();
-  for (const id of wanted) {
-    const known = profiles.get(id);
-    if (known && now - known.at < PROFILE_FRESH_MS) continue;
-    if (profileKeyOf(id)) void readProfile(id);
-  }
+  const fresh = (id: string) => now - (profiles.get(id)?.at ?? -PROFILE_FRESH_MS) < PROFILE_FRESH_MS;
+  if (!fresh(me.hex)) void readOwnProfile();
+  for (const m of view?.community?.members ?? []) if (!isOwn(m.id) && !fresh(m.id)) askProfile(m.id);
 }
 
-export async function readProfile(id: string) {
-  const key = profileKeyOf(id);
-  if (!key || profileReads.has(id)) return;
-  const account = b64OfHex(id);
-  if (!account) return;
-  profileReads.add(id);
+/// This account's own profile, which its server knows this device to read.
+export async function readOwnProfile() {
+  const key = saved?.profileKey;
+  if (!key || !saved?.token || !me || ownRead) return;
+  const id = me.hex;
+  ownRead = true;
   const before = profiles.get(id);
   try {
-    const response = await up.published("profile", account);
+    const response = await doors.authed(saved.token, "GET", "/v1/account/profile");
     if (response.status !== 200 && response.status !== 404) return;
-    const profile =
-      response.status === 200 ? openProfile(key, id, new Uint8Array(await response.arrayBuffer())) : null;
+    const profile = response.status === 200 ? openProfile(key, id, new Uint8Array(await response.arrayBuffer())) : null;
     // Saved, or its key replaced, since this was asked: the answer is older.
     if (profiles.get(id) !== before) return;
     profiles.set(id, { at: Date.now(), profile });
@@ -175,8 +175,62 @@ export async function readProfile(id: string) {
   } catch {
     // Unreachable for now: asked again when next wanted.
   } finally {
-    profileReads.delete(id);
+    ownRead = false;
   }
+}
+let ownRead = false;
+
+let gathering: ReturnType<typeof setTimeout> | null = null;
+
+/// Has the profile of the member `id` asked for with others', where its key
+/// is held.
+function askProfile(id: string) {
+  const key = profileKeyOf(id);
+  if (!key || isOwn(id)) return;
+  const before = asked.get(id);
+  if (before?.key === key && Date.now() - before.at < ASKED_FOR_MS) return;
+  due.add(id);
+  gathering ??= setTimeout(askGathered, PROFILES_GATHER_MS * (1 + Math.random()));
+}
+
+function askGathered() {
+  gathering = null;
+  const wanted = [...due];
+  due.clear();
+  const c = conn;
+  const members = (c?.screen.view?.community?.members ?? []).map((m) => m.id).filter((id) => !isOwn(id));
+  // Without a connection they are asked for once they are wanted again.
+  if (!c?.session || !saved) return;
+  const at = Date.now();
+  try {
+    for (const batch of profileBatches(wanted, members)) {
+      for (const id of batch) asked.set(id, { key: profileKeyOf(id) ?? "", at });
+      c.session.load_profiles(batch, at);
+    }
+    up.after(c);
+  } catch (error) {
+    console.warn("moose: profiles couldn't be asked for:", error);
+  }
+}
+
+/// The profiles of `asked` came, or none of them did.
+export function profilesCame(event: { asked: string[]; came: { id: string; sealed: string }[] | null }) {
+  const at = Date.now();
+  const came = event.came && new Map(event.came.map((p) => [p.id, p.sealed]));
+  for (const id of event.asked) {
+    const with_ = asked.get(id)?.key;
+    // Where none came, it is left as asked for, and so not at once again.
+    if (!came) continue;
+    asked.delete(id);
+    const key = profileKeyOf(id);
+    if (!key) continue;
+    const sealed = came.get(id);
+    const profile = sealed ? openProfile(key, id, unb64(sealed)) : null;
+    // The key came meanwhile, and the profile sealed with it perhaps after.
+    if (!profile && with_ !== key) askProfile(id);
+    else profiles.set(id, { at, profile });
+  }
+  profilesCome();
 }
 
 /// Tells the page of the profiles read lately, all in one go: a large
@@ -235,13 +289,11 @@ export function setProfileKey(key: string) {
 /// Stores again the profile the account had before it was made again here.
 export async function storeKeptProfile() {
   const kept = saved?.profileToStore;
-  if (!kept || !saved || !me) return;
+  if (!kept || !saved?.token || !me) return;
   try {
     // One the server already holds (saved on another device since) is
     // newer: the kept one goes.
-    const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(me.identity)}`, {
-      cache: "no-store",
-    });
+    const held = await doors.authed(saved.token, "GET", "/v1/account/profile");
     if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
     if (held.status === 404 && saved?.profileToStore === kept) {
       await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
@@ -267,9 +319,10 @@ export async function storeProfile(profile: Profile) {
   pushProfiles();
 }
 
-/// Reads the profile of the account `id` again now, keeping what was read meanwhile.
-export async function readProfileAnew(id: string) {
-  const before = profiles.get(id);
-  profiles.set(id, { at: 0, profile: before?.profile ?? null });
-  await readProfile(id);
+/// Reads this account's profile again now, keeping what was read meanwhile.
+export async function readOwnProfileAnew() {
+  if (!me) return;
+  const before = profiles.get(me.hex);
+  profiles.set(me.hex, { at: 0, profile: before?.profile ?? null });
+  await readOwnProfile();
 }

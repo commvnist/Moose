@@ -1,18 +1,21 @@
 //! Reports of messages to a community's moderators.
 //!
-//! A reporter seals a copy of the report to each moderator device's report
-//! key; this server stores the copies, which message each report names,
-//! and when it was filed, never who filed it. It hands each moderator
-//! device its copies, with its own record of the reported message's
-//! sending device and epoch, against which the moderator's app checks the
-//! message the copy carries.
+//! A report comes with no session, paid for with a token that names nobody
+//! ([`crate::sealed`]): this server never learns who filed it, and bounds
+//! their number by the tokens it gives out. The reporter seals the report
+//! once, and the key to it to each moderator device's report key; this server
+//! stores those, which message each report names, and when it was filed. It
+//! hands each moderator device its copy, with its own record of the reported
+//! message's sending device and epoch, against which the moderator's app
+//! checks the message the report carries.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use moose_crypto::keys::PublicKey;
-use moose_log::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
-use moose_log::wait;
+use moose_crypto::tokens::Class;
+use moose_log::community::Community;
+use moose_log::report::{MAX_BODY_BYTES, MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
@@ -21,18 +24,16 @@ use crate::account::steps::Session;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
-use crate::limits::Limiter;
+use crate::sealed::{Paid, Tokens, check, pass};
 use crate::told;
 
-/// Reports a member may file in one space an hour, all at once.
-const REPORTS_PER_HOUR: f64 = 10.0;
 /// The most open reports one listing holds.
 const MAX_LISTED: i64 = 200;
 /// The most closed reports one listing holds.
 const MAX_LISTED_CLOSED: i64 = 50;
-/// The most bytes of sealed copies one listing carries; with the envelopes it
+/// The most bytes of reports' bodies one listing carries; with the envelopes it
 /// fits in a frame with room to spare.
-const MAX_LISTED_COPIES: i64 = 10 << 20;
+const MAX_LISTED_BODIES: i64 = 10 << 20;
 /// The most envelope bytes of sealed messages one listing carries.
 const MAX_LISTED_ENVELOPES: i64 = 4 << 20;
 /// Days a report is kept after it was filed, closed or not.
@@ -46,10 +47,6 @@ pub(crate) const HELD: &str = "EXISTS (SELECT 1 FROM reports r
 pub struct Reports {
     pool: PgPool,
     events: Arc<Events>,
-    /// Reports filed per member and space. Kept in memory, so it starts
-    /// full again when the process restarts, and each process of several
-    /// counts apart: it bounds what one member stores, not exactly.
-    filed: Limiter<(u64, PublicKey)>,
 }
 
 fn i(v: u64) -> i64 {
@@ -67,13 +64,39 @@ fn closed() -> ApiError {
     )
 }
 
+/// Whether `r` has a body and at most so many copies of the key to it, each for
+/// another device and no larger than they come.
+fn well_formed(r: &pb::SubmitReport) -> bool {
+    let devices: HashSet<&[u8]> = r.copies.iter().map(|c| c.device.as_slice()).collect();
+    (1..=MAX_COPIES).contains(&r.copies.len())
+        && devices.len() == r.copies.len()
+        && (1..=MAX_BODY_BYTES).contains(&r.body.len())
+        && r.copies
+            .iter()
+            .all(|c| (1..=MAX_COPY_BYTES).contains(&c.sealed.len()))
+}
+
+/// Those of `copies` to keep: none for `author`, who wrote what is reported,
+/// where that is known. `None` where one is for a device that is none of
+/// `moderators`'.
+fn for_moderators<'a>(
+    copies: &'a [pb::ReportCopy],
+    moderators: &BTreeMap<PublicKey, Vec<PublicKey>>,
+    author: Option<&PublicKey>,
+) -> Option<Vec<&'a pb::ReportCopy>> {
+    let of: BTreeMap<&[u8], &PublicKey> = moderators
+        .iter()
+        .flat_map(|(who, devices)| devices.iter().map(move |d| (&d.as_bytes()[..], who)))
+        .collect();
+    let owned = copies.iter().map(|c| Some((c, *of.get(&c.device[..])?)));
+    let owned: Vec<_> = owned.collect::<Option<_>>()?;
+    let kept = owned.into_iter().filter(|(_, who)| Some(*who) != author);
+    Some(kept.map(|(copy, _)| copy).collect())
+}
+
 impl Reports {
     pub fn new(pool: PgPool, events: Arc<Events>) -> Self {
-        Self {
-            pool,
-            events,
-            filed: Limiter::new(REPORTS_PER_HOUR / 3600.0, REPORTS_PER_HOUR),
-        }
+        Self { pool, events }
     }
 
     /// Stores this device's report key, which it signed, replacing any
@@ -102,25 +125,21 @@ impl Reports {
         Ok(())
     }
 
-    /// The report keys of the moderator devices of `channel`, for a device
-    /// that reads it.
+    /// The report keys of the devices of everybody who moderates some channel,
+    /// for a member. Every app asks for them alike and never for one report
+    /// ([`pb::GetReportKeys`]), so asking says nothing.
     pub async fn keys(
         &self,
         community: &CommunityService,
-        session: &Session,
-        g: &pb::GetReportKeys,
         now: u64,
     ) -> Result<pb::ReportKeys, Failure> {
-        if !community.is_reader(g.channel, &session.device) {
-            return Err(ApiError::not_permitted().into());
-        }
-        let devices: Vec<Vec<u8>> = community
-            .moderators(g.channel, now)
-            .await
-            .into_values()
-            .flatten()
-            .map(|d| d.as_bytes().to_vec())
-            .collect();
+        let of = |c: &Community| {
+            let members = c.moderators(now).into_iter();
+            let devices = members.filter_map(|who| c.members.get(&who));
+            let devices = devices.flat_map(|m| m.account.devices().keys());
+            devices.map(PublicKey::to_vec).collect::<Vec<_>>()
+        };
+        let devices = community.inspect(of).await.unwrap_or_default();
         let rows: Vec<Vec<u8>> =
             sqlx::query_scalar("SELECT signed FROM report_keys WHERE device = ANY($1)")
                 .bind(&devices)
@@ -134,38 +153,34 @@ impl Reports {
         Ok(pb::ReportKeys { keys })
     }
 
-    /// Files a report about a stored message, sealed to moderator devices.
+    /// Files a report about a stored message, sealed to moderator devices, by
+    /// somebody who shows a token for it and a pass that reads the channel:
+    /// that they are a member, and not which. One sent again after its answer
+    /// was lost is stored once.
     pub async fn submit(
         &self,
+        tokens: &Tokens,
         community: &CommunityService,
-        session: &Session,
         r: &pb::SubmitReport,
         now: u64,
     ) -> Result<(), Failure> {
-        let devices: HashSet<&[u8]> = r.copies.iter().map(|c| c.device.as_slice()).collect();
-        if r.copies.is_empty()
-            || r.copies.len() > MAX_COPIES
-            || devices.len() != r.copies.len()
-            || r.copies
-                .iter()
-                .any(|c| c.sealed.is_empty() || c.sealed.len() > MAX_COPY_BYTES)
-        {
+        let payment = r.payment.as_ref().ok_or_else(ApiError::malformed)?;
+        if !well_formed(r) {
             return Err(ApiError::malformed().into());
         }
-        if !community.is_reader(r.channel, &session.device) {
-            return Err(ApiError::not_permitted().into());
+        // Before anything is judged: the message may be gone since, and the
+        // token out of date.
+        if Paid::done(&self.pool, payment)
+            .await
+            .map_err(ServerError::from)?
+        {
+            return Ok(());
         }
+        let paid = check(tokens, community, Some(payment), Class::Report, 0, 1, now).await?;
+        let (reader, _) = pass::reader(tokens, community, r.pass.as_ref(), r.channel, now).await?;
         let moderators = community.moderators(r.channel, now).await;
-        let allowed: HashSet<&[u8]> = moderators
-            .values()
-            .flatten()
-            .map(|d| d.as_bytes().as_slice())
-            .collect();
-        if !devices.is_subset(&allowed) {
-            return Err(ApiError::not_permitted().into());
-        }
-        let stored: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT sender_device FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins
+        let stored: Option<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT sender_device, server_time FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins
                AND deleted_hash IS NULL",
         )
         .bind(i(community.space()))
@@ -174,29 +189,21 @@ impl Reports {
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let Some(sender) = stored else {
-            return Err(ApiError::new(
+        let gone = || {
+            ApiError::new(
                 ErrorCode::NotFound,
                 "This message is no longer here, so it can't be reported.",
             )
-            .into());
         };
+        let (sender, _) = stored
+            .filter(|(_, sent_at)| reader.reaches(u(*sent_at), now))
+            .ok_or_else(gone)?;
         // A report never reaches who wrote the message. Of a message sent
-        // sealed this server doesn't know who did: the reporter's app
-        // leaves them out, and an app from before it did may not. Of one
-        // sent signed in it knows whose the device is.
+        // sealed this server doesn't know who did: the reporter's app leaves
+        // them out. Of one sent signed in it knows whose the device is.
         let author = community.holder_of(&sender).await;
-        let authors: HashSet<&[u8]> = author
-            .iter()
-            .filter_map(|a| moderators.get(a))
-            .flatten()
-            .map(|d| d.as_bytes().as_slice())
-            .collect();
-        let copies: Vec<_> = r
-            .copies
-            .iter()
-            .filter(|c| !authors.contains(c.device.as_slice()))
-            .collect();
+        let copies = for_moderators(&r.copies, &moderators, author.as_ref())
+            .ok_or_else(ApiError::not_permitted)?;
         if copies.is_empty() {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
@@ -204,41 +211,25 @@ impl Reports {
             )
             .into());
         }
-        self.filed
-            .take(
-                &(community.space(), session.identity),
-                std::time::Instant::now(),
-            )
-            .map_err(|wait| {
-                ApiError::new(
-                    ErrorCode::RateLimited,
-                    format!(
-                        "You've sent a lot of reports. You can send another {}.",
-                        wait::after(wait)
-                    ),
-                )
-            })?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        paid.spend(&mut tx).await?;
         // The message may be deleted meanwhile: the reference then fails,
         // and the report is refused as above.
         let id: Result<i64, sqlx::Error> = sqlx::query_scalar(
-            "INSERT INTO reports (space, channel, message, created_at)
-             VALUES ($1, $2, $3, $4) RETURNING id",
+            "INSERT INTO reports (space, channel, message, created_at, body)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
         )
         .bind(i(community.space()))
         .bind(i(r.channel))
         .bind(i(r.message))
         .bind(i(now))
+        .bind(&r.body)
         .fetch_one(&mut *tx)
         .await;
         let id = match id {
             Ok(id) => id,
             Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
-                return Err(ApiError::new(
-                    ErrorCode::NotFound,
-                    "This message is no longer here, so it can't be reported.",
-                )
-                .into());
+                return Err(gone().into());
             }
             Err(e) => return Err(ServerError::from(e).into()),
         };
@@ -284,17 +275,17 @@ impl Reports {
             return Ok(pb::Reports::default());
         }
         let own = community.devices_ever(&session.identity).await;
-        // A listing fits in a frame: it ends where the copies pass their
+        // A listing fits in a frame: it ends where the bodies pass their
         // cap, and the rest come as these are closed. A sealed message's
         // envelope rides along; past its cap a report is still listed,
         // without it: its moderators see it, unconfirmed.
         let rows = sqlx::query(
             "SELECT id, channel, message, created_at, sealed, sender_device, epoch,
-                    CASE WHEN envelopes <= $9 THEN envelope END, closed_at, closed_by
-             FROM (SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device,
+                    CASE WHEN envelopes <= $9 THEN envelope END, closed_at, closed_by, body
+             FROM (SELECT r.id, r.channel, r.message, r.created_at, r.body, c.sealed, m.sender_device,
                           m.epoch, CASE WHEN m.sender_device = '' THEN m.envelope END AS envelope,
                           r.closed_at, r.closed_by,
-                          sum(octet_length(c.sealed)) OVER listing AS copies,
+                          sum(octet_length(r.body)) OVER listing AS bodies,
                           sum(CASE WHEN m.sender_device = '' THEN octet_length(m.envelope) END)
                               OVER listing AS envelopes
                    FROM (SELECT *, row_number() OVER (PARTITION BY closed_at IS NULL ORDER BY id DESC) AS n
@@ -307,7 +298,7 @@ impl Reports {
                    WHERE r.n <= CASE WHEN r.closed_at IS NULL THEN $4 ELSE $5 END
                      AND NOT (m.sender_device = ANY($7))
                    WINDOW listing AS (ORDER BY r.closed_at IS NOT NULL, r.id DESC)) l
-             WHERE copies <= $8
+             WHERE bodies <= $8
              ORDER BY closed_at IS NOT NULL, id DESC",
         )
         .bind(i(community.space()))
@@ -317,7 +308,7 @@ impl Reports {
         .bind(MAX_LISTED_CLOSED)
         .bind(g.closed)
         .bind(&own)
-        .bind(MAX_LISTED_COPIES)
+        .bind(MAX_LISTED_BODIES)
         .bind(MAX_LISTED_ENVELOPES)
         .fetch_all(&self.pool)
         .await
@@ -335,6 +326,7 @@ impl Reports {
                 envelope: r.get::<Option<Vec<u8>>, _>(7).unwrap_or_default(),
                 closed_at: r.get::<Option<i64>, _>(8).map_or(0, u),
                 closed_by: r.get::<Option<Vec<u8>>, _>(9).unwrap_or_default(),
+                body: r.get(10),
             })
             .collect();
         Ok(pb::Reports { reports })
@@ -449,4 +441,62 @@ pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_crypto::keys::SigningKey;
+
+    use super::*;
+
+    fn copy(device: &PublicKey) -> pb::ReportCopy {
+        pb::ReportCopy {
+            device: device.to_vec(),
+            sealed: vec![1; 104],
+        }
+    }
+
+    #[test]
+    fn a_copy_is_kept_for_each_moderator_but_who_wrote_the_message() {
+        let key = || SigningKey::generate().public();
+        let (ada, bo, adas, bos, other) = (key(), key(), [key(), key()], key(), key());
+        let moderators = BTreeMap::from([(ada, adas.to_vec()), (bo, vec![bos])]);
+        let copies = [copy(&adas[0]), copy(&bos), copy(&adas[1])];
+        let kept = |author| {
+            let kept = for_moderators(&copies, &moderators, author)?;
+            Some(kept.iter().map(|c| c.device.clone()).collect::<Vec<_>>())
+        };
+        // Sent sealed, nobody knows who wrote it.
+        assert_eq!(kept(None).unwrap().len(), 3);
+        assert_eq!(kept(Some(&ada)).unwrap(), [bos.to_vec()]);
+        assert_eq!(kept(Some(&other)).unwrap().len(), 3);
+        // One for somebody who is no moderator spoils it.
+        let stray = [copy(&bos), copy(&other)];
+        assert_eq!(for_moderators(&stray, &moderators, None), None);
+        let alone = [copy(&bos)];
+        assert_eq!(for_moderators(&alone, &moderators, Some(&bo)), Some(vec![]));
+    }
+
+    #[test]
+    fn a_report_is_no_larger_than_one_can_be() {
+        let good = pb::SubmitReport {
+            channel: 1,
+            message: 2,
+            copies: vec![copy(&SigningKey::generate().public())],
+            body: vec![1; MAX_BODY_BYTES],
+            ..Default::default()
+        };
+        assert!(well_formed(&good));
+        let with = |change: fn(&mut pb::SubmitReport)| {
+            let mut r = good.clone();
+            change(&mut r);
+            well_formed(&r)
+        };
+        assert!(!with(|r| r.body.push(1)));
+        assert!(!with(|r| r.body.clear()));
+        assert!(!with(|r| r.copies.clear()));
+        assert!(!with(|r| r.copies.push(r.copies[0].clone())));
+        assert!(!with(|r| r.copies[0].sealed = vec![1; MAX_COPY_BYTES + 1]));
+        assert!(!with(|r| r.copies[0].sealed.clear()));
+    }
 }

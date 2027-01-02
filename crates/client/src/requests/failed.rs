@@ -68,6 +68,10 @@ pub(crate) fn goes_again(
         | Pending::History { .. }
         | Pending::PinLists { .. }
         | Pending::Deletions { .. }
+        | Pending::ReportKeys
+        // Stored once, by its token.
+        | Pending::Report
+        | Pending::Profiles(..)
         | Pending::Presence
         | Pending::Voice => true,
         _ => false,

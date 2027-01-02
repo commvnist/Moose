@@ -137,7 +137,7 @@ impl Engine {
                     }
                     pending => (pending, request),
                 };
-                if matches!(request, Request::GetHistory(_)) {
+                if matches!(request, Request::GetHistory(_) | Request::GetProfiles(_)) {
                     self.outbox.read_answered();
                     let refused = match &r.result {
                         Some(Reply::Error(e)) => self.reads_by_pass() && pass_refused(e),
@@ -351,8 +351,9 @@ impl Engine {
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
-            | Pending::ReportKeys(..)
-            | Pending::Report { .. }
+            | Pending::ReportKeys
+            | Pending::Report
+            | Pending::Profiles(..)
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }
@@ -417,8 +418,9 @@ impl Engine {
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
-            | Pending::ReportKeys(..)
-            | Pending::Report { .. }
+            | Pending::ReportKeys
+            | Pending::Report
+            | Pending::Profiles(..)
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }

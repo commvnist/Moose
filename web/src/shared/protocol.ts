@@ -693,6 +693,8 @@ export interface Report {
   /// The reported message as its author signed it; null where it didn't
   /// check out (`problem` says why).
   sender: string | null;
+  /// Whoever reported it named somebody else as its sender.
+  misnamed: boolean;
   sentAt: number | null;
   /// A forum post's title; empty for none.
   title: string | null;
@@ -1907,5 +1909,7 @@ export interface ReplyEnvelope {
 }
 
 /// How the worker's notice starts when it tells of a report that went
-/// well: the one notice that isn't a problem (ui/Notice.tsx).
+/// well: with the one below, the notices that aren't a problem (ui/Notice.tsx).
 export const REPORTED = "Reported to ";
+/// What it tells of a report that waits for what it goes with.
+export const REPORT_WAITS = "Your report goes out within a few minutes. Keep this app open until it says so.";

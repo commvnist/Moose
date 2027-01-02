@@ -60,7 +60,8 @@ fn name(pending: &Pending) -> &'static str {
         Pending::RemoveUpload { .. } => "RemoveUpload",
         Pending::Report { .. } => "Report",
         Pending::ReportKey { .. } => "ReportKey",
-        Pending::ReportKeys { .. } => "ReportKeys",
+        Pending::ReportKeys => "ReportKeys",
+        Pending::Profiles(_) => "Profiles",
         Pending::ReportMessage { .. } => "ReportMessage",
         Pending::Reports { .. } => "Reports",
         Pending::RestartLease { .. } => "RestartLease",
@@ -470,23 +471,23 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::ReportMessage(moderation::Filing::on(1)),
+            || Pending::ReportMessage(filing::Filing::on(1)),
             Some(Reply::Messages(Default::default())),
             false,
         ),
         (
-            || Pending::ReportKeys(moderation::Filing::on(1), Vec::new()),
+            || Pending::ReportKeys,
             Some(Reply::ReportKeys(Default::default())),
             false,
         ),
         (
-            || Pending::Report {
-                channel: 1,
-                message: 1,
-                reached: 1,
-                moderators: 1,
-            },
+            || Pending::Report,
             Some(Reply::Ok(Default::default())),
+            false,
+        ),
+        (
+            || Pending::Profiles(Vec::new()),
+            Some(Reply::Profiles(Default::default())),
             false,
         ),
         (

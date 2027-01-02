@@ -96,6 +96,36 @@ impl Community {
         })
     }
 
+    /// Who holds Manage Messages in any channel at time `now`. Asked of a
+    /// community of ten thousand, so only those are looked at closely whom
+    /// something gives it somewhere.
+    pub fn moderators(&self, now: u64) -> BTreeSet<PublicKey> {
+        let enough = Permissions::MANAGE_MESSAGES.union(Permissions::ADMINISTRATOR);
+        let gives = |p: Permissions| p.intersects(enough);
+        let roles = self.roles.iter().filter(|(_, r)| gives(r.permissions));
+        let mut given: BTreeSet<Subject> = roles.map(|(&id, _)| Subject::Role(id)).collect();
+        for c in self.channels.values() {
+            let allowed = self.overwrites_of(c).iter();
+            given.extend(allowed.filter(|(_, o)| gives(o.allow)).map(|(s, _)| *s));
+        }
+        let everyone = given.contains(&Subject::Role(EVERYONE));
+        let may = |who: &PublicKey, m: &Member| {
+            everyone
+                || m.bot.is_some()
+                || self.acts_as_owner(who)
+                || given.contains(&Subject::Member(*who))
+                || m.roles.iter().any(|&r| given.contains(&Subject::Role(r)))
+        };
+        let members = self.members.iter().filter(|(who, m)| may(who, m));
+        let moderates = |who: &PublicKey| {
+            self.channels.keys().any(|&channel| {
+                self.channel_permissions(who, channel, now)
+                    .contains(Permissions::MANAGE_MESSAGES)
+            })
+        };
+        members.map(|(who, _)| *who).filter(moderates).collect()
+    }
+
     /// What a member holding `role` and no other could do in one channel,
     /// with nothing set for them alone.
     pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {

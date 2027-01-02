@@ -29,6 +29,7 @@ use moderation::Moderation;
 pub(crate) mod channel;
 pub(crate) mod deleted;
 pub(crate) mod deletions;
+pub(crate) mod filing;
 pub mod library;
 pub mod mentions;
 pub mod moderation;

@@ -14,8 +14,10 @@ const SEAL_INFO: &[u8] = b"moose.v1 report seal";
 pub const MAX_COMMENT: usize = 1000;
 /// The most moderator devices one report is sealed to.
 pub const MAX_COPIES: usize = 50;
-/// The largest sealed copy: a 64 KiB message and the rest of the body.
-pub const MAX_COPY_BYTES: usize = 80 * 1024;
+/// The largest sealed body: a 64 KiB message, the longest comment and the rest.
+pub const MAX_BODY_BYTES: usize = 72 * 1024;
+/// The largest copy of the key to it.
+pub const MAX_COPY_BYTES: usize = 128;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReportError {
@@ -27,6 +29,8 @@ pub enum ReportError {
     Malformed,
     #[error("the reported message doesn't verify: {0}")]
     Message(#[from] EncryptionError),
+    #[error("nobody who is or was a member here holds the device that signed the message")]
+    Nobody,
     #[error("the reported message isn't the one the server lists for this report")]
     Mismatch,
 }

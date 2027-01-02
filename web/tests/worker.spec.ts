@@ -49,8 +49,8 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// import() from a test's own code in a worker crashes the page in Firefox.
 const INSIDE = `
 import * as stores from "./shared/store";
-import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
+import { profilesCame, readOwnProfile } from "./worker/profiles";
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, profilesCame, readOwnProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
 /// Whether a founding invite of this secret is shown, and signing in with a
@@ -6967,12 +6967,13 @@ test("a profile just saved isn't replaced by an answer from before", async ({ co
     const { inside } = globalThis as any;
     const saved = inside.saved();
     saved.token = "t";
+    saved.profileKey ??= "AA";
     let answer = (_: Response) => {};
     globalThis.fetch = (_path, options) =>
       options?.method === "PUT" ? Promise.resolve(new Response()) : new Promise((resolve) => (answer = resolve));
     const own = "ab".repeat(32);
     inside.setMe({ identity: "own", hex: own });
-    const read = inside.readProfile(own);
+    const read = inside.readOwnProfile();
     await inside.storeProfile({ status: "Out sailing", about: "", picture: null, pictureType: null });
     answer(new Response(null, { status: 404 }));
     await read;
@@ -6986,18 +6987,19 @@ test("many profiles that come at once are told to the page together", async ({ c
   const app = await tab(context);
   const told = await app.worker.evaluate(async () => {
     const { inside } = globalThis as any;
-    inside.saved().profileKeys = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [i.toString(16).padStart(64, "0"), "AA"]));
-    globalThis.fetch = () => Promise.resolve(new Response(null, { status: 404 }));
+    const ids = Array.from({ length: 150 }, (_, i) => i.toString(16).padStart(64, "0"));
+    inside.saved().profileKeys = Object.fromEntries(ids.map((id) => [id, "AA"]));
     let told = 0;
     globalThis.postMessage = (m: { type: string }) => void (m.type === "profiles" && told++);
-    await Promise.all(Array.from({ length: 50 }, (_, i) => inside.readProfile(i.toString(16).padStart(64, "0"))));
-    const read = () => Array.from({ length: 50 }, (_, i) => inside.profiles.has(i.toString(16).padStart(64, "0"))).filter(Boolean).length;
-    await (globalThis as any).until(() => told > 0 && read() === 50);
+    for (let at = 0; at < 150; at += 50) inside.profilesCame({ asked: ids.slice(at, at + 50), came: [] });
+    // None came at all: these are asked for again later.
+    inside.profilesCame({ asked: ["f".repeat(64)], came: null });
+    await (globalThis as any).until(() => told > 0);
     // Nor is it told again.
     await new Promise((r) => setTimeout(r, 300));
-    return { told, read: read() };
+    return { told, read: ids.filter((id) => inside.profiles.has(id)).length, others: inside.profiles.has("f".repeat(64)) };
   });
-  expect(told).toEqual({ told: 1, read: 50 });
+  expect(told).toEqual({ told: 1, read: 150, others: false });
 });
 
 test("a page that signs out isn't emptied before it hears how that went", async ({ context }) => {

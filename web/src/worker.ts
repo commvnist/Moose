@@ -89,6 +89,7 @@ import {
   PROFILE_PICTURE_TYPES,
   PROFILE_STATUS_MAX,
   shownInline,
+  REPORT_WAITS,
   REPORTED,
 } from "./shared/protocol";
 import { forumAsks, ForumReading, type Answer as PostsAnswer } from "./forum";
@@ -216,7 +217,7 @@ import {
 } from "./worker/conn";
 import { present } from "./shared/standing";
 import { ASK_AGAIN_MS, blocked, strict, formerly, formersOf, peopleOf, shownFriends, title, type Found } from "./worker/people";
-import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, storeKeptProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
+import { learnProfileKey, wantProfiles, profilesCame, readOwnProfileAnew, ownProfileKey, setProfileKey, storeKeptProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { nameOf, setVerified, contacts, contactKey } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
@@ -1585,7 +1586,7 @@ function screenNow(): Screen {
   const c = conn;
   const host = here();
   const screen = c?.screen ?? emptyScreen(host);
-  wantProfiles(c?.screen.view ?? null, selected);
+  wantProfiles(c?.screen.view ?? null);
   const home = homeScreen();
   const standing = saved?.server?.inviteLink;
   return {
@@ -2059,6 +2060,13 @@ function handle(c: Conn, events: EngineEvent[]) {
             ? `${REPORTED}${event.reached} of ${event.moderators} moderators.`
             : `${REPORTED}the moderators.`;
         changed = true;
+        break;
+      case "reportWaits":
+        screen.notice = REPORT_WAITS;
+        changed = true;
+        break;
+      case "profiles":
+        profilesCame(event);
         break;
       case "admissionRefused":
         if (joinRefused(c, kept, event.message)) return;
@@ -4577,7 +4585,7 @@ const statuses = new Statuses({
     if (!saved || !me) return;
     // As the home has it now: another device may have changed the rest.
     const id = me.hex;
-    await readProfileAnew(id);
+    await readOwnProfileAnew();
     const now = profilesRead.get(id);
     if (now?.at && now.profile?.status) await storeProfile({ ...now.profile, status: "" });
   },
@@ -6676,8 +6684,8 @@ function homeScreen(): HomeScreen | null {
 
 /// What this account's server publishes of the account `id`. Throws where it
 /// doesn't answer.
-async function published(what: "account" | "profile", id: string): Promise<Response> {
-  return fetch(`/.well-known/moose/${what}/${encodeURIComponent(id)}`, {
+async function published(id: string): Promise<Response> {
+  return fetch(`/.well-known/moose/account/${encodeURIComponent(id)}`, {
     cache: "no-store",
     signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
   });

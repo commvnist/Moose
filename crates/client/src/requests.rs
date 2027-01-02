@@ -27,6 +27,19 @@ pub(crate) mod asking;
 pub(crate) mod failed;
 pub(crate) mod unanswered;
 
+/// In place of a channel's id, for what is read by the pass of whichever
+/// channel: no channel has it.
+pub(crate) const ANY_CHANNEL: Id = 0;
+
+/// Of which channel the pass is that `request` is posted with.
+fn read_by(request: &Request) -> Option<Id> {
+    match request {
+        Request::GetHistory(g) => Some(g.channel),
+        Request::GetProfiles(_) => Some(ANY_CHANNEL),
+        _ => None,
+    }
+}
+
 /// Where the ids of posted requests begin: past any that a connection reaches,
 /// and still a number that JavaScript holds.
 const FIRST_POSTED: u64 = 1 << 52;
@@ -221,8 +234,10 @@ impl Requests {
             if *at > now_ms || (uploading && in_parts(request)) {
                 continue;
             }
+            if read_by(request).is_some_and(|channel| !may_read(channel)) {
+                continue;
+            }
             let first = match request {
-                Request::GetHistory(g) if !may_read(g.channel) => continue,
                 Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
                 Request::GetHistory(_) => &mut read,
                 _ => &mut other,
@@ -263,24 +278,22 @@ impl Requests {
         Some((pending, request))
     }
 
-    /// The channels whose messages are asked for by `now_ms`.
+    /// The channels whose messages are asked for by `now_ms`, and
+    /// [`ANY_CHANNEL`] for profiles.
     pub(crate) fn channels_read(&self, now_ms: u64) -> BTreeSet<Id> {
         let due = self.queue.iter().filter(|(at, ..)| *at <= now_ms);
-        let channels = due.filter_map(|(_, _, request)| match request {
-            Request::GetHistory(g) => Some(g.channel),
-            _ => None,
-        });
-        channels.collect()
+        due.filter_map(|(_, _, request)| read_by(request)).collect()
     }
 
-    /// Takes the queued reads of `channels`' messages.
+    /// Takes the queued reads of `channels`, as [`Requests::channels_read`]
+    /// names them.
     pub(crate) fn take_reads(&mut self, channels: &[Id]) -> Vec<(Pending, Request)> {
         if channels.is_empty() {
             return Vec::new();
         }
         let queue = std::mem::take(&mut self.queue).into_iter();
         let (taken, left): (VecDeque<_>, VecDeque<_>) = queue.partition(|(_, _, request)| {
-            matches!(request, Request::GetHistory(g) if channels.contains(&g.channel))
+            read_by(request).is_some_and(|channel| channels.contains(&channel))
         });
         self.queue = left;
         taken.into_iter().map(|(_, p, r)| (p, r)).collect()
@@ -297,12 +310,12 @@ impl Requests {
         };
         let uploading = self.uploading();
         let mut waits = false;
-        let may_go = self.queue.iter().filter(|(_, _, request)| match request {
-            Request::GetHistory(g) if !may_read(g.channel) => {
+        let may_go = self.queue.iter().filter(|(_, _, request)| {
+            if read_by(request).is_some_and(|channel| !may_read(channel)) {
                 waits = true;
-                false
+                return false;
             }
-            request => !(uploading && in_parts(request)),
+            !(uploading && in_parts(request))
         });
         let at = may_go
             .map(|(not_before, _, _)| (*not_before).max(token_at))

@@ -1903,6 +1903,18 @@ impl Session {
         self.changing().fetch_reports(true);
     }
 
+    /// Asks for the sealed profiles of these members (hex identities), at most
+    /// 50, in a way that doesn't tell the server who asks: a `profiles` event
+    /// follows.
+    pub fn load_profiles(&mut self, ids: Vec<String>, now_ms: f64) -> Result<(), JsError> {
+        let ids = ids
+            .iter()
+            .map(|id| Ok(PublicKey::from_bytes(&manage::key_hex(id)?)?))
+            .collect::<Result<Vec<_>, JsError>>()?;
+        self.engine.load_profiles(ids, now_ms as u64);
+        Ok(())
+    }
+
     /// Closes report `id` for every moderator.
     pub fn close_report(&mut self, id: f64, now_ms: f64) {
         self.changing().close_report(id as u64, now_ms as u64);
@@ -3172,6 +3184,7 @@ fn event_json(event: &Event) -> Value {
                 },
                 "comment": r.comment,
                 "sender": r.reported.as_ref().map(|m| hex(&m.sender)),
+                "misnamed": r.reported.as_ref().is_some_and(|m| m.misnamed),
                 "sentAt": r.reported.as_ref().map(|m| m.sent_at),
                 "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
@@ -3181,6 +3194,15 @@ fn event_json(event: &Event) -> Value {
                 "closedAt": r.closed.as_ref().map(|c| c.0),
                 "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
             })).collect::<Vec<_>>(),
+        }),
+        Event::ReportWaits { channel } => json!({"type": "reportWaits", "channel": channel}),
+        Event::Profiles { asked, came } => json!({
+            "type": "profiles",
+            "asked": asked.iter().map(hex).collect::<Vec<_>>(),
+            "came": came.as_ref().map(|came| {
+                let of = came.iter().map(|(id, sealed)| json!({"id": hex(id), "sealed": b64(sealed)}));
+                of.collect::<Vec<_>>()
+            }),
         }),
         Event::Reported {
             channel,
@@ -3591,6 +3613,7 @@ mod tests {
             comment: String::new(),
             reported: Some(moose_client::Reported {
                 sender: key,
+                misnamed: false,
                 device: key,
                 sent_at: 4,
                 title: "1.0".into(),

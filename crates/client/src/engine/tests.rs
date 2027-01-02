@@ -1512,7 +1512,7 @@ fn queued_texts_keep_their_send_ids_across_a_restore() {
         .iter()
         .map(|o| match o {
             Outgoing::Text(t) => (t.body().to_owned(), t.send_id),
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => {
+            Outgoing::Control(_) | Outgoing::Pins(..) | Outgoing::NamesKey => {
                 panic!("a control message was kept")
             }
         })
@@ -1961,7 +1961,7 @@ fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
         .map(|o| match o {
             Outgoing::Text(t) => t.body(),
             Outgoing::Control(_) | Outgoing::NamesKey => "control",
-            Outgoing::Pins(_) => "pins",
+            Outgoing::Pins(..) => "pins",
         })
         .collect();
     assert_eq!(left, ["text"]);

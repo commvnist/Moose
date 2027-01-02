@@ -390,32 +390,22 @@ pub(super) async fn handle(
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
-        Request::GetReportKeys(g) => {
-            match app
-                .reports
-                .keys(community, session, &g, now_seconds())
-                .await
-            {
-                Ok(keys) => to.reply(id, Reply::ReportKeys(keys)),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        Request::GetReportKeys(_) => match app.reports.keys(community, now_seconds()).await {
+            Ok(keys) => to.reply(id, Reply::ReportKeys(keys)),
+            Err(f) => to.failure(id, f),
+        },
         Request::GetSendTokens(g) => {
             match crate::sealed::issue(app, community, session, &g, now_seconds()).await {
                 Ok(tokens) => to.reply(id, Reply::SendTokens(tokens)),
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::SubmitReport(r) => {
-            match app
-                .reports
-                .submit(community, session, &r, now_seconds())
-                .await
-            {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        // On a connection they would say who asks.
+        Request::SubmitReport(_) | Request::GetProfiles(_) => to.error(
+            id,
+            &ApiError::malformed(),
+            "sealed requests on a connection",
+        ),
         Request::GetReports(g) => match app
             .reports
             .list(community, session, &g, now_seconds())

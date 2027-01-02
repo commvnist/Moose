@@ -215,6 +215,22 @@ impl Community {
         account.is_some_and(|a| a.device(device).is_some() || a.was_device(device))
     }
 
+    /// Who signs with `device` or did before it left their account, whatever
+    /// anybody says of it. `said` is who it is said to be, for where two
+    /// accounts had it.
+    pub fn signer(&self, said: &PublicKey, device: &PublicKey) -> Option<PublicKey> {
+        if self.ever_listed(said, device) {
+            return Some(*said);
+        }
+        let had = |a: &AccountState| a.device(device).is_some() || a.was_device(device);
+        let here = self.members.iter().find(|(_, m)| had(&m.account));
+        let here = here.map(|(who, _)| *who);
+        here.or_else(|| {
+            let gone = self.gone.iter().find(|(_, g)| had(&g.account));
+            gone.map(|(who, _)| *who)
+        })
+    }
+
     /// Whether `member`'s account, as this record knows it now, lists
     /// `device`: whether what it signs is theirs.
     pub fn lists_device(&self, member: &PublicKey, device: &PublicKey) -> bool {

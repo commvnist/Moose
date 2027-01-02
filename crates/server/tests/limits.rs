@@ -544,8 +544,8 @@ async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
     // Again, there is nothing more to give back.
     post(&mut guests, deletes(first)).await;
     sqlx::query(
-        "INSERT INTO reports (space, channel, message, created_at)
-         SELECT space, channel, id, 0 FROM messages WHERE id = $1",
+        "INSERT INTO reports (space, channel, message, created_at, body)
+         SELECT space, channel, id, 0, '\\x01' FROM messages WHERE id = $1",
     )
     .bind(second as i64)
     .execute(&server.pool)
@@ -600,8 +600,8 @@ async fn files_that_disappear_count_only_while_they_stay() {
     post(&mut guests, deletes).await;
     settled(&server, &guest, 60).await;
     sqlx::query(
-        "INSERT INTO reports (space, channel, message, created_at)
-         SELECT space, channel, id, 0 FROM messages WHERE id = $1",
+        "INSERT INTO reports (space, channel, message, created_at, body)
+         SELECT space, channel, id, 0, '\\x01' FROM messages WHERE id = $1",
     )
     .bind(ids[1] as i64)
     .execute(&server.pool)

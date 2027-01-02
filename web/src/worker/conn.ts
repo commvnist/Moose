@@ -332,6 +332,10 @@ export type EngineEvent =
   | { type: "pins"; channel: number; pins: ThreadRef[]; by: string | null; id: number }
   | { type: "reports"; reports: Report[] }
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
+  /// A report goes once there is what it goes with, which takes minutes.
+  | { type: "reportWaits"; channel: number }
+  /// The sealed profiles of those of `asked` who have one; null where none came.
+  | { type: "profiles"; asked: string[]; came: { id: string; sealed: string }[] | null }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "trackingSenders" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
