@@ -52,8 +52,7 @@ cleanup() {
     # Also when a test left .env without a setting compose.yaml requires.
     docker compose -p moose down -v >/dev/null 2>&1 || true
     docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
-    docker rm -fv test-echo test-front test-h3 test-friend test-friend-db >/dev/null 2>&1 || true
-    docker network rm test-friends >/dev/null 2>&1 || true
+    docker rm -fv test-echo test-h3 >/dev/null 2>&1 || true
     # By name: by its id, the image under test would go with it.
     docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-release:' | xargs -r docker rmi >/dev/null 2>&1 || true
     docker rmi moose:test-next moose:test-broken moose:test-old moose-good:latest >/dev/null 2>&1 || true

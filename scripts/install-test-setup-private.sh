@@ -1,6 +1,5 @@
 # What the parts about private mode share: `.` it after install-test-setup.sh.
-# Other servers that this one deals with, a signed-in device, and what a
-# stranger gets.
+# A signed-in device, and what a stranger gets.
 # Private mode. What a stranger gets is compared with what a plain Caddy gives
 # whose site is one empty page, with the time of the one here: each path the server has a route for, and
 # those of the web app and LiveKit, asked in every way.
@@ -8,39 +7,11 @@ note_door() {
     door="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
     printf '%s\n' "$door" > "$WORK/doors"
 }
-# Another real server, friend, which this one lists in a network, as it does a
-# stand-in for an old one, old, and one that is never there, off. Between them is
-# test-front, as no other has an address on the internet here.
-between="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
-between_stands() {
-cat > "$WORK/front" <<EOF
-{
-	admin off
-	auto_https off
-}
-:8095 {
-	header Content-Type application/json
-	respond \`{"code":"NOT_FOUND","message":"","reference":""}\` 404
-}
-:8096 {
-	reverse_proxy https://$DOMAIN {
-		header_up Host $DOMAIN
-		transport http {
-			tls_insecure_skip_verify
-		}
-	}
-}
-:8097 {
-	reverse_proxy 127.0.0.1:8098
-}
-EOF
-docker run -d --name test-front --network host -v "$WORK/front:/etc/caddy/Caddyfile:ro" "$CADDY" >/dev/null
-}
-peers_image() {
+answers_image() {
     # What the server says of who would be shut out is its own word, but where a file
     # has another, for counts that are hard to come by.
     printf '#!/bin/sh\n[ "$1" != private-check ] || [ ! -e /var/lib/moose/media/.out ] || exec cat /var/lib/moose/media/.out\nexec /usr/local/bin/moosed-real "$@"\n' > "$WORK/moosed"
-    printf 'FROM %s\nENV MOOSE_PEER_ORIGINS="friend.example.net=http://'"$between"':8097,old.example.net=http://'"$between"':8095,off.example.net=http://'"$between"':8094"\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t moose:test-next -f - "$WORK" >/dev/null
+    printf 'FROM %s\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t moose:test-next -f - "$WORK" >/dev/null
 }
 who_is_out() { printf '%s\n' "$@" | docker exec -i "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" sh -c 'cat > /var/lib/moose/media/.out'; }
 who_is_really_out() { docker exec moose-moosed-1 rm -f /var/lib/moose/media/.out; }
@@ -59,7 +30,6 @@ no_private() { # no_private <what> <why> <argument>...
 does_private() { private "$@" || { hide "$WORK/outv"; echo "FAIL private $1"; exit 1; }; }
 # What the newest backup has of a setting.
 backed_up() { printf '%s\n' "$other_key" | "$WORK/stack/.age/age" -d -i - "$(newest)/env.age" | sed -n "s/^$1=//p"; }
-names_gone() { grep -q "^  gone.example.net isn't given the link" "$1" && ! grep -q 'To go on without\|friend.example.net' "$1"; }
 names_what_stops() { grep -q '^Bots and open invites' "$1"; }
 as_seen_at() { # as_seen_at <address>: all a stranger gets there
     for how in '' '-I' '-X POST -d x=1' '-X PUT -d x=1' '-X DELETE' '-X OPTIONS -H Origin:https://a.example -H Access-Control-Request-Method:POST' '-H Accept:text/html' \
@@ -96,28 +66,6 @@ by_door() { # by_door <door>: whether one leads in, as a path and as a cookie
 }
 stranger_gets_nothing() { [ "$(for p in / /healthz /v1/signup /livekit/; do curl -sk -w '%{http_code} ' "https://$DOMAIN$p"; done)" = '200 404 404 404 ' ]; }
 page() { curl -sk -o /dev/null -D - "https://$DOMAIN$1" | tr -d '\r'; } # page <path>
-# It joins by the invite, as its owner would.
-friend_joins() {
-    docker network create test-friends >/dev/null
-    docker run -d --name test-friend-db --network test-friends -e POSTGRES_USER=moose -e POSTGRES_PASSWORD=friend "$(sed -n 's/^ *image: *\(postgres:.*\)$/\1/p' deploy/compose.yaml)" >/dev/null
-    invite="$(docker exec moose-moosed-1 moosed network-invite)"
-    docker run -d --name test-friend --network test-friends --restart on-failure -p 127.0.0.1:8098:8080 -e MOOSE_DOMAIN=friend.example.net -e MOOSE_DATABASE_URL=postgres://moose:friend@test-friend-db:5432/moose \
-        -e MOOSE_NETWORK="$invite" -e MOOSE_PEER_ORIGINS="$DOMAIN=http://$between:8096" "$IMAGE" >/dev/null
-}
-friend_has() { docker exec test-friend-db psql -U moose -Atqc "SELECT door FROM doors WHERE domain = '$DOMAIN'" | grep -qxF "$1"; } # friend_has <door>
-until_friend_has() { for i in $(seq 450); do ! friend_has "$1" || return 0; sleep 0.2; done; return 1; }
-# Whether it gets in by what it has stored: started anew, it reads the network's
-# list from this server.
-friend_gets_in() {
-    docker stop -t 5 test-friend >/dev/null
-    docker exec test-friend-db psql -U moose -qc "DELETE FROM network_lists"
-    docker start test-friend >/dev/null
-    for i in $(seq 450); do [ "$(docker exec test-friend-db psql -U moose -Atqc "SELECT count(*) FROM network_lists")" != 1 ] || return 0; sleep 0.2; done
-    return 1
-}
-# One that is only there for a conversation that a stranger brought from it.
-stranger=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a # RFC 8032's first example key
-has_met_a_stranger() { query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000000, '\\x$stranger', 2, 'gone.example.net', 1)" >/dev/null; }
 # Makes an account that is signed in on one device, in the database, and a file
 # that has curl send its session.
 signs_in() { # signs_in <name> <its key, in hexadecimal>
@@ -135,8 +83,6 @@ device_opens() { # device_opens <door>
     [ -n "$learned" ] && rm -f "$WORK/cookies" && curl -fsk -c "$WORK/cookies" "https://$DOMAIN/$learned/enter" \
         && printf '{"door":"%s"}' "$learned" | device -f -b "$WORK/cookies" -H 'Content-Type: application/json' -d @- "https://$DOMAIN/v1/account/door" >/dev/null
 }
-cut="--cut-off old.example.net --cut-off off.example.net"
-
 # From here on, nothing may show the door but what is asked for it. The
 # script's own processes are those with its folder in their environment.
 watches_door() {
@@ -199,24 +145,18 @@ says_undone() { moose_here "$@" > "$WORK/outv" 2>&1 || true; grep -q "$undone" "
 
 # A private server as the parts after private mode's own begin with.
 is_private() {
-    has_server MOOSE_NETWORK_SERVERS=friend.example.net,old.example.net,off.example.net
+    has_server
     unset MOOSE_IMAGE
-    has_met_a_stranger
-    between_stands
-    peers_image
+    answers_image
     (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
     note_door
     page_time="$(stat -c '%Y %s %a' "$WORK/stack/page/index.html")"
-    friend_joins
     gets_key
     other_key="$key"
     compares
     signs_in dana "$(printf dana | sha256sum | cut -d ' ' -f 1)"
-    until_out "server: friend.example.net ok"
-    until_out "server: gone.example.net untold"
     watches_door
-    # shellcheck disable=SC2086 # its options
-    does_private on --yes $cut
+    does_private on --yes
     door3="$door"
     device_opens "$door3" || { echo "FAIL a signed-in device didn't get in by the link"; exit 1; }
 }

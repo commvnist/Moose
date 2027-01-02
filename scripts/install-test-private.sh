@@ -8,8 +8,7 @@ cd "$(dirname "$0")/.."
 . scripts/install-test-setup-private.sh
 
 has_server
-between_stands
-peers_image
+answers_image
 (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
 unset MOOSE_IMAGE
 note_door
@@ -51,29 +50,14 @@ check "its door leads in all the same, so that apps can learn it" "by_door '$doo
 who_is_out "not yet"
 no_private "private mode while the server can't say who is shut out" "couldn't say who would be shut out" on --yes
 who_is_really_out
-does_here set MOOSE_NETWORK_SERVERS=friend.example.net,old.example.net,off.example.net
-friend_joins
-until_out "server: friend.example.net ok"
-until_out "server: old.example.net old"
-has_met_a_stranger
-(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
-until_out "server: gone.example.net untold"
 signs_in dana "$(printf dana | sha256sum | cut -d ' ' -f 1)"
 check "the server counts a signed-in device that hasn't used the link" "says_out 'devices: 1'"
-no_private "private mode with servers that can't get in" "To go on without them: sudo .* private on --cut-off off.example.net --cut-off old.example.net" on --yes
-no_private "private mode with one of them left" "To go on without it: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes --cut-off old.example.net
-no_private "cutting off a server that isn't there" "doesn't deal with old.example" on --yes --cut-off old.example
-who_is_out "devices: 0" "server: friend.example.net unopened"
-no_private "private mode with a server whose conversation nobody here has opened" "To go on without it: sudo .* private on --cut-off friend.example.net" on --yes
-check "it says what to do about it" "grep -q 'Nobody here has opened the conversation shared with friend.example.net since the update' '$WORK/outv' && grep -q 'Have them open Moose once' '$WORK/outv'"
-no_private "private mode without it, and without an answer" "answer typed at a terminal, or --yes" on --cut-off friend.example.net
-who_is_out "devices: 1" "elsewhere: 0" "invites: 1" "server: friend.example.net ok"
+who_is_out "devices: 1" "elsewhere: 0" "invites: 1"
 no_private "private mode without an answer" "answer typed at a terminal, or --yes" on
 check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"
-who_is_out "devices: 1" "elsewhere: 2" "something new: 5" "server: friend.example.net ok" "server: gone.example.net untold" "other"
+who_is_out "devices: 1" "elsewhere: 2" "something new: 5" "other"
 no_private "private mode with a word from the server that this script doesn't know" "answer typed at a terminal, or --yes" on
-check "it says whose app hasn't used the link, wherever they are at home" "grep -q 'Members whose app hasn.t come through the link yet (some may be on the devices above): 2\$' '$WORK/outv' && ! grep -q 'other servers\|new: 5' '$WORK/outv'"
-check "a server that isn't given the link is named, and holds nothing up" "names_gone '$WORK/outv'"
+check "it says whose app hasn't used the link, whoever they are" "grep -q 'Members whose app hasn.t come through the link yet (some may be on the devices above): 2\$' '$WORK/outv' && ! grep -q 'new: 5' '$WORK/outv'"
 if moose_here set MOOSE_PRIVATE=true > "$WORK/outv" 2>&1; then echo "FAIL private mode was set without a word"; exit 1; fi
 check "private mode isn't a setting like others" "grep -q 'moose private' '$WORK/outv'"
 at_terminal "private on"
@@ -88,8 +72,7 @@ cp -a "$WORK/readable" "$WORK/stack/backups/20260103T000000Z"
 cp -a "$WORK/readable" "$WORK/stack/backups/20260103T010000Z"
 kept="$(ls "$WORK/stack/backups")"
 sleep 1
-# shellcheck disable=SC2086 # its options
-does_private on --yes $cut
+does_private on --yes
 check "a server that nobody has set up yet has a new link for that, by its own address" "grep -Eq 'https://$DOMAIN/$(of_env DOOR)/claim#[a-z2-9]{32}\$' '$WORK/outv'"
 check "private mode gives its link" "grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "the newest backup knows of private mode at once, and none goes for it" "[ \"\$(backed_up MOOSE_PRIVATE)\" = true ] && [ \"\$(ls '$WORK/stack/backups' | sed '\$d')\" = '$kept' ]"
@@ -99,7 +82,6 @@ check "over HTTP/3 too" looks_empty_by_h3
 check "what strangers ask for is in no log" "! (cd '$WORK/stack' && docker compose logs --no-color caddy 2>&1) | grep -q 'index.html\|/nosuch\|0000000000'"
 check "the door leads in" "by_door '$door'"
 check "a signed-in device gets nothing without the link, and in by it" "[ -z \"\$(device https://$DOMAIN/v1/account/door)\" ] && says_out 'devices: 1' && device_opens '$door' && says_out 'devices: 0'"
-check "another server gets in as before" "says_out 'server: friend.example.net ok' && friend_has '$door' && friend_gets_in"
 check "a page behind the door leaves the cookie and goes on without it" "page /$door/join?server=a.example > '$WORK/page' && grep -qx 'HTTP/2 303 ' '$WORK/page' && grep -qx 'location: /join?server=a.example' '$WORK/page' && grep -qx 'referrer-policy: no-referrer' '$WORK/page' && grep -qx 'cache-control: no-store' '$WORK/page' && grep -qx 'set-cookie: __Host-way=$door; Path=/; Secure; SameSite=Lax; Max-Age=34560000' '$WORK/page' && page /$door | grep -qx 'location: /'"
 check "an app can ask whether its door still leads in" "page /$door/enter > '$WORK/page' && grep -qx 'HTTP/2 204 ' '$WORK/page' && grep -qx 'access-control-allow-origin: \*' '$WORK/page' && grep -q '^set-cookie: __Host-way=$door;' '$WORK/page'"
 gateway() { curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 "$@" | grep -q 101; }
@@ -134,7 +116,6 @@ does_private new-link
 door2="$(of_env DOOR)"
 printf '%s\n' "$door2" >> "$WORK/doors"
 both="$(newest)"
-until_friend_has "$door2" || { echo "FAIL the other server wasn't told the new link"; exit 1; }
 door_never_showed
 
 # An encrypted backup of a private server, alone on a machine that has nothing
@@ -151,22 +132,15 @@ check "a private server is private on a new machine, and its link is said" "[ ! 
 check "the empty page's time is the one it had there" "[ \"\$(stat -c %Y '$WORK/new/page/index.html')\" = '${page_time%% *}' ]"
 check "it goes on installing new versions at night" "[ \"\$(cat '$WORK/new/.auto-update')\" = on ]"
 check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-readable ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
-until_out "server: friend.example.net ok"
-# What this server noted of the other is from the backup: only its next hello
-# brings that one the link.
-check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && until_friend_has '$door' && friend_gets_in"
+check "the device gets in by the link that came back" "device_opens '$door' && says_out 'devices: 0'"
 check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
 gone
 # One made while two links worked.
 (export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb-both" --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
 who_is_really_out
 check "where two links came back, it says how to end the older" "stranger_gets_nothing && by_door '$door' && by_door '$door2' && grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private forget-old\$' '$WORK/outv' && ! grep -q 'new-link --now' '$WORK/outv'"
-until_out "server: friend.example.net ok"
-# shellcheck disable=SC2086 # its options
-new_here "$WORK/new/install.sh" private forget-old --yes $cut || { hide "$WORK/outv"; exit 1; }
-check "and that ends it" "! by_door '$door' && by_door '$door2' && until_friend_has '$door2'"
+new_here "$WORK/new/install.sh" private forget-old --yes || { hide "$WORK/outv"; exit 1; }
+check "and that ends it" "! by_door '$door' && by_door '$door2'"
 gone
-docker rm -fv test-front test-friend test-friend-db >/dev/null
-docker network rm test-friends >/dev/null
 
-ends_well private 49
+ends_well private 41

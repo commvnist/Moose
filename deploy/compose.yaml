@@ -83,33 +83,14 @@ services:
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
       MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
       MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
-      # Whether conversations may move between this server and members'
-      # home servers.
-      MOOSE_HUB_MOVES: ${MOOSE_HUB_MOVES:-true}
       # Whether admins may add bots. Turn on once members'
       # desktop and Android apps are on a release that shows bots.
       MOOSE_BOTS: ${MOOSE_BOTS:-false}
-      # Whether this server keeps copies of conversations hosted elsewhere
-      # for its accounts, and serves its own to members' home servers.
-      MOOSE_REPLICAS: ${MOOSE_REPLICAS:-true}
-      # Whether a member at home here may take a conversation over to this
-      # server's copy once its server has been out of reach for 15 minutes.
-      MOOSE_FAILOVER: ${MOOSE_FAILOVER:-true}
-      # Whether conversations may move here when all their members belong
-      # to this server's community, though none has an account here.
-      MOOSE_HOST_FOR_MEMBERS: ${MOOSE_HOST_FOR_MEMBERS:-false}
       # Whether anyone may make an account here without an invite.
       MOOSE_OPEN_SIGNUP: ${MOOSE_OPEN_SIGNUP:-false}
       # Whether a ban also holds, for 30 days, the network the banned member
       # last connected from. On, the server keeps members' network addresses.
       MOOSE_NETWORK_BANS: ${MOOSE_NETWORK_BANS:-false}
-      # Whether this server makes accounts, and takes home moves, for the
-      # communities that moved here, by their invites and members.
-      MOOSE_ACCOUNTS_FOR_HOSTED: ${MOOSE_ACCOUNTS_FOR_HOSTED:-true}
-      # A server network: the other servers this one lists (it keeps the
-      # list), or the invite it joined by; at most one of the two.
-      MOOSE_NETWORK_SERVERS: ${MOOSE_NETWORK_SERVERS:-}
-      MOOSE_NETWORK: ${MOOSE_NETWORK:-}
       # Attachments: the largest file (MB) and all files together (GB).
       MOOSE_MAX_FILE_MB: ${MOOSE_MAX_FILE_MB:-100}
       MOOSE_MEDIA_MAX_GB: ${MOOSE_MEDIA_MAX_GB:-20}
