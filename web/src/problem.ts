@@ -6,9 +6,6 @@ export class Problem extends Error {
     message: string,
     public code?: string,
     public status?: number,
-    /// With `SPACE_MOVED`: the server and space the community moved to, the
-    /// space in digits: it may be past what a number holds exactly.
-    public movedTo?: { domain: string; space: string },
   ) {
     super(message);
   }

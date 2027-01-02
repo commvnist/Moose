@@ -30,8 +30,8 @@ const role = (id: number, name: string): Role => ({ id, name, color: 0, permissi
 type Community = NonNullable<View["community"]>;
 const community = (changed: Partial<Community>): Community => ({
   ...{ name: "Book club", root: "", namesKey: null, channels: [channel(1, CLOSED), channel(2, CLOSED), channel(3, CLOSED, "voice")], categories: [] },
-  ...{ members: [member(me, "Ada"), member(sam, "Sam")], roles: [role(5, CLOSED), role(0, "everyone")], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
-  ...{ verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
+  ...{ members: [member(me, "Ada"), member(sam, "Sam")], roles: [role(5, CLOSED), role(0, "everyone")], bans: [], invited: [] },
+  ...{ verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
   ...{ permissions: permissionsOf("manageServer", "manageChannels", "manageRoles") },
   ...changed,
 });
@@ -41,7 +41,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
     ...baseScreen(),
     host: "here.example",
     servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
-    view: { me, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community(changed) },
+    view: { me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community(changed) },
     ready: [1, 2],
     ...more,
   };
@@ -198,7 +198,7 @@ test("a member who manages nothing starts the names anew once nobody came for lo
 test("anyone in a group starts its name anew once nobody came for long", async ({ page }) => {
   const key = "c0".repeat(32);
   const group = (nameAnewAt: number | null): Partial<Screen> => {
-    const view: View = { me, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community({ name: "", nameAnewAt, channels: [channel(1, "")], roles: [role(0, "everyone")] }) };
+    const view: View = { me, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community({ name: "", nameAnewAt, channels: [channel(1, "")], roles: [role(0, "everyone")] }) };
     const listed = { key, name: "New group with Sam", kind: "group" as const, replaced: false };
     return {
       atHome: true,
@@ -208,7 +208,7 @@ test("anyone in a group starts its name anew once nobody came for long", async (
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
           ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false },
-          ...{ joining: null, invited: [], people: {}, host: "here.example", moveTo: [], homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null, blocked: null },
+          ...{ joining: null, invited: [], people: {}, host: "here.example", keyChange: null, blocked: null },
         },
       },
     };

@@ -47,19 +47,7 @@ class Site {
       .replace("servers :443 {", `servers ${ip}:443 {`)
       .replace("import /dev/shm/own-network", "allow 127.0.0.0/8")
       .replace("{$MOOSE_DOMAIN} {\n", `{$MOOSE_DOMAIN} {\n\tbind ${ip}\n`);
-    const peers = `
-http://127.0.0.1:${port + 10} {
-	bind 127.0.0.1
-	reverse_proxy https://${ip}:443 {
-		header_up Host ${name}
-		transport http {
-			tls_insecure_skip_verify
-			tls_server_name ${name}
-		}
-	}
-}
-`;
-    writeFileSync(this.caddyfile, file + peers);
+    writeFileSync(this.caddyfile, file);
   }
   private get db() {
     return `moose_doors_${this.name.split(".")[0]}`;
@@ -78,8 +66,6 @@ http://127.0.0.1:${port + 10} {
       ...{ MOOSE_LIVEKIT_URL: `wss://${this.name}${port === 443 ? "" : `:${port}`}/livekit`, MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${calls}` },
       ...{ MOOSE_LIVEKIT_API_KEY: "moose", MOOSE_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters" },
       ...{ MOOSE_DOOR: settings.door, MOOSE_DOOR_BEFORE: settings.before ?? settings.door, MOOSE_PRIVATE: String(settings.private) },
-      // Through each other's Caddy, whose certificates only a test takes.
-      MOOSE_PEER_ORIGINS: `hidden.localhost=http://127.0.0.1:${PORT + 30},open.localhost=http://127.0.0.1:${PORT + 31}`,
       MOOSE_CALLS_ON_443: this.shared ? "true" : "",
       ...{ MOOSE_BOTS: "yes", MOOSE_TLS: "internal", XDG_DATA_HOME: work, XDG_CONFIG_HOME: work },
     };

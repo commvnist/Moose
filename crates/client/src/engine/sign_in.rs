@@ -62,10 +62,6 @@ impl Engine {
         self.history.asking_begins(self.out.clock.now_ms);
         let statuses = std::mem::take(&mut ready.statuses);
         self.statuses_ready(statuses, ready.hidden);
-        if self.session.signed_in_only() {
-            self.out.tell(Event::SignedIn { member: false });
-            return;
-        }
         self.settle_before_switch(ready);
     }
 

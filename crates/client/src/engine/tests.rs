@@ -1839,12 +1839,7 @@ fn another_side_of_a_split_no_rule_picks_is_not_given_way_to() {
         Change::CreateChannel(Default::default()),
     );
     assert!(!e.give_way(vec![past]));
-    assert!(
-        !e.take()
-            .1
-            .iter()
-            .any(|ev| matches!(ev, Event::Superseded { .. }))
-    );
+    assert!(!e.take().1.iter().any(|ev| matches!(ev, Event::Superseded)));
     assert_eq!((e.server_name(), e.space()), ("chat.example", 3));
     assert_eq!(e.log(), vec![found, accepted]);
     assert!(e.lost_branch().is_empty());

@@ -13808,8 +13808,7 @@ fn says_yes(peer: &mut Peer) -> bool {
 }
 
 fn has_followed(peer: &Peer) -> bool {
-    let to = |e: &Event| matches!(e, Event::Superseded { domain, space: 0 } if domain == DOMAIN);
-    peer.events.iter().any(to)
+    peer.events.iter().any(|e| matches!(e, Event::Superseded))
 }
 
 /// The owner removed Cleo after the backup, and the server went on without

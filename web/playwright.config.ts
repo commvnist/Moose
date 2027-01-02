@@ -7,13 +7,6 @@ export const PORT = Number(process.env.E2E_PORT ?? 8091);
 /// A second server, for joining a community hosted elsewhere.
 export const PORT_B = PORT + 1;
 export const DOMAIN_B = "b.localhost";
-/// Where the servers reach each other: these two, and those a test starts by
-/// itself beside them.
-export const originsOf = (servers: { domain: string; port: number }[]) => servers.map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",");
-export const PEERS = originsOf([
-  { domain: "localhost", port: PORT },
-  ...["b", "c", "e", "m", "f", "h", "v", "g"].map((name, i) => ({ domain: `${name}.localhost`, port: PORT_B + i })),
-]);
 export const LIVEKIT_PORT = PORT + 100;
 /// The stand-in for LiveKit's room service that a test can make hostile
 /// (scripts/e2e-livekit-api.mjs).
@@ -82,7 +75,7 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: `E2E_LIVEKIT_PORT=${LIVEKIT_PORT} E2E_LIVEKIT_API_PORT=${LIVEKIT_API_PORT} MOOSE_PEER_ORIGINS=${PEERS} sh scripts/e2e-server.sh`,
+      command: `E2E_LIVEKIT_PORT=${LIVEKIT_PORT} E2E_LIVEKIT_API_PORT=${LIVEKIT_API_PORT} sh scripts/e2e-server.sh`,
       url: `http://localhost:${PORT}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",
@@ -90,7 +83,7 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} MOOSE_PEER_ORIGINS=${PEERS} E2E_DB=\${E2E_DB:-moose_e2e}_b sh scripts/e2e-server.sh`,
+      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} E2E_DB=\${E2E_DB:-moose_e2e}_b sh scripts/e2e-server.sh`,
       url: `http://127.0.0.1:${PORT_B}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",

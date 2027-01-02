@@ -167,8 +167,6 @@ impl Engine {
                     }
                 }
             }
-            // Nothing of the community is followed here.
-            Some(Frame::Event(_)) if self.session.only_signs_in() => Ok(()),
             Some(Frame::Event(e)) => {
                 self.news();
                 self.event(e.event);

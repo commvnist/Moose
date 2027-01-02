@@ -17,8 +17,6 @@ export interface Place {
   kind: "community" | "direct" | "group" | null;
   session: Session;
   view: View | null;
-  /// Read from a copy, which takes nothing.
-  copy: boolean;
 }
 
 export interface Hands {
@@ -346,7 +344,7 @@ export class Statuses {
     const list = this.hands.list();
     const hosts = new Set<string>();
     for (const at of this.hands.places()) {
-      if (at.kind === null || at.copy || !at.view?.member || !this.since.has(at.session)) continue;
+      if (at.kind === null || !at.view?.member || !this.since.has(at.session)) continue;
       const name = at.name ?? at.host;
       if (!(JSON.parse(at.session.status_kept()) as { served: boolean }).served) {
         if (at.kind === "community" && choice !== "offline") own.old.push(name);

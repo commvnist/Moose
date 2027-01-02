@@ -23,10 +23,10 @@ const channel = (id: number, name: string, topic = ""): Channel => ({
   ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 });
 const view = (name: string, channels: Channel[], members: Member[]): View => ({
-  ...{ me: who(1), member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0 },
+  ...{ me: who(1), member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0 },
   community: {
-    ...{ name, root: "", namesKey: null, channels, categories: [], members, roles: [], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
-    ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
+    ...{ name, root: "", namesKey: null, channels, categories: [], members, roles: [], bans: [], invited: [] },
+    ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
     ...{ permissions: permissionsOf("manageServer") },
   },
 });
@@ -37,7 +37,7 @@ const talk = (n: number, name: string) =>
   ({
     ...{ key: `c${n}`, name, kind: "direct", blocked: null, connection: "online", view: view(name, [channel(1, "chat")], [ada, member(n, name)]) },
     ...{ messages: { 1: [] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false, replaced: false },
-    ...{ joining: null, invited: [], people: {}, host: "here.example", moveTo: [], homes: [], keptAtHome: true, network: [], reading: null, keyChange: null, readFrom: null },
+    ...{ joining: null, invited: [], people: {}, host: "here.example", keyChange: null },
   }) as unknown as ConversationScreen;
 
 async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeof talk> | null = null, call: object | null = null) {

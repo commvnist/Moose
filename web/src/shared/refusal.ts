@@ -34,7 +34,7 @@ export function refusalIn(body: string, who: string, status: number, next?: stri
 /// The codes with which a server refuses an invite itself. Any other failure
 /// (no answer, too many asked at once, a server at fault) says nothing of the
 /// invite: it may work in a moment.
-const OF_THE_INVITE = new Set(["MALFORMED", "NOT_FOUND", "ENTRY_REFUSED", "NOT_PERMITTED", "BANNED", "SPACE_MOVED"]);
+const OF_THE_INVITE = new Set(["MALFORMED", "NOT_FOUND", "ENTRY_REFUSED", "NOT_PERMITTED", "BANNED"]);
 export const isRefusedInvite = (error: unknown) => OF_THE_INVITE.has((error as { code?: string } | null)?.code ?? "");
 
 /// Whether a server asked to wait with an invite: one put back to a backup

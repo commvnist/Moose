@@ -65,11 +65,11 @@ const screen: Screen = {
     me,
     member: true,
     removed: false,
-    reading: false, hubClears: true, serverAhead: 0, newestSent: 0,
+    hubClears: true, serverAhead: 0, newestSent: 0,
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
-      bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1,
+      bans: [], invited: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
+      messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1,
     },
   },
   ready: [1, 2],
@@ -93,7 +93,6 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
           self.asked.push(request.op);
           (self.whole ??= []).push(request);
           const reply = (reply) => postMessage({ id, reply });
-          if (request.op === "moveCommunity") return void (self.answerMove = reply);
           reply({ ok: true, value: answers[request.op] ?? null });
           if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify({ ...screen, ...changed })} } });
         };`,
@@ -540,73 +539,6 @@ test("what a browser that deletes unvisited data says of it comes after what can
   await open(page, { ...asks, renamed: null, recoveryState: "held", home: screen.home });
   await expect(shown).toHaveAttribute("aria-label", here);
   await context.close();
-});
-
-test("what copies of a community bring about is said before they are kept, and nothing is asked for until then", async ({ page }) => {
-  const copies = { hub: "here.example", network: ["other.example"], named: [], revealing: 0, moveTo: [] };
-  await open(page, { copies });
-  const asked = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "setCommunityCopies").length);
-  await page.getByRole("button", { name: "Community settings" }).click();
-  const its = page.getByRole("region", { name: "Copies on other servers" });
-  await expect(its).toContainText("If here.example can't be reached for 15 minutes, the community moves to one of them.");
-  for (const width of [390, 1280]) {
-    await page.setViewportSize({ width, height: 800 });
-    // On a phone the sections come first.
-    if (width === 390) await page.locator("dialog[open] nav").getByText("Overview", { exact: true }).click();
-    await its.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: `test-results/copies-${width}.png` });
-  }
-  expect(await asked()).toBe(0);
-  await its.getByRole("button", { name: "Keep copies on here.example's network" }).click();
-  await expect.poll(asked).toBe(1);
-});
-
-test("the settings say how each copy of a community is, and another server can still be added", async ({ page }) => {
-  const copies = { hub: "here.example", network: ["third.example"], named: ["one.example", "two.example"], revealing: 0, moveTo: ["one.example"] };
-  await open(page, { copies }, { copyStates: { "one.example": "ready", "two.example": "none" } });
-  await page.getByRole("button", { name: "Community settings" }).click();
-  const its = page.getByRole("region", { name: "Copies on other servers" });
-  await expect(its).toContainText("one.example has its copy.");
-  await expect(its).toContainText("two.example has no copy yet.");
-  await expect(its.getByRole("button", { name: "Stop keeping copies" })).toBeVisible();
-  await expect(its.getByRole("button", { name: "Keep copies on here.example's network" })).toBeVisible();
-  for (const width of [390, 1280]) {
-    await page.setViewportSize({ width, height: 800 });
-    // On a phone the sections come first.
-    if (width === 390) await page.locator("dialog[open] nav").getByText("Overview", { exact: true }).click();
-    await its.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: `test-results/copies-kept-${width}.png` });
-  }
-});
-
-test("a community that moved says that bots stay behind", async ({ page }) => {
-  await open(page, { moved: true }, { linkTo: { link: "https://here.example/" } });
-  await page.getByRole("button", { name: "Community settings" }).click();
-  await page.locator("dialog[open] nav").getByText("Bots", { exact: true }).click();
-  await expect(page.getByText("This community has moved. Its bots stayed behind and don't work any more.")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Add bot…" })).toHaveCount(0);
-});
-
-test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
-  const copies = { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] };
-  await open(page, { copies });
-  const answer = (message: string) =>
-    page.workers()[0].evaluate((m) => (self as any).answerMove({ ok: false, message: m }), message);
-  const settings = () => page.getByRole("button", { name: "Community settings" }).click();
-  await settings();
-  await page.getByRole("button", { name: "Move this community to there.example" }).click();
-  await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
-  await page.keyboard.press("Escape");
-  await answer("This community didn't move. Why.");
-  const said = page.getByText("Book club: This community didn't move. Why.");
-  await expect(said).toBeVisible();
-  const foot = (box: { y: number; height: number } | null) => box!.y + box!.height;
-  const clear = async () => (await page.locator(".composer").boundingBox())!.y - foot(await said.boundingBox());
-  await expect.poll(clear, "it stands clear above the composer").toBeGreaterThan(0);
-  await settings();
-  await expect(page.getByRole("alert")).toHaveText("This community didn't move. Why.");
-  await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
 });
 
 test("the account goes to another server only once the person agrees to what its operator gets", async ({ page, context }) => {
@@ -1159,13 +1091,18 @@ test("a setup link that no longer works is said at once, without the form", asyn
 });
 
 test("an error in one of the worker's jobs doesn't fail the others", async ({ page }) => {
-  await open(page, { copies: { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] } });
-  await page.getByRole("button", { name: "Community settings" }).click();
-  await page.getByRole("button", { name: "Move this community to there.example" }).click();
+  const cora = { id: 1, identity: "cora", hex: "cc", name: "Cora", address: "cora@here.example" };
+  await open(page, { home: { ...screen.home!, requests: [cora] as never }, atHome: true }, {}, "Your friends");
+  await page.workers()[0].evaluate(() => {
+    const own = self.onmessage!;
+    self.onmessage = (e) => (e.data.request.op === "answerRequest" ? void ((self as any).answered = (reply: unknown) => postMessage({ id: e.data.id, reply })) : own.call(self as never, e));
+  });
+  await page.getByRole("button", { name: "Accept" }).click();
+  await expect.poll(() => page.workers()[0].evaluate(() => "answered" in self)).toBe(true);
   const logged = page.waitForEvent("console", (message) => message.text().includes("stray"));
   await page.workers()[0].evaluate(() => void setTimeout(() => { throw new Error("stray"); }));
-  await page.workers()[0].evaluate(() => (self as any).answerMove({ ok: false, message: "The real answer." }));
-  await expect(page.getByRole("alert")).toHaveText("The real answer.");
+  await page.workers()[0].evaluate(() => (self as any).answered({ ok: false, message: "The real answer." }));
+  await expect(page.getByText("The real answer.")).toBeVisible();
   await logged;
 });
 

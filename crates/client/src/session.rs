@@ -24,10 +24,6 @@ pub(crate) struct Session {
     /// in; the others open their space on the signed-in connection.
     space: u64,
     intent: Intent,
-    /// Signs in for the other spaces on its connection, and follows no log
-    /// of its own: the server's community moved away, and its engine
-    /// follows it at its hub ([`Engine::sign_in_only`]).
-    only_signs_in: bool,
     signed_in: bool,
     member: bool,
     /// Was a member and no longer is: kicked, banned or left.
@@ -92,7 +88,6 @@ impl Default for Session {
             server_name: String::new(),
             space: 0,
             intent: Intent::SignIn,
-            only_signs_in: false,
             signed_in: false,
             member: false,
             removed: false,
@@ -188,10 +183,6 @@ impl Session {
         self.space
     }
 
-    pub(crate) fn sign_in_only(&mut self) {
-        self.only_signs_in = true;
-    }
-
     /// Asks to open this space. Space 0 is signed in to, not opened.
     #[must_use]
     pub(crate) fn open_space(&self, out: &mut Out) -> Option<Asked> {
@@ -221,13 +212,6 @@ impl Session {
 
     pub(crate) fn keep_open(&self, out: &mut Out) {
         out.ask(Pending::KeepOpen, Request::GetHead(pb::GetHead::default()));
-    }
-
-    /// Whether this engine only signs in for others. Where it does, that
-    /// answer completes it, so this also marks the session signed in.
-    pub(crate) fn signed_in_only(&mut self) -> bool {
-        self.signed_in |= self.only_signs_in;
-        self.only_signs_in
     }
 
     /// Takes what the answer says of the server.
@@ -322,10 +306,6 @@ impl Session {
     /// Was a member and no longer is.
     pub(crate) fn removed(&self) -> bool {
         self.removed
-    }
-
-    pub(crate) fn only_signs_in(&self) -> bool {
-        self.only_signs_in
     }
 
     pub(crate) fn published(&self) -> bool {

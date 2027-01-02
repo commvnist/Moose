@@ -30,11 +30,11 @@ const channel: Channel = {
 
 const community: View["community"] = {
   name: "", root: "", namesKey: null, channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
-  replicasOnHomes: false, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null,
+  verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null,
   permissions: 0,
 };
 
-const view: View = { me: ME, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0, community };
+const view: View = { me: ME, member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0, community };
 
 // As the worker sends it; only what these screens read.
 const screen: Screen = {
@@ -48,8 +48,8 @@ const screen: Screen = {
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {},
-      notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
-      homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
+      notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example",
+      keyChange: null,
       blocked: null,
     },
   },

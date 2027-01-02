@@ -525,12 +525,11 @@ pub fn still_there(engine: &Engine) -> Vec<Value> {
 }
 
 /// Every invite the log holds, newest first: `[{id, maker, made,
-/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, at}]}]`.
+/// expiresAt, maxUses, state, invitee, joined: [{member, at}]}]`.
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
 /// `state` is "open", or why nobody can join with it: "cancelled",
-/// "banned" (its maker is), "used" up or "expired". `revealing` marks one
-/// whose code its joins leave in the log. `joined` are those who came by
-/// it, oldest first, under the keys they have now.
+/// "banned" (its maker is), "used" up or "expired". `joined` are those who
+/// came by it, oldest first, under the keys they have now.
 pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();

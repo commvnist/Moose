@@ -3085,8 +3085,8 @@ test("a number compared for someone isn't there to mark their new key by, once t
     const [me, bea] = view!.community!.members;
     const conversation = (id: string) => ({
       key: "with", name: "Bea", kind: "direct", blocked: null, connection: "online", messages: { 1: messages[1] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {},
-      lacking: [], earlier: [], spans: {}, notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "a.example", moveTo: [], homes: [], keptAtHome: false,
-      network: [], reading: null, readFrom: null, keyChange: null,
+      lacking: [], earlier: [], spans: {}, notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "a.example",
+      keyChange: null,
       view: { ...view!, me: me.id, community: { ...view!.community!, members: [me, { ...bea, id, identity: id }] } },
     });
     const home = (id: string) => ({

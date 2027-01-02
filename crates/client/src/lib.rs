@@ -484,11 +484,9 @@ pub enum Event {
     SpaceCreated { space: u64 },
     /// The server refused [`Engine::create_space`]: the person sees why.
     SpaceRefused { message: String },
-    /// The server this conversation was followed at gave way to the side
-    /// of a split a failover settled: the engine now follows `domain`,
-    /// where it is space `space`, with that side's log, and sends again
-    /// what the split dropped. Open it on that server's connection.
-    Superseded { domain: String, space: u64 },
+    /// The log goes on with its other side: the engine follows that now, and
+    /// sends again what was on this one alone.
+    Superseded,
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.

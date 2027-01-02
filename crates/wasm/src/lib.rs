@@ -1669,12 +1669,6 @@ impl Session {
         self.engine.space().to_string()
     }
 
-    /// Makes this space 0 session sign in only, for conversations on its
-    /// connection, once its server's community moved to another hub.
-    pub fn sign_in_only(&mut self) {
-        self.changing().sign_in_only();
-    }
-
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
@@ -3743,7 +3737,7 @@ fn edit_json(u: &UnsentEdit) -> Value {
 
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
-/// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
+/// updateFailed: {at, version}?, updateStuck, undone,
 /// gap: {from, until}?, diskUsed,
 /// libraryUsed, libraryMost, copied, away, nightly: bool?, encrypted: bool?, backupAt,
 /// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
@@ -4176,9 +4170,7 @@ fn event_json(event: &Event) -> Value {
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})
         }
-        Event::Superseded { domain, space } => {
-            json!({"type": "superseded", "domain": domain, "space": space.to_string()})
-        }
+        Event::Superseded => json!({"type": "superseded"}),
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
         }

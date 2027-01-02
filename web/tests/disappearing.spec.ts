@@ -50,8 +50,8 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
       const conversation: ConversationScreen = {
         ...{ key: "here/1", name: kind === "group" ? "Patches" : "Ana", kind, blocked: null, connection: "online", view },
         ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null },
-        ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here", moveTo: [], homes: [], keptAtHome: false },
-        ...{ network: [], reading: null, keyChange: null, readFrom: null },
+        ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here" },
+        ...{ keyChange: null },
         ...more,
       };
       fake.set({

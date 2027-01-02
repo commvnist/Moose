@@ -26,13 +26,6 @@ impl Engine {
         self.session.space()
     }
 
-    /// Makes this space 0 engine sign in only, for the other spaces on its
-    /// connection: it reads and writes nothing of the server's community,
-    /// whose log moved it to another hub, where another engine follows it.
-    pub fn sign_in_only(&mut self) {
-        self.session.sign_in_only();
-    }
-
     /// Opens this engine's space on a connection space 0's engine has
     /// signed in on; its answer signs this engine in.
     pub fn open_space(&mut self, now_ms: u64) {

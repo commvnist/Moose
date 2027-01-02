@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type ConsoleMessage, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalRequest, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
-import { DOMAIN_B, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
+import { DOMAIN_B, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
 import { P } from "../src/shared/permissions";
 import type { GivenVault, OpenedVault, Piece, VaultChange } from "../src/shared/pieces";
 import { counterOf } from "../src/shared/vault";
@@ -820,7 +820,6 @@ async function startServer(db: string, domain: string, port: number, env: Record
       MOOSE_WEB_ORIGIN: `http://${domain}:${port}`,
       MOOSE_WEB_DIR: "dist",
       MOOSE_MEDIA_DIR: mediaDir(db),
-      MOOSE_PEER_ORIGINS: PEERS,
       ...env,
     },
     stdio: ["ignore", out, out],
@@ -880,21 +879,19 @@ async function enters(page: Page, link: string, community: string, name: string,
 }
 
 /// A server of a test's own, `port` ports after the first and named as that
-/// one is, so what is said of "localhost" is said of it. It and `others` reach
-/// each other by `peers`.
-async function namesake(port: number, name: string, others: { domain: string; port: number }[] = [], env: Record<string, string> = {}) {
+/// one is, so what is said of "localhost" is said of it.
+async function namesake(port: number, name: string, env: Record<string, string> = {}) {
   const at = PORT + port;
   const origin = `http://localhost:${at}`;
   const db = `${DB}_${name}`;
-  const peers = { MOOSE_PEER_ORIGINS: originsOf([{ domain: "localhost", port: at }, ...others]) };
   freshDatabase(db);
-  const server = await startServer(db, "localhost", at, { ...peers, ...env });
-  return { port: at, origin, db, peers, server };
+  const server = await startServer(db, "localhost", at, env);
+  return { port: at, origin, db, server };
 }
 
 /// Such a server with Ada's Book club, and the invite to it.
-async function bookClub(browser: Browser, port: number, name: string, others: { domain: string; port: number }[] = []) {
-  const club = await namesake(port, name, others);
+async function bookClub(browser: Browser, port: number, name: string) {
+  const club = await namesake(port, name);
   const { context, page: ada } = await person(browser);
   const end = async () => {
     await context.close();
@@ -2310,26 +2307,27 @@ test.describe.serial("a community from its setup link", () => {
   test("an account signs in on another device by password, and finds its servers, friends and history there", async ({
     browser,
   }) => {
-    // Bea is friends with Erin, whose server hosts a group of theirs.
-    await atItsDomain(erin.context(), ORIGIN_B);
-    await atItsDomain(bea.context(), ORIGIN);
-    await befriend(erin, bea, `bea@${DOMAIN_B}`, { asker: "Erin", other: "Bea" });
-    await erin.getByRole("textbox", { name: "Message Bea" }).fill("hi Bea, it's Erin");
-    await erin.getByRole("textbox", { name: "Message Bea" }).press("Enter");
-    await expect(bea.getByRole("log", { name: "Messages in Erin" }).getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
-    await erin.getByRole("button", { name: "Start a group" }).click();
-    const group = erin.getByRole("dialog", { name: "Start a group" });
+    // Bea is friends with Ivo, and in a group of theirs.
+    const { context: ivosContext, page: ivo } = await person(browser);
+    await atItsDomain(ivosContext, ORIGIN_B);
+    await atItsDomain(bea.context(), ORIGIN_B);
+    await enters(ivo, goInvite, "Go club", "Ivo");
+    await befriend(ivo, bea, `bea@${DOMAIN_B}`, { asker: "Ivo", other: "Bea" });
+    await ivo.getByRole("textbox", { name: "Message Bea" }).fill("hi Bea, it's Ivo");
+    await ivo.getByRole("textbox", { name: "Message Bea" }).press("Enter");
+    await expect(bea.getByRole("log", { name: "Messages in Ivo" }).getByText("hi Bea, it's Ivo")).toBeVisible({ timeout: 30_000 });
+    await ivo.getByRole("button", { name: "Start a group" }).click();
+    const group = ivo.getByRole("dialog", { name: "Start a group" });
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
     await group.getByRole("button", { name: "Start group" }).click();
     await expect(group).toHaveCount(0, { timeout: 30_000 });
-    await erin.getByRole("textbox", { name: "Message Weekend plans" }).fill("Saturday?");
-    await erin.getByRole("textbox", { name: "Message Weekend plans" }).press("Enter");
+    await ivo.getByRole("textbox", { name: "Message Weekend plans" }).fill("Saturday?");
+    await ivo.getByRole("textbox", { name: "Message Weekend plans" }).press("Enter");
     await chatsOn(bea).getByRole("button", { name: /^Weekend plans/ }).click({ timeout: 60_000 });
     await expect(bea.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Saturday?")).toBeVisible({ timeout: 30_000 });
 
-    // Bea, whose home is the second server, opens it on two new browsers
-    // at once.
+    // Bea opens her account on two new browsers at once.
     const code = await keptCode(bea);
     const { context: laptop, page: bea2 } = await browserOfBea(browser);
     const { context: tablet, page: bea3 } = await browserOfBea(browser);
@@ -2403,25 +2401,27 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(bea2).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     const rail = bea2.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: /^Home/ }).click();
-    await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
+    await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Ivo", { timeout: 30_000 });
     const devices = await settingsOf(bea2, "Devices");
     await expect(devicesIn(devices)).toHaveCount(3, { timeout: 30_000 });
     await expect(devicesIn(devices).filter({ hasText: "This device" })).toHaveCount(1);
     await expect(devicesIn(devices).first()).not.toContainText("This device");
     await closeSettings(bea2);
-    await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Erin/ }).click({ timeout: 30_000 });
-    const chat = bea2.getByRole("log", { name: "Messages in Erin" });
-    await expect(chat.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 60_000 });
-    const box = bea2.getByRole("textbox", { name: "Message Erin" });
+    await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Ivo/ }).click({ timeout: 30_000 });
+    const chat = bea2.getByRole("log", { name: "Messages in Ivo" });
+    await expect(chat.getByText("hi Bea, it's Ivo")).toBeVisible({ timeout: 60_000 });
+    const box = bea2.getByRole("textbox", { name: "Message Ivo" });
     await box.fill("Bea here, on my laptop");
     await box.press("Enter");
-    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea(, [A-Z][a-z ]+)?, \d+ unread messages?$/ }).click({
+    await ivo.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea(, [A-Z][a-z ]+)?, \d+ unread messages?$/ }).click({
       timeout: 60_000,
     });
-    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
+    await expect(ivo.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
       timeout: 60_000,
     });
     await screen(bea2, "13-second-device");
+
+    await ivosContext.close();
 
     // Her first browser learns of the new devices without a reload.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
@@ -2518,9 +2518,6 @@ test.describe.serial("a community from its setup link", () => {
     // Its mark is none of what servers have of it: keys, address, names.
     expect(listed).not.toContain((await marks(phone))[0]);
 
-    // A conversation's server that isn't Bea's home learns of it without
-    // anyone reconnecting, from her first browser.
-    await expect.poll(() => version(DB), { timeout: 30_000 }).toBe(String(before + 2));
     // The community's log carries it too, so members drop the devices from
     // their groups, whatever the removed devices do.
     const removal = sql(
@@ -2724,10 +2721,10 @@ test.describe.serial("friends at home on two servers", () => {
 
   test.beforeAll(async () => {
     processes.push(await startLiveKit(liveKit, PORT + 233));
-    a = await namesake(233, "friends_a", [{ domain: DOMAIN_B, port: portB }], callsOn(liveKit));
+    a = await namesake(233, "friends_a", callsOn(liveKit));
     processes.push(a.server);
     freshDatabase(dbB);
-    processes.push(await startServer(dbB, DOMAIN_B, portB, a.peers));
+    processes.push(await startServer(dbB, DOMAIN_B, portB));
   });
   test.afterAll(async () => {
     for (const page of [owner, erin, bea, erinLaptop]) await page?.context().close();
@@ -2871,7 +2868,7 @@ test.describe.serial("friends at home on two servers", () => {
     // Neither asked to keep direct messages at home, so the conversation
     // is on the server of Bea, who accepted.
     const directOn = (db: string) =>
-      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica"]).toString().trim();
+      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
     expect([directOn(a.db), directOn(dbB)]).toEqual(["0", "1"]);
 
     // A group on Erin's server; Bea's server is out of reach for the
@@ -3479,7 +3476,7 @@ test.describe.serial("a call in a community's voice channel", () => {
       }),
     );
     await expect.poll(() => fetch(`http://127.0.0.1:${liveKitApi}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000, intervals: [25, 50, 100] }).toBe(true);
-    club = await namesake(232, "voice", [], callsOn(liveKit, liveKitApi));
+    club = await namesake(232, "voice", callsOn(liveKit, liveKitApi));
     processes.push(club.server);
   });
   test.afterAll(async () => {
@@ -3916,9 +3913,9 @@ test("an account moves its home to a server whose community it belongs to, from 
   const domainC = "c.localhost";
   const originC = `http://${domainC}:${portC}`;
   const dbC = `${DB}_c`;
-  const club = await bookClub(browser, 235, "ana", [{ domain: domainC, port: portC }]);
+  const club = await bookClub(browser, 235, "ana");
   freshDatabase(dbC);
-  const startC = () => startServer(dbC, domainC, portC, club.peers);
+  const startC = () => startServer(dbC, domainC, portC);
   const served = (origin: string) => servedDocument(origin, "ana");
   let serverC = await startC();
   try {
@@ -4024,13 +4021,13 @@ test("a device that missed a move removes another device at the old home, and bo
   const domainE = "e.localhost";
   const originE = `http://${domainE}:${portE}`;
   const dbE = `${DB}_e`;
-  const club = await bookClub(browser, 236, "eve", [{ domain: domainE, port: portE }]);
+  const club = await bookClub(browser, 236, "eve");
   freshDatabase(dbE);
   // The test's own lookups don't resolve the second server's name.
   const atE = `http://127.0.0.1:${portE}`;
   const served = (origin: string) => servedDocument(origin, "eve");
   const document = async (origin: string) => Buffer.from(await served(origin), "base64").toString("latin1");
-  let serverE = await startServer(dbE, domainE, portE, club.peers);
+  let serverE = await startServer(dbE, domainE, portE);
   try {
     // Eve founds Rook club at her home, with the app kept by the
     // browser, and joins Book club on the first server.
@@ -4088,7 +4085,7 @@ test("a device that missed a move removes another device at the old home, and bo
     // Her home comes back, knowing nothing of the move. The laptop,
     // which can't reach the first server, still holds her old document
     // and removes the browser she moved from.
-    serverE = await startServer(dbE, domainE, portE, club.peers);
+    serverE = await startServer(dbE, domainE, portE);
     laptop = await laptopContext.newPage();
     reloadsAgain(laptop);
     await cuttable(laptop, [`//localhost:${club.port}/`]);
@@ -4168,7 +4165,7 @@ test("friends reach an account that moved home, its group on the gone home start
   const domainM = "m.localhost";
   const originM = `http://${domainM}:${portM}`;
   const dbM = `${DB}_m`;
-  const club = await bookClub(browser, 237, "uma", [{ domain: domainM, port: portM }]);
+  const club = await bookClub(browser, 237, "uma");
   freshDatabase(dbM);
   const toHome = (page: Page) =>
     page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
@@ -4186,8 +4183,8 @@ test("friends reach an account that moved home, its group on the gone home start
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
   };
   const directOn = (db: string) =>
-    Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica"]).toString().trim());
-  let serverM = await startServer(dbM, domainM, portM, club.peers);
+    Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim());
+  let serverM = await startServer(dbM, domainM, portM);
   try {
     // Uma founds Moss club at her home and joins Book club on the first
     // server, whose names her browser reaches at their ports.
@@ -5133,55 +5130,28 @@ async function startLiveKit(port: number, serverPort: number): Promise<ChildProc
 
 test("a device keeps showing what it received after the server that hosted it is deleted", async ({ browser }) => {
   test.setTimeout(240_000);
-  // Alice's home hosts her community and her conversation with Bob; Bob's
-  // home is another server. Both are servers this test starts.
-  const at = (n: number) => ({ port: PORT + n, domain: `${"xy"[n - 8]}.localhost`, db: `${DB}_${"xy"[n - 8]}` });
-  const [x, y] = [at(8), at(9)];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  // A server this test starts hosts Alice's community and her conversation
+  // with Bob.
+  const x = { port: PORT + 8, domain: "x.localhost", db: `${DB}_x` };
+  const origin = `http://${x.domain}:${x.port}`;
   freshDatabase(x.db);
-  freshDatabase(y.db);
-  const peers = { MOOSE_PEER_ORIGINS: originsOf([x, y]) };
-  const serverX = await startServer(x.db, x.domain, x.port, peers);
-  const serverY = await startServer(y.db, y.domain, y.port, peers);
+  const server = await startServer(x.db, x.domain, x.port);
   try {
-    // Each home answers at its domain alone; here each has a port.
-    const browserFor = async (prepare?: (c: BrowserContext) => Promise<void>) => {
-      const context = await browser.newContext();
-      for (const s of [x, y]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      await prepare?.(context);
-      return { context, page: await context.newPage() };
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
     const toHome = (page: Page) =>
       page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const alice = (await browserFor()).page;
-    await found(alice, x, "Lantern club", "Alice");
+    const alice = (await person(browser)).page;
+    await atItsDomain(alice.context(), origin);
+    await enters(alice, setupLink(x.db, x.domain, origin), "Lantern club", "Alice");
     // Bob's worker can have its clock set off and its connections cut.
-    const { context: bobContext, page: bob } = await browserFor(cuttable);
-    await found(bob, y, "Harbour club", "Bob");
+    const { context: bobContext, page: bob } = await person(browser);
+    await atItsDomain(bobContext, origin);
+    await cuttable(bobContext);
 
-    // Bob joins Alice's community, and reads what she says there.
+    // Bob makes his account in Alice's community, and reads what she says there.
     await alice.getByRole("button", { name: "Invite people" }).click();
     const invite = await alice.getByLabel("Community invite link").inputValue();
     await alice.getByRole("button", { name: "Close" }).click();
-    await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
-    await bob.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
-    await bob.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-    await bob.getByRole("button", { name: "Join with the account you have" }).click();
-    await bob.getByRole("dialog", { name: "Join Lantern club" }).getByRole("button", { name: "Join Lantern club" }).click();
-    await expect(bob.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
+    await enters(bob, invite, "Lantern club", "Bob");
     for (const text of ["the lantern is lit", "this one is taken back", "this one is taken back later"]) {
       await send(alice, text);
       await expect(log(bob).getByText(text)).toBeVisible({ timeout: 30_000 });
@@ -5192,8 +5162,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await taken("this one is taken back");
     await expect(log(bob).getByText("this one is taken back", { exact: true })).toHaveCount(0, { timeout: 30_000 });
 
-    // Bob asks Alice to be friends; she accepts, so their conversation is
-    // on her server.
+    // Bob asks Alice to be friends, and she accepts.
     await toHome(bob);
     await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
     await bob.getByRole("button", { name: "Send request" }).click();
@@ -5226,7 +5195,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await taken("this one is taken back later");
     await expect(log(alice).getByText("this one is taken back later")).toHaveCount(0, { timeout: 30_000 });
     await alice.context().close();
-    await stop(serverX);
+    await stop(server);
     execFileSync("psql", [process.env.MOOSE_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
     await expect(bob.getByText(/^(You're offline\.|Connecting…)/)).toBeVisible({ timeout: 30_000 });
     await gateway.evaluate(() => {
@@ -5235,6 +5204,7 @@ test("a device keeps showing what it received after the server that hosted it is
 
     // Opened again, with Alice's server gone a week: the conversation shows
     // what Bob received, read-only.
+    await serveAppAlone(bob, origin);
     await bob.reload();
     await toHome(bob);
     await bobChats.getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
@@ -5255,1064 +5225,9 @@ test("a device keeps showing what it received after the server that hosted it is
     await expect(log(bob).getByText("this one is taken back", { exact: true })).toHaveCount(0);
     await bobContext.close();
   } finally {
-    await stop(serverX);
-    await stop(serverY);
+    await stop(server);
   }
 });
-
-/// Which server the conversation on show is on, in its details, opened first.
-async function where(page: Page) {
-  const region = page.getByRole("dialog").getByRole("region", { name: "Conversation's server" });
-  if (!(await region.isVisible())) await page.getByRole("button", { name: /^(Conversation|Group) details$/ }).click();
-  return region;
-}
-const shut = (page: Page) => page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
-
-test("a conversation moves to another member's home server, and both follow it there", async ({ browser }) => {
-  test.setTimeout(240_000);
-  // Alice's home hosts her conversation with Bob; Bob moves it to his.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y] = [at(10, "m"), at(11, "n")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  // Each reaches the other at a port here, as at its domain elsewhere.
-  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  freshDatabase(x.db);
-  freshDatabase(y.db);
-  const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      return context.newPage();
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const toHome = (page: Page) =>
-      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    const bob = await browserFor();
-    await found(bob, y, "Harbour club", "Bob");
-
-    // Bob asks Alice to be friends; she accepts, so their conversation is
-    // on her server.
-    await toHome(bob);
-    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
-    await bob.getByRole("button", { name: "Send request" }).click();
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
-    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
-    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
-    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
-    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    await alice.getByRole("textbox", { name: "Message Bob" }).fill("meet at the harbour?");
-    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
-    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
-    const bobLog = bob.getByRole("log", { name: "Messages in Alice" });
-    await expect(bobLog.getByText("meet at the harbour?")).toBeVisible({ timeout: 30_000 });
-    const spaces = (s: typeof x) =>
-      execFileSync("psql", [databaseUrl(s.db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND landed"]).toString().trim();
-    expect([spaces(x), spaces(y)]).toEqual(["1", "0"]);
-    // Here each server answers at a port, which an app learns from a server
-    // it already uses: Alice joins Bob's community.
-    await toHome(bob);
-    await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Harbour club/ }).click();
-    await bob.getByRole("button", { name: "Invite people" }).click();
-    const invite = await bob.getByLabel("Community invite link").inputValue();
-    await bob.getByRole("button", { name: "Close" }).click();
-    await alice.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
-    await alice.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
-    await alice.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-    await alice.getByRole("button", { name: "Join with the account you have" }).click();
-    await alice.getByRole("dialog", { name: "Join Harbour club" }).getByRole("button", { name: "Join Harbour club" }).click();
-    await expect(alice.getByRole("heading", { name: "Harbour club" })).toBeVisible({ timeout: 30_000 });
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bob/ }).click({ timeout: 30_000 });
-    await toHome(bob);
-    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 30_000 });
-
-    // Bob moves it to his home; both apps follow it there.
-    await expect(await where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
-    await (await where(bob)).getByRole("button", { name: "Move it…" }).click();
-    await (await where(bob)).getByRole("button", { name: `Move this conversation to ${y.domain}` }).click();
-    await expect(await where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
-    await expect(await where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
-    for (const page of [alice, bob]) await shut(page);
-    await expect.poll(() => spaces(y), { timeout: 30_000 }).toBe("1");
-
-    // The history stays, and the next messages go through Bob's home.
-    await alice.getByRole("textbox", { name: "Message Bob" }).fill("moved, and still here");
-    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
-    await expect(bobLog.getByText("moved, and still here")).toBeVisible({ timeout: 30_000 });
-    await bob.getByRole("textbox", { name: "Message Alice" }).fill("on my way");
-    await bob.getByRole("textbox", { name: "Message Alice" }).press("Enter");
-    await expect(aliceLog.getByText("on my way")).toBeVisible({ timeout: 30_000 });
-    await expect(bobLog.getByText("meet at the harbour?")).toBeVisible();
-
-    // Opened again, Alice's app goes straight to the new server.
-    await alice.reload();
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bob/ }).click({ timeout: 30_000 });
-    await expect(await where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 30_000 });
-    await shut(alice);
-    await expect(aliceLog.getByText("on my way")).toBeVisible({ timeout: 30_000 });
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("a member reads a conversation's history through their home while its server is stopped", async ({ browser }) => {
-  test.setTimeout(240_000);
-  // Alice's home hosts her conversation with Bob; Bob's home keeps a copy.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y] = [at(20, "r"), at(21, "s")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  freshDatabase(x.db);
-  freshDatabase(y.db);
-  const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      return context.newPage();
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const toHome = (page: Page) =>
-      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    let bob = await browserFor();
-    await found(bob, y, "Harbour club", "Bob");
-
-    await toHome(bob);
-    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
-    await bob.getByRole("button", { name: "Send request" }).click();
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
-    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
-    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
-    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
-    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    const say = async (text: string) => {
-      await alice.getByRole("textbox", { name: "Message Bob" }).fill(text);
-      await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
-      await expect(aliceLog.getByText(text)).toBeVisible({ timeout: 30_000 });
-      // Shown while it is still being sent: her server holds it from here.
-      await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    };
-    await say("meet at the harbour?");
-    const openAlice = () =>
-      bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
-    await openAlice();
-    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("meet at the harbour?")).toBeVisible({
-      timeout: 30_000,
-    });
-    await expect(await where(bob)).toContainText("Your home server keeps a copy of its history", { timeout: 60_000 });
-
-    // Bob's page is closed while Alice writes again; his home's copy
-    // follows. Then Alice's server stops.
-    await bob.close();
-    await say("the boat leaves at six");
-    const texts = (s: typeof x, which: string) =>
-      execFileSync("psql", [
-        databaseUrl(s.db),
-        "-tAc",
-        `SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.kind = 1 AND ${which} AND NOT m.control`,
-      ])
-        .toString()
-        .trim();
-    await expect.poll(() => texts(y, "s.replica"), { timeout: 30_000 }).toBe(texts(x, "s.landed"));
-    await stop(servers[0]);
-
-    // Opened again, Bob's app reads it through his home, read-only.
-    bob = await contexts[1].newPage();
-    await bob.goto(origin(y));
-    await toHome(bob);
-    await openAlice();
-    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("the boat leaves at six")).toBeVisible({
-      timeout: 60_000,
-    });
-    await expect(bob.getByRole("status").filter({ hasText: `${x.domain} can't be reached` })).toBeVisible();
-    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeDisabled();
-
-    // Once Alice's server is back, Bob's app returns to it.
-    servers[0] = await startServer(x.db, x.domain, x.port, peers);
-    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeEnabled({ timeout: 60_000 });
-    await expect(bob.getByRole("status").filter({ hasText: `${x.domain} can't be reached` })).toHaveCount(0);
-
-    // Bob turns the copies off: every member's app says its history is on
-    // Alice's server alone, and his home deletes its copy.
-    await (await where(bob)).getByRole("button", { name: "Stop keeping copies" }).click();
-    await expect(await where(alice)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
-    await expect(await where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
-    await expect
-      .poll(() => execFileSync("psql", [databaseUrl(y.db), "-tAc", "SELECT count(*) FROM spaces WHERE replica"]).toString().trim(), {
-        timeout: 30_000,
-      })
-      .toBe("0");
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("a conversation keeps copies on its server's network once a member turns them on", async ({ browser }) => {
-  test.setTimeout(240_000);
-  // Alice's home keeps a network listing Bob's home, whose operator
-  // pastes its invite; their conversation is on Alice's home.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y] = [at(50, "u"), at(51, "v")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
-  freshDatabase(x.db);
-  freshDatabase(y.db);
-  const servers = [await startServer(x.db, x.domain, x.port, keeps)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
-      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
-    })
-      .toString()
-      .trim();
-    expect(invite).toMatch(/^moose-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
-    // Alice's home reads Bob's card again a minute after it found him down.
-    await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
-      .toEqual({ servers: [y.domain] });
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      return context.newPage();
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const toHome = (page: Page) =>
-      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    const bob = await browserFor();
-    await found(bob, y, "Harbour club", "Bob");
-    await toHome(bob);
-    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
-    await bob.getByRole("button", { name: "Send request" }).click();
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
-    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
-    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
-    await expect(alice.getByRole("log", { name: "Messages in Bob" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
-
-    // Alice turns copies on the network on; both apps say where they are
-    // kept, and the log names Bob's home. Bob turns them off again.
-    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await (await where(alice)).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(await where(bob)).toContainText(`Copies are also kept on ${y.domain}.`, { timeout: 30_000 });
-    await expect(await where(alice)).toContainText(`Copies are also kept on ${y.domain}.`);
-    const named = () =>
-      execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT string_agg(domain, ',') FROM space_replicas"]).toString().trim();
-    expect(named()).toBe(y.domain);
-    await (await where(bob)).getByRole("button", { name: "Stop keeping copies on the network" }).click();
-    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 30_000 });
-    expect(named()).toBe("");
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("a community moves to a server keeping its copy, its members follow it, and its old invite reaches it there", async ({
-  browser,
-}) => {
-  test.setTimeout(300_000);
-  // Alice's server keeps a network with the other one, whose operator
-  // pastes its invite.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y] = [at(70, "cx"), at(71, "cy")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
-  freshDatabase(x.db);
-  freshDatabase(y.db);
-  const servers = [await startServer(x.db, x.domain, x.port, keeps)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
-      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
-    })
-      .toString()
-      .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
-    // It found the others down, and would ask for their cards again only a
-    // minute later, which the test of a conversation's copies above waits for.
-    await stop(servers[0]);
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
-      .toEqual({ servers: [y.domain] });
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => {
-            const to = route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`);
-            // Elsewhere than in Chromium a page sent on so loses what follows its #.
-            return route.request().isNavigationRequest() && !CHROMIUM ? sendOn(route, to) : route.continue({ url: to });
-          },
-        );
-      }
-      // A server the device knows only by its domain (as the log names
-      // it) is reached at its port, as the routes above do for requests.
-      await context.route(ENGINE_WORKER, async (route) => {
-        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
-        const headers = { ...response.headers() };
-        delete headers["content-encoding"];
-        delete headers["content-length"];
-        headers["cache-control"] = "no-store";
-        const body = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port }) + (await response.text());
-        await route.fulfill({ status: response.status(), headers, body });
-      });
-      return context.newPage();
-    };
-    const byPassword = async (page: Page) => {
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-    };
-    const joinByInvite = async (page: Page, link: string, name: string) => {
-      await page.goto(link);
-      await expect(page.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
-      await page.getByLabel("What should people call you?").fill(name);
-      await byPassword(page);
-      await page.getByRole("button", { name: "Join Lantern club" }).click();
-    };
-    const atY = (query: string) => {
-      try {
-        return execFileSync("psql", [databaseUrl(y.db), "-tAc", query], { stdio: ["ignore", "pipe", "ignore"] })
-          .toString()
-          .trim();
-      } catch {
-        // PostgreSQL busy: asked again.
-        return "";
-      }
-    };
-    const copies = (page: Page) => page.getByRole("region", { name: "Copies on other servers" });
-    const settings = async (page: Page) => {
-      await page.getByRole("button", { name: "Community settings" }).click();
-      return copies(page);
-    };
-    const newInvite = async (page: Page, at: string) => {
-      await page.getByRole("button", { name: "Invite people" }).click();
-      await page.getByRole("button", { name: "Options" }).click();
-      await page.getByRole("button", { name: "Create link" }).click();
-      const link = page.getByLabel("Invite link", { exact: true });
-      await expect(link).toHaveValue(new RegExp(`^${at}/invite#`), { timeout: 30_000 });
-      const value = await link.inputValue();
-      await page.getByRole("button", { name: "Close" }).click();
-      return value;
-    };
-
-    const alice = await browserFor();
-    await alice.goto(setupLink(x.db, x.domain, origin(x)));
-    await alice.getByLabel("Community name").fill("Lantern club");
-    await alice.getByLabel("What should people call you?").fill("Alice");
-    await byPassword(alice);
-    await alice.getByRole("button", { name: "Create community" }).click();
-    await expect(alice.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
-
-    // Copies on the network: the invite made at founding shows them no
-    // code, so none is in the way. Then a new one, which a join proves.
-    await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    // What that brings about is said before; until then nothing is copied.
-    await expect(copies(alice)).toContainText("the community moves to one of them");
-    expect(atY("SELECT count(*) FROM spaces WHERE replica")).toBe("0");
-    await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
-    // Not there at once, and shown once it is.
-    await expect(copies(alice)).toContainText(`${y.domain} has its copy.`, { timeout: 120_000 });
-    await alice.keyboard.press("Escape");
-    const oldInvite = await newInvite(alice, origin(x));
-    expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
-
-    const bob = await browserFor();
-    await joinByInvite(bob, oldInvite, "Bob");
-    // The channel's name shows once a message brings the names key.
-    await expect(bob.getByRole("log", { name: /^Messages in / }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    await send(alice, "before the move");
-    await expect(log(bob).getByText("before the move")).toBeVisible({ timeout: 30_000 });
-
-    // Once its copy is complete, Alice moves it there; both apps follow.
-    await expect.poll(() => atY("SELECT count(*) FROM spaces WHERE replica AND copied_at IS NOT NULL"), { timeout: 120_000 }).toBe("1");
-    await settings(alice);
-    await copies(alice).getByRole("button", { name: `Move this community to ${y.domain}` }).click({ timeout: 90_000 });
-    await expect.poll(() => atY("SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL AND landed AND NOT replica"), { timeout: 60_000 }).toBe("1");
-    await alice.keyboard.press("Escape");
-    await send(alice, "after the move");
-    await expect(log(bob).getByText("after the move")).toBeVisible({ timeout: 60_000 });
-    await send(bob, "bob at the new server");
-    await expect(log(alice).getByText("bob at the new server")).toBeVisible({ timeout: 60_000 });
-
-    // Its former server may keep a copy, as it must before the community can
-    // go back there.
-    await settings(alice);
-    await expect(copies(alice)).toContainText(`${y.domain} is in a network with ${x.domain}`, { timeout: 90_000 });
-    await copies(alice).getByRole("button", { name: `Keep copies on ${y.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`Asked to keep its history: ${x.domain}.`, { timeout: 30_000 });
-    await expect(copies(alice).getByRole("button", { name: `Move this community to ${x.domain}` })).toBeVisible({ timeout: 90_000 });
-    await expect
-      .poll(() => execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM spaces WHERE replica AND copied_at IS NOT NULL"]).toString().trim(), {
-        timeout: 120_000,
-        intervals: [2_000],
-      })
-      .toBe("1");
-    await alice.keyboard.press("Escape");
-
-    // A new invite names the new server, by the domain the log names;
-    // someone without an account who opens the old one is sent there,
-    // makes an account there by it, and reads what was said before the
-    // move.
-    const hubOrigin = `http://${y.domain}`;
-    expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`));
-    const carol = await browserFor();
-    await carol.goto(oldInvite);
-    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}(:\\d+)?/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`), { timeout: 30_000 });
-    // Opened again at its port, which a page here can't do without (the
-    // routes above carry requests, not a page's own origin).
-    await joinByInvite(carol, carol.url().replace(new RegExp(`^${hubOrigin}(:\\d+)?`), origin(y)), "Carol");
-    await expect(log(carol).getByText("before the move")).toBeVisible({ timeout: 60_000 });
-    await send(carol, "carol joined at the new server");
-    await expect(log(alice).getByText("carol joined at the new server")).toBeVisible({ timeout: 60_000 });
-    // And after a reload, everyone's app finds it at the new server.
-    for (const page of [alice, bob, carol]) {
-      await page.reload();
-      // Carol's home, the new server, opens first.
-      if (page === carol) await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Lantern club" }).click();
-      await expect(log(page).getByText("carol joined at the new server")).toBeVisible({ timeout: 60_000 });
-    }
-
-    // A week later it goes back to the server it began on.
-    atY("UPDATE governance_log SET appended_at = appended_at - interval '8 days'");
-    await settings(alice);
-    await copies(alice).getByRole("button", { name: `Move this community to ${x.domain}` }).click({ timeout: 90_000 });
-    await expect
-      .poll(() => execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL AND landed AND NOT replica"]).toString().trim(), {
-        timeout: 60_000,
-      })
-      .toBe("1");
-    await alice.keyboard.press("Escape");
-    await send(alice, "back where it began");
-    for (const page of [bob, carol]) await expect(log(page).getByText("back where it began")).toBeVisible({ timeout: 60_000 });
-    await alice.getByRole("button", { name: "Community settings" }).click();
-    await alice.getByRole("button", { name: "Bots", exact: true }).click();
-    await expect(alice.getByText("Its bots stayed behind and don't work any more.")).toBeVisible();
-    await alice.keyboard.press("Escape");
-    await send(carol, "carol came along");
-    await expect(log(alice).getByText("carol came along")).toBeVisible({ timeout: 60_000 });
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("a member reads a community from its network's copy while its server is stopped, one who joins it after it moved by its old link finds it on another device, and its founding server's refused sign-in is shown", async ({
-  browser,
-}) => {
-  test.setTimeout(360_000);
-  // Alice's server x keeps a network with y; Dave and Erin's home z is
-  // outside it.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y, z] = [at(80, "rx"), at(81, "ry"), at(82, "rz")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
-  for (const s of [x, y, z]) freshDatabase(s.db);
-  const servers = [await startServer(x.db, x.domain, x.port, keeps)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
-      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
-    })
-      .toString()
-      .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
-    servers.push(await startServer(z.db, z.domain, z.port, peers));
-    // It found the others down, and would ask for their cards again only a
-    // minute later, which the test of a conversation's copies above waits for.
-    await stop(servers[0]);
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
-      .toEqual({ servers: [y.domain] });
-    const newContext = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y, z]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      // A server the device knows only by its domain (as the log names
-      // it) is reached at its port, as the routes above do for requests.
-      await context.route(ENGINE_WORKER, async (route) => {
-        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
-        const headers = { ...response.headers() };
-        delete headers["content-encoding"];
-        delete headers["content-length"];
-        headers["cache-control"] = "no-store";
-        const body = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port, [z.domain]: z.port }) + (await response.text());
-        await route.fulfill({ status: response.status(), headers, body });
-      });
-      return context;
-    };
-    const browserFor = async () => (await newContext()).newPage();
-    const byPassword = async (page: Page) => {
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await byPassword(page);
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const rail = (page: Page) => page.getByRole("navigation", { name: "Servers" });
-    /// Joins the community `link` invites to with the account `page` is
-    /// signed in to, as a link pasted in the app is.
-    const addServer = async (page: Page, link: string, community: string) => {
-      await rail(page).getByRole("button", { name: "Add a server" }).click();
-      await page.getByLabel("Invite link").fill(link);
-      await page.getByRole("button", { name: "Continue" }).click();
-      await page.getByRole("button", { name: "Join with the account you have" }).click();
-      const join = page.getByRole("dialog", { name: `Join ${community}` });
-      await join.getByRole("button", { name: `Join ${community}` }).click({ timeout: 30_000 });
-      await expect(join).toHaveCount(0, { timeout: 60_000 });
-    };
-    const copies = (page: Page) => page.getByRole("region", { name: "Copies on other servers" });
-    const settings = async (page: Page) => {
-      await page.getByRole("button", { name: "Community settings" }).click();
-      return copies(page);
-    };
-    const count = (s: typeof x, query: string) => {
-      try {
-        return execFileSync("psql", [databaseUrl(s.db), "-tAc", query], { stdio: ["ignore", "pipe", "ignore"] })
-          .toString()
-          .trim();
-      } catch {
-        // PostgreSQL busy: asked again.
-        return "";
-      }
-    };
-
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
-    await alice.keyboard.press("Escape");
-    await alice.getByRole("button", { name: "Invite people" }).click();
-    await alice.getByRole("button", { name: "Options" }).click();
-    await alice.getByRole("button", { name: "Create link" }).click();
-    const link = alice.getByLabel("Invite link", { exact: true });
-    await expect(link).toHaveValue(new RegExp(`^${origin(x)}/invite#`), { timeout: 30_000 });
-    const lantern = await link.inputValue();
-    await alice.getByRole("button", { name: "Close" }).click();
-
-    // Dave, at home on z, joins it there.
-    const daveContext = await newContext();
-    let dave = await daveContext.newPage();
-    await found(dave, z, "Harbour club", "Dave");
-    await dave.getByRole("button", { name: "Invite people" }).click();
-    const harbour = await dave.getByLabel("Community invite link").inputValue();
-    await dave.getByRole("button", { name: "Close" }).click();
-    await addServer(dave, lantern, "Lantern club");
-    await send(alice, "before the stop");
-    await expect(log(dave).getByText("before the stop")).toBeVisible({ timeout: 60_000 });
-
-    // Said while Dave's page is closed, and kept on y; then x stops.
-    await dave.close();
-    const atX = () => count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control");
-    // A busy database reads as "": each count is kept from a read that
-    // answered.
-    let before = "";
-    await expect.poll(() => (before = atX())).not.toBe("");
-    await send(alice, "said while dave was away");
-    // Stored at x first (a sealed send waits for its tokens), then copied.
-    let stored = "";
-    await expect
-      .poll(
-        () => {
-          stored = atX();
-          return stored !== "" && Number(stored) > Number(before);
-        },
-        { timeout: 60_000 },
-      )
-      .toBe(true);
-    const texts = "SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.replica AND NOT m.control";
-    await expect.poll(() => count(y, texts), { timeout: 90_000, intervals: [2_000] }).toBe(stored);
-    await stop(servers[0]);
-
-    // Opened again, Dave's app reads it from y's copy.
-    dave = await daveContext.newPage();
-    await dave.goto(origin(z));
-    await rail(dave).getByRole("button", { name: "Lantern club" }).click({ timeout: 30_000 });
-    await expect(log(dave).getByText("said while dave was away")).toBeVisible({ timeout: 60_000 });
-
-    // Once x is back, Dave's app returns there and his message lands.
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    // Sent again until it lands: one sent while the app still reads the
-    // copy is refused there.
-    let tries = 0;
-    await expect(async () => {
-      tries += 1;
-      await send(dave, `dave is back (${tries})`);
-      await expect(log(alice).getByText(/^dave is back/).first()).toBeVisible({ timeout: 10_000 });
-    }).toPass({ timeout: 90_000 });
-
-    // Alice moves it to y.
-    await settings(alice);
-    await copies(alice).getByRole("button", { name: `Move this community to ${y.domain}` }).click({ timeout: 90_000 });
-    await expect
-      .poll(() => count(y, "SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL AND landed AND NOT replica"), { timeout: 60_000 })
-      .toBe("1");
-    await alice.keyboard.press("Escape");
-    await send(alice, "after the move");
-    await expect(log(dave).getByText("after the move")).toBeVisible({ timeout: 60_000 });
-
-    // Erin makes her account on z by Dave's invite, then joins Lantern
-    // club by its old link, which sends the join on to y.
-    const erin = await browserFor();
-    await erin.goto(harbour.replace(`http://${z.domain}/`, `${origin(z)}/`));
-    await expect(erin.getByRole("heading", { name: "Harbour club" })).toBeVisible({ timeout: 30_000 });
-    await erin.getByLabel("What should people call you?").fill("Erin");
-    await byPassword(erin);
-    await erin.getByRole("button", { name: "Join Harbour club" }).click();
-    await expect(erin.getByRole("log", { name: /^Messages in / }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    await addServer(erin, lantern, "Lantern club");
-    await expect(log(erin).getByText("after the move")).toBeVisible({ timeout: 60_000 });
-
-    // Her other device, signed in afresh, finds it at y from the list
-    // her account shares.
-    const tablet = await browserFor();
-    await tablet.goto(origin(z));
-    const switcher = tablet.getByRole("button", { name: "Use your password instead" });
-    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible({ timeout: 30_000 });
-    if (await switcher.isVisible()) await switcher.click();
-    await tablet.getByLabel("Your name here").fill("erin");
-    await tablet.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
-    await signInCode(tablet, await keptCode(erin));
-    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
-    await rail(tablet).getByRole("button", { name: "Lantern club" }).click({ timeout: 60_000 });
-    await expect(log(tablet).getByText("after the move")).toBeVisible({ timeout: 60_000 });
-    // Dave and Erin, at home on z, take part in Lantern club under member
-    // keys: neither y, which they read it from and followed it to, nor x
-    // ever saw their accounts.
-    for (const s of [x, y]) {
-      expect(count(s, "SELECT count(*) FROM identities WHERE address LIKE 'dave@%' OR address LIKE 'erin@%'")).toBe("0");
-    }
-    expect(Number(count(y, "SELECT count(*) FROM identities WHERE address LIKE 'm-%@member.invalid'"))).toBeGreaterThanOrEqual(2);
-
-    // Alice's app still signs in at x, her home, for what it hosts there
-    // besides the community; refused that sign-in, it says so. Her page
-    // takes the engine that can hold its sign-in only now, at the reload:
-    // with it from the start, the move above never landed.
-    await cuttable(alice);
-    await whileSignInsAreRefused(alice, x.port, async () => {
-      await alice.reload();
-      await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
-        "Slow down",
-        { timeout: 30_000 },
-      );
-    });
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("an admin's app fails a community over to its network's copy while its server is stopped, a member follows it there, and both return to the founding server that refuses it", async ({
-  browser,
-}) => {
-  test.setTimeout(420_000);
-  // Alice's server x keeps a network with y; Dave's home z is outside it.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y, z] = [at(85, "fx"), at(86, "fy"), at(87, "fz")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = {
-    MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","),
-  };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
-  for (const s of [x, y, z]) freshDatabase(s.db);
-  const servers = [await startServer(x.db, x.domain, x.port, keeps)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
-      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
-    })
-      .toString()
-      .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
-    servers.push(await startServer(z.db, z.domain, z.port, peers));
-    // It found the others down, and would ask for their cards again only a
-    // minute later, which the test of a conversation's copies above waits for.
-    await stop(servers[0]);
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
-      .toEqual({ servers: [y.domain] });
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y, z]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      // Servers known by domain alone are reached at their ports, and the
-      // engine's clock can be set back.
-      await context.route(ENGINE_WORKER, async (route) => {
-        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
-        const headers = { ...response.headers() };
-        delete headers["content-encoding"];
-        delete headers["content-length"];
-        headers["cache-control"] = "no-store";
-        const ports = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port, [z.domain]: z.port });
-        await route.fulfill({ status: response.status(), headers, body: SHIFTED_CLOCK + ports + (await response.text()) });
-      });
-      return context.newPage();
-    };
-    const byPassword = async (page: Page) => {
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await byPassword(page);
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const rail = (page: Page) => page.getByRole("navigation", { name: "Servers" });
-    const copies = (page: Page) => page.getByRole("region", { name: "Copies on other servers" });
-    const count = (s: typeof x, query: string) => {
-      try {
-        return execFileSync("psql", [databaseUrl(s.db), "-tAc", query], { stdio: ["ignore", "pipe", "ignore"] })
-          .toString()
-          .trim();
-      } catch {
-        // Stopped, or PostgreSQL busy: asked again.
-        return "";
-      }
-    };
-    const clockOf = (page: Page) => {
-      const worker = page.workers().find((w) => ENGINE_WORKER.test(w.url()));
-      if (!worker) throw new Error("The page's engine worker isn't running.");
-      return worker;
-    };
-
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    await alice.getByRole("button", { name: "Community settings" }).click();
-    await expect(copies(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
-    await alice.keyboard.press("Escape");
-    await alice.getByRole("button", { name: "Invite people" }).click();
-    await alice.getByRole("button", { name: "Options" }).click();
-    await alice.getByRole("button", { name: "Create link" }).click();
-    const link = alice.getByLabel("Invite link", { exact: true });
-    await expect(link).toHaveValue(new RegExp(`^${origin(x)}/invite#`), { timeout: 30_000 });
-    const lantern = await link.inputValue();
-    await alice.getByRole("button", { name: "Close" }).click();
-
-    // Dave, at home on z, joins it.
-    const dave = await browserFor();
-    await found(dave, z, "Harbour club", "Dave");
-    await rail(dave).getByRole("button", { name: "Add a server" }).click();
-    await dave.getByLabel("Invite link").fill(lantern);
-    await dave.getByRole("button", { name: "Continue" }).click();
-    await dave.getByRole("button", { name: "Join with the account you have" }).click();
-    const join = dave.getByRole("dialog", { name: "Join Lantern club" });
-    await join.getByRole("button", { name: "Join Lantern club" }).click({ timeout: 30_000 });
-    await expect(join).toHaveCount(0, { timeout: 60_000 });
-    await send(alice, "before the stop");
-    await expect(log(dave).getByText("before the stop")).toBeVisible({ timeout: 60_000 });
-    const texts = "SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.replica AND NOT m.control";
-    await expect.poll(() => count(y, texts), { timeout: 90_000, intervals: [2_000] }).toBe(
-      count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control"),
-    );
-
-    // While y is stopped, Alice writes at x what y's copy then lacks.
-    await stop(servers[1]);
-    await send(alice, "only at x");
-    await expect.poll(() => count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control")).toBe("2");
-
-    // x stops while Alice's engine reads its clock 16 minutes back, so it
-    // finds x out of reach since then, as if the app had waited for its
-    // failover; its clock is right again before it reads y's copy. y,
-    // back, can't reach x, and its record of when it last did is set back
-    // as far. y's stopped process may still hold its copy's lease, which
-    // a new process takes only once it lapsed, 90 seconds on: it lapses
-    // now.
-    await clockOf(alice).evaluate(() => ((self as unknown as { __shift: number }).__shift = -16 * 60_000));
-    await stop(servers[0]);
-    count(y, "UPDATE spaces SET progress_at = NULL WHERE replica");
-    servers[1] = await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite });
-    const unreached = "SELECT count(*) FROM spaces WHERE replica AND hub_unreachable_since IS NOT NULL";
-    await expect.poll(() => count(y, unreached), { timeout: 10_000, intervals: [200] }).toBe("1");
-    count(y, "UPDATE spaces SET hub_unreachable_since = now() - interval '16 minutes' WHERE replica");
-    await clockOf(alice).evaluate(() => ((self as unknown as { __shift: number }).__shift = 0));
-
-    // Alice's app fails the community over to y, where it lands as hub.
-    const landed = "SELECT count(*) FROM spaces WHERE kind = 0 AND landed AND NOT replica";
-    await expect.poll(() => count(y, landed), { timeout: 120_000, intervals: [2_000] }).toBe("1");
-    // Both apps follow it there and write.
-    let tries = 0;
-    await expect(async () => {
-      tries += 1;
-      await send(alice, `after the failover (${tries})`);
-      await expect(log(dave).getByText(/^after the failover/).first()).toBeVisible({ timeout: 10_000 });
-    }).toPass({ timeout: 120_000 });
-    tries = 0;
-    await expect(async () => {
-      tries += 1;
-      await send(dave, `dave after the failover (${tries})`);
-      await expect(log(alice).getByText(/^dave after the failover/).first()).toBeVisible({ timeout: 10_000 });
-    }).toPass({ timeout: 90_000 });
-
-    // x is back: Alice wrote there after her report's start, which the
-    // failover doesn't hold, so x refuses it; y gives way, and both apps
-    // return to x's space 0.
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect
-      .poll(() => count(y, "SELECT count(*) FROM spaces WHERE superseded IS NOT NULL"), { timeout: 120_000, intervals: [2_000] })
-      .toBe("1");
-    tries = 0;
-    await expect(async () => {
-      tries += 1;
-      await send(alice, `back at x (${tries})`);
-      await expect(log(dave).getByText(/^back at x/).first()).toBeVisible({ timeout: 10_000 });
-    }).toPass({ timeout: 180_000 });
-    expect(Number(count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control"))).toBeGreaterThan(2);
-    // Dave, at home on z, takes part under a member key: neither x nor y,
-    // which he followed the community to and back from, saw his account.
-    for (const s of [x, y]) expect(count(s, "SELECT count(*) FROM identities WHERE address LIKE 'dave@%'")).toBe("0");
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-test("a member whose home keeps no copy reads a conversation from its server's network while its server is stopped", async ({
-  browser,
-}) => {
-  test.setTimeout(360_000);
-  // Alice's home hosts her conversation with Bob and keeps a network
-  // listing two more servers, which join it; Bob's home keeps no copy.
-  // The first of them (w, first in the log) is stopped with Alice's
-  // server, so Bob's app must look past it to z.
-  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
-  const [x, y, z, w] = [at(60, "nx"), at(61, "ny"), at(62, "nz"), at(63, "nw")];
-  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y, z, w].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: `${w.domain},${z.domain}` };
-  for (const s of [x, y, z, w]) freshDatabase(s.db);
-  const servers = [await startServer(x.db, x.domain, x.port, keeps), await startServer(y.db, y.domain, y.port, peers)];
-  const contexts: BrowserContext[] = [];
-  try {
-    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
-      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
-    })
-      .toString()
-      .trim();
-    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, MOOSE_NETWORK: invite }));
-    servers.push(await startServer(w.db, w.domain, w.port, { ...peers, MOOSE_NETWORK: invite }));
-    // It found the others down, and would ask for their cards again only a
-    // minute later, which the test of a conversation's copies above waits for.
-    await stop(servers[0]);
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
-      .toEqual({ servers: [w.domain, z.domain] });
-    const browserFor = async () => {
-      const context = await browser.newContext();
-      contexts.push(context);
-      for (const s of [x, y, z, w]) {
-        await context.route(
-          (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
-        );
-      }
-      // A server the device knows only by its domain (w and z, named in
-      // the log) is reached at its port, as the routes above do for
-      // requests.
-      await context.route(ENGINE_WORKER, async (route) => {
-        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
-        const headers = { ...response.headers() };
-        delete headers["content-encoding"];
-        delete headers["content-length"];
-        headers["cache-control"] = "no-store";
-        const body = socketsAtPorts({ [z.domain]: z.port, [w.domain]: w.port }) + (await response.text());
-        await route.fulfill({ status: response.status(), headers, body });
-      });
-      return context.newPage();
-    };
-    const found = async (page: Page, s: typeof x, community: string, name: string) => {
-      await page.goto(setupLink(s.db, s.domain, origin(s)));
-      await page.getByLabel("Community name").fill(community);
-      await page.getByLabel("What should people call you?").fill(name);
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
-    };
-    const toHome = (page: Page) =>
-      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const alice = await browserFor();
-    await found(alice, x, "Lantern club", "Alice");
-    let bob = await browserFor();
-    await found(bob, y, "Harbour club", "Bob");
-    await toHome(bob);
-    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
-    await bob.getByRole("button", { name: "Send request" }).click();
-    await toHome(alice);
-    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
-    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
-    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
-    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
-    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    const openAlice = () =>
-      bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
-    await openAlice();
-    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-
-    // Copies on members' homes off, on the network on.
-    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${w.domain}, ${z.domain}`, { timeout: 60_000 });
-    await (await where(alice)).getByRole("button", { name: "Stop keeping copies", exact: true }).click();
-    await expect(await where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
-    await (await where(alice)).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(await where(bob)).toContainText(`Copies are also kept on ${w.domain}, ${z.domain}.`, { timeout: 30_000 });
-    for (const page of [alice, bob]) await shut(page);
-    // Bob's page is closed while Alice writes again, so only a copy holds
-    // that for him, and only what his device kept of the log names z. It
-    // saves in order: once a text he sends next, in Harbour club, is
-    // stored, the log his page shows is kept too.
-    await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Harbour club/ }).click();
-    await send(bob, "bob was here");
-    await expect(log(bob).getByText("bob was here")).toBeVisible({ timeout: 30_000 });
-    await expect(log(bob).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await bob.close();
-    await alice.getByRole("textbox", { name: "Message Bob" }).fill("the boat leaves at six");
-    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
-    await expect(aliceLog.getByText("the boat leaves at six")).toBeVisible({ timeout: 30_000 });
-    // Shown while it is still being sent: her server holds it from here.
-    await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    const texts = (s: typeof x, which: string) =>
-      execFileSync("psql", [
-        databaseUrl(s.db),
-        "-tAc",
-        `SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.kind = 1 AND ${which} AND NOT m.control`,
-      ])
-        .toString()
-        .trim();
-    await expect
-      .poll(() => texts(z, "s.replica AND s.copied_at IS NOT NULL"), { timeout: 90_000, intervals: [2_000] })
-      .toBe(texts(x, "s.landed"));
-    expect(texts(y, "s.replica")).toBe("0");
-    await stop(servers[0]);
-    await stop(servers[3]);
-
-    // Opened again, Bob's app reads it from the network's copy.
-    bob = await contexts[1].newPage();
-    await bob.goto(origin(y));
-    await toHome(bob);
-    await openAlice();
-    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("the boat leaves at six")).toBeVisible({
-      timeout: 60_000,
-    });
-    await expect(
-      bob.getByRole("status").filter({ hasText: `${x.domain} can't be reached, so this is the history ${z.domain} keeps` }),
-    ).toBeVisible();
-    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeDisabled();
-
-    // Once Alice's server is back, Bob's app returns to it.
-    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
-    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeEnabled({ timeout: 60_000 });
-  } finally {
-    for (const context of contexts) await context.close();
-    for (const server of servers) await stop(server);
-  }
-});
-
-/// Prepended to the engine worker's script: its WebSockets to each of
-/// `ports`' domains, named without a port, go to that domain's port.
-function socketsAtPorts(ports: Record<string, number>): string {
-  return `(() => {
-  const ports = ${JSON.stringify(ports)};
-  const Real = self.WebSocket;
-  self.WebSocket = class extends Real {
-    constructor(url, protocols) {
-      const u = new URL(url);
-      if (!u.port && ports[u.hostname]) u.port = String(ports[u.hostname]);
-      super(u.toString(), protocols);
-    }
-  };
-})();
-`;
-}
-
-/// Prepended to the engine worker's script: its clock reads
-/// `self.__shift` milliseconds from the real one, so a test can let the
-/// app measure at other hours of the day.
-const SHIFTED_CLOCK = `(() => {
-  const real = Date.now.bind(Date);
-  self.__shift = 0;
-  Date.now = () => real() + self.__shift;
-})();
-`;
 
 test("someone makes an account by open sign-up with a password, a friend sees their profile, and they replace their recovery key", async ({
   browser,
@@ -6493,8 +5408,7 @@ test("a replaced recovery key opens the account's vault, and still changes keys 
   const [x, y] = [at(62, "r"), at(63, "v")];
   freshDatabase(x.db);
   freshDatabase(y.db);
-  const peers = { MOOSE_PEER_ORIGINS: originsOf([x, y]) };
-  const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
+  const servers = [await startServer(x.db, x.domain, x.port), await startServer(y.db, y.domain, y.port)];
   const contexts: BrowserContext[] = [];
   try {
     const found = async (s: typeof x, community: string, name: string) => {
@@ -6606,7 +5520,7 @@ async function startedMove(
   try {
     for (const s of [x, y]) {
       freshDatabase(s.db);
-      servers.push(await startServer(s.db, s.domain, s.port, { MOOSE_PEER_ORIGINS: originsOf([x, y]) }));
+      servers.push(await startServer(s.db, s.domain, s.port));
     }
     const found = async (s: typeof x, community: string, name: string) => {
       const { context, page } = await person(browser, long);
@@ -6663,7 +5577,7 @@ async function startedMove(
     // The first server goes down, and comes back.
     const stopFirst = () => stop(servers[0]);
     const startFirst = async () => {
-      servers[0] = await startServer(x.db, x.domain, x.port, { MOOSE_PEER_ORIGINS: originsOf([x, y]) });
+      servers[0] = await startServer(x.db, x.domain, x.port);
     };
     return { page, laptop, moving, serves, here: `${name}@${x.domain}`, there: `${name}@${y.domain}`, stopFirst, startFirst, end };
   } catch (error) {
@@ -6864,9 +5778,9 @@ test("a moved account's page, closed over and over as it starts its conversation
   };
   const { page, moving, serves, there, end } = await startedMove(browser, 76, ["qr", "qs"], { before });
   const sql = (port: number, query: string) => Number(execFileSync("psql", [databaseUrl(`${DB}_move${port}`), "-tAc", query]).toString().trim());
-  const started = () => sql(77, "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica");
+  const started = () => sql(77, "SELECT count(*) FROM spaces WHERE kind = 1");
   try {
-    expect(sql(76, "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica")).toBe(names.length);
+    expect(sql(76, "SELECT count(*) FROM spaces WHERE kind = 1")).toBe(names.length);
     await moving.getByRole("button", { name: "Move here" }).click();
     let open = moving;
     let cuts = 0;
@@ -10805,14 +9719,12 @@ test("a vault without counters gets them at the first start, its keys once a cha
 
 /// Quinn's home, and another server, at `rooks`, with the community Rook club:
 /// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
-/// With `peers`, the two reach each other.
-async function homeAndRooks(browser: Browser, port: number, name: string, peers = false) {
+async function homeAndRooks(browser: Browser, port: number, name: string) {
   const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
-  const env: Record<string, string> = peers ? { MOOSE_PEER_ORIGINS: originsOf([{ domain: `${name}.localhost`, port: PORT + port }, s]) } : {};
-  const home = await oneHome(browser, port, name, undefined, env);
+  const home = await oneHome(browser, port, name);
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port, env);
+  const server = await startServer(s.db, s.domain, s.port);
   const contexts: BrowserContext[] = [];
   const end = async () => {
     for (const context of contexts) await context.close();

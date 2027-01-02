@@ -65,7 +65,6 @@ impl Engine {
         if side.iter().any(|e| rebuilt.apply(e).is_err()) {
             return false;
         }
-        let (domain, space) = (self.server_name().to_owned(), self.space());
         let Ok(mut state) = pb::ClientState::decode(self.snapshot().as_slice()) else {
             return false;
         };
@@ -83,7 +82,7 @@ impl Engine {
         }
         // Nor do the losing side's commits say anything of the hub's groups.
         state.groups_left.clear();
-        let Ok(mut next) = Self::restore(&state.encode_to_vec(), &domain) else {
+        let Ok(mut next) = Self::restore(&state.encode_to_vec(), self.server_name()) else {
             return false;
         };
         next.set_time(self.clock_ms());
@@ -98,7 +97,7 @@ impl Engine {
         next.keep_what_the_app_set(self);
         next.gave_way(&self.here(), &self.moves(), base as u64 + 1, &lost);
         next.out.tell_after(&mut self.out);
-        next.out.tell(Event::Superseded { domain, space });
+        next.out.tell(Event::Superseded);
         let chosen = chosen.unwrap_or_default();
         for again in chosen.again {
             let mut again = next.made_now(again);
