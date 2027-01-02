@@ -282,9 +282,9 @@ import {
   sentOn,
   eachSaysTheOther,
 } from "./worker/conn";
-import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
+import { timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
-import { PLACEMENT_TICK_MS, startPlacing } from "./worker/placing";
+import { startPlacing } from "./worker/placing";
 import { askForCopies, backToHub, closeIfIdle, copyAnswered, neededFor, openedForCopy } from "./worker/copies";
 import { askReplica, readFrom, readReplicasLater, replicaAnswered, returnCommunity, startFailingOver } from "./worker/replicas";
 import { checkVerifying, keyChecks, nobodyElse, sharedPlaces, startKeyChecks } from "./worker/keyDoubts";
@@ -298,7 +298,7 @@ import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys 
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
-import { LONGEST_WAIT_MS, stale, TransportService } from "./worker/transport";
+import { CARD_TIMEOUT_MS, LONGEST_WAIT_MS, stale, TransportService } from "./worker/transport";
 import {
   EDIT_NOT_STORED,
   FULL,
@@ -1895,7 +1895,7 @@ function keepsCommunityCopies(host: string): boolean {
       let copies = kept?.copies ?? false;
       try {
         const response = await fetch(`${originOf(host)}/.well-known/moose/server`, {
-          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+          signal: AbortSignal.timeout(CARD_TIMEOUT_MS),
         });
         if (response.ok) {
           const card = JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { domain: string; communityCopies: boolean };
@@ -2546,7 +2546,7 @@ async function redeemTicket(where: string, event: { channel: number; via: string
       method: "POST",
       headers: { "content-type": "application/x-protobuf" },
       body: unb64(event.redeem) as BufferSource,
-      signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CARD_TIMEOUT_MS),
     });
   } catch {
     return again(`This call is on ${event.via}, which can't be reached right now.`);
@@ -8987,6 +8987,8 @@ function tellsOfMessage(frame: Uint8Array): boolean {
   return frame[at + 1] === 0x32; // message
 }
 
+/// How often the app looks whether the device slept and its connections live.
+const TICK_MS = 10_000;
 /// A tick this late means that the device slept.
 const SLEPT_MS = 90_000;
 let tickedAt = Date.now();
@@ -8995,7 +8997,7 @@ setInterval(() => {
   tickedAt = Date.now();
   if (slept) networkBack();
   else keepOpen();
-}, PLACEMENT_TICK_MS);
+}, TICK_MS);
 
 // -- Relaying through the home ------------------------------------------------------
 
@@ -9107,7 +9109,7 @@ function networkOf(host: string): string[] {
       try {
         const response = await fetch(`${originOf(host)}/v1/network`, {
           cache: "no-store",
-          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+          signal: AbortSignal.timeout(CARD_TIMEOUT_MS),
         });
         if (response.ok) {
           const { servers: said } = (await response.json()) as { servers?: unknown };

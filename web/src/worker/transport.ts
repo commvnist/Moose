@@ -13,10 +13,11 @@ import { StaleKey, storageFailed } from "../shared/store";
 import { awaitsMuch, keptAs, sessionsOf, type Conn } from "./conn";
 import { copyUnreached } from "./copies";
 import { hub } from "./hub";
-import { CALL_SERVER_TIMEOUT_MS } from "./probe";
 import { READ_REPLICA_AFTER_MS } from "./replicas";
 import { saved } from "./state";
 
+/// How long a server has to give its card, or to list its network.
+export const CARD_TIMEOUT_MS = 3_000;
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
 /// How long after joining that is, so that what joining sends is through.
@@ -37,7 +38,7 @@ export function stale() {
 /// Whether `host` answers at all, if not a sign-in.
 async function isThere(host: string): Promise<boolean> {
   try {
-    const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+    const signal = AbortSignal.timeout(CARD_TIMEOUT_MS);
     return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
   } catch {
     return false;

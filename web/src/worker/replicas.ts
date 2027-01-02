@@ -9,7 +9,6 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { hubOf, readOnly, type Conn, type EngineEvent, type Space } from "./conn";
 import { seekCopy } from "./copies";
 import { hub as up } from "./hub";
-import { PLACEMENT_TICK_MS } from "./placing";
 import { allConns, connOf, conns, saved, spaceConn } from "./state";
 
 /// Makes a connection's own community anew (`hostCommunity` of worker.ts).
@@ -85,6 +84,10 @@ export function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: 
 /// waits.
 const FAILOVER_AFTER_MS = 15 * 60 * 1000;
 
+/// How often the app looks for a conversation due a failover: often, so a
+/// device back from sleep looks within seconds.
+const FAILOVER_LOOK_MS = 10_000;
+
 /// How long after a failover was signed it is signed again, if it didn't
 /// land (the home may not yet have waited as long).
 const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
@@ -135,7 +138,7 @@ function failOver() {
 
 /// Begins the looks for a conversation due a failover.
 export function startFailingOver() {
-  setInterval(failOver, PLACEMENT_TICK_MS);
+  setInterval(failOver, FAILOVER_LOOK_MS);
 }
 
 /// Once `c` has stayed unreachable a while, reads each conversation it

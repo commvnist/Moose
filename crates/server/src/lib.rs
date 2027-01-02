@@ -282,7 +282,7 @@ pub struct App {
     pub ticket_limits: ClientLimiter,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
-    pub probe_limits: Limiter<String>,
+    pub network_limits: Limiter<String>,
     /// Files asked for that aren't here, per client network: 2 a second,
     /// 60 at once. Each is looked for in every copied conversation.
     pub missing_files: Limiter<String>,
@@ -440,7 +440,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        probe_limits: Limiter::new(2.0, 60.0),
+        network_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),

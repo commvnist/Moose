@@ -11,13 +11,14 @@ import { load_card, server_card } from "../wasm/moose_wasm.js";
 import { hubOf, readOnly, type Conn, type Space } from "./conn";
 import { hub as up } from "./hub";
 import { moveConversation, placementCandidates } from "./moving";
-import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./probe";
+import { timeServer } from "./probe";
 import { allConns, hostFor, saved } from "./state";
+import { CARD_TIMEOUT_MS } from "./transport";
 
 /// How often the app looks whether a conversation is due a measurement or
 /// a move: often, so a device back from sleep measures within seconds.
 /// Each look that isn't due costs no request.
-export const PLACEMENT_TICK_MS = 10_000;
+const PLACEMENT_TICK_MS = 10_000;
 /// Only a conversation with a message in the last week is measured.
 const ACTIVE_FOR_MS = 7 * 24 * 3600 * 1000;
 /// How long a server's load card is used before it is read again: as long
@@ -46,7 +47,7 @@ async function loadOf(domain: string, home: boolean): Promise<Load | null> {
   const host = hostFor(domain);
   if (host) {
     try {
-      const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+      const signal = AbortSignal.timeout(CARD_TIMEOUT_MS);
       const [card, loadCard] = await Promise.all([
         fetch(`${originOf(host)}/.well-known/moose/server`, { signal }),
         fetch(`${originOf(host)}/.well-known/moose/load`, { signal, cache: "no-store" }),
