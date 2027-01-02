@@ -7218,7 +7218,9 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
 /// The account code as `page`, signed in, keeps it: taken without touching
 /// what the page shows, and for one whose settings aren't to be opened.
 async function keptCode(page: Page): Promise<string> {
-  await expect.poll(async () => (await keptAccount(page)).accountCode, { timeout: 30_000 }).toBeTruthy();
+  // An invite's page has the community's name too, before there is an account.
+  const code = () => keptAccount(page).then((kept) => kept.accountCode, () => undefined);
+  await expect.poll(code, { timeout: 30_000 }).toBeTruthy();
   return (await keptAccount(page)).accountCode as string;
 }
 

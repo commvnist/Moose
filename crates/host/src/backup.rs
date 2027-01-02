@@ -27,7 +27,7 @@ use crate::{
     machine::{Access, Form, Look, Machine, Secret, Uptime, beside, settings_in},
     output::{Exit, Talk, Trouble},
     pipe::{Bucket, Nowhere, Out, Sink, Sum, Tally},
-    state::{Failure, State, Store, Version, Wanted, locks},
+    state::{Failure, State, Store, Version, Wanted, Word, locks},
     time::Moment,
 };
 use serde::{Deserialize, Serialize};
@@ -523,6 +523,7 @@ pub fn take(machine: &Machine, store: &mut Store, depth: Depth) -> Done<Backup> 
         Err(fault) => {
             let _ = keep::sweep(machine, &[]);
             let why = fault.what.clone();
+            let word = word_of(machine, &fault);
             let _ = store.write(|s| {
                 let backup = &mut s.backup;
                 if fault.is(Kind::Stopped) {
@@ -530,11 +531,21 @@ pub fn take(machine: &Machine, store: &mut Store, depth: Depth) -> Done<Backup> 
                     backup.tried = before.tried;
                 } else {
                     let since = before.failed.map_or(now, |failure| failure.since);
-                    backup.failed = Some(Failure { since, why });
+                    backup.failed = Some(Failure { since, why, word });
                 }
             });
             Err(fault)
         }
+    }
+}
+
+fn word_of(machine: &Machine, fault: &Fault) -> Word {
+    match fault.kind {
+        Kind::Full => Word::DiskFull,
+        Kind::Away if machine.docker.about().is_err() => Word::Docker,
+        Kind::Away => Word::Database,
+        _ if key::read(machine).is_err() => Word::KeyDamaged,
+        _ => Word::Other,
     }
 }
 

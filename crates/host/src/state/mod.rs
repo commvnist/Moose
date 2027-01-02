@@ -156,6 +156,23 @@ pub struct Failure {
     /// The first time in a row.
     pub since: Moment,
     pub why: String,
+    #[serde(default)]
+    pub word: Word,
+}
+
+/// Why something failed, in one of a few words that the owner's app knows:
+/// `why` may name a machine or a path, and stays here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Word {
+    DiskFull,
+    KeyDamaged,
+    Database,
+    Docker,
+    Unreachable,
+    Refused,
+    #[default]
+    Other,
 }
 
 /// How often something was tried, to try it ever more rarely.
@@ -258,6 +275,11 @@ pub struct Nights {
     pub waits: bool,
     /// When a backup was last made because its owner pressed the button.
     pub button: Option<Moment>,
+    /// Since when a new version isn't installed at night though it may be:
+    /// what it needs first went wrong, before the version itself was tried.
+    pub stuck: Option<Moment>,
+    /// When there was none to install, though the owner had pressed the button.
+    pub asked_nothing: Option<Moment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

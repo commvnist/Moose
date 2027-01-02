@@ -3,7 +3,7 @@
 
 use crate::{
     fault::{Done, Fault, Kind},
-    machine::{Access, Answer, Ask, Health, Machine, Part, Project, Secret, Up},
+    machine::{Access, Answer, Ask, Form, Health, Machine, Part, Project, Secret, Up},
     pipe::Bucket,
     settings::{self, Settings},
     time::Moment,
@@ -25,11 +25,13 @@ const PARTS: [&str; 5] = [SERVER, WEB, FRONT, CALLS, DATABASE];
 const PATIENCE: Duration = Duration::from_secs(600);
 /// The same for a part that has nothing to do as it starts.
 const SOON: Duration = Duration::from_secs(60);
+/// What the owner can ask for in the app.
+pub const BUTTONS: [&str; 2] = ["backup", "update"];
 /// The user the server runs as, in its image.
 pub const SERVER_USER: u32 = 10_001;
 
 /// The parts that have to run.
-fn needed(settings: &Settings) -> Vec<&'static str> {
+pub fn needed(settings: &Settings) -> Vec<&'static str> {
     let front = settings::shares(settings).then_some(FRONT);
     [DATABASE, CALLS, SERVER, WEB]
         .into_iter()
@@ -72,8 +74,26 @@ pub fn folders(machine: &Machine) -> Done {
     if files.look(&page)?.is_none() {
         machine.put(&page, b"", Access::OPEN)?;
     }
-    for name in ["backup", "update"] {
+    for name in BUTTONS {
         if files.look(&places.asked().join(name))?.is_none() {
+            forget_button(machine, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the owner pressed a button in the app. All that counts is that the
+/// server wrote its one byte: what the byte is, nobody reads.
+pub fn is_asked(machine: &Machine, name: &str) -> Done<bool> {
+    let look = machine.files.look(&machine.places.asked().join(name))?;
+    Ok(look.is_some_and(|look| look.form == Form::File && look.bytes == 1))
+}
+
+/// Empties what holds more than the server ever writes there.
+pub fn bound_asked(machine: &Machine) -> Done {
+    for name in BUTTONS {
+        let look = machine.files.look(&machine.places.asked().join(name))?;
+        if look.is_some_and(|look| look.form != Form::File || look.bytes > 1) {
             forget_button(machine, name)?;
         }
     }

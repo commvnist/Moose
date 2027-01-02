@@ -1542,11 +1542,37 @@ message HostState {
   // in bytes.
   uint64 library_used = 38;
   uint64 library_most = 39;
+  // Where the machine is looked after each minute and not each night: every how
+  // many hours it is backed up, 0 where that isn't known or `nightly` is false.
+  // And how many lie between two, where a backup takes so long that there are
+  // fewer. `stale` is then a backup that is overdue by that.
+  uint32 backup_every = 40;
+  uint32 backup_rests = 41;
+  // Every how many hours backups are copied to another machine; 0: nowhere.
+  uint32 copy_every = 42;
+  // When new versions are installed at night: "03:30", by the machine's clock.
+  string update_at = 43;
+  // The server went to another machine, and this one isn't to run.
+  bool moved = 44;
+  // A change of the server that has been half done for minutes, and which:
+  // install, update, rollback, settings or restore.
+  uint64 changing_since = 45;
+  string changing = 46;
+  // What hasn't been well for minutes: database, calls, server, https or docker.
+  uint64 ill_since = 47;
+  string ill = 48;
+  // Since when nothing looks after the machine: no backups, no updates.
+  uint64 quiet_since = 49;
+  // A release on offer that hides another from this server, and the one that
+  // runs here where it isn't among those that everybody gets.
+  string release_hides = 50;
+  string release_missing = 51;
 }
 
 // In space 0, on the server itself, by the owner of
 // this server's own community: has the machine do one of two things. BACKUP:
-// back up now, or 6 hours after the last that was asked for. UPDATE: install
+// back up now, or an hour after the last that was asked for (6 hours with
+// an older installer). UPDATE: install
 // the version in HostState.offer tonight, without the rest of its wait.
 // Answered with the new HostState. NOT_PERMITTED for everybody else, MALFORMED
 // for another wish, RATE_LIMITED for the same within an hour, UNAVAILABLE where

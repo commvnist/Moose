@@ -54,7 +54,7 @@ mod walk_tests;
 pub use history::taken;
 pub use image::image_name;
 pub use program::{clear, own_version};
-pub use shown::{command, warnings};
+pub use shown::{command, doubts, warnings};
 pub use waiting::{Next, Wait, auto_update, failed, offers, updated};
 
 use crate::{
