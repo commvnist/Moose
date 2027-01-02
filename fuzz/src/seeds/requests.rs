@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_e2ee::status::SEALED_BYTES;
+use moose_identity::pieces;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
@@ -11,6 +12,14 @@ use crate::requests::{
     PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, STATUSES, TOLD, VAULT,
 };
 use crate::server::NOW;
+
+/// A change that the server takes, of a piece as long as all are.
+fn vault_change() -> Vec<u8> {
+    let [new, old] = [1, 2].map(|byte| B64.encode([byte; pieces::NAME]));
+    let sealed = B64.encode([7; pieces::SEALED]);
+    let put = format!(r#"{{"name":"{new}","sealed":"{sealed}"}}"#);
+    format!(r#"{{"base":1,"put":[{put}],"drop":["{old}"]}}"#).into_bytes()
+}
 
 pub fn requests() -> Seeds {
     let me = &people()[0];
@@ -54,7 +63,7 @@ pub fn requests() -> Seeds {
         input(&[], &(from..).zip(all).map(body).collect::<Vec<_>>())
     };
     let account = format!(
-        r#"{{"identity_document":"AAAA","vault":[{{"item":"wrap/password","ciphertext":"AAAA"}}],"device_key":"{key}"}}"#
+        r#"{{"identity_document":"AAAA","vault":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA","said":"AAAA"}},"device_key":"{key}"}}"#
     );
     let proof = r#"{"document":"AAAA","signature":"AAAA","time":5}"#;
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
@@ -102,11 +111,11 @@ pub fn requests() -> Seeds {
                 &[
                     format!(r#"{{"device_key":"{key}","recovery":"AAAA"}}"#),
                     r#"{"address":"ada@other.example","version":2}"#.into(),
-                    r#"{"ciphertext":"AAAA","version":1}"#.into(),
+                    r#"{"base":1,"put":[{"name":"AAAA","sealed":"AAAA"}],"drop":["AAAA"]}"#.into(),
                     format!(r#"{{"device_key":"{key}"}}"#),
                     r#"{"document":"AAAA"}"#.into(),
                     r#"{"password_request":"AAAA"}"#.into(),
-                    r#"{"ceremony":"a","upload":"AAAA","statement":"AAAA","document":"AAAA","vault":[]}"#.into(),
+                    r#"{"ceremony":"a","upload":"AAAA","statement":"AAAA","document":"AAAA","vault":[],"wraps":{}}"#.into(),
                     r#"{"friend":true}"#.into(),
                 ],
             ),
@@ -144,8 +153,7 @@ pub fn requests() -> Seeds {
             "vault",
             one(
                 VAULT,
-                br#"[{"item":"wrap/password","ciphertext":"AAAA"},{"item":"a","ciphertext":""}]"#
-                    .to_vec(),
+                vault_change(),
             ),
         ),
         ("inbox", one(ITEM, item.encode_to_vec())),

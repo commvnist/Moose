@@ -10,5 +10,6 @@ pub mod identity;
 pub mod inbox;
 pub mod link;
 pub mod member;
+pub mod pieces;
 pub mod qr;
 pub mod ways;

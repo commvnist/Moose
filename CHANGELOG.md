@@ -83,6 +83,11 @@ do nothing any more, and the update removes the Valkey container.
 
 ### Changed
 
+- **The server no longer sees which lists your account keeps on it,** such as
+  friends, blocked people and communities, or how long each one is. They lie
+  there in sealed pieces of one size without a name.
+- What the recovery key opens changes only with the recovery key or with new
+  keys. A device that is merely signed in can't change it any more.
 - A second `moose-bot run` from one bot's folder is refused: the two spoiled
   each other's saved state.
 - One server process serves a server. A second one started on the same

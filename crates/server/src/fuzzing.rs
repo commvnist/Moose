@@ -13,7 +13,7 @@ use moose_proto::v1 as pb;
 use crate::peer::{self, PeerHeader};
 use crate::{
     account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
-    network, push, sealed, servers, status,
+    network, push, sealed, servers, status, vault,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -198,10 +198,12 @@ pub fn link_message(body: &[u8]) -> Option<usize> {
     link::read_message(&message).ok().map(|m| m.len())
 }
 
-/// How many items a vault sent whole holds.
-pub fn vault(body: &[u8]) -> Option<usize> {
-    let items: Vec<account::VaultWrite> = serde_json::from_slice(body).ok()?;
-    account::parse_vault(&items).ok().map(|items| items.len())
+/// How many pieces a change of a vault puts there and drops.
+pub fn vault(body: &[u8]) -> Option<(usize, usize)> {
+    let sent: vault::VaultChange = serde_json::from_slice(body).ok()?;
+    vault::parse_change(&sent)
+        .ok()
+        .map(|change| change.counts())
 }
 
 /// What a password sign-up or sign-in sends, sealed by OPAQUE.
@@ -237,9 +239,12 @@ bodies! {
     account: PasswordRegisterStart, PasswordRegisterFinish, PasswordLoginStart, PasswordLoginFinish,
         PasswordChangeStart, PasswordChangeFinish, RecoveryLoginStart, RecoveryLoginFinish,
         AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
-        Move, VaultPut, SessionRequest, IdentityPut, RotateStart, RotateFinish;
+        Move;
+    vault: VaultChange;
+    account: SessionRequest, IdentityPut, RotateStart, RotateFinish;
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;
     account: Quiet;
+    vault: WrapPut;
 }

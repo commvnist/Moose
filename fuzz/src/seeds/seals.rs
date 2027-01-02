@@ -1,16 +1,27 @@
 use moose_proto::Message;
 use moose_proto::v1::member_status::State;
 use moose_proto::v1::{self as pb};
+use sha2::{Digest, Sha256};
 
 use super::{Seeds, input};
 use crate::people::{binding, people, unsigned};
 use crate::seals::{
-    FILE, ITEM, KINDS, LINK, LOCK, MEMBER_RECOVERY, NAME, PROFILE, SEALED, SIZES, STATUS, STEPS,
-    VAULT_RECOVERY, padded,
+    FILE, ITEM, KINDS, LINK, LOCK, MEMBER_RECOVERY, NAME, PIECE, PROFILE, SEALED, SIZES, STATUS,
+    STEPS, VAULT_RECOVERY, padded,
 };
 
 pub fn sealed() -> Seeds {
     let name = |text: &str| padded(text.as_bytes(), 64);
+    // Form, lengths, part, parts, counter and hash, as a vault's pieces have
+    // them (`moose_identity::pieces`).
+    let piece = [
+        &[1, 7, 0, 0, 1, 0][..],
+        &3u64.to_le_bytes(),
+        &Sha256::digest(b"[]"),
+        &[2, 0],
+        b"friends[]",
+    ]
+    .concat();
     let status = pb::MemberStatus {
         changed_at: 100_000_000,
         raised: 40_000_000,
@@ -68,6 +79,7 @@ pub fn sealed() -> Seeds {
         ("profile", one(PROFILE, short.encode_to_vec())),
         ("whole profile", one(PROFILE, profile.encode_to_vec())),
         ("vault item", one(ITEM, b"{}".to_vec())),
+        ("vault piece", one(PIECE, piece)),
         ("vault key", one(VAULT_RECOVERY, vec![1; 32])),
         ("member key", one(MEMBER_RECOVERY, vec![1; 32])),
         ("link", one(LINK, vec![1; 40])),

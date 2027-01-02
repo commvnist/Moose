@@ -26,7 +26,7 @@ pub const INVITE: u8 = 1;
 pub const PAYMENT: u8 = 2;
 /// A request's JSON after a byte that says which.
 pub const BODY: u8 = 3;
-/// A vault sent whole.
+/// A change of a vault.
 pub const VAULT: u8 = 4;
 /// An `InboxItem` its sender signs and posts.
 pub const ITEM: u8 = 5;
@@ -91,7 +91,7 @@ pub fn requests(data: &[u8]) {
                 }
             }
             VAULT => {
-                if fuzzing::vault(bytes).is_some_and(|items| items > 0) {
+                if fuzzing::vault(bytes).is_some() {
                     reached("vault");
                 }
             }

@@ -57,8 +57,6 @@ import init, {
   names_meant,
   user_name,
   vault_key,
-  vault_open,
-  vault_seal,
   member_identity,
   member_move_proof,
   rotate_member,
@@ -153,7 +151,8 @@ import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Lea
 import { judgeStarts, risen } from "./shared/starts";
 import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
-import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
+import type { OpenedVault, Vault, Wraps } from "./shared/pieces";
+import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultSeen } from "./shared/vault";
 import { blockedPeople } from "./blocked";
 import { nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
@@ -291,6 +290,7 @@ import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { calledIn, memberName, nameOf, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, follow, heldBack, keysShown } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { NO_MATCH, noteCode, ownCode, ownLogin, signInByPassword, type PasswordMade } from "./worker/password";
+import { openVault, ownVault, saveItem, sealItems, VAULT, vaultOf } from "./worker/vault";
 import { devices, homeName, info, keysOf, movedTo, type DocumentInfo, type Keys } from "./worker/document";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -1162,8 +1162,7 @@ async function unlockByAccount(asTyped: string, password: string, code: string):
   let secret: Uint8Array<ArrayBuffer>;
   let signedInAt: number | null;
   try {
-    const items = await vaultItems(session.token);
-    secret = deviceSecretIn(items, way.item, exportKey);
+    secret = deviceSecretIn(await vaultOf(session.token), way.item, exportKey);
     signedInAt = await startOf(session.token);
   } finally {
     void signOut(session.token);
@@ -1185,21 +1184,13 @@ async function unlockByAccount(asTyped: string, password: string, code: string):
 const OPENS_NOTHING =
   "Your password is right, but it doesn't open this device. Perhaps the device belongs to another account of yours. Or your server was put back to an older copy: ask whoever runs it before you erase anything.";
 
-/// The secret of this device's vault item `item`, among the `items` of the
+/// The secret of this device's vault item `item`, in the `vault` of the
 /// account whose password gave `exportKey`.
-function deviceSecretIn(items: VaultItem[], item: string, exportKey: string): Uint8Array<ArrayBuffer> {
-  const wrapped = items.find((i) => i.item === "wrap/password");
+function deviceSecretIn(vault: Vault, item: string, exportKey: string): Uint8Array<ArrayBuffer> {
+  const wrapped = vault.wraps.password;
   if (!wrapped) throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
-  const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
-  const held = (name: string) => {
-    const found = items.find((i) => i.item === name);
-    if (!found) return null;
-    try {
-      return new TextDecoder().decode(vault_open(vaultKey, name, found.ciphertext));
-    } catch {
-      return null;
-    }
-  };
+  const { items } = openVault(unwrap_for_password(wrapped, exportKey), vault);
+  const held = (name: string) => items.find((i) => i.item === name)?.text ?? null;
   const key = deviceKeyIn(held(item));
   if (key?.secret) return key.secret;
   // The index names what the server left out.
@@ -1345,14 +1336,7 @@ async function readDeviceKey(item: string): Promise<Uint8Array<ArrayBuffer> | nu
 }
 
 /// The text of `item` in `listing`; null where it isn't there or doesn't open.
-function vaultText(listing: Listing, item: string): string | null {
-  const found = listing.items.find((i) => i.item === item);
-  try {
-    return found ? new TextDecoder().decode(vault_open(saved!.vaultKey!, item, found.ciphertext)) : null;
-  } catch {
-    return null;
-  }
-}
+const vaultText = (listing: Listing, item: string): string | null => listing.items.find((i) => i.item === item)?.text ?? null;
 
 /// Puts this device's key under what `trial` made in an earlier run of the
 /// app, once all of it opened again. Resolves false where another trial is
@@ -1503,7 +1487,7 @@ async function systemState(): Promise<SystemState | null> {
 async function provePassword(password: string): Promise<SignInKey> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
   const wrong = "That isn't your account password.";
-  const { login, wrapped } = await ownLogin(password, vaultItems);
+  const { login, wrapped } = await ownLogin(password, vaultOf);
   try {
     const started = await api<{ response: string }>("/v1/account/password/login/start", { name: homeName(saved), request: login.request });
     let exportKey: string;
@@ -9481,12 +9465,14 @@ async function syncOnce() {
     return;
   }
   const { token } = saved;
-  const listing = await vault.list(async () => {
-    const listed = await authed(token, "GET", "/v1/account/vault");
-    if (listed.status === 401) return null;
-    if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
-    return noteVault(((await listed.json()) as { items: VaultItem[] }).items);
-  });
+  const listing = await vault.list(async () =>
+    noteVault(
+      await vaultOf(token, async (answer) => {
+        if (answer.status === 401) return null;
+        throw new Error(`reading the vault answered ${answer.status}`);
+      }),
+    ),
+  );
   if (!saved?.token || saved.token !== signInsHere.current(token)) return;
   if (!listing) {
     // This device was taken off the account, or wasn't used for 180 days, or
@@ -9505,10 +9491,11 @@ async function syncOnce() {
 
 type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict" | "keyasks";
 
-/// `items`, the account's vault as its home gave it just now.
-function noteVault(items: VaultItem[]): VaultItem[] {
-  noteCode(items.find((i) => i.item === "wrap/password")?.ciphertext);
-  return items;
+/// What is in `given`, the account's vault as its home gave it just now.
+function noteVault(given: Vault | null): OpenedVault | null {
+  if (!given || !saved?.vaultKey) return null;
+  noteCode(given.wraps.password);
+  return openVault(saved.vaultKey, given);
 }
 
 /// In the order a reading takes them: the keys communities open with, then
@@ -9541,18 +9528,11 @@ const vault = new VaultSync<VaultList>({
   names: [...VAULT_LISTS, "servers"],
   async read() {
     const began = performance.now();
-    const listed = await account("GET", "/v1/account/vault");
-    if (listed.ok) vaultGiven = began;
-    return listed.ok ? noteVault(((await listed.json()) as { items: VaultItem[] }).items) : null;
+    const given = await ownVault();
+    if (given) vaultGiven = began;
+    return noteVault(given);
   },
-  async save(item, text, over) {
-    const ciphertext = vault_seal(saved!.vaultKey!, item, new TextEncoder().encode(text));
-    const put = await account("PUT", `/v1/account/vault/${item}`, { ciphertext, version: over });
-    if (put.ok) return { item, ciphertext, version: ((await put.json()) as { version: number }).version };
-    if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
-    return null;
-  },
-  open: (item, ciphertext) => new TextDecoder().decode(vault_open(saved!.vaultKey!, item, ciphertext)),
+  save: saveItem,
   merge: mergeLists,
   own: ownList,
   take: takeList,
@@ -10120,10 +10100,8 @@ async function signUpAgain(password: string): Promise<string | null> {
       upload: finished.upload,
       account: {
         identity_document: document,
-        vault: [
-          ...sealedLists(vaultKey, { ...held, document, changedAt: state.keysChangedAt }, keys.deviceSeed, await vaultSeen()),
-          { item: "wrap/password", ciphertext: finished.wrapped },
-        ],
+        vault: sealedLists(vaultKey, { ...held, document, changedAt: state.keysChangedAt }, keys.deviceSeed, await vaultSeen()),
+        wraps: { password: finished.wrapped, recovery: wrap_for_recovery(vaultKey, document) },
         device_key: public_key_of(keys.deviceSeed),
       },
     });
@@ -11144,7 +11122,7 @@ async function changePassword(
     void lockToRecovery(typed);
     return lastSight(kept);
   }
-  const { login } = await ownLogin(current, vaultItems);
+  const { login } = await ownLogin(current, vaultOf);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -11202,8 +11180,8 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
       );
     } catch (error) {
       // The answer may be lost, and the password taken.
-      const items = await vaultItems(token).catch(() => []);
-      if (!items.some((i) => i.item === "wrap/password" && i.ciphertext === wrapped)) throw error;
+      const there = await vaultOf(token).catch(() => null);
+      if (there?.wraps.password !== wrapped) throw error;
     }
     if (saved?.token === token) {
       noteCode(wrapped);
@@ -11560,7 +11538,7 @@ async function wayShown(way: WayIn, to: string) {
     if (!isRecoveryKey(way.recovery.trim())) throw new Problem("That isn't your recovery key.");
     return { recovery: recovery_order(way.recovery.trim(), location.hostname, "move", to, saved.token) };
   }
-  const { login } = await ownLogin(way.password, vaultItems);
+  const { login } = await ownLogin(way.password, vaultOf);
   try {
     const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -11762,7 +11740,7 @@ function unfinishedIn(s: Saved): string[] {
 let settling: Promise<void> | null = null;
 
 /// Sends the key change `change`. Runs after any vault sync under way and holds the next
-/// ones, since it seals every vault item again under a new vault key: the
+/// ones, since it seals the vault again under a new vault key: the
 /// finish replaces the whole vault. Answers the recovery key where the copy
 /// kept here ended with this, as none could be kept for the new sign-in.
 async function finishKeyChange(change: KeyChange): Promise<string | null> {
@@ -11772,14 +11750,12 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
     settling = null;
     void navigator.locks.request(KEYS_LOCK, () => run.then(() => settling, () => undefined));
     if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
-    const { token, vaultKey: oldKey } = s;
-    const listing = await vault.list(() => vaultItems(token));
+    const { token } = s;
+    const given = await vaultOf(token);
+    const listing = await vault.list(async () => noteVault(given));
     const lost = lostFrom(listing!, holdsItem, isVaultList);
     if (lost.length > 0 && !change.anyway) throw new Problem(listsLost(lost), LISTS_OLDER);
-    const held = (item: string): string | null => {
-      const found = listing!.counts.has(item) && listing!.items.find((i) => i.item === item);
-      return found ? new TextDecoder().decode(vault_open(oldKey, item, found.ciphertext)) : null;
-    };
+    const held = (item: string) => (listing!.counts.has(item) ? vaultText(listing!, item) : null);
     const vaultKey = vault_key();
     const { statement, ...keys } = change.made;
     const texts: Record<string, string> = {
@@ -11806,34 +11782,31 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
     const there = own ? deviceKeyIn(held(own)) : null;
     const ownSecret = ownKey?.item === own ? ownKey?.secret : there?.device === thisDevice() ? there.secret : null;
     if (own && ownSecret) texts[own] = JSON.stringify({ ...deviceKeyItem(ownSecret), device: public_key_of(keys.deviceSeed) });
-    // What this app doesn't know goes along as it is, and the old ways in go.
-    const sealed: { item: string; ciphertext: string }[] = [];
+    // What this app doesn't know goes along as it is.
+    const kept: Record<string, string> = {};
     const carried: Record<string, number> = {};
     for (const i of listing!.items) {
-      if (i.item === "index" || i.item.startsWith("wrap/") || holdsItem(i.item) || i.item in texts) continue;
+      if (i.item === "index" || holdsItem(i.item) || i.item in texts) continue;
       // The other devices are off the account, and theirs open nothing more.
       if (i.item !== own && i.item.startsWith(DEVICE_KEY) && deviceKeyIn(held(i.item))?.secret) {
         texts[i.item] = JSON.stringify({ v: 1, gone: true } satisfies DeviceKeyItem);
         continue;
       }
-      if (!listing!.counts.has(i.item)) continue;
-      sealed.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
+      if (!listing!.counts.has(i.item) || i.text === null) continue;
+      kept[i.item] = i.text;
       const n = listing!.counts.get(i.item);
       if (n) carried[i.item] = n;
     }
     const me = { device: public_key_of(keys.deviceSeed), version: info(keys.document).version };
-    for (const [item, text] of Object.entries(wholeVault(texts, me, highest(listing!), carried, listing!.index ?? {}))) {
-      sealed.push({ item, ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)) });
-    }
-    sealed.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
-    await takeItsWord(listing!.items, change.recovery);
+    const sealed = sealItems(vaultKey, { ...kept, ...wholeVault(texts, me, highest(listing!), carried, listing!.index ?? {}) });
+    await takeItsWord(given.wraps, change.recovery);
+    let said: string | undefined;
     if (!s.accountUnsure) {
-      const last = saidOfAccount(listing!.items, change.recovery);
-      sealed.push({ item: SAID_OF_ACCOUNT, ciphertext: sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last) });
+      const last = saidOfAccount(given.wraps, change.recovery);
+      said = sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last);
     }
     const { upload, exportKey, wrapped } = JSON.parse(change.registration.finish(change.response, vaultKey)) as PasswordMade;
     const signIn: SignInKey = { exportKey };
-    sealed.push({ item: "wrap/password", ciphertext: wrapped });
     const taken = () => {
       holdSignIn(signIn);
       return lastSight(change.copied);
@@ -11843,7 +11816,7 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
     // this device on the new keys (see lookForKeyChange).
     // An earlier change that may still land (a 5xx it got) stays kept
     // beside this one: whichever the home holds is taken.
-    const kept: KeptKeyChange = {
+    const sent: KeptKeyChange = {
       identity: JSON.stringify(keys),
       statement,
       vaultKey,
@@ -11852,13 +11825,13 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
       copy: unsaved ? sealCopy(unsaved, recovery_public(unsaved), await passwordOf(wrapped), signIn) : undefined,
       earlier: s.keyChange,
     };
-    s.keyChange = kept;
+    s.keyChange = sent;
     keysAnew = {};
     try {
       await persist();
     } catch (error) {
       // Nothing was asked of the home.
-      if (kept.earlier) s.keyChange = kept.earlier;
+      if (sent.earlier) s.keyChange = sent.earlier;
       else delete s.keyChange;
       throw error;
     }
@@ -11870,6 +11843,7 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
         statement,
         document: keys.document,
         vault: sealed,
+        wraps: { password: wrapped, recovery: wrap_for_recovery(vaultKey, keys.document), said },
       });
     } catch {
       // The answer was lost: the home may have taken the change.
@@ -11886,12 +11860,12 @@ async function finishKeyChange(change: KeyChange): Promise<string | null> {
       // Sent twice, as a browser may, only the second is refused.
       if (await lookForKeyChange()) return taken();
       // Refused: nothing of it stands.
-      if (kept.earlier) s.keyChange = kept.earlier;
+      if (sent.earlier) s.keyChange = sent.earlier;
       else delete s.keyChange;
       await persist().catch((error: unknown) => console.error("moose: a refused change of keys is still kept:", error));
       await refusal(response);
     }
-    await takeNewKeys(kept);
+    await takeNewKeys(sent);
     return taken();
   });
   const settled = run.then(
@@ -12296,7 +12270,7 @@ async function sentAs(token: string, method: string, path: string, body: unknown
         body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
         ...limit,
       });
-    const reads = method === "GET" && path === "/v1/account/vault";
+    const reads = method === "GET" && path.startsWith(VAULT);
     // Pictures take as long as the connection needs.
     const response = await (reads ? begun((signal) => send({ signal })) : send(raw ? {} : limitOf(path)));
     // A page is something else's between here and the home.
@@ -12507,7 +12481,7 @@ async function linkUse(address: string, inviteCode?: string) {
   const device = await pendingDevice();
   const account = device.linked;
   if (!account || linkedAddress(account).address !== address) throw new Problem("Start linking again.", account ? "LINK_ENDED" : undefined);
-  const listed = await authed(account.token, "GET", "/v1/account/vault");
+  const listed = await authed(account.token, "GET", VAULT);
   if (listed.status === 401) {
     if (device.certificate) {
       // The home may list this device's key, or have removed it: either
@@ -12521,8 +12495,14 @@ async function linkUse(address: string, inviteCode?: string) {
     throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
   }
   if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server"));
-  const items = ((await listed.json()) as { items: VaultItem[] }).items;
-  await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, items, { inviteCode, seen: account.vaultSeen });
+  const given = (await listed.json()) as Vault;
+  await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, given, { inviteCode, seen: account.vaultSeen });
+}
+
+/// The seed of the account whose `vault` this is, where `vaultKey` opens it.
+function seedIn(vaultKey: string, vault: Vault): string | null {
+  const text = openVault(vaultKey, vault).items.find((i) => i.item === "identity")?.text;
+  return text ? (JSON.parse(text) as { identitySeed: string }).identitySeed : null;
 }
 
 /// As a device that kept its account and is signed out of it: signs in to it
@@ -12530,7 +12510,7 @@ async function linkUse(address: string, inviteCode?: string) {
 async function linkAgain(address: string) {
   const account = sentAgain;
   if (!saved || !account || linkedAddress(account).address !== address) throw new Problem("Start linking again.");
-  const listed = await authed(account.token, "GET", "/v1/account/vault");
+  const listed = await authed(account.token, "GET", VAULT);
   if (listed.status === 401) {
     sentAgain = null;
     throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
@@ -12539,15 +12519,8 @@ async function linkAgain(address: string) {
   // The vault key is the other device's word: taken only where it opens this
   // very account's vault.
   const { identitySeed, deviceSeed } = keysOf(saved);
-  const kept = ((await listed.json()) as { items: VaultItem[] }).items.find((i) => i.item === "identity");
-  let opens = false;
-  try {
-    const held = JSON.parse(new TextDecoder().decode(vault_open(account.vaultKey, "identity", kept!.ciphertext))) as { identitySeed: string };
-    opens = held.identitySeed === identitySeed;
-  } catch {
-    // It doesn't.
-  }
-  if (!opens) {
+  const given = (await listed.json()) as Vault;
+  if (seedIn(account.vaultKey, given) !== identitySeed) {
     void signOut(account.token);
     sentAgain = null;
     throw new Problem("What your other device sent doesn't open your account. Show a new link and link this device again.", "LINK_ENDED");
@@ -12673,10 +12646,10 @@ async function signedInBy(
   session: { token: string; name: string },
   device: { pending: PendingDevice | null },
   vaultKey: string,
-  items: VaultItem[],
+  given: Vault,
   how: SignInWays,
 ) {
-  if (device.pending) return signInWith(session, device.pending, vaultKey, items, how);
+  if (device.pending) return signInWith(session, device.pending, vaultKey, given, how);
   await onlyOwn(session);
   if (!saved) return;
   if (how.known) delete saved.accountUnsure;
@@ -12716,7 +12689,7 @@ interface SignInWays {
 async function signInGoOn(anyway: boolean) {
   if (!stopped) throw new Problem("Start again: the sign-in was interrupted.");
   const { session, device, vaultKey, how } = stopped;
-  await signInWith(session, device, vaultKey, await vaultItems(session.token), { ...how, anyway });
+  await signInWith(session, device, vaultKey, await vaultOf(session.token), { ...how, anyway });
 }
 
 /// Gives up the sign-in that was stopped. One by linking stays offered.
@@ -12733,16 +12706,16 @@ async function signInWith(
   session: { token: string; name: string },
   device: PendingDevice,
   vaultKey: string,
-  items: VaultItem[],
+  given: Vault,
   how: SignInWays,
 ) {
   const { inviteCode, seen, anyway, byPassword, known } = how;
-  const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
+  const opened = openVault(vaultKey, given);
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
   const held = <T>(item: string): T | null => {
     try {
-      return JSON.parse(open(item, items.find((i) => i.item === item)!.ciphertext)) as T;
+      return JSON.parse(opened.items.find((i) => i.item === item)?.text ?? "null") as T | null;
     } catch {
       return null;
     }
@@ -12757,7 +12730,7 @@ async function signInWith(
     // Whether the document is as new as the saved lists shows only in the
     // home's own.
     const me = newest ? { device: device.deviceKey, version, devices: devices.map((d) => d.device) } : null;
-    const older = olderIn(listingOf(items, open, seen ?? { of: "", n: 0, items: {} }, me));
+    const older = olderIn(listingOf(opened, seen ?? { of: "", n: 0, items: {} }, me));
     if (older.length > 0) {
       if (stopped?.session.token !== session.token) signInStop();
       stopped = { session, device, vaultKey, how };
@@ -12932,26 +12905,24 @@ async function signInRecovery(asTyped: string, recovery: string, password: strin
   if (certified && names.includes(certified)) names.sort((a, b) => Number(b === certified) - Number(a === certified));
   const { session, device } = await underItsName(asTyped, (name) => signInByRecovery(name, recovery), names);
   try {
-    const items = await vaultItems(session.token);
-    const sealed = items.find((i) => i.item === "wrap/recovery");
+    const given = await vaultOf(session.token);
     let vaultKey: string;
     try {
-      vaultKey = unwrap_for_recovery(sealed?.ciphertext ?? "", recovery);
+      vaultKey = unwrap_for_recovery(given.wraps.recovery ?? "", recovery);
     } catch {
       throw new Problem("This is your recovery key, but the server didn't store what it opens. Sign in another way.");
     }
-    const own = items.find((i) => i.item === "identity");
-    const held = own && (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", own.ciphertext))) as { identitySeed: string });
-    const given = held ? public_key_of(held.identitySeed) : null;
+    const seed = seedIn(vaultKey, given);
+    const identity = seed && public_key_of(seed);
     // That it opens doesn't say whose account it is: the key's own word
     // does. Nothing here is refused for good: whoever changed
     // that word would shut the person out.
-    const doubt = doubtOf(saidOfAccount(items, recovery), session.name, given);
+    const doubt = doubtOf(saidOfAccount(given.wraps, recovery), session.name, identity);
     if (doubt && doubt !== anyway) throw new Problem(doubt, UNCONFIRMED);
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, known: !doubt });
+    await signedInBy(session, device, vaultKey, given, { inviteCode, byPassword: true, known: !doubt });
     await typedRecovery();
     void lockToRecovery(recovery);
   } catch (e) {
@@ -12977,14 +12948,6 @@ async function signInByRecovery(name: string, recovery: string) {
   return { session, device };
 }
 
-/// The account's vault items, read with a new session.
-async function vaultItems(token: string): Promise<VaultItem[]> {
-  const listed = await authed(token, "GET", "/v1/account/vault");
-  if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server", "Try signing in again in a moment."));
-  return ((await listed.json()) as { items: VaultItem[] }).items;
-}
-
-
 /// The code of a sign-in with the recovery key that nothing shows to be to
 /// the key's account, which the person can go on with.
 const UNCONFIRMED = "UNCONFIRMED";
@@ -13002,12 +12965,12 @@ function doubtOf(said: SaidOfAccount | null | "wrong", name: string, given: stri
   return said.identity === given ? null : ANOTHER_SAYS;
 }
 
-/// Ends the mark that nothing showed whose account this is where, by what the
-/// vault holds (`items`), its recovery key `recovery` says that it is this.
-async function takeItsWord(items: { item: string; ciphertext: string }[], recovery: string) {
+/// Ends the mark that nothing showed whose account this is where, by what lies
+/// beside the vault (`wraps`), its recovery key `recovery` says that it is this.
+async function takeItsWord(wraps: Wraps, recovery: string) {
   if (!saved?.accountUnsure || !isRecoveryKey(recovery)) return;
   const { identity } = info(keysOf(saved).document);
-  if (doubtOf(saidOfAccount(items, recovery), homeName(saved), identity) !== null) return;
+  if (doubtOf(saidOfAccount(wraps, recovery), homeName(saved), identity) !== null) return;
   delete saved.accountUnsure;
   await persist();
   push();
@@ -13018,7 +12981,7 @@ async function takeItsWord(items: { item: string; ciphertext: string }[], recove
 async function askCompared(typed: string): Promise<boolean> {
   const recovery = typed.trim();
   if (!saved?.accountUnsure || !saved.token || !isRecoveryKey(recovery)) return false;
-  await takeItsWord(await vaultItems(saved.token), recovery);
+  await takeItsWord((await vaultOf(saved.token)).wraps, recovery);
   return !!saved?.accountUnsure;
 }
 
@@ -13286,7 +13249,7 @@ interface NewIdentity {
   certificate: string;
 }
 
-/// The identity, its first vault items and the saved state for a new
+/// The identity, its first vault and the saved state for a new
 /// account named `name`.
 function newAccount(
   displayName: string,
@@ -13299,9 +13262,11 @@ function newAccount(
   const identity = JSON.parse(identityJson) as NewIdentity;
   const vaultKey = vault_key();
   const addedAt = Date.now();
-  // Beside what is sealed: what the recovery key is for.
-  const said = { item: SAID_OF_ACCOUNT, ciphertext: sayAccount(identity.recovery, identity.document, name) };
-  const items = sealedVault(
+  const wraps: Wraps = {
+    recovery: wrap_for_recovery(vaultKey, identity.document),
+    said: sayAccount(identity.recovery, identity.document, name),
+  };
+  const pieces = sealedVault(
     vaultKey,
     {
       identity: { identitySeed: identity.identitySeed, document: identity.document },
@@ -13309,7 +13274,7 @@ function newAccount(
       servers: "open" in admission ? [] : [{ server: host, addedAt }],
     },
     identity,
-  ).concat(said);
+  );
   let intent: unknown = {};
   let inviteLink: string | null = null;
   let setup: string | undefined;
@@ -13355,7 +13320,7 @@ function newAccount(
     wrote: false,
     ...socialDefaults(),
   };
-  return { identity, vaultKey, items, state };
+  return { identity, vaultKey, pieces, wraps, state };
 }
 
 // -- Profiles ----------------------------------------------------------------
@@ -13531,7 +13496,7 @@ async function lookAtCopies(): Promise<void> {
   // Asked first: one that counts by now is the account's then. Unknown,
   // as at a home that doesn't answer, it stands.
   const stands = askingPassword || (copies.some((c) => c.asked) && (await waitingPassword(token)) !== null);
-  const now = await passwordIn(await vaultItems(token));
+  const now = await passwordIn((await vaultOf(token)).wraps);
   const fits = (c: RecoveryCopy) => c.by === now;
   await changeCopies((kept) => (kept.some(fits) ? kept.filter((c) => fits(c) || copyWaits(c, stands)) : kept));
   copiesOpen = copies.some(fits);
@@ -13555,7 +13520,7 @@ async function tookSignIn(key: SignInKey, how: { key?: string; wrapped?: string;
   try {
     const recovery = recovery_public(kept);
     if (recovery !== info(keysOf(saved).document).recovery) return;
-    const wrapped = how.wrapped ?? (await vaultItems(saved.token)).find((i) => i.item === "wrap/password")?.ciphertext ?? "";
+    const wrapped = how.wrapped ?? (await vaultOf(saved.token)).wraps.password ?? "";
     // The home may have another password by now.
     if (unwrap_for_password(wrapped, key.exportKey) !== saved.vaultKey) return;
     const by = await passwordOf(wrapped);
@@ -13684,7 +13649,7 @@ async function typedRecovery(shown = showsRecovery()) {
 }
 
 /// The recovery key (its public signing key) this device last saw the
-/// home's copy of the vault key sealed to, by its own write.
+/// home's copy of the vault key sealed to.
 let lockedTo: string | null = null;
 
 /// Whether the account's recovery key is known not to open `m`'s member
@@ -13723,22 +13688,19 @@ function withMember(list: MemberEntry[], root: string, change: Partial<MemberEnt
 /// What `sealedTo` says of one sealed to a recovery key nobody here knows.
 const SEALED_TO_ANOTHER = "another";
 
-/// Whether this device stored the vault key sealed to the recovery key the
+/// Whether the home keeps the vault key sealed to the recovery key that the
 /// account has now.
 function isLocked(): boolean {
   return !!saved && !movedTo() && lockedTo === info(keysOf(saved).document).recovery;
 }
 
-/// Stores the vault key sealed to the account's recovery key as the vault
-/// item `wrap/recovery`, so that key alone opens the vault. Written each
-/// time without looking at what is there: an app from before this change
-/// replaces the recovery key or the vault key without it, a device since
-/// removed may have written anything, and only the recovery key's holder
-/// could tell. Runs among the vault syncs, so a key change under way ends
-/// first. Resolves whether it is stored.
-///
-/// Where this device has that key, or it was just `typed`, the key also says
-/// which account it is for, unless the person isn't sure of that.
+/// Sees whether the home keeps the vault key sealed to the account's recovery
+/// key, so that this key alone opens the vault, and resolves that. Only who
+/// holds the key may put it there, or its word on which account it is for
+/// (`Wraps.said`): where this device has it, or it was just `typed`, it puts
+/// back what is missing or doesn't open. It doesn't say whose the account is
+/// where the person isn't sure of that. Runs among the vault syncs, so a key
+/// change under way ends first.
 function lockToRecovery(typed?: string): Promise<boolean> {
   const done = vault.idle.then(() =>
     lockOnce(typed).catch((error: unknown) => {
@@ -13750,11 +13712,6 @@ function lockToRecovery(typed?: string): Promise<boolean> {
   return done;
 }
 
-/// The vault item in which the recovery key's holder says which account it
-/// is for. An account from before there was one gets it once a device
-/// that has the key at hand seals the vault to it (`lockOnce`).
-const SAID_OF_ACCOUNT = "wrap/recovery/identity";
-
 interface SaidOfAccount {
   home: string;
   name: string;
@@ -13762,14 +13719,13 @@ interface SaidOfAccount {
   number: number;
 }
 
-/// What `items` hold of it: null where there is nothing, or another recovery
-/// key's word, which was the account's before; "wrong" where nobody who
-/// holds `recovery` said it.
-function saidOfAccount(items: { item: string; ciphertext: string }[], recovery: string): SaidOfAccount | null | "wrong" {
-  const said = items.find((i) => i.item === SAID_OF_ACCOUNT);
+/// What the recovery key said of its account: null where there is nothing, or
+/// another recovery key's word, which was the account's before; "wrong" where
+/// nobody who holds `recovery` said it.
+function saidOfAccount({ said }: Wraps, recovery: string): SaidOfAccount | null | "wrong" {
   if (!said) return null;
   try {
-    return JSON.parse(recovery_account_read(recovery, said.ciphertext)) as SaidOfAccount | null;
+    return JSON.parse(recovery_account_read(recovery, said)) as SaidOfAccount | null;
   } catch {
     return "wrong";
   }
@@ -13781,58 +13737,65 @@ function sayAccount(recovery: string, document: string, name: string, last: Said
   return recovery_account(recovery, home, name, info(document).identity, Math.max(Date.now(), (last?.number ?? 0) + 1));
 }
 
-/// Stores that word of `recovery`'s, unless the vault as read (`items`) has
-/// it. One that isn't stored is told to the person as they next sign in with
-/// the key.
-async function sayOnce(recovery: string, document: string, name: string, items: { item: string; version: number; ciphertext: string }[]) {
-  const { identity, recovery: of } = info(document);
-  if (recovery_public(recovery) !== of) return;
-  const said = saidOfAccount(items, recovery);
+/// Puts `sealed` in place of what the home keeps for `way`, by the order of
+/// the recovery key that `recovery` is.
+async function putWrap(way: "recovery" | "said", sealed: string, recovery: string) {
+  const order = recovery_order(recovery, location.hostname, way === "said" ? "account" : "wrap", sealed, saved?.token ?? "");
+  const put = await account("PUT", `${VAULT}/wraps/${way}`, { sealed, recovery: order });
+  if (!put.ok) throw new Error(`saving it answered ${put.status}`);
+}
+
+/// Stores that word of `recovery`'s, unless it is there. One that isn't stored
+/// is told to the person as they next sign in with the key.
+async function sayOnce(recovery: string, document: string, name: string, wraps: Wraps) {
+  const { identity } = info(document);
+  const said = saidOfAccount(wraps, recovery);
   const last = said === "wrong" ? null : said;
   if (last?.identity === identity && last.home === location.hostname && last.name === name) return;
-  const ciphertext = sayAccount(recovery, document, name, last);
-  const put = await account("PUT", `/v1/account/vault/${SAID_OF_ACCOUNT}`, {
-    ciphertext,
-    recovery: recovery_order(recovery, location.hostname, "account", ciphertext, saved?.token ?? ""),
-    version: items.find((i) => i.item === SAID_OF_ACCOUNT)?.version ?? 0,
-  });
-  if (!put.ok) console.warn(`moose: what the recovery key is for wasn't stored: ${put.status}`);
+  await putWrap("said", sayAccount(recovery, document, name, last), recovery);
 }
 
 async function lockOnce(typed?: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (!saved?.vaultKey || !saved.token || movedTo()) return false;
-    // The item's version is read before the document, so a device that
-    // replaces the recovery key meanwhile, and then writes the item,
-    // is never written over with the old key's.
-    const listed = await account("GET", "/v1/account/vault");
+  if (!saved?.vaultKey || !saved.token || movedTo()) return false;
+  const given = await vaultOf(saved.token, async (answer) => {
     // Also where the home was set up anew while the app was open.
-    if (listed.status === 401) await warnSignedOut();
-    if (!listed.ok) return false;
-    const { items } = (await listed.json()) as { items: { item: string; version: number; ciphertext: string }[] };
-    const newest = await homeDocument(homeName(saved));
-    if (!newest) return false;
-    await adopt(newest);
-    if (!saved?.vaultKey || movedTo()) return false;
-    const { document } = keysOf(saved);
-    const put = await account("PUT", "/v1/account/vault/wrap/recovery", {
-      ciphertext: wrap_for_recovery(saved.vaultKey, document),
-      version: items.find((i) => i.item === "wrap/recovery")?.version ?? 0,
-    });
-    if (put.ok) {
-      lockedTo = info(document).recovery;
-      push();
-      const held = typed ?? unsavedRecovery();
-      const says = async (recovery: string) => {
-        await takeItsWord(items, recovery);
-        if (saved && !saved.accountUnsure) await sayOnce(recovery, document, homeName(saved), items);
-      };
-      if (held) await says(held).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
-      return true;
+    if (answer.status === 401) await warnSignedOut();
+    return null;
+  });
+  const newest = given && (await homeDocument(homeName(saved)));
+  if (!newest) return false;
+  await adopt(newest);
+  if (!saved?.vaultKey || movedTo()) return false;
+  const { vaultKey } = saved;
+  const { document } = keysOf(saved);
+  const { recovery: of } = info(document);
+  const { wraps } = given;
+  const held = typed ?? unsavedRecovery();
+  const key = held && recovery_public(held) === of ? held : null;
+  const opens = () => {
+    try {
+      return unwrap_for_recovery(wraps.recovery ?? "", key!) === vaultKey;
+    } catch {
+      return false;
     }
-    if (put.status !== 409) throw new Error(`saving it answered ${put.status}`);
+  };
+  if (key ? !opens() : !wraps.recovery || given.recovery_key !== of) {
+    if (lockedTo === of) lockedTo = null;
+    if (!key) {
+      push();
+      return false;
+    }
+    await putWrap("recovery", wrap_for_recovery(vaultKey, document), key);
   }
-  return false;
+  lockedTo = of;
+  push();
+  if (key) {
+    await takeItsWord(wraps, key);
+    if (saved && !saved.accountUnsure) {
+      await sayOnce(key, document, homeName(saved), wraps).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
+    }
+  }
+  return true;
 }
 
 /// Opens what the home keeps for the account with the recovery key
@@ -13855,17 +13818,16 @@ async function checkRecovery(typed: string): Promise<boolean> {
   }
   if (known !== info(document).recovery) throw new Problem("That isn't your recovery key.");
   const opens = async (token: string) => {
-    const items = await vaultItems(token);
-    const find = (name: string) => items.find((i) => i.item === name)?.ciphertext ?? "";
+    const given = await vaultOf(token);
     try {
-      vault_open(unwrap_for_recovery(find("wrap/recovery"), typed.trim()), "identity", find("identity"));
+      if (!seedIn(unwrap_for_recovery(given.wraps.recovery ?? "", typed.trim()), given)) return false;
     } catch {
       return false;
     }
-    await takeItsWord(items, typed.trim());
+    await takeItsWord(given.wraps, typed.trim());
     return true;
   };
-  if (!(await opens(saved.token)) && !((await lockToRecovery()) && saved?.token && (await opens(saved.token)))) {
+  if (!(await opens(saved.token)) && !((await lockToRecovery(typed.trim())) && saved?.token && (await opens(saved.token)))) {
     throw new Problem("This is your recovery key, but your server didn't store what it opens. Try again in a moment.");
   }
   await typedRecovery();
@@ -14007,7 +13969,7 @@ async function moveLoses(): Promise<string | null> {
     const look = async () => {
       // As it is before this device puts anything back.
       await vault.idle;
-      const listing = await vault.list(() => vaultItems(token));
+      const listing = await vault.list(async () => noteVault(await vaultOf(token)));
       if (!listing) return;
       lost = lostFrom(listing, holdsItem, isVaultList);
       await readVault();
@@ -14109,15 +14071,12 @@ function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Sa
   );
 }
 
-/// The items of a new vault that holds `values`, made by the device of
+/// The pieces of a new vault that holds `values`, made by the device of
 /// `deviceSeed` on the account `document` is of.
 function sealedVault(vaultKey: string, values: Record<string, unknown>, by: { document: string; deviceSeed: string }, seen?: VaultSeen) {
   const texts = Object.fromEntries(Object.entries(values).map(([item, value]) => [item, JSON.stringify(value)]));
   const me = { device: public_key_of(by.deviceSeed), version: info(by.document).version };
-  return Object.entries(wholeVault(texts, me, seen)).map(([item, text]) => ({
-    item,
-    ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)),
-  }));
+  return sealItems(vaultKey, wholeVault(texts, me, seen));
 }
 
 /// The new home's account for a move, named `name`: this page's own device
@@ -14135,9 +14094,12 @@ function movedAccount(name: string) {
   const listed = present(list).some((e) => e.server === host);
   const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
   const from = { host: new URL(moving!.from).host, name: oldName };
-  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers, cameFrom: from }, device.deviceSeed);
-  // It names the account as it was called before.
-  if (recoverySays && name === oldName) items.push({ item: SAID_OF_ACCOUNT, ciphertext: recoverySays });
+  const pieces = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers, cameFrom: from }, device.deviceSeed);
+  const wraps: Wraps = {
+    recovery: wrap_for_recovery(vaultKey, made.document),
+    // It names the account as it was called before.
+    ...(recoverySays && name === oldName ? { said: recoverySays } : {}),
+  };
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
     home: host,
@@ -14168,11 +14130,11 @@ function movedAccount(name: string) {
     ...(movingHandover().accountUnsure ? { accountUnsure: true } : {}),
     ...(given && notify ? { notify: { on: true, text: notify.text, levels: {}, push: null, tokens: {} } } : {}),
   };
-  return { document: made.document, vaultKey, items, state };
+  return { document: made.document, vaultKey, pieces, wraps, state };
 }
 
 /// Makes an account here: a new one, or for a move, the moving identity's.
-/// Returns the vault key, the items to store and the saved state, which says
+/// Returns the vault key, the vault to store and the saved state, which says
 /// that the name `wanted` was taken where `name` is another.
 function accountFor(displayName: string, name: string, admission: Admission, communityName: string | undefined, wanted: string) {
   if ("move" in admission) return movedAccount(name);
@@ -15102,7 +15064,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         );
         const made = accountFor(request.displayName, name, admission, request.communityName, user_name(wanted));
         const finished = JSON.parse(registration.finish(started.response, made.vaultKey)) as PasswordMade;
-        made.items.push({ item: "wrap/password", ciphertext: finished.wrapped });
         made.state.keyStore = true;
         await readyForAccount();
         // Nobody has seen the code yet: where no answer says whether the
@@ -15112,7 +15073,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
             ceremony: started.ceremony,
             upload: finished.upload,
-            account: { identity_document: made.document, vault: made.items },
+            account: { identity_document: made.document, vault: made.pieces, wraps: { ...made.wraps, password: finished.wrapped } },
           });
           await finishAccount(made.state, signedIn);
         }).catch((error: unknown) => {
@@ -16127,7 +16088,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return page;
     }
     case "accountCode":
-      return (await ownCode(vaultItems)).code;
+      return (await ownCode(vaultOf)).code;
     case "signUpAgain":
       return signUpAgain(request.password);
     case "signInRecovery":
@@ -16140,14 +16101,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           return signingIn();
         }),
       );
-      const items = await vaultItems(session.token);
-      const wrapped = items.find((i) => i.item === "wrap/password");
+      const given = await vaultOf(session.token);
+      const wrapped = given.wraps.password;
       if (!wrapped) {
         void signOut(session.token);
         throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
       }
-      const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
-      await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode, byPassword: true });
+      const vaultKey = unwrap_for_password(wrapped, exportKey);
+      await signedInBy(session, device!, vaultKey, given, { inviteCode: request.inviteCode, byPassword: true });
       void tookSignIn({ exportKey });
       return null;
     }
@@ -16220,7 +16181,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // As it is before this device puts anything back, which would hide
         // what it can't.
         await vault.idle;
-        const listing = await vault.list(() => vaultItems(saved!.token!));
+        const listing = await vault.list(async () => noteVault(await vaultOf(saved!.token!)));
         const lost = lostFrom(listing!, holdsItem, isVaultList);
         if (lost.length > 0) {
           void readVault();
