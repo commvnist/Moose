@@ -25,11 +25,12 @@ const SIGNER: &str = "releases@moose";
 /// What the signature is for. The same keys sign other things too.
 pub const PURPOSE: &str = "moose-release";
 
-/// The files of a release that hold the signatures of its SHA256SUMS. Each
-/// has to be there and be good.
-pub const FILES: [&str; 1] = ["SHA256SUMS.sig"];
-/// By so many of the keys a release has to be signed, each counted once.
-pub const NEEDED: usize = 1;
+/// The files of a release that hold the signatures of its SHA256SUMS: as many
+/// of them as keys are needed. Each has to be there and be good.
+pub const FILES: [&str; 2] = ["SHA256SUMS.sig", "SHA256SUMS.sig2"];
+/// The line of `deploy/release-signers` that says how many keys have to sign a
+/// release, each in a file of its own. For ssh-keygen it is a comment.
+const NEEDED: &str = "# Needed: ";
 
 /// A signature's file has some 300 bytes.
 pub const LONGEST: usize = 2_000;
@@ -214,19 +215,51 @@ impl Keys {
         Ok(Keys(keys))
     }
 
-    /// The keys this program was built with.
-    pub fn built_in() -> Result<Keys, Why> {
-        Keys::read(SIGNERS)
+    #[cfg(test)]
+    pub fn of(keys: Vec<VerifyingKey>) -> Keys {
+        Keys(keys)
     }
 }
 
-/// The keys releases are checked with. In tests it is a key of theirs.
-pub(super) fn trusted() -> Done<Keys> {
-    #[cfg(not(test))]
-    let keys = Keys::built_in();
-    #[cfg(test)]
-    let keys: Result<Keys, Why> = Ok(Keys(vec![super::made_up::key().verifying_key()]));
-    keys.map_err(|why| Fault::failed(format!("This moose-host can't check a release: {why}")))
+/// By how many keys a release has to be signed. Without exactly one line that
+/// says so, nothing is trusted.
+pub fn needed(lines: &str) -> Result<usize, Why> {
+    let mut said = lines.lines().filter_map(|line| line.strip_prefix(NEEDED));
+    match (said.next(), said.next()) {
+        (Some("1"), None) => Ok(1),
+        (Some("2"), None) => Ok(2),
+        _ => Err("the lines of the keys don't say how many are needed"),
+    }
+}
+
+/// Who has to sign a release.
+#[derive(Clone, Debug)]
+pub struct Trust {
+    pub keys: Keys,
+    /// Each key counts once.
+    pub needed: usize,
+}
+
+impl Trust {
+    pub fn read(lines: &str) -> Result<Trust, Why> {
+        let trust = Trust {
+            keys: Keys::read(lines)?,
+            needed: needed(lines)?,
+        };
+        if trust.keys.0.len() < trust.needed {
+            return Err("there are fewer keys than are needed");
+        }
+        Ok(trust)
+    }
+    /// What this program was built with.
+    pub fn built_in() -> Done<Trust> {
+        Trust::read(SIGNERS)
+            .map_err(|why| Fault::failed(format!("This moose-host can't check a release: {why}")))
+    }
+    /// The files with the signatures it takes.
+    pub fn files(&self) -> &'static [&'static str] {
+        &FILES[..self.needed.min(FILES.len())]
+    }
 }
 
 /// Whether `message` is signed by `needed` of the keys at least. Each of the
@@ -433,10 +466,11 @@ mod tests {
 
     #[test]
     fn the_keys_of_this_program_are_read_and_other_lines_are_not() {
-        let keys = Keys::built_in().unwrap();
-        assert!(keys.0.len() >= NEEDED && FILES.len() >= NEEDED && NEEDED > 0);
+        let built_in = Trust::built_in().unwrap();
+        assert!(built_in.keys.0.len() >= built_in.needed && built_in.needed > 0);
+        assert_eq!(built_in.files().len(), built_in.needed);
         // No release is trusted for a key of these tests.
-        assert!(check(SUMS, &[GOOD.to_vec()], &keys, 1).is_err());
+        assert!(check(SUMS, &[GOOD.to_vec()], &built_in.keys, 1).is_err());
         let line = include_str!("kept/signers").lines().last().unwrap();
         let read = |line: &str| Keys::read(line).map(|keys| keys.0.len());
         assert_eq!(read(line), Ok(1));

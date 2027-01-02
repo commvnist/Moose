@@ -1,4 +1,7 @@
 # Keys that sign Moose releases, in OpenSSH's allowed_signers format:
 # SHA256SUMS (namespace moose-release) and release tags (namespace git).
 # See docs/releases.md. Fingerprint SHA256:3cs/0PlERN/HROJGTktBw7HcSo9VLUqzZjPiKJhgOb8
+# So many of the keys below have to sign a release, each in a file of its own:
+# SHA256SUMS.sig, then SHA256SUMS.sig2. All that checks releases reads this line.
+# Needed: 1
 releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8+Jg/CYpprK1fN+DpYk7j0f6tQ25aHpBWLiE3JAdbv Moose releases
