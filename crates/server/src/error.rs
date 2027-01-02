@@ -149,6 +149,10 @@ pub enum ServerError {
     SetAside(u64),
     #[error("Valkey at MOOSE_VALKEY_URL: {0}")]
     Valkey(String),
+    #[error(
+        "another moosed serves this database, and only one may. Stop the other one, or give this one a database of its own"
+    )]
+    Served,
     /// Attachments' files on disk.
     #[error("file storage: {0}")]
     Files(#[from] std::io::Error),

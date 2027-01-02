@@ -16,6 +16,7 @@
 //! health check (for container health checks); `moosed help` lists these.
 
 use moose_server::config::Config;
+use moose_server::db;
 
 const USAGE: &str = "\
 usage: moosed [command]
@@ -100,6 +101,14 @@ async fn serve(config: Config) -> std::process::ExitCode {
     moose_server::upkeep::end_with_a_lost_lock();
     moose_server::open_files::raise_limit();
     let listen = config.listen;
+    // Before the database is changed: one that serves it may be older.
+    let only = match db::Only::take(&config.database_url, db::WAIT).await {
+        Ok(only) => only,
+        Err(e) => {
+            tracing::error!(error = %e, "could not start");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let started = match moose_server::start(config).await {
         Ok(started) => started,
         Err(e) => {
@@ -120,7 +129,23 @@ async fn serve(config: Config) -> std::process::ExitCode {
         }
     };
     tracing::info!(%listen, "serving");
-    match moose_server::serve(listener, started.app, stop_signal()).await {
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = {
+        let lost = lost.clone();
+        async move {
+            tokio::select! {
+                () = stop_signal() => {}
+                () = only.lost(db::LOOKED_EVERY) => {
+                    tracing::error!("another moosed serves this database now; stopping");
+                    lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    match moose_server::serve(listener, started.app, shutdown).await {
+        Ok(()) if lost.load(std::sync::atomic::Ordering::Relaxed) => {
+            std::process::ExitCode::FAILURE
+        }
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");
