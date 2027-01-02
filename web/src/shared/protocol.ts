@@ -495,6 +495,9 @@ export type Request =
   | { op: "removeFromGroup"; key: string; member: string }
   /// Leaves group `key`, and takes it off this account's list.
   | { op: "leaveGroup"; key: string }
+  /// Starts a group again with the same friends, in place of `key`, which
+  /// nobody can say anything about any more.
+  | { op: "restartGroup"; key: string }
   /// Takes `key` off the list, deleting what each device kept of it: a
   /// conversation that was replaced, or a group that this account is no longer in or hasn't got into.
   | { op: "removeConversation"; key: string }

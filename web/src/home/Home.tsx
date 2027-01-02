@@ -36,10 +36,8 @@ function addressOf(home: HomeScreen, c: ConversationTab): string {
   return friend?.address ?? c.key;
 }
 
-/// A conversation whose server has been out of reach for a week, or that
-/// another one replaced: what this device kept of it can be read. A gone
-/// group can be started again here with the same friends; a replaced
-/// conversation or a gone group can be removed from the list.
+/// A conversation that another one replaced, or a group this account isn't in:
+/// what this device kept of it can be read, and it can be removed from the list.
 function OverBanner({
   conversation,
   kind,

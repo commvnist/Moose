@@ -12340,6 +12340,23 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "restartGroup": {
+      if (!saved || !me) throw new Problem("Make an account first.");
+      const entry = present(saved.conversations).find((e) => e.conversation === request.key);
+      if (!entry) throw new Problem("That conversation is gone already.");
+      if (entry.replaced) throw new Problem("This group was started again already.");
+      const members = findSpace(request.key)?.screen.view?.community?.members ?? [];
+      const chosen = present(saved.friends).filter((f) =>
+        members.some((m) => m.id === hexOf(f.identity) && m.id !== me!.hex),
+      );
+      if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
+      const key = await startConversation("group", chosen.slice(0, GROUP_SIZE - 1), entry.name || title(entry, findSpace(request.key)));
+      replaceConversation(request.key);
+      setAtHome(true);
+      setSelected(key);
+      push();
+      return key;
+    }
     case "removeConversation": {
       if (!saved) return null;
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
