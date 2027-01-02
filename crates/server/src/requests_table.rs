@@ -63,6 +63,8 @@ pub const fn of(request: &Request) -> Rule {
         Request::GetHead(_) => ANYBODY,
         Request::GetEntries(_) => MEMBERS,
         Request::GiveLost(_) | Request::GetLost(_) => MEMBERS,
+        // By who may see each name now.
+        Request::GetNames(_) | Request::GiveNames(_) => MEMBERS,
         // Founding and joining come from outside. Each entry is judged by
         // the log's own rules (`moose_log`), for its author.
         Request::SubmitEntry(_) => ANYBODY,

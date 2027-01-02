@@ -32,10 +32,11 @@ impl Writer<'_> {
         device: &SigningKey,
         entry: &Signed,
         relay: Option<&pb::Relay>,
+        names: &[Vec<u8>],
     ) -> Result<u64, ErrorCode> {
         let (id, device) = (person.id(), device.public());
         let log = &self.server.app.community;
-        log.submit(&id, &device, entry, "", relay, None, None, self.now)
+        log.submit(&id, &device, entry, names, "", relay, None, None, self.now)
             .await
             .map(|a| a.sequence)
             .map_err(|e| match e {
@@ -45,8 +46,18 @@ impl Writer<'_> {
     }
 
     async fn write(&self, by: &Person, change: Change) -> Result<u64, ErrorCode> {
+        self.write_named(by, change, &[]).await
+    }
+
+    /// The same, with the sealed names it holds the hashes of.
+    async fn write_named(
+        &self,
+        by: &Person,
+        change: Change,
+        names: &[Vec<u8>],
+    ) -> Result<u64, ErrorCode> {
         let entry = self.signed(by, self.now, change).await;
-        self.submit(by, &by.device, &entry, None).await
+        self.submit(by, &by.device, &entry, None, names).await
     }
 
     /// Someone new, joined by an invite `owner` made them.
@@ -203,7 +214,7 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
         let device = SigningKey::from_seed(&devices[0]);
         let there = bob.on(&device);
         let entry = writer.signed(&there, began, nickname(&bob)).await;
-        if let Err(code) = writer.submit(&bob, &device, &entry, None).await {
+        if let Err(code) = writer.submit(&bob, &device, &entry, None, &[]).await {
             // The app offers it again, as it fits before it is too old.
             assert_eq!(code, ErrorCode::RateLimited);
         }
@@ -235,7 +246,9 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
             let sequence = server.app.community.head().await.unwrap().sequence + 1;
             let relay = vouch(attester, &head.root_hash, sequence, &entry);
             let device = &attester.device;
-            let done = later.submit(attester, device, &entry, Some(&relay)).await;
+            let done = later
+                .submit(attester, device, &entry, Some(&relay), &[])
+                .await;
             taken += usize::from(done.is_ok());
         }
         assert!(taken <= most, "{taken} relayed entries taken, not {most}");
@@ -378,15 +391,20 @@ async fn setting_up_and_moderating_a_large_community_meets_no_limit() {
     };
     let mut channel = 0;
     for position in 0..500 {
+        let name = names::seal(&[7; 32], Field::ChannelName, b"general");
+        let topic = names::seal(&[7; 32], Field::ChannelTopic, &[b't'; 1024]);
         let create = Change::CreateChannel(pb::CreateChannel {
             name: names::PLACEHOLDER.into(),
-            sealed_name: names::seal(&[7; 32], Field::ChannelName, b"general"),
+            name_hash: names::hash_of(&name).to_vec(),
             topic: names::PLACEHOLDER.into(),
-            sealed_topic: names::seal(&[7; 32], Field::ChannelTopic, &[b't'; 1024]),
+            topic_hash: names::hash_of(&topic).to_vec(),
             position,
             ..Default::default()
         });
-        channel = writer.write(&admin, create).await.unwrap();
+        channel = writer
+            .write_named(&admin, create, &[name, topic])
+            .await
+            .unwrap();
         let subject = pb::set_overwrite::Subject::Role(0);
         let view = allow(channel, subject, Permissions::VIEW_CHANNEL);
         writer.write(&admin, view).await.unwrap();
@@ -670,7 +688,9 @@ async fn an_author_s_own_entry_dated_back_is_held_to_the_lengths() {
     for (change, taken) in [(overlong(&bob), false), (nickname(&bob), true)] {
         let entry = later.signed(&bob, began, change).await;
         let relay = vouch(&bob, &head.root_hash, sequence, &entry);
-        let done = later.submit(&bob, &bob.device, &entry, Some(&relay)).await;
+        let done = later
+            .submit(&bob, &bob.device, &entry, Some(&relay), &[])
+            .await;
         assert_eq!(done.is_ok(), taken, "{done:?}");
     }
 }
@@ -795,7 +815,9 @@ async fn another_account_s_renewals_don_t_spend_the_room_of_who_brings_them() {
                 let sequence = server.app.community.head().await.unwrap().sequence + 1;
                 let relay = vouch(&owner, &root, sequence, &entry);
                 let device = &owner.device;
-                later.submit(&owner, device, &entry, Some(&relay)).await
+                later
+                    .submit(&owner, device, &entry, Some(&relay), &[])
+                    .await
             } else {
                 later.write(&owner, change).await
             };

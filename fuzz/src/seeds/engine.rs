@@ -25,7 +25,7 @@ pub(super) fn answer(result: Answer) -> (u8, Vec<u8>) {
 }
 
 pub(super) fn event(event: Event) -> (u8, Vec<u8>) {
-    (EVENT, pb::Event { event: Some(event) }.encode_to_vec())
+    (EVENT, pb::Event::from(event).encode_to_vec())
 }
 
 /// The fixed log's head, which the engine's own log went past.
@@ -158,8 +158,8 @@ pub fn engine() -> Seeds {
     };
     let more_entries = pb::Entries {
         entries: start(GROUP).entries[..1].to_vec(),
-        head: None,
-    };
+        head: None, names: Vec::new(),
+};
     let stored = pb::StoredMessage {
         id: 90,
         channel: ids().general,

@@ -97,7 +97,7 @@ impl Restored {
         let join = join(who, b"welcome");
         let entry = sign_entry(who.signer(), head.sequence + 1, previous, at - ago, join);
         let (id, device) = (who.id(), who.device.public());
-        let taken = log.submit(&id, &device, &entry, "", None, None, None, at);
+        let taken = log.submit(&id, &device, &entry, &[], "", None, None, None, at);
         match taken.await {
             Ok(taken) => Ok(taken.sequence),
             Err(Failure::Refused(e)) => Err((e.code, e.message)),
@@ -311,7 +311,7 @@ impl Restored {
     async fn takes_back(&self, by: &Person, entry: &Signed, relay: pb::Relay, later: u64) -> bool {
         let (id, device, at) = (by.id(), by.device.public(), now() + later);
         let log = &self.server.app.community;
-        let taken = log.submit(&id, &device, entry, "", Some(&relay), None, None, at);
+        let taken = log.submit(&id, &device, entry, &[], "", Some(&relay), None, None, at);
         match taken.await {
             Ok(_) => true,
             Err(Failure::Refused(e)) if e.code == ErrorCode::RateLimited => {
@@ -368,7 +368,7 @@ async fn a_move_sent_as_given_back_is_refused() {
         let log = &r.server.app.community;
         for later in [0, NOBODY_CAME + 1] {
             let at = now() + later;
-            let taken = log.submit(&by, &device, &moves, "", Some(&relay), None, None, at);
+            let taken = log.submit(&by, &device, &moves, &[], "", Some(&relay), None, None, at);
             assert!(taken.await.is_err(), "made at {made}, {later} s later");
         }
     }
@@ -544,7 +544,7 @@ impl NewDevice {
         let (id, device, log) = (by.id(), by.device.public(), &self.server.app.community);
         let (relay, at) = (Some(&relay), now() + late);
         match log
-            .submit(&id, &device, entry, "", relay, None, None, at)
+            .submit(&id, &device, entry, &[], "", relay, None, None, at)
             .await
         {
             Ok(taken) => Ok(taken.sequence),
@@ -609,7 +609,17 @@ async fn nobody_hands_in_their_own_join_dated_back() {
     let log = &r.server.app.community;
     let later = now() + OTHERS_FOLLOW + 400;
     drop(r.owner_knows(Some(r.at)).await);
-    let taken = log.submit(&id, &device, &joins, "", Some(&relay), None, None, later);
+    let taken = log.submit(
+        &id,
+        &device,
+        &joins,
+        &[],
+        "",
+        Some(&relay),
+        None,
+        None,
+        later,
+    );
     let refused = match taken.await {
         Err(Failure::Refused(e)) => e.code,
         other => panic!("{other:?}"),
@@ -679,7 +689,17 @@ async fn nobody_opens_a_channel_they_cannot_see_by_dating_it_back() {
         ("the owner's, for something else", relay(&owner, [7; 32])),
         ("none", pb::Relay::default()),
     ] {
-        let taken = log.submit(&id, &device, &entry, "", Some(&relay), None, None, later);
+        let taken = log.submit(
+            &id,
+            &device,
+            &entry,
+            &[],
+            "",
+            Some(&relay),
+            None,
+            None,
+            later,
+        );
         let taken = taken.await;
         assert!(
             matches!(taken, Err(Failure::Refused(_))),
@@ -690,7 +710,17 @@ async fn nobody_opens_a_channel_they_cannot_see_by_dating_it_back() {
     // Whom the owner, who sees it, vouches for may, a minute after the last
     // refusal.
     let (vouched, later) = (relay(&owner, hash), later + 70);
-    let taken = log.submit(&id, &device, &entry, "", Some(&vouched), None, None, later);
+    let taken = log.submit(
+        &id,
+        &device,
+        &entry,
+        &[],
+        "",
+        Some(&vouched),
+        None,
+        None,
+        later,
+    );
     assert_eq!(taken.await.unwrap().sequence, next);
 }
 

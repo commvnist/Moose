@@ -440,6 +440,11 @@ pub(crate) struct Entry {
     change: Option<Change>,
 }
 
+/// Whether `name`, as shown here, is one: a placeholder names nothing.
+fn is_read(name: &str) -> bool {
+    ![names::PLACEHOLDER, names::OTHER_PLACEHOLDER].contains(&name)
+}
+
 fn key(bytes: &[u8]) -> Option<PublicKey> {
     PublicKey::from_bytes(bytes).ok()
 }
@@ -1326,13 +1331,13 @@ impl Both<'_> {
             Change::CreateChannel(_) => ours.channels.get(&entry.at).is_none_or(|_| {
                 let made = &self.here.channels[&entry.at];
                 let same = |o: &moose_core::community::Channel| {
-                    (&o.name, o.kind) == (&made.name, made.kind)
+                    is_read(&made.name) && (&o.name, o.kind) == (&made.name, made.kind)
                 };
                 self.there.channels.values().any(same)
             }),
             Change::CreateCategory(_) => self.here.categories.get(&entry.at).is_none_or(|made| {
                 let mut all = self.there.categories.values();
-                all.any(|o| o.name == made.name)
+                all.any(|o| is_read(&made.name) && o.name == made.name)
             }),
             Change::CreateRole(_) => self.here.roles.get(&entry.at).is_none_or(|made| {
                 let mut all = self.there.roles.values();
@@ -2587,6 +2592,7 @@ mod tests {
                 r.e.split_read(Some(pb::Entries {
                     entries: page,
                     head: Some(head.clone()),
+                    names: Vec::new(),
                 }));
             }
             eprintln!("read and judged in {:?}", at.elapsed());

@@ -13,8 +13,10 @@ use std::net::IpAddr;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use moose_identity::chain::AccountState;
+use moose_log::community::hashed::{self, Brought};
 use moose_log::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
 use moose_log::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
+use moose_log::names::Field;
 use moose_log::wait;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
@@ -25,7 +27,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{Mutex, RwLock};
 
-use self::append::{Appended, Brought};
+use self::append::Appended;
 use self::collecting::{Collecting, Waits};
 use crate::Outgoing;
 use crate::calls;
@@ -42,6 +44,7 @@ mod append;
 pub mod collecting;
 pub mod log_allowance;
 pub mod lost;
+mod names;
 pub mod spaces;
 
 /// How far an entry's own time may be from the server's clock.
@@ -198,6 +201,16 @@ struct PendingAppend<'a> {
     voucher: Option<PublicKey>,
     submitted: Option<(&'a PublicKey, Option<&'a pb::PublishKeyPackages>)>,
     ip: Option<IpAddr>,
+    /// What the names it sets belong to, with their hashes.
+    hashes: Option<(Id, Vec<(Field, Hash)>)>,
+    /// The sealed names that came with it ([`names`]).
+    names: &'a [Brought],
+}
+
+impl PendingAppend<'_> {
+    fn place(&self) -> Option<Id> {
+        self.hashes.as_ref().map(|(place, _)| *place)
+    }
 }
 
 pub struct CommunityService {
@@ -252,6 +265,9 @@ pub struct CommunityService {
     /// After a backup was put back: whether new changes wait for what
     /// members' apps give back (collecting.rs).
     collecting: Option<Collecting>,
+    /// The names the log holds the hashes of and this server lacks
+    /// ([`names`]). Changed only under the state's write lock.
+    lacking: std::sync::Mutex<names::Lacking>,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -405,7 +421,7 @@ impl CommunityService {
             Some(_) => Collecting::load(&pool, space as i64).await?,
             None => None,
         };
-        Ok(Arc::new_cyclic(|me| Self {
+        let service = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             pool,
             space,
@@ -425,7 +441,12 @@ impl CommunityService {
             refused_lately: Default::default(),
             moved: Default::default(),
             collecting,
-        }))
+            lacking: Default::default(),
+        });
+        if let Some(c) = &*service.state.read().await {
+            service.look_for_lacking(c).await?;
+        }
+        Ok(service)
     }
 
     /// This service, unless it is about to go.
@@ -588,6 +609,7 @@ impl CommunityService {
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM lost_entries WHERE space = $1",
+            "DELETE FROM log_names WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
         ] {
             sqlx::query(delete).bind(space).execute(&mut *tx).await?;
@@ -859,6 +881,11 @@ impl CommunityService {
     async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
         let mut removed = Vec::new();
         let taken = self.take_stored(guard, &mut removed).await;
+        // No names went with those entries: whoever lacks one asks for it.
+        let taken = match (taken, guard.as_ref()) {
+            (Ok(()), Some(c)) => self.look_for_lacking(c).await,
+            (taken, _) => taken,
+        };
         removed.retain(|m| guard.as_ref().is_none_or(|c| !c.is_member(m)));
         if !removed.is_empty() {
             // What was stored of them since they were removed.
@@ -1660,9 +1687,11 @@ impl CommunityService {
             .iter()
             .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
             .collect::<Result<_, _>>()?;
+        let names = self.names_beside(reader, &entries).await;
         Ok(pb::Entries {
             entries,
             head: Some(head),
+            names: names.map_err(Failure::from)?,
         })
     }
 
@@ -1680,6 +1709,8 @@ impl CommunityService {
         author: &PublicKey,
         device: &PublicKey,
         signed: &Signed,
+        // The sealed names the entry holds the hashes of ([`names`]).
+        names: &[Vec<u8>],
         claim_token: &str,
         relay: Option<&pb::Relay>,
         packages: Option<&pb::PublishKeyPackages>,
@@ -1726,6 +1757,9 @@ impl CommunityService {
             community::check_lengths(&entry, signed.body.len())
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
+        let change = entry.change.as_ref().ok_or_else(ApiError::malformed)?;
+        let names = hashed::check_brought(change, entry.sequence, names)
+            .map_err(|e| Failure::from(refused(&e)))?;
         // Nobody hands the community to somebody whose account here is
         // suspended or was deleted.
         let concerned = match &entry.change {
@@ -1783,6 +1817,7 @@ impl CommunityService {
             Some(_) => None,
             None => self.collects(c, Some(&entry), now).await?,
         };
+        let bytes = signed.encoded_len() + names.iter().map(|b| b.sealed.len()).sum::<usize>();
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
             // announced again.
@@ -1805,7 +1840,7 @@ impl CommunityService {
                 // Told to wait before told to catch up: an app catches up
                 // only so many times before it gives the change up.
                 _ => Err(collects
-                    .or_else(|| self.over_allowance(c, &entry, signer, voucher, signed, now))
+                    .or_else(|| self.over_allowance(c, &entry, signer, voucher, bytes, now))
                     .unwrap_or_else(|| {
                         refused(&EntryError::WrongSequence {
                             expected: c.head_sequence + 1,
@@ -1815,7 +1850,7 @@ impl CommunityService {
             };
         }
         if let Some(refusal) =
-            collects.or_else(|| self.over_allowance(c, &entry, signer, voucher, signed, now))
+            collects.or_else(|| self.over_allowance(c, &entry, signer, voucher, bytes, now))
         {
             return Err(refusal.into());
         }
@@ -1868,6 +1903,11 @@ impl CommunityService {
             }
             return Err(refused(&e).into());
         }
+        if own && c.lacks_name(change, entry.sequence, &names) {
+            return Err(
+                refused(&EntryError::Invalid("a name it is signed for didn't come")).into(),
+            );
+        }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -1890,20 +1930,20 @@ impl CommunityService {
             }
         }
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
-        match self
-            .commit_append(PendingAppend {
-                signed,
-                applied: &applied,
-                before: c,
-                next: &next,
-                author,
-                signer: &signer,
-                voucher,
-                submitted,
-                ip,
-            })
-            .await
-        {
+        let append = PendingAppend {
+            signed,
+            applied: &applied,
+            before: c,
+            next: &next,
+            author,
+            signer: &signer,
+            voucher,
+            submitted,
+            ip,
+            hashes: hashed::hashes_of(change, entry.sequence),
+            names: &names,
+        };
+        match self.commit_append(&append).await {
             // By a rule of this server's own, as for the steps it brings, which
             // no app can know (put_off).
             Err(Failure::Refused(e))
@@ -1914,17 +1954,14 @@ impl CommunityService {
             }
             Err(Failure::Refused(e)) => Err(e.into()),
             Ok(Appended { dropped, steps }) => {
-                self.count(c, signed, voucher, &applied.effect, now);
-                // Sent under the lock, so members receive entries in order.
-                let event = Outgoing::to_members(
-                    self.space,
-                    [&*c, &next],
-                    pb::event::Event::EntryAppended(signed.clone()),
-                );
+                self.count(c, signed, bytes, voucher, &applied.effect, now);
+                let lacks = self.names_stored(&append);
+                let place = append.place();
                 let gone = gone_from(c, &next);
-                *c = next;
+                let before = std::mem::replace(c, next);
                 self.track(c, &applied.effect, &gone);
-                self.events.send(event);
+                // Sent under the lock, so members receive entries in order.
+                self.tell_entry(signed, [&before, c], place, &names, &lacks);
                 // Who joined, not who wrote it: an admin adds a bot.
                 if let Effect::MemberJoined(member) = &applied.effect {
                     self.events.devices_rejoined(self.space, *member, dropped);
@@ -2040,10 +2077,9 @@ impl CommunityService {
         entry: &pb::CommunityEntry,
         signer: PublicKey,
         voucher: Option<PublicKey>,
-        signed: &Signed,
+        bytes: usize,
         now: u64,
     ) -> Option<ApiError> {
-        let bytes = signed.encoded_len();
         let over = self
             .allowance
             .lock()
@@ -2119,12 +2155,13 @@ impl CommunityService {
         &self,
         state: &Community,
         signed: &Signed,
+        bytes: usize,
         voucher: Option<PublicKey>,
         effect: &Effect,
         now: u64,
     ) {
         let mut allowance = self.allowance.lock().expect("allowance lock");
-        allowance.count(state, signed, voucher, now);
+        allowance.count(state, signed, bytes, voucher, now);
         allowance.follow(effect, now);
     }
 
@@ -2211,7 +2248,7 @@ impl CommunityService {
         let chain = community
             .account(&applied.author)
             .ok_or_else(ApiError::malformed)?;
-        let brought = Brought {
+        let brought = append::Brought {
             steps: Some(chain.to_proto(0)),
             known: None,
             backed: false,

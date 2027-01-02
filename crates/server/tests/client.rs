@@ -284,7 +284,7 @@ impl Double {
             self.captured.borrow_mut().extend(texts);
         }
         match &mut frame.frame {
-            Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
+            Some(Frame::Event(pb::Event { event: Some(e), .. })) => match e {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
                 pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
                 pb::event::Event::GroupBehind(_) if self.drop_group_behind => return None,
@@ -2791,6 +2791,7 @@ fn announce(peer: &mut Peer, entry: &Signed) {
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::EntryAppended(entry.clone())),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -3456,7 +3457,7 @@ async fn attested_later(server: &TestServer, who: &Person, peer: &Peer, ahead_ms
         attestation: Some(signed),
     });
     pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space: 0,
     }
     .encode_to_vec()
@@ -7376,7 +7377,7 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
         ..Default::default()
     });
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(late) })),
+        frame: Some(Frame::Event(late.into())),
         space: 0,
     };
     let clock = bob_peer.clock();
@@ -7425,7 +7426,7 @@ async fn passed_on_in_a_group(change: impl Fn(&Community, u64) -> Change) {
     );
     let event = pb::event::Event::EntryAppended(odd);
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space,
     };
     let now = bob_peer.clock();
@@ -7487,7 +7488,7 @@ async fn a_move_signed_by_a_group_member_stops_no_one() {
     );
     let event = pb::event::Event::EntryAppended(entry);
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space,
     };
     for peer in [&mut owner_peer, &mut bob_peer] {
@@ -9328,6 +9329,7 @@ async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::Message(again.clone())),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -12044,6 +12046,7 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::Message(again)),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -12711,7 +12714,7 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
         let previous = Some(head.hash.try_into().unwrap());
         let entry = sign_entry(bob.signer(), head.sequence + 1, previous, now(), change);
         let (id, device) = (bob.id(), bob.device.public());
-        let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
+        let submitted = log.submit(&id, &device, &entry, &[], "", None, None, None, then);
         match submitted.await {
             Ok(_) => true,
             Err(moose_server::community::Failure::Refused(e))
@@ -15251,7 +15254,7 @@ async fn the_servers_log_holds_no_tag_name() {
                 tags: vec![pb::ForumTag {
                     id: 7,
                     name: name.into(),
-                    sealed_name: Default::default(),
+                    name_hash: Default::default(),
                 }],
             }),
             ..Default::default()

@@ -3,6 +3,7 @@ use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 mod accounts;
 mod beginning;
+mod hashed;
 mod parted;
 mod shadows;
 mod signers;
@@ -45,7 +46,7 @@ fn on(person: &Person, device: &SigningKey) -> Person {
 
 fn category(name: &str) -> PbChange {
     PbChange::CreateCategory(pb::CreateCategory {
-        sealed_name: Default::default(),
+        name_hash: Default::default(),
         name: name.into(),
         position: 0,
     })
@@ -2335,7 +2336,7 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         check_lengths(&entry, body.len())
     };
     type Make = fn(Vec<u8>) -> PbChange;
-    let sealed: [(Field, usize, Make); 15] = [
+    let sealed: [(Field, usize, Make); 8] = [
         (Field::CommunityName, 100, |v| {
             PbChange::Found(pb::Found {
                 sealed_name: v,
@@ -2348,47 +2349,6 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
                 ..Default::default()
             })
         }),
-        (Field::CategoryName, 100, |v| {
-            PbChange::CreateCategory(pb::CreateCategory {
-                sealed_name: v,
-                ..Default::default()
-            })
-        }),
-        (Field::CategoryName, 100, |v| {
-            PbChange::EditCategory(pb::EditCategory {
-                sealed_name: Some(v),
-                ..Default::default()
-            })
-        }),
-        (Field::ChannelName, 100, |v| {
-            PbChange::CreateChannel(pb::CreateChannel {
-                sealed_name: v,
-                ..Default::default()
-            })
-        }),
-        (Field::ChannelTopic, 1024, |v| {
-            PbChange::CreateChannel(pb::CreateChannel {
-                sealed_topic: v,
-                ..Default::default()
-            })
-        }),
-        (Field::ChannelTopic, 1024, |v| {
-            PbChange::EditChannel(pb::EditChannel {
-                sealed_topic: Some(v),
-                ..Default::default()
-            })
-        }),
-        (Field::TagName, 30, |v| {
-            PbChange::EditChannel(pb::EditChannel {
-                tags: Some(pb::ForumTags {
-                    tags: vec![pb::ForumTag {
-                        sealed_name: v,
-                        ..Default::default()
-                    }],
-                }),
-                ..Default::default()
-            })
-        }),
         (Field::RoleName, 100, |v| {
             PbChange::CreateRole(pb::CreateRole {
                 sealed_name: v,
@@ -2398,12 +2358,6 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
         (Field::RoleName, 100, |v| {
             PbChange::EditRole(pb::EditRole {
                 sealed_name: Some(v),
-                ..Default::default()
-            })
-        }),
-        (Field::BanReason, 1024, |v| {
-            PbChange::Ban(pb::Ban {
-                sealed_reason: v,
                 ..Default::default()
             })
         }),
@@ -3449,7 +3403,7 @@ fn tag(id: u32, name: &str) -> pb::ForumTag {
     pb::ForumTag {
         id,
         name: name.into(),
-        sealed_name: Vec::new(),
+        name_hash: Vec::new(),
     }
 }
 

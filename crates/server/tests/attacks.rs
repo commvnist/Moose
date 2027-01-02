@@ -38,7 +38,7 @@ fn told_status(app: &mut App, member: &Person, sealed: &[u8]) {
         sealed: sealed.to_vec(),
     };
     let event = pb::event::Event::StatusChanged(pb::StatusChanged { row: Some(row) });
-    let event = pb::Event { event: Some(event) };
+    let event = pb::Event::from(event);
     let now = app.clock();
     let frame = frame(Frame::Event(event));
     app.engine.receive(&frame, now).unwrap();

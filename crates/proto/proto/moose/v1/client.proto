@@ -18,6 +18,9 @@ message ClientState {
   bytes device_seed = 2;
   // The account this device is of, with its whole chain.
   Account account = 350;
+  // The names whose hashes the log holds, as far as this device was given
+  // them; those of changes not yet in the log have `place` 0.
+  repeated SealedName sealed_names = 351;
   // The community log, entry i at sequence i.
   repeated Signed log = 5;
   // The MLS store: every group's state and this device's key package

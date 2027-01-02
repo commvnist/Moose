@@ -110,6 +110,17 @@ pub fn check(key: &NamesKey) -> Check {
     digest[..CHECK].try_into().expect("8 of 32 bytes")
 }
 
+/// What an entry holds of a sealed name that travels beside it. The seal's
+/// random nonce goes into it too, so it tells neither a name that somebody
+/// guesses nor that two names are the same.
+pub fn hash_of(sealed: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"moose.v1 sealed-name")
+        .chain_update(sealed)
+        .finalize()
+        .into()
+}
+
 /// The kind of field a sealed value fills, bound into its seal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {

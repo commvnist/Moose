@@ -235,6 +235,7 @@ fn entries_that_bring_the_log_no_further_are_not_asked_for_again() {
             let old = pb::Entries {
                 entries: vec![built.log[0].clone()],
                 head: Some(head.clone()),
+                names: Vec::new(),
             };
             e.receive(&answered(id, Reply::Entries(old)), at).unwrap();
         }
@@ -328,7 +329,7 @@ fn a_head_the_log_comes_to_while_its_sender_is_asked_is_waited_for_no_longer() {
         let ordered = if same { entry } else { named("other") };
         let event = pb::event::Event::EntryAppended(ordered.clone());
         let frame = pb::ServerFrame {
-            frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+            frame: Some(Frame::Event(event.into())),
             space: 0,
         };
         e.receive(&frame.encode_to_vec(), T0 + 2_000).unwrap();
@@ -1062,6 +1063,7 @@ fn voice_frame(
     let frame = match (event, answer) {
         (Some(v), _) => Frame::Event(pb::Event {
             event: Some(pb::event::Event::VoiceChanged(v)),
+            names: Vec::new(),
         }),
         (None, Some((request_id, rooms))) => Frame::Response(pb::Response {
             request_id,
@@ -1191,6 +1193,7 @@ fn an_inbox_change_is_passed_on() {
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::InboxChanged(pb::InboxChanged {})),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -1275,6 +1278,7 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
     let entries = Reply::Entries(pb::Entries {
         head: Some(head.clone()),
         entries: state.log[early as usize + 1..].to_vec(),
+        names: Vec::new(),
     });
     let snapshot = state.encode_to_vec();
     for wrong_names in [true, false] {

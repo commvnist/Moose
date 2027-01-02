@@ -139,7 +139,7 @@ test("an ordinary edit of a channel whose name can't be read neither writes a na
 });
 
 test("an ordinary edit of a category or role whose name can't be read opens with none and writes none", async ({ page }) => {
-  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0, overwrites: [] }, { id: 8, name: "Books", position: 1, overwrites: [] }] });
+  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, canRead: true, position: 0, overwrites: [] }, { id: 8, name: "Books", canRead: true, position: 1, overwrites: [] }] });
   await page.getByRole("button", { name: `Edit category ${CLOSED}` }).click();
   const dialog = page.getByRole("dialog", { name: `Edit ${CLOSED}` });
   await expect(dialog.getByLabel("Category name")).toHaveValue("");
@@ -237,6 +237,15 @@ test("each name that can't be read says so, also beside those that can", () => {
   expect(waits.community!.channels.map((c) => [c.name, c.topic])).toEqual([["Loading…", ""], ["plans", ""]]);
   expect(waits.community!.members.map((m) => m.name)).toEqual(["Ada", "Someone 02020202"]);
   expect([hasUnread(waits), namesClosed(waits), namesClosed(readable(view, true))]).toEqual([true, false, true]);
+});
+
+test("a channel one can't see has no name, and none is waited for", () => {
+  const categories = [{ id: 7, name: "…", canRead: false, position: 0, overwrites: [] }];
+  const view = { community: community({ namesKey: "a2V5", channels: [{ ...channel(1, "…"), canView: false }, channel(2, "plans")], categories, roles: [] }) } as unknown as View;
+  const shown = readable(view, true);
+  expect(shown.community!.channels.map((c) => c.name)).toEqual(["Hidden channel", "plans"]);
+  expect(shown.community!.categories.map((c) => c.name)).toEqual(["Hidden category"]);
+  expect([hasUnread(shown), namesClosed(shown)]).toEqual([false, false]);
 });
 
 test("a channel opened against the rules says who did it, and sends only once asked to", async ({ page }) => {

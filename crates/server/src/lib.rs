@@ -171,7 +171,7 @@ impl Outgoing {
     ) -> Arc<Self> {
         let framed = events
             .into_iter()
-            .map(|(device, event)| (device, framed(space, pb::Event { event: Some(event) })));
+            .map(|(device, event)| (device, framed(space, event.into())));
         Self::of_each(space, framed.collect())
     }
 
@@ -194,8 +194,18 @@ impl Outgoing {
         self.each.get(device).unwrap_or(&self.frame)
     }
 
-    fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
-        let event = pb::Event { event: Some(event) };
+    /// As [`Self::to_these`], of an event that names go with, or of names
+    /// alone.
+    pub fn with_names(
+        space: u64,
+        members: std::collections::BTreeSet<moose_crypto::keys::PublicKey>,
+        event: pb::Event,
+    ) -> Arc<Self> {
+        Self::new(space, event, Audience::Members(Arc::new(members)))
+    }
+
+    fn new(space: u64, event: impl Into<pb::Event>, audience: Audience) -> Arc<Self> {
+        let event = event.into();
         let frame = framed(space, event.clone());
         Arc::new(Self {
             space,

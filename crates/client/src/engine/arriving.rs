@@ -8,8 +8,9 @@ use crate::*;
 impl Engine {
     // -- Events ---------------------------------------------------------------
 
-    pub(crate) fn event(&mut self, event: Option<pb::event::Event>) {
+    pub(crate) fn event(&mut self, event: pb::Event) {
         use pb::event::Event as E;
+        let pb::Event { event, names } = event;
         match event {
             // While fetching, the fetch brings it, but for one in the place of
             // an entry this log holds: only what follows that is fetched.
@@ -21,8 +22,11 @@ impl Engine {
             }
             Some(E::EntryAppended(entry)) => {
                 let changed = self.take_entry(&entry);
+                self.names_came(names);
                 self.after_entry(changed);
             }
+            None => self.names_came(names),
+            Some(E::NamesLacked(lacked)) => self.names_lacked(&lacked.hashes),
             Some(E::GroupBehind(b)) => {
                 // Readers changed, or a device that had no key packages of use
                 // published some: ask for every missing device again.
@@ -102,7 +106,6 @@ impl Engine {
                     self.heard_attestation(signer, &signed);
                 }
             }
-            _ => {}
         }
     }
 

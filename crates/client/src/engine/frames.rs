@@ -165,7 +165,7 @@ impl Engine {
             }
             Some(Frame::Event(e)) => {
                 self.news();
-                self.event(e.event);
+                self.event(e);
                 Ok(())
             }
             None => Err(ClientError::Malformed),
@@ -287,6 +287,7 @@ impl Engine {
             | Pending::Relay(..)
             | Pending::Attestations
             | Pending::Attest(..) => self.history_answered(pending, reply),
+            Pending::Names | Pending::GiveNames => self.names_answered(pending, reply),
             Pending::Presence
             | Pending::Statuses { .. }
             | Pending::Status { .. }
@@ -350,6 +351,8 @@ impl Engine {
             | Pending::OwnSteps { .. }
             | Pending::GiveSteps { .. } => self.session_refused(pending, e),
             Pending::LogAhead | Pending::LeftSegments { .. } => self.sign_in_refused(pending, e),
+            // Asked and given again with the next connection.
+            Pending::Names | Pending::GiveNames => Ok(()),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin

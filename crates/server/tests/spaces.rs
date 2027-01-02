@@ -344,7 +344,7 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
     a.space = 0;
     let ban = Change::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: bob.id().to_vec(),
         reason: "spam".into(),
     });
@@ -1223,7 +1223,7 @@ async fn an_unreadable_conversation_s_senders_are_forgotten_too() {
 
 /// Every table that holds something of a conversation, by the column naming
 /// which one.
-const STORED: [(&str, &str); 17] = [
+const STORED: [(&str, &str); 18] = [
     ("messages", "space"),
     ("slow_turns", "space"),
     ("deleted_sends", "space"),
@@ -1235,6 +1235,7 @@ const STORED: [(&str, &str); 17] = [
     ("key_packages", "space"),
     ("attestations", "space"),
     ("lost_entries", "space"),
+    ("log_names", "space"),
     ("member_presence", "space"),
     ("member_statuses", "space"),
     ("call_rooms", "space"),
@@ -1269,6 +1270,8 @@ async fn fill(pool: &PgPool, space: u64) {
              VALUES ($1, decode(repeat('07', 32), 'hex'), 0, 0, '\\x01')",
         "INSERT INTO lost_entries (space, hash, sequence, entry, giver)
              VALUES ($1, decode(repeat('07', 32), 'hex'), 1, '\\x01', '\\x01')",
+        "INSERT INTO log_names (space, hash, place, sealed)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 999, '\\x01')",
         "INSERT INTO member_presence (space, identity_key)
              VALUES ($1, decode(repeat('07', 32), 'hex'))",
         "INSERT INTO member_statuses (space, member, joined)

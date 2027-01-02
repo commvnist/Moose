@@ -503,6 +503,9 @@ impl History {
                     attestation: Some(vouch),
                 }),
                 key_packages: None,
+                // Another member's message brought it without: whoever has
+                // them gives them once the server asks.
+                names: Vec::new(),
             }),
         );
         Left::Nothing

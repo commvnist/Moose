@@ -141,6 +141,12 @@ or before isn't carried over by it: install anew.
   under **Settings › Profile**, and it changes everywhere.
 - **You have one name in each community,** not a name and a nickname. Who may
   change nicknames may change names.
+- **A hidden channel's name is hidden too.** The server gives the names of
+  channels and categories, topics, and the reasons of bans, kicks and time-outs
+  only to members who may see them. Before, every member's app was given all of
+  them and left them out. The audit log says of a channel you can't see only that
+  it changed. What this doesn't cover is in
+  [What the server knows](docs/what-the-server-knows.md).
 - **The server can't read automod's words and links any more.** Apps go by them
   as before.
 - **Friends are added by a friend link,** or from a community or group you are

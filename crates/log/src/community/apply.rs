@@ -1,5 +1,6 @@
 //! What an entry changes.
 
+use super::hashed::held;
 use super::*;
 
 pub(super) fn check_text(
@@ -15,8 +16,8 @@ pub(super) fn check_text(
     Ok(())
 }
 
-/// Whether `channel` may be given `tags` in place of its own.
-pub(super) fn check_tags(channel: &Channel, tags: &[pb::ForumTag]) -> Result<(), EntryError> {
+/// `tags` as `channel` keeps them, if it may be given them in place of its own.
+fn check_tags(channel: &Channel, tags: &[pb::ForumTag]) -> Result<Vec<Tag>, EntryError> {
     if !channel.forum {
         return Err(EntryError::Invalid("only a forum has tags"));
     }
@@ -30,7 +31,14 @@ pub(super) fn check_tags(channel: &Channel, tags: &[pb::ForumTag]) -> Result<(),
         }
         check_text(&tag.name, 1, MAX_TAG_NAME, "tag name")?;
     }
-    Ok(())
+    let tags = tags.iter().map(|tag| {
+        Ok(Tag {
+            id: tag.id,
+            name: tag.name.clone(),
+            name_hash: held(&tag.name_hash)?,
+        })
+    });
+    tags.collect()
 }
 
 pub(super) fn level_of(level: i32) -> Option<Verification> {
@@ -264,8 +272,8 @@ impl Community {
                 self.categories.insert(
                     cx.sequence,
                     Category {
+                        name_hash: held(&c.name_hash)?,
                         name: c.name,
-                        sealed_name: c.sealed_name,
                         position: c.position,
                         overwrites: BTreeMap::new(),
                     },
@@ -277,13 +285,14 @@ impl Community {
                 if let Some(name) = &c.name {
                     check_text(name, 1, MAX_NAME, "name")?;
                 }
+                let hash = held(&c.name_hash.unwrap_or_default())?;
                 let category = self
                     .categories
                     .get_mut(&c.category)
                     .ok_or(EntryError::NotFound("category"))?;
                 if let Some(name) = c.name {
                     category.name = name;
-                    category.sealed_name = c.sealed_name.unwrap_or_default();
+                    category.name_hash = hash;
                 }
                 if let Some(position) = c.position {
                     category.position = position;
@@ -312,6 +321,7 @@ impl Community {
                     id if self.categories.contains_key(&id) => Some(id),
                     _ => return Err(EntryError::NotFound("category")),
                 };
+                let (name_hash, topic_hash) = (held(&c.name_hash)?, held(&c.topic_hash)?);
                 self.channels.insert(
                     cx.sequence,
                     Channel {
@@ -321,8 +331,8 @@ impl Community {
                         kind,
                         name: c.name,
                         topic: c.topic,
-                        sealed_name: c.sealed_name,
-                        sealed_topic: c.sealed_topic,
+                        name_hash,
+                        topic_hash,
                         category,
                         position: c.position,
                         synced: category.is_some(),
@@ -370,9 +380,12 @@ impl Community {
                     .channels
                     .get_mut(&c.channel)
                     .ok_or(EntryError::NotFound("channel"))?;
-                if let Some(tags) = &c.tags {
-                    check_tags(channel, &tags.tags)?;
-                }
+                let tags = match &c.tags {
+                    None => None,
+                    Some(tags) => Some(check_tags(channel, &tags.tags)?),
+                };
+                let name_hash = held(&c.name_hash.unwrap_or_default())?;
+                let topic_hash = held(&c.topic_hash.unwrap_or_default())?;
                 if c.signed_until.is_some() && (conversation || channel.kind != ChannelKind::Text) {
                     return Err(EntryError::Invalid(
                         "only a community's text channel had `signed_until`",
@@ -381,22 +394,14 @@ impl Community {
                 let access_before = (channel.category, channel.synced);
                 if let Some(name) = c.name {
                     channel.name = name;
-                    channel.sealed_name = c.sealed_name.unwrap_or_default();
+                    channel.name_hash = name_hash;
                 }
                 if let Some(topic) = c.topic {
                     channel.topic = topic;
-                    channel.sealed_topic = c.sealed_topic.unwrap_or_default();
+                    channel.topic_hash = topic_hash;
                 }
-                if let Some(tags) = c.tags {
-                    channel.tags = tags
-                        .tags
-                        .into_iter()
-                        .map(|t| Tag {
-                            id: t.id,
-                            name: t.name,
-                            sealed_name: t.sealed_name,
-                        })
-                        .collect();
+                if let Some(tags) = tags {
+                    channel.tags = tags;
                 }
                 if let Some(position) = c.position {
                     channel.position = position;
@@ -786,7 +791,9 @@ impl Community {
                 self.require(&author, Permissions::KICK_MEMBERS)?;
                 self.require_member(&member)?;
                 self.require_above(&author, &member)?;
+                let reason = held(&c.reason_hash)?;
                 let effect = self.drop_member(member, false, cx.time);
+                self.keep_reason(cx.sequence, reason, None);
                 self.removed_by_others(&member, cx.sequence);
                 self.end_invites_of(&member);
                 Ok(effect)
@@ -803,17 +810,15 @@ impl Community {
                 } else if member == self.owner {
                     return Err(EntryError::Hierarchy);
                 }
+                let reason = held(&c.reason_hash)?;
                 let effect = self.drop_member(member, true, cx.time);
                 self.removed_by_others(&member, cx.sequence);
                 self.end_invites_of(&member);
                 // They may have been given the names key without joining.
                 self.names_key_due = true;
                 self.bans.insert(member, c.reason);
-                if c.sealed_reason.is_empty() {
-                    self.sealed_ban_reasons.remove(&member);
-                } else {
-                    self.sealed_ban_reasons.insert(member, c.sealed_reason);
-                }
+                self.drop_ban_reason(&member);
+                self.keep_reason(cx.sequence, reason, Some(member));
                 Ok(effect)
             }
             PbChange::Unban(c) => {
@@ -822,7 +827,7 @@ impl Community {
                 self.bans
                     .remove(&member)
                     .ok_or(EntryError::NotFound("ban"))?;
-                self.sealed_ban_reasons.remove(&member);
+                self.drop_ban_reason(&member);
                 if let Some(gone) = self.gone.get_mut(&member) {
                     gone.timeout_until = 0;
                 }
@@ -836,6 +841,7 @@ impl Community {
                 // An approval that doesn't hold reads as the plain timeout
                 // releases before approvals read it as (check_new).
                 let approve = c.approve && self.approval_holds(&member, c.until, cx.time);
+                let reason = held(&c.reason_hash)?;
                 let target = self.members.get_mut(&member).expect("checked");
                 if target.timeout_until == c.until {
                     return Err(EntryError::Invalid("the timeout changes nothing"));
@@ -844,6 +850,7 @@ impl Community {
                 if approve {
                     target.approved = true;
                 }
+                self.keep_reason(cx.sequence, reason, None);
                 Ok(Effect::None)
             }
             PbChange::SetNickname(c) => {

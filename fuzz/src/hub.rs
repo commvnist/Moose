@@ -280,8 +280,8 @@ impl Hub {
                 let all = self.log.as_ref().map_or(&[][..], |log| &log.entries);
                 Answer::Entries(pb::Entries {
                     entries: all.get(from..).unwrap_or_default().to_vec(),
-                    head: self.head(),
-                })
+                    head: self.head(), names: Vec::new(),
+})
             }
             Request::SubmitEntry(s) => {
                 if let Some(packages) = s.key_packages {
@@ -791,6 +791,7 @@ impl World {
             for event in events {
                 let event = pb::Event {
                     event: Some(event.clone()),
+                    names: Vec::new(),
                 };
                 self.send(side, Frame::Event(event));
             }

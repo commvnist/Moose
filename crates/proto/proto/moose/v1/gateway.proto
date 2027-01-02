@@ -71,6 +71,8 @@ message ClientFrame {
     GetSets get_sets = 131;
     DropSet drop_set = 132;
     GiveLost give_lost = 140;
+    GetNames get_names = 142;
+    GiveNames give_names = 143;
     GetLost get_lost = 141;
     GetSteps get_steps = 150;
     GiveSteps give_steps = 151;
@@ -174,6 +176,9 @@ message Ready {
   // (GetSteps), or gives those the server lacks (GiveSteps).
   uint32 account_number = 33;
   bytes account_head = 34;
+  // For members: hashes of names they may see that the server lacks since it
+  // was put back to an older state. Whoever has one gives it (GiveNames).
+  repeated bytes names_lacked = 37;
 }
 
 // A message numbered after `after`, up to and with `through`, is no longer on
@@ -209,6 +214,44 @@ message GetEntries {
 message Entries {
   repeated Signed entries = 1;
   Head head = 2;
+  // The names these entries hold the hashes of, as far as they still stand,
+  // the server has them and the asker may see them now.
+  repeated SealedName names = 3;
+}
+
+// A name of a channel or category, a topic, a tag's name, or the reason of a
+// ban, a removal or a time-out, sealed under the names key (moose-core
+// `names`). Entries hold its hash alone; the server gives it only to members
+// who may see that channel, or that reason, now.
+message SealedName {
+  // What it belongs to, by the sequence of the entry that made it: the
+  // channel or category, or the entry that gives the reason.
+  uint64 place = 1;
+  bytes sealed = 2;
+}
+
+// Members only: the sealed names with these hashes, 1 to 200 of them. Answered
+// with Names, which leave out those the server lacks, those replaced since and
+// those the asker may not see, without saying which is which.
+message GetNames {
+  repeated bytes hashes = 1;
+}
+
+message Names {
+  repeated SealedName names = 1;
+}
+
+// Members only: names that the server lacks since it was put back to an older
+// state (Ready.names_lacked, Event.names_lacked), 1 to 200 of them. It takes
+// those whose hash the log holds at their place, where the giver may see it,
+// and passes over the others.
+message GiveNames {
+  repeated SealedName names = 1;
+}
+
+// Hashes of names that the log holds and the server lacks.
+message NamesLacked {
+  repeated bytes hashes = 1;
 }
 
 // Members only, after the server was put back to an older state and went on
@@ -219,6 +262,9 @@ message Entries {
 // this member as it keeps of anybody.
 message GiveLost {
   repeated Signed entries = 1;
+  // The names these hold the hashes of, as far as the app has them. Only those
+  // who run the community get them back.
+  repeated SealedName names = 2;
 }
 
 // Members only: what members handed in with GiveLost, by sequence, after the
@@ -249,6 +295,10 @@ message SubmitEntry {
   // theirs that add a device), so members told of the entry can already add the
   // device to channel groups. Ignored for a relayed entry.
   PublishKeyPackages key_packages = 4;
+  // The sealed names the entry holds the hashes of, in any order. An entry of
+  // the submitter's own is refused without one that doesn't stand there yet;
+  // one given back may lack them. None may be there that it doesn't name.
+  repeated bytes names = 5;
 }
 
 message Relay {
@@ -896,6 +946,7 @@ message Response {
     SetOpened set_opened = 130;
     Sets sets = 131;
     Account account = 150;
+    Names names = 142;
   }
   reserved 80;
 }
@@ -1138,10 +1189,15 @@ message Event {
     TokensEnded tokens_ended = 123;
     CallKeysFrom call_keys = 122;
     LostGiven lost_given = 140;
+    // To members who may see them: whoever has one gives it (GiveNames).
+    NamesLacked names_lacked = 141;
     // To everybody who shares a space with the account: its newest steps.
     Account account_steps = 150;
   }
   reserved 80;
+  // Sealed names the receiver may see, of the entry in this event or, without
+  // one, of entries sent before.
+  repeated SealedName names = 90;
 }
 
 // Space 0, to the account's signed-in devices: their home inbox, vault or

@@ -993,6 +993,10 @@ enum Pending {
     StepsThere,
     GiveLost,
     GetLost,
+    /// Sealed names of what this member sees, and those the server lacks
+    /// (`names/beside.rs`).
+    Names,
+    GiveNames,
     Attestations,
     Attest(Signed),
     Presence,
@@ -1525,6 +1529,8 @@ fn kept_for(request: &Request) -> Keep {
         | Request::OpenSpace(_)
         | Request::GetHead(_)
         | Request::GetEntries(_)
+        | Request::GetNames(_)
+        | Request::GiveNames(_)
         | Request::GetAttestations(_)
         | Request::GetSteps(_)
         | Request::GiveSteps(_)

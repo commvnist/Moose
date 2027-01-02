@@ -162,6 +162,7 @@ impl Engine {
         if ready.lost_given {
             self.lost_was_given();
         }
+        self.names_lacked(&ready.names_lacked);
         self.compare_account(ready.account_number, &ready.account_head);
         self.session.holds_packages(&mut ready);
         // Sent on the last connection, they may have been stored.

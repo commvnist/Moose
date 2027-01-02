@@ -168,7 +168,8 @@ pub struct Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Category {
     pub name: String,
-    pub sealed_name: Vec<u8>,
+    /// The hash of the sealed name ([`hashed`]), if it is sealed.
+    pub name_hash: Option<Hash>,
     pub position: i64,
     pub overwrites: BTreeMap<Subject, Overwrite>,
 }
@@ -179,8 +180,8 @@ pub struct Tag {
     /// What posts name it by: not 0, and no other tag of the channel.
     pub id: u32,
     pub name: String,
-    /// The name sealed under the log's names key (crate::names), or empty.
-    pub sealed_name: Vec<u8>,
+    /// The hash of the sealed name ([`hashed`]), if it is sealed.
+    pub name_hash: Option<Hash>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,8 +189,10 @@ pub struct Channel {
     pub kind: ChannelKind,
     pub name: String,
     pub topic: String,
-    pub sealed_name: Vec<u8>,
-    pub sealed_topic: Vec<u8>,
+    /// The hashes of the sealed name and topic ([`hashed`]), if they are
+    /// sealed.
+    pub name_hash: Option<Hash>,
+    pub topic_hash: Option<Hash>,
     pub category: Option<Id>,
     pub position: i64,
     /// A text channel shown as a forum: its top-level messages are posts
@@ -376,8 +379,9 @@ pub struct Community {
     pub channels: BTreeMap<Id, Channel>,
     pub members: BTreeMap<PublicKey, Member>,
     pub bans: BTreeMap<PublicKey, String>,
-    /// Ban reasons sealed under the names key, beside `bans`.
-    pub sealed_ban_reasons: BTreeMap<PublicKey, Vec<u8>>,
+    /// The reasons given for bans, removals and time-outs, by the sequence of
+    /// the entry that gives each.
+    pub reasons: hashed::Reasons,
     pub invites: BTreeMap<Hash, Invite>,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
@@ -526,7 +530,7 @@ impl Community {
             channels: BTreeMap::new(),
             members,
             bans: BTreeMap::new(),
-            sealed_ban_reasons: BTreeMap::new(),
+            reasons: BTreeMap::new(),
             invites: BTreeMap::new(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
@@ -841,6 +845,7 @@ pub mod beginning;
 mod benchmark;
 mod entry;
 mod fresh;
+pub mod hashed;
 mod hidden;
 mod later_fields;
 mod lengths;

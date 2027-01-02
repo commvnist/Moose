@@ -12,6 +12,7 @@ impl Engine {
                 return;
             }
         }
+        self.names_came(e.names);
         let behind = match (&self.replay.community, &e.head) {
             (Some(c), Some(head)) => c.head_sequence < head.sequence,
             (None, Some(_)) => true,
@@ -185,6 +186,7 @@ impl Engine {
             }
         };
         self.replay.log.push(entry.clone());
+        self.names.entry_landed(&decoded);
         if self.restoring.parted.is_some() {
             // Others know what this log lacks.
             self.parted_goes_on(entry);

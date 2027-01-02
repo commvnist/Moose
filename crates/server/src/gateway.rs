@@ -779,6 +779,7 @@ async fn opened_ready(
         // At the sign-in alone.
         account_number: 0,
         account_head: Vec::new(),
+        names_lacked: community.names_lacked(&session.identity).await,
     }
 }
 
@@ -1033,6 +1034,7 @@ async fn run(
             lost_given: member && app.community.holds_lost().await,
             account_number: chain.number(),
             account_head: chain.head().to_vec(),
+            names_lacked: app.community.names_lacked(&session.identity).await,
         };
         if through_door
             && member
@@ -1546,12 +1548,23 @@ async fn handle(
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
             Err(f) => to.failure(id, f),
         },
-        Request::GiveLost(g) => match community.give_lost(&session.identity, &g.entries).await {
+        Request::GiveLost(g) => match community
+            .give_lost(&session.identity, &g.entries, &g.names)
+            .await
+        {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
-        Request::GetLost(g) => match community.lost(g.skip).await {
+        Request::GetLost(g) => match community.lost(&session.identity, g.skip).await {
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetNames(g) => match community.names(&session.identity, &g.hashes).await {
+            Ok(names) => to.reply(id, Reply::Names(names)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GiveNames(g) => match community.give_names(&session.identity, &g.names).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
         Request::SubmitEntry(s) => {
@@ -1592,6 +1605,7 @@ async fn handle(
                     &session.identity,
                     &session.device,
                     &entry,
+                    &s.names,
                     &s.claim_token,
                     s.relay.as_ref(),
                     s.key_packages.as_ref(),

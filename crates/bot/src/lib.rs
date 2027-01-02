@@ -1132,7 +1132,7 @@ impl Session<'_> {
         let community = self.engine.community();
         let named = community.and_then(|c| c.channels.get(&channel)).map(|c| {
             let field = names::Field::ChannelName;
-            names::show(self.engine.names_keys(), field, &c.name, &c.sealed_name)
+            (self.engine.names_keys()).show_at(field, &c.name, channel, c.name_hash.as_ref())
         });
         named.unwrap_or_default()
     }

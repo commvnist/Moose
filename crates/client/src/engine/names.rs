@@ -144,6 +144,65 @@ impl Engine {
         let (names, around, out) = self.names_parts();
         names.refresh_for_take(&around, out, standing);
         self.name_closed_again();
+        self.ask_beside();
+    }
+
+    /// Asks for the names of what this member sees and this device lacks.
+    fn ask_beside(&mut self) {
+        let me = self.identity();
+        if !self.signed_in() || !self.member() || self.fetching_entries() || self.log_differs() {
+            return;
+        }
+        let Some(c) = &self.replay.community else {
+            return;
+        };
+        for ask in self.names.asks_beside(c, &me) {
+            self.request(Pending::Names, Request::GetNames(ask));
+        }
+    }
+
+    /// The names module, for those that send entries of their own.
+    pub(crate) fn names(&self) -> &Names {
+        &self.names
+    }
+
+    pub(crate) fn names_mut(&mut self) -> &mut Names {
+        &mut self.names
+    }
+
+    /// Sealed names came, by themselves or with entries of the log.
+    pub(crate) fn names_came(&mut self, names: Vec<pb::SealedName>) {
+        let Some(c) = self.replay.community.as_ref().filter(|_| !names.is_empty()) else {
+            return;
+        };
+        if self.names.take_beside(c, names) {
+            self.keep(Keep::State);
+            self.out.tell(Event::CommunityChanged);
+        }
+    }
+
+    /// The server lacks names, since it was put back to an older state.
+    pub(crate) fn names_lacked(&mut self, hashes: &[Vec<u8>]) {
+        self.names.server_lacks(hashes, self.out.clock.now_ms);
+    }
+
+    pub(crate) fn give_names_tick(&mut self) {
+        for names in self.names.gives_beside(self.out.clock.now_ms) {
+            self.request(Pending::GiveNames, Request::GiveNames(names));
+        }
+    }
+
+    pub(crate) fn names_answered(
+        &mut self,
+        pending: Pending,
+        reply: Reply,
+    ) -> Result<(), ClientError> {
+        match (pending, reply) {
+            (Pending::Names, Reply::Names(names)) => self.names_came(names.names),
+            (Pending::GiveNames, Reply::Ok(_)) => {}
+            _ => return Err(ClientError::Malformed),
+        }
+        Ok(())
     }
 
     /// Writes this person's own name again where nobody who came with the
