@@ -1,68 +1,34 @@
 use moose_proto::v1::community_entry::Change;
 
 use super::*;
-use moose_crypto::keys::Signer;
-use moose_identity::address::Address;
-use moose_identity::identity::{
-    DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
-    revoke_device, sign_document,
-};
-use moose_identity::secrets::Secrets;
+use moose_identity::testing::Person;
 use moose_log::community::sign_entry;
 
 const T0: u64 = 1_750_000_000;
 
-fn signer<'a>(identity: &SigningKey, device: &'a SigningKey) -> Signer<'a> {
-    Signer {
-        account: identity.public(),
-        device,
-    }
-}
-
 /// A community of one, with its names key.
 struct Place {
-    identity: SigningKey,
-    device: SigningKey,
+    person: Person,
     log: Community,
     key: NamesKey,
-    document: Signed,
 }
 
 impl Place {
     fn new() -> Self {
-        let (identity, device) = (SigningKey::generate(), SigningKey::generate());
-        Self::of(identity, device)
+        Self::of(Person::new())
     }
 
-    fn of(identity: SigningKey, device: SigningKey) -> Self {
-        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-        let document = sign_document(
-            &identity,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("ada@home.example").unwrap(),
-                display_name: "Ada".into(),
-                devices: vec![certificate],
-                revoked: vec![],
-                version: 1,
-            },
-        );
-        let (key, id) = names::new_key(Secrets::first(identity.to_seed()).newest());
+    fn of(person: Person) -> Self {
+        let (key, id) = names::new_key(person.secrets.newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(document.clone()),
+            steps: person.state.signed(),
             names_key_id: id.to_vec(),
             ..Default::default()
         });
-        let entry = sign_entry(signer(&identity, &device), 0, None, T0, found);
+        let entry = sign_entry(person.signer(), 0, None, T0, found);
         let (log, _) = Community::found(&entry).unwrap();
-        Self {
-            identity,
-            device,
-            log,
-            key,
-            document,
-        }
+        Self { person, log, key }
     }
 
     fn keys(&self) -> NamesKeys {
@@ -70,11 +36,11 @@ impl Place {
     }
 
     fn seal(&self, status: &Status) -> Option<Vec<u8>> {
-        seal(&self.log, &self.key, &self.device, status)
+        seal(&self.log, &self.key, &self.person.device, status)
     }
 
     fn open(&self, sealed: &[u8]) -> Option<Status> {
-        open(&self.log, &self.keys(), &self.identity.public(), sealed)
+        open(&self.log, &self.keys(), &self.person.id(), sealed)
     }
 }
 
@@ -165,7 +131,7 @@ fn a_status_counts_only_where_and_for_whom_it_was_set() {
     let status = |signer, change: fn(&mut pb::MemberStatus)| {
         sealed_by(&place, signer, Purpose::MemberStatus, Field::Status, change)
     };
-    assert!(place.open(&status(&place.device, |_| {})).is_some());
+    assert!(place.open(&status(&place.person.device, |_| {})).is_some());
     for (what, change) in [
         (
             "another place",
@@ -179,14 +145,18 @@ fn a_status_counts_only_where_and_for_whom_it_was_set() {
             s.device = SigningKey::generate().public().to_vec();
         }),
     ] {
-        assert_eq!(place.open(&status(&place.device, change)), None, "{what}");
+        assert_eq!(
+            place.open(&status(&place.person.device, change)),
+            None,
+            "{what}"
+        );
     }
     let stranger = SigningKey::generate();
     assert_eq!(place.open(&status(&stranger, |_| {})), None);
     // Signed by a stranger in the name of the member's device.
     let mut body = pb::MemberStatus {
         place: place.log.root_hash[..16].to_vec(),
-        device: place.device.public().to_vec(),
+        device: place.person.device.public().to_vec(),
         ..Default::default()
     };
     body.text = "forged".into();
@@ -196,17 +166,14 @@ fn a_status_counts_only_where_and_for_whom_it_was_set() {
 
     let sealed = sealed_by(
         &place,
-        &place.device,
+        &place.person.device,
         Purpose::Message,
         Field::Status,
         |_| {},
     );
     assert_eq!(place.open(&sealed), None);
     // A row of the same person's in another community.
-    let elsewhere = Place::of(
-        SigningKey::from_seed(&place.identity.to_seed()),
-        SigningKey::from_seed(&place.device.to_seed()),
-    );
+    let elsewhere = Place::of(place.person.clone());
     let theirs = elsewhere.seal(&holiday()).unwrap();
     assert_eq!(place.open(&theirs), None);
     // Given for another member.
@@ -218,14 +185,14 @@ fn a_status_counts_only_where_and_for_whom_it_was_set() {
     // More than a status takes, whatever fills it.
     let mut body = pb::MemberStatus {
         place: place.log.root_hash[..16].to_vec(),
-        device: place.device.public().to_vec(),
+        device: place.person.device.public().to_vec(),
         ..Default::default()
     }
     .encode_to_vec();
     // A field no app knows, of 600 bytes.
     body.extend([0xfa, 0x7f, 0xd8, 0x04]);
     body.extend([0; 600]);
-    let signed = place.device.sign(Purpose::MemberStatus, body);
+    let signed = place.person.device.sign(Purpose::MemberStatus, body);
     let large = names::seal(&place.key, Field::Status, &signed.encode_to_vec());
     assert!(place.keys().open(Field::Status, &large).is_some());
     assert_eq!(place.open(&large), None);
@@ -236,24 +203,12 @@ fn what_a_removed_device_set_goes_with_it() {
     let mut place = Place::new();
     let sealed = place.seal(&holiday()).unwrap();
     assert_eq!(place.open(&sealed), Some(holiday()));
-    let phone = SigningKey::generate();
-    let next = next_document(&place.identity, &place.document, |content| {
-        let certificate = issue_device_certificate(&place.identity, phone.public(), "Phone", 2);
-        add_device(content, &certificate);
-        revoke_device(content, &place.device.public());
-    })
-    .unwrap();
-    let update = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(next),
-    });
+    let lost = place.person.device.public();
+    place.person.device = place.person.add_device();
+    place.person.remove(&lost);
+    let update = Change::Account(place.person.state.to_proto(1));
     let head = Some(place.log.head_hash);
-    let entry = sign_entry(
-        signer(&place.identity, &place.device),
-        1,
-        head,
-        T0 + 1,
-        update,
-    );
+    let entry = sign_entry(place.person.signer(), 1, head, T0 + 1, update);
     place.log.apply(&entry).unwrap();
     assert_eq!(place.open(&sealed), None);
 }
@@ -283,7 +238,7 @@ fn a_status_ends_at_its_times_by_each_of_its_parts() {
 #[ignore = "a measurement: run it with --release --nocapture"]
 fn measure_opening_10_000() {
     let place = Place::new();
-    let (keys, me) = (place.keys(), place.identity.public());
+    let (keys, me) = (place.keys(), place.person.id());
     let sealed: Vec<Vec<u8>> = (0..10_000)
         .map(|n| {
             let status = Status {
@@ -292,7 +247,7 @@ fn measure_opening_10_000() {
                 own_text: true,
                 ..Status::default()
             };
-            seal(&place.log, &place.key, &place.device, &status).unwrap()
+            seal(&place.log, &place.key, &place.person.device, &status).unwrap()
         })
         .collect();
     let start = std::time::Instant::now();

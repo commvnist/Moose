@@ -223,6 +223,13 @@ impl Community {
         }
     }
 
+    /// Whether `device` is `who`'s or was before it left their account, by what
+    /// this record knows: who wrote something back then.
+    pub fn ever_listed(&self, who: &PublicKey, device: &PublicKey) -> bool {
+        let account = self.account(who);
+        account.is_some_and(|a| a.device(device).is_some() || a.was_device(device))
+    }
+
     /// Whether `member`'s account, as this record knows it now, lists
     /// `device`: whether what it signs is theirs.
     pub fn lists_device(&self, member: &PublicKey, device: &PublicKey) -> bool {
