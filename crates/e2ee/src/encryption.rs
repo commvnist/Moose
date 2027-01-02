@@ -1752,7 +1752,7 @@ impl Carried {
     /// segment starts that one leads nowhere if nobody could follow the one
     /// before, so the last sure key goes first. So it does where the one right
     /// before is `alone`, the step at which whoever began the group was in it
-    /// by themselves: nobody else has that key.
+    /// by themselves, unless the group before gave everybody a sure key of it.
     fn before(&self, to: u64, alone: Option<u64>) -> Option<Before<'_>> {
         let last = to.checked_sub(1)?;
         let sure_below = |to: u64| {
@@ -1766,16 +1766,16 @@ impl Carried {
                 })
             })
         };
-        let after_alone = alone == Some(last);
-        if let Some(before) = after_alone.then(|| sure_below(last)).flatten() {
-            return Some(before);
-        }
         if let Some(key) = self.sure_key(last) {
             return Some(Before {
                 epoch: last,
                 key,
                 sure: true,
             });
+        }
+        let after_alone = alone == Some(last);
+        if let Some(before) = after_alone.then(|| sure_below(last)).flatten() {
+            return Some(before);
         }
         let mut held = self.keys.get(&last).into_iter().flatten();
         let unsure = held.find(|h| h.vouched_by.is_empty());

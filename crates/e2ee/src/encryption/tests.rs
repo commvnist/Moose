@@ -1576,6 +1576,15 @@ fn links_after_restore_lead_over_the_steps_that_are_lost() {
         panic!("no link over the step at which one person was alone");
     };
     assert_eq!((link.from_epoch, link.to_epoch), (7, 1_000));
+    // But not where the group before had that step too: its texts would be
+    // closed to who comes later.
+    group.uncarry(20).unwrap();
+    let kept = [7, 999].map(|epoch| HeldKey::confirmed(epoch, old));
+    group.carry(20, 999, 0, kept.to_vec());
+    let LinkFound::Lacking(link) = group.judge_links(0, 20, 1_000, &[]) else {
+        panic!("no link to the last step of the group before");
+    };
+    assert_eq!((link.from_epoch, link.to_epoch), (999, 1_000));
 }
 
 #[test]
