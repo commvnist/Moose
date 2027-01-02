@@ -62,7 +62,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::App;
-use crate::community::Failure;
+use crate::community::{Failure, REPLAY_PAGE};
 use crate::doors::{Give, Named};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
@@ -127,9 +127,6 @@ const MAX_ENTRIES: u64 = 100_000;
 /// copier holds while it first reads it: at `COPIES_AT_ONCE` copies, a quarter
 /// of a GiB per process.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
-/// Entries of a stored log read at once, 16 KiB each at most: a log is
-/// replayed page by page, so that several at once hold little.
-pub(crate) const REPLAY_PAGE: i64 = 500;
 /// The most groups and segments a conversation copied here may have: one
 /// segment for each time a channel moved to another group.
 const MAX_GROUP_ROWS: usize = 200_000;
