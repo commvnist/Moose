@@ -13,6 +13,9 @@
 //! `moosed notice` sends the owner's own address a test (`moose notice` asks);
 //! `moosed after-restore` readies a database that a backup was loaded into
 //! (`moose restore` asks);
+//! `moosed where-to` prints what this server is to say once it is closed, where
+//! its owner named another address, and `moosed closed` says that and nothing
+//! else (`moose export` asks for both);
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
 
@@ -38,7 +41,12 @@ commands:
   notice          send a test to the address in MOOSE_NOTICE_URL
   after-restore   ready the database named after it, which a backup was loaded
                   into, to take this server's place; then the Unix time at
-                  which the backup was made. Says what it lacks
+                  which the backup was made. Says what it lacks. With
+                  \"renamed\" last, the server goes on under MOOSE_DOMAIN
+  where-to        print what this server answers once it is closed, where its
+                  owner named another address; nothing where they didn't
+  closed          answer only that, from the file named after it; with check,
+                  exit 0 while that runs
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -56,7 +64,7 @@ async fn main() -> std::process::ExitCode {
         )
         .init();
     let command = std::env::args().nth(1);
-    // Help, the version and the front need no settings.
+    // Help, the version, the front and a closed server need no settings.
     match command.as_deref() {
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
@@ -67,6 +75,7 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         Some("front") => return front(std::env::args().skip(2).collect()).await,
+        Some("closed") => return closed(std::env::args().skip(2).collect()).await,
         _ => {}
     }
     let config = match Config::from_env() {
@@ -93,7 +102,8 @@ async fn main() -> std::process::ExitCode {
         Some("accounts") => accounts(&config).await,
         Some("notice") => notice(&config).await,
         Some("after-restore") => after_restore(&config).await,
-        Some("healthcheck") => healthcheck(&config).await,
+        Some("where-to") => where_to(&config).await,
+        Some("healthcheck") => healthcheck(config.listen.port()).await,
         Some("in-call") => in_call(&config).await,
         Some(other) => {
             eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
@@ -185,6 +195,71 @@ async fn front(args: Vec<String>) -> std::process::ExitCode {
     }
 }
 
+/// Prints what the closed server is to answer, in base64url, or nothing.
+async fn where_to(config: &Config) -> std::process::ExitCode {
+    use base64::Engine as _;
+    use moose_proto::Message as _;
+    match moose_server::moved::where_to(config).await {
+        Ok(moved) => {
+            if let Some(moved) = moved {
+                let text = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+                println!("moved {}", text.encode(moved.encode_to_vec()));
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("moosed: where this server goes couldn't be told: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Where the server, and a closed one, listens in its container.
+const PORT: u16 = 8080;
+
+/// `moosed closed <file>`: serves what [`where_to`] printed into the file, until
+/// it is stopped.
+async fn closed(args: Vec<String>) -> std::process::ExitCode {
+    use base64::Engine as _;
+    let (file, port) = match &args[..] {
+        [check] if check == "check" => return healthcheck(PORT).await,
+        [file] => (file, PORT),
+        // A test's.
+        [file, port] if port.parse::<u16>().is_ok() => (file, port.parse().unwrap_or(PORT)),
+        _ => {
+            eprintln!("usage: moosed closed <file>");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let moved = match std::fs::read_to_string(file).map(|said| text.decode(said.trim())) {
+        Ok(Ok(moved)) if !moved.is_empty() => moved,
+        _ => {
+            eprintln!("moosed: {file} doesn't say where this server went");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let web = std::env::var("MOOSE_WEB_DIR").unwrap_or_else(|_| "/usr/share/moose/web".into());
+    let https = port == PORT;
+    let routes = moose_server::moved::closed(moved, web.as_ref(), https);
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!(error = %e, port, "could not listen");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(port, "closed; saying where this server went");
+    let served = axum::serve(listener, routes).with_graceful_shutdown(stop_signal());
+    match served.await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "server stopped");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// Ctrl-C, or SIGTERM, which container runtimes send to stop a service.
 async fn stop_signal() {
     #[cfg(unix)]
@@ -248,19 +323,24 @@ async fn notice(config: &Config) -> std::process::ExitCode {
     }
 }
 
-/// `moosed after-restore <database> [<made>]`. Prints what the one in use holds
+/// `moosed after-restore <database> [<made>] [renamed]`. Prints what the one in use holds
 /// and the restored one doesn't: a count for each kind, and each file by name.
 async fn after_restore(config: &Config) -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut args: Vec<String> = std::env::args().skip(2).collect();
+    let renamed = args
+        .pop_if(|last| last == "renamed")
+        .map(|_| &config.domain);
     let (beside, made) = match &args[..] {
         [beside] => (beside, None),
         [beside, made] if made.parse::<i64>().is_ok() => (beside, made.parse().ok()),
         _ => {
-            eprintln!("usage: moosed after-restore <database> [<when the backup was made>]");
+            eprintln!(
+                "usage: moosed after-restore <database> [<when the backup was made>] [renamed]"
+            );
             return std::process::ExitCode::from(2);
         }
     };
-    match db::restored::ready(&config.database_url, beside, made).await {
+    match db::restored::ready(&config.database_url, beside, made, renamed).await {
         Ok(lost) => {
             println!("messages {}", lost.messages);
             println!("accounts {}", lost.accounts);
@@ -381,9 +461,9 @@ async fn in_call(config: &Config) -> std::process::ExitCode {
     }
 }
 
-async fn healthcheck(config: &Config) -> std::process::ExitCode {
+async fn healthcheck(port: u16) -> std::process::ExitCode {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.listen.port()));
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let check = async {
         let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
         stream

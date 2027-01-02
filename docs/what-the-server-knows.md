@@ -106,7 +106,7 @@ such as your network address, who sends each message signed in, and what is read
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `account_chains` | `account`, `seen_at`, `door_known` | Each account whose steps are here, and each bot's: its key, the day it last changed or signed in, and a hash of the private link its app last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after that day. |
-| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, and when the password or recovery key was changed. It holds no name of the person, and the names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
+| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, whether it says it is an app, a browser or a bot, and when the password or recovery key was changed. It holds no name of the person, and the names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
 | `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account renewed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
 
 ## Friends and invitations

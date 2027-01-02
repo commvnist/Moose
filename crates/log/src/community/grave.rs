@@ -73,6 +73,7 @@ impl<'a> View<'a> {
             offer_changed,
             deputy,
             deputy_changed,
+            address_changed,
             ..
         } = self.now;
         let now = (*kind, *owner, *offered_to, *offer_changed);
@@ -83,6 +84,7 @@ impl<'a> View<'a> {
         let (deputy, deputy_changed, begun) = self
             .was
             .map_or(now, |was| (was.deputy, was.deputy_changed, was.begun));
+        let addressed = self.was.map_or(*address_changed, |was| was.address_changed);
         let roles = self.order().iter().map(|id| RoleStands {
             id: *id,
             rights: self.rights(id).unwrap_or_default(),
@@ -98,6 +100,7 @@ impl<'a> View<'a> {
             owner,
             offered: named(offered_to, offer_changed),
             deputy: named(deputy, deputy_changed),
+            addressed,
             begun,
             roles: roles.collect(),
             people: { people.filter_map(|who| Some((*who, self.stands(who)?))) }.collect(),

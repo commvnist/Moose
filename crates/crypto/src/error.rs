@@ -4,7 +4,7 @@
 pub enum EncryptionError {
     #[error("malformed MLS or envelope data")]
     Malformed,
-    #[error("the device certificate does not belong to this device key")]
+    #[error("the credential does not name an account and this device's key")]
     BadCredential,
     #[error("a device in the group is not entitled by the log at the commit's head")]
     NotEntitled,

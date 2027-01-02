@@ -109,9 +109,23 @@ server sees is under [Security model](README.md#security-model).
   people said who have left since.
 - **A removed device** keeps what it read before. It gets no session, opens
   nothing of the account's vault that is written afterwards, and the password it
-  knew, with the account code it held, signs nobody in. It still holds the key
-  that signs the account's list of devices: a list that it signs brings it no
-  session and no vault, but may have to be put right.
+  knew, with the account code it held, signs nobody in. Nothing that it signs
+  counts any more, and it can't come back onto the account or let another
+  device in.
+- **A stolen device that wasn't removed yet** reads what you read, writes in
+  your name, lets other devices in, and kicks or deletes where you may. It
+  can't remove your other devices, change your password or recovery key, or
+  hand your community to anybody: each needs your password or your recovery
+  key. It holds your account code, though. Whoever has it and the server's
+  database can guess at a weak password without a limit.
+- **If your server is put back to a backup** from before you removed a device,
+  the removal counts again once one of your devices, or somebody who knew of
+  it, connects. Who has the removed device and your password from then, and
+  comes first, can take the account at that server.
+- **What you type in a browser** goes into a page that your server sent. Whoever
+  runs the server could change that page to read your password or your recovery
+  key. Your list of devices shows which are browsers, by their own word. The
+  apps bring their own page.
 - **Suspending more than six times in an hour,** each time for itself: what the
   seventh could send without a name ends with the next time there is room,
   within an hour. Banning the person from the community ends it at once.

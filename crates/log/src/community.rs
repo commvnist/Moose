@@ -385,6 +385,11 @@ pub struct Community {
     pub deputy: Option<PublicKey>,
     /// The sequence of the last entry by which somebody was named, or nobody.
     pub deputy_changed: u64,
+    /// Where the owner said last that the server is or will be
+    /// ([`pb::NewAddress`]); None where it stays.
+    pub new_address: Option<Addressed>,
+    /// The sequence of the last entry that said so.
+    pub address_changed: u64,
     /// When the owner took the community over, by their `TakeOver`'s own
     /// time; `None` for its founder.
     pub taken_over_at: Option<u64>,
@@ -555,6 +560,8 @@ impl Community {
             offer_changed: 0,
             deputy: None,
             deputy_changed: 0,
+            new_address: None,
+            address_changed: 0,
             taken_over_at: None,
             roles: Tracked::holding(roles),
             role_order: vec![EVERYONE],
@@ -912,6 +919,7 @@ fn brought(
     Ok(account)
 }
 
+pub mod address;
 mod apply;
 pub mod beginning;
 mod benchmark;
@@ -930,6 +938,7 @@ mod places;
 mod roles;
 mod shadow;
 mod undo;
+pub use address::Addressed;
 use apply::{check_text, level_of};
 pub use beginning::{Begun, Word};
 pub use benchmark::*;

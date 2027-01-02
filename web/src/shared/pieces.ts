@@ -121,6 +121,8 @@ export interface LastRenewal {
 export interface AccountDevice {
   readonly device: string;
   readonly label: string;
+  /// What it says it is.
+  readonly kind: "app" | "browser" | "bot";
   /// The counter of the saved lists it started with, where it said so.
   readonly startedFrom: number | null;
   /// In seconds.
@@ -160,6 +162,9 @@ export interface AccountInfo {
   readonly byPassword: BroughtKey | null;
   /// A device left it that knows its keys.
   readonly owesRenewal: boolean;
+  /// When a browser last came onto it or used one of its ways, in seconds,
+  /// unless an app renewed it since.
+  readonly browserAt: number | null;
   /// What its last renewal says of the vault's key and of what the home keeps.
   readonly vaultId: string | null;
   readonly kept: string | null;

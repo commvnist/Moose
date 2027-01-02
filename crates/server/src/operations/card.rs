@@ -62,6 +62,11 @@ impl ServerIdentity {
         self.key.public()
     }
 
+    /// What `sign` makes with this server's key.
+    pub(crate) fn signs<T>(&self, sign: impl FnOnce(&SigningKey) -> T) -> T {
+        sign(&self.key)
+    }
+
     /// A secret only this server has, the same in each of its processes,
     /// for the use `label` names.
     pub(crate) fn secret(&self, label: &[u8]) -> [u8; 32] {

@@ -24,7 +24,8 @@ use crate::{
     output::{Exit, Stands, Talk, Trouble},
     pipe::Out,
     restore::{self, Given},
-    run, settings,
+    run, sets,
+    settings::{self, Settings},
     state::{Store, Wanted},
     words::{Here, Source},
 };
@@ -33,6 +34,8 @@ use std::path::{Path, PathBuf};
 const NOT_MOVED: &str = "sudo moose start --not-moved";
 /// What a file is called until the server is closed.
 const HALF: &str = ".half-export";
+/// What the server says of where it goes holds its owners' accounts.
+const MOST_WHERE: usize = 8 << 20;
 /// Stays free where the file goes.
 const SPARE: u64 = 1 << 30;
 
@@ -113,7 +116,7 @@ fn export(machine: &Machine, talk: &Talk, to: &Source, here: Here) -> Told {
             return Err(open_again(machine, &mut store, to, stopped, fault));
         }
         // The end of it may have got there all the same.
-        close(machine);
+        close(machine, &ran);
         return Err(Trouble::new(
             format!(
                 "{domain} is closed here, and it isn't sure that all of it arrived: {}",
@@ -131,23 +134,47 @@ fn export(machine: &Machine, talk: &Talk, to: &Source, here: Here) -> Told {
         ));
         return Ok(());
     }
-    close(machine);
+    close(machine, &ran);
+    let says = run::says_where(machine).unwrap_or(false);
     talk.say(&format!(
-        "{domain} is closed here. On the other machine: sudo moose import {}",
+        "{domain} is closed here. On the other machine: sudo moose import {}{}",
         match to {
             Source::Dash => "-".into(),
             Source::File(path) => path.file_name().unwrap_or_default().to_string_lossy(),
-        }
+        },
+        if says { " --new-address <domain>" } else { "" }
     ));
+    if says {
+        talk.say("All that answers here from now on is what sends people's apps to the new address. Let this machine run until everybody is there.");
+    }
     talk.say(&format!("Only if it never ran there: {NOT_MOVED}"));
     Ok(())
 }
 
 /// The run each minute does what fails here.
-fn close(machine: &Machine) {
+fn close(machine: &Machine, settings: &Settings) {
     let _hold = machine.stop.hold();
-    if let Err(fault) = run::stop(machine, true) {
+    if let Err(fault) = run::stop(machine, true).and_then(|()| run::stand_closed(machine, settings))
+    {
         log::note(machine, &fault.what);
+    }
+}
+
+/// Keeps what this server is to say from then on, if its owner named another
+/// address. It is signed, and nothing in it is secret.
+fn keep_where_to(machine: &Machine) -> Done {
+    let project = sets::project(machine, &machine.places.current())?;
+    let said = machine
+        .docker
+        .run_service(&project, run::SERVER, &["where-to"], MOST_WHERE)
+        .map_err(|fault| fault.during("Where the server goes couldn't be read"))?;
+    let (folder, path) = (machine.places.moved(), machine.places.where_to());
+    match said.lines().find_map(|line| line.strip_prefix("moved ")) {
+        Some(moved) => {
+            machine.ensure_folder(&folder, Access::OPEN)?;
+            machine.put(&path, moved.trim().as_bytes(), Access::OPEN)
+        }
+        None => machine.files.remove_all(&folder),
     }
 }
 
@@ -179,6 +206,9 @@ fn write(
         run::stop(machine, false)?;
     }
     let made = backup::take(machine, store, Depth::Through)?;
+    if !keep_running {
+        keep_where_to(machine)?;
+    }
     let (folder, bytes) = gather(machine, &made)?;
     talk.say(&format!("Writing it out, {} MB", bytes.div_ceil(1_000_000)));
     let out = match to {
@@ -300,18 +330,25 @@ pub fn import(
     typed: &[String],
     from: &Source,
     key_file: Option<&Source>,
+    new_address: Option<&str>,
     settings: &[(String, String)],
 ) -> Exit {
     let talk = Talk::new(machine);
     match install::is_nothing(machine) {
         Ok(true) => {
             let asked = install::Asked {
+                domain: new_address,
                 from: Some(install::From::Export(from)),
                 key_file,
                 settings,
                 ..Default::default()
             };
             return install::command(machine, typed, &asked);
+        }
+        Ok(false) if new_address.is_some() => {
+            return talk.trouble(&Trouble::as_before(
+                "A server moves to another address only onto a machine where none is installed yet",
+            ));
         }
         Ok(false) if settings.is_empty() => {}
         Ok(false) => return talk.trouble(&Trouble::as_before(install::ONLY_NEW)),
