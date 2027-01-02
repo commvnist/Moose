@@ -715,7 +715,7 @@ With both machines on, and Docker installed on the new one, type this there:
 
 ```sh
 curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
-ssh old-machine sudo moose export - | sudo sh install.sh import -
+ssh root@old-machine moose export --close - | sudo sh install.sh import -
 ```
 
 The old server closes, and the new one goes on with all it had. Then point your

@@ -264,7 +264,8 @@ test_install_again() {
     curl -sSk -H 'Accept-Encoding: gzip, deflate, br, zstd' "https://$DOMAIN/assets/a-1.js" | cmp -s - "$WORK/image/app/assets/a-1.js.br" || fail "a browser isn't sent the Brotli copy"
     ok "the web app is sent as its release lists it"
 
-    does moose private on
+    typed "yes\n" "moose private on"
+    [ "$ended" = 0 ] || fail "private on: $said"
     ! shows_app "https://$DOMAIN/" || fail "strangers see a private server"
     does moose private link
     link="$(printf '%s\n' "$said" | grep -o "https://$DOMAIN/[A-Za-z0-9_-]*/" | head -n 1)"
@@ -354,7 +355,8 @@ test_backup() {
 test_move() {
     have_server
     says "on the old machine"
-    does moose export "$WORK/moved"
+    refuses "export --close -" moose export "$WORK/moved"
+    does moose export --close "$WORK/moved"
     refuses "another machine" moose start
     ok "exported, and the old one stays closed"
     typed "$DOMAIN\n" "moose uninstall --delete-data"

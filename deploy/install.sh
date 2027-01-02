@@ -14,7 +14,7 @@
 #   install.sh <domain> [NAME=value]...       a new server
 #   install.sh restore [<backup>|<folder>]    a new server from a backup
 #   install.sh import <file>|-                one that comes from another machine:
-#       ssh old-machine sudo moose export - | sudo sh install.sh import -
+#       ssh old-machine sudo moose export --close - | sudo sh install.sh import -
 #
 # MOOSE_SOURCE=<folder> or <address> takes the release from there, not from Moose's page,
 # and MOOSE_SOURCE=built:<folder> trusts what its owner built there: see
@@ -139,7 +139,7 @@ main() {
             cat >&2 <<'HELP'
 To install a Moose server: sudo sh install.sh chat.example.org
 From a backup:             sudo sh install.sh restore <folder> --key-file <file>
-From another machine:      ssh old-machine sudo moose export - | sudo sh install.sh import -
+From another machine:      ssh old-machine sudo moose export --close - | sudo sh install.sh import -
 HELP
             [ $# -gt 0 ] || exit 2
             exit 0
