@@ -39,7 +39,6 @@ impl Engine {
         }
         self.out.requests.capture_unanswered(self.member());
         self.out.requests.changes_outlast_the_connection();
-        self.outbox.renewing_disconnected(&mut self.out);
         Names::binding_disconnected(&mut self.out);
         self.out.requests.clear_request_connection();
         self.session.clear_relay_dates();

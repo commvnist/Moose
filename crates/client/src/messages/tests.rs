@@ -389,6 +389,7 @@ fn opened(r: &Read, nonce: [u8; 16], content: pb::Content) -> Opened {
         profile: Vec::new(),
         sealed_profile: Vec::new(),
         token_key: None,
+        tokens_ended: None,
         disappears_after: 0,
     }
 }

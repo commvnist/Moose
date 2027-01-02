@@ -25,7 +25,6 @@ impl Engine {
             .chain(self.session.unlisted_due_at())
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
-            .chain(self.renewing_wakeup())
             .chain(self.binding_wakeup())
             .chain(self.groups.wakeups())
             .chain(
@@ -79,7 +78,6 @@ impl Engine {
             }
         }
         self.names_key_due_tick();
-        self.renewing_tick();
         self.binding_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.

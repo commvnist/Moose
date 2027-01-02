@@ -74,6 +74,7 @@ impl Log {
 
     pub fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
         let change = PbChange::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Friends".into(),
@@ -176,6 +177,7 @@ pub fn kick(member: &Person) -> PbChange {
 
 pub fn ban(member: &Person) -> PbChange {
     PbChange::Ban(pb::Ban {
+        suspend: false,
         sealed_reason: Default::default(),
         member: member.id().to_vec(),
         reason: String::new(),

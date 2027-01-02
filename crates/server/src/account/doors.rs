@@ -1033,7 +1033,7 @@ impl Made {
                 if !i.revoked
                     && (i.expires_at == 0 || i.expires_at >= now)
                     && (i.max_uses == 0 || i.uses < i.max_uses)
-                    && !c.maker_banned(i)
+                    && !c.maker_out(i)
                 {
                     self.invite_spaces.push(signed(space));
                     self.invites.push(signed(i.created));

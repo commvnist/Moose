@@ -7,7 +7,6 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::{Clock, Out};
-use crate::outbox::renewing::Renewal;
 use crate::outbox::sealed::{CarriesNone, NotServed, Signing, Waiting};
 use crate::outbox::{Around, Outbox};
 use crate::session::Session;
@@ -170,6 +169,18 @@ impl Engine {
         outbox.text_plan(&around, out, channel, files, wake, count)
     }
 
+    /// What files of the server's own community are asked for with now.
+    pub fn read_pass(&mut self, now_ms: u64) -> ReadPass {
+        self.set_time(now_ms);
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.read_pass(&around, out)
+    }
+
+    /// The server answered 401 to `pass`: it ended or is used up.
+    pub fn read_pass_over(&mut self, pass: &[u8]) {
+        self.outbox.read_pass_over(pass);
+    }
+
     /// Announces the files waiting, each sealed where the wallet pays for it.
     pub(crate) fn start_uploads(&mut self) {
         let (outbox, around, out) = self.outbox_parts();
@@ -204,6 +215,7 @@ impl Engine {
     /// otherwise give one member tokens of another hour than everyone else,
     /// and know their texts by it.
     pub(crate) fn tokens_came(&mut self, answer: pb::SendTokens) {
+        self.tokens_ended(answer.ended);
         let (outbox, around, _) = self.outbox_parts();
         let came = outbox.tokens_came(&around, answer);
         // Before anything goes on: what is sealed next names it.
@@ -255,33 +267,24 @@ impl Engine {
         self.device.carry_no_token_key();
     }
 
-    /// The server asks for one.
-    pub(crate) fn asked_to_renew_rights(&mut self) {
-        let (differs, offline) = (self.log_differs(), self.appears_offline());
-        let (outbox, around, _) = self.outbox_parts();
-        outbox.asked_to_renew_rights(&around, differs, offline);
-    }
-
-    /// Whether one this app is about to write is still needed: nothing has
-    /// ended tokens since it was asked.
-    pub(crate) fn renewal_is_due(&self) -> bool {
-        let (differs, offline) = (self.log_differs(), self.appears_offline());
-        self.outbox
-            .renewal_is_due(&self.outbox_around(), differs, offline)
-    }
-
-    pub(crate) fn renewing_wakeup(&self) -> Option<u64> {
-        self.outbox
-            .renewing_wakeup(&self.outbox_around(), &self.out)
-    }
-
-    pub(crate) fn renewing_tick(&mut self) {
-        let (differs, offline) = (self.log_differs(), self.appears_offline());
-        let (outbox, around, out) = self.outbox_parts();
-        match outbox.renewing_tick(&around, out, differs, offline) {
-            Renewal::Nothing => {}
-            Renewal::Submit => self.submit_next(),
+    /// The server ended the tokens of before, and says so by `number`; 0
+    /// where it has none.
+    pub(crate) fn tokens_ended(&mut self, number: u64) {
+        if number == 0 {
+            return;
         }
+        let (outbox, around, out) = self.outbox_parts();
+        // Not `number` itself: an answer from before the newest rise may come
+        // after the word of it.
+        let held = outbox.tokens_ended(&around, out, number);
+        self.device.carry_tokens_ended(held);
+    }
+
+    /// Another member's message, stored at `stored`, names the number they
+    /// were told.
+    pub(crate) fn tokens_ended_heard(&mut self, number: Option<u64>, stored: u64) {
+        let (outbox, around, out) = self.outbox_parts();
+        outbox.tokens_ended_heard(&around, out, number, stored);
     }
 
     /// Why this member may not send a text in `channel` now under its slow

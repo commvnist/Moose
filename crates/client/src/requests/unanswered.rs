@@ -439,7 +439,6 @@ impl Asked {
         signed_in: bool,
     ) -> Self {
         let by_itself = renews_names_key
-            || crate::only_renews(&change)
             || match &change {
                 Change::Found(_)
                 | Change::Join(_)

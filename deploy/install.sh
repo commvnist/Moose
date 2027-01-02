@@ -2308,17 +2308,23 @@ take_backup() {
     [ "${free:-0}" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
     WHY_WORD=""
+    # Without the rows that say who wrote or read how much lately, and which
+    # tokens were spent: nobody needs them back, and a backup stays for long.
+    # After a restore every limit begins anew, and no token from before counts
+    # (after-restore.sql).
+    set -- --exclude-table-data=allowances --exclude-table-data=free_tokens \
+        --exclude-table-data=spent_tokens --exclude-table-data=read_passes
     # What is read back is all of what is on the disk, so a copy cut short or
     # damaged is found now. A pipe says only how its last part ended: .whole
     # says that the first did well too.
     if [ -n "$encrypts" ]; then
-        { postgres pg_dump -U moose -d moose --format=custom 2>> "$LOG" && : > "$part/.whole"; } | encrypted > "$part/postgres.dump.age" 2>> "$LOG" \
+        { postgres pg_dump -U moose -d moose --format=custom "$@" 2>> "$LOG" && : > "$part/.whole"; } | encrypted > "$part/postgres.dump.age" 2>> "$LOG" \
             && [ -f "$part/.whole" ] && rm "$part/.whole" || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
         { opened "$part/postgres.dump.age" "$PROBE" 2>> "$LOG" && : > "$part/.whole"; } | postgres pg_restore -f /dev/null 2>> "$LOG" \
             && [ -f "$part/.whole" ] && rm "$part/.whole" || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
         PROBE=""
     else
-        postgres pg_dump -U moose -d moose --format=custom > "$part/postgres.dump" 2>> "$LOG" \
+        postgres pg_dump -U moose -d moose --format=custom "$@" > "$part/postgres.dump" 2>> "$LOG" \
             || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
         postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
             || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"

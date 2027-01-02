@@ -229,7 +229,7 @@ impl Issuer {
         let period = tokens::period(now()) - self.hours_ago;
         let batches = asked.batches.iter().map(|b| {
             let class = Class::from_u32(b.class).unwrap();
-            let info = tokens::info(0, class, b.channel, self.rights, period);
+            let info = tokens::info(0, class, b.channel, (self.rights, 1), period);
             let issued = self.key.issue(&info, &b.blinded).unwrap();
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
@@ -239,6 +239,7 @@ impl Issuer {
         Some(Reply::SendTokens(pb::SendTokens {
             key: self.says.to_vec(),
             rights: self.rights,
+            ended: 1,
             period,
             batches: batches.collect(),
         }))

@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored,
-    Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
+    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, ReadPass,
+    Restored, Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
@@ -2639,6 +2639,25 @@ impl Session {
         ) as f64)
     }
 
+    /// What files of the server's own community are asked for with, in the
+    /// header `moose-pass`; undefined while it is on its way, and empty where
+    /// the server gives this member no more for now, and "clock" where this
+    /// device's clock is too far off.
+    pub fn read_pass(&mut self, now_ms: f64) -> Option<String> {
+        match self.engine.read_pass(now_ms as u64) {
+            ReadPass::Ready(pass) => Some(b64(&pass)),
+            ReadPass::Coming => None,
+            ReadPass::None => Some(String::new()),
+            ReadPass::ClockOff => Some("clock".into()),
+        }
+    }
+
+    /// The server answered 401 to `pass`.
+    pub fn read_pass_over(&mut self, pass: &str) -> Result<(), JsError> {
+        self.engine.read_pass_over(&unb64(pass)?);
+        Ok(())
+    }
+
     /// Asks for a release set ([`Engine::open_set`]); answered by a setOpened
     /// or setRefused event carrying the handle returned.
     pub fn open_set(&mut self, channel: f64, thread: f64, adds_to: f64) -> f64 {
@@ -3469,6 +3488,9 @@ impl Session {
             "joinLost": self.engine.restored() == Restored::JoinLost,
             "keysLost": self.engine.restored() == Restored::KeysLost,
             "keysReplaced": self.engine.restored() == Restored::Replaced,
+            // It is the server's own, whose moderators may suspend accounts
+            // there.
+            "ownServer": self.engine.space() == 0,
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
             // The largest file it takes, in bytes; 0: it hasn't said.

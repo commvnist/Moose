@@ -46,6 +46,9 @@ const DYNAMIC_TABLES = {
 
 /// Every SQL table and the one service that owns its writes.
 const OWNERS = {
+  allowances: "operations",
+  free_tokens: "delivery",
+  read_passes: "media",
   account_admissions: "account",
   account_member_keys: "account",
   account_notices: "account",
@@ -127,6 +130,7 @@ const OWNERS = {
   space_replicas: "community",
   spaces: "community",
   spent_tokens: "delivery",
+  tokens_ended: "delivery",
   takeovers: "community",
   ticket_nonces: "calls",
   token_key: "delivery",
@@ -275,6 +279,7 @@ const HISTORICAL_SQL = new Set([
   "media_usage",
   "senders_forgotten",
   "sign_in_places",
+  "tokens_ended",
 ]);
 
 const RESERVED = new Set([

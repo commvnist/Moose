@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_identity::helpers::{BOX_BYTES, SEALED_BYTES as SEALED, SET_ID_BYTES};
 use moose_e2ee::status::SEALED_BYTES;
+use moose_identity::helpers::{BOX_BYTES, SEALED_BYTES as SEALED, SET_ID_BYTES};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
@@ -45,6 +45,7 @@ pub fn requests() -> Seeds {
     };
     let payment = pb::TokenPayment {
         rights: 3,
+        ended: 2,
         period: 4,
         tokens: vec![pb::SendToken {
             input: vec![1; 32],

@@ -23,6 +23,7 @@ use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
 use crate::random_bytes;
+use crate::requests_table::{self, Who};
 use crate::spaces::Lookup;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
@@ -858,6 +859,22 @@ pub(crate) async fn opened_ready(
             true => 0,
             false => app.config.max_release_files,
         },
+        tokens_ended: tokens_ended(app, community).await,
+    }
+}
+
+/// The number that ends tokens of before, where there are tokens; 0 where
+/// there are none, or it can't be read: then the next fetch says it.
+async fn tokens_ended(app: &App, community: &CommunityService) -> u64 {
+    if community.is_conversation() {
+        return 0;
+    }
+    match crate::delivery::ended::current(&app.pool).await {
+        Ok(ended) => ended.number,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading which tokens ended failed");
+            0
+        }
     }
 }
 
@@ -1141,6 +1158,7 @@ async fn run(
             keys_replaced: !member && app.community.is_replaced(&session.identity).await,
             max_library_file: app.media.max_library_file(),
             max_release_files: app.config.max_release_files,
+            tokens_ended: tokens_ended(&app, &app.community).await,
         };
         if through_door
             && member
@@ -1571,42 +1589,10 @@ pub(crate) async fn answer_relayed(
 ) -> axum::body::Bytes {
     let to = To(frame.space);
     let id = frame.request_id;
-    let relayed = matches!(
-        frame.request,
-        Some(
-            Request::GetHead(_)
-                | Request::GetEntries(_)
-                | Request::SubmitEntry(_)
-                | Request::Attest(_)
-                | Request::PublishIdentity(_)
-                | Request::PublishKeyPackages(_)
-                | Request::ClaimKeyPackage(_)
-                | Request::ClaimKeyPackages(_)
-                | Request::SendCallKeys(_)
-                | Request::SubmitCommit(_)
-                | Request::GetCommits(_)
-                | Request::SendMessage(_)
-                | Request::GetHistory(_)
-                | Request::ClaimKeyringRequest(_)
-                | Request::GetWelcome(_)
-                | Request::GetAttestations(_)
-                | Request::GetPresence(_)
-                | Request::SetStatus(_)
-                | Request::GetStatuses(_)
-                | Request::JoinVoice(_)
-                | Request::GetVoice(_)
-                | Request::CreateUpload(_)
-                | Request::RemoveUpload(_)
-                | Request::OpenSet(_)
-                | Request::GetSets(_)
-                | Request::DropSet(_)
-                | Request::ClaimCommit(_)
-                | Request::GetSegments(_)
-                | Request::GetGroups(_)
-                | Request::CallPresence(_)
-                | Request::SetWake(_)
-        )
-    );
+    let relayed = frame
+        .request
+        .as_ref()
+        .is_some_and(|request| requests_table::of(request).relayed);
     let reply = if !relayed {
         to.error(id, &ApiError::malformed(), "not a request a home relays")
     } else {
@@ -1706,6 +1692,10 @@ async fn handle(
     let Some(request) = request else {
         return to.error(id, &ApiError::malformed(), "empty request");
     };
+    let rule = requests_table::of(&request);
+    if rule.of_account && to.0 != 0 {
+        return to.error(id, &ApiError::malformed(), "for space 0 alone");
+    }
     // A space that moved to another server is read here, never written:
     // its members follow it to the hub its log names. A failover is the
     // one write a replica takes, once its hub is out of reach. Space 0
@@ -1716,35 +1706,17 @@ async fn handle(
     let account = to.0 == 0
         && matches!(
             request,
-            Request::MoveSpace(_)
-                | Request::KeepReplica(_)
-                | Request::CreateSpace(_)
-                | Request::PreviewInvite(_)
-                | Request::PublishIdentity(_)
-                | Request::GetHostState(_)
-                | Request::AskHost(_)
+            Request::PreviewInvite(_) | Request::PublishIdentity(_)
         );
     if !failover
         && !account
-        && !matches!(
-            request,
-            Request::GetHead(_)
-                | Request::GetEntries(_)
-                | Request::GetAttestations(_)
-                | Request::GetCommits(_)
-                | Request::GetWelcome(_)
-                | Request::GetSegments(_)
-                | Request::GetGroups(_)
-                | Request::GetHistory(_)
-                | Request::GetPresence(_)
-                | Request::GetStatuses(_)
-                | Request::GetVoice(_)
-                | Request::LeaveReport(_)
-                | Request::GatherReports(_)
-        )
+        && !rule.once_moved
         && let Some(refusal) = community.moved_refusal().await
     {
         return to.error(id, &refusal, "moved away");
+    }
+    if rule.who == Who::Members && !community.is_member(&session.identity).await {
+        return to.error(id, &ApiError::not_a_member(), "asked by a non-member");
     }
     match request {
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
@@ -1794,9 +1766,6 @@ async fn handle(
             "set idle outside a connection's space 0",
         ),
         Request::GetHostState(_) => {
-            if to.0 != 0 {
-                return to.error(id, &ApiError::malformed(), "host state outside space 0");
-            }
             if community.is_owner(&session.identity).await {
                 return to.reply(
                     id,
@@ -1814,9 +1783,6 @@ async fn handle(
             to.error(id, &e, "host state asked by another")
         }
         Request::AskHost(a) => {
-            if to.0 != 0 {
-                return to.error(id, &ApiError::malformed(), "ask host outside space 0");
-            }
             if !community.is_owner(&session.identity).await {
                 let e = ApiError::new(
                     ErrorCode::NotPermitted,
@@ -1832,15 +1798,10 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::MoveSpace(m) => {
-            if to.0 != 0 {
-                return to.error(id, &ApiError::malformed(), "move space outside space 0");
-            }
-            match crate::moves::ask(app, session, &m).await {
-                Ok(state) => to.reply(id, Reply::MoveState(state)),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        Request::MoveSpace(m) => match crate::moves::ask(app, session, &m).await {
+            Ok(state) => to.reply(id, Reply::MoveState(state)),
+            Err(f) => to.failure(id, f),
+        },
         Request::LeaveReport(l) => {
             let Some(report) = l.report else {
                 return to.error(id, &ApiError::malformed(), "no report");
@@ -1858,19 +1819,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::KeepReplica(k) => {
-            if to.0 != 0 {
-                return to.error(id, &ApiError::malformed(), "keep replica outside space 0");
-            }
-            match crate::replicas::ask(app, session, &k).await {
-                Ok(state) => to.reply(id, Reply::ReplicaState(state)),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        Request::KeepReplica(k) => match crate::replicas::ask(app, session, &k).await {
+            Ok(state) => to.reply(id, Reply::ReplicaState(state)),
+            Err(f) => to.failure(id, f),
+        },
         Request::CreateSpace(c) => {
-            if to.0 != 0 {
-                return to.error(id, &ApiError::malformed(), "create space outside space 0");
-            }
             let Ok(kind) = pb::SpaceKind::try_from(c.kind) else {
                 return to.error(id, &ApiError::malformed(), "unknown space kind");
             };
@@ -1894,9 +1847,10 @@ async fn handle(
         Request::PreviewInvite(p) => {
             let now = now_seconds();
             let preview = if to.0 == 0 {
-                crate::account::preview_admitting(app, &p.code_hash, now).await
+                let asker = Some(&session.identity);
+                crate::account::preview_admitting(app, &p.code_hash, asker, now).await
             } else {
-                Ok(community.preview_invite(&p.code_hash, now).await)
+                Ok(community.preview_invite(&p.code_hash, false, now).await)
             };
             match preview {
                 Ok(Ok(preview)) => to.reply(id, Reply::InvitePreview(preview)),
@@ -2127,9 +2081,6 @@ async fn handle(
             Err(f) => to.failure(id, f),
         },
         Request::GetGroups(g) => {
-            if !community.is_member(&session.identity).await {
-                return to.error(id, &ApiError::not_a_member(), "groups by non-member");
-            }
             let groups = if g.at == 0 {
                 community.groups().await.0
             } else {
@@ -2206,15 +2157,10 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetAttestations(_) => {
-            if !community.is_member(&session.identity).await {
-                return to.error(id, &ApiError::not_a_member(), "attestations by non-member");
-            }
-            match community.attestations().await {
-                Ok(a) => to.reply(id, Reply::Attestations(a)),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        Request::GetAttestations(_) => match community.attestations().await {
+            Ok(a) => to.reply(id, Reply::Attestations(a)),
+            Err(f) => to.failure(id, f),
+        },
         Request::JoinVoice(j) => {
             match app
                 .calls
@@ -2246,19 +2192,11 @@ async fn handle(
                 Err(e) => to.error(id, &e, "call presence refused"),
             }
         }
-        Request::GetVoice(_) => {
-            if !community.is_member(&session.identity).await {
-                return to.error(id, &ApiError::not_a_member(), "voice by non-member");
-            }
-            match app.calls.voice(app, community, &session.device).await {
-                Ok(voice) => to.reply(id, Reply::Voice(voice)),
-                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
-            }
-        }
+        Request::GetVoice(_) => match app.calls.voice(app, community, &session.device).await {
+            Ok(voice) => to.reply(id, Reply::Voice(voice)),
+            Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
+        },
         Request::GetPresence(_) => {
-            if !community.is_member(&session.identity).await {
-                return to.error(id, &ApiError::not_a_member(), "presence by non-member");
-            }
             let identities = crate::presence::online(app, community)
                 .await
                 .into_iter()

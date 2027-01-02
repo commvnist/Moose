@@ -4,16 +4,16 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_crypto::tokens::{Blinded, Class, Token, TokenKey, info};
+use moose_e2ee::bot_commands::{self, CommandSecret};
+use moose_e2ee::report::{self, Listed};
 use moose_identity::account::{self, RecoveryOrder};
 use moose_identity::address::Host;
-use moose_log::automod;
-use moose_e2ee::bot_commands::{self, CommandSecret};
-use moose_log::community::open_card;
 use moose_identity::inbox::open_item;
-use moose_crypto::keys::{PublicKey, Purpose};
+use moose_log::automod;
+use moose_log::community::open_card;
 use moose_log::placement::{self, Load, Measurement, Placement};
-use moose_e2ee::report::{self, Listed};
-use moose_crypto::tokens::{Blinded, Class, Token, TokenKey, info};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 use sha2::{Digest, Sha256};
@@ -103,13 +103,13 @@ pub fn items(data: &[u8]) {
                 if let Ok(asked) = pb::GetSendTokens::decode(bytes) {
                     for batch in asked.batches.iter().take(2) {
                         let class = Class::from_u32(batch.class).unwrap_or(Class::Send);
-                        let info = info(1, class, batch.channel, 3, 4);
+                        let info = info(1, class, batch.channel, (3, 0), 4);
                         let _ = read("issued", key.issue(&info, &batch.blinded));
                     }
                 }
             }
             ISSUED => {
-                let info = info(1, Class::Send, CHANNEL, 3, 4);
+                let info = info(1, Class::Send, CHANNEL, (3, 0), 4);
                 let asked = Blinded::new(2);
                 let issued = key
                     .issue(&info, &asked.blinded)
@@ -138,7 +138,7 @@ pub fn items(data: &[u8]) {
                                 input,
                                 output: token.output,
                             };
-                            let made = key.check(&info(1, Class::Send, CHANNEL, 3, 4), &token);
+                            let made = key.check(&info(1, Class::Send, CHANNEL, (3, 0), 4), &token);
                             assert!(!made, "a made-up token was taken");
                             reached("payment");
                         }

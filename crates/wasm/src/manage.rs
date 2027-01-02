@@ -328,6 +328,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             sealed_reason: Default::default(),
             member: member(action)?,
             reason: optional_text(action, "reason").unwrap_or_default(),
+            suspend: action["suspend"].as_bool().unwrap_or_default(),
         }),
         "unban" => Change::Unban(pb::Unban {
             member: member(action)?,
@@ -626,8 +627,10 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
         .map(|(hash, i)| {
             let state = if i.revoked {
                 "cancelled"
-            } else if c.maker_banned(i) {
+            } else if c.bans.contains_key(&i.creator) {
                 "banned"
+            } else if c.maker_out(i) {
+                "removed"
             } else if i.max_uses != 0 && i.uses >= i.max_uses {
                 "used"
             } else if i.expires_at != 0 && now > i.expires_at {
@@ -756,10 +759,6 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::RotateWebhook(_) => ("changed a webhook's secret URL", None),
                 Change::DeleteWebhook(_) => ("deleted a webhook", None),
                 Change::Found(_) => ("founded the community", None),
-                // Written by their app itself, after a suspension.
-                Change::SetCommunity(c) if *c == pb::SetCommunity::default() => {
-                    (moose_client::RENEWED, None)
-                }
                 Change::SetCommunity(_) => ("changed the community", None),
                 Change::CreateCategory(_) => ("created a category", None),
                 Change::EditCategory(_) => ("edited a category", None),

@@ -354,7 +354,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         [report_key(&owner.device)]
     );
     let err = outsider_client.report_keys(channel).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 
     let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
@@ -373,7 +373,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         .report(channel, message, &[&owner])
         .await
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = alice_client
         .report(channel, message + 1000, &[&owner])
         .await

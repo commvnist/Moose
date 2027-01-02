@@ -98,7 +98,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
-            Some(E::RenewRights(_)) => self.asked_to_renew_rights(),
+            Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
             Some(E::IdentityUpdated(document)) => {
                 let own = moose_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
@@ -278,6 +278,7 @@ impl Engine {
                 self.offer_profile(&opened.identity, plain, sealed, &written);
                 if opened.identity != self.identity() {
                     self.outbox.token_key_heard(&mut self.out, opened.token_key);
+                    self.tokens_ended_heard(opened.tokens_ended, m.server_time);
                     if let Some(slot) = slot {
                         self.heard_beside(slot, opened.identity);
                     }

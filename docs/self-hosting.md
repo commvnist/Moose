@@ -1202,7 +1202,9 @@ at night are off from then on. To go back, use `sudo moose rollback`.
 
 ### What the server keeps about people
 
-By default the server keeps as little as it can about who uses it. It writes
+[What the server knows](what-the-server-knows.md) lists all that is in its
+database. In short: by default the server keeps as little as it can about who
+uses it. It writes
 no client's network address to its logs or its database, and when someone
 deletes a friend request or invite from their inbox, it forgets who sent it.
 Caddy keeps no log of visits. It notes a request only when it fails on the
@@ -1268,19 +1270,16 @@ what its devices hold. It is also taken out of calls this server holds,
 sends no friend requests to people here, and webhooks it made take nothing
 meanwhile. A bot it added goes on, as an account of its own.
 
-A changed app could still send a few messages or files without a name, which
-it prepared before. The app of an owner or anyone else who may manage the
-community ends that within seconds, by itself, if it is open and they don't
-appear offline; the list of
-changes says so. If none is, it ends once one opens, after an hour and five
-minutes at the latest, or as soon as someone removes the person from the
-community. The same goes for a device removed from an account that has had more
-than 100 devices removed, twice an hour at most.
+What a changed app prepared before, to send to this server's community without
+a name or to open its files, is refused from that moment too. Files of
+conversations whose links it kept still open. That works six times an hour: where you
+suspend accounts at more than six different times within an hour, it may take
+up to an hour for the seventh. Banning the person from the community always
+works at once.
 
-Suspensions of the same moment end together. An app writes at most six such
-changes an hour in a community, so where you suspend members of it at more
-than six different times within an hour, the seventh may wait for up to an
-hour. Removing the person from the community needs no such change.
+Whoever may ban somebody from this server's community can suspend their
+account in the same step, which the app suggests. Unbanning them lets the
+account in again, unless you suspended it here yourself.
 
 What the person's friends were asked for, to get the account back, ends, and
 nothing new is taken while the account is suspended. The friends stay chosen.
@@ -1387,9 +1386,11 @@ Each member may also send 600 texts an hour in a community, and a new member
 one for each 4 KiB begun, and one that changes how a post is listed as four
 more. One over the limit waits in the app and goes by itself, signed in, so the
 server keeps its sender for 7 days. Bots, webhooks,
-deletions and conversations are not counted. Like the other allowances, this
-is counted in memory: a restart gives it anew, and a server of several
-processes counts in each. After a community has moved to another server,
+deletions and conversations are not counted. This and the other hourly limits
+are counted in the database, so a restart gives nobody more. What is kept of
+each is only when it will be whole again, for an hour at most (a day for
+invites), under a hash that the database alone can't tie to a member, and
+backups leave it out. After a community has moved to another server,
 everybody in it without a role counts as new there for a day.
 
 A device that is connected gets messages directly and isn't woken. When one

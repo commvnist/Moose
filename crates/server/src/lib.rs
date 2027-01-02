@@ -35,12 +35,15 @@ pub mod notify;
 pub use notify::{missed, push, push_line};
 pub mod open_files;
 pub mod operations;
+pub(crate) use operations::allowances;
+#[doc(hidden)]
+pub use operations::allowances::mark as counted_as;
 pub use operations::{asks, budget, config, health, host, limits, trouble, upkeep};
 pub mod presence;
 pub use presence::status;
-pub mod renewal;
 pub mod reports;
 pub mod requests;
+pub mod requests_table;
 mod told;
 mod turns;
 pub mod web;
@@ -435,6 +438,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     )
     .await?;
     let places = places::Places::load(&config.media_dir)?;
+    allowances::count_under(places.derived(b"moose.v1 allowances"));
     let shares = media.shares.clone();
     let clock = expiry::Clock::start(&pool, gateway::now_seconds()).await?;
     let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares, clock);
@@ -916,8 +920,8 @@ pub async fn serve(
     let ended = kept("closing suspended accounts' connections", |app| {
         Box::pin(async move { operator::watch(&app).await })
     });
-    let renewing = kept("asking for new rights", |app| {
-        Box::pin(async move { renewal::watch(&app).await })
+    let tokens_ended = kept("ending tokens", |app| {
+        Box::pin(async move { delivery::ended::watch(&app).await })
     });
     let app_for_leave = app.clone();
     let expiring = app.clone();
@@ -1017,6 +1021,7 @@ pub async fn serve(
                         relay::expire(&expiring.pool),
                     )
                     .await;
+                    step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
                         "forgetting spent send tokens",
                         sealed::expire(&expiring.pool, gateway::now_seconds()),
@@ -1256,7 +1261,7 @@ pub async fn serve(
     looked.abort();
     runs.abort();
     ended.abort();
-    renewing.abort();
+    tokens_ended.abort();
     emptied.abort();
     copies.abort();
     lacking.abort();

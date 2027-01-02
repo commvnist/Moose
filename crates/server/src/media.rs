@@ -15,6 +15,7 @@
 //! meets it, and nobody can take the last of it.
 
 pub mod library;
+pub(crate) mod passes;
 pub mod pieces;
 pub mod sent;
 pub mod sets;
@@ -43,6 +44,7 @@ use sqlx::{PgPool, Row};
 use tokio::io::AsyncWriteExt;
 
 use crate::App;
+use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
@@ -105,12 +107,12 @@ pub struct Media {
     /// The largest library file in force, before padding and sealed.
     max_library_file: u64,
     max_library_sealed: u64,
-    /// Bytes of library uploads each identity may still start, per process.
-    library_allowance: Limiter<PublicKey>,
+    /// Bytes of library uploads each identity may start.
+    library_allowance: Allowance,
     /// All files together, sealed.
     cap: u64,
-    /// Upload bytes each identity may still start, per process.
-    allowance: Limiter<PublicKey>,
+    /// Upload bytes each identity may start.
+    allowance: Allowance,
     /// What one holds at most, refilled each hour.
     per_hour: f64,
     /// This server's alone, the same in each of its processes
@@ -277,10 +279,10 @@ impl Media {
             max_file_mb,
             max_library_file,
             max_library_sealed,
-            library_allowance: Limiter::new(library_per_hour / 3600.0, library_per_hour),
+            library_allowance: Allowance::everywhere(What::LibraryUploads, library_per_hour),
             cap,
             secret,
-            allowance: Limiter::new(per_hour / 3600.0, per_hour),
+            allowance: Allowance::everywhere(What::Uploads, per_hour),
             per_hour,
             shares,
             nearly_full: AtomicBool::new(false),
@@ -320,13 +322,17 @@ impl Media {
 
     /// Charges `bytes` of sealed uploads to `member`'s upload allowance, if
     /// it holds them: as many as signed in ([`Media::costs`]).
-    pub(crate) async fn charge(&self, member: &PublicKey, bytes: u64) -> Result<bool, ServerError> {
+    pub(crate) async fn charge(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        member: &PublicKey,
+        bytes: u64,
+    ) -> Result<bool, sqlx::Error> {
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         let amount = self.costs(bytes, used as u64);
-        let now = Instant::now();
-        Ok(self.allowance.take_amount(member, now, amount).is_ok())
+        Ok(self.allowance.take(tx, member, amount).await?.is_ok())
     }
 
     /// Whether `size` more bytes of copies from `from` fit within the share
@@ -387,6 +393,9 @@ impl Media {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
+        // Held until it is stored, as every write is: also a sealed one's
+        // community may have moved.
+        let _gate = community.write_gate().await?;
         let library = community.is_library(c.channel).await;
         let max_sealed = if library {
             self.max_library_sealed
@@ -559,8 +568,9 @@ impl Media {
                 (&self.allowance, self.costs(c.size, used as u64))
             };
             allowance
-                .take_amount(&session.identity, Instant::now(), costs)
-                .map_err(|wait| {
+                .take(&mut tx, &session.identity, costs)
+                .await?
+                .map_err(|Wait(wait)| {
                     ApiError::new(
                         ErrorCode::RateLimited,
                         format!(
@@ -992,9 +1002,12 @@ impl Media {
     }
 
     /// Serves a blob's sealed bytes to the holder of its read secret, while
-    /// a stored message names it; 404 otherwise, whatever the reason.
+    /// a stored message names it; 404 otherwise, whatever the reason. One of
+    /// this server's community is given for a pass ([`passes`]) alone; 401
+    /// says to come back with a new one.
     async fn get(
         &self,
+        app: &App,
         id: [u8; 16],
         space: Option<i64>,
         misses: &Limiter<String>,
@@ -1017,6 +1030,15 @@ impl Media {
             }
             Err(e) => return internal(e),
         };
+        let pass = match self.of_the_community(&id).await {
+            Ok(false) => None,
+            Ok(true) => match passes::shown(app, request.headers()).await {
+                Ok(pass) => Some(pass),
+                Err(crate::community::Failure::Refused(_)) => return no_pass(),
+                Err(crate::community::Failure::Server(e)) => return internal(e),
+            },
+            Err(e) => return internal(e),
+        };
         let (mut parts, body) = request.into_parts();
         // One range or the whole file: several ranges get the whole file.
         if parts
@@ -1036,6 +1058,19 @@ impl Media {
         match served {
             Ok(response) if response.status() == StatusCode::NOT_FOUND => not_found(),
             Ok(response) => {
+                if let Some(pass) = &pass
+                    && response.status().is_success()
+                {
+                    // Before any of it goes, as the rest may never be asked
+                    // for.
+                    let length = response.headers().get(header::CONTENT_LENGTH);
+                    let bytes = length.and_then(|l| l.to_str().ok()?.parse().ok());
+                    match passes::charge(&self.pool, pass, bytes.unwrap_or_default()).await {
+                        Ok(true) => {}
+                        Ok(false) => return no_pass(),
+                        Err(e) => return internal(e),
+                    }
+                }
                 let mut response = response.map(Body::new);
                 let h = response.headers_mut();
                 h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1048,6 +1083,14 @@ impl Media {
             }
             Err(e) => internal(e),
         }
+    }
+
+    /// Whether the blob is of this server's own community.
+    async fn of_the_community(&self, id: &[u8]) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND space = 0)")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
     }
 
     /// Serves a blob's sealed bytes to a server copying space `space`: only
@@ -1593,10 +1636,17 @@ pub async fn get(
     match blob_id(&blob) {
         Some(id) => {
             let misses = &app.missing_files;
-            app.media.get(id, space, misses, &from, request).await
+            app.media.get(&app, id, space, misses, &from, request).await
         }
         None => status(StatusCode::NOT_FOUND, "That file isn't available."),
     }
+}
+
+fn no_pass() -> Response {
+    status(
+        StatusCode::UNAUTHORIZED,
+        "Only members read files here. The app will ask for a new pass and try again.",
+    )
 }
 
 pub async fn preflight() -> impl IntoResponse {
@@ -1606,7 +1656,7 @@ pub async fn preflight() -> impl IntoResponse {
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization, range, content-type, content-range",
+                "authorization, range, content-type, content-range, moose-pass",
             ),
             (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],

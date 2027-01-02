@@ -11,6 +11,41 @@ import { FileHash, attachment_chunk, attachment_fetch_len, attachment_open_chunk
 export interface Source {
   url: string;
   file: FileSecret;
+  /// What its server wants beside them: a pass, where it is its own
+  /// community's.
+  passes?: Passes;
+}
+
+/// The passes that a server's community's files are read with. They name
+/// nobody, and end with a ban.
+export interface Passes {
+  /// The one to show now.
+  get(): Promise<string>;
+  /// The server took this one no longer.
+  over(pass: string): void;
+}
+
+/// Passes tried for one answer: who may read here can change, and a pass be
+/// used up, between one and the next.
+const MOST_PASSES = 3;
+
+/// Asks for the file `from` a byte on.
+export async function askFor({ url, file, passes }: Source, from: number, signal?: AbortSignal): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const pass = await passes?.get();
+    const response = await fetch(url, {
+      headers: {
+        authorization: `Bearer ${file.readSecret}`,
+        ...(pass ? { "moose-pass": pass } : {}),
+        ...(from > 0 ? { range: `bytes=${from}-` } : {}),
+      },
+      cache: "no-store",
+      signal,
+    });
+    if (response.status !== 401 || !pass || tries === MOST_PASSES) return response;
+    letGo(response);
+    passes!.over(pass);
+  }
 }
 
 /// Chunks given to the page at once: under 1 MB.
@@ -25,6 +60,7 @@ export async function fetchFailure(e: unknown, began: boolean): Promise<Problem>
     return new Problem("This file is no longer available.");
   }
   if (e instanceof WrongLength) return new Problem(UNOPENABLE);
+  if (e instanceof Problem) return e;
   if (e instanceof FileTooLarge) return new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
   return new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
 }
@@ -46,7 +82,8 @@ export class Downloads {
 
   /// Makes ready to give a file; nothing is fetched until it is asked for.
   start(where: string, channel: number, message: number, index: number): { id: string; size: number; type: string } {
-    const { url, file: f } = this.find(where, channel, message, index);
+    const asked = this.find(where, channel, message, index);
+    const f = asked.file;
     let expected: number;
     try {
       expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
@@ -59,11 +96,7 @@ export class Downloads {
     let began = false;
     const source = sealedChunks(
       async (from) => {
-        const response = await fetch(url, {
-          headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
-          cache: "no-store",
-          signal: stop.signal,
-        });
+        const response = await askFor(asked, from, stop.signal);
         began = true;
         return response;
       },

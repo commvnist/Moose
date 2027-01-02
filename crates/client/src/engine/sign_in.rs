@@ -168,6 +168,7 @@ impl Engine {
         self.names_keys_may_come();
         self.session.takes(&mut ready, self.out.clock.now);
         self.outbox.sealing_reached();
+        self.tokens_ended(ready.tokens_ended);
         self.compare_heads(ready.head.as_ref());
         self.set_restoring_replaced(ready.keys_replaced);
         self.session.holds_packages(&mut ready);
@@ -251,10 +252,13 @@ impl Engine {
     /// Writes the founding entry of a community, or of a conversation of
     /// `kind`.
     fn found(&mut self, name: String, kind: Option<i32>, claim_token: String) {
+        let kind = kind.unwrap_or_default();
+        let community = kind == pb::SpaceKind::Community as i32;
         let found = self.found_change(pb::Found {
             name,
             owner_document: Some(self.keys.document.clone()),
-            kind: kind.unwrap_or_default(),
+            kind,
+            everyone: community.then_some(Permissions::EVERYONE_FOUNDED.0),
             ..Default::default()
         });
         let found = self.sign_founding(found);

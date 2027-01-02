@@ -140,9 +140,13 @@ server sees is under [Security model](README.md#security-model).
   days, can ask for a new password. It counts after three days, unless you
   sign in anywhere or cancel it, on that device or another. Each of them says
   so. Remove a lost device at once, or sign in anywhere with your password.
-- **A suspended account, or a device removed from an account that has had more
-  than 100 removed,** could with a changed app still send for up to an hour and
-  five minutes. Removing the person from the community ends that at once.
+- **Suspending more than six times in an hour,** each time for itself: what the
+  seventh could send without a name ends with the next time there is room,
+  within an hour. Banning the person from the community ends it at once.
+- **A server that lies** can tell one member sooner than the others that
+  earlier permits to send are over, for up to five minutes at a time and six
+  times an hour, and so know which texts of those minutes are theirs. Apps warn
+  only of more than that.
 - **"Was this you?"** is answered for all your devices by any one that was on
   the account before that sign-in, also by one in a thief's hands.
 - **"No friend requests from strangers"** only hides them. Such a request still

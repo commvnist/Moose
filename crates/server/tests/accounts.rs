@@ -1190,6 +1190,53 @@ async fn concurrent_setup_links_make_one_account() {
     );
 }
 
+/// An account made with a member's invite counts as one who joined by it,
+/// whether or not it ever joins, and not once more when it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accounts_made_with_a_members_invites_count_as_who_they_brought() {
+    let (server, _, _) = founded_with_invite(b"welcome", 0).await;
+    let mallory = Person::new();
+    let (mut theirs, _) = Client::login(&server, &mallory).await;
+    for change in [join(&mallory, b"welcome"), invite(b"mine")] {
+        let entry = theirs.entry(&mallory.identity, change).await;
+        theirs.submit(entry).await.unwrap();
+    }
+    let http = Http::new(&server);
+    let names: Vec<String> = (0..14).map(|n| format!("made{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let statuses = register_at_once(&http, &names, invite_admission(b"mine")).await;
+    let count = |of: u16| statuses.iter().filter(|s| **s == of).count();
+    assert_eq!((count(200), count(429)), (10, 4), "{statuses:?}");
+    let started = password_register_start(&http, "another", "pw", invite_admission(b"mine")).await;
+    assert_eq!(started.unwrap_err().status, 429);
+
+    // Nobody else joins by it today, but for those ten.
+    let (carol, made) = (Person::new(), Person::new());
+    make_strangers_account(&server, &made, "made").await;
+    sqlx::query("UPDATE identities SET document = $1 WHERE identity_key = $2")
+        .bind(made.document(1, vec![]).encode_to_vec())
+        .bind(made.id().as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE account_admissions SET name = 'made'
+         WHERE name = (SELECT min(name) FROM account_admissions)",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    for (person, comes) in [(&carol, false), (&made, true)] {
+        let (mut client, _) = Client::login(&server, person).await;
+        let preview = Request::PreviewInvite(pb::PreviewInvite {
+            code_hash: invite_code_hash(b"mine").to_vec(),
+        });
+        assert_eq!(client.request(preview).await.is_ok(), comes);
+        let entry = client.entry(&person.identity, join(person, b"mine")).await;
+        assert_eq!(client.submit(entry).await.is_ok(), comes);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_registrations_respect_an_invites_uses() {
     let (server, _, _) = founded_with_invite(b"once", 1).await;

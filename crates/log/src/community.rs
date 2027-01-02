@@ -271,6 +271,9 @@ pub struct Invite {
     pub max_uses: u32,
     pub uses: u32,
     pub revoked: bool,
+    /// Somebody removed or banned its maker since: it lets nobody in any
+    /// more, also once they are unbanned or back ([`Community::maker_out`]).
+    pub maker_removed: bool,
     /// The sequence of the entry that created it.
     pub created: u64,
     /// The only identity that may join with it, when it names one.
@@ -754,7 +757,9 @@ impl Community {
                 name: "@everyone".into(),
                 sealed_name: Vec::new(),
                 color: 0,
-                permissions: Permissions::EVERYONE_DEFAULT,
+                permissions: found
+                    .everyone
+                    .map_or(Permissions::EVERYONE_DEFAULT, Permissions::from_bits),
                 hoist: false,
                 mentionable: false,
             },
@@ -1701,10 +1706,10 @@ impl Community {
                 Ok(())
             }
             Some(PbChange::Join(c)) => {
-                let banned = invite_named(c)?
+                let ended = invite_named(c)?
                     .and_then(|hash| self.invites.get(&hash))
-                    .is_some_and(|invite| self.maker_banned(invite));
-                if banned
+                    .is_some_and(|invite| self.maker_out(invite));
+                if ended
                     && !self
                         .base_permissions(who)
                         .contains(Permissions::BAN_MEMBERS)
@@ -1812,11 +1817,18 @@ impl Community {
         Ok(after)
     }
 
-    /// Whether whoever made `invite` is banned from this community: it
-    /// lets nobody in then. A group's invites name who they are for, whom
-    /// its owner keeps out apart from who asked them in.
-    pub fn maker_banned(&self, invite: &Invite) -> bool {
-        !self.is_conversation() && self.bans.contains_key(&invite.creator)
+    /// Whether whoever made `invite` was removed or banned from this
+    /// community since: it lets nobody in then. A group's invites name who
+    /// they are for, whom its owner keeps out apart from who asked them in.
+    pub fn maker_out(&self, invite: &Invite) -> bool {
+        !self.is_conversation() && (invite.maker_removed || self.bans.contains_key(&invite.creator))
+    }
+
+    /// Ends the invites of `who`, whom others removed.
+    fn end_invites_of(&mut self, who: &PublicKey) {
+        for invite in self.invites.values_mut().filter(|i| i.creator == *who) {
+            invite.maker_removed = true;
+        }
     }
 
     fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
@@ -1962,6 +1974,11 @@ impl Community {
         } else {
             Err(EntryError::Hierarchy)
         }
+    }
+
+    /// Whether `author` may act on `target`, by rank alone.
+    pub fn stands_above(&self, author: &PublicKey, target: &PublicKey) -> bool {
+        self.require_above(author, target).is_ok()
     }
 
     fn require_role_below(&self, author: &PublicKey, role: Id) -> Result<(), EntryError> {
@@ -2509,6 +2526,7 @@ impl Community {
                         max_uses: c.max_uses,
                         uses: 0,
                         revoked: false,
+                        maker_removed: false,
                         created: cx.sequence,
                         invitee: (!c.invitee.is_empty())
                             .then(|| key(&c.invitee))
@@ -2662,6 +2680,7 @@ impl Community {
                 self.require_above(&author, &member)?;
                 let effect = self.drop_member(member, false, cx.time);
                 self.removed_by_others(&member, cx.sequence);
+                self.end_invites_of(&member);
                 Ok(effect)
             }
             PbChange::Ban(c) => {
@@ -2678,6 +2697,7 @@ impl Community {
                 }
                 let effect = self.drop_member(member, true, cx.time);
                 self.removed_by_others(&member, cx.sequence);
+                self.end_invites_of(&member);
                 // They may have been given the names key without joining.
                 self.names_key_due = true;
                 self.bans.insert(member, c.reason);
@@ -3717,6 +3737,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         None,
         1_000,
         PbChange::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Friends".into(),

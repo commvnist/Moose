@@ -266,15 +266,15 @@ fn describe(
 ) -> Line {
     let text = |field, plain: &str, sealed: &[u8]| show(keys, field, plain, sealed);
     match change {
-        Change::Found(_) => line("community", vec![say("made the community")]),
+        Change::Found(c) => {
+            if let Some(everyone) = c.everyone {
+                then.role_permissions.insert(0, everyone);
+            }
+            line("community", vec![say("made the community")])
+        }
         Change::SetCommunity(c) => {
             let mut said = Vec::new();
-            // One that says nothing was written by their app itself.
-            let otherwise = if c == pb::SetCommunity::default() {
-                moose_client::RENEWED
-            } else {
-                "changed how the community works"
-            };
+            let otherwise = "changed how the community works";
             if let Some(name) = &c.name {
                 let name = text(
                     Field::CommunityName,
@@ -492,7 +492,7 @@ fn describe(
                 }
             }
             if let Some(after) = c.permissions {
-                // What @everyone starts with isn't in the log.
+                // Older communities don't say what @everyone starts with.
                 let before = then
                     .role_permissions
                     .insert(c.role, after)
@@ -677,9 +677,11 @@ fn describe(
         Change::Ban(c) => {
             then.roles_of.remove(&c.member);
             let reason = text(Field::BanReason, &c.reason, &c.sealed_reason);
-            line("people", vec![say("banned "), Member(c.member.clone())])
-                .about(&c.member)
-                .because(reason)
+            let mut said = vec![say("banned "), Member(c.member.clone())];
+            if c.suspend {
+                said.push(say(" and suspended their account"));
+            }
+            line("people", said).about(&c.member).because(reason)
         }
         Change::Unban(c) => {
             line("people", vec![say("unbanned "), Member(c.member.clone())]).about(&c.member)

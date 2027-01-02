@@ -72,6 +72,7 @@ async fn conversation(a: &TestServer) -> (u64, Person, Client) {
         None,
         now(),
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -1297,6 +1298,7 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
         None,
         now(),
         Change::Found(pb::Found {
+            everyone: None,
             name: "Chat".into(),
             owner_document: Some(document.clone()),
             kind: pb::SpaceKind::Group.into(),

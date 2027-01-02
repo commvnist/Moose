@@ -9,16 +9,45 @@
 use std::sync::atomic::Ordering;
 
 use moose_crypto::keys::PublicKey;
-use moose_log::community::{Community, Effect, EntryError};
+use moose_log::community::{self, Community, Effect, EntryError, Invite};
+use moose_log::permissions::Permissions;
+use moose_log::wait;
+use moose_proto::v1::{ErrorCode, community_entry::Change};
 use moose_proto::{Message as _, v1 as pb};
 use sqlx::{PgConnection, Postgres, Transaction};
 
+use crate::allowances::{Allowance, Wait, What};
+
 use super::{
-    CommunityService, Failure, PendingAppend, ServerError, Stamp, gone_from, own_devices,
+    ApiError, CommunityService, Failure, PendingAppend, ServerError, Stamp, gone_from, own_devices,
     record_presence, refused, store_key_packages, store_replica_servers,
 };
 
 const BAN_PREFIX_DAYS: i32 = 30;
+/// How many people one member lets in by their invites at once, and then in a
+/// day. Whoever manages the community lets in as many as come.
+const JOINS: f64 = 10.0;
+
+/// What an entry means for accounts here and for who asked somebody in,
+/// beside what it changes in the community.
+enum Beyond {
+    /// Suspends the account of whoever has one of these keys.
+    Suspends(Vec<Vec<u8>>),
+    /// Ends that, where a ban did it.
+    Resumes(Vec<Vec<u8>>),
+    /// Counts for the member who made the invite.
+    AskedInBy(Maker),
+}
+
+/// Whose invite somebody joins by, where only so many may by theirs.
+struct Maker {
+    member: PublicKey,
+    /// The invite, as `account_admissions` names it.
+    code_hash: Vec<u8>,
+    /// The keys of whoever joins.
+    joins: Vec<Vec<u8>>,
+    given_back: bool,
+}
 
 impl CommunityService {
     pub(super) async fn sync_before_append(
@@ -78,8 +107,38 @@ impl CommunityService {
         append: PendingAppend<'_>,
     ) -> Result<Vec<PublicKey>, Failure> {
         let applied = append.applied;
+        let beyond = self.beyond(&append).await?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
+        match &beyond {
+            Some(Beyond::Suspends(keys)) => {
+                crate::operator::suspend_banned(&mut tx, keys).await?;
+            }
+            Some(Beyond::Resumes(keys)) => {
+                crate::operator::resume_unbanned(&mut tx, keys).await?;
+            }
+            Some(Beyond::AskedInBy(maker)) => {
+                let counted = self.space == 0
+                    && crate::account::made_by_invite(&mut tx, &maker.code_hash, &maker.joins)
+                        .await?;
+                let taken = if counted {
+                    Ok(())
+                } else {
+                    joins(self.space).take(&mut tx, &maker.member, 1.0).await?
+                };
+                if let Err(Wait(seconds)) = taken {
+                    if maker.given_back {
+                        // Never as a refusal, which an app takes for this
+                        // server hiding changes.
+                        return Err(too_many_joined(seconds).into());
+                    }
+                    // Not one that the app would wait for without a word.
+                    let why = too_many_joined(seconds);
+                    return Err(ApiError::new(ErrorCode::EntryRefused, why.message).into());
+                }
+            }
+            None => {}
+        }
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
              RETURNING pg_current_xact_id()::text",
@@ -92,6 +151,11 @@ impl CommunityService {
         .await?;
         self.store_append_effects(&mut tx, &append).await?;
         let dropped = self.store_append_membership(&mut tx, &append).await?;
+        // A device removed of very many, which the log's rights don't show.
+        if append.next.removed_unsaid == applied.sequence && applied.sequence > 0 {
+            let by = crate::delivery::ended::By::Member(append.author);
+            crate::delivery::ended::raise(&mut tx, by).await?;
+        }
         self.append_may_have_landed.store(true, Ordering::Relaxed);
         if let Err(lost) = tx.commit().await {
             let joined = match &applied.effect {
@@ -103,6 +167,101 @@ impl CommunityService {
         }
         self.append_may_have_landed.store(false, Ordering::Relaxed);
         Ok(dropped)
+    }
+
+    /// What `append` means beside the community. Only the moderators of this
+    /// server's own community have a say on its accounts.
+    async fn beyond(&self, append: &PendingAppend<'_>) -> Result<Option<Beyond>, Failure> {
+        let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
+            .map_err(|_| ApiError::malformed())?;
+        let keys = async |member: &[u8]| {
+            crate::account::signin::alive_now(&self.pool).await?;
+            let keys = crate::operator::all_keys_of(&self.pool, vec![member.to_vec()]).await?;
+            Ok::<_, ServerError>(keys.into_iter().collect())
+        };
+        Ok(match entry.change {
+            Some(Change::Ban(ban)) if ban.suspend => {
+                if self.space != 0 {
+                    return Err(ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "Accounts are suspended only from this server's own community. Ban them without that.",
+                    )
+                    .into());
+                }
+                let keys: Vec<Vec<u8>> = keys(&ban.member).await?;
+                // The log knows them by the key named alone. By another key
+                // they may be somebody its signer may not ban.
+                let before = append.before;
+                let above = |key: &PublicKey| {
+                    (before.is_member(key) || before.owner == *key)
+                        && !before.stands_above(append.signer, key)
+                };
+                let mut theirs = keys.iter().filter_map(|k| PublicKey::from_bytes(k).ok());
+                if theirs.any(|key| above(&key)) {
+                    return Err(refused(&EntryError::Hierarchy).into());
+                }
+                Some(Beyond::Suspends(keys))
+            }
+            Some(Change::Unban(unban)) if self.space == 0 => {
+                Some(Beyond::Resumes(keys(&unban.member).await?))
+            }
+            // One given back counts too, or a member would give back what an
+            // account of theirs only just signed. After a restore it waits
+            // until somebody gives it back who manages the community.
+            Some(Change::Join(join)) => {
+                let manages = |key| manages(append.before, key);
+                let named = community::invite_named(&join).ok().flatten();
+                let maker = named
+                    .filter(|_| !append.voucher.as_ref().is_some_and(manages))
+                    .and_then(|hash| append.before.invites.get(&hash))
+                    .and_then(|invite| limited_maker(append.before, invite));
+                match (maker, named) {
+                    (Some(member), Some(hash)) => Some(Beyond::AskedInBy(Maker {
+                        member,
+                        code_hash: hash.to_vec(),
+                        joins: keys(append.signer.as_bytes()).await?,
+                        given_back: append.submitted.is_none(),
+                    })),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Counts an account made here with the invite `code_hash` as one who
+    /// joined by it: nobody makes accounts without end that never join.
+    pub(crate) async fn count_account_by(
+        &self,
+        tx: &mut PgConnection,
+        code_hash: &[u8],
+    ) -> Result<Result<(), ApiError>, sqlx::Error> {
+        let maker = self
+            .inspect(|c| {
+                let hash: community::Hash = code_hash.try_into().ok()?;
+                limited_maker(c, c.invites.get(&hash)?)
+            })
+            .await
+            .flatten();
+        let Some(maker) = maker else {
+            return Ok(Ok(()));
+        };
+        let taken = joins(self.space).take(tx, &maker, 1.0).await?;
+        Ok(taken.map_err(|Wait(seconds)| too_many_joined(seconds)))
+    }
+
+    /// The refusal of whoever would join `c` by `invite`, while as many came
+    /// by its maker's invites as may for now.
+    pub(super) async fn too_many_by(
+        &self,
+        c: &Community,
+        invite: &Invite,
+    ) -> Result<Option<ApiError>, sqlx::Error> {
+        let Some(maker) = limited_maker(c, invite) else {
+            return Ok(None);
+        };
+        let room = joins(self.space).room(&self.pool, &maker, 1.0).await?;
+        Ok(room.err().map(|Wait(seconds)| too_many_joined(seconds)))
     }
 
     async fn store_append_effects(
@@ -180,6 +339,8 @@ impl CommunityService {
                 .execute(&mut *tx)
                 .await?;
                 // Nor does a new key bring anybody a new allowance.
+                crate::allowances::pass_on(tx, old, new).await?;
+                crate::sealed::pass_on_free(tx, self.space, old, new).await?;
                 for change in [
                     "DELETE FROM commit_pace WHERE space = $3 AND identity = $2 AND $1 <> $2",
                     "UPDATE commit_pace SET identity = $2 WHERE space = $3 AND identity = $1",
@@ -282,4 +443,28 @@ impl CommunityService {
         }
         Ok(dropped.into_iter().collect())
     }
+}
+
+fn joins(space: u64) -> Allowance {
+    Allowance::in_space(What::Joins, space, JOINS)
+}
+
+/// Who made `invite`, where only so many may join `c` by theirs in a day.
+fn limited_maker(c: &Community, invite: &Invite) -> Option<PublicKey> {
+    (!c.is_conversation() && !manages(c, &invite.creator)).then_some(invite.creator)
+}
+
+fn manages(c: &Community, member: &PublicKey) -> bool {
+    c.base_permissions(member)
+        .contains(Permissions::MANAGE_SERVER)
+}
+
+fn too_many_joined(seconds: u64) -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        format!(
+            "Too many people joined by this person's invites today. Try again {}, or ask someone else for an invite.",
+            wait::after(seconds)
+        ),
+    )
 }

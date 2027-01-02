@@ -1088,18 +1088,44 @@ pub(crate) fn first_admitting<T>(
     })
 }
 
-/// An invite's preview, from the community here that holds it
-/// ([`first_admitting`]).
+/// Whether the account here of whoever has one of `keys` was made with the
+/// invite `code_hash`.
+pub(crate) async fn made_by_invite(
+    conn: &mut sqlx::PgConnection,
+    code_hash: &[u8],
+    keys: &[Vec<u8>],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account_admissions JOIN home_accounts USING (name)
+                        WHERE code_hash = $1 AND identity_key = ANY($2))",
+    )
+    .bind(code_hash)
+    .bind(keys)
+    .fetch_one(conn)
+    .await
+}
+
+/// An invite's preview for `asker`, where they are signed in, from the
+/// community here that holds it ([`first_admitting`]).
 pub(crate) async fn preview_admitting(
     app: &App,
     code_hash: &[u8],
+    asker: Option<&PublicKey>,
     now: u64,
 ) -> Result<Result<pb::InvitePreview, ApiError>, ServerError> {
-    let own = app.community.preview_invite(code_hash, now).await;
+    // Who made their account with it counted then.
+    let counted = match asker {
+        Some(asker) => {
+            let mut conn = app.pool.acquire().await?;
+            made_by_invite(&mut conn, code_hash, &[asker.as_bytes().to_vec()]).await?
+        }
+        None => false,
+    };
+    let own = app.community.preview_invite(code_hash, counted, now).await;
     let mut hosted = Vec::new();
     if own.is_err() {
         for space in hosted_communities(app).await? {
-            hosted.push(space.preview_invite(code_hash, now).await);
+            hosted.push(space.preview_invite(code_hash, false, now).await);
         }
     }
     Ok(first_admitting(own, hosted))
@@ -1448,6 +1474,10 @@ async fn create_account(
                     "This invite has been used up. Ask for a new one.",
                 ));
             }
+            app.community
+                .count_account_by(&mut tx, code_hash)
+                .await?
+                .map_err(Failure::invite_refused)?;
         }
     }
     let opaque_record = match &way_in {
@@ -2840,7 +2870,7 @@ pub async fn invite_preview(
     )?
     .ok_or_else(Failure::malformed)?;
     let now = now_seconds();
-    match preview_admitting(&app, &code_hash, now).await? {
+    match preview_admitting(&app, &code_hash, None, now).await? {
         Ok(p) => Ok(Json(InvitePreview {
             name: p.name,
             member_count: p.member_count,

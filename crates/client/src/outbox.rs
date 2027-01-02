@@ -1,15 +1,14 @@
-//! The outbox: what this device has yet to send, sealed sending, slow mode
-//! and token renewal.
+//! The outbox: what this device has yet to send, sealed sending and slow
+//! mode.
 //!
 //! Sealed sending keeps the wallet of anonymous tokens, when it is filled and
-//! which texts go sealed ([`sealed`]); token renewal writes the entry that
-//! ends tokens ([`renewing`]); slow mode counts what this device saw sent and
+//! which texts go sealed ([`sealed`]), and compares the number that ends
+//! tokens with what other members were told ([`ended`]); slow mode counts what this device saw sent and
 //! what the server holds it back for; and verification pacing says when the
 //! wait level lets this member write.
 //!
 //! The queues of what waits to be sent ([`queues`]), with what the app is to
-//! keep of them, the token wallet and what is in flight, the renewal it asked
-//! for, and the slow-mode records are private here. The engine reaches them
+//! keep of them, the token wallet and what is in flight, and the slow-mode records are private here. The engine reaches them
 //! through the outbox's methods. The outbox logic reads what is lent it
 //! ([`Around`]), asks and tells through [`crate::out::Out`], and leaves what
 //! other modules are to do to the engine (`engine/outbox.rs`). What is said and
@@ -30,9 +29,10 @@ use crate::session::Session;
 use crate::{Outgoing, Queued};
 
 mod allowance;
+mod ended;
 mod handed_back;
 pub(crate) mod queues;
-pub(crate) mod renewing;
+pub(crate) mod reading;
 pub(crate) mod sealed;
 
 /// What the outbox may see of the engine. Whether the log differs from the
@@ -60,7 +60,7 @@ impl<'a> Around<'a> {
 }
 
 /// One engine's outbox: what waits to be sent in each channel, sealed
-/// sending, token renewal, and slow mode.
+/// sending, and slow mode.
 #[derive(Default)]
 pub(crate) struct Outbox {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
@@ -73,8 +73,8 @@ pub(crate) struct Outbox {
     uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
-    /// The entry this app is to write that ends tokens ([`renewing`]).
-    renewing: Option<renewing::Renewing>,
+    /// The pass this device reads the community's files with.
+    pass: Option<pb::TokenPayment>,
     /// When this identity's last text in each channel was stored, Unix
     /// seconds, by what this device saw.
     last_sent: BTreeMap<Id, u64>,

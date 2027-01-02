@@ -27,6 +27,7 @@ pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
 pub mod kept;
 pub mod sets;
+pub mod tokens;
 pub mod unanswered;
 
 pub const DOMAIN: &str = "chat.example";
@@ -1128,6 +1129,7 @@ impl Client {
 /// The founding entry of a conversation of `kind`.
 pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
     let change = Change::Found(pb::Found {
+        everyone: None,
         names_key_id: Default::default(),
         sealed_name: Default::default(),
         name: "Chat".into(),
@@ -1191,4 +1193,57 @@ pub fn readers_at(entries: &[Signed], channel: u64, through: u64) -> Readers {
     let upto = usize::try_from(through).unwrap() + 1;
     let state = Community::replay(&entries[..upto]).unwrap();
     Readers::of_channel(&state, channel, &|_| None)
+}
+
+/// A pass to read the community's files at `server` with, as a member gets
+/// one now, for the header `moose-pass`.
+pub async fn read_pass(server: &TestServer) -> String {
+    use base64::Engine as _;
+    use moose_core::tokens::{Blinded, Class, TokenKey, info, period};
+    let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM token_key")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let ended: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let key = TokenKey::from_secret(&secret).unwrap();
+    let (rights, ended) = (server.app.community.rights().await, ended as u64);
+    let period = period(now());
+    let what = info(0, Class::Read, 0, (rights, ended), period);
+    let blinded = Blinded::new(1);
+    let issued = key.issue(&what, &blinded.blinded).unwrap();
+    let token = blinded
+        .finish(&key.public(), &what, &issued.evaluated, &issued.proof)
+        .unwrap()
+        .remove(0);
+    let pass = pb::TokenPayment {
+        rights,
+        ended,
+        period,
+        tokens: vec![pb::SendToken {
+            input: token.input.to_vec(),
+            output: token.output,
+        }],
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pass.encode_to_vec())
+}
+
+/// `attester`'s vouch that `entry` is the log's entry at `sequence`.
+pub fn vouch(attester: &Person, root: &[u8], sequence: u64, entry: &Signed) -> pb::Relay {
+    let attestation = pb::Attestation {
+        root_hash: root.to_vec(),
+        head_sequence: sequence,
+        head_hash: entry_hash(entry).to_vec(),
+        created_at: now(),
+    };
+    let attestation = attester
+        .identity
+        .sign(Purpose::Vouch, attestation.encode_to_vec());
+    pb::Relay {
+        replaced: vec![],
+        attester: attester.id().to_vec(),
+        attestation: Some(attestation),
+    }
 }

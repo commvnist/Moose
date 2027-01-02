@@ -6,9 +6,8 @@
 //! the server's token key, what a member is entitled to, the free batches
 //! and charges, and the record of spent tokens.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -26,6 +25,7 @@ use sqlx::PgPool;
 
 use crate::App;
 use crate::community::{CommunityService, Failure, MayMention, Mentioner};
+use crate::delivery::ended;
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{To, client_ip, now_seconds};
 use crate::identity::Session;
@@ -47,21 +47,14 @@ const BURST: f64 = 200.0;
 
 /// How far into an hour apps still spend tokens of the hour before, before
 /// they fetch new ones (seconds). Later ones are taken too, for apps whose
-/// clocks are slow, unless somebody lost the right to send meanwhile and may
-/// hold some: which are whose can't be told.
-pub(crate) const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
+/// clocks are slow, unless tokens are to end and can't yet ([`ended`]).
+const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
 
-/// A member, space, channel and class whose free tokens are counted.
-type FreeKey = (PublicKey, u64, u64, Class);
-
-/// The server's token key and the free batches given out this period.
+/// The server's token key.
 pub struct Tokens {
+    pool: PgPool,
     key: Arc<TokenKey>,
     public: [u8; 32],
-    /// Free tokens given per member, channel and class, with the period
-    /// they were given in. In memory, as the allowances are: a restart or
-    /// another process gives the free batches again.
-    free: Mutex<HashMap<FreeKey, (u64, u32)>>,
     /// Sealed requests per client network.
     pub limits: crate::limits::ClientLimiter,
 }
@@ -85,37 +78,162 @@ impl Tokens {
             .map_err(|_| ServerError::Corrupt("the token key can't be read".into()))?;
         let public = key.public();
         Ok(Self {
+            pool: pool.clone(),
             key: Arc::new(key),
             public,
-            free: Mutex::new(HashMap::new()),
             limits: crate::limits::ClientLimiter::new(PER_SECOND, BURST),
         })
     }
+}
 
-    /// How many of `count` tokens for `member`, `channel` and `class` in
-    /// `period` are free; counts them as given.
-    fn take_free(
-        &self,
-        member: PublicKey,
-        (space, channel): (u64, u64),
-        class: Class,
+/// The free tokens a member was given in one period, held until the
+/// transaction ends.
+struct Free(Vec<i64>);
+
+impl Free {
+    /// Those of `member` in `space` and `period`, or none yet.
+    async fn of(
+        tx: &mut sqlx::PgConnection,
+        member: &PublicKey,
+        space: u64,
         period: u64,
-        count: u32,
-    ) -> u32 {
-        let mut free = self.free.lock().expect("free tokens lock");
-        if free.len() > 200_000 {
-            free.retain(|_, (p, _)| *p == period);
-        }
-        let given = free
-            .entry((member, space, channel, class))
-            .or_insert((period, 0));
-        if given.0 != period {
-            *given = (period, 0);
-        }
-        let take = count.min(FREE_PER_PERIOD.saturating_sub(given.1));
-        given.1 += take;
+    ) -> Result<Self, sqlx::Error> {
+        // A later period's row, which a clock set back leaves, starts anew too.
+        sqlx::query_scalar(
+            "INSERT INTO free_tokens AS f (member, space, period, given) VALUES ($1, $2, $3, '{}')
+             ON CONFLICT (member, space) DO UPDATE SET period = EXCLUDED.period,
+                 given = CASE WHEN f.period = EXCLUDED.period THEN f.given ELSE '{}' END
+             RETURNING given",
+        )
+        .bind(crate::allowances::mark(member.as_bytes()))
+        .bind(space as i64)
+        .bind(period as i64)
+        .fetch_one(tx)
+        .await
+        .map(Self)
+    }
+
+    /// How many of `count` tokens of `class` for `channel` are free; counts
+    /// them as given.
+    fn take(&mut self, class: Class, channel: u64, count: u32) -> u32 {
+        let of = [channel as i64, i64::from(class.to_u32())];
+        let at = match self.0.chunks_exact(3).position(|g| g[..2] == of) {
+            Some(at) => at * 3 + 2,
+            None => {
+                self.0.extend([of[0], of[1], 0]);
+                self.0.len() - 1
+            }
+        };
+        let take = count.min(FREE_PER_PERIOD.saturating_sub(self.0[at] as u32));
+        self.0[at] += i64::from(take);
         take
     }
+
+    async fn keep(
+        self,
+        tx: &mut sqlx::PgConnection,
+        member: &PublicKey,
+        space: u64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE free_tokens SET given = $3 WHERE member = $1 AND space = $2")
+            .bind(crate::allowances::mark(member.as_bytes()))
+            .bind(space as i64)
+            .bind(self.0)
+            .execute(tx)
+            .await?;
+        Ok(())
+    }
+}
+
+/// The free tokens given under the key `old` in `space` count as given under
+/// `new`, which replaces it.
+pub(crate) async fn pass_on_free(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+    old: &[u8],
+    new: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO free_tokens (member, space, period, given)
+         SELECT $2, space, period, given FROM free_tokens
+         WHERE member = $1 AND space = $3 AND $1 <> $2
+         ON CONFLICT (member, space) DO UPDATE
+             SET period = EXCLUDED.period, given = EXCLUDED.given",
+    )
+    .bind(crate::allowances::mark(old))
+    .bind(crate::allowances::mark(new))
+    .bind(space as i64)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// The order in which batches are charged. A text sent signed in takes from
+/// the allowance of texts and then from that of bytes, and so does this, or
+/// the two could wait for each other.
+fn charged_in(class: Class) -> u8 {
+    match class {
+        Class::Upload => 0,
+        Class::Mention | Class::MentionAll => 1,
+        Class::Send | Class::SendFiles => 2,
+        Class::Control => 3,
+        Class::Read => 4,
+    }
+}
+
+/// Charges `member` for the batches asked of each `(class, channel, count)`,
+/// beyond the free tokens, and says which are paid.
+async fn pay(
+    app: &App,
+    member: &PublicKey,
+    (space, period, new): (u64, u64, bool),
+    batches: &[Option<(Class, u64, u32)>],
+) -> Result<Vec<bool>, ServerError> {
+    let mut paid = vec![false; batches.len()];
+    let mut asked: Vec<_> = batches
+        .iter()
+        .enumerate()
+        .filter_map(|(at, b)| b.map(|b| (at, b)))
+        .collect();
+    if asked.is_empty() {
+        return Ok(paid);
+    }
+    asked.sort_by_key(|(_, (class, ..))| charged_in(*class));
+    let mut tx = app.pool.begin().await?;
+    let mut free = Free::of(&mut tx, member, space, period).await?;
+    for (at, (class, channel, count)) in asked {
+        let charged = count - free.take(class, channel, count);
+        paid[at] = charged == 0
+            || match class {
+                Class::Upload => {
+                    let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
+                    app.media.charge(&mut tx, member, bytes).await?
+                }
+                // Both kinds of mention come from one allowance.
+                Class::Mention | Class::MentionAll => {
+                    let mentions = crate::delivery::fair_use::mentions(space, new);
+                    mentions
+                        .take(&mut tx, member, charged.into())
+                        .await?
+                        .is_ok()
+                }
+                Class::Send | Class::SendFiles => {
+                    crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
+                }
+                Class::Read => {
+                    let passes = crate::media::passes::allowance();
+                    passes.take(&mut tx, member, charged.into()).await?.is_ok()
+                }
+                Class::Control => {
+                    let bytes = charged as usize * token::TOKEN_BYTES;
+                    let stored = crate::delivery::stored_bytes();
+                    stored.take(&mut tx, member, bytes as f64).await?.is_ok()
+                }
+            };
+    }
+    free.keep(&mut tx, member, space).await?;
+    tx.commit().await?;
+    Ok(paid)
 }
 
 /// Whether `session`'s member (and device) is entitled now to tokens of
@@ -167,6 +285,14 @@ async fn entitled(
                     .is_member_device_of(&session.identity, &session.device)
                     .await
                 && community.may_attach_somewhere(&session.identity, now).await
+        }
+        // Each file's secret says that they could read its message.
+        Class::Read => {
+            channel == 0
+                && community.space() == 0
+                && community
+                    .is_member_device_of(&session.identity, &session.device)
+                    .await
         }
         // The message's own token says that they may send in its channel.
         Class::Mention => {
@@ -223,43 +349,28 @@ pub async fn issue(
     // Read before judging entitlement: an entry that narrows rights after
     // this read makes these tokens stale, never ones judged before it.
     let rights = community.rights().await;
-    let period = token::period(now);
-    let mut evaluate = Vec::with_capacity(g.batches.len());
-    for (b, &class) in g.batches.iter().zip(&asked) {
-        if !entitled(app, community, session, class, b.channel, now).await {
-            evaluate.push(None);
-            continue;
-        }
-        let count = b.blinded.len() as u32;
-        let charged = count
-            - app
-                .tokens
-                .take_free(session.identity, (space, b.channel), class, period, count);
-        let paid = charged == 0
-            || match class {
-                Class::Upload => {
-                    let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
-                    app.media.charge(&session.identity, bytes).await?
-                }
-                // Both kinds of mention come from one allowance.
-                Class::Mention | Class::MentionAll => {
-                    let new = community.is_new(&session.identity, now).await;
-                    app.delivery
-                        .fair_use
-                        .take_mentions(space, &session.identity, new, charged)
-                        .is_ok()
-                }
-                Class::Send | Class::SendFiles => {
-                    let new = community.is_new(&session.identity, now).await;
-                    app.delivery
-                        .charge_texts(space, &session.identity, new, charged)
-                }
-                Class::Control => app
-                    .delivery
-                    .charge_bytes(&session.identity, charged as usize * token::TOKEN_BYTES),
-            };
-        evaluate.push(paid.then(|| token::info(space, class, b.channel, rights, period)));
+    let ended = ended::current(&app.pool).await?.number;
+    // Its connection closes a moment after the account ended.
+    let keys = crate::operator::keys_anywhere(app, &session.identity).await;
+    if let Some(why) = crate::operator::shut_out(&app.pool, &keys).await? {
+        return Err(why.into());
     }
+    let period = token::period(now);
+    let mut entitled_to = Vec::with_capacity(g.batches.len());
+    for (b, &class) in g.batches.iter().zip(&asked) {
+        let is = entitled(app, community, session, class, b.channel, now).await;
+        entitled_to.push(is.then_some((class, b.channel, b.blinded.len() as u32)));
+    }
+    let new = community.is_new(&session.identity, now).await;
+    let paid = pay(app, &session.identity, (space, period, new), &entitled_to).await?;
+    let evaluate: Vec<_> = entitled_to
+        .iter()
+        .zip(paid)
+        .map(|(of, paid)| {
+            let (class, channel, _) = of.filter(|_| paid)?;
+            Some(token::info(space, class, channel, (rights, ended), period))
+        })
+        .collect();
     let key = app.tokens.key.clone();
     let batches: Vec<Vec<Vec<u8>>> = g.batches.iter().map(|b| b.blinded.clone()).collect();
     let issued = tokio::task::spawn_blocking(move || {
@@ -281,6 +392,7 @@ pub async fn issue(
     Ok(pb::SendTokens {
         key: app.tokens.public.to_vec(),
         rights,
+        ended,
         period,
         batches: issued,
     })
@@ -337,7 +449,8 @@ pub(crate) fn shown(payment: &pb::TokenPayment, count: usize) -> Option<Vec<Toke
 
 /// Checks that `payment` holds exactly `count` distinct tokens of `class`
 /// for `channel`, issued for the community's current rights in an open
-/// period: `STALE_TOKEN` when rights narrowed since or the period passed,
+/// period: `STALE_TOKEN` when rights narrowed or tokens ended since, or the
+/// period passed,
 /// `NOT_PERMITTED` when a token is not one issued for this.
 pub(crate) async fn check(
     tokens: &Tokens,
@@ -352,16 +465,12 @@ pub(crate) async fn check(
         return Err(ApiError::malformed().into());
     };
     let shown = shown(payment, count).ok_or_else(ApiError::malformed)?;
-    if payment.rights != community.rights().await || !token::period_open(payment.period, now) {
+    let ended = ended::current(&tokens.pool).await?;
+    let newest = (community.rights().await, ended.number);
+    if (payment.rights, payment.ended) != newest || !token::period_open(payment.period, now) {
         return Err(stale().into());
     }
-    let info = token::info(
-        community.space(),
-        class,
-        channel,
-        payment.rights,
-        payment.period,
-    );
+    let info = token::info(community.space(), class, channel, newest, payment.period);
     let key = tokens.key.clone();
     let valid = tokio::task::spawn_blocking(move || shown.iter().all(|t| key.check(&info, t)))
         .await
@@ -369,10 +478,9 @@ pub(crate) async fn check(
     if !valid {
         return Err(not_paid().into());
     }
-    let started = payment.period.saturating_mul(token::PERIOD_SECONDS);
     if payment.period < token::period(now)
         && now % token::PERIOD_SECONDS >= HOUR_BEFORE_SECONDS
-        && community.lost_unsaid_since(started).await?
+        && ended.owed
     {
         return Err(stale().into());
     }
@@ -418,6 +526,11 @@ pub(crate) async fn check_mentions(
 }
 
 impl Paid {
+    /// The hash and period of the first token.
+    pub(crate) fn only(&self) -> (&[u8], i64) {
+        (&self.hashes[0], self.periods[0])
+    }
+
     /// These tokens and `more`, which pays for `mentions`.
     fn with(mut self, more: Paid, mentions: MayMention) -> Self {
         self.hashes.extend(more.hashes);
@@ -459,11 +572,18 @@ pub(crate) fn uploader_of(secret: &[u8]) -> Result<[u8; 32], ApiError> {
     Ok(h.finalize().into())
 }
 
-/// Forgets spent tokens whose period closed: they can't be spent again.
+/// Forgets spent tokens and passes whose period closed, which are good for
+/// nothing any more, and the free ones given in an hour that is over.
 pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     let open_from = token::period(now).saturating_sub(1);
+    let open_from = i64::try_from(open_from).unwrap_or(i64::MAX);
     sqlx::query("DELETE FROM spent_tokens WHERE period < $1")
-        .bind(i64::try_from(open_from).unwrap_or(i64::MAX))
+        .bind(open_from)
+        .execute(pool)
+        .await?;
+    crate::media::passes::expire(pool, open_from).await?;
+    sqlx::query("DELETE FROM free_tokens WHERE period < $1")
+        .bind(i64::try_from(token::period(now)).unwrap_or(i64::MAX))
         .execute(pool)
         .await?;
     Ok(())

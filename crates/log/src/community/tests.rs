@@ -4028,7 +4028,8 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
 // -- Who may let whom in, judged where an entry is made ---------------------
 
 #[test]
-fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_still_replays() {
+fn nobody_new_comes_in_by_the_invite_of_somebody_removed_though_a_log_that_holds_one_still_replays()
+{
     let (owner, mod_, mallory) = (Person::new(), Person::new(), Person::new());
     let (friend, other) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
@@ -4065,7 +4066,7 @@ fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_st
     assert_eq!(replayed.head_hash, older.state.head_hash);
     assert!(replayed.is_member(&friend.id()));
 
-    // Unbanned, their invites let people in again unless cancelled.
+    // Unbanned, their invites stay over.
     log.by(
         &owner,
         PbChange::Unban(pb::Unban {
@@ -4073,7 +4074,67 @@ fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_st
         }),
     );
     let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    assert_eq!(log.state.check_new(&joining), refused);
+
+    // So do those of somebody removed without a ban, also once they are
+    // back; what they make then works.
+    let kicked = Person::new();
+    log.admit(&owner, &kicked);
+    log.by(&kicked, invite(b"before", 0, 0));
+    let joining = log.next(&friend.key, join(&friend, b"before"));
     assert_eq!(log.state.check_new(&joining), Ok(()));
+    let member = kicked.id().to_vec();
+    log.by(
+        &owner,
+        PbChange::Kick(pb::Kick {
+            member,
+            ..Default::default()
+        }),
+    );
+    let joining = log.next(&friend.key, join(&friend, b"before"));
+    assert_eq!(log.state.check_new(&joining), refused);
+    log.by(&owner, invite(b"back", 0, 0));
+    log.by(&kicked, join(&kicked, b"back"));
+    let joining = log.next(&friend.key, join(&friend, b"before"));
+    assert_eq!(log.state.check_new(&joining), refused);
+    log.by(&kicked, invite(b"after", 0, 0));
+    let joining = log.next(&friend.key, join(&friend, b"after"));
+    assert_eq!(log.state.check_new(&joining), Ok(()));
+
+    // Who left by themselves took nothing with them.
+    log.by(&kicked, PbChange::Leave(pb::Leave {}));
+    let joining = log.next(&friend.key, join(&friend, b"after"));
+    assert_eq!(log.state.check_new(&joining), Ok(()));
+}
+
+#[test]
+fn a_founding_says_what_everyone_may_and_one_that_doesnt_keeps_the_rights_of_before() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let everyone = |c: &Community| c.roles[&EVERYONE].permissions;
+    assert_eq!(everyone(&log.state), Permissions::EVERYONE_DEFAULT);
+    // An old log in which plain members made invites still replays.
+    let (plain, friend) = (Person::new(), Person::new());
+    log.admit(&owner, &plain);
+    log.by(&plain, invite(b"theirs", 0, 0));
+    log.by(&friend, join(&friend, b"theirs"));
+    assert!(
+        Community::replay(&log.entries)
+            .unwrap()
+            .is_member(&friend.id())
+    );
+
+    let founded = Permissions::EVERYONE_FOUNDED;
+    let found = PbChange::Found(pb::Found {
+        name: "New".into(),
+        owner_document: Some(owner.document()),
+        // Bits nobody knows are left out.
+        everyone: Some(founded.0 | 1 << 63),
+        ..Default::default()
+    });
+    let (new, _) = Community::found(&sign_entry(&owner.key, 0, None, 1000, found)).unwrap();
+    assert_eq!(everyone(&new), founded);
+    assert!(!founded.contains(Permissions::CREATE_INVITE));
 }
 
 #[test]

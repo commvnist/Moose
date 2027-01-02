@@ -50,13 +50,16 @@ pub enum Class {
     /// As [`Class::Mention`], in one channel, for who may mention everyone
     /// there: also @everyone and any role.
     MentionAll,
+    /// Reading files of the space (channel 0). It isn't spent: it is shown
+    /// with each until it ends or was used for so many bytes.
+    Read,
 }
 
 impl Class {
     /// Whether a token of this class is for the whole space, not for one
     /// channel: it names channel 0.
     pub fn is_for_space(self) -> bool {
-        matches!(self, Class::Upload | Class::Mention)
+        matches!(self, Class::Upload | Class::Mention | Class::Read)
     }
 
     pub fn to_u32(self) -> u32 {
@@ -67,6 +70,7 @@ impl Class {
             Class::Upload => 4,
             Class::Mention => 5,
             Class::MentionAll => 6,
+            Class::Read => 7,
         }
     }
 
@@ -78,20 +82,29 @@ impl Class {
             4 => Class::Upload,
             5 => Class::Mention,
             6 => Class::MentionAll,
+            7 => Class::Read,
             _ => return None,
         })
     }
 }
 
 /// What a token pays for, as the POPRF's public input: `space`, `class`,
-/// `channel` (0 for one of the whole space), the log's `rights` sequence and the `period`
-/// it was issued in.
-pub fn info(space: u64, class: Class, channel: u64, rights: u64, period: u64) -> Vec<u8> {
+/// `channel` (0 for one of the whole space), what it was given out after (the
+/// log's `rights` sequence and the number by which the server `ended` those of
+/// before) and the `period` it was issued in.
+pub fn info(
+    space: u64,
+    class: Class,
+    channel: u64,
+    (rights, ended): (u64, u64),
+    period: u64,
+) -> Vec<u8> {
     let mut info = INFO_LABEL.to_vec();
     info.extend_from_slice(&space.to_be_bytes());
     info.extend_from_slice(&class.to_u32().to_be_bytes());
     info.extend_from_slice(&channel.to_be_bytes());
     info.extend_from_slice(&rights.to_be_bytes());
+    info.extend_from_slice(&ended.to_be_bytes());
     info.extend_from_slice(&period.to_be_bytes());
     info
 }

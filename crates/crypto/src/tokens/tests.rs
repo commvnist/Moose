@@ -11,7 +11,7 @@ fn fetched(key: &TokenKey, info: &[u8], count: usize) -> Vec<Token> {
 #[test]
 fn a_token_spends_only_for_what_it_was_issued_for() {
     let key = TokenKey::generate();
-    let issued = info(0, Class::Send, 7, 40, 500);
+    let issued = info(0, Class::Send, 7, (40, 9), 500);
     let tokens = fetched(&key, &issued, 3);
     assert_eq!(tokens.len(), 3);
     for token in &tokens {
@@ -19,14 +19,15 @@ fn a_token_spends_only_for_what_it_was_issued_for() {
     }
     // Inputs are random: no two tokens are alike.
     assert_ne!(tokens[0].input, tokens[1].input);
-    // Another channel, class, rights, period or space refuses it.
+    // Another channel, class, rights, end, period or space refuses it.
     let token = &tokens[0];
     for other in [
-        info(0, Class::Send, 8, 40, 500),
-        info(0, Class::SendFiles, 7, 40, 500),
-        info(0, Class::Send, 7, 41, 500),
-        info(0, Class::Send, 7, 40, 501),
-        info(1, Class::Send, 7, 40, 500),
+        info(0, Class::Send, 8, (40, 9), 500),
+        info(0, Class::SendFiles, 7, (40, 9), 500),
+        info(0, Class::Send, 7, (41, 9), 500),
+        info(0, Class::Send, 7, (40, 10), 500),
+        info(0, Class::Send, 7, (40, 9), 501),
+        info(1, Class::Send, 7, (40, 9), 500),
     ] {
         assert!(!key.check(&other, token));
     }
@@ -42,7 +43,7 @@ fn a_stored_key_issues_what_the_original_checks() {
     let key = TokenKey::generate();
     let again = TokenKey::from_secret(&key.secret()).unwrap();
     assert_eq!(again.public(), key.public());
-    let issued = info(0, Class::Upload, 0, 1, 2);
+    let issued = info(0, Class::Upload, 0, (1, 9), 2);
     let token = &fetched(&again, &issued, 1)[0];
     assert!(key.check(&issued, token));
     assert!(TokenKey::from_secret(&[0u8; 7]).is_err());
@@ -52,7 +53,7 @@ fn a_stored_key_issues_what_the_original_checks() {
 fn an_answer_under_another_key_or_info_than_published_is_refused() {
     let key = TokenKey::generate();
     let published = TokenKey::generate().public();
-    let issued = info(0, Class::Send, 7, 40, 500);
+    let issued = info(0, Class::Send, 7, (40, 9), 500);
     let blinded = Blinded::new(2);
     let answer = key.issue(&issued, &blinded.blinded).unwrap();
     assert_eq!(
@@ -63,7 +64,7 @@ fn an_answer_under_another_key_or_info_than_published_is_refused() {
     // server): the proof fails too.
     let blinded = Blinded::new(2);
     let answer = key
-        .issue(&info(0, Class::Send, 7, 39, 500), &blinded.blinded)
+        .issue(&info(0, Class::Send, 7, (39, 9), 500), &blinded.blinded)
         .unwrap();
     assert_eq!(
         blinded.finish(&key.public(), &issued, &answer.evaluated, &answer.proof),
@@ -86,7 +87,7 @@ fn an_answer_under_another_key_or_info_than_published_is_refused() {
 #[test]
 fn batches_are_bounded_and_counted_by_size() {
     let key = TokenKey::generate();
-    let issued = info(0, Class::Send, 7, 40, 500);
+    let issued = info(0, Class::Send, 7, (40, 9), 500);
     assert!(key.issue(&issued, &[]).is_err());
     assert!(
         key.issue(&issued, &Blinded::new(MAX_BATCH + 1).blinded)

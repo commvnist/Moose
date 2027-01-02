@@ -63,8 +63,8 @@ async fn fetch(
         return (answer, vec![]);
     }
     let key: [u8; 32] = answer.key.as_slice().try_into().unwrap();
-    let (rights, period) = (answer.rights, answer.period);
-    let info = moose_core::tokens::info(client.space, class, channel, rights, period);
+    let after = (answer.rights, answer.ended);
+    let info = moose_core::tokens::info(client.space, class, channel, after, answer.period);
     let tokens = blinded
         .finish(&key, &info, &issued.evaluated, &issued.proof)
         .unwrap();
@@ -87,6 +87,7 @@ async fn spend_new_allowance(client: &mut Client, channel: u64, left: usize) {
 fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
     pb::TokenPayment {
         rights: answer.rights,
+        ended: answer.ended,
         period: answer.period,
         tokens: tokens
             .iter()
@@ -152,11 +153,17 @@ fn waits_for_allowance(refused: &pb::Error, most_ms: u32) {
 }
 
 /// Nothing is left of either allowance of texts of `member` in `space`.
-fn drain(server: &TestServer, space: u64, member: &PublicKey) {
-    let fair = &server.app.delivery.fair_use;
-    for new in [false, true] {
-        while fair.take_texts(space, member, new, 1).is_ok() {}
-    }
+async fn drain(server: &TestServer, space: u64, member: &PublicKey) {
+    sqlx::query(
+        "INSERT INTO allowances (member, space, what, full_at)
+         SELECT $1, $2, what, now() + interval '1 hour' FROM unnest(ARRAY[1, 2]::smallint[]) what
+         ON CONFLICT (member, space, what) DO UPDATE SET full_at = EXCLUDED.full_at",
+    )
+    .bind(moose_server::counted_as(member.as_bytes()))
+    .bind(space as i64)
+    .execute(&server.app.pool)
+    .await
+    .unwrap();
 }
 
 // -- Tests ------------------------------------------------------------------
@@ -354,7 +361,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
     // A bot with nothing left of either allowance still writes.
     let (mut at_bot, ready) = Client::login_with(&server, &bot, document()).await;
     ready.unwrap();
-    drain(&server, 0, &bot.id());
+    drain(&server, 0, &bot.id()).await;
     send(&mut at_bot, of(channel, epoch, 32)).await.unwrap();
 
     // So does a member who takes something back, or tells of keys.
@@ -364,7 +371,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
         ..of(channel, epoch, 32)
     };
     let id = send(&mut client, mine).await.unwrap();
-    drain(&server, 0, &owner.id());
+    drain(&server, 0, &owner.id()).await;
     let refused = send(&mut client, of(channel, epoch, 32)).await.unwrap_err();
     waits_for_allowance(&refused, 18_000);
     let control = pb::SendMessage {
@@ -394,6 +401,6 @@ async fn bots_deletions_and_conversations_cost_nothing() {
         .unwrap();
     let chat = text_channel(&mut busy, &owner).await;
     let epoch = start_group(&mut busy, &owner, chat).await;
-    drain(&server, space, &owner.id());
+    drain(&server, space, &owner.id()).await;
     send(&mut busy, of(chat, epoch, 32)).await.unwrap();
 }

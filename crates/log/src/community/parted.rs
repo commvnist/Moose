@@ -230,6 +230,7 @@ impl Community {
     fn ban_of(&self, key: &PublicKey, there: PublicKey) -> pb::Ban {
         let sealed = self.sealed_ban_reasons.get(key).cloned();
         pb::Ban {
+            suspend: false,
             member: there.to_vec(),
             reason: self.bans.get(key).cloned().unwrap_or_default(),
             sealed_reason: sealed.unwrap_or_default(),

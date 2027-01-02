@@ -520,7 +520,7 @@ async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
     let err = set_wake(&mut at_outsider, &[1; 40], pb::WakeLevel::All)
         .await
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let mut c = community(pb::WakeLevel::Mentions).await;
     let (mut at_erin, _) = Client::login_with(
         &c.server,
