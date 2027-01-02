@@ -1,9 +1,8 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
-import { date } from "./shared/dates";
 import { CopyIcon } from "./icons/index";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { saveFile } from "./log/opened";
@@ -13,7 +12,7 @@ import { APP } from "./shared/name";
 import { useShownNotice } from "./notices";
 import { P } from "./shared/permissions";
 import type { Action, Member, Role, Screen } from "./shared/protocol";
-import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
+import { endsAlike, keyText, printText } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
 import { platform } from "./platform";
@@ -316,48 +315,27 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   );
 }
 
-/// A recovery key no copy here holds any more, and what was done.
-interface Last {
-  key: string;
-  after: string;
-}
-
-let last: Last | null = null;
-const lastSeen = new Set<() => void>();
-
-/// Shows `next` once more, whatever becomes of the dialog or notice that led
-/// to it.
-export function showLast(next: Last | null) {
-  last = next;
-  for (const tell of lastSeen) tell();
-}
-
-/// Where `showLast` shows it; once in the app.
-export function LastSight({ screen }: { screen: Screen }) {
-  const now = useSyncExternalStore(
-    (changed) => {
-      lastSeen.add(changed);
-      return () => void lastSeen.delete(changed);
-    },
-    () => last,
-  );
-  // Whoever is here next doesn't see it.
-  useEffect(() => () => showLast(null), []);
-  return now && <SaveRecoveryKey screen={screen} last={now} onClose={() => showLast(null)} />;
-}
-
 /// The recovery key, to be kept elsewhere; this device forgets it then. Once
-/// only a copy is left here, it shows by the password. `last`:
-/// where no copy could be kept and this is the last sight of it.
-export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: Last; onClose: () => void }) {
+/// the app was closed, it shows by the password.
+export function SaveRecoveryKey({ screen, onClose }: { screen: Screen; onClose: () => void }) {
   const [opened, setOpened] = useState<string | null>(null);
-  const recovery = last?.key ?? screen.recovery ?? opened;
+  const recovery = screen.recovery ?? opened;
   // Saved, here or in another tab.
-  if (screen.recoveryState === "held" && !last) return null;
+  if (screen.recoveryState === "held") return null;
   return (
     <Dialog title="Save your recovery key" onClose={onClose}>
       {recovery ? (
-        <ShownKey screen={screen} recovery={recovery} last={last?.after} onClose={onClose} />
+        <KeyToSave
+          recovery={recovery}
+          address={screen.home?.address ?? null}
+          note="Until you've saved it, this device has a copy that only your password opens, which doesn't help if you lose that."
+          cancel="Later"
+          onSaved={async () => {
+            await client.request({ op: "recoverySaved", key: recovery });
+            onClose();
+          }}
+          onClose={onClose}
+        />
       ) : (
         <GivePassword about="see your recovery key" action="Show key" onGiven={setOpened} onClose={onClose} />
       )}
@@ -365,26 +343,39 @@ export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; las
   );
 }
 
-function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last?: string; onClose: () => void }) {
+/// Shows `recovery` to be saved, and has the person show that they did before
+/// `onSaved`. `note`: what is to know of it until then.
+export function KeyToSave({
+  recovery,
+  address,
+  note,
+  cancel,
+  onSaved,
+  onClose,
+}: {
+  recovery: string;
+  address: string | null;
+  note: string;
+  cancel: string;
+  onSaved: () => void | Promise<void>;
+  onClose: () => void;
+}) {
   const copying = useCopy(recovery, "key");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copy, setCopy] = useState(false);
   /// What they type of the key they saved, once they said that they did.
   const [typed, setTyped] = useState<string | null>(null);
-  const plain = screen.recoveryState === "plain";
   const saved = async () => {
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "recoverySaved", key: recovery });
-      onClose();
+      await onSaved();
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
     }
   };
-  const file = () => keyText(recovery, screen.home?.address ?? null);
+  const file = () => keyText(recovery, address);
   if (typed !== null) {
     return (
       <form
@@ -426,15 +417,8 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       </form>
     );
   }
-  if (copy) return <GivePassword about="keep a copy on this device that only it opens" action="Keep a copy" onGiven={() => setCopy(false)} onClose={() => setCopy(false)} />;
   return (
     <div className="stack">
-      {last && (
-        <Notice kind="warning">
-          {last}, but this device couldn't keep a copy of your recovery key. Save the key now: nobody can show it again once
-          you close this.
-        </Notice>
-      )}
       <p>
         It gets you back in if you lose your password and your devices. Keep it in a password manager, as a file on another
         device, or on paper.
@@ -459,27 +443,11 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       </div>
       {copying.failure}
       <p className="muted">
-        Nobody will ever ask you for it. {screen.home && <>Keep your address, {screen.home.address}, with it.</>}
+        Nobody will ever ask you for it. {address && <>Keep your address, {address}, with it.</>}
       </p>
-      {!last && (
-        <p className="fine">
-          {!plain
-            ? "This is a copy that your password opens, so it doesn't help if you lose that."
-            : `This device shows it until ${date(Math.floor(screen.recoveryUntil / 1000))}, or until you've saved it.${
-                screen.recoveryCopied ? " A copy stays that only your password opens, which doesn't help if you lose that." : ""
-              }`}
-          {goesSoon(screen) && !screen.recoveryCopied && (
-            <>
-              {" "}
-              <button type="button" className="link" onClick={() => setCopy(true)}>
-                Keep a copy after that…
-              </button>
-            </>
-          )}
-        </p>
-      )}
+      <p className="fine">{note}</p>
       {error && <Notice kind="error">{error}</Notice>}
-      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => setTyped("")} cancel={last ? "Close" : "Later"} onCancel={onClose} />
+      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => setTyped("")} cancel={cancel} onCancel={onClose} />
     </div>
   );
 }

@@ -2,7 +2,7 @@
 // that shows one made-up community.
 
 import { test, expect, type Page } from "@playwright/test";
-import type { Channel, LockState, Member, Screen } from "../src/shared/protocol";
+import type { NewAccess, Channel, LockState, Member, Screen } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { comes, holdClock } from "./quick";
 import { readsClipboard, SAFARI, WEBKIT } from "./engine";
@@ -76,7 +76,7 @@ const screen: Screen = {
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
     address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [],
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
   },
 };
 
@@ -512,7 +512,7 @@ test("what a browser that deletes unvisited data says of it comes after what can
   };
   // A key to save, a name to sign in with and a lock to set, and a tip.
   const asks: Partial<Screen> = {
-    ...{ recoveryState: "plain", recoveryUntil: Date.now() + 25 * 86_400_000, wrote: true },
+    ...{ recoveryState: "plain", wrote: true },
     ...{ renamed: { from: "ada", address: "ada1234@here.example", moved: false }, notify: { on: false } },
     home: { ...screen.home!, lockLeft: true },
   } as never;
@@ -1445,19 +1445,12 @@ test("while the home of somebody in doubt is asked, nothing says they may be som
 });
 
 test("whose key somebody else may be using is told so, and what ends it", async ({ page }) => {
-  await open(page, { keyTakenIn: [{ name: "Quilting", stays: false }, { name: "Book club", stays: false }] });
+  await open(page, { keyTakenIn: ["Quilting", "Book club"] });
   const notice = page.getByRole("region", { name: "Somebody else may be using your key" });
   await expect(notice).toContainText("Somebody else may be using your key in Quilting and Book club.");
-  await expect(notice).toContainText("Change your keys to end it: you get a new one and keep your roles.");
-  await inFourForms(page, "key-taken");
-  await notice.getByRole("button", { name: "Change keys…" }).click();
-  await expect(page.getByRole("dialog", { name: "Change keys" })).toBeVisible();
-  // Where a change of keys can't replace it, there is another way.
-  await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
-  await open(page, { keyTakenIn: [{ name: "Quilting", stays: true }] });
   await expect(notice).toContainText("leave and join again with a new invite");
   await expect(notice.getByRole("button")).toHaveText(["Later"]);
-  await inFourForms(page, "key-taken-stays");
+  await inFourForms(page, "key-taken");
   await notice.getByRole("button", { name: "Later" }).click();
   await expect(notice).toHaveCount(0);
 });
@@ -1482,35 +1475,149 @@ test("the text of a message that wasn't sent can be copied, as it reads", async 
   await pictured(page, "unsent-copy-phone");
 });
 
-test("removing a device that was here first also removes what it signed in, only where that is ticked", async ({ page }) => {
-  const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
-  const devices = [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"];
-  const signIns = [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }];
-  await open(page, { home: { ...screen.home!, devices } }, { signIns, removalErases: false });
+/// The account of someone with three devices, on the phone: the old laptop was
+/// there before it, and signed the tablet in.
+const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
+const threeDevices = {
+  ...screen.home!,
+  devices: [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"],
+};
+const ofThree = {
+  signIns: [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }],
+  erasable: ["cc".repeat(32)],
+  ownNames: ["ben"],
+  newRecoveryKey: "AAAA-BBBB-CCCC",
+  notMine: { ended: true, devices: ["cc".repeat(32)] },
+};
+const PRIVACY = "Privacy and security";
+type Asked = { op: string; ask: NewAccess };
+const renewals = (page: Page) =>
+  page.workers()[0].evaluate(() => (self as unknown as { whole: { op: string }[] }).whole.filter((r) => r.op === "renew") as unknown as { op: string; ask: unknown }[]) as Promise<Asked[]>;
+
+/// Each way to renew the account: how its dialog opens, what it asks for
+/// besides the password, and what it asks the worker for then.
+const WAYS: Record<string, { opens: (page: Page) => Promise<void>; changed?: Partial<typeof threeDevices>; title: string; next?: true; recovery?: true; ticked?: string; action: string }> = {
+  "a device is removed": {
+    opens: async (page) => (await settings(page)).getByRole("button", { name: "Remove Old laptop" }).click(),
+    title: "Remove a device",
+    ticked: "Old laptop",
+    action: "Remove",
+  },
+  "the password is changed": {
+    opens: async (page) => (await settings(page)).getByRole("button", { name: "Change password…" }).click(),
+    title: "Change password",
+    next: true,
+    action: "Change",
+  },
+  "the recovery key is replaced": {
+    async opens(page) {
+      await (await settings(page)).getByRole("button", { name: "Replace recovery key…" }).click();
+      const saving = page.getByRole("dialog", { name: "New recovery key" });
+      // Nothing is asked of the server before the person has the new key.
+      await expect(saving.getByText("AAAA-BBBB-CCCC")).toBeVisible();
+      await saving.getByRole("button", { name: "I've saved it" }).click();
+      await saving.getByLabel("Last group of your key").fill("cccc");
+      await saving.getByRole("button", { name: "Done" }).click();
+      await saving.getByLabel("Your current recovery key").fill("the old key");
+    },
+    title: "New recovery key",
+    recovery: true,
+    action: "Use the new key",
+  },
+  "a sign-in wasn't theirs": {
+    opens: (page) => page.getByRole("region", { name: "New sign-in" }).getByRole("button", { name: "No", exact: true }).click(),
+    changed: { newSignIns: { ids: [1], at: 1_700_000_000, device: null } as never },
+    title: "Lock them out",
+    next: true,
+    ticked: "Tablet",
+    action: "Lock them out",
+  },
+  "a device signed out by itself": {
+    opens: (page) => page.getByRole("region", { name: "A device signed out" }).getByRole("button", { name: "Make new keys…" }).click(),
+    changed: { renewalDue: "left" },
+    title: "Make new keys",
+    action: "Make new keys",
+  },
+  "the server was put back to a backup": {
+    opens: (page) => page.getByRole("region", { name: "Your server was put back" }).getByRole("button", { name: "Make new keys…" }).click(),
+    changed: { renewalDue: "back" },
+    title: "Make new keys",
+    action: "Make new keys",
+  },
+};
+async function settings(page: Page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Privacy and security", exact: true }).click();
-  const removed = () =>
-    page.workers()[0].evaluate(() => (self as unknown as { whole: { op: string; device: string }[] }).whole.filter((r) => r.op === "removeDevice").map((r) => r.device.slice(0, 2)));
-  for (const tick of [false, true]) {
-    await page.getByRole("button", { name: /^Remove.*Old laptop/ }).click();
-    const dialog = page.getByRole("dialog", { name: "Remove Old laptop from your account?" });
-    const also = dialog.getByLabel("Also remove what it signed in: Tablet");
-    await expect(also).not.toBeChecked();
-    if (tick) await also.check();
-    await dialog.getByRole("button", { name: "Yes, remove it" }).click();
-    await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  const its = page.getByRole("dialog", { name: "Settings" });
+  await its.getByRole("button", { name: PRIVACY, exact: true }).click();
+  return its;
+}
+
+for (const [when, way] of Object.entries(WAYS)) {
+  test(`the account's devices are shown as ${when}, and one ticked goes in the same request`, async ({ page }) => {
+    await open(page, { home: { ...threeDevices, ...way.changed }, recoveryState: "held" }, ofThree);
+    await way.opens(page);
+    const dialog = page.getByRole("dialog", { name: way.title });
+    const devices = dialog.getByRole("group", { name: "Your devices" });
+    await expect(devices).toContainText("This device");
+    await expect(devices).toContainText("Signed in by Old laptop");
+    await expect(devices.getByRole("checkbox")).toHaveCount(2);
+    for (const name of ["Old laptop", "Tablet"]) await expect(devices.getByRole("checkbox", { name })).toBeChecked({ checked: name === way.ticked });
+    await devices.getByRole("checkbox", { name: "Tablet" }).check();
+    await dialog.getByLabel("Your password").fill("correct horse battery");
+    if (way.next) await dialog.getByLabel("New password", { exact: true }).fill("violet staple orbit seven");
+    await dialog.getByRole("button", { name: way.action, exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    expect(await removed()).toEqual(tick ? ["bb", "cc", "bb"] : ["bb"]);
-  }
+    const [{ ask }, ...more] = await renewals(page);
+    expect(more).toEqual([]);
+    expect(ask.way).toEqual({ password: "correct horse battery" });
+    expect(ask.next).toBe(way.next && "violet staple orbit seven");
+    expect(ask.recovery).toEqual(way.recovery && { current: "the old key", fresh: "AAAA-BBBB-CCCC" });
+    expect(ask.seen.map((d) => d.slice(0, 2))).toEqual(["aa", "bb", "cc"]);
+    expect(ask.off.map((d) => d.slice(0, 2)).sort()).toEqual(way.ticked === "Old laptop" ? ["bb", "cc"] : ["cc"]);
+  });
+}
+
+test("a device that was here first keeps its messages by the password, and the recovery key needs a new one", async ({ page }) => {
+  await open(page, { home: threeDevices, recoveryState: "held" }, ofThree);
+  await (await settings(page)).getByRole("button", { name: "Remove Old laptop" }).click();
+  const dialog = page.getByRole("dialog", { name: "Remove a device" });
+  await expect(dialog).toContainText("Old laptop was on your account before this device, and keeps the messages it has.");
+  await dialog.getByRole("checkbox", { name: "Tablet" }).check();
+  await expect(dialog).not.toContainText("Tablet was on your account");
+  await expect(dialog.getByLabel("New password", { exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "your recovery key" }).click();
+  await expect(dialog).not.toContainText("keeps the messages it has");
+  await dialog.getByLabel("Recovery key").fill("the key");
+  await dialog.getByLabel("New password", { exact: true }).fill("violet staple orbit seven");
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const [{ ask }] = await renewals(page);
+  expect(ask).toMatchObject({ way: { recovery: "the key" }, next: "violet staple orbit seven" });
 });
 
-test("a sign-in that was over before the person said it wasn't theirs isn't said to be signed out now", async ({ page }) => {
-  for (const [left, title] of [[true, "It's signed out. Do you have your recovery key?"], [false, "That sign-in is over already. Do you have your recovery key?"]] as const) {
-    await open(page, { home: { ...screen.home!, newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null } } }, { notMine: left });
-    await page.getByRole("region", { name: "New sign-in" }).getByRole("button", { name: "No", exact: true }).click();
-    await expect(page.getByRole("dialog", { name: title })).toBeVisible();
-    await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
-  }
+test("devices that change while the account is renewed are looked at again, with the password typed again", async ({ page }) => {
+  await open(page, { home: threeDevices, recoveryState: "held" }, ofThree);
+  await (await settings(page)).getByRole("button", { name: "Remove Old laptop" }).click();
+  const dialog = page.getByRole("dialog", { name: "Remove a device" });
+  await dialog.getByLabel("Your password").fill("correct horse battery");
+  const devices = [...threeDevices.devices, device("dd", "New one", false)];
+  await page.workers()[0].evaluate((home) => postMessage({ type: "screen", change: { set: { home } } }), { ...threeDevices, devices } as never);
+  await expect(dialog.getByRole("alert")).toHaveText("Your devices changed while this was open. Look at them again.");
+  await expect(dialog.getByLabel("Your password")).toHaveValue("");
+  await expect(dialog.getByRole("checkbox", { name: "New one" })).not.toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "Old laptop" })).toBeChecked();
+  expect(await renewals(page)).toEqual([]);
+});
+
+test("a new account code is shown after a renewal until it is written down", async ({ page }) => {
+  await open(page, { home: { ...threeDevices, newCode: true } }, { accountCode: "0000-1111-2222-3333" });
+  await page.getByRole("region", { name: "Your new account code" }).getByRole("button", { name: "Show it…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Your new account code" });
+  await dialog.getByRole("button", { name: "Show account code" }).click();
+  await expect(dialog.getByLabel("Account code")).toHaveText("0000-1111-2222-3333");
+  await dialog.getByRole("button", { name: "I wrote it down" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.workers()[0].evaluate(() => (self as unknown as { asked: string[] }).asked)).toContain("newCodeSeen");
 });
 
 for (const [repairable, saved, said] of [

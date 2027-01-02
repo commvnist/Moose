@@ -27,7 +27,7 @@ const home = (devices: object[], lacking: object | null) =>
   ({
     friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices,
     address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, signedOut: [],
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, renewalDue: null, newCode: false,
   }) as unknown as NonNullable<Screen["home"]>;
 
 const server = (connection: string) =>
@@ -162,7 +162,7 @@ const link = { friendLink: "https://here.example/friend#ada@here.example" };
 const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
 const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
-  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: Date.now() + 365 * 86_400_000, home: home([me], null) }, link],
+  ["new", "One thing to do", { recoveryState: "plain", home: home([me], null) }, link],
   ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
   ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000, lockLeft: true } as unknown as Screen["home"] }, link],
   ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [mallory] }, home: full }, { ...link, lockState: locked }],
@@ -194,12 +194,10 @@ test("the app asks whether the recovery key is still at hand, and takes yes for 
 });
 
 test("whoever misplaced the recovery key is led on from the question about it", async ({ page }) => {
-  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 }, recoveryState: "held" });
+  await open(page, { home: { ...full, keyAskAt: Date.now() - 1000 }, recoveryState: "held" }, { newRecoveryKey: "FRESH-KEY" });
   await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "I can't find it" }).click();
-  const making = page.getByRole("dialog", { name: "New recovery key" });
-  await making.getByLabel("Your current recovery key").fill("the old key");
-  await making.getByRole("button", { name: "Make a new key" }).click();
-  await expect.poll(() => askedFor(page, "changeRecovery")).toEqual([{ op: "changeRecovery", recovery: "the old key" }]);
+  await expect(page.getByRole("dialog", { name: "New recovery key" })).toContainText("FRESH-KEY");
+  await expect.poll(() => askedFor(page, "newRecoveryKey")).not.toEqual([]);
   expect(await askedFor(page, "keyAsked")).toEqual([]);
 });
 

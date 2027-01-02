@@ -28,6 +28,11 @@ do nothing any more, and the update removes the Valkey container.
   device that is signed in, your password or your recovery key. If you chose
   friends for this, they can't help any more: make sure you have your
   recovery key.
+- **A new password from a signed-in device alone,** which counted after three
+  days. A new password needs the one before or your recovery key: keep the
+  password, its account code and the recovery key outside your devices.
+- **"Change keys".** Every removal of a device, new password and new recovery
+  key now gives your account new keys.
 - **Signed sending for a while.** Use slow mode where a channel is misused.
 - **Calls on another server.** A call runs on the server its conversation is on,
   always. `MOOSE_FEDERATED_CALLS` does nothing any more.
@@ -81,9 +86,30 @@ do nothing any more, and the update removes the Valkey container.
   another, as one made for you alone would. They also tell you if the version
   you run isn't among those everybody gets. Keep a copy of the list and compare it
   with others: [docs/releases.md](docs/releases.md#the-list-of-all-releases).
+- **Anybody can check the apps against the source:** built again with the same
+  tools, the Windows, Linux and Android apps come out as the same files,
+  Android's but for its signature. `scripts/verify-release.sh --rebuild` now
+  builds and compares them too, and `--rebuild-server` only the server and web
+  app, as `--rebuild` did
+  ([docs/releases.md](docs/releases.md#rebuilding-the-apps)).
+- The Android app no longer holds a list of its libraries that only Google
+  could read.
 
 ### Changed
 
+- **A removed device is shut out for good.** Removing one asks for your
+  password or your recovery key, and gives your account new keys in the same
+  step: whoever holds that device can open nothing your account keeps from then
+  on, not with your password and account code either.
+- **Your devices are listed each time you choose a new password or recovery key
+  or sign in with the recovery key.** Tick what isn't yours, and it is off your
+  account with that one step.
+- Your account code changes with each of these, also where the password stays.
+  The app shows the new one; the one you wrote down before is void.
+- A new recovery key is shown, and you say that you saved it, before the old one
+  ends. Until you saved yours, the app asks for your password to show it again.
+- After you sign a device out on that device, your others offer to make new
+  keys.
 - **The server no longer sees which lists your account keeps on it,** such as
   friends, blocked people and communities, or how long each one is. They lie
   there in sealed pieces of one size without a name.

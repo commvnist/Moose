@@ -7,7 +7,11 @@
 //!
 //! * a password with the account code: under a key derived from OPAQUE's
 //!   export key;
-//! * the recovery key: sealed to its X25519 key.
+//! * the recovery key: sealed to its X25519 key;
+//! * each device the account has: sealed to its key
+//!   ([`crate::secrets::seal_to_device`]).
+//!
+//! A renewal replaces the vault key with all of these at once.
 //!
 //! The server stores the wrapped keys and the vault's pieces
 //! ([`crate::pieces`]) as it gets them; it can open none of them.
@@ -239,9 +243,8 @@ pub enum RecoveryOrder<'a> {
     /// A sign-in that answers this challenge of the server's. There is no
     /// session yet: the account's name stands for its token.
     SignIn(&'a [u8; 32]),
-    /// The password of this OPAQUE registration upload takes the place of
-    /// the account's.
-    Password(&'a [u8]),
+    /// The renewal with this digest ([`renewal_digest`]) counts.
+    Renew(&'a [u8; 32]),
     /// The account with this identity key is deleted.
     Delete(&'a PublicKey),
     /// This is what the vault keeps as the key's word on whose it is
@@ -260,7 +263,7 @@ impl RecoveryOrder<'_> {
         let (name, subject) = match self {
             Self::Erase(device) => ("erase", *device.as_bytes()),
             Self::SignIn(challenge) => ("sign-in", *challenge),
-            Self::Password(upload) => ("password", Sha256::digest(upload).into()),
+            Self::Renew(digest) => ("renew", *digest),
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
             Self::Account(said) => ("account", Sha256::digest(said).into()),
             Self::Wrap(sealed) => ("wrap", Sha256::digest(sealed).into()),
@@ -299,6 +302,14 @@ impl RecoveryOrder<'_> {
     }
 }
 
+/// What stands for a renewal where the recovery key orders it: the account's
+/// signed document, the new password's OPAQUE upload and the vault key as that
+/// password wraps it.
+pub fn renewal_digest(document: &Signed, upload: &[u8], wrapped: &[u8]) -> [u8; 32] {
+    let parts = [&document.body[..], upload, wrapped].map(Sha256::digest);
+    Sha256::digest(parts.concat()).into()
+}
+
 /// What a device of an account asks of its home by a fresh signature: what
 /// a sign-in alone, which someone may have copied, can't have done.
 #[derive(Clone, Copy, Debug)]
@@ -307,13 +318,6 @@ pub enum DeviceOrder<'a> {
     Renew,
     /// A sign-in for the new device with this key.
     Link(&'a PublicKey),
-    /// The password of this OPAQUE registration upload takes the place of
-    /// the account's after the wait, with the vault key wrapped under it.
-    Password { upload: &'a [u8], wrapped: &'a [u8] },
-    /// Whether such a password waits.
-    Waiting,
-    /// It is dropped.
-    Cancel,
     /// The device leaves the account.
     SignOut,
 }
@@ -327,12 +331,6 @@ impl DeviceOrder<'_> {
         let (name, subject) = match self {
             Self::Renew => ("renew", [0; 32]),
             Self::Link(new) => ("link", *new.as_bytes()),
-            Self::Password { upload, wrapped } => {
-                let both = [Sha256::digest(upload), Sha256::digest(wrapped)].concat();
-                ("password", Sha256::digest(both).into())
-            }
-            Self::Waiting => ("waiting", [0; 32]),
-            Self::Cancel => ("cancel", [0; 32]),
             Self::SignOut => ("sign-out", [0; 32]),
         };
         let mut body = server.as_str().as_bytes().to_vec();
@@ -585,16 +583,7 @@ mod tests {
             DeviceOrder::Renew,
             DeviceOrder::Link(&other),
             DeviceOrder::Link(&public),
-            DeviceOrder::Password {
-                upload: b"ab",
-                wrapped: b"c",
-            },
-            DeviceOrder::Password {
-                upload: b"a",
-                wrapped: b"bc",
-            },
-            DeviceOrder::Waiting,
-            DeviceOrder::Cancel,
+            DeviceOrder::SignOut,
         ];
         for (i, order) in all.iter().enumerate() {
             let signature = order.sign(&device, &server, &challenge);

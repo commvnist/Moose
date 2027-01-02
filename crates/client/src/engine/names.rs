@@ -24,7 +24,7 @@ fn around<'a>(
     clock: Clock,
 ) -> Around<'a> {
     Around {
-        identity: &keys.identity,
+        secrets: &keys.secrets,
         document: &keys.document,
         session,
         seen: Seen {
@@ -693,7 +693,7 @@ impl Engine {
         let Some(c) = &self.replay.community else {
             return;
         };
-        match self.names.learn_names_keys(c, &self.keys.identity) {
+        match self.names.learn_names_keys(c, &self.keys.secrets) {
             Came::Known => {}
             Came::New => {
                 self.reopen_statuses();
@@ -737,7 +737,7 @@ impl Engine {
         // A log founded before names were sealed gets a key from its
         // owner's device, once a session.
         if self.names.starts_naming(unnamed) {
-            let (key, id) = moose_core::names::new_key(&self.keys.identity);
+            let (key, id) = moose_core::names::new_key(self.keys.secrets.newest());
             self.offer_names_key(key);
             self.changes_mut()
                 .push_back(moose_core::names::naming(&id).into());

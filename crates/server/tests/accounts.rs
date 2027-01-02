@@ -4,6 +4,8 @@
 //! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
+#[path = "accounts/renew.rs"]
+mod renew;
 #[path = "accounts/signin.rs"]
 mod signin;
 
@@ -16,9 +18,11 @@ use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
+use renew::{By, password_change, taking_off};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use url::Url;
 
 const ORIGIN: &str = "http://localhost";
@@ -55,8 +59,11 @@ async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person,
 struct Http {
     base: String,
     client: reqwest::Client,
-    /// The client address a trusted proxy names for each POST, if any.
+    /// The client address a trusted proxy names for each request, if any.
     forwarded_for: Option<String>,
+    /// Each request comes from another network, at a server behind a proxy:
+    /// for a test that makes more than one network may.
+    spread: bool,
 }
 
 #[derive(Debug)]
@@ -77,10 +84,17 @@ impl Http {
             base: format!("http://{}", server.addr),
             client: reqwest::Client::new(),
             forwarded_for: None,
+            spread: false,
         }
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> HttpReply {
+    async fn send(&self, mut request: reqwest::RequestBuilder) -> HttpReply {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let [_, _, a, b] = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let spread = self.spread.then(|| format!("10.{a}.{b}.1"));
+        if let Some(address) = spread.as_ref().or(self.forwarded_for.as_ref()) {
+            request = request.header("x-forwarded-for", address);
+        }
         let response = request.send().await.unwrap();
         let status = response.status().as_u16();
         let text = response.text().await.unwrap();
@@ -89,11 +103,8 @@ impl Http {
     }
 
     async fn post(&self, path: &str, body: Value) -> HttpReply {
-        let mut request = self.client.post(format!("{}{path}", self.base)).json(&body);
-        if let Some(address) = &self.forwarded_for {
-            request = request.header("x-forwarded-for", address);
-        }
-        self.send(request).await
+        self.send(self.client.post(format!("{}{path}", self.base)).json(&body))
+            .await
     }
 
     async fn get_as(&self, path: &str, token: &str) -> HttpReply {
@@ -925,7 +936,7 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
     http.forwarded_for = Some("10.2.0.1".into());
     assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
     http.forwarded_for = Some("10.3.0.1".into());
-    let recovered = recovery_login(&http, "owner", &owner.recovery).await;
+    let recovered = recovery_login(&http, "owner", &owner.recovery, &owner.device).await;
     assert_eq!(recovered.status, 200, "{:?}", recovered.body);
     // Every /64 of one /56 spends the same 10 a minute, and what comes back
     // while the guesses are made.
@@ -1727,128 +1738,6 @@ async fn a_session_names_the_device_that_signed_in() {
 }
 
 #[tokio::test]
-async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_none() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
-    // Another account's session naming no device is not this one's.
-    let theirs =
-        password_register(&http, "other", "pw", &Person::new(), invite_admission(b"x")).await;
-    let other_unnamed = password_login(&http, "other", "pw").await.body["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = theirs;
-    let laptop = made.body["token"].as_str().unwrap().to_string();
-    let address = format!("owner@{DOMAIN}");
-    let phone = SigningKey::generate().public();
-    let tablet = SigningKey::generate().public();
-    let signed_in_as = |device: &PublicKey| {
-        let device = Some(B64.encode(device.as_bytes()));
-        let http = &http;
-        async move {
-            password_login_naming(http, "owner", "pw", device)
-                .await
-                .body["token"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        }
-    };
-    let phone_token = signed_in_as(&phone).await;
-    let tablet_token = signed_in_as(&tablet).await;
-    let unnamed = password_login(&http, "owner", "pw").await.body["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let live = |token: &str| {
-        let pool = server.pool.clone();
-        let hash = <sha2::Sha256 as sha2::Digest>::digest(B64.decode(token).unwrap());
-        async move {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM account_sessions WHERE token_hash = $1",
-            )
-            .bind(hash.as_slice())
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-                == 1
-        }
-    };
-    let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
-    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
-    // A change that removes no one ends no session.
-    for token in [&laptop, &phone_token, &tablet_token, &unnamed] {
-        assert!(live(token).await);
-    }
-
-    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
-        moose_core::identity::revoke_device(c, &phone)
-    })
-    .unwrap();
-    assert_eq!(
-        put_identity(&http, &tablet_token, &without_phone)
-            .await
-            .status,
-        204
-    );
-    assert!(
-        !live(&phone_token).await,
-        "the removed device is signed out"
-    );
-    assert!(
-        !live(&unnamed).await,
-        "a session naming no device could be it"
-    );
-    assert!(live(&laptop).await);
-    assert!(live(&tablet_token).await);
-    // Its token no longer opens the account.
-    let next =
-        moose_core::identity::next_document(&owner.identity, &without_phone, |_| {}).unwrap();
-    assert_eq!(put_identity(&http, &phone_token, &next).await.status, 401);
-    // A later change that removes no one more ends no session, though the
-    // document still lists a revoked key.
-    let unnamed_later = password_login(&http, "owner", "pw").await.body["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(put_identity(&http, &laptop, &next).await.status, 204);
-    assert!(live(&unnamed_later).await);
-    assert!(
-        served_document(&http, "owner")
-            .await
-            .revoked
-            .contains(&phone)
-    );
-    assert!(
-        live(&other_unnamed).await,
-        "another account's sessions stay"
-    );
-
-    // Asked by a device whose session names none: its own session stays,
-    // other sessions naming none end.
-    let unnamed_asking = password_login(&http, "owner", "pw").await.body["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let without_tablet = moose_core::identity::next_document(&owner.identity, &next, |c| {
-        moose_core::identity::revoke_device(c, &tablet)
-    })
-    .unwrap();
-    assert_eq!(
-        put_identity(&http, &unnamed_asking, &without_tablet)
-            .await
-            .status,
-        204
-    );
-    assert!(!live(&tablet_token).await);
-    assert!(live(&unnamed_asking).await, "the asking session stays");
-    assert!(!live(&unnamed_later).await);
-    assert!(live(&laptop).await);
-}
-
-#[tokio::test]
 async fn a_removed_device_s_open_connection_is_closed() {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let (server, _, _admin) = founded_with_invite(b"x", 0).await;
@@ -1874,16 +1763,10 @@ async fn a_removed_device_s_open_connection_is_closed() {
     let (mut laptop, ready) = Client::login_with(&server, &owner, listing.clone()).await;
     ready.unwrap();
     // The phone removes it.
-    let without_laptop = moose_core::identity::next_document(&owner.identity, &listing, |c| {
-        moose_core::identity::revoke_device(c, &owner.device.public())
-    })
-    .unwrap();
-    assert_eq!(
-        put_identity(&http, &phone_token, &without_laptop)
-            .await
-            .status,
-        204
-    );
+    let off = [owner.device.public()];
+    let by = By::Password("owner", "pw");
+    let removed = taking_off(&http, &phone_token, &owner, &off, by).await;
+    assert_eq!(removed.status, 204, "{:?}", removed.body);
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match laptop.socket.next().await {
@@ -1984,14 +1867,9 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     let minted = minted.body["token"].as_str().unwrap().to_string();
     assert_eq!(me(minted.clone()).await, 200);
 
-    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
-        moose_core::identity::revoke_device(c, &phone)
-    })
-    .unwrap();
-    assert_eq!(
-        put_identity(&http, &laptop, &without_phone).await.status,
-        204
-    );
+    let by = By::Password("owner", "pw");
+    let removed = taking_off(&http, &laptop, &owner, &[phone], by).await;
+    assert_eq!(removed.status, 204, "{:?}", removed.body);
     assert_eq!(me(phone_token).await, 401);
     assert_eq!(me(minted).await, 401, "a session it made ends with it");
     assert_eq!(me(laptop.clone()).await, 200);
@@ -2004,110 +1882,11 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     assert_eq!(refused.status, 400, "{:?}", refused.body);
 }
 
-// -- Changing keys ------------------------------------------------------------
-
-/// What a key change sends: the new password, the statement and the
-/// new identity's first document.
-struct KeyChange<'a> {
-    password: &'a str,
-    statement: pb::Signed,
-    document: pb::Signed,
-}
-
-/// The new identity `new` takes over `old`'s account: its first document
-/// names `address`, lists only `new`'s device and keeps `recovery`, and
-/// `recovery` signs the statement moving `old` to it.
-fn key_change<'a>(
-    old: &Person,
-    new: &Person,
-    address: &str,
-    recovery: &RecoveryKey,
-    password: &'a str,
-) -> KeyChange<'a> {
-    KeyChange {
-        password,
-        statement: moose_core::identity::sign_rotation(recovery, old.id(), new.id(), now()),
-        document: document_listing(new, address, 2, &[], &old.recovery),
-    }
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-}
-
-/// What the vault holds that every key change below sends.
-const NEW_VAULT: [&str; 2] = ["identity under the new key", "lists under the new key"];
-
-/// Starts a key change as `token`, returning the start's reply and the
-/// password registration under way.
-async fn rotate_start(
-    http: &Http,
-    token: &str,
-    change: &KeyChange<'_>,
-) -> (HttpReply, Option<ClientRegistration<Suite>>) {
-    let password = change.password.as_bytes();
-    let started = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password).unwrap();
-    let body = json!({ "password_request": B64.encode(started.message.serialize()) });
-    let reply = http
-        .send(
-            http.client
-                .post(format!("{}/v1/account/rotate/start", http.base))
-                .bearer_auth(token)
-                .json(&body),
-        )
-        .await;
-    (reply, Some(started.state))
-}
-
-/// Finishes a started key change; without `registration`, with what is no
-/// password's.
-async fn rotate_finish(
-    http: &Http,
-    token: &str,
-    started: &HttpReply,
-    registration: Option<ClientRegistration<Suite>>,
-    change: &KeyChange<'_>,
-) -> HttpReply {
-    let mut body = json!({
-        "ceremony": started.body["ceremony"],
-        "statement": B64.encode(change.statement.encode_to_vec()),
-        "document": B64.encode(change.document.encode_to_vec()),
-        "vault": NEW_VAULT.map(piece),
-        "wraps": { "password": B64.encode("under the new password") },
-        "upload": "AAAA",
-    });
-    if let Some(state) = registration {
-        let response = RegistrationResponse::<Suite>::deserialize(
-            &B64.decode(started.body["password_response"].as_str().unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let finished = state
-            .finish(
-                &mut rand_core::OsRng,
-                change.password.as_bytes(),
-                response,
-                ClientRegistrationFinishParameters::default(),
-            )
-            .unwrap();
-        body["upload"] = json!(B64.encode(finished.message.serialize()));
-    }
-    http.send(
-        http.client
-            .post(format!("{}/v1/account/rotate/finish", http.base))
-            .bearer_auth(token)
-            .json(&body),
-    )
-    .await
-}
-
-async fn rotate(http: &Http, token: &str, change: &KeyChange<'_>) -> HttpReply {
-    let (started, registration) = rotate_start(http, token, change).await;
-    assert_eq!(started.status, 200, "{:?}", started.body);
-    rotate_finish(http, token, &started, registration, change).await
 }
 
 fn token_of(reply: &HttpReply) -> String {
@@ -2128,272 +1907,6 @@ async fn vault_of(http: &Http, token: &str) -> (i64, Vec<String>) {
         .collect();
     held.sort();
     (listed.body["version"].as_i64().unwrap(), held)
-}
-
-#[tokio::test]
-async fn changing_keys_replaces_the_password_and_moves_the_account_to_the_new_identity() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let laptop =
-        token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
-    let phone = token_of(&password_login(&http, "owner", "old pw").await);
-    let put = vault_change(&http, &laptop, 1, &["friends"], &[]).await;
-    assert_eq!(put.status, 200);
-    let address = format!("owner@{DOMAIN}");
-    let new = Person::new();
-    let change = key_change(&owner, &new, &address, &owner.recovery, "new pw");
-
-    let finished = rotate(&http, &laptop, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-
-    // The account is the new identity's.
-    let me = http.get_as("/v1/account/me", &laptop).await;
-    assert_eq!(me.body["identity_key"], B64.encode(new.id().as_bytes()));
-    let served = served_document(&http, "owner").await;
-    assert_eq!(served.identity_key, new.id());
-    assert!(served.device(&new.device.public()).is_ok());
-    // Every other session ends; the asking one stays, naming the new device.
-    assert_eq!(http.get_as("/v1/account/me", &phone).await.status, 401);
-    let hash = <sha2::Sha256 as sha2::Digest>::digest(B64.decode(&laptop).unwrap());
-    let device: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
-            .bind(hash.as_slice())
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-    assert_eq!(device, Some(new.device.public().to_vec()));
-    // The vault is exactly what the change sent.
-    assert_eq!(
-        vault_of(&http, &laptop).await,
-        (3, NEW_VAULT.map(String::from).to_vec())
-    );
-    // The home serves the statement by the old key, for its devices that
-    // missed the change; another key has none.
-    let served = http
-        .client
-        .get(format!(
-            "{}/.well-known/moose/rotation/{}",
-            http.base,
-            B64.encode(owner.id().as_bytes())
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(served.status(), 200);
-    assert_eq!(served.headers()["access-control-allow-origin"], "*");
-    assert_eq!(
-        served.bytes().await.unwrap().as_ref(),
-        change.statement.encode_to_vec().as_slice()
-    );
-    let none = http
-        .client
-        .get(format!(
-            "{}/.well-known/moose/rotation/{}",
-            http.base,
-            B64.encode(new.id().as_bytes())
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(none.status(), 404);
-    // Only the new password signs in.
-    assert_eq!(password_login(&http, "owner", "old pw").await.status, 401);
-    assert_eq!(password_login(&http, "owner", "new pw").await.status, 200);
-}
-
-#[tokio::test]
-async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let laptop =
-        token_of(&password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await);
-    let phone = token_of(&password_login(&http, "owner", "pw").await);
-    let other = Person::new();
-    let other_token =
-        token_of(&password_register(&http, "other", "pw", &other, invite_admission(b"x")).await);
-    let address = format!("owner@{DOMAIN}");
-    let new = Person::new();
-    let right = || key_change(&owner, &new, &address, &owner.recovery, "new pw");
-
-    let mut cases: Vec<(&str, KeyChange, u16)> = Vec::new();
-    let mut wrong_recovery = right();
-    wrong_recovery.statement =
-        moose_core::identity::sign_rotation(&RecoveryKey::generate(), owner.id(), new.id(), now());
-    cases.push(("another recovery key", wrong_recovery, 403));
-    let mut other_old = right();
-    other_old.statement = moose_core::identity::sign_rotation(
-        &owner.recovery,
-        SigningKey::generate().public(),
-        new.id(),
-        now(),
-    );
-    cases.push(("another old key", other_old, 403));
-    let mut unnamed_signer = right();
-    let stranger = Person::new();
-    unnamed_signer.document = document_listing(&stranger, &address, 2, &[], &owner.recovery);
-    cases.push((
-        "a document by a key the statement doesn't name",
-        unnamed_signer,
-        400,
-    ));
-    let mut new_recovery = right();
-    new_recovery.document = document_listing(&new, &address, 2, &[], &RecoveryKey::generate());
-    cases.push(("a document under another recovery key", new_recovery, 400));
-    let mut two_devices = right();
-    two_devices.document = document_listing(
-        &new,
-        &address,
-        2,
-        &[SigningKey::generate().public()],
-        &owner.recovery,
-    );
-    cases.push(("a document listing two devices", two_devices, 400));
-    let mut elsewhere = right();
-    elsewhere.document = document_listing(&new, "owner@elsewhere.example", 2, &[], &owner.recovery);
-    cases.push(("a document naming another address", elsewhere, 400));
-    let mut leaping = right();
-    leaping.document = document_listing(
-        &new,
-        &address,
-        (now() + 3_600) * 1_000,
-        &[],
-        &owner.recovery,
-    );
-    cases.push(("a document whose version leaps", leaping, 400));
-    let mut taken = right();
-    taken.statement =
-        moose_core::identity::sign_rotation(&owner.recovery, owner.id(), other.id(), now());
-    taken.document = document_listing(&other, &address, 2, &[], &owner.recovery);
-    cases.push(("another account's identity key", taken, 400));
-
-    // The account as stored, before any attempt.
-    let account_row = || {
-        let pool = server.pool.clone();
-        async move {
-            sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
-                "SELECT identity_key, opaque_record FROM home_accounts WHERE name = 'owner'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
-    };
-    let before = account_row().await;
-    for (case, change, status) in &cases {
-        let (started, registration) = rotate_start(&http, &laptop, change).await;
-        assert_eq!(started.status, 200, "{case}: {:?}", started.body);
-        let refused = rotate_finish(&http, &laptop, &started, registration, change).await;
-        assert_eq!(refused.status, *status, "{case}: {:?}", refused.body);
-        // Nothing changed.
-        assert_eq!(
-            served_document(&http, "owner").await.identity_key,
-            owner.id(),
-            "{case}"
-        );
-        assert_eq!(
-            http.get_as("/v1/account/me", &phone).await.status,
-            200,
-            "{case}"
-        );
-        assert_eq!(account_row().await, before, "{case}");
-        assert_eq!(
-            password_login(&http, "owner", "new pw").await.status,
-            401,
-            "{case}"
-        );
-        assert_eq!(
-            vault_of(&http, &laptop).await,
-            (1, vec!["the first vault".to_string()]),
-            "{case}"
-        );
-    }
-    assert_eq!(
-        served_document(&http, "other").await.identity_key,
-        other.id()
-    );
-    assert_eq!(
-        http.get_as("/v1/account/me", &other_token).await.status,
-        200
-    );
-
-    // The right statement still works afterwards.
-    let finished = rotate(&http, &laptop, &right()).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-}
-
-#[tokio::test]
-async fn a_key_change_finishes_only_after_its_own_start() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let token =
-        token_of(&password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await);
-    let other = Person::new();
-    let other_token =
-        token_of(&password_register(&http, "other", "pw", &other, invite_admission(b"x")).await);
-    let change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        "new pw",
-    );
-    let made_up = HttpReply {
-        status: 200,
-        body: json!({ "ceremony": B64.encode([7u8; 16]) }),
-    };
-    let refused = rotate_finish(&http, &token, &made_up, None, &change).await;
-    assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
-
-    // Another account's ceremony.
-    let (theirs, registration) = rotate_start(&http, &other_token, &change).await;
-    assert_eq!(theirs.status, 200);
-    let refused = rotate_finish(&http, &token, &theirs, registration, &change).await;
-    assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
-
-    // A sign-up ceremony.
-    let request = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, b"pw").unwrap();
-    let mut start =
-        json!({ "name": "newcomer", "request": B64.encode(request.message.serialize()) });
-    start
-        .as_object_mut()
-        .unwrap()
-        .extend(invite_admission(b"x").as_object().unwrap().clone());
-    let signing_up = http
-        .post("/v1/account/password/register/start", start)
-        .await;
-    assert_eq!(signing_up.status, 200, "{:?}", signing_up.body);
-    let as_rotation = HttpReply {
-        status: 200,
-        body: json!({ "ceremony": signing_up.body["ceremony"] }),
-    };
-    let refused = rotate_finish(&http, &token, &as_rotation, None, &change).await;
-    assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
-
-    // Without a session.
-    let (started, registration) = rotate_start(&http, &token, &change).await;
-    let refused = rotate_finish(&http, "AAAA", &started, registration, &change).await;
-    assert_eq!(refused.status, 401);
-    let (unsigned, _) = rotate_start(&http, "AAAA", &change).await;
-    assert_eq!(unsigned.status, 401);
-
-    // Without the new password.
-    let (started, _) = rotate_start(&http, &token, &change).await;
-    let refused = rotate_finish(&http, &token, &started, None, &change).await;
-    assert_eq!(refused.status, 400, "{:?}", refused.body);
-    let path = "/v1/account/rotate/start";
-    let nothing = http.post_json_as(path, &token, json!({})).await;
-    assert_eq!(nothing.code(), "MALFORMED");
-
-    // A ceremony finishes once.
-    let (started, registration) = rotate_start(&http, &token, &change).await;
-    let finished = rotate_finish(&http, &token, &started, registration, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-    let again = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, b"new pw").unwrap();
-    let refused = rotate_finish(&http, &token, &started, Some(again.state), &change).await;
-    assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
 }
 
 /// Waits until `waiting` connections to this test's database wait on a
@@ -2473,131 +1986,6 @@ async fn password_login_ended(
         }),
     )
     .await
-}
-
-#[tokio::test]
-async fn a_password_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let token =
-        token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
-    let (started, state) = password_login_begun(&http, "owner", "old pw").await;
-    let change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        "new pw",
-    );
-    assert_eq!(rotate(&http, &token, &change).await.status, 204);
-
-    let late = password_login_ended(&http, &started, state, "old pw").await;
-    assert!(
-        (400..500).contains(&late.status),
-        "{} {:?}",
-        late.status,
-        late.body
-    );
-    assert_eq!(sessions_of(&server, "owner").await, 1);
-}
-
-#[tokio::test]
-async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let token =
-        token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
-    let (started, state) = password_login_begun(&http, "owner", "old pw").await;
-    let change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        "new pw",
-    );
-    let (rotation, registration) = rotate_start(&http, &token, &change).await;
-    assert_eq!(rotation.status, 200);
-    // Hold the sign-in's ceremony row, so the sign-in waits while taking
-    // it and the key change waits to delete it.
-    let mut hold = server.pool.begin().await.unwrap();
-    let id = B64
-        .decode(started.body["ceremony"].as_str().unwrap())
-        .unwrap();
-    sqlx::query("SELECT 1 FROM ceremonies WHERE id = $1 FOR UPDATE")
-        .bind(&id)
-        .execute(&mut *hold)
-        .await
-        .unwrap();
-    let late = tokio::spawn({
-        let http = Http::new(&server);
-        async move { password_login_ended(&http, &started, state, "old pw").await }
-    });
-    until_waiting(&server, 1).await;
-    let changing = tokio::spawn({
-        let http = Http::new(&server);
-        let token = token.clone();
-        async move {
-            let change = change;
-            rotate_finish(&http, &token, &rotation, registration, &change).await
-        }
-    });
-    until_waiting(&server, 2).await;
-    hold.commit().await.unwrap();
-    // The sign-in takes its ceremony first, then waits for the key change
-    // to commit, and finds the password it ran against gone.
-    assert_eq!(changing.await.unwrap().status, 204);
-    let late = late.await.unwrap();
-    assert_eq!(late.status, 401, "{:?}", late.body);
-    assert_eq!(sessions_of(&server, "owner").await, 1);
-}
-
-#[tokio::test]
-async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let token = token_of(&password_register(&http, "owner", "pw", &owner, claim(&server)).await);
-    let phone = token_of(&password_login(&http, "owner", "pw").await);
-    let change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        "new pw",
-    );
-    let (rotation, registration) = rotate_start(&http, &token, &change).await;
-    // Pause the key change after it locks the account, before it ends
-    // sessions: it waits to change the vault.
-    let mut hold = server.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM vault_versions WHERE name = 'owner' FOR UPDATE")
-        .execute(&mut *hold)
-        .await
-        .unwrap();
-    let changing = tokio::spawn({
-        let http = Http::new(&server);
-        let token = token.clone();
-        async move {
-            let change = change;
-            rotate_finish(&http, &token, &rotation, registration, &change).await
-        }
-    });
-    until_waiting(&server, 1).await;
-    // The phone's session still exists as its write begins, then waits for
-    // the account.
-    let writing = tokio::spawn({
-        let http = Http::new(&server);
-        async move { vault_change(&http, &phone, 1, &["the phone's"], &[]).await }
-    });
-    until_waiting(&server, 2).await;
-    hold.commit().await.unwrap();
-    assert_eq!(changing.await.unwrap().status, 204);
-    assert_eq!(writing.await.unwrap().status, 401);
-    assert_eq!(
-        vault_of(&http, &token).await,
-        (2, NEW_VAULT.map(String::from).to_vec())
-    );
 }
 
 // -- Moving home ----------------------------------------------------------
@@ -3276,131 +2664,11 @@ async fn prove_by(
         .status
 }
 
-async fn removal(http: &Http, token: &str, device: &PublicKey) -> HttpReply {
-    let request = http
-        .client
-        .post(format!("{}/v1/account/remove-device", http.base))
-        .bearer_auth(token)
-        .json(&json!({ "device_key": B64.encode(device.to_vec()) }));
-    http.send(request).await
-}
-
-/// As [`removal`], with the order of the recovery key `recovery` for the
-/// device `named`.
-async fn removal_ordered(
-    http: &Http,
-    token: &str,
-    device: &PublicKey,
-    recovery: &RecoveryKey,
-    named: &PublicKey,
-) -> HttpReply {
-    let order = ordered(recovery, RecoveryOrder::Erase(named), token);
-    let device = B64.encode(device.to_vec());
-    let body = json!({ "device_key": device, "recovery": order });
-    http.post_json_as("/v1/account/remove-device", token, body)
-        .await
-}
-
-async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
-    removal(http, token, device).await.status
-}
-
-/// The version after `document` with these removals.
-fn revoking(person: &Person, document: &pb::Signed, revoked: &[PublicKey]) -> pb::Signed {
-    moose_core::identity::next_document(&person.identity, document, |c| {
-        c.revoked = revoked.to_vec()
-    })
-    .unwrap()
-}
-
-/// A device deletes what it kept only where another one signed in to the
-/// account asked for that device to be removed. A document that revokes it
-/// is no such word, whoever stores it.
+/// A sign-in names its device's key, which is public: what it takes off
+/// deletes what it kept only once the sign-in signed with that key, for its
+/// own session here. One that names no listed device takes nothing off.
 #[tokio::test]
-async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_delete() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap();
-    assert_eq!(prove(&http, token, &owner.device).await, 204);
-    let here = format!("owner@{DOMAIN}");
-    let key = || SigningKey::generate().public();
-    let (phone, tablet, lost) = (key(), key(), key());
-    let listing = |version, devices: &[PublicKey]| {
-        document_listing(&owner, &here, version, devices, &owner.recovery)
-    };
-    assert_eq!(
-        put_identity(&http, token, &listing(2, &[phone, tablet, lost]))
-            .await
-            .status,
-        204
-    );
-    // At the gateway, as anyone with the identity key can; then by the
-    // account's session, as taking a change back does.
-    let left_out = revoking(&owner, &listing(2, &[]), &[phone]);
-    let (_, signed_in) = Client::login_with(&server, &owner, left_out.clone()).await;
-    signed_in.unwrap();
-    assert!(!word(&http, &owner, &phone).await.removed);
-    let both = revoking(&owner, &left_out, &[phone, tablet]);
-    assert_eq!(put_identity(&http, token, &both).await.status, 204);
-    assert!(!word(&http, &owner, &phone).await.removed);
-    assert!(!word(&http, &owner, &tablet).await.removed);
-
-    // The word of a signed-in device, on one the document lists no more.
-    let device = Some(B64.encode(lost.to_vec()));
-    let theirs = token_of(&password_login_naming(&http, "owner", "pw", device).await);
-    let share = http
-        .put_as("/v1/account/device-lock", &theirs, lock_put(1, &[7], None))
-        .await;
-    assert_eq!(share.status, 204, "{:?}", share.body);
-    let devices = async || {
-        let reply = http.get_as("/v1/account/devices", token).await;
-        serde_json::from_value::<moose_server::account::AccountDevices>(reply.body).unwrap()
-    };
-    let mut signed_in = vec![
-        B64.encode(owner.device.public().to_vec()),
-        B64.encode(lost.to_vec()),
-    ];
-    signed_in.sort();
-    let mut listed = devices().await.signed_in;
-    listed.sort();
-    assert_eq!(listed, signed_in);
-    // Of the two left out, only the one a signed-in device's document
-    // left out is offered to erase: the gateway's document left the phone
-    // out first.
-    assert_eq!(devices().await.signed_out, [B64.encode(tablet.to_vec())]);
-    assert_eq!(remove_device(&http, &B64.encode([7; 32]), &lost).await, 401);
-    assert_eq!(
-        remove_device(&http, token, &owner.device.public()).await,
-        400
-    );
-    assert!(!word(&http, &owner, &lost).await.removed);
-    assert_eq!(remove_device(&http, token, &lost).await, 200);
-    assert!(word(&http, &owner, &lost).await.removed);
-    assert!(!word(&http, &owner, &phone).await.removed);
-    let now = devices().await;
-    assert_eq!(now.signed_in, [B64.encode(owner.device.public().to_vec())]);
-    assert_eq!(now.removed, [B64.encode(lost.to_vec())]);
-    assert_eq!(http.get_as("/v1/account/me", &theirs).await.status, 401);
-    assert_eq!(lock_open(&http, 1, 7).await.status, 404);
-
-    // A document that lists it again, as one made before may, changes
-    // nothing of that.
-    assert_eq!(
-        put_identity(&http, token, &listing(5, &[lost]))
-            .await
-            .status,
-        204
-    );
-    assert!(word(&http, &owner, &lost).await.removed);
-}
-
-/// A sign-in names its device's key, which is public: it asks for a removal
-/// only once it signed with that key, for its own session here, and only as
-/// a device the account lists.
-#[tokio::test]
-async fn only_a_listed_device_that_showed_its_key_removes_another() {
+async fn only_a_listed_device_that_showed_its_key_has_another_delete() {
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
@@ -3420,9 +2688,15 @@ async fn only_a_listed_device_that_showed_its_key_removes_another() {
     );
     assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
     let target = owner.device.public();
+    let take_off = async |token: &str, device: &PublicKey| {
+        let by = By::Password("owner", "pw");
+        taking_off(&http, token, &owner, &[*device], by)
+            .await
+            .status
+    };
 
     let nameless = sign_in(None).await;
-    assert_eq!(remove_device(&http, &nameless, &target).await, 403);
+    assert_eq!(take_off(&nameless, &target).await, 400);
     assert_eq!(prove(&http, &nameless, &phone).await, 400);
     // The phone's key named, and not held.
     let claimed = sign_in(Some(&phone)).await;
@@ -3435,10 +2709,9 @@ async fn only_a_listed_device_that_showed_its_key_removes_another() {
     assert_eq!(other, 400);
     let elsewhere = prove_by(&http, &claimed, &phone, "other.example", &claimed).await;
     assert_eq!(elsewhere, 400);
-    assert_eq!(remove_device(&http, &claimed, &target).await, 403);
     // Its own key held, which the account doesn't list.
     assert_eq!(prove(&http, &theirs, &stranger).await, 204);
-    assert_eq!(remove_device(&http, &theirs, &target).await, 403);
+    assert_eq!(take_off(&theirs, &target).await, 400);
     // One key held, then another named.
     assert_eq!(prove(&http, &phones, &phone).await, 204);
     let name = async |device: &SigningKey| {
@@ -3450,10 +2723,12 @@ async fn only_a_listed_device_that_showed_its_key_removes_another() {
     assert_eq!(name(&tablet).await.0, 400);
     assert!(!word(&http, &owner, &target).await.removed);
 
-    // The person's laptop, once it showed its key, removes a lost phone.
-    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 403);
+    // The person's laptop takes off one device before it showed its key, and
+    // one after.
+    assert_eq!(take_off(&laptop, &tablet.public()).await, 204);
+    assert!(!word(&http, &owner, &tablet.public()).await.removed);
     assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
-    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 200);
+    assert_eq!(take_off(&laptop, &phone.public()).await, 204);
     assert!(word(&http, &owner, &phone.public()).await.removed);
 }
 
@@ -3480,14 +2755,13 @@ impl Devices<'_> {
         token
     }
 
-    /// Whether removing `target` tells it to delete what it kept, by the
-    /// answer and by the word it reads itself.
+    /// Whether taking `target` off tells it to delete what it kept, by the
+    /// word it reads itself.
     async fn removal_erases(&self, token: &str, target: &SigningKey) -> bool {
-        let reply = removal(self.http, token, &target.public()).await;
-        assert_eq!(reply.status, 200, "{:?}", reply.body);
-        let told = word(self.http, &self.owner, &target.public()).await.removed;
-        assert_eq!(reply.body["erases"], told);
-        told
+        let by = By::Password("owner", "pw");
+        let reply = taking_off(self.http, token, &self.owner, &[target.public()], by).await;
+        assert_eq!(reply.status, 204, "{:?}", reply.body);
+        word(self.http, &self.owner, &target.public()).await.removed
     }
 
     async fn put(&self, token: &str, document: &pb::Signed) {
@@ -3528,52 +2802,22 @@ async fn a_device_listed_later_signs_an_earlier_one_out_and_erases_nothing_there
 
     assert!(!account.removal_erases(&thief, laptop_key).await);
     assert_eq!(http.get_as("/v1/account/me", &laptop).await.status, 401);
-    let theirs = document_of_only(&account.owner, 3, &thief_key);
-    account.put(&thief, &theirs).await;
     account
         .put(&thief, &account.listing(4, &[&thief_key]))
         .await;
     assert!(!account.removal_erases(&thief, laptop_key).await);
+    account
+        .put(&thief, &account.listing(6, &[&thief_key]))
+        .await;
 
     let laptop = account.sign_in(laptop_key).await;
     assert!(account.removal_erases(&laptop, &thief_key).await);
-    // Told to delete, and still listed, it orders nothing.
+    // It is listed no more, and takes nothing off.
     let again = account.sign_in(&thief_key).await;
-    assert_eq!(
-        remove_device(&http, &again, &laptop_key.public()).await,
-        403
-    );
-}
-
-/// Whoever is left with a newer device alone has a lost older one erased by
-/// the recovery key, whose order counts for that device alone.
-#[tokio::test]
-async fn the_recovery_key_has_an_earlier_device_erased() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
-    assert_eq!(made.status, 200, "{:?}", made.body);
-    let account = Devices { http: &http, owner };
-    let owner = &account.owner;
-    let lost = owner.device.public();
-    let phone_key = SigningKey::generate();
-    let phone = account.sign_in(&phone_key).await;
-    account
-        .put(&phone, &account.listing(2, &[&phone_key]))
-        .await;
-
-    let order = async |recovery: &RecoveryKey, named: &PublicKey| {
-        removal_ordered(&http, &phone, &lost, recovery, named).await
-    };
-    let other = SigningKey::generate().public();
-    assert_eq!(order(&RecoveryKey::generate(), &lost).await.status, 403);
-    assert_eq!(order(&owner.recovery, &other).await.status, 403);
-    assert!(!word(&http, owner, &lost).await.removed);
-    let ordered = order(&owner.recovery, &lost).await;
-    assert_eq!(ordered.status, 200, "{:?}", ordered.body);
-    assert_eq!(ordered.body["erases"], true);
-    assert!(word(&http, owner, &lost).await.removed);
+    let off = [laptop_key.public()];
+    let by = By::Password("owner", "pw");
+    let refused = taking_off(&http, &again, &account.owner, &off, by).await;
+    assert_eq!(refused.status, 400, "{:?}", refused.body);
 }
 
 /// Without its share a device with remote wipe on can't open what it keeps,
@@ -3601,9 +2845,6 @@ async fn a_later_device_leaves_an_earlier_one_its_remote_wipe_share() {
         .await;
     assert!(!account.removal_erases(&thief, laptop_key).await);
     assert_eq!(lock_open(&http, 1, 7).await.status, 200, "by the removal");
-    let theirs = document_of_only(&account.owner, 3, &thief_key);
-    account.put(&thief, &theirs).await;
-    assert_eq!(lock_open(&http, 1, 7).await.status, 200, "by the document");
     // The share alone doesn't have the laptop count as signed in.
     let reply = http.get_as("/v1/account/devices", &thief).await;
     let known: moose_server::account::AccountDevices = serde_json::from_value(reply.body).unwrap();
@@ -3645,7 +2886,12 @@ async fn sign_ins_that_only_name_a_device_end_no_session_that_showed_its_key() {
 /// equals, and before any device added since, by whatever document.
 #[tokio::test]
 async fn devices_from_before_the_order_was_kept_erase_each_other_and_no_later_one_does() {
-    for phone_first in [true, false] {
+    for (asking, off, erases) in [
+        ("tablet", "laptop", false),
+        ("tablet", "phone", false),
+        ("phone", "laptop", true),
+        ("laptop", "phone", true),
+    ] {
         let server = server().await;
         let http = Http::new(&server);
         let owner = Person::new();
@@ -3673,18 +2919,15 @@ async fn devices_from_before_the_order_was_kept_erase_each_other_and_no_later_on
         )
         .await
         .unwrap();
-        let phone = account.sign_in(&phone_key).await;
-        let tablet = account.sign_in(&tablet_key).await;
-        assert!(!account.removal_erases(&tablet, laptop_key).await);
-        assert!(!account.removal_erases(&tablet, &phone_key).await);
-        if phone_first {
-            let phone = account.sign_in(&phone_key).await;
-            assert!(account.removal_erases(&phone, laptop_key).await);
-        } else {
-            let laptop = account.sign_in(laptop_key).await;
-            assert!(account.removal_erases(&laptop, &phone_key).await);
-            assert_eq!(http.get_as("/v1/account/me", &phone).await.status, 401);
-        }
+        let key = |name| match name {
+            "laptop" => laptop_key,
+            "phone" => &phone_key,
+            _ => &tablet_key,
+        };
+        let asks = account.sign_in(key(asking)).await;
+        let target = account.sign_in(key(off)).await;
+        assert_eq!(account.removal_erases(&asks, key(off)).await, erases);
+        assert_eq!(http.get_as("/v1/account/me", &target).await.status, 401);
     }
 }
 
@@ -3772,9 +3015,7 @@ async fn only_a_device_listed_before_the_others_moves_the_account_elsewhere() {
     assert_eq!(served().await, here);
 
     // The laptop taken off, it could be listed again after the move.
-    account
-        .put(&newer, &document_of_only(&account.owner, 5, &newer_key))
-        .await;
+    assert!(!account.removal_erases(&newer, laptop_key).await);
     assert_eq!(account.moves(&newer).await, 403);
 
     // Signed out from its own page, it holds up no move.
@@ -4123,76 +3364,6 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
 // -- Recovery key changes, profiles, open sign-up ------------------------------
 
 #[tokio::test]
-async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    let first = owner.document_at(&format!("owner@{DOMAIN}"), 1);
-
-    // Signed by a key that isn't the account's recovery key: refused.
-    let thief = RecoveryKey::generate();
-    let forged = moose_core::identity::change_recovery(
-        &owner.identity,
-        &sign_document(
-            &owner.identity,
-            &DocumentContent {
-                recovery: thief.public(),
-                address: Address::parse(&format!("owner@{DOMAIN}")).unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![],
-                revoked: vec![],
-                version: 1,
-            },
-        ),
-        &thief,
-        &RecoveryKey::generate(),
-        now(),
-    )
-    .unwrap();
-    let refused = put_identity(&http, &token, &forged).await;
-    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
-
-    let new_recovery = RecoveryKey::generate();
-    let changed = moose_core::identity::change_recovery(
-        &owner.identity,
-        &first,
-        &owner.recovery,
-        &new_recovery,
-        now(),
-    )
-    .unwrap();
-    let stored = put_identity(&http, &token, &changed).await;
-    assert_eq!(stored.status, 204, "{stored:?}");
-    let served = served_document(&http, "owner").await;
-    assert_eq!(
-        (served.version, served.recovery.sign_key),
-        (2, new_recovery.signing_key().public())
-    );
-    let pinned: Vec<u8> =
-        sqlx::query_scalar("SELECT recovery_key FROM identities WHERE identity_key = $1")
-            .bind(owner.id().to_vec())
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-    assert_eq!(pinned, new_recovery.signing_key().public().to_vec());
-
-    // The replaced key can sign no further change.
-    let again = moose_core::identity::change_recovery(
-        &owner.identity,
-        &first,
-        &owner.recovery,
-        &RecoveryKey::generate(),
-        now(),
-    )
-    .unwrap();
-    let next = moose_core::identity::next_document(&owner.identity, &again, |_| {}).unwrap();
-    let refused = put_identity(&http, &token, &next).await;
-    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
-}
-
-#[tokio::test]
 async fn a_server_holding_an_older_document_signs_in_a_device_whose_recovery_key_changed() {
     let (server, owner, _client) = founded().await;
     let changed = moose_core::identity::change_recovery(
@@ -4493,7 +3664,7 @@ async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_one
 }
 
 #[tokio::test]
-async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_asker_s() {
+async fn a_device_s_shares_go_with_the_device() {
     let (server, _, _admin) = founded_with_invite(b"x", 0).await;
     let http = Http::new(&server);
     let owner = Person::new();
@@ -4569,36 +3740,11 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     // the tablet; the others' stay.
     let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
     assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
-    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
-        moose_core::identity::revoke_device(c, &phone)
-    })
-    .unwrap();
-    assert_eq!(
-        put_identity(&http, &tablet_token, &without_phone)
-            .await
-            .status,
-        204
-    );
+    let by = By::Password("owner", "pw");
+    let removed = taking_off(&http, &tablet_token, &owner, &[phone], by).await;
+    assert_eq!(removed.status, 204, "{:?}", removed.body);
     assert_eq!(lock_open(&http, 1, 1).await.status, 404);
     assert_eq!(lock_open(&http, 5, 5).await.status, 200);
-    assert_eq!(lock_open(&http, 3, 3).await.status, 200);
-
-    // A key change asked by the laptop deletes every other device's share
-    // and moves the laptop's to its new device key.
-    let new = Person::new();
-    let change = key_change(&owner, &new, &address, &owner.recovery, "new pw");
-    let finished = rotate(&http, &laptop, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-    assert_eq!(lock_open(&http, 5, 5).await.status, 404);
-    assert_eq!(lock_open(&http, 3, 3).await.status, 200);
-    let moved: Vec<u8> = sqlx::query_scalar("SELECT device_key FROM device_locks WHERE id = $1")
-        .bind([3u8; 16].as_slice())
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(moved, new.device.public().to_vec());
-    // The laptop's next change replaces it under the new device key.
-    assert_eq!(put(&laptop, lock_put(6, &[6], Some(3))).await, 204);
     assert_eq!(lock_open(&http, 3, 3).await.status, 200);
 }
 
@@ -4722,7 +3868,12 @@ fn ordered(recovery: &RecoveryKey, order: RecoveryOrder, token: &str) -> String 
 }
 
 /// Signs in to `name` here with a recovery key.
-async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> HttpReply {
+async fn recovery_login(
+    http: &Http,
+    name: &str,
+    recovery: &RecoveryKey,
+    device: &SigningKey,
+) -> HttpReply {
     let path = "/v1/account/recovery/login";
     let started = http
         .post(&format!("{path}/start"), json!({ "name": name }))
@@ -4737,63 +3888,12 @@ async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> Http
         &moose_core::address::Host::parse(DOMAIN).unwrap(),
         name.as_bytes(),
     );
-    let body = json!({ "ceremony": started.body["ceremony"], "signature": B64.encode(signature) });
+    let body = json!({
+        "ceremony": started.body["ceremony"],
+        "signature": B64.encode(signature),
+        "device_key": B64.encode(device.public().to_vec()),
+    });
     http.post(&format!("{path}/finish"), body).await
-}
-
-/// Someone who lost every other way in signs in with the recovery key and
-/// sets a password with it; nobody without it does either.
-#[tokio::test]
-async fn the_recovery_key_signs_in_and_sets_a_new_password() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let made = password_register(&http, "owner", "lost", &owner, claim(&server)).await;
-    assert_eq!(made.status, 200, "{:?}", made.body);
-
-    let other = RecoveryKey::generate();
-    assert_eq!(recovery_login(&http, "owner", &other).await.status, 401);
-    assert_eq!(recovery_login(&http, "nobody", &other).await.status, 401);
-    let token = token_of(&recovery_login(&http, "owner", &owner.recovery).await);
-
-    let change = async |signer: &RecoveryKey, ordered_for: Option<&[u8]>| {
-        let mut rng = rand_core::OsRng;
-        let client = ClientRegistration::<Suite>::start(&mut rng, b"new").unwrap();
-        let request = json!({ "request": B64.encode(client.message.serialize()) });
-        let started = http
-            .post_json_as("/v1/account/password/change/start", &token, request)
-            .await;
-        let response = B64
-            .decode(started.body["response"].as_str().unwrap())
-            .unwrap();
-        let finished = client
-            .state
-            .finish(
-                &mut rng,
-                b"new",
-                RegistrationResponse::<Suite>::deserialize(&response).unwrap(),
-                ClientRegistrationFinishParameters::default(),
-            )
-            .unwrap();
-        let upload = finished.message.serialize();
-        let named = ordered_for.unwrap_or(&upload);
-        let body = json!({
-            "ceremony": started.body["ceremony"],
-            "upload": B64.encode(upload),
-            "wrapped": B64.encode("wrapped anew"),
-            "recovery": ordered(signer, RecoveryOrder::Password(named), &token),
-        });
-        http.post_json_as("/v1/account/password/change/finish", &token, body)
-            .await
-            .status
-    };
-    assert_eq!(change(&other, None).await, 403);
-    let another_upload = change(&owner.recovery, Some(b"another upload")).await;
-    assert_eq!(another_upload, 403);
-    assert_eq!(password_login(&http, "owner", "new").await.status, 401);
-    assert_eq!(change(&owner.recovery, None).await, 204);
-    assert_eq!(password_login(&http, "owner", "new").await.status, 200);
-    assert_eq!(password_login(&http, "owner", "lost").await.status, 401);
 }
 
 /// A connection that the server closes within ten seconds.
@@ -4834,7 +3934,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
     let refused = password_login(&http, "ada", "pw").await;
     assert_eq!(refused.status, 403, "{:?}", refused.body);
-    let refused = recovery_login(&http, "ada", &ada.recovery).await;
+    let refused = recovery_login(&http, "ada", &ada.recovery, &ada.device).await;
     assert_eq!(refused.status, 403, "{:?}", refused.body);
     let refused = sign_in().await.1.unwrap_err();
     assert!(refused.message.contains("suspended"), "{refused:?}");
@@ -5046,7 +4146,7 @@ async fn tables_holding(pool: &sqlx::PgPool, key: &PublicKey) -> Vec<String> {
     holding
 }
 
-/// Deleted, an account's keys, also those from before a key change, stand
+/// Deleted, an account's keys stand
 /// only in the word to its devices: to each where its person deleted it, by
 /// the operator to those alone that the person had erased. In a community, its log keeps them,
 /// and with it the document. Its name goes to nobody else, and nobody makes
@@ -5059,19 +4159,7 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     let (ada, bob, cy) = (Person::new(), Person::new(), Person::new());
     let made = password_register(&http, "ada", "pw", &ada, invited()).await;
     let token = token_of(&made);
-    // A phone was off as she changed her keys from the other device.
-    let phone = SigningKey::generate().public();
     let at = |name: &str| format!("{name}@{DOMAIN}");
-    let listing = document_listing(&ada, &at("ada"), 2, &[phone], &ada.recovery);
-    assert_eq!(put_identity(&http, &token, &listing).await.status, 204);
-    let renewed = Person {
-        recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
-        ..Person::new()
-    };
-    let change = key_change(&ada, &renewed, &at("ada"), &ada.recovery, "new pw");
-    let finished = rotate(&http, &token, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-    let (before, ada) = (ada, renewed);
     // As of an account from before the devices were noted.
     sqlx::query("DELETE FROM listed_devices WHERE identity_key = $1")
         .bind(ada.id().to_vec())
@@ -5087,8 +4175,9 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     let listing = document_listing(&bob, &at("bob"), 2, &[stolen], &bob.recovery);
     assert_eq!(put_identity(&http, &bobs, &listing).await.status, 204);
     assert_eq!(prove(&http, &bobs, &bob.device).await, 204);
-    let ordered_off = removal(&http, &bobs, &stolen).await;
-    assert_eq!(ordered_off.body["erases"], true, "{:?}", ordered_off.body);
+    let by = By::Password("bob", "pw");
+    let ordered_off = taking_off(&http, &bobs, &bob, &[stolen], by).await;
+    assert_eq!(ordered_off.status, 204, "{:?}", ordered_off.body);
     // Two of the devices open what they keep by a share here.
     for (token, id) in [(&token, 1), (&bobs, 2)] {
         let share = lock_put(id, &[7], None);
@@ -5135,7 +4224,6 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     assert_eq!(delete(&ada.recovery, &ada.id(), false).await, 204);
     assert!(closes(open).await, "its connection");
     assert!(word(&http, &ada, &ada.device.public()).await.removed);
-    assert!(word(&http, &before, &phone).await.removed);
     assert_eq!(lock_open(&http, 1, 7).await.status, 404);
     let refused = Client::login_with(&server, &ada, document.clone()).await.1;
     assert!(refused.unwrap_err().message.contains("deleted"));
@@ -5147,14 +4235,7 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     }
     // As the hourly upkeep does.
     moose_server::forget_unlisted(&server.app).await.unwrap();
-    for key in [
-        ada.id(),
-        ada.device.public(),
-        before.id(),
-        phone,
-        bob.id(),
-        stolen,
-    ] {
+    for key in [ada.id(), ada.device.public(), bob.id(), stolen] {
         assert_eq!(
             tables_holding(&server.pool, &key).await,
             ["removed_devices"]
@@ -5172,7 +4253,7 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     assert_eq!(lasting, 0, "for good");
     // A device may come back within 180 days, and still hears it.
     gone_by(&server, "removed_devices", 179).await;
-    assert!(word(&http, &before, &phone).await.removed);
+    assert!(word(&http, &ada, &ada.device.public()).await.removed);
     assert!(word(&http, &bob, &stolen).await.removed);
     for key in [cy.id(), cy.device.public()] {
         let held = tables_holding(&server.pool, &key).await;
@@ -5198,7 +4279,7 @@ async fn the_owner_of_a_community_here_is_deleted_only_by_the_operator_who_insis
     let (server, owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     make_home_account(&server, &owner, "owner").await;
-    let made = recovery_login(&http, "owner", &owner.recovery).await;
+    let made = recovery_login(&http, "owner", &owner.recovery, &owner.device).await;
     let token = token_of(&made);
     let order = ordered(&owner.recovery, RecoveryOrder::Delete(&owner.id()), &token);
     let refused = http
@@ -5313,71 +4394,15 @@ async fn gone_by(server: &TestServer, table: &str, days: i32) {
     moose_server::account::expire(&server.pool).await.unwrap();
 }
 
-/// Changes the password of the account `token` signs in, proving
-/// `current` by a sign-in of `prover`.
-async fn password_change(
-    http: &Http,
-    token: &str,
-    prover: &str,
-    current: &str,
-    new: &str,
-) -> HttpReply {
-    let (login, state) = password_login_begun(http, prover, current).await;
-    let decode = |r: &HttpReply| B64.decode(r.body["response"].as_str().unwrap()).unwrap();
-    let mut rng = rand_core::OsRng;
-    let finalization = match state.finish(
-        &mut rng,
-        current.as_bytes(),
-        CredentialResponse::<Suite>::deserialize(&decode(&login)).unwrap(),
-        ClientLoginFinishParameters::default(),
-    ) {
-        Ok(finished) => finished.message.serialize().to_vec(),
-        Err(_) => other_finalization(),
-    };
-    let shown = json!({
-        "login_ceremony": login.body["ceremony"],
-        "finalization": B64.encode(finalization),
-    });
-    password_put(http, token, new, shown).await
-}
-
-/// Puts the password `new` in place, by what `shown` holds.
-async fn password_put(http: &Http, token: &str, new: &str, shown: Value) -> HttpReply {
-    let decode = |r: &HttpReply| B64.decode(r.body["response"].as_str().unwrap()).unwrap();
-    let mut rng = rand_core::OsRng;
-    let client = ClientRegistration::<Suite>::start(&mut rng, new.as_bytes()).unwrap();
-    let request = json!({ "request": B64.encode(client.message.serialize()) });
-    let started = http
-        .post_json_as("/v1/account/password/change/start", token, request)
-        .await;
-    assert_eq!(started.status, 200, "{:?}", started.body);
-    let finished = client
-        .state
-        .finish(
-            &mut rng,
-            new.as_bytes(),
-            RegistrationResponse::<Suite>::deserialize(&decode(&started)).unwrap(),
-            ClientRegistrationFinishParameters::default(),
-        )
-        .unwrap();
-    let mut body = json!({
-        "ceremony": started.body["ceremony"],
-        "upload": B64.encode(finished.message.serialize()),
-        "wrapped": B64.encode("wrapped anew"),
-    });
-    let shown = shown.as_object().unwrap().clone();
-    body.as_object_mut().unwrap().extend(shown);
-    http.post_json_as("/v1/account/password/change/finish", token, body)
-        .await
-}
-
 #[tokio::test]
 async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_it() {
     let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     let invited = || json!({ "invite_code": B64.encode(b"code") });
-    let ada = password_register(&http, "ada", "old", &Person::new(), invited()).await;
+    let person = Person::new();
+    let ada = password_register(&http, "ada", "old", &person, invited()).await;
     let token = ada.body["token"].as_str().unwrap();
+    assert_eq!(prove(&http, token, &person.device).await, 204);
     let bob = password_register(&http, "bob", "bobs", &Person::new(), invited()).await;
     assert_eq!(bob.status, 200, "{:?}", bob.body);
     let wrapped = async || {
@@ -5397,7 +4422,10 @@ async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_i
 
     let changed = password_change(&http, token, "ada", "old", "new").await;
     assert_eq!(changed.status, 204, "{:?}", changed.body);
-    assert_eq!(wrapped().await, Some(json!(B64.encode("wrapped anew"))));
+    assert_eq!(
+        wrapped().await,
+        Some(json!(B64.encode("for the password new")))
+    );
     assert_eq!(password_login(&http, "ada", "new").await.status, 200);
     assert_eq!(password_login(&http, "ada", "old").await.status, 401);
 }
@@ -5422,7 +4450,9 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     let ada = password_register(&http, "ada", "old", &person, invited).await;
     let hers = ada.body["token"].as_str().unwrap();
     assert_eq!(prove(&http, hers, &person.device).await, 204);
-    let thief = password_login(&http, "ada", "old").await;
+    // It names a device of hers, without its key.
+    let named = Some(B64.encode(person.device.public().to_vec()));
+    let thief = password_login_naming(&http, "ada", "old", named).await;
     let thiefs = thief.body["token"].as_str().unwrap();
     let told = async |token: &str| notices(&http, token, "password").await;
     let seen = async |token: &str, id: &Value| {
@@ -5527,16 +4557,11 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     // The laptop, taken off the account but not erased, signed in to by
     // whoever has it now: told, also once they list it again, and ended by
     // the phone while it is off.
-    let mut without = document_content(&owner, &address, 3, &[phone.public()], &owner.recovery);
-    without.devices.remove(0);
-    without.revoked.push(owner.device.public());
-    let without = sign_document(&owner.identity, &without);
-    let taken = json!({ "device_key": B64.encode(owner.device.public().to_vec()) });
-    let taken = http
-        .post_json_as("/v1/account/remove-device", &phones, taken)
-        .await;
-    assert_eq!(taken.body["erases"], false, "{:?}", taken.body);
-    assert_eq!(put_identity(&http, &phones, &without).await.status, 204);
+    let off = [owner.device.public()];
+    let by = By::Password("owner", "old");
+    let taken = taking_off(&http, &phones, &owner, &off, by).await;
+    assert_eq!(taken.status, 204, "{:?}", taken.body);
+    assert!(!word(&http, &owner, &off[0]).await.removed);
     let named = Some(B64.encode(owner.device.public().to_vec()));
     let found = async || {
         let made = password_login_naming(&http, "owner", "old", named.clone()).await;
@@ -5780,28 +4805,6 @@ async fn a_device_back_by_a_link_is_named_in_the_notice_and_not_told_itself() {
     }
 }
 
-#[tokio::test]
-async fn a_sign_in_naming_the_key_from_before_a_key_change_is_told_to_the_device_that_had_it() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let (owner, new) = (Person::new(), Person::new());
-    let laptop = token_of(&password_register(&http, "owner", "old", &owner, claim(&server)).await);
-    let old = B64.encode(owner.device.public().to_vec());
-    let named = json!({ "device_key": old });
-    let reply = http.put_as("/v1/account/session", &laptop, named).await;
-    assert_eq!(reply.status, 200, "{:?}", reply.body);
-    let address = format!("owner@{DOMAIN}");
-    let change = key_change(&owner, &new, &address, &owner.recovery, "new");
-    assert_eq!(rotate(&http, &laptop, &change).await.status, 204);
-
-    let thief = password_login_naming(&http, "owner", "new", Some(old.clone())).await;
-    assert_eq!(thief.status, 200, "{:?}", thief.body);
-    assert_eq!(prove(&http, &laptop, &new.device).await, 204);
-    let told = notices(&http, &laptop, "sign-in").await;
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0]["device_key"], json!(old));
-}
-
 /// The new password is to be rid of whoever learned the old one: of the
 /// other sessions only those stay that showed the key of a listed device.
 #[tokio::test]
@@ -5841,8 +4844,6 @@ async fn a_password_change_ends_the_other_sessions_that_showed_no_listed_device_
         (claimed, "names the phone without its key"),
     ] {
         assert_eq!(me(&ended).await, 401, "{which}");
-        let target = owner.device.public();
-        assert_eq!(remove_device(&http, &ended, &target).await, 401, "{which}");
     }
 }
 
@@ -5857,7 +4858,8 @@ async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_mea
     assert_eq!(prove(&http, hers, &person.device).await, 204);
     let changed = password_change(&http, hers, "ada", "first", "old").await;
     assert_eq!(changed.status, 204, "{:?}", changed.body);
-    let thief = password_login(&http, "ada", "old").await;
+    let named = Some(B64.encode(person.device.public().to_vec()));
+    let thief = password_login_naming(&http, "ada", "old", named).await;
     let thiefs = thief.body["token"].as_str().unwrap().to_owned();
     // Hold the key wrapped under the old password, so the change waits past
     // its check of the session, before it writes the notice.

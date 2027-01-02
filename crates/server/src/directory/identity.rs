@@ -101,26 +101,6 @@ pub(crate) fn read_login<'a>(
 
 /// What someone hears who signs in without an account here.
 const NO_ACCOUNT: &str = "You have no account on this server. Make one here first.";
-/// And on a device that holds the keys from before they were changed.
-const KEYS_CHANGED: &str =
-    "Your account has new keys since. Sign in again on this device to use them.";
-
-/// Why nobody signs in here with `identity`, which has no account here and is
-/// no bot of this server's community.
-async fn no_account(pool: &PgPool, identity: &PublicKey) -> Result<ApiError, sqlx::Error> {
-    let changed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM identity_rotations WHERE old_identity_key = $1)",
-    )
-    .bind(identity.as_bytes().as_slice())
-    .fetch_one(pool)
-    .await?;
-    Ok(if changed {
-        // Has the app look for the change.
-        ApiError::new(ErrorCode::DeviceRevoked, KEYS_CHANGED)
-    } else {
-        ApiError::new(ErrorCode::NotAuthenticated, NO_ACCOUNT)
-    })
-}
 
 /// Checks a login: the identity has an account here or is a bot that this
 /// server's community names (`bot`), its document verifies, the device signed
@@ -147,8 +127,10 @@ pub async fn login(
         return Err(LoginError::Api(why));
     }
     if !bot && !holds_account(pool, &claimed.identity_key).await? {
-        let why = no_account(pool, &claimed.identity_key).await?;
-        return Err(LoginError::Api(why));
+        return Err(LoginError::Api(ApiError::new(
+            ErrorCode::NotAuthenticated,
+            NO_ACCOUNT,
+        )));
     }
     let (document, _) = accept_document(pool, events, presented, known, Some(&device)).await?;
     match document.device(&device) {
@@ -401,11 +383,8 @@ async fn accept_over_stored(
         _ => None,
     };
     let mut tx = pool.begin().await.map_err(ServerError::from)?;
-    if account
-        && let Some(before) = &before
-        && !crate::account::signin::document_brought(&mut tx, before, &newest, by).await?
-    {
-        return Ok(Some((newest, None)));
+    if account && let Some(before) = &before {
+        crate::account::signin::document_brought(&mut tx, before, &newest, by).await?;
     }
     if !store(
         &mut *tx,
@@ -496,26 +475,6 @@ pub(crate) async fn mark_erased(
     Ok(())
 }
 
-/// A device signed itself out of the account: it no longer stands before
-/// the others.
-pub(crate) async fn mark_left_itself(
-    conn: &mut sqlx::PgConnection,
-    identity_key: &[u8],
-    device_key: Option<&[u8]>,
-    revoked: &[Vec<u8>],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE listed_devices SET left_itself = true
-         WHERE identity_key = $1 AND device_key = $2 AND device_key = ANY($3)",
-    )
-    .bind(identity_key)
-    .bind(device_key)
-    .bind(revoked)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 /// Deletes the listed devices of the identities `keys`.
 pub(crate) async fn erase_listed(
     conn: &mut sqlx::PgConnection,
@@ -549,8 +508,7 @@ pub(crate) async fn note_listed(
                 CASE WHEN last IS NULL THEN '-infinity' ELSE now() END
          FROM unnest($2::bytea[]) device,
               (SELECT max(turn) AS last FROM listed_devices WHERE identity_key = $1) noted
-         ON CONFLICT (identity_key, device_key) DO UPDATE SET left_itself = false
-           WHERE listed_devices.left_itself",
+         ON CONFLICT (identity_key, device_key) DO NOTHING",
     )
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(listed)

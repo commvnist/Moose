@@ -44,15 +44,15 @@ use crate::{App, Outgoing, community, db, random_bytes, told};
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub mod came_back;
 pub mod device_lock;
 pub mod doors;
 pub mod link;
 pub mod operator;
 pub mod places;
+pub mod renew;
 pub mod signin;
 pub mod vault;
-use signin::{drop_password, note_removal};
+use renew::forget_devices;
 use vault::{VaultPiece, Wraps};
 
 /// A session's token lasts this long from its making, so one that leaked
@@ -439,30 +439,6 @@ pub struct PasswordLoginFinish {
     /// session names it.
     #[serde(default)]
     pub device_key: Option<String>,
-}
-
-/// Starts a change of the signed-in account's password.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasswordChangeStart {
-    /// The registration request for the new password.
-    pub request: String,
-}
-
-/// Finishes it, with a sign-in under the current password begun at
-/// `/v1/account/password/login/start`, or else with the recovery key's
-/// order for this upload (`RecoveryOrder::Password`).
-#[derive(Deserialize, Serialize, Debug)]
-pub struct PasswordChangeFinish {
-    #[serde(default)]
-    pub login_ceremony: String,
-    #[serde(default)]
-    pub finalization: String,
-    #[serde(default)]
-    pub recovery: Option<String>,
-    pub ceremony: String,
-    pub upload: String,
-    /// The vault key wrapped under the new password.
-    pub wrapped: String,
 }
 
 /// A new version of the account's own identity document.
@@ -921,48 +897,21 @@ async fn name_taken(db: impl sqlx::PgExecutor<'_>, name: &str) -> Result<bool, F
 }
 
 /// Refuses a member who has an account here: the identity key alone never
-/// gets anybody into one (a stolen device holds it). One under a key from
-/// before their last key change, which a server put back to a backup may
-/// have, stays as it is, and they get another beside it, once: somebody with
-/// two such accounts is refused a third.
-///
-/// An account counts as theirs only if the recovery key its own document
-/// names signed the change away from its key: the log pins the recovery key
-/// a member joined with, which only the identity key vouched for. Any other
-/// is passed over, as a stranger's.
-async fn has_none(conn: &mut sqlx::PgConnection, known: &KnownIdentity) -> Result<(), Failure> {
-    let refused = |message| Failure::new(StatusCode::FORBIDDEN, ErrorCode::NotPermitted, message);
-    let current = known.document().identity_key.to_vec();
-    let keys: Vec<Vec<u8>> = known.key_history().iter().map(|k| k.to_vec()).collect();
-    // The accounts are locked before their documents, as `identity_put` does.
-    let held: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT identity_key FROM home_accounts WHERE identity_key = ANY($1) FOR UPDATE",
-    )
-    .bind(&keys)
-    .fetch_all(&mut *conn)
-    .await?;
-    if held.contains(&current) {
-        return Err(refused(HAS_ACCOUNT));
+/// gets anybody into one (a stolen device holds it).
+async fn has_none(pool: &PgPool, known: &KnownIdentity) -> Result<(), Failure> {
+    let held: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(known.document().identity_key.to_vec())
+            .fetch_one(pool)
+            .await?;
+    match held {
+        true => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            HAS_ACCOUNT,
+        )),
+        false => Ok(()),
     }
-    let mut earlier = 0;
-    for key in held {
-        let stored: Vec<u8> = sqlx::query_scalar(
-            "SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE",
-        )
-        .bind(&key)
-        .fetch_one(&mut *conn)
-        .await?;
-        let corrupt = |e: &dyn std::fmt::Display| ServerError::Corrupt(e.to_string());
-        let stored = Signed::decode(stored.as_slice()).map_err(|e| corrupt(&e))?;
-        let stored = identity::verify_document(&stored).map_err(|e| corrupt(&e))?;
-        earlier += usize::from(known.follows_from(&stored));
-    }
-    if earlier > 1 {
-        return Err(refused(
-            "You already have two accounts here from before your keys changed. Sign in to one of them instead.",
-        ));
-    }
-    Ok(())
 }
 
 /// Refuses a name another account holds, and a member who has an account
@@ -970,8 +919,7 @@ async fn has_none(conn: &mut sqlx::PgConnection, known: &KnownIdentity) -> Resul
 /// under the admission lock.
 async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
     if let Admitted::Member(known) = admitted {
-        let mut conn = app.pool.acquire().await?;
-        has_none(&mut conn, known).await?;
+        has_none(&app.pool, known).await?;
     }
     if name_taken(&app.pool, name).await? {
         return Err(name_taken_failure());
@@ -1130,7 +1078,8 @@ async fn create_account(
             .execute(&mut *tx)
             .await?;
     }
-    vault::replace(&mut tx, name, whole, &document.recovery.sign_key).await?;
+    let recovery = &document.recovery.sign_key;
+    vault::replace(&mut tx, name, whole, recovery, &Default::default()).await?;
     crate::identity::note_listed(&mut tx, &document).await?;
     let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
@@ -1230,23 +1179,19 @@ async fn new_session(
         let listed = listed_devices(conn, name).await?;
         // Of those used on the same day, one made earlier has been come back
         // to, so many sign-ins at once push out each other.
-        let ended: Vec<Option<Vec<u8>>> = sqlx::query_scalar(
+        sqlx::query(
             "DELETE FROM account_sessions WHERE token_hash IN (
                  SELECT token_hash FROM account_sessions WHERE name = $1
                  ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
                           coalesce(proved_device = device_key, false) DESC,
-                          date_trunc('day', expires_at, 'UTC') DESC, signed_in_at OFFSET $2)
-             RETURNING device_key",
+                          date_trunc('day', expires_at, 'UTC') DESC, signed_in_at OFFSET $2)",
         )
         .bind(name)
         .bind(MAX_SESSIONS)
         .bind(Sha256::digest(token).as_slice())
         .bind(&listed)
-        .fetch_all(&mut *conn)
+        .execute(&mut *conn)
         .await?;
-        if ended.iter().flatten().any(|d| listed.contains(d)) {
-            note_removal(conn, name).await?;
-        }
         static TOLD: std::sync::LazyLock<Episodes<String>> =
             std::sync::LazyLock::new(Default::default);
         if TOLD.first(name.to_owned(), Instant::now()) {
@@ -1453,8 +1398,6 @@ pub async fn password_login_start(
 ) -> Result<Json<OpaqueStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
-    // One whose wait ended within the hour counts already.
-    signin::passwords_due(&app, Some(&name)).await?;
     let request = CredentialRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
         .map_err(|_| Failure::malformed())?;
     let record: Option<Option<Vec<u8>>> =
@@ -1648,85 +1591,12 @@ async fn password_finish(
     }
     let token = new_session(&mut tx, name, device).await?;
     let session = token_hash(&token)?;
-    drop_password(&mut tx, name).await?;
     note_sign_in(&mut tx, name, &session, device).await?;
     commit_sign_in(app, tx, name, &session).await?;
     Ok(Json(SessionBody {
         token,
         name: name.to_owned(),
     }))
-}
-
-/// `POST /v1/account/password/change/start`: the registration response for
-/// a new password of the signed-in account.
-pub async fn password_change_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasswordChangeStart>,
-) -> Result<Json<OpaqueStarted>, Failure> {
-    limit(&app, peer, &headers)?;
-    let name = signed_in(&app.pool, &headers).await?;
-    let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
-        .map_err(|_| Failure::malformed())?;
-    let started =
-        ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
-            .map_err(|_| Failure::malformed())?;
-    let ceremony = put_ceremony(&app.pool, "password-change", Some(&name), &[]).await?;
-    Ok(Json(OpaqueStarted {
-        ceremony,
-        response: B64.encode(started.message.serialize()),
-    }))
-}
-
-/// `POST /v1/account/password/change/finish`: puts a new password in place
-/// of the account's current one, which the request proves, or by the
-/// recovery key's order, with the vault key wrapped under it, both or
-/// neither. A session alone isn't enough, so
-/// whoever holds one can't take the account over. Every other session ends
-/// but those that showed they hold the key of a listed device: one that the
-/// old password alone made is what the change is to be rid of. Those that
-/// stay are told, since whoever learned the password can do this too.
-pub async fn password_change_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<PasswordChangeFinish>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let session = bearer_hash(&headers)?;
-    let wrapped = vault::parse_wrap(&body.wrapped)?;
-    let sent = decode_b64(&body.upload)?;
-    let upload =
-        RegistrationUpload::<Suite>::deserialize(&sent).map_err(|_| Failure::malformed())?;
-    let record = ServerRegistration::<Suite>::finish(upload).serialize();
-    let (changing, _) = take_ceremony(&app.pool, "password-change", &body.ceremony).await?;
-    if changing.as_ref() != Some(&name) {
-        return Err(Failure::malformed());
-    }
-    let proof = signin::Proof {
-        password: Some(signin::PasswordProof {
-            ceremony: body.login_ceremony,
-            finalization: body.finalization,
-        }),
-        recovery: body.recovery,
-    };
-    let changed = async {
-        let shown = proof.take(&app, &name).await?;
-        let mut tx = app.pool.begin().await?;
-        lock_account(&mut tx, &name, &headers).await?;
-        let order = RecoveryOrder::Password(&sent);
-        shown.check(&app, &mut tx, &name, order, &session).await?;
-        drop_password(&mut tx, &name).await?;
-        signin::set_password(&mut tx, &name, &record, &wrapped).await?;
-        note_password_change(&mut tx, &name, &session).await?;
-        signin::end_unproved(&mut tx, &name, &session).await?;
-        let kind = crate::push::Kind::Account;
-        commit_telling(&app, tx, &name, kind, &session).await?;
-        Ok(())
-    };
-    signin::guessed(&app, peer, &headers, &name, &proof, changed).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // -- The recovery key ------------------------------------------------------
@@ -1819,7 +1689,6 @@ pub async fn recovery_login_finish(
         })?;
     let token = new_session(&mut tx, &name, device).await?;
     let session = token_hash(&token)?;
-    drop_password(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     commit_sign_in(&app, tx, &name, &session).await?;
     remember_place(&app, peer, &headers, &name).await;
@@ -1885,7 +1754,8 @@ const NOTICES_LISTED: i64 = 20;
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AccountNotice {
     pub id: i64,
-    /// `password`: it was changed. `sign-in`: someone signed in, or a
+    /// `password`: the account was renewed, with a new password or the same
+    /// and a new account code. `sign-in`: someone signed in, or a
     /// device was linked. An app leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
@@ -1898,9 +1768,6 @@ pub struct AccountNotice {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AccountNotices {
     pub notices: Vec<AccountNotice>,
-    /// A new password that waits.
-    #[serde(default)]
-    pub request: Option<signin::PasswordRequest>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1914,7 +1781,7 @@ pub struct NoticesSeen {
 }
 
 /// Tells every other session of `name`, now and at later sign-ins, that
-/// `session` changed the password, though that session may have ended since
+/// `session` renewed the account, though that session may have ended since
 /// it asked. Fails, and the change with it, where no notice was written.
 /// Kept as long as a device that was signed in then may come back.
 async fn note_password_change(
@@ -1934,7 +1801,7 @@ async fn note_password_change(
     .rows_affected();
     if written != 1 {
         return Err(ServerError::Corrupt(format!(
-            "account_notices took {written} rows for a changed password, which wasn't changed"
+            "account_notices took {written} rows for a renewal, which wasn't done"
         ))
         .into());
     }
@@ -2023,8 +1890,7 @@ async fn tell_account(app: &App, name: &str, kind: crate::push::Kind, session: &
 /// `GET /v1/account/notices`: what this session has yet to answer. Of
 /// sign-ins, those since it began, and once it showed the key of a device
 /// also those since that one was listed: someone who had to sign in again
-/// hears of whoever did so meanwhile. None that is `asked`, which 0.17.2 wrote
-/// of a new password that only waits.
+/// hears of whoever did so meanwhile.
 pub async fn notices(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2036,7 +1902,7 @@ pub async fn notices(
              SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint AS at,
                     row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
-             WHERE n.name = $1 AND n.session <> $2 AND NOT n.asked
+             WHERE n.name = $1 AND n.session <> $2
                AND n.at > now() - make_interval(days => $3)
                AND n.answered_by IS NULL
                AND (n.kind <> 'sign-in' OR n.at > own.signed_in_at OR EXISTS (
@@ -2065,7 +1931,6 @@ pub async fn notices(
                 at,
             })
             .collect(),
-        request: signin::request_of(&mut *app.pool.acquire().await?, &name).await?,
     }))
 }
 
@@ -2582,115 +2447,6 @@ fn not_a_proved_device(what: &str) -> Failure {
 /// The most devices of one account kept as removed.
 const MAX_REMOVED: i64 = 1000;
 
-/// What `POST /v1/account/remove-device` did.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct DeviceRemoved {
-    /// Whether the device deletes what it kept; else it's only signed out.
-    pub erases: bool,
-}
-
-/// The device to remove, and the recovery key's order that it deletes what
-/// it kept (`moose_identity::account::RecoveryOrder`), unpadded base64url. A
-/// server up to 0.8.1 passes over the order.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct DeviceRemoval {
-    pub device_key: String,
-    #[serde(default)]
-    pub recovery: Option<String>,
-}
-
-/// `POST /v1/account/remove-device`: the person removes a device, as
-/// another one says that is on the account and showed it holds its key.
-/// The device is signed out, and deletes what it kept if it was listed no
-/// earlier than the one asking (`erasable`) or the account's recovery key
-/// orders it, which no one has who only signed in; else it also keeps its
-/// remote-wipe share, without which it couldn't open that. It deletes on this word alone:
-/// a document that leaves it out, whoever stored it, only signs it out. The
-/// account's document changes separately, and may leave the device out
-/// already. A server up to 0.8.0 answers 204, and has every one delete.
-pub async fn remove_device(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<DeviceRemoval>,
-) -> Result<Json<DeviceRemoved>, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
-    let mut tx = app.pool.begin().await?;
-    lock_account(&mut tx, &name, &headers).await?;
-    // The password alone, or another device's public key, asks for nothing
-    // that can't be undone.
-    let asking = proved_device(&mut tx, &name, &headers)
-        .await?
-        .ok_or_else(|| not_a_proved_device("remove another"))?;
-    if asking == device.to_vec() {
-        return Err(Failure::bad_request("This is the device you're using."));
-    }
-    signin::take_off(&mut tx, &name, &[device.to_vec()], Some(&asking)).await?;
-    let (identity, kept): (Vec<u8>, i64) = sqlx::query_as(
-        "SELECT a.identity_key,
-                (SELECT count(*) FROM removed_devices r WHERE r.identity_key = a.identity_key)
-         FROM home_accounts a WHERE a.name = $1",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await?;
-    let ordered = match &body.recovery {
-        Some(order) => {
-            let session = bearer_hash(&headers)?;
-            check_order(
-                &app,
-                &mut tx,
-                &name,
-                RecoveryOrder::Erase(&device),
-                order,
-                &session,
-            )
-            .await?;
-            true
-        }
-        None => false,
-    };
-    let erases = ordered
-        || !erasable(&mut tx, &identity, &asking, &[device.to_vec()])
-            .await?
-            .is_empty();
-    if erases {
-        if kept >= MAX_REMOVED {
-            return Err(Failure::bad_request(
-                "This account removed too many devices. Change your keys instead.",
-            ));
-        }
-        sqlx::query(
-            "INSERT INTO removed_devices (identity_key, device_key) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&identity)
-        .bind(device.to_vec())
-        .execute(&mut *tx)
-        .await?;
-    }
-    if erases {
-        sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = $2")
-            .bind(&name)
-            .bind(device.to_vec())
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND device_key = $2")
-        .bind(&name)
-        .bind(device.to_vec())
-        .execute(&mut *tx)
-        .await?;
-    let identity =
-        PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let events = app.events.clone();
-    told::commit_and_tell(&app.pool, tx, async move {
-        events.devices_revoked(identity, vec![device]);
-    })
-    .await?;
-    Ok(Json(DeviceRemoved { erases }))
-}
-
 /// Devices of an account, by their public keys (unpadded base64url).
 #[derive(Deserialize, Serialize, Debug)]
 pub struct AccountDevices {
@@ -2705,7 +2461,7 @@ pub struct AccountDevices {
     /// left out, never one that a document only brought here did.
     pub signed_out: Vec<String>,
     /// Of all these and the listed ones, those that the asking device may
-    /// have delete what they kept (`remove_device`).
+    /// have delete what they kept, as it takes them off (`renew`).
     pub erasable: Vec<String>,
 }
 
@@ -2833,11 +2589,10 @@ pub async fn sessions(
 }
 
 /// `DELETE /v1/account/sessions/{id}`: ends one, as a device says that is on
-/// the account and showed it holds its key. A sign-in that showed the key of
-/// a device on the account since before the asking one stays: whoever learned
-/// the password can add a device, which so doesn't sign the person's out. Ending
-/// it again changes nothing. It takes no device off the account
-/// (`remove_device`).
+/// the account and showed it holds its key. One that showed the key of another
+/// device of the account goes only with that device, by a renewal
+/// (`renew::renew`): its sign-in alone is not all it has. Ending it again
+/// changes nothing.
 pub async fn session_end(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2861,38 +2616,22 @@ pub async fn session_end(
         && device != asking
         && on_account(&mut tx, &document, &device).await?
     {
-        let identity = document.identity_key.as_bytes().as_slice();
-        if erasable(&mut tx, identity, &asking, &[device])
-            .await?
-            .is_empty()
-        {
-            return Err(Failure::new(
-                StatusCode::FORBIDDEN,
-                ErrorCode::NotPermitted,
-                "That device was on your account before this one. Remove it in Settings › Privacy and security instead.",
-            ));
-        }
+        return Err(removal_needs_renewal());
     }
     // With every other one of a device that showed its key there: it would
     // come back by any of them.
-    let ended: Vec<(bool, Option<Vec<u8>>)> = sqlx::query_as(
+    let ended: Vec<bool> = sqlx::query_scalar(
         "DELETE FROM account_sessions WHERE name = $2 AND (id = $1 OR proved_device = (
              SELECT proved_device FROM account_sessions
              WHERE id = $1 AND name = $2 AND proved_device = device_key))
-         RETURNING token_hash = $3, device_key",
+         RETURNING token_hash = $3",
     )
     .bind(id)
     .bind(&name)
     .bind(bearer_hash(&headers)?)
     .fetch_all(&mut *tx)
     .await?;
-    // Of a listed device also where it never showed its key: it may be the
-    // only sign-in that one has.
-    let listed = listed_devices(&mut tx, &name).await?;
-    let off = ended.iter().filter_map(|(_, device)| device.clone());
-    let off: Vec<_> = off.filter(|d| listed.contains(d)).collect();
-    signin::take_off(&mut tx, &name, &off, Some(&asking)).await?;
-    if ended.iter().any(|(own, _)| *own) {
+    if ended.contains(&true) {
         return Err(Failure::bad_request("This is the device you're using."));
     }
     tx.commit().await?;
@@ -2950,8 +2689,6 @@ pub async fn sign_out(
         let device = answer
             .by_asking(&app, &mut tx, &name, &headers, DeviceOrder::SignOut)
             .await?;
-        let off = std::slice::from_ref(&device);
-        signin::take_off(&mut tx, &name, off, Some(&device)).await?;
         // Every one of the device's, or it would come back by another.
         sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND proved_device = $2")
             .bind(&name)
@@ -3039,7 +2776,6 @@ pub async fn session_for_device(
         Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
     let known =
         KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    signin::none_waits(&mut tx, &name, "link the device").await?;
     // Only a device on the account links another, by its key: a sign-in
     // alone, which someone may have copied, makes no other.
     let order = moose_identity::account::DeviceOrder::Link(&device);
@@ -3079,11 +2815,46 @@ fn nameable(name: &str) -> bool {
     name.chars().count() <= MAX_DEVICE_NAME && !name.chars().any(char::is_control)
 }
 
+/// Whether `document` names a device as none may be named. A device names
+/// itself, and the account's others show that name. Those that `current` lists
+/// stay as they are.
+fn badly_named(current: &identity::Document, document: &identity::Document) -> bool {
+    document.devices.iter().any(|d| {
+        let listed = |c: &identity::Device| c.device_key == d.device_key && c.label == d.label;
+        !nameable(&d.label) && !current.devices.iter().any(listed)
+    })
+}
+
+fn bad_device_name() -> Failure {
+    Failure::bad_request(&format!(
+        "A device's name holds at most {MAX_DEVICE_NAME} characters, on one line."
+    ))
+}
+
+/// The refusal of a document signed by no key of the account's.
+fn not_the_accounts() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "This document isn't this account's identity, or changes its recovery key without the current recovery key's signature.",
+    )
+}
+
+fn removal_needs_renewal() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "Only your password or your recovery key takes another device off your account, or changes the recovery key. Do it in Settings › Privacy and security.",
+    )
+}
+
 /// `PUT /v1/account/identity`: stores a new version of the account's own
 /// identity document. It must verify and keep the stored identity key and
 /// recovery key (else 403), name this account, and be exactly one version
 /// above the stored document (else 409 with the stored one, for the device
-/// to apply its change to and send again).
+/// to apply its change to and send again). It takes only the asking device
+/// off the account, and leaves the recovery key as it is: everything else is
+/// a renewal's (`renew::renew`).
 pub async fn identity_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -3112,13 +2883,7 @@ pub async fn identity_put(
             IdentityError::NotCurrentIdentity
             | IdentityError::RecoveryMismatch
             | IdentityError::Disputed,
-        ) => {
-            return Err(Failure::new(
-                StatusCode::FORBIDDEN,
-                ErrorCode::NotPermitted,
-                "This document isn't this account's identity, or changes its recovery key without the current recovery key's signature.",
-            ));
-        }
+        ) => return Err(not_the_accounts()),
         Err(_) => return Err(Failure::malformed()),
     }
     let document = identity::verify_document(&presented).map_err(|_| Failure::malformed())?;
@@ -3138,34 +2903,23 @@ pub async fn identity_put(
         };
         return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
     }
-    // A device names itself, and the account's others show that name. Those
-    // listed before stay as they are.
-    if document.devices.iter().any(|d| {
-        let listed = |c: &identity::Device| c.device_key == d.device_key && c.label == d.label;
-        !nameable(&d.label) && !current.devices.iter().any(listed)
-    }) {
-        return Err(Failure::bad_request(&format!(
-            "A device's name holds at most {MAX_DEVICE_NAME} characters, on one line."
-        )));
+    if badly_named(&current, &document) {
+        return Err(bad_device_name());
     }
     // While the stored document still lists it.
     let asking = proved_device(&mut tx, &name, &headers).await?;
     let revoked = signin::taken_off(&current, &document);
-    // A new recovery key is taken only with the change its predecessor
-    // signed, which `offer_document` followed above.
+    if document.recovery != current.recovery || revoked.iter().any(|d| Some(d) != asking.as_ref()) {
+        return Err(removal_needs_renewal());
+    }
     crate::identity::update_stored_document(&mut tx, &document, &presented).await?;
     for listing in [&current, &document] {
         crate::identity::note_listed(&mut tx, listing).await?;
     }
-    // A removal ends the removed devices' sessions here, and every other
+    // A device that leaves ends its sessions here, and every other
     // session that names no device the document lists (none, or one
     // being linked or signing in), since any of them could have come
-    // from the removed one's, except the one asking: a device removing
-    // another is not it. A link or sign-in under way starts again.
-    signin::take_off(&mut tx, &name, &revoked, asking.as_deref()).await?;
-    if document.recovery != current.recovery {
-        drop_password(&mut tx, &name).await?;
-    }
+    // from it. A link or sign-in under way starts again.
     let listed: Vec<Vec<u8>> = document
         .devices
         .iter()
@@ -3174,25 +2928,16 @@ pub async fn identity_put(
     if !revoked.is_empty() {
         sqlx::query(
             "DELETE FROM account_sessions
-             WHERE name = $1
-               AND (device_key = ANY($2)
-                    OR (token_hash <> $3 AND (device_key IS NULL OR NOT device_key = ANY($4))))",
+             WHERE name = $1 AND token_hash <> $2
+               AND (device_key IS NULL OR NOT device_key = ANY($3))",
         )
         .bind(&name)
-        .bind(&revoked)
         .bind(bearer_hash(&headers)?)
         .bind(&listed)
         .execute(&mut *tx)
         .await?;
-        // A device that signs itself out no longer stands before the others.
-        crate::identity::mark_left_itself(
-            &mut tx,
-            document.identity_key.as_bytes().as_slice(),
-            asking.as_deref(),
-            &revoked,
-        )
-        .await?;
-        // A device signed in to the account left these out.
+        forget_devices(&mut tx, &name, &document.identity_key, &revoked).await?;
+        // By its own word.
         sqlx::query(
             "INSERT INTO signed_out_devices (identity_key, device_key)
              SELECT $1, unnest($2::bytea[]) ON CONFLICT DO NOTHING",
@@ -3201,19 +2946,13 @@ pub async fn identity_put(
         .bind(&revoked)
         .execute(&mut *tx)
         .await?;
-        // A removed device's shares go, so neither it nor a copy of what
-        // it stores opens again where remote wipe was on: only for one the
-        // asking device may have delete that, and for itself.
-        if let Some(asking) = &asking {
-            let identity = document.identity_key.as_bytes().as_slice();
-            let mut shut = erasable(&mut tx, identity, asking, &revoked).await?;
-            shut.extend(revoked.iter().filter(|d| *d == asking).cloned());
-            sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = ANY($2)")
-                .bind(&name)
-                .bind(&shut)
-                .execute(&mut *tx)
-                .await?;
-        }
+        // Its share goes, so that no copy of what it stored opens again where
+        // remote wipe was on.
+        sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = ANY($2)")
+            .bind(&name)
+            .bind(&revoked)
+            .execute(&mut *tx)
+            .await?;
     }
     let (identity, owner) = (document.identity_key, app.clone());
     let removed = document.revoked.difference(&current.revoked);
@@ -3226,56 +2965,7 @@ pub async fn identity_put(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-// -- Changing keys -----------------------------------------------------------
-
-/// Starts a key change with OPAQUE's registration request for the new
-/// password, since the change replaces the way into the account.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct RotateStart {
-    pub password_request: String,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct RotateStarted {
-    pub ceremony: String,
-    pub password_response: String,
-}
-
-/// Finishes a key change. `statement` is the `RotationStatement` signed
-/// by the account's recovery key, `document` the new identity's first
-/// document (listing only the device making the change), and `vault` and
-/// `wraps` the whole vault again, under the new vault key.
-/// `upload` ends the new password's registration.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct RotateFinish {
-    pub ceremony: String,
-    pub upload: String,
-    pub statement: String,
-    pub document: String,
-    pub vault: Vec<VaultPiece>,
-    pub wraps: Wraps,
-}
-
-/// `POST /v1/account/rotate/start` (session required).
-pub async fn rotate_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<RotateStart>,
-) -> Result<Json<RotateStarted>, Failure> {
-    limit(&app, peer, &headers)?;
-    let name = signed_in(&app.pool, &headers).await?;
-    let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.password_request)?)
-        .map_err(|_| Failure::malformed())?;
-    let started =
-        ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
-            .map_err(|_| Failure::malformed())?;
-    let ceremony = put_ceremony(&app.pool, "rotate", Some(&name), &[]).await?;
-    Ok(Json(RotateStarted {
-        ceremony,
-        password_response: B64.encode(started.message.serialize()),
-    }))
-}
+// -- The recovery key's orders -------------------------------------------------
 
 /// Checks that `signature` (unpadded base64url) is `order` by the recovery
 /// key that `name`'s document pins, for the session that is kept here as
@@ -3307,148 +2997,6 @@ fn not_recovery_key() -> Failure {
         ErrorCode::NotPermitted,
         "That isn't this account's recovery key.",
     )
-}
-
-/// `POST /v1/account/rotate/finish` (session required, by the account that
-/// started the ceremony). In one transaction: stores the new identity's
-/// document and moves the account to it, replaces the password and the
-/// vault, and deletes every other session. The asking session stays, naming
-/// the new device.
-pub async fn rotate_finish(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<RotateFinish>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
-    let asking = bearer_hash(&headers)?;
-    let statement = Signed::decode(decode_b64(&body.statement)?.as_slice())
-        .map_err(|_| Failure::malformed())?;
-    let presented =
-        Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
-    let whole = vault::parse_whole(&body.vault, &body.wraps)?;
-    let (owner, _) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
-    if owner.as_deref() != Some(name.as_str()) {
-        return Err(Failure::new(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::NotFound,
-            "This sign-in took too long. Start again.",
-        ));
-    }
-    let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
-        .map_err(|_| Failure::malformed())?;
-    let record = ServerRegistration::<Suite>::finish(upload).serialize();
-
-    let mut tx = app.pool.begin().await?;
-    lock_account(&mut tx, &name, &headers).await?;
-    let stored: Vec<u8> = sqlx::query_scalar(
-        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
-         WHERE a.name = $1 FOR UPDATE OF i",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await?;
-    let stored =
-        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let mut known =
-        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let current = known.document().clone();
-    // Only the recovery key the stored document pins can move the identity,
-    // and only away from the key the account has now (`offer_rotation`
-    // refuses any other old key).
-    match known.offer_rotation(&statement) {
-        Ok(identity::Change::Rotated { .. }) => {}
-        _ => return Err(not_recovery_key()),
-    }
-    if known.offer_document(&presented).is_err() {
-        return Err(Failure::bad_request(
-            "The new document must be signed by the new key and keep the recovery key.",
-        ));
-    }
-    let document = known.document().clone();
-    if identity::version_leaps(document.version, now_seconds()) {
-        return Err(Failure::bad_request(crate::community::CLOCK_MAY_BE_WRONG));
-    }
-    if document.address != current.address {
-        return Err(Failure::bad_request(&format!(
-            "The identity document must name {}.",
-            current.address
-        )));
-    }
-    let [device] = document.devices.as_slice() else {
-        return Err(Failure::bad_request(
-            "The new document lists only the device changing keys.",
-        ));
-    };
-    let device = device.device_key;
-    let taken: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
-            .bind(document.identity_key.as_bytes().as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-    if taken {
-        return Err(Failure::bad_request("Make new keys and try again."));
-    }
-    crate::identity::store(&mut *tx, &document, &presented, None).await?;
-    crate::identity::note_listed(&mut tx, &document).await?;
-    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
-        .bind(current.identity_key.as_bytes().as_slice())
-        .bind(statement.encode_to_vec())
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE home_accounts SET identity_key = $2, opaque_record = $3
-         WHERE name = $1",
-    )
-    .bind(&name)
-    .bind(document.identity_key.as_bytes().as_slice())
-    .bind(record.as_slice())
-    .execute(&mut *tx)
-    .await?;
-    // New keys answer whatever was done with the old ones.
-    sqlx::query("DELETE FROM account_notices WHERE name = $1")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    vault::replace(&mut tx, &name, whole, &document.recovery.sign_key).await?;
-    // Sign-ins and key changes under way began with the old password.
-    sqlx::query("DELETE FROM ceremonies WHERE name = $1")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    // Every other device's remote-wipe shares go with its sessions; the
-    // asking device's follow it to its new device key.
-    let old_device: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
-            .bind(&asking)
-            .fetch_one(&mut *tx)
-            .await?;
-    sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key IS DISTINCT FROM $2")
-        .bind(&name)
-        .bind(&old_device)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE device_locks SET device_key = $2 WHERE name = $1")
-        .bind(&name)
-        .bind(device.to_vec())
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND token_hash <> $2")
-        .bind(&name)
-        .bind(&asking)
-        .execute(&mut *tx)
-        .await?;
-    drop_password(&mut tx, &name).await?;
-    note_removal(&mut tx, &name).await?;
-    // Its new key is still to be shown.
-    sqlx::query(
-        "UPDATE account_sessions SET device_key = $2, proved_device = NULL WHERE token_hash = $1",
-    )
-    .bind(&asking)
-    .bind(device.to_vec())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // -- Public identity documents --------------------------------------------

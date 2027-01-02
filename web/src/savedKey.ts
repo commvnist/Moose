@@ -3,16 +3,8 @@
 // that nobody saved.
 
 import { APP } from "./shared/name";
-import type { Screen } from "./shared/protocol";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/// How long before this device drops the recovery key it is asked for again,
-/// whatever "Later" said; "Later" then puts it off for a day.
-const LAST_MS = 7 * DAY_MS;
-
-/// Whether this device drops the recovery key within days.
-export const goesSoon = (screen: Screen) => screen.recoveryState === "plain" && screen.recoveryUntil - Date.now() <= LAST_MS;
-
 /// How long "Later" puts the card about the key off, the `times`th time:
 /// longer each time, and never for good.
 export const laterFor = (times: number) => Math.min(7 * 2 ** Math.max(0, times), 90) * DAY_MS;

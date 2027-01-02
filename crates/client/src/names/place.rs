@@ -4,6 +4,7 @@
 use moose_core::community::{Community, invite_code_hash, sign_entry, sign_entry_with};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::names::{self, NamesKey};
+use moose_core::secrets::Secrets;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
@@ -21,6 +22,7 @@ const NOW: u64 = 2_000;
 /// A community of `owner`, whose names are sealed under `first`.
 pub(crate) struct Place {
     pub(crate) owner: SigningKey,
+    secrets: Secrets,
     pub(crate) first: NamesKey,
     document: Signed,
     replay: Replay,
@@ -33,7 +35,8 @@ impl Place {
     pub(crate) fn new() -> Self {
         let owner = SigningKey::generate();
         let document = document_of(&owner, 1);
-        let (first, id) = names::new_key(&owner);
+        let secrets = Secrets::first(owner.to_seed());
+        let (first, id) = names::new_key(secrets.newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(document.clone()),
@@ -47,6 +50,7 @@ impl Place {
         session.set_member(true);
         Self {
             owner,
+            secrets,
             first,
             document,
             replay: Replay {
@@ -124,7 +128,7 @@ impl Place {
     /// What names are lent, the clock at `now_ms`.
     pub(crate) fn around(&self, now_ms: u64) -> Around<'_> {
         Around {
-            identity: &self.owner,
+            secrets: &self.secrets,
             document: &self.document,
             session: &self.session,
             seen: Seen {

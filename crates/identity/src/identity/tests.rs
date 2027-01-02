@@ -996,9 +996,10 @@ fn a_version_leaps_above_the_time_in_milliseconds() {
 fn a_certificate_says_which_saved_lists_its_device_started_from() {
     use crate::account::VaultKey;
     let (identity, vault) = (SigningKey::generate(), VaultKey::generate());
+    let secrets = Secrets::generate();
     let devices: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
     let started = |device: &PublicKey, start| {
-        issue_own_certificate(&identity, *device, "Laptop", 7, Some(start))
+        issue_own_certificate(&identity, &secrets, *device, "Laptop", 7, Some(start))
     };
     // One whose field is of another type.
     let mut odd = decode::<DeviceCertificate>(&started(&devices[3], vec![]).body)
@@ -1055,10 +1056,17 @@ fn a_certificate_says_which_saved_lists_its_device_started_from() {
 
 #[test]
 fn a_devices_name_and_time_are_only_for_the_accounts_own_devices() {
-    let f = Fixture::new();
+    let (f, secrets) = (Fixture::new(), Secrets::generate());
     let device = SigningKey::generate().public();
     let time = 20_000 * 86_400 + 12_345;
-    let own = issue_own_certificate(&f.identity, device, "Firefox on Linux", time, None);
+    let own = issue_own_certificate(
+        &f.identity,
+        &secrets,
+        device,
+        "Firefox on Linux",
+        time,
+        None,
+    );
     let seen = verify_device_certificate(&f.identity.public(), &own).unwrap();
     assert_eq!((seen.label.as_str(), seen.issued_at), ("", 20_000 * 86_400));
     assert!(!own.body.windows(7).any(|w| w == b"Firefox"));
@@ -1070,25 +1078,34 @@ fn a_devices_name_and_time_are_only_for_the_accounts_own_devices() {
         issued_at: time,
     };
     assert_eq!(
-        own_details(&f.identity, &next).unwrap(),
+        own_details(&secrets, &next).unwrap(),
+        vec![(device, details.clone())]
+    );
+    // The account still reads it once it has a newer secret.
+    let renewed = secrets.renewed();
+    assert_eq!(
+        own_details(&renewed, &next).unwrap(),
         vec![(device, details)]
     );
-    // Nobody else's key opens it.
-    assert_eq!(own_details(&SigningKey::generate(), &next).unwrap(), vec![]);
+    // Nobody else's secret opens it, nor an earlier one what came later.
+    assert_eq!(own_details(&Secrets::generate(), &next).unwrap(), vec![]);
+    let later = issue_own_certificate(&f.identity, &renewed, device, "Tablet", time, None);
+    let later = next_document(&f.identity, &base, |c| add_device(c, &later)).unwrap();
+    assert_eq!(own_details(&secrets, &later).unwrap(), vec![]);
     // Every name makes it as long.
-    let long = issue_own_certificate(&f.identity, device, &"é".repeat(40), time, None);
-    let short = issue_own_certificate(&f.identity, device, "", time, None);
+    let long = issue_own_certificate(&f.identity, &secrets, device, &"é".repeat(40), time, None);
+    let short = issue_own_certificate(&f.identity, &secrets, device, "", time, None);
     assert_eq!(long.body.len(), short.body.len());
     let with_long = next_document(&f.identity, &base, |c| add_device(c, &long)).unwrap();
     assert_eq!(
-        own_details(&f.identity, &with_long).unwrap()[0].1.label,
+        own_details(&secrets, &with_long).unwrap()[0].1.label,
         "é".repeat(12)
     );
 }
 
 #[test]
 fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
-    let f = Fixture::new();
+    let (f, secrets) = (Fixture::new(), Secrets::generate());
     let phone = SigningKey::generate().public();
     let started = certify(
         &f.identity,
@@ -1104,7 +1121,7 @@ fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
         add_device(c, &started)
     })
     .unwrap();
-    let hidden = hide_details(&f.identity, &base).unwrap().unwrap();
+    let hidden = hide_details(&f.identity, &secrets, &base).unwrap().unwrap();
     let (before, after) = (
         verify_document(&base).unwrap(),
         verify_document(&hidden).unwrap(),
@@ -1118,7 +1135,7 @@ fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
             .iter()
             .all(|d| d.label.is_empty() && d.issued_at % 86_400 == 0)
     );
-    let own = own_details(&f.identity, &hidden).unwrap();
+    let own = own_details(&secrets, &hidden).unwrap();
     assert!(own.contains(&(
         phone,
         Details {
@@ -1128,7 +1145,7 @@ fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
     )));
     assert_eq!(device_starts(&hidden).unwrap(), vec![(phone, vec![7; 48])]);
     // A second time there is nothing to hide.
-    assert_eq!(hide_details(&f.identity, &hidden), Ok(None));
+    assert_eq!(hide_details(&f.identity, &secrets, &hidden), Ok(None));
 }
 
 #[test]

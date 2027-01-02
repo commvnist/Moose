@@ -56,7 +56,7 @@ globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fil
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
 /// Whether a founding invite of this secret is shown, and what a link's relay
 /// gives; and signing in with a recovery key.
-Object.assign(inside, { invitesOf, saidForMove: () => saidForMove, signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
+Object.assign(inside, { invitesOf, saidForMove: () => saidForMove, signInRecovery, sureOfAccount, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
 Object.assign(inside, { badges, readNotices, joiningOf, lookForKeyChange, uploads: { values: () => fileSvc.allUploads().values(), get: (id) => fileSvc.get(id) }, unsentOf: (key) => unsent.get(key) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
@@ -143,7 +143,7 @@ async function device(context: BrowserContext, community = false, more: Record<s
       setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
         ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null },
-        ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },
+        ...{ friends: [], verified: [], keyNotices: [], conversations: [] },
         ...{ asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA" },
         servers: !community ? {} : { [home]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } },
         spaces: Object.fromEntries(rooms.map((r) => [r, { snapshot: snapshotOf(r.split("/")[1]), intent: null, invites: [] }])),
@@ -2516,7 +2516,7 @@ test("before anything of a new account is stored, or what is damaged deleted, th
       Store.prototype.load = load;
       if (op === "erase") return inside.serve({ op: "eraseDamaged" }).then(() => "deleted", (e: Error) => e.message);
       if (kept) return "somebody is signed in";
-      const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
+      const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
       return inside.readyForAccount().then(() => inside.finishAccount(account, { token: "t" })).then(() => "signed in", (e: Error) => e.message);
     }, [op, snapshotOf("9")] as const);
     const told = await app.page.evaluate(() => ((globalThis as any).told as string[]).filter((call) => call === "mendNew").length);
@@ -2850,7 +2850,7 @@ test("an account that somebody signs in with stays, though what an earlier one l
   expect((await opensWith(app))[0]).toBe(false);
   const said = await app.worker.evaluate(async (snapshot) => {
     const g = globalThis as any;
-    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
+    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
     return g.inside.readyForAccount().then(() => g.inside.finishAccount(account, { token: "t" })).then(() => (g.works(), "signed in"), (e: Error) => e.message);
   }, snapshotOf("9"));
   expect(said).toBe("signed in");
@@ -3274,7 +3274,7 @@ const signIn = ({ worker }: Tab) =>
   worker.evaluate(async (home) => {
     const account = {
       ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null, servers: {}, spaces: {} },
-      ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },
+      ...{ friends: [], verified: [], keyNotices: [], conversations: [] },
       ...{ asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA" },
     };
     await (globalThis as any).inside.finishAccount(account, { token: "t" });
@@ -6111,7 +6111,7 @@ test("an account that can't be read goes though a sleeping tab holds its message
     await inside.serve({ op: "init" }).catch(() => null);
     Store.prototype.load = load;
     await inside.serve({ op: "eraseDamaged" });
-    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
+    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), servers: { "here.example": { snapshot, intent: null, inviteLink: null } }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: {} };
     await inside.readyForAccount();
     await inside.finishAccount(account, { token: "t" });
     const there = await inside.store().hasAccount();
@@ -6607,7 +6607,7 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
         if (!tab || (await here())) return;
         const said = await tab.worker.evaluate(async (snapshot) => {
           const { inside } = globalThis as any;
-          const made = { home: "here.example", identity: JSON.stringify({ document: "AQ" }), servers: {}, list: [], vaultKey: null, recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: { "here.example/7": { snapshot, intent: null, invites: [] } } };
+          const made = { home: "here.example", identity: JSON.stringify({ document: "AQ" }), servers: {}, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA", spaces: { "here.example/7": { snapshot, intent: null, invites: [] } } };
           try {
             await inside.readyForAccount();
             await inside.finishAccount(made, { token: "a token" });
@@ -7081,7 +7081,7 @@ for (const [what, said, more, goes] of [
   ["one named for another server", { home: "b.example" }, {}, "UNCONFIRMED"],
   ["one of another name", { name: "bob" }, {}, "UNCONFIRMED"],
 ] as const) {
-  test(`a recovery key given ${what} ${goes === "on" ? "sets a password" : "sets nothing"}`, async ({ context }) => {
+  test(`a recovery key given ${what} ${goes === "on" ? "opens it" : "doesn't open it"}`, async ({ context }) => {
     const app = await tab(context);
     const after = await app.worker.evaluate(
       async ([said, more]) => {
@@ -7089,7 +7089,10 @@ for (const [what, said, more, goes] of [
         const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
         const given = {
           version: 1,
-          pieces: [{ name: "AA", sealed: sealed({ item: "identity", text: JSON.stringify({ identitySeed: "seed", document: "" }) }) }],
+          pieces: [
+            { name: "AA", sealed: sealed({ item: "identity", text: JSON.stringify({ identitySeed: "seed", document: "" }) }) },
+            { name: "AB", sealed: sealed({ item: "secrets", text: JSON.stringify({ secrets: "first" }) }) },
+          ],
           wraps: { recovery: "AAAA", ...(said ? { said: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }) } : {}) },
         };
         const asked: string[] = [];
@@ -7099,10 +7102,11 @@ for (const [what, said, more, goes] of [
           if (pathname.endsWith("/recovery/login/start")) return Response.json({ ceremony: "c", challenge: "AA" });
           if (pathname.endsWith("/recovery/login/finish")) return Response.json({ token: "t", name: "ada" });
           if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json(given);
+          if (pathname === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1));
           return Response.json({ message: "closed" }, { status: 503 });
         };
         const { anyway } = more as { anyway?: string | true };
-        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", "correct horse battery staple", undefined, warned);
+        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", undefined, warned);
         const why = await signIn(anyway === true ? undefined : anyway)
           .catch((e: any) => {
             if (anyway === true && e.code === "UNCONFIRMED") return signIn(e.message);
@@ -7112,12 +7116,14 @@ for (const [what, said, more, goes] of [
             () => "signed in",
             (e: any) => `${e.code ?? ""} ${e.message}`,
           );
-        return { why, sets: asked.includes("/v1/account/password/change/start") };
+        return { why, changes: asked.some((path) => path.startsWith("/v1/account/renew")) };
       },
       [said, more] as const,
     );
-    expect(after.sets).toBe(goes === "on");
-    if (goes !== "on") expect(after.why).toContain(goes);
+    // Nothing is changed before the person chose a password and looked at the
+    // devices.
+    expect(after.changes).toBe(false);
+    expect(after.why).toContain(goes === "on" ? "signed in" : goes);
   });
 }
 
@@ -7127,7 +7133,7 @@ test("a mistyped recovery key is said to be none, and asks the server nothing", 
     const g = globalThis as any;
     let asked = 0;
     g.fetch = async () => (asked++, Response.json({}, { status: 503 }));
-    const why = await g.inside.signInRecovery("ada", "key ?ne", "correct horse battery staple").catch((e: Error) => e.message);
+    const why = await g.inside.signInRecovery("ada", "key ?ne").catch((e: Error) => e.message);
     return { why, asked };
   });
   expect(after).toEqual({ why: "That isn't a recovery key. Check it for a missing or mistyped character.", asked: 0 });
@@ -7212,23 +7218,21 @@ test("a vault that never comes holds up neither a move nor what the recovery key
     silent = "/.well-known/moose/server";
     const left = [await does(move), saidForMove()];
     silent = "/v1/account/vault";
-    const password = "correct horse battery staple";
+    const ask = { way: { recovery: "key one" }, next: "correct horse battery staple", off: [], seen: ["device"] };
     return {
       moved,
       looked,
       left,
       checked: await does({ op: "checkRecovery", recovery: "key one" }),
-      password: await does({ op: "changePassword", current: "", next: password, recovery: "key one" }),
-      keys: await does({ op: "changeKeys", recovery: "key one", password }),
-      recovery: await does({ op: "changeRecovery", recovery: "key one" }),
-      now: saved().recovery,
+      password: await does({ op: "renew", ask }),
+      recovery: await does({ op: "renew", ask: { ...ask, recovery: { current: "key one", fresh: "key fresh" } } }),
       marked: saved().accountUnsure,
     };
   });
   const unreachable = "Can't reach your server. Check your connection and try again.";
   expect(after).toEqual({
     ...{ moved: [true, null], looked: true, left: [false, null] },
-    ...{ checked: unreachable, password: null, keys: unreachable, recovery: null, now: "key fresh", marked: true },
+    ...{ checked: unreachable, password: unreachable, recovery: unreachable, marked: true },
   });
 });
 
@@ -7573,17 +7577,16 @@ test("an odd answer where the home should say what was done to the account leave
       await readNotices();
       push();
       await new Promise((done) => setTimeout(done, 50));
-      const { passwordChanged, passwordWaiting } = homeScreen();
-      return [passwordChanged?.ids, passwordWaiting?.due];
+      return homeScreen().passwordChanged?.ids;
     };
-    const good = { notices: [{ id: 3, kind: "password", device_key: null, at: 5 }], request: { at: 6, due: 7, device_key: "k" } };
+    const good = { notices: [{ id: 3, kind: "password", device_key: null, at: 5 }] };
     const cut = JSON.stringify(good).slice(0, 40);
     const first = await shows(JSON.stringify(good));
     const odd: unknown[] = [];
-    for (const said of ["", "<html></html>", cut, "null", "[]", "{}", '{"items":[]}', '{"notices":null}', '{"notices":[null]}', '{"notices":[{"kind":"password"}]}', '{"notices":[],"request":{}}', '{"notices":[],"request":"soon"}']) odd.push(await shows(said));
-    return { first, odd: [...new Set(odd.map((o) => JSON.stringify(o)))], none: await shows('{"notices":[],"request":null}') };
+    for (const said of ["", "<html></html>", cut, "null", "[]", "{}", '{"items":[]}', '{"notices":null}', '{"notices":[null]}', '{"notices":[{"kind":"password"}]}']) odd.push(await shows(said));
+    return { first, odd: [...new Set(odd.map((o) => JSON.stringify(o)))], none: await shows('{"notices":[]}') };
   });
-  expect(after).toEqual({ first: [[3], 7], odd: ["[[3],7]"], none: [undefined, undefined] });
+  expect(after).toEqual({ first: [3], odd: ["[3]"], none: undefined });
 });
 
 test("a new conversation given the number of one there is leaves that one as it is and invites nobody", async ({ context }) => {
@@ -8442,7 +8445,7 @@ test("what a person confirms is what they were shown, or nothing is done", async
   const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
   const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "" }, seen: { key: key(2), recovery: "" }, from: { kind: "home" }, at: 1, shown: true };
-  await device(context, false, { recovery: "K1", recoveryMadeAt: Date.now(), keyDoubts: [doubt] });
+  await device(context, false, { keyDoubts: [doubt] });
   const app = await tab(context);
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
 
@@ -8463,8 +8466,9 @@ test("what a person confirms is what they were shown, or nothing is done", async
 
   // The recovery key, changed since it was shown.
   await app.worker.evaluate(() => void ((globalThis as any).documents = { "": { recovery: "public of K2" }, moved: { version: 2, address: "ada@new.example", devices: [{ device: "device" }] } }));
+  await look('(i) => void i.made("K2")');
   await expect(ask(app, { op: "recoverySaved", key: "K1" })).rejects.toThrow("isn't your recovery key any more");
-  expect(await look("(i) => i.saved().recovery")).toBe("K1");
+  expect(await look("(i) => i.showsKey()")).toBe("K2");
 
   // A move to another place than the one asked about.
   await look(`(i) => { i.saved().heardMove = "moved"; i.moveAsked(); }`);
@@ -8477,7 +8481,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
   const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
   await device(context, false, {
-    ...{ identity: JSON.stringify({ document: "", identitySeed: "seed" }), recovery: "K1", recoveryMadeAt: Date.now() },
+    ...{ identity: JSON.stringify({ document: "", identitySeed: "seed" }) },
     // A friend before, whose conversation goes on.
     friends: [{ identity: key(4), address: "eve@here.example", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
   });
@@ -8518,8 +8522,9 @@ test("what a person confirms as they were shown it is done", async ({ context })
   expect(await asked()).toEqual(expect.arrayContaining(["DELETE /v1/inbox/5", `PUT /v1/inbox/contacts/${key(4)}`, "DELETE /v1/inbox/6"]));
 
   // The recovery key as it is, with the space a paste leaves around it.
+  await look('(i) => void i.made("K1")');
   await ask(app, { op: "recoverySaved", key: " K1 " });
-  expect(await look("(i) => i.saved().recovery")).toBe(null);
+  expect(await look("(i) => i.showsKey()")).toBe(null);
 
   // The account a link sent, to a device that is signed out of it.
   await look(`(i) => {
@@ -9106,7 +9111,7 @@ test("a picture kept of a message goes along as the message comes again", async 
   expect(await has(2)).toEqual([]);
 });
 
-test("the person is told in which communities somebody else may be using their key, and where a change of keys can't end it", async ({ context }) => {
+test("the person is told in which communities somebody else may be using their key", async ({ context }) => {
   await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });
   const app = await tab(context);
   await app.worker.evaluate(() => {
@@ -9120,16 +9125,7 @@ test("the person is told in which communities somebody else may be using their k
   const give = (keyTaken: boolean) => says(app, HUB, { space: "", community: { name: "Quilting", keyTaken }, events: [{ type: "signedIn", member: true }] });
   const taken = () => app.worker.evaluate(() => (globalThis as any).taken);
   await give(true);
-  await expect.poll(taken).toEqual([{ name: "Quilting", stays: false }]);
-  await app.worker.evaluate((hub) => {
-    const saved = (globalThis as any).inside.saved();
-    const entry = saved.list.find((e: any) => e.server === hub);
-    if (entry) entry.root = "r";
-    else saved.list.push({ server: hub, root: "r", addedAt: 1 });
-    saved.members = [{ root: "r", seed: "", recovery: "", sealedRecovery: "", sealedTo: "another", addedAt: 1 }];
-  }, HUB);
-  await give(true);
-  await expect.poll(taken).toEqual([{ name: "Quilting", stays: true }]);
+  await expect.poll(taken).toEqual(["Quilting"]);
   await give(false);
   await expect.poll(taken).toEqual([]);
 });

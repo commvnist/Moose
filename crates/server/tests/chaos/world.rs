@@ -13,6 +13,7 @@ use moose_core::identity::{
     verify_document,
 };
 use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, community_entry::Change, content::Kind};
 use tokio::sync::{Notify, mpsc};
@@ -258,6 +259,7 @@ impl World {
             &self.people[self.devices[device].person],
         );
         Keys {
+            secrets: Secrets::first(copy(&human.identity).to_seed()),
             identity: copy(&human.identity),
             device: copy(&d.key),
             document: human.document.clone(),

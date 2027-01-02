@@ -35,12 +35,15 @@ function maker(needed) {
   for (const key of ["first", "second", "stranger"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", join(dir, key)]);
   const signers = `# Needed: ${needed}\n${["first", "second"].map((key) => `releases@moose namespaces="git,moose-release" ${readFileSync(join(dir, `${key}.pub`), "utf8").trim()} test\n`).join("")}`;
 
-  for (const name of ["release.sh", "release-lib.sh", "release-log.sh", "verify-release.sh"]) cpSync(join(repository, "scripts", name), join(mkdirAt(repo, "scripts"), name));
+  for (const name of ["release.sh", "release-lib.sh", "release-log.sh", "verify-release.sh", "same-apps.mjs"]) cpSync(join(repository, "scripts", name), join(mkdirAt(repo, "scripts"), name));
   cpSync(join(repository, "RELEASES"), join(repo, "RELEASES"));
   write("repo/deploy/release-signers", signers);
   write("repo/.gitignore", "dist\n");
   write("repo/scripts/check.sh", "");
-  write("repo/scripts/release-apps.sh", "");
+  // BUILT is what the apps come out as, so a test can have them differ.
+  write("repo/scripts/release-apps.sh", '[ "$1" != --check ] || exit 0\n[ "$1" != --to-compare ] || shift\n[ "${BUILT:-}" != fails ] || exit 1\necho "node 24" > "$2/moose-apps.tools"\nfor f in moose-linux-x64.AppImage moose-linux-amd64.deb moose-windows-x64.exe; do echo "$f of $1${BUILT:-}" > "$2/$f"; done\nnode scripts/apk.mjs "$1" "$2/moose-android.apk"\n');
+  // An app signed differently each time.
+  write("repo/scripts/apk.mjs", `import { apk } from ${JSON.stringify(new URL("./made-up-apk.mjs", import.meta.url).href)};\nimport { randomBytes } from "node:crypto";\nimport { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], apk(process.argv[2], [[0x7109871a, randomBytes(40)]]));\n`);
   write("repo/scripts/release-build.sh", 'for f in moosed-linux-amd64 moose-bot-linux-amd64 moose-web.tar.gz moose-web.files moose-web.headers moose-image-linux-amd64.tar.gz moose-age.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql; do echo "$f of $1" > "$2/$f"; done\n');
   write("bin/docker", '#!/bin/sh\n[ "$1" != run ] || echo "moosed $(sed -n \'s/^version = "\\(.*\\)"$/\\1/p\' Cargo.toml)"\n');
   // As curl is called in release.sh. Without a page it doesn't answer.
@@ -62,6 +65,7 @@ function maker(needed) {
     git,
     run,
     made,
+    env,
     commit,
     /// The commit that a release is made from.
     prepare(version, code) {
@@ -178,4 +182,31 @@ test("release that hides another is found out by the list in the repository", ()
   its.sign("1.0.0", "first", "SHA256SUMS.sig");
   stops(its.run("scripts/verify-release.sh", dir), /hides a release/);
   stops(its.run("scripts/release-log.sh", dir), /isn't the list/);
+});
+
+test("release rebuilt: the server and the apps, and nothing left out unsaid", () => {
+  const its = maker(1);
+  its.prepare("1.0.0", 1);
+  isDone(its.release("v1.0.0"));
+  const dir = its.made("1.0.0");
+  const rebuild = (built, how = "--rebuild") => {
+    const { status, stdout, stderr } = spawnSync("sh", ["scripts/verify-release.sh", how, dir], { cwd: its.repo, env: { ...its.env, BUILT: built }, encoding: "utf8" });
+    return { ok: status === 0, said: stdout + stderr };
+  };
+  const whole = rebuild("");
+  isDone(whole);
+  assert.match(whole.said, /moosed-linux-amd64: rebuilt from source to the same bytes/);
+  assert.match(whole.said, /moose-android\.apk: the same bytes without the signature[^]*All four apps are the same/);
+  stops(rebuild(" other"), /moose-linux-amd64\.deb: DIFFERS[^]*Not all apps are the same/);
+  stops(rebuild("fails"), /weren't compared/);
+  const server = rebuild("fails", "--rebuild-server");
+  isDone(server);
+  assert.match(server.said, /apps weren't rebuilt or compared/);
+  // One from before there was a list of the tools.
+  for (const name of ["SHA256SUMS", "RELEASE"]) writeFileSync(join(dir, name), readFileSync(join(dir, name), "utf8").replace(/.*moose-apps\.tools\n/, ""));
+  rmSync(join(dir, "moose-apps.tools"));
+  const sum = execFileSync("sha256sum", ["RELEASE"], { cwd: dir, encoding: "utf8" });
+  writeFileSync(join(dir, "SHA256SUMS"), readFileSync(join(dir, "SHA256SUMS"), "utf8").replace(/.*  RELEASE\n/, sum));
+  its.sign("1.0.0", "first", "SHA256SUMS.sig");
+  stops(rebuild(""), /apps weren't compared/);
 });

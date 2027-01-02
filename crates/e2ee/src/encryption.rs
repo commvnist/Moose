@@ -331,6 +331,9 @@ pub struct Device {
     token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the server told it, carried likewise.
     tokens_ended: Option<u64>,
+    /// The number of the account secret that deletes the next sealed body's
+    /// message.
+    secret: u64,
 }
 
 impl Device {
@@ -362,6 +365,7 @@ impl Device {
             profile: Vec::new(),
             token_key: None,
             tokens_ended: None,
+            secret: 0,
         })
     }
 
@@ -411,6 +415,12 @@ impl Device {
     /// Carries `number`, by which the server ended the tokens of before.
     pub fn carry_tokens_ended(&mut self, number: u64) {
         self.tokens_ended = Some(number);
+    }
+
+    /// Has bodies sealed from now on name the account secret `number` as the
+    /// one that deletes them.
+    pub fn carry_secret(&mut self, number: u64) {
+        self.secret = number;
     }
 
     /// Carries neither until the next is known.
@@ -1196,7 +1206,12 @@ impl Device {
         }
         .encoded_len()
             + length(content.clone())
-            - length(without);
+            - length(without)
+            + pb::SealedBody {
+                secret: self.secret,
+                ..Default::default()
+            }
+            .encoded_len();
         let body = pb::SealedBody {
             group_id: group_id.clone(),
             epoch,
@@ -1215,6 +1230,7 @@ impl Device {
                 .unwrap_or_default(),
             disappears_after: self.disappears_after,
             tokens_ended: self.tokens_ended,
+            secret: self.secret,
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -2145,6 +2161,9 @@ pub struct Opened {
     pub token_key: Option<[u8; 32]>,
     /// The number that ends tokens, as the sender's server told it.
     pub tokens_ended: Option<u64>,
+    /// The number of the sender's account secret that deletes it; 0 where it
+    /// doesn't say.
+    pub secret: u64,
     /// How long the message stays, as its sender signed it, in seconds.
     pub disappears_after: u32,
 }
@@ -2757,6 +2776,7 @@ impl Group {
             sealed_profile: checked.sealed_profile,
             token_key: checked.token_key,
             tokens_ended: checked.tokens_ended,
+            secret: checked.secret,
             disappears_after: checked.disappears_after,
         })
     }

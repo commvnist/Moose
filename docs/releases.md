@@ -1,10 +1,10 @@
 # Releases: checking and rebuilding them
 
-Each release is signed, and anyone can rebuild its server and web app from
-their source to the same bytes. That lets you check that those files are the
-published source code and nothing else, and that the server and web app in
-your image are the release's. `install.sh` and `moose update` check the
-signature by themselves
+Each release is signed, and anyone can rebuild its server, its web app and
+its apps from their source to the same bytes. That lets you check that those
+files are the published source code and nothing else, and that the server and
+web app in your image are the release's. `install.sh` and `moose update` check
+the signature by themselves
 ([self-hosting.md](self-hosting.md#checking-what-you-run)).
 
 ## What a release holds
@@ -28,6 +28,7 @@ release of that tag and made by `scripts/release.sh`:
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
 | `moose-linux-x64.AppImage`, `moose-linux-amd64.deb` | the desktop app for Linux: for any distribution, and for Debian and Ubuntu |
 | `moose-android.apk` | the Android app, signed with its own key as well |
+| `moose-apps.tools` | which versions of the tools made the four apps ([below](#rebuilding-the-apps)) |
 
 A release may hold more files. Each has its line in
 `SHA256SUMS` and `RELEASE`, and a file without one isn't part of the release.
@@ -207,15 +208,48 @@ it replaces ([android/README.md](../android/README.md#install-and-update)).
 scripts/verify-release.sh --rebuild path/to/release-files
 ```
 
-This also builds the commit `RELEASE` names, with Docker, and checks that
-the server, the web app and the server image come out as the same bytes,
-and that the files from `deploy/` are the commit's. The apps aren't rebuilt:
-their files differ from one build to the next. The build takes
-only the commit's files (`git archive`), pins every base image by digest
-(`deploy/Dockerfile`), installs locked dependencies, and takes every
-timestamp from the commit, so any machine makes the same files. It needs
-Docker with buildx, about 10 GB of disk and, on four cores, about half an
-hour.
+This also builds the commit `RELEASE` names and checks that the server, the
+web app, the server image and the apps come out as the same bytes, and that
+the files from `deploy/` are the commit's. It says so of each file, and ends
+with an error if one differs or wasn't compared. `--rebuild-server` leaves out
+the apps, which need more than Docker, and says that it did.
+
+The server's build takes only the commit's files (`git archive`), pins every
+base image by digest (`deploy/Dockerfile`), installs locked dependencies, and
+takes every timestamp from the commit, so any machine makes the same files. It
+needs Docker with buildx, about 10 GB of disk and, on four cores, about half
+an hour.
+
+### Rebuilding the apps
+
+| File | What is compared |
+| --- | --- |
+| `moose-linux-x64.AppImage`, `moose-linux-amd64.deb`, `moose-windows-x64.exe` | the whole file |
+| `moose-android.apk` | all but its signature, which only whoever has the Android key can make. That block is taken out of both files, and the rest has to be the same byte for byte. If the block holds anything besides signatures, the app doesn't count as the same |
+
+The apps aren't built in a container with fixed tools, as the server is, but
+with those of your machine: on Ubuntu 24.04, what `scripts/check.sh` needs for
+the apps, the Android SDK, and `wine` with `wine32:i386`. You need no key.
+Another version of a tool may make other bytes of the same source. So each release says in
+`moose-apps.tools` what made it, and the check names the tools in which your
+machine differs. If a file differs and the tools do too, install those versions
+and try again before you think ill of the release.
+
+It was tried on one machine: builds in folders of other names, one after
+another, with other numbers of processors, languages, time zones, home
+folders and users, gave the same files. Another machine is still to show it.
+
+To build and compare by hand:
+
+```sh
+scripts/release-apps.sh --to-compare vX.Y.Z my-build
+node scripts/same-apps.mjs path/to/release-files my-build
+```
+
+Releases up to 0.19.0 can't be compared so: their apps hold the time they were
+built, and the Android app a list of its libraries that only Google can read.
+
+### Checking a running server
 
 To check a running server against a release, compare the files inside
 its image:
@@ -333,9 +367,9 @@ fills up. The Android app goes by that rule (`Room.java`, and
    tagged gets its line also where it was never published or was taken back,
    and no line is ever changed or taken out: everybody who saw it would refuse
    all later releases.
-7. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
-   before announcing it, so a release that doesn't reproduce is caught by
-   its maker.
+7. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`,
+   with the tools `moose-apps.tools` names, before announcing it, so a
+   release that doesn't reproduce is caught by its maker.
 
 ### An urgent release, and one taken back
 

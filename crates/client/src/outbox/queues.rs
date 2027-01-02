@@ -378,9 +378,13 @@ impl Outbox {
         }
         if deletion.deletes.len() >= MAX_DELETIONS {
             // The oldest edit: it names a message no app shows.
-            deletion.deletes.remove(1);
+            let (oldest, _) = deletion.deletes.remove(1);
+            deletion.sent_with.remove(&oldest);
         }
         deletion.deletes.push((id, reference));
+        if edit.secret > 0 {
+            deletion.sent_with.insert(id, edit.secret);
+        }
         if sealed && deletion.signing == Signing::Known {
             deletion.signing = Signing::Never;
             deletion.pay = Pay::first(Signing::Never);

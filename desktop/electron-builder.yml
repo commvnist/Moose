@@ -6,6 +6,8 @@ productName: Moose
 publish: null
 directories:
   output: dist
+# Gives the AppImage fixed times, where SOURCE_DATE_EPOCH names one.
+afterPack: scripts/fixedTimes.mjs
 files:
   - package.json
   - src/**
@@ -43,6 +45,8 @@ win:
 nsis:
   oneClick: true
   perMachine: false
+  # Keeps the time of the build out of the installer.
+  include: build/noTimes.nsh
 mac:
   target: dmg
   category: public.app-category.social-networking

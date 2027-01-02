@@ -69,6 +69,7 @@ const OWNERS = {
   commit_senders: "delivery",
   deleted_sends: "delivery",
   device_locks: "account",
+  device_wraps: "account",
   failover_notices: "migrations",
   file_sets: "media",
   governance_log: "community",
@@ -91,7 +92,6 @@ const OWNERS = {
   member_presence: "community",
   member_statuses: "presence",
   messages: "delivery",
-  password_requests: "account",
   profiles: "directory",
   push_subscriptions: "notify",
   push_tokens: "notify",
@@ -103,7 +103,6 @@ const OWNERS = {
   report_keys: "reports",
   reports: "reports",
   senders_forgotten: "delivery",
-  server_alive: "account",
   server_key: "operations",
   server_settings: "db",
   sign_in_places: "account",
@@ -163,7 +162,7 @@ const SHARED = {
   key_packages: {
     owner: "delivery",
     others: {
-      account: "operator deletion clears keys",
+      account: "operator deletion and devices that leave clear keys",
       community: "join and removal drop stale key packages",
       db: "startup drops old call packages",
     },
@@ -179,13 +178,9 @@ const SHARED = {
       community: "space deletion and member removal cascade",
     },
   },
-  password_requests: {
-    owner: "account",
-    others: { db: "a restored database gives up the requests that were open" },
-  },
   push_wakes: {
     owner: "notify",
-    others: { account: "operator deletion clears wakes" },
+    others: { account: "operator deletion and devices that leave clear wakes" },
   },
   reports: {
     owner: "reports",

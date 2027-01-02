@@ -329,6 +329,9 @@ password=…
 Without a key, or with one that doesn't open or isn't the kept one, a release
 build stops before it builds anything. Debug builds don't look at it.
 
+Anybody can build a release's app from its source and see that all but the
+signature is the same: [docs/releases.md](../docs/releases.md#rebuilding-the-apps).
+
 To make a release build of your own, make a key of your own with the command
 above, and set `MOOSE_ANDROID_OWN_KEY=1` beside the two variables. It doesn't
 install over a release, nor a release over it ("Install and update").

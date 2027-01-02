@@ -128,13 +128,11 @@ server sees is under [Security model](README.md#security-model).
   call** can open up to 11 minutes of it from before that, and up to about 17 of
   somebody whose device had no steady connection to its server, also of what
   people said who have left since.
-- **A removed device** still knows the account's keys until its owner uses
-  "Change keys".
-- **Someone with your unlocked device,** if it was on your account for 30
-  days, can ask for a new password. It counts after three days, unless you
-  sign in anywhere or cancel it, on that device or another. Each of them says
-  so. Remove a lost device at once, or sign in anywhere with your password
-  and account code.
+- **A removed device** keeps what it read before. It gets no session, opens
+  nothing of the account's vault that is written afterwards, and the password it
+  knew, with the account code it held, signs nobody in. It still holds the key
+  that signs the account's list of devices: a list that it signs brings it no
+  session and no vault, but may have to be put right.
 - **Suspending more than six times in an hour,** each time for itself: what the
   seventh could send without a name ends with the next time there is room,
   within an hour. Banning the person from the community ends it at once.
@@ -146,11 +144,11 @@ server sees is under [Security model](README.md#security-model).
   the account before that sign-in, also by one in a thief's hands.
 - **"No friend requests from strangers"** only hides them. Such a request still
   reaches your home server, and may wake your devices.
-- **An unsaved recovery key** can be read on the unlocked device that made it
-  for 30 days. After that only the password opens the copy there.
-  Someone with the files of that device, if it isn't locked, can then guess at
-  the password, slowed down by the server, and together with whoever runs the
-  server without a limit, as such a device also holds the account code.
+- **A recovery key you haven't saved** lies on the device that made it, sealed so
+  that only the password opens it. Someone with the files of that device, if it
+  isn't locked, can guess at the password, slowed down by the server, and
+  together with whoever runs the server without a limit, as such a device also
+  holds the account code.
 - **A password is as strong as its account code** against whoever has only the
   server or a copy of its data: each guess would have to hold both. Who signs
   in on the server's website gives that page both, so the code helps only

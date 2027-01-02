@@ -175,7 +175,6 @@ impl CommunityService {
         let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
             .map_err(|_| ApiError::malformed())?;
         let keys = async |member: &[u8]| {
-            crate::account::signin::alive_now(&self.pool).await?;
             let keys = crate::operator::all_keys_of(&self.pool, vec![member.to_vec()]).await?;
             Ok::<_, ServerError>(keys.into_iter().collect())
         };

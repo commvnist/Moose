@@ -800,7 +800,15 @@ fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
     let own = SigningKey::generate();
     let lists = Some(vec![1; 48]);
     let at = 1_750_000_000;
-    let certificate = issue_own_certificate(&identity, own.public(), "Firefox on Linux", at, lists);
+    let secrets = moose_identity::secrets::Secrets::generate();
+    let certificate = issue_own_certificate(
+        &identity,
+        &secrets,
+        own.public(),
+        "Firefox on Linux",
+        at,
+        lists,
+    );
     let home = || Device::new(SigningKey::from_seed(&own.to_seed()), certificate.clone()).unwrap();
     // Each with whether their texts bring a key to a picture and description.
     let mut writers = vec![(home(), false), (home(), true)];

@@ -4,7 +4,8 @@
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
-use moose_crypto::keys::{SigningKey, random_bytes};
+use moose_crypto::keys::random_bytes;
+use moose_identity::secrets::{Secret, Secrets};
 
 pub type NamesKey = [u8; 32];
 /// What a log names its names key by: a random salt (8 bytes) and the key's
@@ -39,25 +40,27 @@ pub const NONCE: usize = 24;
 pub const TAG: usize = 16;
 pub const MIN_PLAIN: usize = 32;
 
-/// A new names key for a log `identity` names, and the id the log names it
-/// by.
-pub fn new_key(identity: &SigningKey) -> (NamesKey, KeyId) {
+/// A new names key for a log, made from the account secret `secret` of whoever
+/// names it, and the id the log names it by.
+pub fn new_key(secret: &Secret) -> (NamesKey, KeyId) {
     let salt: [u8; SALT] = random_bytes();
-    let key = derive(identity, &salt);
+    let key = derive(secret, &salt);
     (key, key_id(salt, &key))
 }
 
-/// The key `identity` named a log's names key by `id` with, if it did.
-pub fn recover(identity: &SigningKey, id: &KeyId) -> Option<NamesKey> {
+/// The key that `id` names, if the account of `secrets` made it, whichever of
+/// them it was made from.
+pub fn recover(secrets: &Secrets, id: &KeyId) -> Option<NamesKey> {
     let salt: [u8; SALT] = id[..SALT].try_into().expect("8 of 16 bytes");
-    let key = derive(identity, &salt);
-    names(id, &key).then_some(key)
+    secrets
+        .all()
+        .map(|secret| derive(secret, &salt))
+        .find(|key| names(id, key))
 }
 
-fn derive(identity: &SigningKey, salt: &[u8; SALT]) -> NamesKey {
-    let seed = zeroize::Zeroizing::new(identity.to_seed());
+fn derive(secret: &Secret, salt: &[u8; SALT]) -> NamesKey {
     let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(salt), seed.as_ref())
+    Hkdf::<Sha256>::new(Some(salt), secret.as_bytes())
         .expand(DERIVE_LABEL, &mut key)
         .expect("32 bytes is a valid HKDF length");
     key

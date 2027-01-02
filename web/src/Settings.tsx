@@ -274,8 +274,8 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
             this phone then shows you where to sign in.
           </p>
           <p className="muted">
-            If this phone was on your account before that other device, change your keys there first. You need your recovery
-            key for that, and this phone is then signed out and deletes what it kept.
+            If this phone was on your account before that other device, remove this phone there first, with your recovery
+            key: this phone is then signed out and deletes what it kept.
           </p>
           <FormEnd action="Done" onAction={onClose} />
         </div>
@@ -309,7 +309,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
           {canTell && !mayMove && (
             <Notice kind="warning">
               Another device was on your account before this one, so this one can't move it. Move from the one you've had
-              longest. If you no longer have it, change your keys first.
+              longest. If you no longer have it, remove it with your recovery key first.
             </Notice>
           )}
           {loses && (

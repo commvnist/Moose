@@ -9,6 +9,7 @@ test("a call through the hub names what was called too early, and reaches the wo
   const called: string[] = [];
   const parts: Hub = {
     persist: async () => void called.push("persist"),
+    look: async () => void called.push("look"),
     push: () => void called.push("push"),
     after: () => void called.push("after"),
     afterSpace: () => void called.push("afterSpace"),

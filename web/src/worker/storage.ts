@@ -52,7 +52,6 @@ export interface StorageHost {
   keepHistory(): boolean;
   opened(): boolean;
   lookAgain(): void;
-  dropForKeys(): void;
   reconnect(c: Conn): void;
   giveUp(key: string, kept: KeptUnsent | KeptEdit): void;
 }
@@ -293,8 +292,6 @@ export class StorageService {
   /// Storing works: where it didn't, the app goes on as before.
   stored() {
     if (!this.storageWarning) return;
-    // One that only took long may not have been the one with new keys.
-    if (!this.slowly) this.host.dropForKeys();
     this.storageWarning = null;
     this.foundNoRoom = null;
     this.slowly = false;
