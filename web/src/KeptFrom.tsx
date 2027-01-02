@@ -2,7 +2,6 @@
 // such as that somebody was removed, though others sent it that: the server
 // keeps it from them. It stands until their app knows.
 
-import { shownName } from "./shared/names";
 import type { View } from "./shared/protocol";
 import { Notice } from "./ui/Notice";
 
@@ -11,7 +10,7 @@ const NAMED = 3;
 
 function namesOf(view: View, ids: string[]): string {
   const members = new Map(view.community!.members.map((m) => [m.id, m]));
-  const called = (id: string) => (id === view.me ? "you, on another device" : shownName(members.get(id)!));
+  const called = (id: string) => (id === view.me ? "you, on another device" : members.get(id)!.name);
   const names = ids.filter((id) => members.has(id)).map(called);
   const more = names.length - NAMED;
   const shown = more > 1 ? [...names.slice(0, NAMED), `${more} more`] : names;
