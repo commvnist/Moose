@@ -11,6 +11,7 @@ impl Engine {
     pub(crate) fn pump(&mut self) {
         self.statuses_due();
         self.sealing_tick();
+        self.line_tick();
         self.start_uploads();
         self.start_publishing();
         let now_ms = self.out.clock.now_ms;

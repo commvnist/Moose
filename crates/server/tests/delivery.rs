@@ -5376,10 +5376,11 @@ async fn suspended_until_it_waits(server: &TestServer) -> usize {
         moose_server::operator::suspend(&server.pool, &name)
             .await
             .unwrap();
-        let waits: bool = sqlx::query_scalar("SELECT owed_since IS NOT NULL FROM tokens_ended")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
+        let waits: bool =
+            sqlx::query_scalar("SELECT owed_since IS NOT NULL FROM tokens_ended WHERE id = 1")
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
         if waits {
             return n;
         }
@@ -7383,7 +7384,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
     }
     let pool = room.server.pool.clone();
     let number = async || {
-        sqlx::query_scalar::<_, i64>("SELECT number FROM tokens_ended")
+        sqlx::query_scalar::<_, i64>("SELECT number FROM tokens_ended WHERE id = 1")
             .fetch_one(&pool)
             .await
             .unwrap()

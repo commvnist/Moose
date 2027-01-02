@@ -377,7 +377,7 @@ async fn who_was_removed_does_nothing_with_a_secret_they_know() {
     assert!(upload(&mut their_client, file).await.is_err());
     assert!(drop_set(&mut their_client, downloads, &set).await.is_err());
     assert!(all_sets(&mut their_client, downloads, &[]).await.is_err());
-    // Another member's pass gets at it with the secret, and nobody's without.
+    // To another member the set is not their own; its secret opens it to them.
     let files = sets_in(&mut client, downloads).await;
     assert!(files.is_empty());
     drop_set(&mut client, downloads, &set).await.unwrap();

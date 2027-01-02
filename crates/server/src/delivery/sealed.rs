@@ -19,10 +19,14 @@ use sqlx::PgPool;
 use crate::error::ServerError;
 
 pub(crate) use issue::issue;
-pub use issue::{FREE_PASSES_PER_PERIOD, FREE_PER_PERIOD, MAX_BATCHES, MAX_TOKENS};
+pub use issue::{
+    FREE_PASSES_PER_PERIOD, FREE_PER_PERIOD, LINES_PER_PERIOD, MAX_BATCHES, MAX_TOKENS,
+};
 pub use pass::{BYTES as PASS_BYTES, RECENT_SECONDS};
 pub use post::{MAX_BODY_BYTES, post};
-pub(crate) use spend::{Paid, check, check_mentions, not_paid, signed_in_only, stale, uploader_of};
+pub(crate) use spend::{
+    Paid, check, check_by_line, check_mentions, not_paid, signed_in_only, stale, uploader_of,
+};
 
 /// Sealed requests per client network: 10 a second, 200 at once. Checking
 /// a token costs a PRF evaluation each, before anything is known of who

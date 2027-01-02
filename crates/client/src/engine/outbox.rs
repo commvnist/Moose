@@ -127,12 +127,6 @@ impl Engine {
         }
     }
 
-    /// Whether texts in `channel` may go sealed now, tokens aside.
-    #[cfg(test)]
-    pub(crate) fn seals_in(&self, channel: Id) -> bool {
-        self.outbox.seals_in(&self.outbox_around(), channel)
-    }
-
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
     /// wherever a text may, and in slow mode.
     pub fn seals_deletions(&self, channel: Id) -> bool {

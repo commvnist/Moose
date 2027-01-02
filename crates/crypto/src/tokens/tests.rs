@@ -145,7 +145,10 @@ fn places_drawn_from_one_secret_are_the_same_each_time_and_work() {
     let hex: String = (asked.blinded[0].iter())
         .map(|b| format!("{b:02x}"))
         .collect();
-    assert_eq!(hex, "HEX_HERE");
+    assert_eq!(
+        hex,
+        "246d648103539df1d009dd21ceb6e4bcfe45c6c912c7469768b24b9ffedb5e7d"
+    );
     let places = got(asked);
     assert_eq!(places, got(Blinded::drawn([7; 32], PLACES)));
     assert_ne!(places[0].input, places[1].input);
@@ -154,4 +157,36 @@ fn places_drawn_from_one_secret_are_the_same_each_time_and_work() {
         assert!(!key.check(&place_info(0, 2951), place));
         assert!(!key.check(&place_info(1, 2950), place));
     }
+}
+
+#[test]
+fn what_an_account_gets_for_its_lines_is_no_spaces_and_ends_by_its_own_number() {
+    let key = TokenKey::generate();
+    let classes = [
+        Class::Line,
+        Class::Talk,
+        Class::Begin,
+        Class::Inbox,
+        Class::Wake,
+        Class::ReadTalk,
+    ];
+    for class in classes {
+        assert!(class.by_line());
+        assert_eq!(Class::from_u32(class.to_u32()), Some(class));
+        let issued = info_by_line(class, 3, 500);
+        let token = &fetched(&key, &issued, 1)[0];
+        assert!(key.check(&issued, token));
+        for other in [
+            info_by_line(class, 4, 500),
+            info_by_line(class, 3, 501),
+            info(0, class, 0, (3, 0), 500),
+            info(7, class, 0, (0, 3), 500),
+        ] {
+            assert!(!key.check(&other, token));
+        }
+        for other in classes.into_iter().filter(|other| *other != class) {
+            assert!(!key.check(&info_by_line(other, 3, 500), token));
+        }
+    }
+    assert!(!Class::Send.by_line() && !Class::Read.by_line());
 }

@@ -633,9 +633,9 @@ impl Outbox {
 pub(crate) mod tests {
     use std::collections::BTreeSet;
 
-    use moose_core::community::Change;
     use moose_core::tokens::{PERIOD_SECONDS, TokenKey};
     use moose_proto::Message as _;
+    use moose_proto::v1::community_entry::Change;
     use moose_proto::v1::response::Result as Reply;
 
     use super::*;
@@ -702,7 +702,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// What went out on the connection: only ever for tokens.
+        /// What went out on the connection: nothing of a set ever.
         fn on_the_connection(&mut self) {
             self.r.e.pump();
             let (frames, events) = self.r.e.take();
@@ -710,7 +710,15 @@ pub(crate) mod tests {
             for frame in frames {
                 let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
                 let asked = frame.request.unwrap();
-                assert!(matches!(asked, Request::GetSendTokens(_)), "{asked:?}");
+                let of_a_set = matches!(
+                    asked,
+                    Request::OpenSet(_)
+                        | Request::GetSets(_)
+                        | Request::DropSet(_)
+                        | Request::CreateUpload(_)
+                        | Request::SendMessage(_)
+                );
+                assert!(!of_a_set, "{asked:?}");
             }
         }
 
@@ -859,7 +867,10 @@ pub(crate) mod tests {
         let mut p = Publisher::new();
         p.open(200 * MIB);
         let fetched = p.served(|_| true);
-        assert_eq!(fetched[0], (vec![(Class::Publish, 1)], 2));
+        // With the tokens every app asks for each hour.
+        let (first, places) = &fetched[0];
+        let publish: Vec<_> = first.iter().filter(|b| b.0 == Class::Publish).collect();
+        assert_eq!((publish, *places), (vec![&(Class::Publish, 1)], 2));
         // For four tokens' worth: that many, or up to twice.
         let (large, places) = &fetched[1];
         let [(Class::UploadLarge, count)] = large[..] else {
