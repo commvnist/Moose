@@ -9,6 +9,7 @@ pub mod config;
 pub mod health;
 pub mod host;
 pub mod limits;
+pub mod marks;
 pub mod moved;
 pub mod trouble;
 pub mod upkeep;
