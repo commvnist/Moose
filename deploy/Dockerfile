@@ -65,7 +65,7 @@ RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeri
 COPY scripts/web-files.sh /src/scripts/
 RUN sh /src/scripts/web-files.sh dist /
 
-# The server carries the CA certificates it checks other servers against in
+# The server carries the CA certificates it checks push services against in
 # its own program, so the image needs none; it runs as an unprivileged user.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
 

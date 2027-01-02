@@ -1,5 +1,5 @@
-//! What each key (a person, another server, a group of them) may still take
-//! of something, in things and in their bytes.
+//! What each key (a person, or a group of them) may still take of something,
+//! in things and in their bytes.
 //!
 //! Where a [`crate::limits::Limiter`] counts one amount at one rate, a
 //! [`Budget`] keeps what was spent as a share of an [`Allowance`], which the

@@ -8,9 +8,8 @@ use crate::*;
 impl Engine {
     /// Signs `change` as this member and submits it once the changes
     /// queued before it land. A change the log's rules refuse at the
-    /// current head gets [`Event::Failed`] at once, saying why, as does
-    /// any change while reading a replica; one the server refuses later
-    /// gets it then.
+    /// current head gets [`Event::Failed`] at once, saying why; one the server
+    /// refuses later gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
         self.queue_change(change, None, now_ms, false)

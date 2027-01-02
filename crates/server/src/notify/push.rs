@@ -1192,23 +1192,23 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
     }
 }
 
-/// The most another server's refusal may take.
+/// The most the refusal of a server a wake goes to may take.
 const REFUSAL_BYTES: usize = 4096;
 
-/// What another server answered.
+/// What a server a wake went to answered.
 pub struct Answer {
     pub status: reqwest::StatusCode,
     pub body: Vec<u8>,
 }
 
-/// What went wrong with a request to another server, without the address it
+/// What went wrong with a request to a server, without the address it
 /// was sent to: a private server's has its secret in it, a path may name a
 /// person, and where people are at home isn't for the log.
 pub(crate) fn said(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
-/// What `answer`, to a request to another server, says, failing past
+/// What `answer`, to a request to a server, says, failing past
 /// `max_bytes` of body.
 pub(crate) async fn body_within(
     answer: reqwest::Result<reqwest::Response>,
