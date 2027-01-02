@@ -277,7 +277,6 @@ class Engine {
   root_hash() {
     return `root ${this.space}`;
   }
-  relay_through() {}
   /// The threads asked for, by their first message, each time.
   threads: number[] = [];
   load_thread(_channel: number, root: number, before: number) {
@@ -459,7 +458,7 @@ class Engine {
     throw new Error("unreachable");
   }
   view() {
-    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
+    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [] };
     // Those a test has its person out of (`outOf`, by space).
     const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
     return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });

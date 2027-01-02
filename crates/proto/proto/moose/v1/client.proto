@@ -10,7 +10,8 @@ import "moose/v1/encryption.proto";
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
-  reserved 69;
+  reserved 15, 69;
+  reserved "measurements";
   bytes identity_seed = 1;
   bytes device_seed = 2;
   Signed document = 3;
@@ -41,9 +42,6 @@ message ClientState {
   // working out readers there (0: none kept; the server is asked).
   uint64 names_at = 13;
   repeated GroupNames names = 14;
-  // The round trips this conversation's member devices shared in the last
-  // 7 days, this device's own included.
-  repeated KeptMeasurements measurements = 15;
   // This device's texts each hub took lately (the newest 200), so a split
   // that a failover settles against that hub sends them again.
   repeated SentText sent = 16;
@@ -429,11 +427,6 @@ message EarlierWords {
   Edit words = 2;
 }
 
-message KeptMeasurements {
-  bytes device = 1; // the device key that sent them
-  Measurements measurements = 2;
-}
-
 message GroupNames {
   uint64 group = 1;
   repeated uint64 channels = 2;
@@ -580,9 +573,7 @@ message QueuedText {
   // As SendMessage.attach_secrets, one for each of its files; none
   // where all were uploaded signed in.
   repeated bytes attach_secrets = 15;
-  // A webhook post it relays (its webhook, and the post's id), or 0.
-  uint64 webhook = 40;
-  uint64 webhook_post = 41;
+  reserved 40, 41;
   // The messages a deletion deletes, the one it names first.
   repeated QueuedDeletion deletes = 60;
   // Who a deletion may tell the server its messages are from: nobody (0),

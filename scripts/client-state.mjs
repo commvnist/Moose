@@ -83,7 +83,6 @@ const PINNED = {
     [12, "singular bool shared_groups"],
     [13, "singular uint64 names_at"],
     [14, "repeated GroupNames names"],
-    [15, "repeated KeptMeasurements measurements"],
     [16, "repeated SentText sent"],
     [30, "repeated bytes names_keys"],
     [31, "repeated bytes member_profiles"],
@@ -190,10 +189,6 @@ const PINNED = {
     [6, "singular bool void"],
     [7, "optional uint64 void_copied"],
   ],
-  "KeptMeasurements": [
-    [1, "singular bytes device"],
-    [2, "singular Measurements measurements"],
-  ],
   "LastSent": [
     [1, "singular uint64 channel"],
     [2, "singular uint64 at"],
@@ -237,8 +232,6 @@ const PINNED = {
     [13, "singular uint32 disappears_after"],
     [14, "singular uint64 target_time"],
     [15, "repeated bytes attach_secrets"],
-    [40, "singular uint64 webhook"],
-    [41, "singular uint64 webhook_post"],
     [60, "repeated QueuedDeletion deletes"],
     [61, "singular uint32 signing"],
     [62, "singular Edit edit"],
@@ -424,7 +417,6 @@ const PINNED_IMPORTED = {
     [3, "singular KeyringDelivery keyring_delivery"],
     [4, "singular EntriesRequest entries_request"],
     [5, "singular EntriesDelivery entries_delivery"],
-    [6, "singular Measurements measurements"],
     [7, "singular Reaction reaction"],
     [8, "singular Edit edit"],
     [20, "singular PinList pins"],
@@ -576,7 +568,6 @@ const PINNED_IMPORTED = {
   "Links": [[1, "repeated string allowed_domains"]],
   "LostBranch": [[1, "repeated Signed entries"]],
   "MarkedText": [[1, "singular uint64 epoch"], [2, "singular bytes nonce"], [3, "singular bytes key_mark"]],
-  "Measurements": [[1, "singular uint64 at"], [2, "repeated RoundTrip round_trips"], [3, "singular uint32 activity_weight"]],
   "MoveRole": [[1, "singular uint64 role"], [2, "singular uint32 position"]],
   "NamesKeyStep": [[1, "singular bytes key_id"], [2, "repeated OlderKey older"]],
   "OlderKey": [[1, "singular bytes key_id"], [2, "singular bytes sealed"]],
@@ -603,7 +594,6 @@ const PINNED_IMPORTED = {
   "RevokeInvite": [[1, "singular bytes code_hash"]],
   "RotateIdentity": [[1, "singular Signed statement"], [2, "singular Signed new_document"]],
   "RotateWebhook": [[1, "singular uint64 webhook"], [2, "singular bytes token_hash"]],
-  "RoundTrip": [[1, "singular string domain"], [2, "singular uint32 ms"]],
   "SealedKeys": [[1, "singular bytes nonce"], [2, "repeated SealedStep steps"]],
   "SealedStep": [
     [1, "singular uint64 epoch"],
@@ -648,7 +638,6 @@ const PINNED_IMPORTED = {
     [10, "singular string title"],
     [11, "singular uint64 thread"],
     [12, "singular bytes thread_hash"],
-    [40, "singular WebhookMark webhook"],
     [41, "singular Command command"],
     [110, "singular CallNote call"],
     [111, "singular uint64 first_sent_at"],
@@ -667,7 +656,6 @@ const PINNED_IMPORTED = {
   ],
   "Unban": [[1, "singular bytes member"]],
   "UpdateIdentity": [[1, "singular Signed document"]],
-  "WebhookMark": [[1, "singular uint64 webhook"]],
 };
 
 /// Enum values of the enums those imported message fields reach.

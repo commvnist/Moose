@@ -47,6 +47,7 @@ const DYNAMIC_TABLES = {
 /// Every SQL table and the one service that owns its writes.
 const OWNERS = {
   allowances: "operations",
+  sent_sums: "media",
   free_tokens: "delivery",
   slow_turns: "delivery",
   read_passes: "media",
@@ -61,9 +62,7 @@ const OWNERS = {
   ban_prefixes: "community",
   blobs: "media",
   call_commits: "migrations",
-  call_presence: "calls",
   call_rooms: "calls",
-  call_servers: "calls",
   ceremonies: "account",
   claimed_key_packages: "delivery",
   closed_identities: "account",
@@ -111,7 +110,6 @@ const OWNERS = {
   push_waiting: "notify",
   push_wakes: "notify",
   reach_reports: "federation",
-  relay_nonces: "federation",
   removed_devices: "account",
   report_copies: "reports",
   report_keys: "reports",
@@ -127,11 +125,8 @@ const OWNERS = {
   spent_tokens: "delivery",
   tokens_ended: "delivery",
   takeovers: "community",
-  ticket_nonces: "calls",
   token_key: "delivery",
   vault_items: "account",
-  webhook_doors: "delivery",
-  webhook_posts: "delivery",
 };
 
 /// Tables written by more than one production service: owner, then each other
@@ -245,7 +240,6 @@ const SHARED = {
   server_settings: {
     owner: "db",
     others: {
-      bus: "writes its own cross-process setting",
       community: "writes its own community setting",
     },
   },

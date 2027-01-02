@@ -6,7 +6,6 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import { time } from "./shared/dates";
-import { CopyLink } from "./Invites";
 import { act } from "./community";
 import { PERMISSIONS } from "./shared/permissions";
 import type { LeftOpen, Screen, StillThere, Takes } from "./shared/protocol";
@@ -14,25 +13,21 @@ import { client } from "./session";
 import { ask } from "./ui/ask";
 import { orSay } from "./ui/Notice";
 import { useSeen } from "./ui/useSeen";
-import { useListed, useWebhookLinks } from "./ui/webhookLinks";
 
 /// The person leaves `id`, of either list, as it is.
 export const letBe = (host: string, id: string) => orSay(client.request({ op: "letBe", host, id }));
 
-type Issue = ReturnType<typeof useWebhookLinks>["issue"];
 /// What each kind is answered with besides leaving it: the button, what is asked
 /// first, what is done, and what leaving it is called. What is given back is
 /// done at once: it can be taken away again.
 interface Answer {
   name: string;
   asks?: Parameters<typeof ask>[0];
-  does: (host: string, issue: Issue) => unknown;
+  does: (host: string) => unknown;
   leaves?: string;
 }
 /// What an answer needs besides its item.
 interface With {
-  /// Names its webhook.
-  the: string;
   me?: string;
   /// Opens the invites; none for whoever may not make one.
   invite?: () => void;
@@ -42,16 +37,6 @@ const ANSWERS: Record<LeftOpen["kind"], (item: LeftOpen, by: With) => Answer | n
     name: "Cancel link",
     asks: { title: "Cancel this link?", about: "Nobody can join by it from now on. Those who already did stay.", act: "Cancel link", keep: "Keep it" },
     does: () => act(client, { kind: "revokeInvite", invite: invite! }),
-  }),
-  webhook: ({ webhook }, { the }) => ({
-    name: "Delete webhook",
-    asks: { title: `Delete ${the}?`, about: "Its URL stops working at once. This can't be undone.", act: "Delete" },
-    does: () => act(client, { kind: "deleteWebhook", webhook: webhook! }),
-  }),
-  webhookAddress: ({ webhook }, { the }) => ({
-    name: "Make new URL",
-    asks: { title: `Make a new URL for ${the}?`, about: "The old one stops working at once.", act: "Make new URL" },
-    does: (_, issue) => issue((token) => ({ kind: "rotateWebhook", webhook: webhook!, token })),
   }),
   joining: () => ({ name: "Let people in by invite only", does: () => act(client, { kind: "closeJoining" }) }),
   taken: ({ id, text, takes }) => {
@@ -116,7 +101,7 @@ const inOne = (names: string[]) => `${names.slice(0, -1).join(", ")} and ${names
 
 /// None for a kind this page doesn't know: that can only be left as it is.
 const answerTo = (item: LeftOpen, by: With): Answer | null => (Object.hasOwn(ANSWERS, item.kind) ? ANSWERS[item.kind](item, by) : null);
-const WAYS_IN: string[] = ["invite", "webhook", "webhookAddress", "joining"] satisfies LeftOpen["kind"][];
+const WAYS_IN: string[] = ["invite", "joining"] satisfies LeftOpen["kind"][];
 
 /// A notice takes the place of the one before it, with its buttons where that
 /// one's were. They work once it has stood long enough to be seen, and go on
@@ -125,59 +110,38 @@ const STANDS_MS = 1_000;
 /// The notice shown last, and since when it has stood that long.
 let shown: { id: string; seen: number | null } = { id: "", seen: null };
 
-/// Over the conversation, one at a time, since they take its room: the new URLs
-/// of webhooks that nobody has copied where they were made, until the person is
-/// done with each, then what the failure undid, until each is done again or left
-/// so. Only those who may do it are given any. `onInvite` opens the invites.
+/// Over the conversation, one at a time, since they take its room: what the
+/// failure undid, until each is done again or left so. Only those who may do it are given any. `onInvite` opens the invites.
 export function CommunityNotices({ screen, onInvite }: { screen: Screen; onInvite?: () => void }) {
-  const { links, issue } = useWebhookLinks(client, screen);
   const items = screen.view?.leftOpen ?? [];
   const item = items[0];
-  const listed = useListed();
-  const fresh = listed ? [] : links.filter((l) => !l.copied);
-  const [link] = fresh;
-  if (!item && !link) return null;
-  const others = fresh.length + items.length - 1;
+  if (!item) return null;
+  const others = items.length - 1;
   const more = others > 0 && (
     <small>
       {others} more<span> like this</span>
     </small>
   );
-  const webhook = item && screen.view?.community?.webhooks.find((w) => w.id === item.webhook)?.name;
-  const answer = item && answerTo(item, { the: webhook ? `the webhook ${webhook}` : "the webhook", me: screen.view?.me, invite: onInvite });
-  const way = item && WAYS_IN.includes(item.kind);
+  const answer = answerTo(item, { me: screen.view?.me, invite: onInvite });
+  const way = WAYS_IN.includes(item.kind);
   const take = async ({ asks, does }: Answer) => {
     if (asks && !(await ask(asks))) return;
-    await does(screen.host, issue);
+    await does(screen.host);
   };
   return (
-    <section className="left-open" aria-label={link ? "New webhook URL" : way ? "Open again" : "Undone"}>
-      {link ? (
-        <Standing
-          key={`webhook ${link.webhook.id}`}
-          id={`${screen.host} webhook ${link.webhook.id}`}
-          kind="info"
-          more={more}
-          between={<CopyLink link={link.url} label={`URL of ${link.webhook.name}`} />}
-          buttons={[["Done", link.done]]}
-        >
-          The new URL of <strong dir="auto">{link.webhook.name}</strong>. Copy it now: it is gone once this page is closed, locked or loaded again. Anyone with it can
-          post here.
-        </Standing>
-      ) : (
-        <Standing
-          key={item.id}
-          id={`${screen.host} ${item.id}`}
-          kind="warning"
-          more={more}
-          buttons={[
-            ...(answer ? [[answer.name, () => take(answer)] as [string, () => unknown]] : []),
-            [way ? "Leave it open" : (answer?.leaves ?? "Leave as it is"), () => letBe(screen.host, item.id)],
-          ]}
-        >
-          {item.text}
-        </Standing>
-      )}
+    <section className="left-open" aria-label={way ? "Open again" : "Undone"}>
+      <Standing
+        key={item.id}
+        id={`${screen.host} ${item.id}`}
+        kind="warning"
+        more={more}
+        buttons={[
+          ...(answer ? [[answer.name, () => take(answer)] as [string, () => unknown]] : []),
+          [way ? "Leave it open" : (answer?.leaves ?? "Leave as it is"), () => letBe(screen.host, item.id)],
+        ]}
+      >
+        {item.text}
+      </Standing>
     </section>
   );
 }
@@ -186,14 +150,12 @@ function Standing({
   id,
   kind,
   more,
-  between,
   buttons,
   children,
 }: {
   id: string;
   kind: "info" | "warning";
   more: ReactNode;
-  between?: ReactNode;
   buttons: [name: string, press: () => unknown][];
   children: ReactNode;
 }) {
@@ -214,7 +176,6 @@ function Standing({
     <div className={`notice ${kind}`} role="status">
       {/* It scrolls where there is little room; the buttons stay in view. */}
       <span className="says">{children}</span>
-      {between}
       <span className="row">
         {buttons.map(([name, does]) => (
           // Never `disabled`, or the focus would go.

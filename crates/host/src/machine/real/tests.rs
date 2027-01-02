@@ -652,3 +652,85 @@ fn a_backup_opens_with_the_real_age() {
         );
     }
 }
+
+/// Out of an archive come the files asked for and nothing else, and none
+/// reaches out of the folder, whatever the archive holds.
+#[test]
+fn only_what_is_asked_for_comes_out_of_an_archive() {
+    let folder = Folder::new();
+    let machine = machine_at(Places::default(), Stop::default());
+    let outside = folder.at("outside");
+    std::fs::write(&outside, "before").unwrap();
+    let take = |number: usize, archive: &Path| {
+        let into = folder.at(&format!("into{number}"));
+        std::fs::create_dir(&into).unwrap();
+        let data = std::fs::read(archive).unwrap();
+        let mut out = machine
+            .programs
+            .take_out(&into, &["age", "age-keygen"])
+            .unwrap();
+        out.write_all(&data).unwrap();
+        (into, out.finish())
+    };
+    // From a folder of its own, by tar with names as they are.
+    let archive = |number: usize, names: &[&str], extra: &[&str]| {
+        let path = folder.at(&format!("{number}.tar.gz"));
+        let status = Command::new("tar")
+            .args(["--create", "--gzip", "--absolute-names", "--file"])
+            .arg(&path)
+            .arg("--directory")
+            .arg(folder.at("from"))
+            .args(extra)
+            .args(names)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    };
+    let from = folder.at("from");
+    std::fs::create_dir(&from).unwrap();
+    for (name, text) in [
+        ("age", "#!/bin/sh\nexit 0\n"),
+        ("age-keygen", "two"),
+        ("x", "x"),
+    ] {
+        std::fs::write(from.join(name), text).unwrap();
+    }
+    std::fs::set_permissions(from.join("age"), PermissionsExt::from_mode(0o4755)).unwrap();
+
+    let whole = archive(1, &["age", "age-keygen", "x", "../outside"], &[]);
+    std::fs::write(&outside, "after").unwrap();
+    let (into, took) = take(1, &whole);
+    took.unwrap();
+    assert_eq!(machine.files.list(&into).unwrap(), ["age", "age-keygen"]);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "after");
+    assert_eq!(mode(&into.join("age")) & 0o7000, 0);
+    machine.programs.starts(&into.join("age")).unwrap();
+    assert!(machine.programs.starts(&into.join("age-keygen")).is_err());
+
+    // One of them is missing, or the archive is cut short or none.
+    let (_, took) = take(2, &archive(2, &["age", "x"], &[]));
+    assert!(took.unwrap_err().is(Kind::Damaged));
+    let cut = folder.at("cut");
+    let data = std::fs::read(&whole).unwrap();
+    std::fs::write(&cut, &data[..data.len() / 2]).unwrap();
+    assert!(take(3, &cut).1.unwrap_err().is(Kind::Damaged));
+    std::fs::write(&cut, "no archive").unwrap();
+    assert!(take(4, &cut).1.unwrap_err().is(Kind::Damaged));
+
+    // The name asked for is a link to the outside: it isn't followed.
+    std::fs::remove_file(from.join("age")).unwrap();
+    std::os::unix::fs::symlink(&outside, from.join("age")).unwrap();
+    let (into, _) = take(5, &archive(5, &["age", "age-keygen"], &[]));
+    assert!(machine.files.read(&into.join("age"), 1_000).is_err());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "after");
+    // A link first, and then a file through it.
+    let through = archive(
+        6,
+        &["age", "x"],
+        &["--transform=s,^x$,age/evil,", "--no-recursion"],
+    );
+    let _ = take(6, &through);
+    assert!(!folder.at("evil").exists());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "after");
+}

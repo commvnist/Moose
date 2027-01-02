@@ -92,11 +92,9 @@ export interface RowProps {
   address?: string;
   /// Another member's name looks like the sender's: the address shows.
   alike?: boolean;
-  /// Marks a message a webhook posted, one a bot sent, or one from someone
+  /// Marks a message a bot sent, or one from someone
   /// no longer here.
-  mark?: "webhook" | "bot" | "former";
-  /// The member who relayed a webhook's post.
-  relayedBy?: string;
+  mark?: "bot" | "former";
   /// The bot a slash command went to, by name.
   commandFor?: string;
   /// Who the message it answers shows under.
@@ -186,7 +184,7 @@ export const joined = (names: string[]) => names.join(BETWEEN);
 const apart = (names: string) => (names ? names.split(BETWEEN) : []);
 
 export const MessageRow = memo(function MessageRow(props: RowProps) {
-  const { k, shown, name, mark, relayedBy, grouped, where, may, replies, pinned, state, actions, tools, editing } = props;
+  const { k, shown, name, mark, grouped, where, may, replies, pinned, state, actions, tools, editing } = props;
   const message = shown.message;
   const open = editing || !!props.reopened;
   const emoji = useMemo(() => emojiMap(shown.emoji), [shown.emoji]);
@@ -264,12 +262,6 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               </strong>
             )}
             {props.alike && <small className="muted author-address">{props.address}</small>}
-            {mark === "webhook" && (
-              <>
-                <span className="badge">Webhook</span>
-                <small className="muted">relayed by {relayedBy}</small>
-              </>
-            )}
             {mark === "bot" && <span className="badge">Bot</span>}
             {mark === "former" && <small className="muted">no longer here</small>}
             {when}

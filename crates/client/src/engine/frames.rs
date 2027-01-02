@@ -41,7 +41,6 @@ impl Engine {
         self.out.requests.changes_outlast_the_connection();
         Names::binding_disconnected(&mut self.out);
         self.out.requests.clear_request_connection();
-        self.session.clear_relay_dates();
         // The next connection takes nothing before it signed in.
         self.out.drop_frames();
         self.session.clear_before_switch();
@@ -86,43 +85,13 @@ impl Engine {
             // Another space's engine on the same connection takes it.
             return Ok(());
         }
-        match frame.frame {
-            // The hub's, passed on by the home: taken as if from the hub.
-            Some(Frame::FromHub(bytes)) => {
-                let hub_space = match (self.session.reading(), self.relaying()) {
-                    (Some((_, space)), true) => *space,
-                    _ => return Ok(()),
-                };
-                let inner = server_frame(&bytes)?;
-                if inner.space != hub_space
-                    || matches!(inner.frame, Some(Frame::FromHub(_) | Frame::RelayEnded(_)))
-                {
-                    return Err(ClientError::Malformed);
-                }
-                self.take_frame(inner.frame)
-            }
-            Some(Frame::RelayEnded(ended)) => {
-                if self.relaying() {
-                    self.relay_ended(ended.reason);
-                }
-                Ok(())
-            }
-            other => self.take_frame(other),
-        }
-    }
-
-    /// The relay through the home ended: what was in flight is lost, as on
-    /// a dropped connection.
-    pub(crate) fn relay_ended(&mut self, reason: String) {
-        self.disconnected();
-        self.out.tell(Event::RelayEnded { reason });
+        self.take_frame(frame.frame)
     }
 
     fn take_frame(&mut self, frame: Option<Frame>) -> Result<(), ClientError> {
         match frame {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
-                let dated = self.session.take_relay_date(r.request_id);
                 let Some((pending, request)) =
                     self.out.requests.take_inflight_request(r.request_id)
                 else {
@@ -145,16 +114,10 @@ impl Engine {
                     }
                     pending => (pending, request),
                 };
-                if let (Some(dated), Some(reply)) = (dated, &r.result)
-                    && !matches!(reply, Reply::Error(_))
-                {
-                    self.session.relay_date_taken(dated);
-                }
-                let clock_ms = self.clock_ms();
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
-                            && (!matches!(pending, Pending::Auth) || self.session.opens_own_space())
+                            && (!matches!(pending, Pending::Auth) || self.space() != 0)
                             && !self.refusal_stands(&request)
                             // A change of a group: the group may move on
                             // meanwhile, and this one says for how long.
@@ -183,18 +146,6 @@ impl Engine {
                         if !self.taken_back_since(&pending) {
                             self.queue_request_at(at, pending, request);
                         }
-                        Ok(())
-                    }
-                    // Nothing was done: this device's clock was set anew.
-                    Some(Reply::Error(e))
-                        if e.code == ErrorCode::Clock as i32
-                            && self.session.reading().is_some()
-                            && dated.is_some_and(|dated| {
-                                self.session.relay_date_refused(dated, clock_ms)
-                            }) =>
-                    {
-                        let tries = dated.map_or(0, |dated| dated.tries + 1);
-                        self.send_relayed(pending, request, tries);
                         Ok(())
                     }
                     Some(Reply::Error(e)) if self.goes_again(&pending, &request, &e) => {
@@ -231,75 +182,11 @@ impl Engine {
                 self.event(e.event);
                 Ok(())
             }
-            Some(Frame::FromHub(_) | Frame::RelayEnded(_)) | None => Err(ClientError::Malformed),
+            None => Err(ClientError::Malformed),
         }
     }
 
     // -- Requests -----------------------------------------------------------
-
-    /// Sends a request to the hub through the home ([`Engine::relay_through`]):
-    /// signed for the hub, in a `ToHub` frame, or several carrying its
-    /// parts when it passes the frame limit; answered once, whole. `tries`:
-    /// how often it was refused for its date.
-    pub(crate) fn send_relayed(&mut self, pending: Pending, request: Request, tries: u8) {
-        let Some((hub, hub_space)) = self.session.reading().cloned() else {
-            return;
-        };
-        let id = self.out.requests.allocate_request_id();
-        let clock_ms = self.clock_ms();
-        let dated = self.session.dated_relayed_request(id, clock_ms, tries);
-        let signed = self.keys.device.sign(
-            Purpose::HubRequest,
-            pb::HubRequest {
-                hub,
-                space: hub_space,
-                frame: Some(pb::ClientFrame {
-                    request_id: id,
-                    space: hub_space,
-                    request: Some(request.clone()),
-                }),
-                time: dated.at,
-                nonce: moose_core::keys::random_bytes::<16>().to_vec(),
-                device_key: self.keys.device.public().to_vec(),
-            }
-            .encode_to_vec(),
-        );
-        let frame = |to_hub: pb::ToHub| {
-            pb::ClientFrame {
-                request_id: id,
-                space: self.space(),
-                request: Some(Request::ToHub(to_hub)),
-            }
-            .encode_to_vec()
-        };
-        if signed.encoded_len() + 64 <= MAX_WHOLE_FRAME_BYTES {
-            let whole = frame(pb::ToHub {
-                request: Some(signed),
-                ..Default::default()
-            });
-            self.out.frame(whole);
-        } else {
-            let bytes = signed.encode_to_vec();
-            let count = bytes.len().div_ceil(COMMIT_PART_BYTES);
-            let parts: Vec<Vec<u8>> = bytes
-                .chunks(COMMIT_PART_BYTES)
-                .enumerate()
-                .map(|(i, part)| {
-                    frame(pb::ToHub {
-                        request: None,
-                        part: part.to_vec(),
-                        more: i + 1 < count,
-                    })
-                })
-                .collect();
-            for part in parts {
-                self.out.frame(part);
-            }
-        }
-        self.out
-            .requests
-            .insert_inflight_request(id, pending, request);
-    }
 
     /// Sends part `index` of a commit sent in parts: the last part is
     /// answered for the whole, each other part's `Ok` sends the next.
@@ -430,8 +317,7 @@ impl Engine {
             | Pending::Groups
             | Pending::AddAnew
             | Pending::KeyringClaim { .. } => self.groups_answered(pending, reply),
-            Pending::WebhookPosts
-            | Pending::ReportKey
+            Pending::ReportKey
             | Pending::Reports
             | Pending::CloseReport
             | Pending::ReportMessage(..)
@@ -502,7 +388,6 @@ impl Engine {
             | Pending::ReportMessage(..)
             | Pending::ReportKeys(..)
             | Pending::Report { .. }
-            | Pending::WebhookPosts
             | Pending::History { .. }
             | Pending::Posts { .. }
             | Pending::Thread { .. }

@@ -4,10 +4,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use moose_identity::address::Host;
-use moose_log::community::Hub;
 use moose_crypto::keys::Purpose;
 use moose_e2ee::status::SEALED_BYTES;
+use moose_identity::address::Host;
+use moose_log::community::Hub;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::{self as pb, Signed};
@@ -34,9 +34,7 @@ pub const CARD: u8 = 5;
 pub const LIST: u8 = 6;
 /// The header that says which door a request came through.
 pub const DOOR: u8 = 7;
-/// What another process of this server says of a status it stored.
-pub const NOTICE: u8 = 8;
-const PEER_KINDS: u8 = 9;
+const PEER_KINDS: u8 = 8;
 
 pub const HERE: &str = "home.example";
 pub const FROM: &str = "other.example";
@@ -58,8 +56,7 @@ pub fn peer(data: &[u8]) {
             HEADER => {
                 let header =
                     String::from_utf8_lossy(bytes).replace(" now ", &format!(" {} ", now()));
-                if let Some((from, named)) = fuzzing::peer_header(header.as_bytes()) {
-                    assert_eq!(Some(from), named, "read as another server");
+                if fuzzing::peer_header(header.as_bytes()).is_some() {
                     reached("header");
                 }
             }
@@ -93,20 +90,6 @@ pub fn peer(data: &[u8]) {
                     let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
                     assert!(bytes.len() == 32 && bytes.iter().all(hex));
                     reached("door");
-                }
-            }
-            NOTICE => {
-                if let Some((here, again)) = fuzzing::status_notice(bytes) {
-                    // Its last byte is 1 or anything else.
-                    let whose = bytes.len() - usize::from(here.is_some());
-                    assert_eq!(again.len(), bytes.len());
-                    assert_eq!(again[..whose], bytes[..whose]);
-                    assert_eq!(here, bytes.get(whose).map(|&b| b == 1));
-                    reached(if here.is_some() {
-                        "notice"
-                    } else {
-                        "notice of all"
-                    });
                 }
             }
             GRANT_HEADER => {
@@ -154,11 +137,10 @@ pub const CLAIMS: u8 = 0;
 pub const TOKEN: u8 = 1;
 pub const ROOM: u8 = 2;
 pub const SUBSCRIPTION: u8 = 3;
-pub const POST: u8 = 4;
-pub const BEARER: u8 = 5;
-pub const BLOB: u8 = 6;
-pub const PARTICIPANT: u8 = 7;
-const HTTP_KINDS: u8 = 8;
+pub const BEARER: u8 = 4;
+pub const BLOB: u8 = 5;
+pub const PARTICIPANT: u8 = 6;
+const HTTP_KINDS: u8 = 7;
 
 pub const LIVEKIT: &str = "livekit";
 pub const NOW: u64 = 1_800_000_000;
@@ -199,11 +181,6 @@ pub fn http_in(data: &[u8]) {
                     reached("subscription");
                 }
             }
-            POST => {
-                if fuzzing::posted(bytes) {
-                    reached("post");
-                }
-            }
             PARTICIPANT => {
                 if fuzzing::participant(bytes) {
                     reached("participant");
@@ -224,44 +201,19 @@ pub fn http_in(data: &[u8]) {
     }
 }
 
-/// A frame as it comes.
-pub const FRAME: u8 = 0;
-/// What a device asks this hub through its home, signed by it.
-pub const RELAYED: u8 = 1;
-const FRAME_KINDS: u8 = 2;
-
 /// The size of each part but the last, for the small ones of an input.
 pub const PART: usize = 16;
 
 pub fn client_frame(data: &[u8]) {
-    for (tag, bytes) in Records(data).take(8) {
-        match tag % FRAME_KINDS {
-            FRAME => {
-                let frame = pb::ClientFrame::decode(bytes).unwrap_or_default();
-                match &frame.request {
-                    Some(Request::SubmitCommitPart(part)) if fuzzing::sized(part, PART) => {
-                        assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
-                        reached("part");
-                    }
-                    Some(request) => statuses(request),
-                    None => {}
-                }
+    for (_, bytes) in Records(data).take(8) {
+        let frame = pb::ClientFrame::decode(bytes).unwrap_or_default();
+        match &frame.request {
+            Some(Request::SubmitCommitPart(part)) if fuzzing::sized(part, PART) => {
+                assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
+                reached("part");
             }
-            _ => {
-                let who = &people()[usize::from(tag / FRAME_KINDS) % PEOPLE];
-                let relay = pb::PeerRelay {
-                    request: Some(who.device.sign(Purpose::HubRequest, bytes.to_vec())),
-                    identity_document: None,
-                };
-                let body = relay.encode_to_vec();
-                if let Some((device, frame)) = fuzzing::relayed(&body, &host(HERE), SPACE, NOW) {
-                    assert_eq!(device, who.device.public(), "taken as another device's");
-                    assert_eq!(frame.space, SPACE);
-                    reached("relayed");
-                    frame.request.iter().for_each(statuses);
-                }
-                fuzzing::relayed(bytes, &host(HERE), SPACE, NOW);
-            }
+            Some(request) => statuses(request),
+            None => {}
         }
     }
 }

@@ -351,13 +351,19 @@ async fn a_change_given_back_that_this_servers_settings_refuse_is_put_off_until_
     let (_server, owner, mut client) = founded().await;
     let founding = client.entries().await.unwrap().remove(0);
     let root = entry_hash(&founding).to_vec();
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel: 1,
-        name: "CI".into(),
-        token_hash: vec![7; 32],
-        relay_bot: vec![],
+    let bot = Person::new();
+    let card = moose_core::community::sign_card(
+        &bot.identity,
+        bot.document_at("weather@bot.invalid", 1),
+        "Weather",
+        [7; 32],
+        &[],
+    );
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        ..Default::default()
     });
-    let entry = client.entry(&owner.identity, hook).await;
+    let entry = client.entry(&owner.identity, add).await;
     let sequence = client.head().await.sequence + 1;
     let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
     for _ in 0..2 {
@@ -2164,7 +2170,7 @@ async fn a_connection_that_takes_in_no_events_is_let_go() {
                 envelope: vec![7; 64 * 1024],
                 ..Default::default()
             });
-            (server.app.events).send_here(moose_server::Outgoing::to_identity(person.id(), event));
+            (server.app.events).send(moose_server::Outgoing::to_identity(person.id(), event));
         }
         reading.event().await;
     }
@@ -2261,7 +2267,7 @@ async fn a_connection_that_waits_for_the_database_misses_no_event_and_stays_open
             };
             let event = pb::event::Event::Message(event);
             let out = moose_server::Outgoing::to_identity(owner.id(), event);
-            server.app.events.send_here(out);
+            server.app.events.send(out);
             if id % 100 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }

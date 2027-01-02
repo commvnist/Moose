@@ -82,7 +82,6 @@ fn name(pending: &Pending) -> &'static str {
         Pending::TokensOverdue { .. } => "TokensOverdue",
         Pending::Upload { .. } => "Upload",
         Pending::Voice { .. } => "Voice",
-        Pending::WebhookPosts { .. } => "WebhookPosts",
         Pending::Welcome { .. } => "Welcome",
     }
 }
@@ -442,11 +441,6 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::Call(call::PendingCall::Presence),
-            Some(Reply::Ok(Default::default())),
-            false,
-        ),
-        (
             || Pending::Call(call::PendingCall::Keys { channel: 1 }),
             Some(Reply::CallKeysSent(Default::default())),
             false,
@@ -525,11 +519,6 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::WebhookPosts,
-            Some(Reply::WebhookPosts(Default::default())),
-            false,
-        ),
-        (
             || Pending::Deletions {
                 channel: 1,
                 after: 0,
@@ -578,5 +567,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 67, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 66, "a variant has no case: {seen:?}");
 }

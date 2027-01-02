@@ -5,7 +5,7 @@ import { blockedKeys } from "../blocked";
 import { hexOf } from "../shared/bytes";
 import { personName, visible } from "../shared/clean";
 import { unnamedGroup } from "../shared/names";
-import type { ChatMessage, ConversationScreen, Former, View } from "../shared/protocol";
+import type { ConversationScreen, Former } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { HeldKey } from "../shared/keyChecks";
 import { isStrict, type StrictChoice } from "../shared/strict";
@@ -83,13 +83,6 @@ export function formerOf(k: Keeper, id: string): Former | undefined {
 
 /// Someone who left, or is here, with their name as it may be shown.
 export const formerly = <T extends Former>(who: T): T => ({ ...who, name: personName(who.name), nickname: visible(who.nickname) });
-
-/// The webhook whose post `m` is, by the name it is shown under; null for its
-/// sender's own words.
-export function relayedAs(view: View | null, m: Pick<ChatMessage, "webhook" | "webhookGone">): string | null {
-  if (m.webhook == null && !m.webhookGone) return null;
-  return view?.community?.webhooks.find((w) => w.id === m.webhook)?.name ?? "A webhook that was removed";
-}
 
 /// Names for whoever wrote in conversation `key`, as this device knows them
 /// now: those it keeps, every friend of this account by their name, in it

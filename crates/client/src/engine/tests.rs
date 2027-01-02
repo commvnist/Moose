@@ -833,7 +833,6 @@ fn a_document_above_what_changes_lead_to_is_not_taken() {
     }
 }
 
-/// Whether it says so itself or by the home that passes it on.
 #[test]
 fn a_number_too_high_to_count_on_from_is_refused() {
     let named = |n: u64| pb::Response {
@@ -843,19 +842,13 @@ fn a_number_too_high_to_count_on_from_is_refused() {
             ..Default::default()
         })),
     };
-    let frame = |space, frame| {
-        let frame = Some(frame);
-        pb::ServerFrame { space, frame }.encode_to_vec()
-    };
     for (n, taken) in [(1 << 61, true), ((1 << 61) + 1, false), (u64::MAX, false)] {
         let mut e = engine();
-        let direct = frame(e.space(), Frame::Response(named(n)));
-        assert_eq!(e.receive(&direct, T0).is_ok(), taken, "{n}");
-        e.set_reading(Some(("hub.example".into(), 8)));
-        e.set_relaying_state(true);
-        let hub = frame(8, Frame::Response(named(n)));
-        let passed_on = frame(e.space(), Frame::FromHub(hub));
-        assert_eq!(e.receive(&passed_on, T0).is_ok(), taken, "{n}");
+        let frame = pb::ServerFrame {
+            space: e.space(),
+            frame: Some(Frame::Response(named(n))),
+        };
+        assert_eq!(e.receive(&frame.encode_to_vec(), T0).is_ok(), taken, "{n}");
     }
 }
 
@@ -2866,7 +2859,7 @@ fn a_space_whose_opening_is_refused_as_too_fast_is_opened_a_second_later() {
 }
 
 /// Asks for one read and two things only the hub takes, and says what went
-/// out, those through the home unwrapped, and which upload was refused.
+/// out, and which upload was refused.
 fn asked_for_hub_things(e: &mut Engine) -> (Vec<Request>, Vec<Event>) {
     e.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
     let upload = Pending::Upload {
@@ -2878,23 +2871,15 @@ fn asked_for_hub_things(e: &mut Engine) -> (Vec<Request>, Vec<Event>) {
     e.request(Pending::SetWake, Request::SetWake(pb::SetWake::default()));
     e.pump();
     let (frames, events) = e.take();
-    (frames.iter().map(|f| unwrapped(f)).collect(), events)
-}
-
-fn unwrapped(frame: &[u8]) -> Request {
-    let frame = pb::ClientFrame::decode(frame).unwrap();
-    match frame.request.unwrap() {
-        Request::ToHub(to_hub) if to_hub.request.is_some() => {
-            let body = to_hub.request.unwrap().body;
-            let asked = pb::HubRequest::decode(body.as_slice()).unwrap();
-            asked.frame.unwrap().request.unwrap()
-        }
-        request => request,
-    }
+    let sent = frames.iter().map(|bytes| {
+        let frame = pb::ClientFrame::decode(bytes.as_slice()).unwrap();
+        frame.request.unwrap()
+    });
+    (sent.collect(), events)
 }
 
 #[test]
-fn what_only_the_hub_takes_is_not_asked_of_a_replica_but_goes_through_the_home() {
+fn what_only_the_hub_takes_is_not_asked_of_a_replica() {
     let mut e = engine();
     let found = sign_entry(
         &e.keys().identity,
@@ -2935,22 +2920,14 @@ fn what_only_the_hub_takes_is_not_asked_of_a_replica_but_goes_through_the_home()
     assert!(e.back_to_hub());
     e.take();
     assert_eq!(asked_for_hub_things(&mut e), at_hub);
-    e.relay_through("home.example", 9).unwrap();
-    e.take();
-    assert_eq!(asked_for_hub_things(&mut e), at_hub);
-    assert!(e.back_to_hub());
-    e.take();
-    assert_eq!(asked_for_hub_things(&mut e), at_hub);
 }
 
-/// The frames that went out, each with its space and whether it goes through
-/// the home, and what was told.
-fn went_out(e: &mut Engine) -> (Vec<(u64, bool, Request)>, Vec<Event>) {
+/// The frames that went out, each with its space, and what was told.
+fn went_out(e: &mut Engine) -> (Vec<(u64, Request)>, Vec<Event>) {
     let (frames, events) = e.take();
     let sent = frames.iter().map(|bytes| {
         let frame = pb::ClientFrame::decode(bytes.as_slice()).unwrap();
-        let through = matches!(frame.request, Some(Request::ToHub(_)));
-        (frame.space, through, unwrapped(bytes))
+        (frame.space, frame.request.unwrap())
     });
     (sent.collect(), events)
 }
@@ -2969,7 +2946,7 @@ fn ask_three(e: &mut Engine, handle: u64) {
 }
 
 #[test]
-fn a_copy_read_relayed_to_and_left_sends_and_tells_in_this_order() {
+fn a_copy_read_and_left_sends_and_tells_in_this_order() {
     let mut e = engine();
     let found = sign_entry(
         &e.keys().identity,
@@ -3004,22 +2981,22 @@ fn a_copy_read_relayed_to_and_left_sends_and_tells_in_this_order() {
     let head = Request::GetHead(pb::GetHead::default());
     let create = Request::CreateUpload(pb::CreateUpload::default());
     let wake = Request::SetWake(pb::SetWake::default());
-    let all = |space, through| {
+    let all = |space| {
         [&head, &create, &wake]
-            .map(|request| (space, through, request.clone()))
+            .map(|request| (space, request.clone()))
             .to_vec()
     };
     let nothing = |events: Vec<Event>| (Vec::new(), events);
-    let opens = |space, through| (vec![(space, through, open.clone())], Vec::new());
+    let opens = |space| (vec![(space, open.clone())], Vec::new());
 
     // Reading the copy: what wasn't taken is gone, and only reads go.
     ask_three(&mut e, 1);
     e.read_at("home.example", 9).unwrap();
     assert_eq!(went_out(&mut e), nothing(vec![dropped(1)]));
     e.open_space(T0 + 1_000);
-    assert_eq!(went_out(&mut e), opens(9, false));
+    assert_eq!(went_out(&mut e), opens(9));
     ask_three(&mut e, 5);
-    let reads = (vec![(9, false, head.clone())], vec![read_only(5)]);
+    let reads = (vec![(9, head.clone())], vec![read_only(5)]);
     assert_eq!(went_out(&mut e), reads);
 
     // Back at the hub.
@@ -3027,176 +3004,13 @@ fn a_copy_read_relayed_to_and_left_sends_and_tells_in_this_order() {
     assert!(e.back_to_hub());
     assert_eq!(went_out(&mut e), nothing(vec![read_only(2)]));
     e.open_space(T0 + 2_000);
-    assert_eq!(went_out(&mut e), opens(3, false));
+    assert_eq!(went_out(&mut e), opens(3));
     ask_three(&mut e, 6);
-    assert_eq!(went_out(&mut e), (all(3, false), Vec::new()));
+    assert_eq!(went_out(&mut e), (all(3), Vec::new()));
 
-    // Through the home.
-    ask_three(&mut e, 3);
-    e.relay_through("home.example", 9).unwrap();
-    let told = vec![dropped(6), dropped(3)];
-    assert_eq!(went_out(&mut e), nothing(told));
-    e.open_space(T0 + 3_000);
-    assert_eq!(went_out(&mut e), opens(9, true));
-    ask_three(&mut e, 7);
-    assert_eq!(went_out(&mut e), (all(9, true), Vec::new()));
-
-    // Back at the hub again, and once there no further.
-    ask_three(&mut e, 4);
-    assert!(e.back_to_hub());
-    let told = vec![dropped(7), dropped(4)];
-    assert_eq!(went_out(&mut e), nothing(told));
-    e.open_space(T0 + 4_000);
-    assert_eq!(went_out(&mut e), opens(3, false));
-    ask_three(&mut e, 8);
-    assert_eq!(went_out(&mut e), (all(3, false), Vec::new()));
+    // Once there, no further.
     assert!(!e.back_to_hub());
     assert_eq!(went_out(&mut e), nothing(Vec::new()));
-}
-
-/// A server that takes a request dated within 5 minutes of `real`, and
-/// says the time is `says`: what it was asked, and after how many tries.
-fn relayed_at(e: &mut Engine, real: u64, clock: u64, steady: u64, says: u64) -> (u64, usize) {
-    // The app asks before anything tells the engine of its clock.
-    e.set_time(clock);
-    head_requests(e, 1);
-    e.pump();
-    for tries in 1.. {
-        let (frames, _) = e.take();
-        let [frame] = &frames[..] else {
-            return (0, tries - 1);
-        };
-        let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
-        let Some(Request::ToHub(asked)) = frame.request else {
-            panic!("not through the home")
-        };
-        let asked = pb::HubRequest::decode(asked.request.unwrap().body.as_slice()).unwrap();
-        let taken = asked.time.abs_diff(real / 1_000) <= 300;
-        let result = if taken {
-            Reply::Head(pb::Head::default())
-        } else {
-            Reply::Error(pb::Error {
-                code: ErrorCode::Clock.into(),
-                ..Default::default()
-            })
-        };
-        let answer = pb::ServerFrame {
-            frame: Some(Frame::Response(pb::Response {
-                request_id: frame.request_id,
-                result: Some(result),
-            })),
-            space: 9,
-        };
-        e.steady(clock, steady);
-        e.hear_server_clock(says / 1_000, clock / 1_000);
-        let _ = e.receive(&answer.encode_to_vec(), clock);
-        if taken {
-            return (asked.time, tries);
-        }
-    }
-    unreachable!()
-}
-
-fn relayed() -> Engine {
-    let mut e = engine();
-    e.set_space(9);
-    e.set_reading(Some(("hub.example".into(), 5)));
-    e.set_relaying_state(true);
-    e.steady(T0, 7_000);
-    e.tick(T0);
-    e
-}
-
-const HOUR_MS: u64 = 3_600_000;
-
-#[test]
-fn requests_through_the_home_go_on_when_the_clock_is_set() {
-    // The two servers' own clocks are minutes apart.
-    for ahead in [0, 240_000] {
-        let mut e = relayed();
-        let mut now = 0;
-        let mut at = |e: &mut Engine, clock: u64| {
-            now += 60_000;
-            let real = T0 + ahead + now;
-            relayed_at(e, real, clock + now, 7_000 + now, real)
-        };
-        assert_eq!(at(&mut e, T0), (T0 / 1_000 + 60, 1));
-        let back = T0 - 30 * HOUR_MS;
-        assert_eq!(at(&mut e, back), (T0 / 1_000 + 120, 2), "found once");
-        assert_eq!(at(&mut e, back), (T0 / 1_000 + 180, 1), "and kept");
-        assert_eq!(at(&mut e, T0 - 20 * HOUR_MS).0, T0 / 1_000 + 240);
-        assert_eq!(at(&mut e, T0 + 30 * HOUR_MS).0, T0 / 1_000 + 300);
-        // Right again, it is what counts.
-        assert_ne!(at(&mut e, T0).0, 0);
-        assert_eq!(at(&mut e, T0), (T0 / 1_000 + 420, 1));
-        assert_eq!(at(&mut e, T0 + 30 * HOUR_MS), (T0 / 1_000 + 480, 2));
-    }
-}
-
-#[test]
-fn a_server_that_lies_about_the_time_gets_no_request_dated_so() {
-    let mut e = relayed();
-    let day = 24 * HOUR_MS;
-    let real = T0 + 60_000;
-    assert_eq!(relayed_at(&mut e, real, real, 67_000, real + day).1, 1);
-    // It refuses what is dated right, and gives up nothing for it.
-    for _ in 0..3 {
-        let (at, tries) = relayed_at(&mut e, real + day, real, 67_000, real + day);
-        assert_eq!((at, tries), (0, 1));
-    }
-    assert_eq!(relayed_at(&mut e, real, real, 67_000, real + day).1, 1);
-    // Nor where the clock was set: two dates are all there are.
-    let back = real - 30 * HOUR_MS;
-    for _ in 0..3 {
-        let (at, tries) = relayed_at(&mut e, real + day, back, 67_000, real + day);
-        assert!(at == 0 && tries <= 2, "{at} after {tries}");
-    }
-}
-
-/// One asleep for long has the right time, though the clock nobody sets
-/// stood still.
-#[test]
-fn after_a_long_sleep_this_devices_clock_counts() {
-    let mut e = relayed();
-    assert_eq!(relayed_at(&mut e, T0, T0, 7_000, T0).1, 1);
-    let woken = T0 + 9 * HOUR_MS;
-    assert_eq!(relayed_at(&mut e, woken, woken, 8_000, woken).1, 1);
-    // With its own clock wrong as well there is no right date to be had:
-    // it is said, and nothing goes round in circles.
-    let mut e = relayed();
-    assert_eq!(relayed_at(&mut e, T0, T0, 7_000, T0).1, 1);
-    let wrong = woken - 30 * HOUR_MS;
-    for steady in [8_000, 9_000, 10_000] {
-        let (at, tries) = relayed_at(&mut e, woken, wrong, steady, woken);
-        assert!(at == 0 && tries <= 2, "{at} after {tries}");
-    }
-    assert_eq!(relayed_at(&mut e, woken, woken, 11_000, woken).1, 1);
-}
-
-#[test]
-fn a_relay_the_home_refuses_as_too_fast_ends_and_is_not_asked_again() {
-    let mut e = engine();
-    e.set_space(9);
-    e.set_reading(Some(("hub.example".into(), 5)));
-    e.set_relaying_state(true);
-    e.open_space(T0);
-    let (frames, _) = e.take();
-    let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
-    let refusal = pb::ServerFrame {
-        frame: Some(Frame::Response(pb::Response {
-            request_id: first.request_id,
-            result: Some(Reply::Error(pb::Error {
-                code: ErrorCode::RateLimited.into(),
-                ..Default::default()
-            })),
-        })),
-        space: 9,
-    };
-    e.receive(&refusal.encode_to_vec(), T0 + 10).unwrap();
-    let (_, events) = e.take();
-    assert!(matches!(events[..], [Event::RelayEnded { .. }]));
-    e.tick(T0 + 1_010);
-    assert!(e.take().0.is_empty());
 }
 
 #[test]
@@ -3282,88 +3096,6 @@ fn group_names_refused_are_asked_again_after_a_doubling_pause_and_told_on_the_th
         "{told:?}"
     );
     assert_eq!(e.next_wakeup(), Some(T0 + 14_000));
-}
-
-#[test]
-fn a_call_ticket_for_a_server_no_member_calls_home_is_not_presented() {
-    // A conversation whose other member, Ann, has her home at
-    // near.example.
-    let ann = SigningKey::generate();
-    let ann_device = SigningKey::generate();
-    let document = sign_document(
-        &ann,
-        &DocumentContent {
-            recovery: RecoveryKey::generate().public(),
-            address: Address::parse("ann@near.example").unwrap(),
-            display_name: "Ann".into(),
-            devices: vec![issue_device_certificate(
-                &ann,
-                ann_device.public(),
-                "Laptop",
-                1,
-            )],
-            revoked: vec![],
-            version: 1,
-        },
-    );
-    let found = sign_entry(
-        &ann,
-        0,
-        None,
-        1,
-        Change::Found(pb::Found {
-            everyone: None,
-            names_key_id: Default::default(),
-            sealed_name: Default::default(),
-            name: "Chat".into(),
-            owner_document: Some(document),
-            kind: pb::SpaceKind::Group.into(),
-        }),
-    );
-    let (mut conversation, founded) = Community::found(&found).unwrap();
-    // Ann names keep.example to keep copies of it.
-    conversation
-        .apply(&sign_entry(
-            &ann,
-            1,
-            Some(founded.hash),
-            2,
-            Change::ReplicaSet(pb::ReplicaSet {
-                add: vec!["keep.example".into()],
-                remove: vec![],
-                homes: pb::ReplicaHomes::On.into(),
-            }),
-        ))
-        .unwrap();
-    let mut e = engine();
-    e.set_community(Some(conversation));
-    let mut issue = |via: &str| {
-        e.seed_call(2);
-        e.answered(
-            Pending::Call(call::PendingCall::Token { channel: 2 }),
-            Reply::CallTicket(pb::CallTicketIssued {
-                ticket: Some(Signed::default()),
-                via: via.into(),
-            }),
-        )
-        .unwrap();
-        std::mem::take(e.events_mut())
-    };
-    let sent = issue("evil.example");
-    assert!(
-        matches!(&sent[..], [Event::CallLeft { channel: 2, .. }]),
-        "{sent:?}"
-    );
-    let sent = issue("near.example");
-    assert!(
-        matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "near.example"),
-        "{sent:?}"
-    );
-    let sent = issue("keep.example");
-    assert!(
-        matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "keep.example"),
-        "{sent:?}"
-    );
 }
 
 #[test]

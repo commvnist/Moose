@@ -199,8 +199,6 @@ fn weight_of(lacked: &Lacked) -> u8 {
         | Lacked::RoleOrder
         | Lacked::InChannel(..)
         | Lacked::InCategory(..)
-        | Lacked::Webhook(_)
-        | Lacked::WebhookAddress(_)
         | Lacked::Copy(_)
         | Lacked::CopiesOnHomes => 4,
         Lacked::Automod | Lacked::Retention | Lacked::Timer | Lacked::Channel(_) => LIGHT,
@@ -231,15 +229,12 @@ fn weight_of_undue(undue: &Undue) -> u8 {
         | Undue::InCategory(..)
         | Undue::Placed(_)
         | Undue::Grants(_)
-        | Undue::Webhook(_)
-        | Undue::WebhookAddress(_)
         | Undue::Copy(_)
         | Undue::CopiesOnHomes
         | Undue::Hub => 4,
         Undue::ChannelMade(_)
         | Undue::ChannelDeleted(_)
         | Undue::CategoryDeleted(_)
-        | Undue::WebhookDeleted(_)
         | Undue::Automod
         | Undue::Retention
         | Undue::Timer
@@ -595,7 +590,7 @@ impl Divergence {
         let here = names::shown(ours, view.names_keys());
         let me = view.identity();
         let onward = &parted.onward;
-        let lacks = ours.lacked_by(theirs, &parted.base, &me, view.now());
+        let lacks = ours.lacked_by(theirs, &parted.base, view.now());
         let undue = onward.stands(&lacks, view.now());
         let about = lacks.iter().filter_map(|lack| lack.there);
         let targets = undue.iter().filter_map(|stands| match stands.what {
@@ -801,10 +796,6 @@ impl Divergence {
                 let channel = *channel;
                 (Change::DeleteChannel(pb::DeleteChannel { channel }), false)
             }
-            (Lacked::WebhookAddress(webhook), _) => {
-                let webhook = *webhook;
-                (Change::DeleteWebhook(pb::DeleteWebhook { webhook }), false)
-            }
             _ => {
                 let manages =
                     |c: &Community| c.base_permissions(&me).contains(Permissions::MANAGE_ROLES);
@@ -893,10 +884,6 @@ impl Divergence {
             let channel = both.there.channels.get(id);
             format!("the channel {}", channel.map_or("", |c| c.name.as_str()))
         };
-        let webhook = |id: &Id| {
-            let webhook = both.there.webhooks.get(id);
-            format!("the webhook {}", webhook.map_or("", |w| w.name.as_str()))
-        };
         let said = |did: &str, what: String| Said::new(format!("{by} {did}"), what, "");
         let own = |who: String, did: &str| Said::new(String::new(), who, did);
         match &lack.what {
@@ -948,12 +935,6 @@ impl Divergence {
                     false => said("ended ", what),
                 }
             }
-            Lacked::Webhook(id) => said("deleted ", webhook(id)),
-            Lacked::WebhookAddress(id) => Said::new(
-                format!("{by} gave "),
-                webhook(id),
-                " a new address, as whoever knows the old one can post there",
-            ),
             Lacked::Joining => said("let people join by invite only", String::new()),
             Lacked::Verification => said("had new members checked more", String::new()),
             Lacked::Automod => said("changed the automatic moderation", String::new()),
@@ -1045,10 +1026,7 @@ impl Divergence {
         found: &mut Lacking,
     ) -> Again {
         // Whether somebody else has their place is theirs to say.
-        let by_hand = matches!(
-            what,
-            Undue::Keys(_) | Undue::Recovery(_) | Undue::WebhookAddress(_)
-        );
+        let by_hand = matches!(what, Undue::Keys(_) | Undue::Recovery(_));
         let about = match what {
             Undue::Member(who) | Undue::Keys(who) | Undue::Recovery(who) => Some(*who),
             Undue::Role(who, _) | Undue::TimedOut(who) => Some(*who),
@@ -1133,10 +1111,6 @@ impl Divergence {
             let found = { both.there.categories.get(id) }.or(both.here.categories.get(id));
             format!("the category {}", found.map_or("", |c| c.name.as_str()))
         };
-        let webhook = |id: &Id| {
-            let found = both.there.webhooks.get(id).or(both.here.webhooks.get(id));
-            format!("the webhook {}", found.map_or("", |w| w.name.as_str()))
-        };
         let subject = |subject: &Subject| match subject {
             Subject::Role(id) => role(id),
             Subject::Member(who) => person(who),
@@ -1220,13 +1194,6 @@ impl Divergence {
             Undue::CategoryDeleted(id) => said("deleted ", category(id)),
             Undue::Grants(bot) => Said::new(format!("{by} let the bot "), person(bot), " do more"),
             Undue::Invite(_) => said("made ", "an invite that still works".to_owned()),
-            Undue::Webhook(id) => said("made ", webhook(id)),
-            Undue::WebhookAddress(id) => Said::new(
-                format!("{by} gave "),
-                webhook(id),
-                " a new address, and can post there",
-            ),
-            Undue::WebhookDeleted(id) => said("deleted ", webhook(id)),
             Undue::Joining => match both.theirs.join_policy {
                 JoinPolicy::Open => said("let anybody join", String::new()),
                 JoinPolicy::InviteOnly => said("let people join by invite only", String::new()),
@@ -1277,9 +1244,6 @@ impl Divergence {
                 format!("made the category {}", here.categories.get(at)?.name)
             }
             Change::CreateRole(_) => format!("made the role {}", here.roles.get(at)?.name),
-            Change::CreateWebhook(_) => {
-                format!("made the webhook {}", here.webhooks.get(at)?.name)
-            }
             Change::Join(_) => "joined".to_owned(),
             Change::EditChannel(e) => format!("changed the channel {}", channel(&e.channel)?),
             Change::SetMemberRoles(s) => {
@@ -1373,8 +1337,6 @@ impl Both<'_> {
             (Lacked::InChannel(id, _), Change::EditChannel(e)) => e.channel == *id,
             (Lacked::Offer(_), _) => set(&|s| s.offer_to.is_some()),
             (Lacked::Invite(hash), Change::RevokeInvite(i)) => i.code_hash == hash,
-            (Lacked::Webhook(id), Change::DeleteWebhook(w)) => w.webhook == *id,
-            (Lacked::WebhookAddress(id), Change::RotateWebhook(w)) => w.webhook == *id,
             (Lacked::Joining, _) => set(&|s| s.join_policy.is_some()),
             (Lacked::Verification, _) => set(&|s| s.verification_level.is_some()),
             (Lacked::Automod, _) => set(&|s| s.automod.is_some()),
@@ -1453,6 +1415,8 @@ impl Both<'_> {
             | Change::BindIdentity(_)
             // By the ways in.
             | Change::RevokeInvite(_)
+            // Only in older logs, and taking nothing.
+            | Change::CreateWebhook(_)
             | Change::DeleteWebhook(_)
             | Change::RotateWebhook(_)
             | Change::DeleteChannel(_)
@@ -1516,10 +1480,6 @@ impl Both<'_> {
             }),
             Change::CreateRole(_) => self.here.roles.get(&entry.at).is_none_or(|made| {
                 let mut all = self.there.roles.values();
-                all.any(|o| o.name == made.name)
-            }),
-            Change::CreateWebhook(_) => self.here.webhooks.get(&entry.at).is_none_or(|made| {
-                let mut all = self.there.webhooks.values();
                 all.any(|o| o.name == made.name)
             }),
             // Somebody else's says nothing to this person.

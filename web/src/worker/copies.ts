@@ -152,7 +152,7 @@ export function backToHub(hub: Conn) {
   }
   for (const c of allConns()) {
     for (const s of [...c.spaces.values()]) {
-      if (s.reading?.host !== hub.host || s.relayed || !serves(hub, s) || !s.session?.back_to_hub()) continue;
+      if (s.reading?.host !== hub.host || !serves(hub, s) || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
       forgetReadCopy(s.key);
       s.host = s.reading.host;

@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use moose_client::Engine;
-use moose_log::community::{
-    ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
-    invite_code_hash,
-};
 use moose_crypto::keys::PublicKey;
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
+};
+use moose_log::community::{
+    ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
+    invite_code_hash,
 };
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
@@ -444,7 +444,6 @@ impl Hub {
                     through: vec![],
                 })
             }
-            Request::GetWebhookPosts(_) => Answer::WebhookPosts(Default::default()),
             Request::GatherReports(_) => Answer::GatheredReports(Default::default()),
             Request::GetSendTokens(_) => refused(ErrorCode::Unavailable),
             Request::CreateUpload(_) => Answer::UploadReady(pb::UploadReady {
@@ -631,8 +630,6 @@ pub struct Side {
     pub who: usize,
     pub engine: Engine,
     pub asked: Vec<(u64, Request)>,
-    /// What its home calls the conversation it relays.
-    pub relayed: Option<u64>,
     /// What the engine told its app.
     pub told: Vec<moose_client::Event>,
 }
@@ -644,7 +641,6 @@ impl Side {
             who,
             engine,
             asked: vec![],
-            relayed: None,
             told: vec![],
         }
     }
@@ -658,19 +654,7 @@ impl Side {
         let (frames, told) = self.engine.take();
         self.told.extend(told);
         for frame in frames {
-            let mut frame =
-                pb::ClientFrame::decode(frame.as_slice()).expect("the engine sends frames");
-            if let Some(Request::ToHub(pb::ToHub {
-                request: Some(signed),
-                ..
-            })) = &frame.request
-            {
-                let asked = pb::HubRequest::decode(signed.body.as_slice());
-                let Some(inner) = asked.ok().and_then(|r| r.frame) else {
-                    continue;
-                };
-                frame = inner;
-            }
+            let frame = pb::ClientFrame::decode(frame.as_slice()).expect("the engine sends frames");
             if let Some(request) = frame.request {
                 self.asked.push((frame.request_id, request));
             }
@@ -710,21 +694,10 @@ impl World {
 
     /// Has a side take `frame`, from its hub.
     pub fn send(&mut self, side: usize, frame: Frame) {
-        let side_ = &self.sides[side];
-        let own = side_.engine.space();
-        let mut frame = pb::ServerFrame {
-            space: own,
+        let frame = pb::ServerFrame {
+            space: self.sides[side].engine.space(),
             frame: Some(frame),
         };
-        if let Some(space) = side_.relayed
-            && side_.engine.is_relayed()
-        {
-            frame.space = space;
-            frame = pb::ServerFrame {
-                space: own,
-                frame: Some(Frame::FromHub(frame.encode_to_vec())),
-            };
-        }
         self.receive(side, &frame.encode_to_vec());
     }
 

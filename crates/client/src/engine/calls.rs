@@ -13,7 +13,6 @@ impl Engine {
         let around = Around {
             me: self.keys.identity.public(),
             device: &self.keys.device,
-            document: &self.keys.document,
             session: &self.session,
             community: self.replay.community.as_ref(),
             log: &self.replay.log,
@@ -25,14 +24,11 @@ impl Engine {
         (&mut self.calls, around, &mut self.out)
     }
 
-    /// Joins `channel`'s call: asks the server for a LiveKit token ([`Event::CallToken`]), or for
-    /// a ticket when the call is held elsewhere ([`Event::CallTicket`]),
-    /// and from then on gives and gets its keys ([`Event::CallKeys`]).
-    /// `via` is the server whose LiveKit this device
-    /// would rather use, as the app measured (this server's own name for
-    /// none other); the server keeps it only for the first device to join.
-    /// Report LiveKit's participants with [`Engine::call_room`].
-    pub fn join_call(&mut self, channel: Id, via: &str, now_ms: u64) {
+    /// Joins `channel`'s call: asks the server for a LiveKit token
+    /// ([`Event::CallToken`]), and from then on gives and gets its keys
+    /// ([`Event::CallKeys`]). Report LiveKit's participants with
+    /// [`Engine::call_room`].
+    pub fn join_call(&mut self, channel: Id, now_ms: u64) {
         self.set_time(now_ms);
         let (_, around, _) = self.calls_parts();
         if let Some(why) = around.refuses_to_join(channel) {
@@ -41,7 +37,7 @@ impl Engine {
         // The person wants it, however often they were in and out just now.
         self.news();
         let (calls, around, out) = self.calls_parts();
-        let to_step = calls.join_call(&around, out, channel, via);
+        let to_step = calls.join_call(&around, out, channel);
         self.step_call(to_step);
         self.pump();
     }
@@ -50,8 +46,8 @@ impl Engine {
     /// own included or not), as the app reads them from LiveKit.
     pub fn call_room(&mut self, channel: Id, devices: &[PublicKey], now_ms: u64) {
         self.set_time(now_ms);
-        let (calls, around, out) = self.calls_parts();
-        if let Some(to_step) = calls.call_room(&around, out, channel, devices) {
+        let me = self.keys.device.public();
+        if let Some(to_step) = self.calls.call_room(&me, channel, devices) {
             self.step_call(to_step);
             self.pump();
         }
@@ -80,8 +76,7 @@ impl Engine {
     /// itself.
     pub fn leave_call(&mut self, channel: Id, now_ms: u64) {
         self.set_time(now_ms);
-        let (calls, around, out) = self.calls_parts();
-        calls.forget_call(&around, out, channel);
+        self.calls.forget_call(&mut self.out, channel);
         self.pump();
     }
 
@@ -124,8 +119,6 @@ impl Engine {
         for to_step in self.calls.calls_due(self.out.clock.now_ms) {
             self.step_call(to_step);
         }
-        let (calls, around, out) = self.calls_parts();
-        calls.tell_presences(&around, out);
     }
 
     pub(super) fn call_keys_came(&mut self, from: pb::CallKeysFrom) {
@@ -155,17 +148,10 @@ impl Engine {
                     (PendingCall::Token { channel }, Reply::VoiceToken(token)) => {
                         CallReply::Token { channel, token }
                     }
-                    (PendingCall::Token { channel }, Reply::CallTicket(issued)) => {
-                        CallReply::Ticket {
-                            channel,
-                            via: issued.via,
-                            ticket: issued.ticket.ok_or(ClientError::Malformed)?,
-                        }
-                    }
                     (PendingCall::Keys { channel }, Reply::CallKeysSent(sent)) => {
                         CallReply::Keys { channel, sent }
                     }
-                    (PendingCall::Presence, Reply::Ok(_)) | (PendingCall::Gone, _) => return Ok(()),
+                    (PendingCall::Gone, _) => return Ok(()),
                     _ => return Err(ClientError::Malformed),
                 };
                 self.call_reply(reply);
@@ -181,7 +167,7 @@ impl Engine {
         e: pb::Error,
     ) -> Result<(), ClientError> {
         match pending {
-            Pending::Call(PendingCall::Presence | PendingCall::Gone) => {}
+            Pending::Call(PendingCall::Gone) => {}
             Pending::Call(PendingCall::Token { channel }) => {
                 self.call_reply(CallReply::JoinRefused { channel, error: e })
             }

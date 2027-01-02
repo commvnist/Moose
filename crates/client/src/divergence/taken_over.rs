@@ -93,11 +93,11 @@ const FILES_LOST: &str = "The server that took over doesn't have the files of a 
 pub(crate) const TIME_LEFT: &str =
     "This message was to disappear, and what is left of its time is too short to send it again.";
 const REMOVAL_OVER: &str = "Something a moderator had taken away just before the server failed, a member or a way in, was decided otherwise since. It isn't taken away again. Look whether that is right.";
-const REMOVAL_LOST: &str = "Somebody had been removed or timed out, or an invite or webhook ended, just before the server failed, and the one that took over doesn't know it. Ask a moderator to do it again.";
+const REMOVAL_LOST: &str = "Somebody had been removed or timed out, or an invite ended, just before the server failed, and the one that took over doesn't know it. Ask a moderator to do it again.";
 const RIGHTS_LOST: &str = "Changes to roles, permissions, devices, channels or settings made just before the server failed may be lost. Look them over.";
 pub(crate) const MAY_BE_DELETED: &str = "The conversation went to another server, and a moderator may have deleted this at the one before. Send it again if it should be here.";
 const CHANNEL_WAS_DELETED: &str = "The server this was sent to failed. This channel had been deleted there just before, and is there again. Send it again if it should be here.";
-const MORE_LOST: &str = "More changes like these were lost as the server failed. Look over members, roles, channels, invites, webhooks and settings.";
+const MORE_LOST: &str = "More changes like these were lost as the server failed. Look over members, roles, channels, invites and settings.";
 const DELETION_LOST: &str = "The server that took over still has a message that a moderator had deleted just before the other one failed. It is hidden here. Ask a moderator to delete it again.";
 const DELETION_UNSURE: &str = "A moderator had deleted a message just before the server failed, and it can't be told here whether the one that took over still has it. If it shows, delete it again.";
 const OWN_DELETION_UNSURE: &str = "You had deleted a message just before the server failed, and it can't be told here whether the one that took over still has it. If it shows on another device, delete it there again.";
@@ -202,10 +202,6 @@ pub enum Taking {
 pub enum WayIn {
     /// The hash of the invite's code.
     Invite([u8; 32]),
-    /// A deleted webhook that is there again.
-    Webhook(Id),
-    /// A webhook whose old address works again.
-    WebhookAddress(Id),
     /// Anybody may join.
     Joining,
     /// Somebody's being here, or a right: whoever took it away may not do that
@@ -834,8 +830,6 @@ pub(crate) fn goes_by_hand(entry: &Signed) -> bool {
         decode_entry(entry).and_then(|e| e.change),
         Some(
             Change::RevokeInvite(_)
-                | Change::DeleteWebhook(_)
-                | Change::RotateWebhook(_)
                 | Change::SetCommunity(_)
                 | Change::MoveRole(_)
                 | Change::EditChannel(_)
@@ -879,12 +873,6 @@ fn taken_away(c: &Community, change: &Change, author: &PublicKey, now: u64) -> O
             let invite = hash.and_then(|hash: [u8; 32]| c.invites.get(&hash));
             invite.is_some_and(|i| !i.revoked && (i.expires_at == 0 || i.expires_at > now))
         }
-        Change::DeleteWebhook(w) => c.webhooks.contains_key(&w.webhook),
-        // Only this person's own: whoever chose the address can post there.
-        Change::RotateWebhook(w) => {
-            let webhook = c.webhooks.get(&w.webhook);
-            webhook.is_some_and(|here| here.token_hash != w.token_hash[..])
-        }
         Change::SetCommunity(s) => {
             let closed = pb::JoinPolicy::InviteOnly as i32;
             let closes = s.join_policy == Some(closed) && c.join_policy == JoinPolicy::Open;
@@ -909,7 +897,6 @@ pub(crate) fn undoes(later: &Change, by: &PublicKey, change: &Change, author: &P
         (Change::Kick(k), Change::Join(_)) => k.member == by.as_bytes(),
         (Change::Leave(_), Change::Join(_)) => author == by,
         (Change::Timeout(a), Change::Timeout(b)) => a.member == b.member && !b.approve,
-        (Change::RotateWebhook(a), Change::RotateWebhook(b)) => a.webhook == b.webhook,
         (Change::SetCommunity(_), Change::SetCommunity(s)) => s.join_policy.is_some(),
         _ => false,
     }
@@ -939,8 +926,6 @@ fn gives_rights(change: &Change) -> bool {
 fn way_in(change: &Change) -> Option<WayIn> {
     Some(match change {
         Change::RevokeInvite(i) => WayIn::Invite(i.code_hash.as_slice().try_into().ok()?),
-        Change::DeleteWebhook(w) => WayIn::Webhook(w.webhook),
-        Change::RotateWebhook(w) => WayIn::WebhookAddress(w.webhook),
         Change::SetCommunity(s) if s.join_policy.is_some() => WayIn::Joining,
         _ => return None,
     })
@@ -4047,8 +4032,6 @@ impl Divergence {
                 text.send_id = random_bytes();
             }
             text.secrets.clear();
-            // Its number is of the hub that failed.
-            text.relay = None;
             // The hub may have it all the same.
             text.tried = true;
             text.tried_at = head;
@@ -4222,7 +4205,6 @@ impl Divergence {
                 outbox.push_back(Outgoing::Text(text));
                 continue;
             };
-            text.relay = None;
             if let Some(why) = self.unsettled.doubted.get(&text.send_id) {
                 host.give_up_text(self, channel, &text, *why);
                 continue;
@@ -4235,11 +4217,10 @@ impl Divergence {
                     }
                     host.done_with(self, channel, &text);
                 }
-                Goes::No(why) if text.relay.is_none() => {
+                Goes::No(why) => {
                     host.give_up(self, channel, &text);
                     self.not_again(host, channel, &text, why, told);
                 }
-                Goes::No(_) => host.give_up(self, channel, &text),
             }
         }
         first.extend(again.into_iter().map(Outgoing::Text));
@@ -4808,10 +4789,6 @@ impl Divergence {
             Some(role) if id != 0 => format!("the role {}", role.name),
             _ => "everyone's role".to_owned(),
         };
-        let webhook = |id: Id| {
-            let name = c.webhooks.get(&id).map(|w| w.name.as_str());
-            format!("the webhook {}", name.unwrap_or("that is gone"))
-        };
         Some(match change {
             Change::Leave(_) => "left".to_owned(),
             Change::Kick(k) => format!("removed {}", of(&k.member)),
@@ -4825,11 +4802,6 @@ impl Divergence {
                     self.who(view, &invite.creator)
                 )
             }
-            Change::DeleteWebhook(w) => format!("deleted {}", webhook(w.webhook)),
-            Change::RotateWebhook(w) => format!(
-                "gave {} a new address, as whoever knows the old one can post there",
-                webhook(w.webhook)
-            ),
             Change::SetCommunity(s) if s.join_policy.is_some() => {
                 "let people join by invite only".to_owned()
             }
@@ -5420,12 +5392,6 @@ mod tests {
         assert!(r.e.is_call_channel(talk) && !r.e.is_call_channel(channel));
         assert!(r.e.seals_in(channel) && r.e.seals_deletions(channel));
         r.requests();
-        r.e.ask_posts();
-        r.e.pump();
-        let asked = r.requests().into_iter();
-        let posts = |q: &Request| matches!(q, Request::GetWebhookPosts(_));
-        assert_eq!(asked.filter(|(_, q)| posts(q)).count(), 1);
-        assert!(r.e.relay_through("home.example", 9).is_err());
     }
 
     /// What another server took over may lack the texts that were there: the
@@ -5469,7 +5435,6 @@ mod tests {
         r.e.set_profile_key(vec![7; 32]);
         r.e.set_member_profile(vec![8]);
         r.e.stop_while_away(true);
-        r.e.set_relaying(false, r.e.now_ms());
         r.e.set_open_channel(Some(r.channel));
         let side = pb::Superseded {
             entries: vec![r.signed(&by, channel("theirs"), None)],
@@ -5480,7 +5445,6 @@ mod tests {
         assert_eq!(r.e.profile_key().as_slice(), [7; 32]);
         assert_eq!(r.e.own_profile().as_slice(), [8]);
         assert_eq!(r.e.open_channel(), Some(r.channel));
-        assert!(!r.e.relays_posts());
     }
 
     /// A file that waits for tokens keeps its handle, so the next file asked
@@ -6609,24 +6573,14 @@ mod tests {
         }
     }
 
-    /// What ends an invite or a webhook no entry carries over, not even after
+    /// What ends an invite no entry carries over, not even after
     /// one failover; this member's own are made again where this device's log
     /// lost them, and told of where another's did.
     #[test]
     fn a_way_in_closed_just_before_the_failover_is_closed_again() {
         for carried in [false, true] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
-            for n in [1, 2] {
-                let hook = pb::CreateWebhook {
-                    channel,
-                    name: format!("hook {n}"),
-                    token_hash: vec![n; 32],
-                    ..Default::default()
-                };
-                r.write(&by, Change::CreateWebhook(hook), None);
-            }
-            let hooks: Vec<Id> = r.log().webhooks.keys().copied().collect();
+            let (now, by) = (r.e.now(), r.owner_key());
             let code_hash = moose_core::community::invite_code_hash(b"open").to_vec();
             let invite = pb::CreateInvite {
                 code_hash: code_hash.clone(),
@@ -6644,11 +6598,6 @@ mod tests {
             let base = r.log().clone();
             let ends = [
                 Change::RevokeInvite(pb::RevokeInvite { code_hash }),
-                Change::DeleteWebhook(pb::DeleteWebhook { webhook: hooks[0] }),
-                Change::RotateWebhook(pb::RotateWebhook {
-                    webhook: hooks[1],
-                    token_hash: vec![3; 32],
-                }),
                 policy(pb::JoinPolicy::InviteOnly),
             ];
             let from = r.e.log().len();
@@ -6679,7 +6628,7 @@ mod tests {
                 assert!(said.is_empty(), "{said:?}");
                 // Shown for as long as they stand open, after a restart too.
                 let open = r.e.left_open();
-                assert_eq!(open.len(), if carried { 4 } else { 0 }, "{again}");
+                assert_eq!(open.len(), if carried { 2 } else { 0 }, "{again}");
             }
             r.e.clear_changes_and_submitted();
             for end in ends {
@@ -7383,8 +7332,8 @@ mod tests {
         }
     }
 
-    /// An admin besides the owner, with a webhook of the owner's.
-    fn with_an_admin() -> (Read, SigningKey, Id) {
+    /// An admin besides the owner, with an invite of the owner's.
+    fn with_an_admin() -> (Read, SigningKey, [u8; 32]) {
         let mut r = Read::owned();
         let eve = SigningKey::generate();
         admits(&mut r, &eve);
@@ -7397,20 +7346,19 @@ mod tests {
         };
         r.write(&by, Change::CreateRole(role), None);
         let role = r.log().head_sequence;
-        let hook = pb::CreateWebhook {
-            channel: r.channel,
-            name: "news".into(),
-            token_hash: vec![1; 32],
+        let invite_of = moose_core::community::invite_code_hash(b"way");
+        let invite = pb::CreateInvite {
+            code_hash: invite_of.to_vec(),
+            code_key: SigningKey::generate().public().to_vec(),
             ..Default::default()
         };
-        r.write(&by, Change::CreateWebhook(hook), None);
-        let hook = r.log().head_sequence;
+        r.write(&by, Change::CreateInvite(invite), None);
         let roles = pb::SetMemberRoles {
             member: eve.public().to_vec(),
             roles: vec![role],
         };
         r.write(&by, Change::SetMemberRoles(roles), None);
-        (r, eve, hook)
+        (r, eve, invite_of)
     }
 
     fn offers(r: &mut Read, entries: Vec<Signed>) {
@@ -8126,51 +8074,6 @@ mod tests {
 
     const LOST_PART: usize = crate::LOST_PART_BYTES;
 
-    /// Posts that waited while no app was there are asked for once the log is
-    /// read, which says who may pass them on.
-    #[test]
-    fn an_app_that_starts_with_no_log_asks_for_the_posts_that_wait() {
-        let (r, _, webhook) = with_an_admin();
-        let (channel, log) = (r.channel, r.e.log().to_vec());
-        let keys = crate::Keys {
-            identity: r.owner_key(),
-            device: SigningKey::from_seed(&r.e.keys().device.to_seed()),
-            document: r.e.keys().document.clone(),
-            certificate: r.e.keys().certificate.clone(),
-        };
-        let mut e = Engine::new(keys, r.e.hub_name(), crate::Intent::SignIn).unwrap();
-        e.set_time(r.e.now_ms());
-        let posts = |e: &mut Engine| {
-            e.pump();
-            let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
-            e.inflight_requests().values().any(|(p, _)| asks(p))
-        };
-        let ready = pb::Ready {
-            member: true,
-            ..Default::default()
-        };
-        e.server_ready(ready);
-        assert!(!posts(&mut e), "asked for before anything says what it may");
-        let head = pb::Head {
-            sequence: log.len() as u64 - 1,
-            hash: entry_hash(log.last().unwrap()).to_vec(),
-            ..Default::default()
-        };
-        e.entries(pb::Entries {
-            entries: log,
-            head: Some(head),
-        });
-        assert!(posts(&mut e));
-        e.take_posts(vec![pb::WebhookPost {
-            id: 5,
-            webhook,
-            channel,
-            content: "build failed".into(),
-            received_at: 0,
-        }]);
-        assert_eq!(e.outbox().queue(channel).len(), 1);
-    }
-
     /// Each of many things lost is told of, and stays until it is read.
     #[test]
     fn all_that_was_lost_at_once_is_told_of() {
@@ -8282,31 +8185,6 @@ mod tests {
         assert_eq!(asked(&r).len(), 1);
     }
 
-    /// Whoever chose a webhook's address can post there.
-    #[test]
-    fn a_webhook_never_gets_an_address_somebody_else_chose() {
-        for held in [true, false] {
-            let (mut r, eve, webhook) = with_an_admin();
-            let rotate = Change::RotateWebhook(pb::RotateWebhook {
-                webhook,
-                token_hash: vec![3; 32],
-            });
-            let lost = loses(&mut r, &eve, std::slice::from_ref(&rotate));
-            if !held {
-                (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
-                r.e.lost_were_carried(&lost, &[]);
-            }
-            let events = Hub::default().read(&mut r);
-            assert!(!asked(&r).contains(&rotate));
-            let said = said(&events);
-            assert!(said.is_empty(), "{held} {said:?}");
-            let open = r.e.left_open();
-            assert_eq!(open.len(), 1, "{held}");
-            assert_eq!(open[0].way, WayIn::WebhookAddress(webhook));
-            assert!(open[0].text.contains("news"));
-        }
-    }
-
     /// Whatever a server says was lost, this member's app does none of it that
     /// didn't count when it was made.
     #[test]
@@ -8323,14 +8201,6 @@ mod tests {
             admits(&mut r, &eve);
             copies(&mut r);
             let by = r.owner_key();
-            let hook = pb::CreateWebhook {
-                channel: r.channel,
-                name: "news".into(),
-                token_hash: vec![1; 32],
-                ..Default::default()
-            };
-            r.write(&by, Change::CreateWebhook(hook), None);
-            let webhook = r.log().head_sequence;
             let who = match case {
                 "a member without rights" => &eve,
                 "the owner" | "out of order" => &by,
@@ -8339,11 +8209,6 @@ mod tests {
             let (base, now) = (r.log().clone(), r.e.now());
             let open = pb::JoinPolicy::InviteOnly.into();
             let changes = [
-                Change::RotateWebhook(pb::RotateWebhook {
-                    webhook,
-                    token_hash: vec![9; 32],
-                }),
-                Change::DeleteWebhook(pb::DeleteWebhook { webhook }),
                 Change::SetCommunity(pb::SetCommunity {
                     join_policy: Some(open),
                     ..Default::default()
@@ -10052,7 +9917,7 @@ mod tests {
     fn what_somebody_else_took_away_is_told_by_name_and_never_signed() {
         for way in ["held", "carried", "offered"] {
             for ahead in [false, true] {
-                let (mut r, eve, webhook) = with_an_admin();
+                let (mut r, eve, invite_of) = with_an_admin();
                 let by = r.owner_key();
                 r.write(&by, channel("old plans"), None);
                 let (plans, first) = (r.log().head_sequence, r.channel);
@@ -10070,7 +9935,9 @@ mod tests {
                 let changes = [
                     Change::DeleteChannel(pb::DeleteChannel { channel: plans }),
                     copies(&[], &[C.0]),
-                    Change::DeleteWebhook(pb::DeleteWebhook { webhook }),
+                    Change::RevokeInvite(pb::RevokeInvite {
+                        code_hash: invite_of.to_vec(),
+                    }),
                 ];
                 let at = if ahead { now + 10 * 365 * 86_400 } else { now };
                 if way == "held" {
@@ -10120,7 +9987,7 @@ mod tests {
                 let times = said.matches("Someone deleted the channel old plans");
                 assert_eq!(times.count(), usize::from(told), "{way} {said}");
                 let open = r.e.left_open().into_iter().map(|l| l.way);
-                let expected = Vec::from_iter(told.then_some(WayIn::Webhook(webhook)));
+                let expected = Vec::from_iter(told.then_some(WayIn::Invite(invite_of)));
                 assert_eq!(Vec::from_iter(open), expected, "{way}");
                 // The text sent there isn't dropped without a word.
                 let back = given_back(&events).contains(&"of old".to_owned());
@@ -10177,7 +10044,7 @@ mod tests {
     #[test]
     fn a_way_in_left_open_is_shown_until_it_is_closed_or_let_be() {
         for how in ["closed", "let be", "no rights"] {
-            let (mut r, eve, webhook) = with_an_admin();
+            let (mut r, eve, invite_of) = with_an_admin();
             let by = r.owner_key();
             let joining = |policy: pb::JoinPolicy| {
                 Change::SetCommunity(pb::SetCommunity {
@@ -10190,21 +10057,23 @@ mod tests {
                 joining(pb::JoinPolicy::InviteOnly),
             );
             r.write(&by, open.clone(), None);
-            let deleted = Change::DeleteWebhook(pb::DeleteWebhook { webhook });
+            let deleted = Change::RevokeInvite(pb::RevokeInvite {
+                code_hash: invite_of.to_vec(),
+            });
             loses(&mut r, &eve, &[closed.clone(), deleted.clone()]);
             Hub::default().read(&mut r);
             let ways = |r: &Read| Vec::from_iter(r.e.left_open().into_iter().map(|l| l.way));
-            assert_eq!(ways(&r), [WayIn::Joining, WayIn::Webhook(webhook)]);
+            assert_eq!(ways(&r), [WayIn::Joining, WayIn::Invite(invite_of)]);
             restarts(&mut r);
             Hub::default().read(&mut r);
-            assert_eq!(ways(&r), [WayIn::Joining, WayIn::Webhook(webhook)]);
+            assert_eq!(ways(&r), [WayIn::Joining, WayIn::Invite(invite_of)]);
             match how {
                 "closed" => {
                     // By anybody, and opened again on purpose later.
                     r.write(&eve, closed, None);
-                    assert_eq!(ways(&r), [WayIn::Webhook(webhook)]);
+                    assert_eq!(ways(&r), [WayIn::Invite(invite_of)]);
                     r.write(&by, open, None);
-                    assert_eq!(ways(&r), [WayIn::Webhook(webhook)]);
+                    assert_eq!(ways(&r), [WayIn::Invite(invite_of)]);
                     r.write(&by, deleted, None);
                 }
                 "let be" => {
@@ -10253,125 +10122,6 @@ mod tests {
             assert!(!asked(&r).contains(&deletion), "{ahead}");
             assert_eq!(said(&events).len(), 1);
         }
-    }
-
-    fn post_of(webhook: Id, body: &str) -> pb::Content {
-        let mut post = text(body);
-        if let Some(pb::content::Kind::Text(t)) = &mut post.kind {
-            t.webhook = Some(pb::WebhookMark { webhook });
-        }
-        post
-    }
-
-    /// Its webhook was deleted long after, or the server alone says there is
-    /// one.
-    #[test]
-    fn a_post_of_a_webhook_that_is_gone_is_nobodys_own_words() {
-        let (mut r, _, webhook) = with_an_admin();
-        let (by, now) = (r.owner_key(), r.e.now());
-        let mut hub = Hub::default();
-        hub.takes(&mut r, 90, post_of(webhook, "news"), now - 60);
-        hub.takes(&mut r, 91, post_of(999, "made up"), now - 60);
-        hub.takes(&mut r, 92, text("own words"), now - 60);
-        let mut looks = |r: &mut Read| {
-            let marks = hub.read(r).into_iter().filter_map(|e| match e {
-                Event::Message(m) => {
-                    let gone = format!("{m:?}").contains("webhook_gone: true");
-                    Some((m.id, m.webhook, gone))
-                }
-                _ => None,
-            });
-            let mut marks: Vec<_> = marks.collect();
-            marks.sort_unstable();
-            marks
-        };
-        let known = [
-            (90, Some(webhook), false),
-            (91, None, true),
-            (92, None, false),
-        ];
-        assert_eq!(looks(&mut r), known);
-        let gone = pb::DeleteWebhook { webhook };
-        r.write(&by, Change::DeleteWebhook(gone), None);
-        restarts(&mut r);
-        let known = [(90, None, true), (91, None, true), (92, None, false)];
-        assert_eq!(looks(&mut r), known);
-    }
-
-    /// Once this device has a post it is this device's to pass on: should the
-    /// hub fail before others have it, it goes to the next, whose posts have
-    /// numbers of their own.
-    #[test]
-    fn a_webhooks_post_lost_to_a_failover_is_passed_on_again() {
-        for old in [false, true] {
-            let (mut r, _, webhook) = with_an_admin();
-            let (channel, now) = (r.channel, r.e.now());
-            let post = Queued {
-                relay: Some((webhook, 5)),
-                queued_at: now - 5,
-                ..Queued::new(post_of(webhook, "build failed"))
-            };
-            let days = if old { SENDS_AGAIN_SECONDS } else { 0 };
-            note(&mut r, 100, post, now - 5 - days);
-            assert_eq!(r.e.sent().back().unwrap().channel, channel);
-            fails_over(&mut r, B);
-            let events = Hub::default().read(&mut r);
-            assert!(given_back(&events).is_empty(), "nobody here wrote it");
-            if old {
-                assert_eq!(said(&events).len(), 1);
-                continue;
-            }
-            assert_eq!(waiting(&r), ["build failed"]);
-            restarts(&mut r);
-            let head = r.log().head_sequence;
-            let (sent, opened) = r.send_queued(head).unwrap();
-            assert_eq!(sent.webhook_post, 0);
-            let Some(pb::content::Kind::Text(t)) = opened.content.kind else {
-                panic!("a text");
-            };
-            assert_eq!(t.webhook.map(|w| w.webhook), Some(webhook));
-        }
-    }
-
-    /// A full page of posts means that there are more.
-    #[test]
-    fn a_hub_cant_have_an_app_pass_on_posts_without_end() {
-        let (mut r, _, webhook) = with_an_admin();
-        let channel = r.channel;
-        has_a_group(&mut r, channel);
-        r.e.set_signed_in(true);
-        r.e.set_member(true);
-        let (began, mut id, mut passed_on) = (r.e.now_ms(), 0, 0);
-        r.e.ask_posts();
-        for second in 0..3_600 {
-            r.e.tick(began + second * 1_000);
-            for _ in 0..100 {
-                r.e.pump();
-                let asked = r.requests();
-                let posts = |q: &Request| matches!(q, Request::GetWebhookPosts(_));
-                if !asked.iter().any(|(_, q)| posts(q)) {
-                    break;
-                }
-                let posts = (0..20).map(|n| pb::WebhookPost {
-                    id: id + n,
-                    webhook,
-                    channel,
-                    content: "again".into(),
-                    received_at: 0,
-                });
-                let posts = pb::WebhookPosts {
-                    posts: posts.collect(),
-                };
-                let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
-                r.answer(asks, Reply::WebhookPosts(posts));
-                id += 20;
-                passed_on += std::mem::take(r.e.outbox_mut().queue_mut(channel)).len();
-                r.e.news();
-                r.e.relayed_one();
-            }
-        }
-        // What webhooks may send is less.
-        assert!((7_000..8_000).contains(&passed_on), "{passed_on}");
     }
 
     /// Both sides' groups went on from the same step, so that neither reads
@@ -10684,7 +10434,7 @@ mod tests {
     /// This member becomes a moderator only after the failover.
     #[test]
     fn who_gets_the_right_later_is_told_of_what_was_lost() {
-        let (mut r, eve, webhook) = with_an_admin();
+        let (mut r, eve, invite_of) = with_an_admin();
         let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         r.write(&by, self::channel("old plans"), None);
         let plans = r.log().head_sequence;
@@ -10696,7 +10446,9 @@ mod tests {
         hub.live(&mut r, 90);
         let lost = [
             deletes(90, channel),
-            Change::DeleteWebhook(pb::DeleteWebhook { webhook }),
+            Change::RevokeInvite(pb::RevokeInvite {
+                code_hash: invite_of.to_vec(),
+            }),
             Change::DeleteChannel(pb::DeleteChannel { channel: plans }),
         ];
         loses(&mut r, &eve, &lost);
@@ -10753,7 +10505,7 @@ mod tests {
 
     #[test]
     fn what_a_restore_left_open_is_not_put_down_to_a_failover() {
-        let (mut r, eve, webhook) = with_an_admin();
+        let (mut r, eve, _) = with_an_admin();
         let (by, channel) = (r.owner_key(), r.channel);
         let carol = SigningKey::generate();
         admits(&mut r, &carol);
@@ -10805,12 +10557,7 @@ mod tests {
             deny: Permissions::VIEW_CHANNEL.0,
             ..Default::default()
         };
-        let rotate = pb::RotateWebhook {
-            webhook,
-            token_hash: vec![3; 32],
-        };
         let revoke = pb::RevokeInvite { code_hash };
-        let delete = pb::DeleteWebhook { webhook };
         // Each with how many it leaves open: what took rights only where a
         // member carried it over, which takes a failover.
         let lost = [
@@ -10819,8 +10566,6 @@ mod tests {
             (&by, Change::Ban(ban), 1),
             (&by, Change::Timeout(timeout), 1),
             (&by, Change::RevokeInvite(revoke), 1),
-            (&by, Change::DeleteWebhook(delete), 1),
-            (&by, Change::RotateWebhook(rotate), 1),
             (&by, policy(pb::JoinPolicy::InviteOnly), 1),
             (&by, Change::EditRole(edit), 0),
             (&by, Change::DeleteRole(pb::DeleteRole { role }), 0),
@@ -10846,9 +10591,11 @@ mod tests {
     #[test]
     fn only_somebody_who_still_may_is_said_to_do_it_again() {
         for since in ["here", "no roles", "gone"] {
-            let (mut r, eve, webhook) = with_an_admin();
+            let (mut r, eve, invite_of) = with_an_admin();
             let by = r.owner_key();
-            let lost = Change::DeleteWebhook(pb::DeleteWebhook { webhook });
+            let lost = Change::RevokeInvite(pb::RevokeInvite {
+                code_hash: invite_of.to_vec(),
+            });
             loses(&mut r, &eve, &[lost]);
             let member = eve.public().to_vec();
             match since {
@@ -10872,30 +10619,6 @@ mod tests {
             let open = r.e.left_open();
             let theirs = open[0].text.contains("Their own app does it again");
             assert_eq!(theirs, since == "here", "{since} {}", open[0].text);
-        }
-    }
-
-    /// The time to ask for more came while nothing could be asked.
-    #[test]
-    fn a_wait_for_more_posts_that_is_over_wakes_the_app_once() {
-        for how in 0..4 {
-            let (mut r, ..) = with_an_admin();
-            r.e.set_signed_in(true);
-            r.e.set_member(true);
-            r.e.set_posts_until(r.e.now_ms() + (crate::POSTS_AT_ONCE + 2) * crate::POST_MS);
-            r.e.ask_posts();
-            let at = r.e.posts_at().unwrap();
-            match how {
-                0 => r.e.set_asking_posts(true),
-                1 => r.e.set_signed_in(false),
-                2 => r.e.set_relays(false),
-                _ => {}
-            }
-            r.e.tick(at);
-            assert_eq!(r.e.posts_at(), None, "{how}");
-            let mut asked = r.requests().into_iter();
-            let posts = |(_, q): (_, Request)| matches!(q, Request::GetWebhookPosts(_));
-            assert_eq!(asked.any(posts), how == 3);
         }
     }
 

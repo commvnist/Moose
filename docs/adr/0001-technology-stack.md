@@ -6,6 +6,12 @@ decision-makers: Nick (project owner)
 
 # Technology stack for Moose
 
+**Since 2027-01-01** one server process serves a server, and Valkey is gone:
+the server keeps in memory what it kept there, but for what each account
+sent, which is in the database (record 0006). LiveKit runs alone. What this
+record says of Valkey, of several processes (choice 8) and of LiveKit's
+multi-node mode is how it was decided then.
+
 > **Passkeys removed since 0.19.0.** Passkeys were an added way to sign in on the website only, which each app had to be helped around, and they are gone. An account signs in with its name, password (OPAQUE) and account code, or with the recovery key. What follows on passkeys is how it was.
 
 ## Context and Problem Statement

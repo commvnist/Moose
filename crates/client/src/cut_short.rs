@@ -929,37 +929,3 @@ fn a_group_whose_own_place_is_damaged_is_lost_alone() {
     place.value = b"918".to_vec();
     assert!(!held(&damaged));
 }
-
-/// The hub reached by way of one's own server takes only what that passes
-/// on: the app asks for nothing else by itself, and says so in words that
-/// help where the person asks for it.
-#[test]
-fn what_goes_by_no_relay_isnt_sent_by_one() {
-    let mut r = Read::owned();
-    r.e.set_signed_in(true);
-    assert!(r.e.moderates());
-    r.e.set_reading(Some(("b.example".into(), 7)));
-    r.e.set_relaying_state(true);
-    r.e.take();
-    r.e.publish_report_key();
-    r.e.fetch_reports(false);
-    r.e.pump();
-    let (out, events) = r.e.take();
-    assert!(out.is_empty() && events.is_empty(), "{events:?}");
-    r.e.fetch_reports(true);
-    r.e.pump();
-    let (out, events) = r.e.take();
-    assert!(out.is_empty());
-    let said = events.iter().any(|e| match e {
-        Event::Failed { message, .. } => message.contains("pass this on"),
-        _ => false,
-    });
-    assert!(said, "{events:?}");
-    // By itself again, once the hub is reached.
-    r.e.set_reading(None);
-    r.e.set_relaying_state(false);
-    r.e.publish_report_key();
-    r.e.pump();
-    let asks = |(_, q): &(Pending, Request)| matches!(q, Request::SetReportKey(_));
-    assert!(r.e.inflight_requests().values().any(asks));
-}

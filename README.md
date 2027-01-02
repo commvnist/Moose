@@ -11,8 +11,8 @@ people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
 Electron) and an Android app (built with Capacitor). The server, `moosed`,
-is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
-and Caddy (for HTTPS).
+is written in Rust and runs beside PostgreSQL, LiveKit (for calls) and
+Caddy (for HTTPS).
 
 ## Features
 
@@ -51,12 +51,12 @@ and Caddy (for HTTPS).
   moderators, limits on how much one member sends in an hour, and signed
   sending for a channel that is misused, all without the server reading
   messages.
-- **Bots and webhooks.** Bots are members with keys of their own, so they
-  read and post encrypted messages only in the channels they are granted;
-  other services post into a channel by webhook, and a member's app or a
-  bot encrypts each post. See [docs/bots.md](docs/bots.md).
-- **Friends.** Add a friend on any server by their address
-  (`name@chat.example`), then message them and call them. Group
+- **Bots.** Bots are members with keys of their own, so they read and post
+  encrypted messages only in the channels they are granted; a script or a
+  monitoring tool posts through one with `moose-bot post`. See
+  [docs/bots.md](docs/bots.md).
+- **Friends.** Add a friend by their address (`name@chat.example`), on your
+  server or on one your app is signed in to, then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
   friends and leave; a friend added can read what was written before.
   Verify a contact by a safety number you both see the same.
@@ -228,10 +228,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   shows a notification for that, which you can hide. It uses some battery, and
   your server sees the phone's network address all day, and so roughly where it
   is. Some phones end such connections to save power: Moose asks to be left alone
-  there. You can have an app such as ntfy deliver them instead. If the phone
-  loses its network, messages from a conversation on another server may not
-  notify you for up to two minutes. A notification stays there until you open
-  Moose, also if you read the message on another device.
+  there. You can have an app such as ntfy deliver them instead. A notification
+  stays there until you open Moose, also if you read the message on another
+  device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,
   react or join a call knows that you are there. The servers know it too.
 - **A phone with Android 15 or newer shows you as offline** a few seconds
@@ -327,11 +326,11 @@ cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnin
 node scripts/rust-tests.mjs    # or cargo test --workspace --locked, which takes far longer
 ```
 
-The server's tests need a PostgreSQL that may create databases, a Valkey,
+The server's tests need a PostgreSQL that may create databases
 and the `livekit-server` binary at the version
 [deploy/compose.yaml](deploy/compose.yaml) names. With Docker,
-`scripts/test-db.sh` starts throwaway PostgreSQL and Valkey containers and
-prints the variables for them, and the LiveKit binary can be copied out of
+`scripts/test-db.sh` starts a throwaway PostgreSQL container and
+prints the variable for it, and the LiveKit binary can be copied out of
 its image:
 
 ```sh
@@ -465,8 +464,7 @@ machines they can run at once.
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
   mode, of everything written in a library and every file published there
-  (kept with each), of a pin, of a
-  webhook's message that an app passes on, when an app
+  (kept with each), of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
@@ -481,7 +479,7 @@ machines they can run at once.
   channel, under a hash, and deletes that once the time is over. The app says
   so where slow mode is on. A server that wants to see who writes where it is
   off gets nothing until you say so. Messages in libraries, pin lists, and
-  what bots and webhooks post keep their sender.
+  what bots post keep their sender.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

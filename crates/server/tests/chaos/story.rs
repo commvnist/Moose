@@ -712,7 +712,7 @@ impl World {
                 ));
                 let seat = self.devices[device].online_at(place)?;
                 if step.act == "call" {
-                    seat.engine.join_call(channel, "", super::clock::now_ms());
+                    seat.engine.join_call(channel, super::clock::now_ms());
                 } else {
                     seat.engine.leave_call(channel, super::clock::now_ms());
                     seat.calls.remove(&channel);

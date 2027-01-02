@@ -8,7 +8,7 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 use super::{Around, Outbox};
 use crate::out::Out;
-use crate::{EDIT_HELD, Event, HIDING, Outgoing, POST_LOST, Pending, Queued, Unsent, UnsentEdit};
+use crate::{EDIT_HELD, Event, HIDING, Outgoing, Pending, Queued, Unsent, UnsentEdit};
 
 impl Outbox {
     /// The texts a person wrote that their servers haven't taken yet, as
@@ -33,7 +33,7 @@ impl Outbox {
     }
 
     /// `text` as the person wrote it; `None` for what they see no message
-    /// of: a reaction, an edit, a command or a relayed webhook post. Nor of
+    /// of: a reaction, an edit or a command. Nor of
     /// a call's note: it says what became of a call just now, and tried
     /// again later it could be taken for another's.
     fn as_unsent(&self, me: PublicKey, channel: Id, text: &Queued) -> Option<Unsent> {
@@ -41,7 +41,7 @@ impl Outbox {
             return None;
         };
         let note = t.call != pb::CallNote::None as i32;
-        (!note && t.command.is_none() && !text.is_post()).then(|| Unsent {
+        (!note && t.command.is_none()).then(|| Unsent {
             channel,
             reference: message_ref(&me, &text.send_id),
             send_id: text.send_id,
@@ -105,7 +105,7 @@ impl Outbox {
     /// that the person is told of stay at the server, for them to try it
     /// again or put it away; all others are given up.
     fn hand_back(&mut self, me: PublicKey, out: &mut Out, channel: Id, text: &Queued) {
-        let told = text.relay.is_none() && !self.deletion_waits(channel, text);
+        let told = !self.deletion_waits(channel, text);
         if told && self.as_unsent(me, channel, text).is_some() {
             self.done_with(out, channel, text);
             self.keep_secrets(text.files(), &text.secrets);
@@ -114,9 +114,7 @@ impl Outbox {
         }
     }
 
-    /// Drops a queued text that won't be sent, and tells the person why,
-    /// unless it relays a webhook post (which the person didn't write;
-    /// another relayer may send it).
+    /// Drops a queued text that won't be sent, and tells the person why.
     pub(crate) fn give_up_text(
         &mut self,
         me: PublicKey,
@@ -126,9 +124,7 @@ impl Outbox {
         why: impl Into<String>,
     ) {
         self.hand_back(me, out, channel, text);
-        if text.relay.is_none() {
-            self.unsent(me, out, channel, text, why);
-        }
+        self.unsent(me, out, channel, text, why);
     }
 
     /// Says that a text won't be sent, with the text where it is a message
@@ -153,9 +149,6 @@ impl Outbox {
                 edit: Box::new(edit),
                 message: why.into(),
             });
-        }
-        if text.is_post() {
-            return out.fail(Some(channel), POST_LOST);
         }
         let unsent = self.as_unsent(me, channel, text).map(Box::new);
         out.tell(Event::Failed {

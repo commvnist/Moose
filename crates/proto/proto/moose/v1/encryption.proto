@@ -87,13 +87,14 @@ message SealedBody {
 }
 
 message Content {
+  reserved 6;
+  reserved "measurements";
   oneof kind {
     Text text = 1;
     KeyringRequest keyring_request = 2;
     KeyringDelivery keyring_delivery = 3;
     EntriesRequest entries_request = 4;
     EntriesDelivery entries_delivery = 5;
-    Measurements measurements = 6;
     // A person's reaction to, or new text for, an earlier message. Apps
     // before these were added show neither.
     Reaction reaction = 7;
@@ -165,24 +166,6 @@ message PinnedMessage {
   bytes hash = 2; // 32 bytes
 }
 
-// A member device's round trips to a conversation's hub and to the
-// servers it may move to, sent as a control message at most hourly while
-// the device is active, so only the conversation's members learn which
-// servers each can reach. Each device keeps those of the last 7 days and
-// places the hub by them (moose-core `placement`).
-message Measurements {
-  uint64 at = 1;                   // Unix seconds, by the device's clock
-  repeated RoundTrip round_trips = 2;
-  uint32 activity_weight = 3;      // hours the device measured in the last 7 days, this one included
-}
-
-// The median of a device's timed probes of one server; a server it
-// couldn't reach is left out.
-message RoundTrip {
-  string domain = 1;
-  uint32 ms = 2;
-}
-
 // Asks a member whose message gossiped a head the server did not supply
 // for the log entries after `after`, through `through`. Only the device
 // named answers.
@@ -229,9 +212,7 @@ message Text {
   // server's index (SendMessage.thread) only lists it.
   uint64 thread = 11;
   bytes thread_hash = 12;
-  // A webhook's post, relayed by the sender: apps show it under the
-  // webhook's name when the sender may relay that webhook.
-  WebhookMark webhook = 40;
+  reserved 40;
   // A command for a bot, which only the bot can open; `body` is empty.
   Command command = 41;
   // What became of a conversation's call, for which this text stands: its
@@ -261,10 +242,6 @@ enum CallNote {
   CALL_NOTE_NONE = 0;     // an ordinary text
   CALL_NOTE_MISSED = 1;   // the sender called, and no one answered
   CALL_NOTE_DECLINED = 2; // the sender declined the call they were rung for
-}
-
-message WebhookMark {
-  uint64 webhook = 1; // the CreateWebhook entry's sequence
 }
 
 // A slash command sealed to a bot's command key (its card), with the

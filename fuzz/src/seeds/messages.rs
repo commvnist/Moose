@@ -103,7 +103,6 @@ pub fn messages() -> Seeds {
         body: "in a thread".into(),
         thread: 9,
         thread_hash: vec![4; 32],
-        webhook: Some(pb::WebhookMark { webhook: 3 }),
         call: pb::CallNote::Missed as i32,
         ..Default::default()
     });
@@ -153,14 +152,6 @@ pub fn messages() -> Seeds {
         token_key: vec![6; 32],
         tokens_ended: Some(3),
         ..Default::default()
-    });
-    let measured = Kind::Measurements(pb::Measurements {
-        at: 100_000,
-        round_trips: vec![pb::RoundTrip {
-            domain: "home.example".into(),
-            ms: 20,
-        }],
-        activity_weight: 3,
     });
     let file = pb::LibraryFile {
         file: Some(pb::Attachment {
@@ -247,7 +238,6 @@ pub fn messages() -> Seeds {
         ("pins", one(LIVE, holding(pins))),
         ("command", one(LIVE, holding(command))),
         ("carrying", one(LIVE + KINDS, carrying)),
-        ("measurements", one(LIVE + KINDS, holding(measured))),
         ("history", one(HISTORY, holding(full))),
         ("plain", one(PLAIN, vec![10, 2, 10, 0])),
         (

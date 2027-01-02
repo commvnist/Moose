@@ -3,7 +3,7 @@
 //! the server answers to the requests of messages, reports and posts, with
 //! its refusals.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
@@ -37,7 +37,6 @@ fn around<'a>(
             device,
             now: clock.now,
         },
-        clock,
     }
 }
 
@@ -72,8 +71,7 @@ impl Engine {
 
     /// Each channel's messages, for the Host of divergence, which is handed
     /// the whole engine (docs/adr/0021). Nothing else reads them this way; the
-    /// same holds for the three below and for
-    /// [`Engine::hosts_posts_wait_for_log`].
+    /// same holds for the three below.
     pub(crate) fn hosts_channels(&self) -> &BTreeMap<Id, ChannelMessages> {
         self.messages.lent_channels()
     }
@@ -88,12 +86,6 @@ impl Engine {
 
     pub(crate) fn hosts_sent_mut(&mut self) -> &mut VecDeque<SentText> {
         self.messages.lent_sent_mut()
-    }
-
-    /// Has webhook posts asked for once the log is read, for divergence's
-    /// Host.
-    pub(crate) fn hosts_posts_wait_for_log(&mut self) {
-        self.messages.posts.wait_for_log();
     }
 
     /// Why `text` may not be sent in `channel` under the automod rules
@@ -127,16 +119,8 @@ impl Engine {
 
     /// Publishes this device's report key, once per connection.
     pub(crate) fn publish_report_key(&mut self) {
-        let around = around(
-            &self.keys,
-            &self.session,
-            &self.layout,
-            &self.replay,
-            self.device.device_key(),
-            self.out.clock,
-        );
         self.messages
-            .publish_report_key(&around, &self.keys.device, &mut self.out);
+            .publish_report_key(&self.keys.device, &mut self.out);
     }
 
     /// Whether this member holds Manage Messages in any channel now.
@@ -282,71 +266,12 @@ impl Engine {
         }
     }
 
-    /// Asks for webhook posts this device may relay.
-    pub(crate) fn ask_posts(&mut self) {
-        let (messages, around, out) = self.messages_parts();
-        messages.posts.ask(&around, out);
-    }
-
-    /// Queues the posts given to relay (each is this device's to send for
-    /// a minute): those of webhooks this member may relay, in their own
-    /// channel, and not queued already.
-    pub(crate) fn take_posts(&mut self, posts: Vec<pb::WebhookPost>) {
-        let given = self.messages.posts.came(posts.len(), self.out.clock.now_ms);
-        let me = self.identity();
-        let since = self.stay_since().unwrap_or(0);
-        let mut touched = BTreeSet::new();
-        for post in posts.into_iter().take(given) {
-            let Some(community) = &self.replay.community else {
-                break;
-            };
-            let ours = community
-                .webhooks
-                .get(&post.webhook)
-                .is_some_and(|w| w.channel == post.channel)
-                && self.opening(post.channel).is_none()
-                && !self.waits_for_owner(post.channel)
-                && community.may_relay(&me, post.webhook, self.out.clock.now);
-            if !ours {
-                continue;
-            }
-            let queued = self.outbox.in_channel(post.channel).any(
-                |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
-            );
-            if !queued {
-                let relayed = Outgoing::Text(Queued {
-                    lasting: Lasting::text(community.message_timer),
-                    ..Queued::relaying(&post, since)
-                });
-                self.outbox.push(post.channel, relayed);
-                touched.insert(post.channel);
-            }
-        }
-        for channel in touched {
-            self.sync_channel(channel);
-        }
-        let (messages, around, out) = self.messages_parts();
-        messages.posts.ask_again(&around, out);
-    }
-
-    /// A relayed post was sent or given up: once none is left queued after
-    /// a full page, the next page is asked for.
-    pub(crate) fn relayed_one(&mut self) {
-        let left = self
-            .outbox
-            .all()
-            .any(|(_, o)| matches!(o, Outgoing::Text(t) if t.relay.is_some()));
-        let (messages, around, out) = self.messages_parts();
-        messages.posts.relayed_one(left, &around, out);
-    }
-
     pub(crate) fn messages_answered(
         &mut self,
         pending: Pending,
         reply: Reply,
     ) -> Result<(), ClientError> {
         match (pending, reply) {
-            (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::ReportKey, Reply::Ok(_)) => {}
             (Pending::Reports, Reply::Reports(r)) => self.reports(r.reports),
             (Pending::CloseReport, Reply::Ok(_)) => self.fetch_reports(true),
@@ -446,7 +371,6 @@ impl Engine {
             | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
             | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
             // Asked again at the next post's notice or sign-in.
-            Pending::WebhookPosts => self.messages.posts.refused(),
             // The slot isn't busy with it: another step may be under way.
             // Of a channel closed to this member the log tells.
             Pending::History { channel, back } => {

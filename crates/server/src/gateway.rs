@@ -26,7 +26,6 @@ use crate::random_bytes;
 use crate::requests_table::{self, Who};
 use crate::spaces::Lookup;
 use moose_crypto::keys::PublicKey;
-use moose_identity::address::Host;
 use moose_log::community::{adds_bots, entry_hash, open_entry};
 use moose_log::wait;
 
@@ -369,14 +368,14 @@ impl Replies {
 
 /// A place for assembling a commit from parts, held by one identity
 /// (one each), given back when dropped.
-pub(crate) struct AssemblySlot {
+struct AssemblySlot {
     app: Arc<App>,
     member: PublicKey,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl AssemblySlot {
-    pub(crate) fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+    fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
         let mut by = app.replies.assembling_by.lock().expect("assembling lock");
         if by.contains(&member) {
             return None;
@@ -404,25 +403,20 @@ impl Drop for AssemblySlot {
 
 /// The spaces a connection opened (the community from the start), each
 /// counted as connected for its device while the connection lasts.
-pub(crate) struct Opened {
-    events: Arc<crate::bus::Events>,
+struct Opened {
+    events: Arc<crate::events::Events>,
     device: PublicKey,
     spaces: std::collections::HashSet<u64>,
 }
 
 impl Opened {
-    fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
-        Self::only(events, device, 0)
-    }
-
-    /// `space` alone open, for `device`: a relay's (relay.rs).
-    pub(crate) fn only(events: Arc<crate::bus::Events>, device: PublicKey, space: u64) -> Self {
+    fn new(events: Arc<crate::events::Events>, device: PublicKey) -> Self {
         let mut opened = Opened {
             events,
             device,
             spaces: std::collections::HashSet::new(),
         };
-        opened.open(space);
+        opened.open(0);
         opened
     }
 
@@ -472,12 +466,12 @@ enum Part {
 
 /// How long a whole upload in parts of at most `bytes` may take: as for a
 /// large reply, the allowance plus that much on the slowest link.
-pub(crate) fn upload_bound(app: &App, bytes: usize) -> Duration {
+fn upload_bound(app: &App, bytes: usize) -> Duration {
     app.config.large_reply_timeout
         + Duration::from_secs((bytes as u64) / app.config.slowest_link_bytes_per_second.max(1))
 }
 
-pub(crate) fn assembling_too_many() -> ApiError {
+fn assembling_too_many() -> ApiError {
     ApiError::new(
         ErrorCode::RateLimited,
         "The server is taking in other large changes. The app will try again in a moment.",
@@ -584,16 +578,6 @@ pub async fn upgrade(
     headers: HeaderMap,
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    // Cut off from Valkey while another process reaches it, this one would
-    // hide its clients' events from theirs: they reconnect, through a proxy
-    // that checks /healthz, to another process.
-    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "This server process is reconnecting. Try again in a moment.",
-        )
-            .into_response();
-    }
     let way = crate::doors::way(&headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
@@ -690,27 +674,15 @@ impl Drop for LargeReply {
 }
 
 /// Sends `event` about `identity` to the members of each space it belongs
-/// to: the community and every conversation, on every process. Each
-/// process works out the audience from the spaces it has loaded, since it
-/// loads a conversation another made only once a client there opens it.
+/// to: the community and every conversation.
 async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
-    app.events.send_where_member(identity, &event);
-    announce_here_where_member(app, identity, event).await;
-}
-
-/// As [`announce_where_member`], to connections to this process only.
-pub(crate) async fn announce_here_where_member(
-    app: &App,
-    identity: PublicKey,
-    event: pb::event::Event,
-) {
     if app.community.is_member(&identity).await {
-        app.community.announce_here(event.clone()).await;
+        app.community.announce(event.clone()).await;
     }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
             app.events.room().await;
-            space.announce_here(event.clone()).await;
+            space.announce(event.clone()).await;
         }
     }
 }
@@ -722,7 +694,7 @@ fn reply_len(message: &WsMessage) -> usize {
     }
 }
 
-pub(crate) fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
+fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
     WsMessage::Binary(
         pb::ServerFrame {
             frame: Some(f),
@@ -750,11 +722,6 @@ impl To {
 
     pub(crate) fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
         self.reply(request_id, Reply::Error(error.to_proto(cause)))
-    }
-
-    /// As [`Self::error`], of what another server answered.
-    pub(crate) fn passed_on(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
-        self.reply(request_id, Reply::Error(error.passed_on(cause)))
     }
 
     pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
@@ -820,10 +787,10 @@ impl HeldAnswers {
 }
 
 /// The `Ready` answering `session`'s opening of the conversation
-/// `community`, on a connection or through a relay. A failover's split
-/// (the side that superseded this copy, or the losing side to carry)
-/// holds member keys, names and roles, so only a member is told of it.
-pub(crate) async fn opened_ready(
+/// `community`. A failover's split (the side that superseded this copy, or
+/// the losing side to carry) holds member keys, names and roles, so only a
+/// member is told of it.
+async fn opened_ready(
     app: &App,
     community: &CommunityService,
     session: &Session,
@@ -916,7 +883,7 @@ async fn door_for(
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
-        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set MOOSE_BOTS=yes",
+        "This server doesn't take bots. Its owner can turn them on with: sudo moose set MOOSE_BOTS=yes",
     )
 }
 
@@ -1121,7 +1088,6 @@ async fn run(
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
     let mut events = Hearing::new(app.events.subscribe(), session.identity, session.device);
-    let mut resets = app.events.resets();
     let mut returns = app.events.returns();
     let greeted = async {
         let connected = Connected::new(&app, session.identity, said).await;
@@ -1185,14 +1151,9 @@ async fn run(
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
     let mut assembly: Option<Assembly> = None;
-    // Conversations relayed to their hubs (relay.rs), whose frames come
-    // back here.
-    let (relayed, mut from_relays) = tokio::sync::mpsc::channel(crate::relay::QUEUE);
-    let mut relays = crate::relay::Relays::new(app.clone(), session.clone(), relayed);
     let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
-        let relayed_due = relays.parts_due();
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 let incoming = match incoming {
@@ -1240,13 +1201,6 @@ async fn run(
                     tx.send(to.error(request.request_id, &e, "request rate")).await?;
                     continue;
                 }
-                // For a conversation's hub, through the replica kept here.
-                if let Some(Request::ToHub(t)) = request.request {
-                    if let Some(reply) = relays.take(request.space, request.request_id, t).await {
-                        tx.send(reply).await?;
-                    }
-                    continue;
-                }
                 // Whether the person is at this device: nothing of any
                 // community's, and kept nowhere.
                 if request.space == 0 && let Some(Request::SetIdle(set)) = request.request {
@@ -1261,7 +1215,7 @@ async fn run(
                         in_use.set(!set.idle);
                         // One that just came hears how it is, not only of
                         // changes.
-                        let used = crate::bus::is_used(&app, &session.identity).await;
+                        let used = crate::presence::is_used(&app, &session.identity);
                         let out = crate::presence::use_event(session.identity, used);
                         tx.send(WsMessage::Binary(out.frame.clone())).await?;
                     }
@@ -1415,11 +1369,6 @@ async fn run(
                 tx.send(response).await?;
                 drop(large);
             }
-            Some(relayed) = from_relays.recv() => {
-                let crate::relay::ToDevice { frame, held } = relayed;
-                tx.send(frame).await?;
-                drop(held);
-            }
             event = events.next() => {
                 match event {
                     Ok(out) => {
@@ -1469,12 +1418,6 @@ async fn run(
                     return Err("its key packages here were dropped");
                 }
             }
-            // Events from other processes were lost: the client reconnects
-            // and catches up, as when it falls behind.
-            _ = resets.changed() => {
-                let _ = tx.send(WsMessage::Close(None)).await;
-                return Err("fan-out interrupted");
-            }
             response = held.due() => {
                 tx.send(response).await?;
             }
@@ -1496,14 +1439,6 @@ async fn run(
                 }
             } => {
                 assembly = None;
-            }
-            () = async {
-                match relayed_due {
-                    Some(due) => tokio::time::sleep_until(due).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                relays.parts_lapse();
             }
             // Behind the event it is to follow.
             () = line.due(), if events.is_empty() => {
@@ -1574,69 +1509,6 @@ async fn respond(
     let id = request.request_id;
     let to = To(request.space);
     handle(app, community, to, session, ip, id, request.request).await
-}
-
-/// Answers a request a member's home relayed from one of its devices
-/// (relay.rs) as that device's own connection, with `community`'s space
-/// open, would: the encoded `ServerFrame`. Commits come whole, and
-/// nothing of space 0 or of opening spaces is relayed.
-pub(crate) async fn answer_relayed(
-    app: &Arc<App>,
-    community: &CommunityService,
-    session: &Session,
-    (home, ip): (&Host, IpAddr),
-    frame: pb::ClientFrame,
-) -> axum::body::Bytes {
-    let to = To(frame.space);
-    let id = frame.request_id;
-    let relayed = frame
-        .request
-        .as_ref()
-        .is_some_and(|request| requests_table::of(request).relayed);
-    let reply = if !relayed {
-        to.error(id, &ApiError::malformed(), "not a request a home relays")
-    } else {
-        // Held to the same allowance of large replies as on a connection.
-        let large = match frame.request {
-            Some(Request::GetCommits(_) | Request::GetWelcome(_))
-                if community.is_member(&session.identity).await =>
-            {
-                let open = matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open);
-                let waits = app.relay.place_to_wait(crate::community::site(ip));
-                match LargeReply::reserve(app, session.identity) {
-                    Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
-                    _ => None,
-                }
-                .ok_or(())
-                .map(Some)
-            }
-            _ => Ok(None),
-        };
-        let joins = matches!(frame.request, Some(Request::JoinVoice(_)));
-        let join = joins.then(|| app.relay.place_to_join(home.clone()));
-        match large {
-            _ if matches!(join, Some(None)) => {
-                let busy = ApiError::new(
-                    ErrorCode::RateLimited,
-                    "Too many people are joining calls at once. Try again in a moment.",
-                );
-                to.error(id, &busy, "relayed joins per home")
-            }
-            Ok(large) => {
-                let reply = handle(app, community, to, session, ip, id, frame.request).await;
-                drop(large);
-                reply
-            }
-            Err(()) => {
-                let busy = ApiError::new(
-                    ErrorCode::RateLimited,
-                    "Too many downloads at once. The app will try again in a moment.",
-                );
-                to.error(id, &busy, "large replies per member")
-            }
-        }
-    };
-    reply.into_data()
 }
 
 /// What a client sent.
@@ -1723,7 +1595,6 @@ async fn handle(
         Request::SubmitCommitPart(_) => {
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
-        Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
         Request::OpenSet(o) => {
             match crate::media::sets::open(app, community, session, &o, now_seconds()).await {
                 Ok(opened) => to.reply(id, Reply::SetOpened(opened)),
@@ -1994,15 +1865,6 @@ async fn handle(
             Ok(commits) => to.reply(id, Reply::Commits(commits)),
             Err(f) => to.failure(id, f),
         },
-        Request::GetWebhookPosts(_) => {
-            if community.is_conversation() || !app.config.bots {
-                return to.reply(id, Reply::WebhookPosts(pb::WebhookPosts::default()));
-            }
-            match crate::webhooks::claim(app, community, &session.identity, &session.device).await {
-                Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
-                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
-            }
-        }
         Request::SendMessage(m) => {
             match app
                 .delivery
@@ -2051,10 +1913,7 @@ async fn handle(
         }
         Request::RemoveUpload(r) => match app
             .media
-            .remove(
-                &app.media.shares.uploaders.marks(&session.identity).await,
-                &r,
-            )
+            .remove(&app.media.shares.uploaders.marks(&session.identity), &r)
             .await
         {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
@@ -2167,29 +2026,8 @@ async fn handle(
                 .join(app, community, session, &j, now_seconds())
                 .await
             {
-                Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),
-                Ok(crate::calls::Admission::Ticket(ticket)) => {
-                    to.reply(id, Reply::CallTicket(ticket))
-                }
+                Ok(token) => to.reply(id, Reply::VoiceToken(token)),
                 Err(e) => to.error(id, &e, "join voice refused"),
-            }
-        }
-        Request::CallPresence(p) => {
-            match app
-                .calls
-                .presence(
-                    app,
-                    community,
-                    &session.identity,
-                    &session.device,
-                    p.channel,
-                    p.here,
-                    now_seconds(),
-                )
-                .await
-            {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(e) => to.error(id, &e, "call presence refused"),
             }
         }
         Request::GetVoice(_) => match app.calls.voice(app, community, &session.device).await {

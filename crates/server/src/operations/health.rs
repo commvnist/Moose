@@ -182,15 +182,8 @@ pub async fn status(config: &Config) -> bool {
     };
     part("database", counts(config).await);
     part("conversations", conversations(config).await);
-    part(
-        "valkey",
-        match &config.valkey_url {
-            None => Ok("off".into()),
-            Some(url) => crate::bus::ping(url).await.map(|()| "ok".into()),
-        },
-    );
     part("calls", {
-        let calls = crate::calls::Calls::new(config.livekit.clone(), config.federated_calls);
+        let calls = crate::calls::Calls::new(config.livekit.clone());
         if calls.available() {
             calls
                 .check()

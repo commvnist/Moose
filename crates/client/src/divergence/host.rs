@@ -180,10 +180,6 @@ impl<'a> DivergenceHost<'a> {
         self.0.group_names_pending()
     }
 
-    pub(super) fn set_posts_wait_for_log(&mut self) {
-        self.0.hosts_posts_wait_for_log();
-    }
-
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {
         self.0.text_channel_ids()
     }

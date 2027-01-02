@@ -492,6 +492,38 @@ impl Programs for MadeUp {
             turn: Box::new(turn),
         }))
     }
+    fn take_out(&self, folder: &Path, names: &[&str]) -> Done<Box<dyn Out>> {
+        self.long(format!("take out into {}", folder.display()), |w| {
+            w.disk.list(folder)
+        })?;
+        let folder = folder.to_path_buf();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let turn = move |w: &mut super::World, tar: Vec<u8>| {
+            // All of it, and then away with what nobody asked for.
+            unpacked(w, &folder, &tar)?;
+            for name in w.disk.list(&folder)? {
+                if !names.contains(&name) {
+                    w.disk.remove(&folder.join(name), true)?;
+                }
+            }
+            Ok(Vec::new())
+        };
+        Ok(Box::new(Through {
+            world: self.clone(),
+            name: "take out",
+            data: Vec::new(),
+            to: None,
+            turn: Box::new(turn),
+        }))
+    }
+    fn starts(&self, program: &Path) -> Done {
+        self.long(format!("start {}", program.display()), |w| {
+            match w.disk.text(program) {
+                Some(text) if !text.is_empty() && !text.contains("broken") => Ok(()),
+                _ => Err(Fault::failed("it doesn't start")),
+            }
+        })
+    }
     fn version_of(&self, program: &Path) -> Done<String> {
         self.long(format!("version of {}", program.display()), |w| {
             let text = w.disk.text(program).unwrap_or_default();

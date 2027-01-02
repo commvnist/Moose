@@ -7,19 +7,18 @@
 
 pub mod account;
 pub use account::{came_back, device_lock, doors, link, operator, places};
-pub mod bus;
 pub mod calls;
-pub use calls::{crashed_calls, tickets};
 pub mod community;
+pub mod events;
 pub use community::{collecting, log_allowance, spaces, takeovers};
 pub mod db;
 pub mod delivery;
-pub use delivery::{expiry, sealed, senders, webhooks};
+pub use delivery::{expiry, sealed, senders};
 pub mod directory;
-pub use directory::{elsewhere, identity, inbox, profile};
+pub use directory::{identity, inbox, profile};
 pub mod error;
 pub mod federation;
-pub use federation::{aside, failover, moves, network, peer, relay, replicas, servers};
+pub use federation::{aside, failover, moves, network, peer, replicas, servers};
 pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -65,7 +64,7 @@ use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::limits::{ClientLimiter, Limiter, Places};
+use crate::limits::{Limiter, Places};
 use crate::upkeep::{keep_running, step};
 
 /// Bytes from the operating system's random source.
@@ -103,7 +102,7 @@ pub enum Audience {
     Devices(Keys),
 }
 
-/// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
+/// Shared by the events that go to the same ones ([`events::Events::send`]).
 pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
@@ -251,14 +250,10 @@ pub struct App {
     pub delivery: crate::delivery::Delivery,
     /// Places for large replies, and for commits sent in parts.
     pub replies: gateway::Replies,
-    /// What is counted and held of relayed requests.
-    pub relay: relay::Relaying,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
-    pub events: Arc<bus::Events>,
-    /// Valkey, when several processes serve the community.
-    pub bus: Option<Arc<bus::Bus>>,
+    pub events: Arc<events::Events>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
         std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
@@ -279,12 +274,9 @@ pub struct App {
     pub signing_in: Arc<gateway::SigningIn>,
     /// Signed-in gateway sockets per identity, client network and site.
     pub sockets: gateway::SocketPlaces,
-    /// Call tickets presented here per client network: 30 a minute, 30
-    /// at once. Each costs reads, and may cost reading the issuer's card.
-    pub ticket_limits: ClientLimiter,
-    /// Probes per client network: 2 a second, 60 at once (an app times 5
-    /// per server it weighs for a call).
-    pub probe_limits: Limiter<String>,
+    /// Who asks for this server's network, per client network: 2 a second,
+    /// 60 at once.
+    pub network_limits: Limiter<String>,
     /// Files asked for that aren't here, per client network: 2 a second,
     /// 60 at once. Each is looked for in every copied conversation.
     pub missing_files: Limiter<String>,
@@ -293,20 +285,16 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<moose_identity::address::Host>,
-    /// What incoming webhooks may be posted.
-    pub webhooks: webhooks::Limits,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
-    /// Set once the server stops, so streams it serves (relay.rs) end.
+    /// Set once the server stops, so that what waits for that hears of it.
     pub stopping: tokio::sync::watch::Sender<bool>,
     /// Set once the hourly upkeep, which starts with the process, has run:
     /// it deletes what nobody lists, also what a test is about to use.
     pub swept: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
-    /// What accounts here may have read at other servers.
-    pub elsewhere: elsewhere::Limits,
     /// Calls, when LiveKit is set up.
     pub calls: calls::Calls,
     /// Attachments' sealed files.
@@ -366,7 +354,7 @@ fn claim_link(config: &Config, token: &str) -> String {
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::open(config).await?;
     let community =
-        CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
+        CommunityService::load(pool, events::Events::new(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| claim_link(config, &token)))
 }
@@ -380,21 +368,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
     came_back::settle(&pool).await?;
-    let (bus, events) = match &config.valkey_url {
-        Some(url) => {
-            // Processes that serve one community share its database, and
-            // its name keeps communities sharing one Valkey apart.
-            let database: String = sqlx::query_scalar("SELECT current_database()")
-                .fetch_one(&pool)
-                .await?;
-            let prefix = format!("moose:{}:{database}:", config.domain);
-            let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
-                .await
-                .map_err(|e| ServerError::Valkey(e.to_string()))?;
-            (Some(bus), events)
-        }
-        None => (None, bus::Events::local(EVENTS)),
-    };
+    let events = events::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
         CommunityService::forget_networks(&pool).await?;
@@ -412,7 +386,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
-    let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
+    let calls = calls::Calls::new(config.livekit.clone());
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
@@ -431,7 +405,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         config.max_library_file_mb,
         config.media_max_gb,
         beside,
-        bus.clone(),
     )
     .await?;
     let places = places::Places::load(&config.media_dir)?;
@@ -446,30 +419,25 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         spaces,
         delivery,
         replies: gateway::Replies::default(),
-        relay: relay::Relaying::default(),
         move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
         events,
-        bus,
         sign_ins: gateway::SignInLimits::default(),
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
-        ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        probe_limits: Limiter::new(2.0, 60.0),
+        network_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        webhooks: webhooks::Limits::default(),
 
         newcomers: identity::Newcomers::default(),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
-        elsewhere: elsewhere::Limits::default(),
         calls,
         media,
         places,
@@ -496,7 +464,6 @@ pub fn router(app: Arc<App>) -> Router {
         requests::MOST,
         app.config.behind_proxy,
         app.allowances.clone(),
-        app.relay.homes(),
     );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
@@ -620,18 +587,6 @@ pub fn router(app: Arc<App>) -> Router {
             get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/v1/account/elsewhere/{domain}/id/{name}",
-            get(elsewhere::identity),
-        )
-        .route(
-            "/v1/account/elsewhere/{domain}/profile/{name}",
-            get(elsewhere::profile),
-        )
-        .route(
-            "/v1/account/elsewhere/{domain}/rotation/{key}",
-            get(elsewhere::rotation),
-        )
-        .route(
             "/.well-known/moose/id/{name}",
             get(account::identity_document)
                 .layer(axum::middleware::map_response(account::any_origin)),
@@ -658,20 +613,12 @@ pub fn router(app: Arc<App>) -> Router {
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/moose/load",
-            get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
-        )
-        .route(
             "/.well-known/moose/network",
             get(network::list).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
             "/v1/network",
             get(network::servers).layer(axum::middleware::map_response(account::any_origin)),
-        )
-        .route(
-            "/v1/probe",
-            get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
         )
         // Sealed sending: community requests paid with tokens, no session,
         // from the app at any origin.
@@ -680,16 +627,6 @@ pub fn router(app: Arc<App>) -> Router {
             post(sealed::post)
                 .options(account::invite_preflight)
                 .layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES))
-                .layer(axum::middleware::map_response(account::any_origin)),
-        )
-        // Apps redeem call tickets from whichever server's page they run.
-        .route(
-            "/v1/calls/ticket",
-            post(tickets::redeem)
-                .options(account::invite_preflight)
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    tickets::MAX_REDEEM_BYTES,
-                ))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
         // Other servers, each request signed with its server key.
@@ -708,13 +645,6 @@ pub fn router(app: Arc<App>) -> Router {
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
-        // Incoming webhooks, from anywhere: the token in the path admits.
-        .route(
-            "/v1/hooks/{webhook}/{token}",
-            post(webhooks::post).layer(axum::extract::DefaultBodyLimit::max(
-                webhooks::MAX_BODY_BYTES + 1,
-            )),
-        )
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
@@ -733,23 +663,14 @@ pub fn router(app: Arc<App>) -> Router {
 /// How long a request's body may go without a byte arriving.
 const BODY_IDLE: Duration = Duration::from_secs(30);
 
-/// What other servers may ask of this one: only relayed requests while
-/// both hub moves and replicas are off (`MOOSE_HUB_MOVES`,
-/// `MOOSE_REPLICAS`), and those only while relaying is on
-/// (`MOOSE_RELAY`), so the other paths are unknown here; whether a copy
-/// is ready for a move only while moves are on. A hello always, by which a
-/// server tells its door.
+/// What other servers may ask of this one: nothing but a hello, by which a
+/// server tells its door, while both hub moves and replicas are off
+/// (`MOOSE_HUB_MOVES`, `MOOSE_REPLICAS`), so the other paths are unknown
+/// here; whether a copy is ready for a move only while moves are on.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
-    let relayed = Router::new().route(doors::HELLO, get(doors::hello));
-    let relayed = if config.relay {
-        relayed
-            .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
-            .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
-    } else {
-        relayed
-    };
+    let hello = Router::new().route(doors::HELLO, get(doors::hello));
     if !config.hub_moves && !config.replicas {
-        return relayed;
+        return hello;
     }
     let routes = Router::new()
         .route("/v1/peer/spaces/{space}/log", get(peer::log))
@@ -768,7 +689,7 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
         .route("/v1/peer/heads", get(peer::heads))
         .route("/v1/peer/replicas", get(network::replicas))
-        .merge(relayed);
+        .merge(hello);
     let routes = if config.hub_moves && config.replicas {
         // Told by every server that held a copy, whether this server's
         // own failover setting is on or not: the split settles either way.
@@ -790,12 +711,8 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
 /// Whether this process can serve, and nothing more: Docker and Caddy act on
 /// it, and anyone can ask. What the owner should know is in health.rs.
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
-    let trouble = if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        Some("cut off from the other processes through Valkey".to_string())
-    } else {
-        let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
-        asked.err().map(|e| format!("database unreachable: {e}"))
-    };
+    let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
+    let trouble = asked.err().map(|e| format!("database unreachable: {e}"));
     // Asked every few seconds, so each outage is logged once.
     if app.unable.now(trouble.is_some()) {
         match &trouble {
@@ -814,7 +731,8 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
 /// read, since those it lists would go too.
 pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     let spaces = app.spaces.all_stored().await?;
-    // With the members other processes took in since.
+    // With every entry stored, one whose commit the database gave no answer
+    // to among them.
     app.community.sync().await?;
     for space in &spaces {
         space.sync().await?;
@@ -831,7 +749,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
 
 /// How long requests under way are waited for as the server stops: a slow
 /// phone's download could take it past the 10 seconds Docker gives it, which
-/// then ends it before it told the other processes and noted the time.
+/// then ends it before it noted the time.
 const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 type Running = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -843,7 +761,6 @@ pub async fn serve(
     app: Arc<App>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
     let kept = |what, run: fn(Arc<App>) -> Running| {
         let app = app.clone();
@@ -920,18 +837,10 @@ pub async fn serve(
                     expiring.places.seal_earlier(&expiring.pool),
                 )
                 .await;
-                if likely {
-                    step("expiring webhook posts", webhooks::expire(&expiring)).await;
-                }
                 if sure {
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
                 if sure {
-                    step(
-                        "expiring call ticket nonces",
-                        tickets::expire(&expiring.pool),
-                    )
-                    .await;
                     step(
                         "expiring servers' spans of contact and members' reachability reports",
                         failover::expire(&expiring.pool),
@@ -943,12 +852,12 @@ pub async fn serve(
                         push_line::expire(&expiring.pool),
                     )
                     .await;
+                    step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
-                        "expiring relayed requests' nonces",
-                        relay::expire(&expiring.pool),
+                        "forgetting what was sent long ago",
+                        media::sent::expire(&expiring.pool, gateway::now_seconds()),
                     )
                     .await;
-                    step("forgetting allowances", allowances::expire(&expiring.pool)).await;
                     step(
                         "forgetting who wrote where slow mode is on",
                         delivery::slow::expire(&expiring.pool, gateway::now_seconds()),
@@ -968,11 +877,6 @@ pub async fn serve(
                 step(
                     "noting how far message numbers have gone",
                     moves::note_given(&expiring.pool),
-                )
-                .await;
-                step(
-                    "deleting posts of webhooks that are gone",
-                    webhooks::forget_removed(&expiring),
                 )
                 .await;
                 step(
@@ -1063,7 +967,6 @@ pub async fn serve(
         }
     });
     // The files of messages people delete go at once, not within the hour.
-    // Where another process took the deletion, its own loop does this.
     let emptying = app.clone();
     let emptied = keep_running("deleting deleted messages' files", move || {
         let emptying = emptying.clone();
@@ -1105,7 +1008,7 @@ pub async fn serve(
             }
         }
     });
-    // Replicas kept here, followed by every process.
+    // Replicas kept here.
     let replicas = kept("following replicas", |app| Box::pin(replicas::follow(app)));
     // The servers each failover that landed here names, told until each
     // answers.
@@ -1125,19 +1028,6 @@ pub async fn serve(
     let claims = kept("forgetting claims", |app| {
         Box::pin(delivery::forget_claims(app))
     });
-    // The load card, measured a second after start, then each minute.
-    let measuring = app.clone();
-    let load = keep_running("measuring the load", move || {
-        let measuring = measuring.clone();
-        async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let mut tick = tokio::time::interval(servers::LOAD_EVERY);
-            loop {
-                tick.tick().await;
-                measuring.server.measure_load();
-            }
-        }
-    });
     let files = keep_running("watching open files", open_files::watch);
     let watching = kept("watching what the server needs", |app| {
         Box::pin(health::watch(app))
@@ -1147,8 +1037,6 @@ pub async fn serve(
         Box::pin(servers::read_keys(app))
     });
     let greeting = kept("greeting other servers", |app| Box::pin(doors::follow(app)));
-    // Streams never finish by themselves: they end as the server stops,
-    // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
     let shutdown = async move {
         shutdown.await;
@@ -1177,7 +1065,6 @@ pub async fn serve(
             Ok(())
         }
     };
-    bus::leave(&app_for_leave).await;
     expiry::note(&app_for_leave).await;
     expiry.abort();
     disappear.abort();
@@ -1191,7 +1078,6 @@ pub async fn serve(
     replicas.abort();
     telling.abort();
     networking.abort();
-    load.abort();
     watching.abort();
     troubled.abort();
     reading.abort();
@@ -1201,7 +1087,7 @@ pub async fn serve(
     missing.abort();
     claims.abort();
     files.abort();
-    for task in bus.into_iter().chain(calls) {
+    for task in calls {
         task.abort();
     }
     result

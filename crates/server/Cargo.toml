@@ -37,7 +37,6 @@ serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 rand_core.workspace = true
-redis.workspace = true
 hmac = "0.12"
 url = "2"
 # Web Push (RFC 8291, 8292): the versions OpenMLS and opaque-ke already bring.

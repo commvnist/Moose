@@ -49,9 +49,8 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// import() from a test's own code in a worker crashes the page in Firefox.
 const INSIDE = `
 import * as stores from "./shared/store";
-import { placeConversation } from "./worker/placing";
 import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, placeConversation, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -3779,7 +3778,7 @@ test("a ban pressed as another community opens bans nobody there, and says so", 
       await serve({ op: "switch", host: home });
       await serve(ban, home);
       await serve({ op: "switch", host: hub });
-      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, webhooks: false, since: null };
+      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, since: null };
       const why = [];
       for (const request of [ban, { op: "remove", removal }]) why.push(await serve(request, home).then(() => "done", (e: Error) => e.message));
       return { acts, why };
@@ -4220,7 +4219,7 @@ test("a move still reaches the new server when the old one is signed in to again
   await app.worker.evaluate(
     ([home, to]) => {
       const { inside } = globalThis as any;
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -4253,31 +4252,18 @@ test("a conversation isn't moved to another server while a call goes on in it", 
     app.worker.evaluate(
       async ([home, room, [call]]) => {
         const { inside } = globalThis as any;
-        const c = inside.conns.get(home);
-        const s = c.spaces.get(room);
+        const s = inside.conns.get(home).spaces.get(room);
         const person = { id: "ana", name: "Ana", nickname: "", address: "ana@there.example" };
         const channel = { id: 1, kind: "text", canView: true, voice: (call?.who ?? []).map((identity) => ({ identity, device: identity })), callStarted: call ? Date.now() - call.began : null };
-        const lists = { categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const lists = { categories: [], roles: [], bans: [], invited: [], automod: [], replicaServers: [] };
         s.screen.view = { member: true, me: "me", community: { ...lists, name: "", channels: [channel], members: [person] } };
         s.screen.messages = { 1: [{ serverTime: Date.now() / 1000 }] };
-        let asked = 0;
-        const own: Record<string, unknown> = {
-          root_hash: () => "root",
-          measure_due: () => false,
-          hub_contenders: () => JSON.stringify(["there.example"]),
-          hub_choice: () => void asked++,
-        };
-        const { session } = s;
-        s.session = new Proxy(session, { get: (at, name) => own[name as string] ?? at[name] });
-        await inside.placeConversation(c, s, async () => null);
-        const refused = await inside.serve({ op: "moveConversation", key: room, to: "nowhere.example" }).catch((e: Error) => e.message);
-        s.session = session;
-        return { asked, refused };
+        return inside.serve({ op: "moveConversation", key: room, to: "nowhere.example" }).catch((e: Error) => e.message);
       },
       [HOME, ROOM, calls] as const,
     );
-  const moves = { asked: 1, refused: "A conversation moves only to the home of one of its members." };
-  const waits = { asked: 0, refused: "There's a call here now. Move the conversation once the call is over." };
+  const moves = "A conversation moves only to the home of one of its members.";
+  const waits = "There's a call here now. Move the conversation once the call is over.";
   expect(await tries()).toEqual(moves);
   expect(await tries({ who: ["ana", "bea"], began: 3_600_000 })).toEqual(waits);
   expect(await tries({ who: ["ana", "me"], began: 3_600_000 })).toEqual(waits);
@@ -4339,7 +4325,7 @@ test("an account that owns its server's community is told how the machine does, 
     app.worker.evaluate(
       ([home, owner, permissions]) => {
         const c = (globalThis as any).inside.conns.get(home);
-        const lists = { channels: [], categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const lists = { channels: [], categories: [], roles: [], bans: [], invited: [], automod: [], replicaServers: [] };
         const view = { member: true, community: { ...lists, name: "Book club", permissions, members: [{ id: "me", owner, name: "Bea" }, { id: "ada", owner: !owner, name: "Ada" }] }, me: "me" };
         c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
         c.screen.view = view;
@@ -4430,7 +4416,7 @@ test("the servers named to keep a community's copy say how it is, and one that d
   await app.worker.evaluate(
     ([home, ...named]) => {
       const { inside } = globalThis as any;
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: named, revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -4460,7 +4446,7 @@ test("copies can still be stopped once the community's server keeps none for its
       if (m?.type === "screen" && m.change?.set && "copies" in m.change.set) (globalThis as any).copies = m.change.set.copies;
       return (post as any).call(globalThis, m, ...rest);
     };
-    const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+    const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
     const community = { ...lists, name: "Book club", permissions: "2", replicaServers: ["one.example"], revealingInvites: 0 };
     const view = { member: true, community, me: "me", hiding: false };
     const c = inside.conns.get(home);
@@ -4486,7 +4472,7 @@ test("a move says while the new server can't be reached, and stops saying it onc
         if (m?.type === "screen" && m.change?.set && "moveWaits" in m.change.set) (globalThis as any).waits = m.change.set.moveWaits;
         return (post as any).call(globalThis, m, ...rest);
       };
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
       const view = { member: true, community, me: "me", hiding: false };
       const c = inside.conns.get(home);
@@ -5062,12 +5048,6 @@ test("an app that got a message tells its server so, where this device has a wak
   await wake("all", ROOM);
   await gets(...message);
   await quiet(2);
-  // Not for what comes from another server through this one.
-  await gets(0x2a, 0x07, ...message);
-  await quiet(2);
-  await app.worker.evaluate(([home, room]) => ((globalThis as any).inside.conns.get(home).spaces.get(room).relayed = true), [HOME, ROOM] as const);
-  await gets(...message);
-  await quiet(2);
 });
 
 test("what a community followed at another server says is kept, shown at the next start, and goes when it is due", async ({ context }) => {
@@ -5358,7 +5338,7 @@ test("a community read from a copy goes back to its server, however often that c
   const app = await tab(context);
   await app.worker.evaluate(
     ([home, copy]) => {
-      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const lists = { channels: [], categories: [], roles: [], members: [], bans: [], invited: [], automod: [] };
       const community = { ...lists, name: "Book club", root: "root", permissions: "0", replicaServers: [copy], revealingInvites: 0 };
       const s = (globalThis as any).inside.sessionOf(home);
       s.session.view = () => JSON.stringify({ member: true, community, me: "me", hiding: false });
@@ -5760,29 +5740,27 @@ test("a community whose server is back before a copy is found goes on there", as
   await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);
 });
 
-/// A conversation another server hosts, which the home relays.
+/// A conversation another server hosts.
 const FAR = "far.example/7";
-/// The app with `FAR` open, relayed, and what it sends its home from then on.
-async function relayed(context: BrowserContext) {
-  await device(context, false, {
-    spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [], replica: { host: HOME, space: "5" } } },
-  });
+/// The app with `FAR` open, and what it sends that server from then on.
+async function far(context: BrowserContext) {
+  await device(context, false, { spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [] } } });
   const app = await tab(context);
-  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: false }] });
+  await says(app, "far.example", { space: "", events: [{ type: "signedIn", member: false }] });
   await app.worker.evaluate(() => (globalThis as any).sockets.forEach((s: any) => (s.readyState = 1)));
-  const sent = () => app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).sent ?? [], HOME);
+  const sent = () => app.worker.evaluate(() => (globalThis as any).sockets.findLast((s: any) => s.host === "far.example").sent ?? []);
   return { app, sent };
 }
 
-test("a call in a conversation relayed through the home goes over the home's connection", async ({ context }) => {
-  const { app, sent } = await relayed(context);
+test("a call in a conversation goes over the connection to its server", async ({ context }) => {
+  const { app, sent } = await far(context);
   await ask(app, { op: "joinCall", where: FAR, channel: 1 });
   await ask(app, { op: "leaveCall", where: FAR, channel: 1 });
   await expect.poll(sent).toEqual(['{"joins":"7"}', '{"leaves":"7"}']);
 });
 
-test("a conversation relayed through the home can name the servers in a network with its own", async ({ context }) => {
-  const { app, sent } = await relayed(context);
+test("a conversation can name the servers in a network with its own", async ({ context }) => {
+  const { app, sent } = await far(context);
   await app.worker.evaluate(() => {
     globalThis.fetch = (url) =>
       Promise.resolve(String(url).endsWith("//far.example/v1/network") ? Response.json({ servers: ["peer.example"] }) : new Response(null, { status: 404 }));
@@ -9173,39 +9151,6 @@ test("a deleted thread's replies go before a failover is settled too, also those
   await says(app, HOME, { space: "7", through: [1, 5] });
   await expect.poll(() => settled(app)).toEqual([1]);
   await expect.poll(() => keeps(app)).toEqual(["an old reply", "four", "one", "the last", "three", "two"]);
-});
-
-test("what a webhook that is gone posted is nobody's own words, in a notification, in search and after a start", async ({ context }) => {
-  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, notify: { on: true, text: true, levels: { [HUB]: "all" }, push: null, tokens: {} } });
-  const app = await tab(context);
-  await app.worker.evaluate(() => {
-    const { postMessage: tell } = globalThis;
-    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push([m.title, m.body]), tell(m, ...more))) as typeof tell;
-  });
-  const members = [{ id: "bea", identity: "", name: "Bea", nickname: "", roles: [] }];
-  const community = { name: "Quilting", members, channels: [{ id: 1, kind: "text", name: "general", topic: "", canView: true, voice: [] }], webhooks: [{ id: 7, channel: 1, name: "Weather" }] };
-  await says(app, HUB, { space: "", community, events: [{ type: "signedIn", member: true }] });
-  const now = ago(0);
-  const posts = [message(1, "word own", { serverTime: now }), message(2, "word hook", { serverTime: now, webhook: 7 }), message(3, "word left", { serverTime: now, webhook: 8 }), message(4, "word gone", { serverTime: now, webhook: null, webhookGone: true })];
-  await says(app, HUB, { space: "", events: posts });
-  const removed = "A webhook that was removed";
-  const by = (name: string) => `${name} in #general (Quilting)`;
-  await expect
-    .poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? []))
-    .toEqual([[by("Bea"), "word own"], [by("Weather"), "word hook"], [by(removed), "word left"], [by(removed), "word gone"]]);
-  const relayed = async (at: Tab) => {
-    const { hits } = (await ask(at, { op: "search", query: "word", everywhere: true, limit: 10 })) as { hits: { id: number; relayed: string | null }[] };
-    return hits.map((h) => [h.id, h.relayed]).sort(([a], [b]) => (a as number) - (b as number));
-  };
-  const all = [[1, null], [2, "Weather"], [3, removed], [4, removed]];
-  await expect.poll(() => relayed(app)).toEqual(all);
-  await save(app);
-  await app.page.close();
-  const next = await tab(context);
-  await says(next, HUB, { space: "", community });
-  await expect.poll(() => relayed(next)).toEqual(all);
-  const kept = await next.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).screen.messages[1].map((m: any) => [m.id, m.webhook ?? null, !!m.webhookGone]), HUB);
-  expect(kept).toEqual([[1, null, false], [2, 7, false], [3, 8, false], [4, null, true]]);
 });
 
 test("what a takeover left open stays open once the person says so, also in a community that isn't shown", async ({ context }) => {

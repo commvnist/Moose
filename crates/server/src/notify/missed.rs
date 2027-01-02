@@ -21,10 +21,6 @@
 //! - It answers, and its app is older: it isn't woken, as before 0.11, since
 //!   nobody knows whether the message was read.
 //!
-//! A device that has the conversation open through its home (relay.rs) isn't
-//! judged: its connection is the home's. It isn't woken while its home keeps
-//! that open, as before 0.11.
-//!
 //! All of it is in memory, bounded, and gone with the process: nothing stored
 //! says who read what when. As before, a device connected to another process
 //! than the one that stores a message is woken at once.
@@ -408,7 +404,7 @@ impl Missed {
         let now = Instant::now();
         let mut inner = self.inner();
         let lines = inner.lines.get(device).cloned().unwrap_or_default();
-        // Its stream through its home is just ending.
+        // Its connection is just ending.
         let Some(alive) = lines.iter().map(|l| l.alive()).max() else {
             return;
         };
@@ -424,12 +420,6 @@ impl Missed {
             due,
         };
         inner.add(space, device, waiting);
-    }
-
-    /// Notes that `device`'s app opened `space` through its home: it reads
-    /// there what it missed.
-    pub(crate) fn back(&self, space: u64, device: &PublicKey) {
-        self.inner().keep(device, |at, _| at != space);
     }
 
     /// Has a wake that may not go yet wait until `due`.

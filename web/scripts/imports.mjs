@@ -565,8 +565,6 @@ const PINS = {
     "worker.ts -> shared/ways.ts": 1,
     "worker/files.ts -> shared/ways.ts": 1,
     "worker/openSignUp.ts -> shared/ways.ts": 1,
-    "worker/placing.ts -> shared/ways.ts": 1,
-    "worker/probe.ts -> shared/ways.ts": 1,
     "worker/profiles.ts -> shared/ways.ts": 1,
     "worker/state.ts -> shared/ways.ts": 1,
     "worker/storage.ts -> shared/disk.ts": 1,
@@ -598,8 +596,6 @@ const PINS = {
     "ui/Scanner.tsx -> wasm": 1,
     "ui/listsHere.ts -> shared/protocol.ts": 1,
     "ui/listsHere.ts -> session.ts": 1,
-    "ui/webhookLinks.ts -> client.ts": 1,
-    "ui/webhookLinks.ts -> shared/protocol.ts": 1
   }
 };
 

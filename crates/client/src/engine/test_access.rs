@@ -87,14 +87,6 @@ impl Engine {
         self.session.head_request()
     }
 
-    pub(crate) fn set_relays(&mut self, relays: bool) {
-        self.session.set_relays(relays);
-    }
-
-    pub(crate) fn relays_posts(&self) -> bool {
-        self.session.relays_posts()
-    }
-
     pub(crate) fn hidden_said(&self) -> pb::Hidden {
         self.presence.statuses.hidden_said()
     }
@@ -125,11 +117,6 @@ impl Engine {
 
     pub(crate) fn set_reading(&mut self, reading: Option<(String, u64)>) {
         self.session.seem_reading(reading);
-        self.out.requests.set_reads_only(self.session.is_reading());
-    }
-
-    pub(crate) fn set_relaying_state(&mut self, relaying: bool) {
-        self.session.seem_relaying(relaying);
         self.out.requests.set_reads_only(self.session.is_reading());
     }
 
@@ -432,18 +419,6 @@ impl Engine {
     /// See [`crate::presence::Statuses::set_hidden`].
     pub(crate) fn set_statuses_hidden(&mut self, hidden: Option<bool>) {
         self.presence.statuses.set_hidden(hidden);
-    }
-
-    pub(crate) fn posts_at(&self) -> Option<u64> {
-        self.messages.posts.due_at()
-    }
-
-    pub(crate) fn set_posts_until(&mut self, until: u64) {
-        self.messages.posts.set_until(until);
-    }
-
-    pub(crate) fn set_asking_posts(&mut self, asking: bool) {
-        self.messages.posts.set_asking(asking);
     }
 
     pub(crate) fn ask_late(&mut self, channel: Id) {

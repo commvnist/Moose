@@ -124,7 +124,7 @@ int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_
   }
 }
 
-/// The questions for who `name` at `server` is, to it or through one's home.
+/// The questions to `server` for who `name` there is.
 const asksFor = (name: string, server: Server) => (url: URL) => url.href.includes(server.host) && url.pathname.endsWith(`/id/${name}`);
 
 const DAY = 24 * 3600 * 1000;

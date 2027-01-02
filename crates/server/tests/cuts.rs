@@ -1119,7 +1119,7 @@ impl World {
             a.engine.leave_call(voice, now);
         } else {
             self.tell(app, "joins the call");
-            self.apps[app].engine.join_call(voice, "", now);
+            self.apps[app].engine.join_call(voice, now);
         }
         self.after(app);
         self.tell_room();

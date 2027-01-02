@@ -73,8 +73,8 @@ into `target/`.
 A change under `deploy/`, `android/` or `desktop/` also needs
 `scripts/check.sh install`, `android` or `desktop`. A change in what reads
 other people's data (`crates/proto`, `crates/crypto`, `crates/identity`,
-`crates/log`, `crates/mls-wire`, `crates/e2ee`) needs `fuzz`, and a changed
-lock file needs `advisories`.
+`crates/log`, `crates/mls-wire`, `crates/e2ee`, `crates/host/src/release`) needs
+`fuzz`, and a changed lock file needs `advisories`.
 
 `rust-tests.mjs` ends with 1 for a failed test and 2 for a machine fault.
 `UNSTEADY` means a test passed only on a second try: find out why.

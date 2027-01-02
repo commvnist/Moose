@@ -90,10 +90,9 @@ BEGIN
     END IF;
 
     -- What was under way: changes someone had claimed, sign-ins and device
-    -- links, and webhook posts that were delivered since. Where nothing is
-    -- known to be missing, those posts are still to be delivered.
-    FOREACH once IN ARRAY ARRAY['commit_leases', 'webhook_posts', 'ceremonies', 'link_relays'] LOOP
-        IF to_regclass(once) IS NOT NULL AND (went_back OR once <> 'webhook_posts') THEN
+    -- links.
+    FOREACH once IN ARRAY ARRAY['commit_leases', 'ceremonies', 'link_relays'] LOOP
+        IF to_regclass(once) IS NOT NULL THEN
             EXECUTE format('DELETE FROM %I', once);
         END IF;
     END LOOP;

@@ -111,6 +111,21 @@ pub struct Hold {
     pub from: Version,
 }
 
+/// What was learned when the releases' page was last asked, for the owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// The newest there was, the day it was released, and when that was seen.
+    pub newest: Option<Version>,
+    pub date: Option<String>,
+    pub asked: Option<Moment>,
+    /// Since when it doesn't answer for all that wait.
+    pub no_answer: Option<Moment>,
+    /// Since when there is a newer one than ran here, where versions install
+    /// themselves and none did.
+    pub behind: Option<Moment>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Backups {
@@ -240,6 +255,9 @@ pub struct State {
     /// None: its owner wasn't asked yet.
     pub auto_update: Option<bool>,
     pub seen: Vec<Seen>,
+    pub look: Look,
+    /// The newest version that was tried and didn't get well.
+    pub update_failed: Option<Version>,
     pub backup: Backups,
     /// Restarts of parts that are stuck, by service.
     pub tries: BTreeMap<String, Tries>,
@@ -256,6 +274,7 @@ impl State {
             change: None,
             tries: BTreeMap::new(),
             say: None,
+            look: Look::default(),
             ..self.clone()
         }
     }

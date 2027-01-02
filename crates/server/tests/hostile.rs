@@ -593,12 +593,7 @@ async fn a_device_the_log_doesnt_list_gets_into_no_call() {
         ..Default::default()
     });
     let channel = change(&mut client, &owner, create).await.unwrap();
-    let call = || {
-        Request::JoinVoice(pb::JoinVoice {
-            channel,
-            ..Default::default()
-        })
-    };
+    let call = || Request::JoinVoice(pb::JoinVoice { channel });
     // The call server isn't there, which is asked only for who may.
     let may = client.request(call()).await;
     assert!(

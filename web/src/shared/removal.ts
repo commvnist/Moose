@@ -4,7 +4,7 @@
 import { changes } from "./expiry";
 import type { Action, ChatMessage, Invite, RecentMessages, Removal, Removed, View } from "./protocol";
 
-type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "vote" | "webhook" | "ref">;
+type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "vote" | "ref">;
 
 /// What the steps are taken with.
 export interface Hands {
@@ -45,7 +45,7 @@ async function sentBy(hands: Hands, member: string, since: number): Promise<Kept
     for (let read = 0; read < MOST_READ; ) {
       const { messages, more } = await hands.page(c.id, before);
       const recent = messages.filter((m) => m.serverTime >= since);
-      found.push(...recent.filter((m) => keys.has(m.sender) && !m.webhook));
+      found.push(...recent.filter((m) => keys.has(m.sender)));
       if (!more || recent.length < messages.length || messages.length === 0) break;
       read += messages.length;
       before = Math.min(...messages.map((m) => m.id));
@@ -88,7 +88,6 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
     .invites()
     .filter(works)
     .filter((i) => (removal.invites && i.maker === member) || (removal.cameBy && i.joined.some((j) => j.member === member)));
-  const webhooks = removal.webhooks ? (community()?.webhooks ?? []).filter((w) => w.maker === member) : [];
   const sent = removal.since === null ? [] : await sentBy(hands, member, removal.since);
 
   if (!out()) {
@@ -119,7 +118,6 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   for (const id of brought) attempt([{ kind: "ban", member: id, reason, suspend }]);
   // Those of someone removed or banned ended with that.
   attempt(links.filter((i) => hands.invites().some((now) => now.id === i.id && works(now))).map((i) => ({ kind: "revokeInvite", invite: i.id })));
-  attempt(webhooks.map((w) => ({ kind: "deleteWebhook", webhook: w.id })));
   // Messages before the edits and reactions that only show with one.
   const messages = sent.filter((m) => changes(m) === undefined);
   const others = sent.filter((m) => changes(m) !== undefined);
@@ -130,11 +128,9 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   const kept = new Set(messages.length ? (await sentBy(hands, member, removal.since!)).map(named) : []);
   const left = messages.filter((m) => kept.has(named(m))).length;
   const working = new Set(hands.invites().filter(works).map((i) => i.id));
-  const hooks = new Set((community()?.webhooks ?? []).map((w) => w.id));
   const undone = [
     ...counted(brought.filter((id) => !isBanned(id)).length, "other person", "other people"),
     ...counted(links.filter((i) => working.has(i.id)).length, "invite link", "invite links"),
-    ...counted(webhooks.filter((w) => hooks.has(w.id)).length, "webhook", "webhooks"),
     ...counted(left, "message", "messages"),
   ];
   const why =

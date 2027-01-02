@@ -27,7 +27,6 @@ use moose_log::community::Community;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::account::Failure;
@@ -545,7 +544,7 @@ async fn round(
 ) -> Result<(), ServerError> {
     let unnoted = app.doors.unnoted.swap(false, Ordering::Relaxed);
     if unnoted || looked.is_none_or(|at| at.elapsed() >= DEALINGS) {
-        // Those only other processes have served so far among them.
+        // Those not loaded yet among them.
         let all = app.spaces.all_stored().await;
         let hosts = crate::servers::dealt_with(app).await?;
         note(app, &hosts).await?;
@@ -590,8 +589,7 @@ async fn round(
     let Some(ours) = ours else {
         return Ok(());
     };
-    // Each server is greeted by one of the processes. The first tries come
-    // soon: Caddy may take this server's new door a moment after it starts.
+    // The first tries come soon: Caddy may take this server's new door a moment after it starts.
     let room = AT_ONCE.saturating_sub(greeting.now.len());
     let under_way: Vec<String> = greeting.now.values().map(Host::to_string).collect();
     // Those that answered before first: they most likely do again.
@@ -1012,9 +1010,6 @@ async fn members_of(community: &CommunityService) -> HashSet<Vec<u8>> {
 /// by their entries.
 #[derive(Default)]
 struct Made {
-    webhook_spaces: Vec<i64>,
-    webhooks: Vec<i64>,
-    webhook_keys: Vec<i64>,
     invite_spaces: Vec<i64>,
     invites: Vec<i64>,
 }
@@ -1024,11 +1019,6 @@ impl Made {
         let space = community.space();
         let signed = |id: u64| i64::try_from(id).unwrap_or(i64::MAX);
         let add = |c: &Community| {
-            for &webhook in c.webhooks.keys() {
-                self.webhook_spaces.push(signed(space));
-                self.webhooks.push(signed(webhook));
-                self.webhook_keys.push(webhook_key(space, webhook));
-            }
             for i in c.invites.values() {
                 if !i.revoked
                     && (i.expires_at == 0 || i.expires_at >= now)
@@ -1042,25 +1032,6 @@ impl Made {
         };
         community.inspect(add).await;
     }
-}
-
-/// Where it is kept what door the service behind `webhook` of `space` knows:
-/// webhooks are numbered within their space, and those of this server's own
-/// community by that alone.
-pub(crate) fn webhook_key(space: u64, webhook: u64) -> i64 {
-    if space == 0 {
-        return i64::try_from(webhook).unwrap_or(i64::MAX);
-    }
-    let mut hash = Sha256::new();
-    hash.update(space.to_be_bytes());
-    hash.update(webhook.to_be_bytes());
-    let hash = hash.finalize();
-    i64::from_be_bytes(hash[..8].try_into().expect("8 bytes")) | i64::MIN
-}
-
-/// The keys of all of `space`'s.
-pub(crate) fn webhook_keys(space: u64, c: &Community) -> impl Iterator<Item = i64> {
-    c.webhooks.keys().map(move |w| webhook_key(space, *w))
 }
 
 /// Pulls back the door greeting times a clock that was ahead set to times
@@ -1120,7 +1091,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let domain = config.domain.to_string();
     let load = |space| {
         let (pool, here) = (pool.clone(), Some(config.domain.clone()));
-        CommunityService::load_space(pool, crate::bus::Events::local(1), space, None, here, None)
+        CommunityService::load_space(pool, crate::events::Events::new(1), space, None, here, None)
     };
     let community = load(0).await?;
     let barred = barred(&pool, &community).await?;
@@ -1205,22 +1176,6 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let since = kept
         .filter(|links| links.door.as_ref() == Some(&door))
         .map(|links| links.since as f64);
-    let webhooks: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM unnest($1::bigint[], $4::bigint[], $5::bigint[]) AS made (space, at, key)
-         JOIN governance_log l ON l.space = made.space AND l.sequence = made.at
-         LEFT JOIN webhook_doors d ON d.webhook = made.key
-         WHERE d.door_known IS DISTINCT FROM $2
-           AND ($3::float8 IS NULL OR l.appended_at < to_timestamp($3)) AND $6",
-    )
-    .bind(&links.webhook_spaces)
-    .bind(&door)
-    .bind(since)
-    .bind(&links.webhooks)
-    .bind(&links.webhook_keys)
-    // With bots off none is served as it is.
-    .bind(config.bots)
-    .fetch_one(&pool)
-    .await?;
     let invites: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM unnest($1::bigint[], $3::bigint[]) AS made (space, at)
          JOIN governance_log l ON l.space = made.space AND l.sequence = made.at
@@ -1239,7 +1194,6 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let mut lines = vec![
         format!("devices: {devices}"),
         format!("elsewhere: {elsewhere}"),
-        format!("webhooks: {webhooks}"),
         format!("invites: {invites}"),
         format!("banned: {banned}"),
     ];

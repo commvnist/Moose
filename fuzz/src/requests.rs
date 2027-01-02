@@ -18,27 +18,25 @@ use crate::reach::reached;
 use crate::records::Records;
 use crate::server::NOW;
 
-/// A `RedeemTicket`, the presentation signed by the ticket's device.
-pub const TICKET: u8 = 0;
 /// An `Auth`, the challenge signed by its device.
-pub const SIGN_IN: u8 = 1;
+pub const SIGN_IN: u8 = 0;
 /// A network's invite.
-pub const INVITE: u8 = 2;
+pub const INVITE: u8 = 1;
 /// A `TokenPayment` for as many as the tag says.
-pub const PAYMENT: u8 = 3;
+pub const PAYMENT: u8 = 2;
 /// A request's JSON after a byte that says which.
-pub const BODY: u8 = 4;
+pub const BODY: u8 = 3;
 /// A vault sent whole.
-pub const VAULT: u8 = 5;
+pub const VAULT: u8 = 4;
 /// An `InboxItem` its sender signs and posts.
-pub const ITEM: u8 = 6;
+pub const ITEM: u8 = 5;
 /// A post or a linked device's message as it is.
-pub const POSTED: u8 = 7;
+pub const POSTED: u8 = 6;
 /// What OPAQUE seals; which is in the tag.
-pub const PASSWORD: u8 = 8;
+pub const PASSWORD: u8 = 7;
 /// A `PublishKeyPackages`.
-pub const PACKAGES: u8 = 9;
-pub const KINDS: u8 = 10;
+pub const PACKAGES: u8 = 8;
+pub const KINDS: u8 = 9;
 
 pub const NONCE: [u8; 32] = [1; 32];
 pub const HERE: &str = "home.example";
@@ -57,7 +55,6 @@ pub fn requests(data: &[u8]) {
     for (tag, bytes) in Records(data).take(8) {
         let choice = tag / KINDS;
         match tag % KINDS {
-            TICKET => ticket(bytes),
             SIGN_IN => sign_in(bytes),
             INVITE => {
                 if let Some(invite) = network::Invite::parse(&String::from_utf8_lossy(bytes)) {
@@ -127,36 +124,6 @@ pub fn requests(data: &[u8]) {
                 }
             }
         }
-    }
-}
-
-fn ticket(bytes: &[u8]) {
-    let mut body = bytes.to_vec();
-    let mut holder = None;
-    if let Ok(mut redeem) = pb::RedeemTicket::decode(bytes) {
-        redeem
-            .identity_document
-            .iter_mut()
-            .for_each(people::document);
-        if let Some(presented) = &mut redeem.presentation
-            && let Ok(shown) = pb::TicketPresentation::decode(presented.body.as_slice())
-            && let Some(ticket) = shown.ticket
-            && let Ok(ticket) = pb::CallTicket::decode(ticket.body.as_slice())
-        {
-            holder = by_device(&ticket.device);
-            if let Some(holder) = holder {
-                let said = std::mem::take(&mut presented.body);
-                *presented = holder.device.sign(Purpose::TicketPresentation, said);
-            }
-        }
-        body = redeem.encode_to_vec();
-    }
-    if let Some((_, device, _)) = fuzzing::ticket(&body, &host(HERE), NOW) {
-        let holder = holder.expect("only its device can present it");
-        assert_eq!(device, holder.device.public());
-        reached("ticket");
-        let elsewhere = fuzzing::ticket(&body, &host("other.example"), NOW);
-        assert!(elsewhere.is_none(), "a ticket serves at two servers");
     }
 }
 
@@ -244,11 +211,8 @@ pub fn pages(data: &[u8]) {
                 if let Some((&status, body)) = bytes.split_first() {
                     let status = 400 + u16::from(status);
                     let wait = Some(u64::MAX);
-                    if let Some([pulled, relayed]) = fuzzing::refusals(status, body, wait) {
-                        assert!(pulled || !relayed, "one of two readers takes it");
-                        if relayed {
-                            reached("refusal");
-                        }
+                    if fuzzing::refused(status, body, wait) == Some(true) {
+                        reached("refusal");
                     }
                 }
             }

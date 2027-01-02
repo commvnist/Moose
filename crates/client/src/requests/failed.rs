@@ -21,7 +21,6 @@ const FAILURES_TOLD: usize = 3;
 /// What [`goes_again`] goes by.
 pub(crate) struct Standing {
     pub(crate) member: bool,
-    pub(crate) relaying: bool,
     pub(crate) catches_up: bool,
     pub(crate) giving_back: bool,
 }
@@ -45,7 +44,7 @@ pub(crate) fn goes_again(
         _ => return false,
     }
     match pending {
-        Pending::Auth => matches!(request, Request::OpenSpace(_)) && !at.relaying,
+        Pending::Auth => matches!(request, Request::OpenSpace(_)),
         Pending::Entries => !at.catches_up && !at.giving_back,
         // This device's own, which nobody asked for: its channels stay
         // closed to it until the log has it.

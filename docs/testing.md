@@ -17,7 +17,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 | `deploy/`, `scripts/install-test*` | `scripts/check.sh install` |
 | `android/`, or what the app's shell asks of the page | `scripts/check.sh android` |
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
-| what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`) | `scripts/check.sh fuzz` |
+| what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`, `crates/host/src/release`) | `scripts/check.sh fuzz` |
 | a lock file | `scripts/check.sh advisories` |
 
 ## The Rust tests
@@ -41,6 +41,16 @@ Each test gets a database of its own. `common::fresh_database()` copies one
 that was migrated once, instead of running every migration again;
 `common::empty_database()` gives one without a schema. The migrated one is
 named after the migrations' checksums, so a new migration makes a new one.
+
+## Measurements
+
+A test that takes minutes, or whose numbers someone has to read, is marked as
+ignored and left out of every ordinary run. `scripts/rust-tests.mjs` runs one
+when it is given its whole name, and shows what it prints:
+
+| Name | What it measures |
+|---|---|
+| `a_server_holds_a_thousand_members_with_three_devices_each` | one server process with 3,000 devices connected: signing in, a text reaching the last device, memory, a ban |
 
 ## Tests that stay fast
 

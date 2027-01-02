@@ -735,7 +735,7 @@ async fn endpoint_of(app: &App, session: &[u8]) -> Result<Option<String>, sqlx::
 /// Has the line of a subscription that changed or went look at it.
 fn look_again(app: &App, endpoint: Option<String>) {
     if let Some(line) = endpoint.as_deref().and_then(push_line::of_stored) {
-        push_line::tell(app, &line, push_line::News::Look);
+        app.lines.look(&line);
     }
 }
 
@@ -1035,10 +1035,7 @@ pub async fn after_message(
             continue;
         };
         if app.events.is_connected(space, &device) {
-            // One reached through its home is the home's to know of.
-            app.relay.if_not_streamed(device, space, || {
-                app.missed.waits(space, &device, m.channel, m.thread, why);
-            });
+            app.missed.waits(space, &device, m.channel, m.thread, why);
             continue;
         }
         if !fresh(&app.push.woken, &(space, device), kind) {

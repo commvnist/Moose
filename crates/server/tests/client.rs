@@ -241,9 +241,6 @@ struct Double {
     drop_group_behind: bool,
     /// New log entries are never announced.
     drop_entry_events: bool,
-    /// The texts and log entries the home relays from the hub arrive
-    /// altered, as a home that tampers with them would pass them on.
-    alter_relayed: bool,
     /// Live messages in the first channel arrive labelled as the second's.
     relabel: Option<(u64, u64)>,
     /// Texts as the server sent them, live or in a page of history: one
@@ -273,11 +270,6 @@ impl Double {
     /// The frame the device gets instead of `bytes`, if any.
     fn incoming(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut frame = pb::ServerFrame::decode(bytes).unwrap();
-        if let Some(Frame::FromHub(inner)) = &mut frame.frame
-            && self.alter_relayed
-        {
-            *inner = altered(inner);
-        }
         let hidden = |e: &Signed| {
             let (entry, _) = moose_core::community::open_entry(e).unwrap();
             self.hide_from.is_some_and(|from| entry.sequence >= from)
@@ -345,38 +337,6 @@ impl Double {
         }
         Some(frame.encode_to_vec())
     }
-}
-
-/// A frame from the hub with each text's envelope and each log entry's
-/// signature changed in their last byte.
-fn altered(bytes: &[u8]) -> Vec<u8> {
-    let flip = |bytes: &mut Vec<u8>| {
-        if let Some(last) = bytes.last_mut() {
-            *last ^= 1;
-        }
-    };
-    let mut frame = pb::ServerFrame::decode(bytes).unwrap();
-    match &mut frame.frame {
-        Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
-            pb::event::Event::EntryAppended(entry) => flip(&mut entry.signature),
-            pb::event::Event::Message(m) if !m.control => flip(&mut m.envelope),
-            _ => {}
-        },
-        Some(Frame::Response(pb::Response {
-            result: Some(reply),
-            ..
-        })) => match reply {
-            Reply::Entries(e) => e.entries.iter_mut().for_each(|x| flip(&mut x.signature)),
-            Reply::Messages(page) => page
-                .messages
-                .iter_mut()
-                .filter(|m| !m.control)
-                .for_each(|m| flip(&mut m.envelope)),
-            _ => {}
-        },
-        _ => {}
-    }
-    frame.encode_to_vec()
 }
 
 fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -777,14 +737,10 @@ impl Peer {
                 }
                 _ => {}
             }
-            // One that only ends a relay has no answer.
-            let ends = |t: &pb::ToHub| t.request.is_none() && t.part.is_empty();
-            if !matches!(&decoded.request, Some(Request::ToHub(t)) if ends(t)) {
-                self.unanswered().insert(
-                    (decoded.space, decoded.request_id),
-                    std::time::Instant::now(),
-                );
-            }
+            self.unanswered().insert(
+                (decoded.space, decoded.request_id),
+                std::time::Instant::now(),
+            );
             let sent = self.socket.send(WsMessage::Binary(frame.into())).await;
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
             match sent {
@@ -884,18 +840,7 @@ impl Peer {
 
     /// Notes which request `bytes`, as the server sent them, answer.
     fn answered(&mut self, bytes: &[u8]) {
-        let mut frame = pb::ServerFrame::decode(bytes).unwrap();
-        match frame.frame {
-            // Another server's answer, passed on for the space here.
-            Some(Frame::FromHub(theirs)) => {
-                frame.frame = pb::ServerFrame::decode(theirs.as_slice()).unwrap().frame;
-            }
-            Some(Frame::RelayEnded(_)) => {
-                let here = frame.space;
-                return self.unanswered().retain(|(space, _), _| *space != here);
-            }
-            _ => {}
-        }
+        let frame = pb::ServerFrame::decode(bytes).unwrap();
         if let Some(Frame::Response(response)) = frame.frame {
             let asked = self
                 .unanswered()
@@ -3196,11 +3141,15 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
         statement: Some(statement),
         new_document: Some(document_listing(&renewed, &[&renewed.device], 1)),
     });
-    let hook = create_webhook(general, b"token");
-    // An older server refuses the webhook for good, not for now.
+    let added = add_bot(
+        &Person::new(),
+        general,
+        moose_core::permissions::Permissions::VIEW_CHANNEL,
+    );
+    // An older server refuses the bot for good, not for now.
     for (case, by, change, older) in [
-        ("bots are off", &owner, hook.clone(), false),
-        ("bots are off, on an older server", &owner, hook, true),
+        ("bots are off", &owner, added.clone(), false),
+        ("bots are off, on an older server", &owner, added, true),
         ("new keys of who passes it on", &renewed, new_keys, false),
     ] {
         println!("{case}");
@@ -7790,7 +7739,7 @@ impl Peer {
 
     /// Joins the call and waits for its token.
     async fn join_call(&mut self, channel: u64) {
-        self.engine.join_call(channel, "", self.clock());
+        self.engine.join_call(channel, self.clock());
         self.until(|e| matches!(e, Event::CallToken { channel: c, .. } if *c == channel))
             .await;
     }
@@ -9738,7 +9687,7 @@ async fn those_in_a_call_go_on_hearing_each_other_once_their_conversation_moved(
     let room = [&mut alice_a, &mut bob_a].map(|p| p.in_space(space).device_key());
     for peer in [&mut alice_a, &mut bob_a] {
         let now = peer.clock();
-        peer.in_space(space).join_call(chat, "", now);
+        peer.in_space(space).join_call(chat, now);
         peer.until_in(space, |e| matches!(e, Event::CallToken { .. }))
             .await;
         peer.in_space(space).call_room(chat, &room, now);
@@ -9751,8 +9700,7 @@ async fn those_in_a_call_go_on_hearing_each_other_once_their_conversation_moved(
     let root = bob_a.in_space(space).root_hash().unwrap();
     let to = bob_b.copy_ready(HOME_A, space, root).await;
     let now = bob_a.clock();
-    let manual = pb::MoveReason::Manual;
-    assert!(bob_a.in_space(space).move_hub(HOME_B, to, manual, now));
+    assert!(bob_a.in_space(space).move_hub(HOME_B, to, now));
     let moved = Event::Moved {
         domain: HOME_B.into(),
         space: to,
@@ -9807,11 +9755,7 @@ async fn a_conversation_moved_to_a_members_home_keeps_its_history_and_members() 
     let root = bob_a.in_space(space).root_hash().unwrap();
     let to = bob_b.copy_ready(HOME_A, space, root).await;
     let now = bob_a.clock();
-    assert!(
-        bob_a
-            .in_space(space)
-            .move_hub(HOME_B, to, pb::MoveReason::Manual, now)
-    );
+    assert!(bob_a.in_space(space).move_hub(HOME_B, to, now));
     let moved = Event::Moved {
         domain: HOME_B.into(),
         space: to,
@@ -10086,286 +10030,6 @@ async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
         matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
         "{failed:?}"
     );
-}
-
-// -- Relaying through the home ----------------------------------------------------
-
-/// Bob's device reaches a conversation hosted at a.example through his
-/// home, b.example, alone: texts and changes go both ways. What the home
-/// passes on is checked as if from the hub: texts and entries it alters
-/// are shown and taken by no one, and the relay goes on.
-#[tokio::test]
-async fn a_conversation_reached_through_the_home_is_checked_as_from_the_hub() {
-    let (all, _alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
-    let mut engine = bob_a.take_space(space);
-    drop(bob_a);
-    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
-    make_home_account(&all[1], &bob, "bob").await;
-    let root = engine.root_hash().unwrap();
-    let replica = bob_b.replica_ready(HOME_A, space, root).await;
-    engine.relay_through(HOME_B, replica).unwrap();
-    engine.open_space(bob_b.clock());
-    bob_b.spaces.push(engine);
-    bob_b
-        .until_in(replica, |e| *e == Event::SignedIn { member: true })
-        .await;
-
-    let now = alice_a.clock();
-    alice_a.in_space(space).send_text(chat, "one", now);
-    alongside(&mut alice_a, bob_b.text_in(replica, chat, "one")).await;
-    let now = bob_b.clock();
-    bob_b.in_space(replica).send_text(chat, "hi", now);
-    bob_b.text_in(replica, chat, "hi").await;
-    alongside(&mut bob_b, alice_a.text_in(space, chat, "hi")).await;
-
-    // The home alters what it passes on.
-    bob_b.double.alter_relayed = true;
-    let held = bob_b.in_space(replica).log().len();
-    let now = alice_a.clock();
-    alice_a.in_space(space).send_text(chat, "two", now);
-    alice_a.text_in(space, chat, "two").await;
-    let now = alice_a.clock();
-    assert!(alice_a.in_space(space).change(invite(b"later"), now));
-    let grown = held + 1;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while alice_a.in_space(space).log().len() < grown {
-        assert!(tokio::time::Instant::now() < deadline, "no invite in 20 s");
-        alice_a.run_for(Duration::from_millis(100)).await;
-    }
-    bob_b.run_for(Duration::from_secs(2)).await;
-    assert_eq!(bob_b.in_space(replica).log().len(), held);
-    assert!(
-        !bob_b
-            .space_events
-            .iter()
-            .any(|(_, e)| matches!(e, Event::Message(m) if m.text == "two")),
-        "an altered text is shown to no one"
-    );
-
-    // Passed on as the hub sent it, the next text and the entry are taken.
-    bob_b.double.alter_relayed = false;
-    let now = alice_a.clock();
-    alice_a.in_space(space).send_text(chat, "three", now);
-    alongside(&mut alice_a, bob_b.text_in(replica, chat, "three")).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while bob_b.in_space(replica).log().len() < grown {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the entry not taken in 20 s"
-        );
-        bob_b.run_for(Duration::from_millis(100)).await;
-    }
-    assert_eq!(bob_b.in_space(replica).log(), alice_a.in_space(space).log());
-}
-
-/// A device that reaches the conversation through its home weighs the
-/// same contenders as on its own connection to the hub.
-#[tokio::test]
-async fn placement_weighs_the_hub_not_the_home_while_relayed() {
-    let (_all, _alice, mut alice_a, _bob, mut bob_a, space, _chat) =
-        conversation_across_homes().await;
-    let candidates = vec![HOME_B.to_string()];
-    let start = alice_a.clock();
-    let hours = 25;
-    for hours_ago in (0..=hours).rev() {
-        let at = start - hours_ago * 3_600_000;
-        alice_a
-            .in_space(space)
-            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
-        bob_a
-            .in_space(space)
-            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
-    }
-    let both = 2 * (hours as usize + 1);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while measurements_kept(bob_a.in_space(space)) < both {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "measurements not shared within 20 s"
-        );
-        alice_a.run_for(Duration::from_millis(100)).await;
-        bob_a.run_for(Duration::from_millis(100)).await;
-    }
-    let now = bob_a.clock();
-    let mut engine = bob_a.take_space(space);
-    engine.relay_through(HOME_B, 1).unwrap();
-    assert_eq!(engine.hub_contenders(&candidates, now), candidates);
-}
-
-// -- Placing a conversation by its members' round trips -------------------------
-
-/// A clock set back by hours, at once and again: what each device measures then
-/// reaches the other, as its texts do.
-#[tokio::test]
-async fn what_is_measured_after_a_clock_was_set_back_is_shared() {
-    let (_all, _alice, mut alice, _bob, mut bob, space, chat) = conversation_across_homes().await;
-    let now = alice.clock();
-    alice.in_space(space).send_text(chat, "before", now);
-    let trips = [(HOME_A.to_owned(), 150), (HOME_B.to_owned(), 20)];
-    let mut both = 0;
-    for hours in [0u64, 30, 20, 10] {
-        for peer in [&mut alice, &mut bob] {
-            peer.clock_ahead_ms = (hours * 3_600_000).wrapping_neg();
-            let at = peer.clock();
-            peer.in_space(space).tick(at);
-            assert!(peer.in_space(space).measure_due(at));
-            peer.in_space(space).measure(&trips, at);
-        }
-        both += 2;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let kept = [&mut alice, &mut bob].map(|p| measurements_kept(p.in_space(space)));
-            if kept == [both; 2] {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{hours} hours back: {kept:?} of {both} shared"
-            );
-            alice.run_for(Duration::from_millis(100)).await;
-            bob.run_for(Duration::from_millis(100)).await;
-        }
-    }
-}
-
-/// The round trips `engine` keeps, its own and other devices' alike.
-fn measurements_kept(engine: &Engine) -> usize {
-    pb::ClientState::decode(engine.snapshot().as_slice())
-        .unwrap()
-        .measurements
-        .len()
-}
-
-/// `server`'s load card, named `domain`, checked against its server key
-/// and its clock.
-async fn load_card(server: &TestServer, domain: &str) -> pb::LoadCard {
-    let body = reqwest::get(format!("http://{}/.well-known/moose/load", server.addr))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let signed = pb::Signed::decode(body).unwrap();
-    let card = server
-        .app
-        .server
-        .public()
-        .verify(moose_core::keys::Purpose::LoadCard, &signed)
-        .expect("signed by the server key");
-    let card = pb::LoadCard::decode(card).unwrap();
-    assert_eq!(card.domain, domain);
-    assert!(
-        card.at.abs_diff(now_ms() / 1000) <= moose_core::placement::CARD_FRESH,
-        "{card:?}"
-    );
-    card
-}
-
-/// Alice's and Bob's devices share a day of round trips by which Bob's
-/// home, b.example, is far nearer than a.example, which hosts their
-/// conversation. Each takes the other's, both name b.example, and the one
-/// whose turn it is moves the conversation there for placement, after
-/// reading b.example's load card; both follow it.
-#[tokio::test]
-async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_there() {
-    let (all, alice, mut alice_a, bob, mut bob_a, space, _chat) = conversation_across_homes().await;
-    let b = &all[1];
-    let bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
-    make_home_account(b, &bob, "bob").await;
-    let candidates = vec![HOME_B.to_string()];
-    // Bob's state now, as a device of his that is away would keep it.
-    let away = bob_a.in_space(space).snapshot();
-    let start = alice_a.clock();
-    let hours = 25;
-    for hours_ago in (0..=hours).rev() {
-        let at = start - hours_ago * 3_600_000;
-        alice_a
-            .in_space(space)
-            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
-        bob_a
-            .in_space(space)
-            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
-    }
-    let both = 2 * (hours as usize + 1);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while measurements_kept(alice_a.in_space(space)) < both
-        || measurements_kept(bob_a.in_space(space)) < both
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "measurements not shared within 20 s"
-        );
-        alice_a.run_for(Duration::from_millis(100)).await;
-        bob_a.run_for(Duration::from_millis(100)).await;
-    }
-    // The device that was away reads what it missed from the history.
-    let mut back = Peer::at(&all[0], HOME_A, &bob, "bob@b.example").await;
-    let mut engine = Engine::restore(&away, HOME_A).unwrap();
-    engine.open_space(back.clock());
-    back.spaces.push(engine);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while measurements_kept(back.in_space(space)) == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no measurement read from the history within 20 s"
-        );
-        back.run_for(Duration::from_millis(100)).await;
-    }
-    drop(back);
-
-    // The test process runs every test at once, so the CPU its card gives
-    // says nothing of b.example's: the card counts as having room.
-    let card = load_card(b, HOME_B).await;
-    let loads = [(
-        HOME_B.to_string(),
-        moose_core::placement::Load {
-            at: card.at,
-            cpu_spare_pct: 100,
-        },
-    )];
-    let now = alice_a.clock();
-    for peer in [&mut alice_a, &mut bob_a] {
-        assert_eq!(
-            peer.in_space(space).hub_contenders(&candidates, now),
-            candidates
-        );
-    }
-    let alice_turn = alice_a.in_space(space).hub_choice(&candidates, &loads, now);
-    let bob_turn = bob_a.in_space(space).hub_choice(&candidates, &loads, now);
-    assert_eq!(
-        [alice_turn.clone(), bob_turn.clone()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(),
-        candidates,
-        "one device's turn"
-    );
-    let (mover, follower, mut mover_b) = if alice_turn.is_some() {
-        let alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
-        (&mut alice_a, &mut bob_a, alice_b)
-    } else {
-        (&mut bob_a, &mut alice_a, bob_b)
-    };
-    let root = mover.in_space(space).root_hash().unwrap();
-    let to = mover_b.copy_ready(HOME_A, space, root).await;
-    let now = mover.clock();
-    assert!(
-        mover
-            .in_space(space)
-            .move_hub(HOME_B, to, pb::MoveReason::Placement, now)
-    );
-    let moved = Event::Moved {
-        domain: HOME_B.into(),
-        space: to,
-    };
-    mover.until_in(space, |e| *e == moved).await;
-    alongside(mover, follower.until_in(space, |e| *e == moved)).await;
-    let entry = follower.in_space(space).log().last().unwrap().clone();
-    let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
-    let Some(Change::HubMove(m)) = entry.change else {
-        panic!("the last entry is {entry:?}");
-    };
-    assert_eq!(m.reason, pb::MoveReason::Placement as i32);
 }
 
 #[tokio::test]
@@ -11548,183 +11212,6 @@ async fn a_server_with_bots_off_refuses_adding_one() {
     );
 }
 
-// -- Webhooks -----------------------------------------------------------------
-
-fn create_webhook(channel: u64, token: &[u8]) -> Change {
-    use sha2::Digest;
-    Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(token).to_vec(),
-        relay_bot: vec![],
-    })
-}
-
-/// Posts `body` to webhook `id` with `token`; answers the status.
-async fn post_hook(server: &TestServer, id: u64, token: &[u8], body: &str) -> u16 {
-    use base64::Engine as _;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{id}/{token}", server.addr))
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
-/// Makes a webhook in `channel` by the owner's engine; returns its id.
-async fn made_webhook(peer: &mut Peer, channel: u64, token: &[u8]) -> u64 {
-    assert!(
-        peer.engine
-            .change(create_webhook(channel, token), peer.clock())
-    );
-    loop {
-        peer.run_for(Duration::from_millis(50)).await;
-        if let Some(id) = peer
-            .engine
-            .community()
-            .and_then(|c| c.webhooks.keys().next_back().copied())
-        {
-            return id;
-        }
-    }
-}
-
-async fn waiting_posts(server: &TestServer) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_webhook_takes_posts_only_with_its_current_token() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"first token").await;
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"deploy done"}"#).await,
-        204
-    );
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"text":"slack form"}"#).await,
-        204
-    );
-    assert_eq!(waiting_posts(&server).await, 2);
-    assert_eq!(
-        post_hook(&server, id, b"wrong token", r#"{"content":"x"}"#).await,
-        404
-    );
-    assert_eq!(
-        post_hook(&server, id + 1000, b"first token", r#"{"content":"x"}"#).await,
-        404
-    );
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"   "}"#).await,
-        400
-    );
-    let long = format!(r#"{{"content":"{}"}}"#, "x".repeat(4001));
-    assert_eq!(post_hook(&server, id, b"first token", &long).await, 400);
-    let huge = format!(r#"{{"content":"{}"}}"#, "x".repeat(17 * 1024));
-    assert_eq!(post_hook(&server, id, b"first token", &huge).await, 413);
-    // A new token retires the old URL.
-    use sha2::Digest;
-    let rotate = Change::RotateWebhook(pb::RotateWebhook {
-        webhook: id,
-        token_hash: sha2::Sha256::digest(b"second token").to_vec(),
-    });
-    assert!(owner_peer.engine.change(rotate, owner_peer.clock()));
-    let rotated = loop {
-        owner_peer.run_for(Duration::from_millis(50)).await;
-        if post_hook(&server, id, b"second token", r#"{"content":"after"}"#).await == 204 {
-            break true;
-        }
-    };
-    assert!(rotated);
-    assert_eq!(
-        post_hook(&server, id, b"first token", r#"{"content":"x"}"#).await,
-        404
-    );
-    // Past the burst, posts are refused for a while.
-    let mut statuses = Vec::new();
-    for _ in 0..12 {
-        statuses.push(post_hook(&server, id, b"second token", r#"{"content":"spam"}"#).await);
-    }
-    assert!(statuses.contains(&429), "{statuses:?}");
-}
-
-#[tokio::test]
-async fn no_more_posts_wait_than_may_when_many_come_at_once() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    sqlx::query(
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
-         SELECT $1, $2, 'x', extract(epoch FROM now())::bigint FROM generate_series(1, 99)",
-    )
-    .bind(id as i64)
-    .bind(general as i64)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    // Holds every post back until all of them are there.
-    let mut held = server.pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
-        .execute(&mut *held)
-        .await
-        .unwrap();
-    let posts = futures_util::future::join_all(
-        (0..8).map(|_| post_hook(&server, id, b"token", r#"{"content":"x"}"#)),
-    );
-    let let_go = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        held.commit().await.unwrap();
-    };
-    let (statuses, ()) = tokio::join!(posts, let_go);
-    let taken = statuses.iter().filter(|s| **s == 204).count();
-    assert_eq!(
-        (taken, waiting_posts(&server).await),
-        (1, 100),
-        "{statuses:?}"
-    );
-}
-
-/// Whoever made a webhook knows its address, so it is a way in for them.
-#[tokio::test]
-async fn a_webhook_takes_nothing_while_its_makers_account_is_suspended() {
-    use moose_server::operator;
-    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    make_home_account(&server, &owner, "owner").await;
-    let post = async || post_hook(&server, id, b"token", r#"{"content":"x"}"#).await;
-    operator::suspend(&server.pool, "owner").await.unwrap();
-    assert_eq!(post().await, 404);
-    operator::resume(&server.pool, "owner").await.unwrap();
-    assert_eq!(post().await, 204);
-}
-
-#[tokio::test]
-async fn a_server_with_bots_off_takes_no_webhooks() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    assert!(
-        owner_peer
-            .engine
-            .change(create_webhook(general, b"t"), owner_peer.clock())
-    );
-    let failed = owner_peer
-        .until(|e| matches!(e, Event::Failed { .. }))
-        .await;
-    assert!(
-        format!("{failed:?}").contains("sudo moose set MOOSE_BOTS=yes"),
-        "{failed:?}"
-    );
-    // Every hook path is unknown, whatever it names.
-    assert_eq!(post_hook(&server, 1, b"t", r#"{"content":"x"}"#).await, 404);
-}
-
-/// A bot signed in and added to `channel` with View, Send and Read History,
-/// listing the command `weather`; its peer and command secret.
 async fn bot_in(
     server: &TestServer,
     owner_peer: &mut Peer,
@@ -11751,146 +11238,6 @@ async fn stored_messages(server: &TestServer, channel: u64) -> i64 {
         .fetch_one(&server.pool)
         .await
         .unwrap()
-}
-
-#[tokio::test]
-async fn a_webhook_post_shows_once_when_two_member_apps_may_relay_it() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let alice = Person::new();
-    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
-    alongside(&mut owner_peer, alice_peer.ready(general)).await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    alongside(&mut owner_peer, alice_peer.at_head(id)).await;
-    let before = stored_messages(&server, general).await;
-    for n in 0..3 {
-        let body = format!(r#"{{"content":"post {n}"}}"#);
-        assert_eq!(post_hook(&server, id, b"token", &body).await, 204);
-    }
-    for n in 0..3 {
-        let body = format!("post {n}");
-        let seen = alongside(&mut owner_peer, alice_peer.text(general, &body)).await;
-        assert_eq!(seen.webhook, Some(id));
-        let seen = alongside(&mut alice_peer, owner_peer.text(general, &body)).await;
-        assert_eq!(seen.webhook, Some(id));
-    }
-    // Both apps keep running: neither sends a post the other sent.
-    alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(2))).await;
-    assert_eq!(stored_messages(&server, general).await, before + 3);
-    assert_eq!(waiting_posts(&server).await, 0);
-    let again = |p: &Peer| {
-        p.events
-            .iter()
-            .filter(|e| matches!(e, Event::Message(m) if m.text.starts_with("post ")))
-            .count()
-    };
-    assert_eq!((again(&owner_peer), again(&alice_peer)), (0, 0));
-}
-
-/// Whoever made a webhook knows its URL: it stops with their ban, also
-/// where the one banning may not delete webhooks, and starts again for
-/// whoever gives it a new one.
-#[tokio::test]
-async fn a_webhook_takes_no_posts_while_its_maker_is_banned() {
-    use sha2::Digest;
-    let (server, owner, owner_peer, general) = set_up_with_bots().await;
-    drop(owner_peer);
-    let (mut admin, _) = Client::login(&server, &owner).await;
-    let mallory = Person::new();
-    let (mut theirs, _) = Client::login(&server, &mallory).await;
-    submitted(&mut theirs, &mallory, join(&mallory, b"welcome")).await;
-    let manage = moose_core::permissions::Permissions::MANAGE_CHANNELS.0;
-    given_role(&mut admin, &owner, &mallory, manage).await;
-    let hook = submitted(&mut theirs, &mallory, create_webhook(general, b"theirs")).await;
-    let post = r#"{"content":"hi"}"#;
-    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 204);
-    let ban = Change::Ban(pb::Ban {
-        member: mallory.id().to_vec(),
-        ..Default::default()
-    });
-    submitted(&mut admin, &owner, ban).await;
-    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 404);
-    let rotate = Change::RotateWebhook(pb::RotateWebhook {
-        webhook: hook,
-        token_hash: sha2::Sha256::digest(b"new").to_vec(),
-    });
-    submitted(&mut admin, &owner, rotate).await;
-    assert_eq!(post_hook(&server, hook, b"new", post).await, 204);
-}
-
-#[tokio::test]
-async fn a_webhook_named_for_a_bot_is_relayed_by_the_bot_alone() {
-    use sha2::Digest;
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let (bot, mut bot_peer, _) = bot_in(&server, &mut owner_peer, general).await;
-    let create = Change::CreateWebhook(pb::CreateWebhook {
-        channel: general,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(b"token").to_vec(),
-        relay_bot: bot.identity.public().to_vec(),
-    });
-    assert!(owner_peer.engine.change(create, owner_peer.clock()));
-    let id = loop {
-        owner_peer.run_for(Duration::from_millis(50)).await;
-        if let Some(id) = owner_peer
-            .engine
-            .community()
-            .and_then(|c| c.webhooks.keys().next_back().copied())
-        {
-            break id;
-        }
-    };
-    assert_eq!(
-        post_hook(&server, id, b"token", r#"{"content":"built"}"#).await,
-        204
-    );
-    let seen = alongside(&mut bot_peer, owner_peer.text(general, "built")).await;
-    assert_eq!(seen.sender, bot.identity.public());
-    assert_eq!(seen.webhook, Some(id));
-
-    // Bots don't go to a community that moved here: it is said, and nothing is
-    // taken that nobody would pass on.
-    drop((owner_peer, bot_peer));
-    let server = server
-        .restart_after(async |pool| {
-            for sql in [
-                "INSERT INTO spaces (id, creator, kind) SELECT 77, identity_key, 0 FROM identities LIMIT 1",
-                "UPDATE governance_log SET space = 77",
-            ] {
-                sqlx::query(sql).execute(pool).await.unwrap();
-            }
-        })
-        .await;
-    let post = r#"{"content":"built"}"#;
-    assert_eq!(post_hook(&server, id, b"token", post).await, 503);
-}
-
-#[tokio::test]
-async fn a_post_in_a_community_that_moved_here_is_passed_on_by_a_members_app() {
-    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    drop(owner_peer);
-    let server = server
-        .restart_after(async |pool| {
-            for sql in [
-                "INSERT INTO spaces (id, creator, kind) SELECT 77, identity_key, 0 FROM identities LIMIT 1",
-                "UPDATE governance_log SET space = 77",
-            ] {
-                sqlx::query(sql).execute(pool).await.unwrap();
-            }
-        })
-        .await;
-    let keys = || keys_for(&owner, &owner.device, owner.document(1, vec![]));
-    let mut peer = Peer::connect(&server, keys(), Intent::SignIn).await;
-    let mut moved = Engine::in_space(keys(), DOMAIN, 77, Intent::SignIn).unwrap();
-    moved.open_space(peer.clock());
-    peer.spaces.push(moved);
-    peer.until_in(77, |e| matches!(e, Event::ChannelReady { .. }))
-        .await;
-    let post = r#"{"content":"built"}"#;
-    assert_eq!(post_hook(&server, id, b"token", post).await, 204);
-    let seen = peer.text_in(77, general, "built").await;
-    assert_eq!(seen.webhook, Some(id));
-    assert_eq!(waiting_posts(&server).await, 0);
 }
 
 #[tokio::test]
@@ -11948,44 +11295,6 @@ async fn a_command_for_a_bot_that_never_connected_is_refused_and_not_sent() {
         .await;
     owner_peer.run_for(Duration::from_millis(300)).await;
     assert_eq!(stored_messages(&server, general).await, before);
-}
-
-#[tokio::test]
-async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
-    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    // The owner's app would relay the posts this test leaves waiting.
-    owner_peer.engine.set_relaying(false, owner_peer.clock());
-    let id = made_webhook(&mut owner_peer, general, b"token").await;
-    let now = now_ms() as i64 / 1000;
-    for (webhook, received_at, content) in [
-        (id as i64, now, "fresh"),
-        (id as i64, now - 25 * 3600, "a day old"),
-        // An earlier entry, so a webhook since deleted.
-        (id as i64 - 1, now, "of no webhook"),
-        // Past the log the sweep reads: a webhook made while it runs.
-        (id as i64 + 1000, now, "of a newer webhook"),
-    ] {
-        sqlx::query(
-            "INSERT INTO webhook_posts (webhook, channel, content, received_at) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(webhook)
-        .bind(general as i64)
-        .bind(content)
-        .bind(received_at)
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    }
-    moose_server::webhooks::expire(&server.app).await.unwrap();
-    moose_server::webhooks::forget_removed(&server.app)
-        .await
-        .unwrap();
-    let left: Vec<String> =
-        sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
-            .fetch_all(&server.pool)
-            .await
-            .unwrap();
-    assert_eq!(left, ["fresh", "of a newer webhook"]);
 }
 
 #[tokio::test]
@@ -12367,6 +11676,82 @@ async fn noted(dir: &std::path::Path, message: &moose_bot::Incoming) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_bot_posts_one_text_and_says_why_one_cannot_go() {
+    use moose_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| {
+        matches!(e, moose_bot::Incoming::Ready { .. })
+    })
+    .await;
+    bot_reads(&mut owner_peer, &dir, card, general, P::VIEW_CHANNEL).await;
+    let config = moose_bot::Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: None,
+    };
+    let post = |channel: &str, text: String| {
+        let (dir, config, channel) = (dir.clone(), config.clone(), channel.to_owned());
+        async move {
+            let within = Duration::from_secs(60);
+            let posted = moose_bot::post(&dir, config, &channel, &text, within).await;
+            posted.map_err(|e| e.to_string())
+        }
+    };
+    // While the bot runs from the same folder.
+    let busy = moose_bot::post(
+        &dir,
+        config.clone(),
+        "general",
+        "hello",
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(busy, Err(moose_bot::BotError::Running(_))));
+    drop(outgoing);
+    task.await.unwrap().unwrap();
+
+    let refused = alongside(&mut owner_peer, post("general", "hello".into())).await;
+    assert!(refused.unwrap_err().contains("may not send"));
+    let none = alongside(&mut owner_peer, post("nowhere", "hello".into())).await;
+    assert!(none.unwrap_err().contains("no channel nowhere"));
+
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    let grant = Change::EditBot(pb::EditBot {
+        bot: moose_bot::State::load(&dir)
+            .unwrap()
+            .identity()
+            .as_bytes()
+            .to_vec(),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: may.0,
+        }],
+        card: None,
+    });
+    assert!(owner_peer.engine.change(grant, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    let before = stored_messages(&server, general).await;
+    let long = alongside(&mut owner_peer, post("general", "x".repeat(200_000))).await;
+    assert!(long.unwrap_err().contains("too long"));
+    // By name and by id, one after the other though asked at once.
+    let both = async {
+        tokio::join!(
+            post("#general", "disk full\n".into()),
+            post(&general.to_string(), "disk fine".into())
+        )
+    };
+    let (first, second) = alongside(&mut owner_peer, both).await;
+    first.unwrap();
+    second.unwrap();
+    owner_peer.text(general, "disk full").await;
+    owner_peer.text(general, "disk fine").await;
+    assert_eq!(stored_messages(&server, general).await, before + 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A way to `server`'s gateway that keeps back each request for history,

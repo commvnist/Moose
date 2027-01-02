@@ -60,7 +60,7 @@ sudo sh install.sh chat.example.org
 ```
 
 This installs the newest [release](https://github.com/commvnist/Moose/releases):
-the server (about 50 MB to download), then PostgreSQL, Valkey, LiveKit and
+the server (about 50 MB to download), then PostgreSQL, LiveKit and
 Caddy (about 210 MB). The script checks that the release is signed with the
 project's key before it uses any of it. Nobody has checked the script
 itself: [Checking what you run](#checking-what-you-run) says how you can,
@@ -136,8 +136,7 @@ Some settings people look for (all are [below](#every-setting)):
   your people mostly write each other directly. Of what is left, no one
   person or other server takes more than a share: what someone sent in
   conversations counts for 30 to 60 days, or until it disappears by itself
-  if that is sooner. It counts no longer once they delete it, or once
-  Valkey, which holds this in memory only, restarts. Files that others
+  if that is sooner. It counts no longer once they delete it. Files that others
   delete, or that go when a report is closed, go on counting for that time,
   since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
@@ -270,10 +269,9 @@ link there; in the desktop and Android apps, paste it where they ask for a
 server's address. The same goes for a browser whose data was cleared. An app put on an
 iPhone's home screen takes it along from the browser from iOS 17.2.
 
-Invite links made before stop working, so make new ones. So do the addresses
-of webhooks: give each service the new one, with what stands after the `/` in
-your link right after the server's name
-(`https://chat.example.org/<the 32 characters>/v1/…`). A bot needs the same.
+Invite links made before stop working, so make new ones. A bot needs the new
+address too: what stands after the `/` in your link goes right after the
+server's name (`https://chat.example.org/<the 32 characters>/v1/…`).
 
 **Other servers.** If your people share conversations with people on another
 server, that server has to get in too. The two tell each other by themselves,
@@ -296,20 +294,19 @@ it: without it, the friend couldn't answer. With it, the friend's app reaches
 your server as anyone with the link does. A new link reaches friends the next
 time your people's apps are open, while the old one still works. Someone from
 elsewhere who wants to add one of your people first needs the link, pasted
-under "Add a server", or your member adds them instead.
+under "Add a server".
 
 So a new link doesn't shut out your people's friends. If one of them gave the
 link away, whoever has them as a friend must remove or block them first, and
 you make the new link after that.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
-people's apps change over the next time they are open. Webhooks, bots and
-open invites don't: those with the old link in their address stop when it
-ends. So give webhooks and bots the new address and make new invites, give
-people's apps some days, then type `sudo moose private forget-old`. To do both
-at once, add `--now` to `new-link`: whoever's app isn't open at that moment
-then has to open the new link, and webhooks, bots and open invites stop until
-you have done the same for them.
+people's apps change over the next time they are open. Bots and open invites
+don't: those with the old link in their address stop when it ends. So give
+bots the new address and make new invites, give people's apps some days, then
+type `sudo moose private forget-old`. To do both at once, add `--now` to
+`new-link`: whoever's app isn't open at that moment then has to open the new
+link, and bots and open invites stop until you have done the same for them.
 
 If the server doesn't run with the new link, that change is undone: both links
 work, and the old one is still the one that counts. Each command says so. Type
@@ -835,9 +832,6 @@ in UTC. What Docker said during the last change is in
 They name another server only where you may have to talk to its owner, and a
 member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
-Valkey warns that "Memory overcommit must be enabled" as it starts. That is for
-those who have it save to the disk, which Moose doesn't, so leave it as it is.
-
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
 that. It has no limit by age, so a quiet server's logs can go back months,
 though `moose logs` shows 2 days. A part's log starts anew whenever its
@@ -1057,13 +1051,12 @@ backup is made. They are kept in `/opt/moose/.env`.
 | Setting | If not set | What it does |
 |---|---|---|
 | `MOOSE_OPEN_SIGNUP` | `false` | Whether anyone may make an account here without an invite |
-| `MOOSE_BOTS` | `false` | Whether admins may add bots and webhooks |
+| `MOOSE_BOTS` | `false` | Whether admins may add bots |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
 | `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
 | `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
-| `MOOSE_PROCESSES` | `1` | How many server processes share the load |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
 | `MOOSE_BACKUP_TIME` | `03:30` | When it is backed up each night, by the machine's clock; within half an hour after |
 | `MOOSE_BACKUP_WEEKS` | `4` | How many weeks back one backup of each week is kept, 1 to 104 |
@@ -1072,12 +1065,10 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
 | `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
 | `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
-| `MOOSE_RELAY` | `true` | Whether members' traffic to those conversations goes through this server |
 | `MOOSE_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
 | `MOOSE_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
 | `MOOSE_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
 | `MOOSE_CALLS_ON_443` | `no`; `yes` on servers installed since 0.16 | Whether [calls also work on networks that allow only web pages](#calls-on-restricted-networks) |
-| `MOOSE_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
 | `MOOSE_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
 | `MOOSE_NETWORK` |  | The invite of a network this server joined |
 | `MOOSE_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
@@ -1234,7 +1225,7 @@ come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
-wrote a message"). It keeps the sender of a pin list and of a webhook's or bot's
+wrote a message"). It keeps the sender of a pin list and of a bot's
 post. In a library it knows and
 keeps who published every message and file, also after their account here is
 deleted, and which files form one release. Of any other text sent signed in,
@@ -1269,8 +1260,7 @@ on every device, within seconds, and keeps it from signing in here until
 `sudo moose accounts resume ada`. Nothing is deleted. It ends at this server:
 the account keeps its place in communities, on this server and others, and
 what its devices hold. It is also taken out of calls this server holds,
-sends no friend requests to people here, and webhooks it made take nothing
-meanwhile. A bot it added goes on, as an account of its own.
+sends no friend requests to people here. A bot it added goes on, as an account of its own.
 
 What a changed app prepared before, to send to this server's community without
 a name or to open its files, is refused from that moment too. Files of
@@ -1317,7 +1307,7 @@ others too:
   afterwards isn't taken, as while suspended;
 - friend requests it sent and reports about it, until whoever has them
   deletes them;
-- webhooks and bots it made in communities, until someone deletes them there;
+- bots it made in communities, until someone removes them there;
 - what its own devices keep. For a device with remote wipe on, the server
   goes on holding the part it needs to open that, without a name or a key,
   for good: nobody can tell when the device is done with it. Ten wrong PINs
@@ -1384,7 +1374,7 @@ Each member may also send 600 texts an hour in a community, and a new member
 200: one who joined less than 24 hours ago and has no role. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
 more. One over the limit waits in the app and goes by itself, signed in, so the
-server sees its sender, and doesn't keep it. Bots, webhooks,
+server sees its sender, and doesn't keep it. Bots,
 deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
 each is only when it will be whole again, for an hour at most (a day for
@@ -1397,11 +1387,7 @@ vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
-memory only, so a restart of the server drops it. In a conversation on another
-server that the app reaches through yours, as it normally does
-(`MOOSE_RELAY`), a phone that loses its connection counts as connected for up
-to two minutes. Messages sent in that time may not notify it; the next one
-after it does. A message from another server
+memory only, so a restart of the server drops it. A message from another server
 that comes just as yours restarts may wake nobody either; it is there once the
 app is opened.
 
@@ -1567,16 +1553,8 @@ newcomers for a day.
 
 ### More capacity
 
-To spread the load over several server processes, run
-`sudo moose set MOOSE_PROCESSES=2` (or more). They share events through
-Valkey, and updates keep the count.
-
-If you start the processes yourself, stop those of the old version before
-you start the first of a new one, or of an older one on the way back.
-They take turns bringing the database up to date. If you also run a Valkey
-of your own, turn off its saving and its log of slow commands (`--save ""
---appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
-of files each person sent lately, which is meant to be on no disk.
+One server process serves a server. A second one started on the same
+database stops at once and says so.
 
 If you run the database yourself, the server lets go of one that stops
 answering within about a minute. With a pooler such as PgBouncer between them,
@@ -1589,10 +1567,9 @@ an open file in the server process. As it starts, the server raises its
 limit to the most Docker allows and logs it ("open files"). Where that is
 low, the log warns "nearly out of open files" at four fifths of it; beyond
 it nobody else can connect. Where it is high, as Docker usually has it,
-other limits come first and the log doesn't warn of them: one process takes
+other limits come first and the log doesn't warn of them: the server takes
 about 28,000 connections through Caddy, and a machine with little memory
-fewer. More processes raise the first; only more memory helps with the
-second.
+fewer.
 
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that ever
@@ -1602,23 +1579,17 @@ members are online. Where Read Message History is off, a device that is away
 during the switch can't read what was written after somebody last joined or
 left while it was away, and nobody can give it those keys later.
 
-### Bots and webhooks
+### Bots
 
 A community's admins can add bots (members with keys of their own, run by
-whoever set them up with `moose-bot`) and incoming webhooks; see
-[bots.md](bots.md). Servers take neither until you turn them on:
-`sudo moose set MOOSE_BOTS=yes`.
+whoever set them up with `moose-bot`); see [bots.md](bots.md). Servers take
+none until you turn them on: `sudo moose set MOOSE_BOTS=yes`.
 
-While they are off, the server refuses adding a bot or making a webhook, and
-every webhook URL answers 404. Removing a bot and deleting a webhook always
-work, so turning the switch off again stops new ones without stranding the
-ones that exist.
+While they are off, the server refuses adding a bot. Removing a bot always
+works, so turning the switch off again stops new ones without stranding the
+ones that exist. The limit on bot messages (1 a second, bursts of 10) is
+counted per server process.
 
-Posts to a webhook reach the server unencrypted and wait in its database for
-a member's app, or the webhook's bot, to encrypt them into the channel: at
-most 100 per webhook, for at most a day. The server never logs a webhook
-URL, whose last part is its secret, and neither does the bundled Caddy. If
-you put another proxy in front, keep it from logging `/v1/hooks/` paths, and
-the `access_token` in `/livekit/` ones. The limits on webhook posts (30 a
-minute each, bursts of 10) and bot messages (1 a second, bursts of 10)
-are counted per server process.
+If you put another proxy in front of the server, keep it from logging the
+`access_token` in `/livekit/` paths.
+

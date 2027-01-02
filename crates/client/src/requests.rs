@@ -30,8 +30,7 @@ pub(crate) mod unanswered;
 /// One engine's requests: what it asks the server, how often it may, what
 /// awaits an answer and the changes waiting to be submitted.
 pub(crate) struct Requests {
-    /// A replica is read from and no relay leads on to the hub
-    /// ([`Engine::is_reading`]): only reads are asked. The session sets it as
+    /// A replica is read from ([`Engine::is_reading`]): only reads are asked. The session sets it as
     /// it changes.
     reads_only: bool,
     /// Requests sent since the last read of a channel's messages.
@@ -359,7 +358,6 @@ impl Requests {
                     | Pending::PinLists { .. }
                     | Pending::Reports
                     | Pending::ReportMessage(_)
-                    | Pending::WebhookPosts
                     | Pending::Deletions { .. }
             )
         })

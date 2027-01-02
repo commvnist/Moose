@@ -4,6 +4,7 @@ use crate::{
     backup, copies, key,
     machine::Machine,
     output::{Exit, Talk, Trouble},
+    release,
     words::{self, Command, Work},
 };
 
@@ -26,6 +27,7 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::BackupCopy(what) => return copies::command(machine, &what),
         Command::Work(Work::Backup) => return backup::work(machine),
         Command::Work(Work::Copies) => return copies::work(machine),
+        Command::AutoUpdate { on } => return release::auto_update(machine, on),
         _ => {
             return talk.trouble(&Trouble::as_before(
                 "This program can't do that yet: sudo moose does",

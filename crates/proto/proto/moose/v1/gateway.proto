@@ -15,12 +15,13 @@ package moose.v1;
 
 import "moose/v1/identity.proto";
 import "moose/v1/community.proto";
-import "moose/v1/servers.proto";
 
 // Every frame names the space it is about: 0 is the server's community,
 // any other a conversation hosted beside it. A connection signs in once
 // (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
+  reserved 37, 40;
+  reserved "call_presence", "to_hub";
   uint64 request_id = 1;
   uint64 space = 2;
   oneof request {
@@ -51,10 +52,8 @@ message ClientFrame {
     ClaimCommit claim_commit = 34;
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
-    CallPresence call_presence = 37;
     MoveSpace move_space = 38;
     KeepReplica keep_replica = 39;
-    ToHub to_hub = 40;
     SetWake set_wake = 50;
     SetReportKey set_report_key = 60;
     GetReportKeys get_report_keys = 61;
@@ -62,7 +61,6 @@ message ClientFrame {
     GetReports get_reports = 63;
     CloseReport close_report = 64;
     GetSendTokens get_send_tokens = 70;
-    GetWebhookPosts get_webhook_posts = 80;
     LeaveReport leave_report = 90;
     GatherReports gather_reports = 91;
     SetStatus set_status = 100;
@@ -77,57 +75,18 @@ message ClientFrame {
     GetSets get_sets = 131;
     DropSet drop_set = 132;
   }
+  reserved 80;
 }
 
 message ServerFrame {
+  reserved 5, 6;
+  reserved "from_hub", "relay_ended";
   oneof frame {
     Challenge challenge = 1;
     Response response = 2;
     Event event = 3;
-    bytes from_hub = 5;          // a ServerFrame from the hub, as it sent it (ToHub)
-    RelayEnded relay_ended = 6;  // ToHub
   }
   uint64 space = 4; // the space the reply or event is about
-}
-
-// What a device signs (Purpose: hub request) for its home to pass on to a
-// conversation's hub. `frame` is the request as the device would send it
-// to the hub directly, its space `space`. The hub refuses it
-// RELAY_UNSIGNED unless `device_key` signed it for this hub and space, and
-// once its nonce was seen; CLOCK more than 5 minutes from its own clock.
-message HubRequest {
-  string hub = 1;          // the hub's domain
-  uint64 space = 2;        // the conversation's id at the hub
-  ClientFrame frame = 3;
-  uint64 time = 4;         // Unix seconds
-  bytes nonce = 5;         // 16 random bytes, never sent again
-  bytes device_key = 6;
-}
-
-// On a frame naming a replica this server keeps for the device's own
-// account (its id here): passes `request`, a signed HubRequest naming that
-// replica's hub, on to the hub, and answers with the hub's reply in
-// `from_hub`. The first, an OpenSpace, opens the relay: the hub's Ready
-// and every event of the conversation for this device follow in
-// `from_hub`, in the order the hub sent them, each reply before the
-// events after the request it answers. A request whose encoding passes
-// the frame limit goes in parts, each frame carrying the next in `part`,
-// with `more` on all but the last; the whole is answered once. A ToHub
-// with neither ends the relay. Refused NOT_FOUND for a replica this server
-// doesn't keep or whose log doesn't name the account a member,
-// NOT_PERMITTED where relaying is off.
-message ToHub {
-  Signed request = 1;
-  bytes part = 2;
-  bool more = 3;
-}
-
-// The relay of this space to its hub ended: the hub couldn't be reached,
-// stopped answering, or the relay was replaced. Requests in flight have
-// unknown outcomes, as on a dropped connection; open it again, or reach
-// the hub directly.
-message RelayEnded {
-  string reason = 1;
 }
 
 message Challenge {
@@ -606,12 +565,7 @@ message SendMessage {
   // may mention; MENTION_ALL also @everyone and members of any role.
   // Without it a sealed message is stored and wakes no one by `wake`.
   TokenPayment mention_payment = 32;
-  // The webhook post (GetWebhookPosts) this message relays, or 0. The
-  // server deletes the post with the message's storing; a post already
-  // gone (relayed by another device, expired, its webhook deleted) answers
-  // ALREADY_DONE and stores nothing. NOT_PERMITTED unless the sender may
-  // relay that webhook and the channel is its channel.
-  uint64 webhook_post = 40;
+  reserved 40;
   // What lets this message's sender, and nobody else, have the server
   // delete it later: SHA-256("moose.v1 delete-tag" || secret), where
   // `secret` is made from the sender's identity key and the message's ref
@@ -624,7 +578,7 @@ message SendMessage {
   // that stores this one. NOT_PERMITTED, storing nothing, when one isn't
   // shown to be the sender's. Such a message may come from any reader,
   // passes slow mode, wakes nobody, and shows nothing but the deletion.
-  // MALFORMED with `control`, `pins`, `webhook_post` or attachments.
+  // MALFORMED with `control`, `pins` or attachments.
   //
   // One that takes back nothing of its sender's that was still here is a
   // text like any other: its sender must be allowed to send, and slow mode
@@ -684,7 +638,7 @@ message Wake {
 // POST /v1/push/wake). The home is the member's home as the log names it.
 // Replaces the device's earlier one in this space; an empty token removes
 // it. NOT_PERMITTED for a device that isn't a member's here; MALFORMED for
-// a token that isn't 40 bytes. A home relays it to a hub.
+// a token that isn't 40 bytes.
 message SetWake {
   bytes token = 1; // from the home's POST /v1/push/tokens
   WakeLevel level = 2;
@@ -917,6 +871,8 @@ message Groups {
 }
 
 message Response {
+  reserved 31;
+  reserved "call_ticket";
   uint64 request_id = 1;
   oneof result {
     Error error = 2;
@@ -941,13 +897,11 @@ message Response {
     CommitLease commit_lease = 28;
     Segments segments = 29;
     Groups groups = 30;
-    CallTicketIssued call_ticket = 31;
     MoveState move_state = 32;
     ReplicaState replica_state = 33;
     ReportKeys report_keys = 60;
     Reports reports = 61;
     SendTokens send_tokens = 70;
-    WebhookPosts webhook_posts = 80;
     GatheredReports gathered_reports = 90;
     StatusKept status_kept = 100;
     Statuses statuses = 101;
@@ -957,6 +911,7 @@ message Response {
     SetOpened set_opened = 130;
     Sets sets = 131;
   }
+  reserved 80;
 }
 
 // -- Sealed sending (decision record 0006) -----------------------------------
@@ -1144,6 +1099,8 @@ message Error {
 }
 
 enum ErrorCode {
+  reserved 19, 20, 21, 27;
+  reserved "ERROR_CODE_TICKET_EXPIRED", "ERROR_CODE_TICKET_FORGED", "ERROR_CODE_TICKET_NOT_SERVED", "ERROR_CODE_RELAY_UNSIGNED";
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_MALFORMED = 1;
   ERROR_CODE_BAD_SIGNATURE = 2;
@@ -1163,15 +1120,11 @@ enum ErrorCode {
   ERROR_CODE_ALREADY_DONE = 16;
   ERROR_CODE_TOO_LARGE = 17;
   ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
-  ERROR_CODE_TICKET_EXPIRED = 19;    // a call ticket past its time, or presented at a time more than 5 minutes off
-  ERROR_CODE_TICKET_FORGED = 20;     // a call ticket or its presentation not signed as it must be, or presented twice
-  ERROR_CODE_TICKET_NOT_SERVED = 21; // a call ticket for another server, or for an identity this one doesn't serve
   ERROR_CODE_PEER_UNKNOWN = 22;      // a server's request whose sender's card couldn't be read, or whose signature its card's key doesn't verify
   ERROR_CODE_PEER_CLOCK = 23;        // a server's request signed more than 5 minutes from now
   ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
   ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
   ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
-  ERROR_CODE_RELAY_UNSIGNED = 27;    // a relayed request its device didn't sign for this hub and space, or one relayed before
   ERROR_CODE_STALE_TOKEN = 28;       // a sealed request's tokens were issued before rights narrowed, or their period passed: fetch new ones
   ERROR_CODE_SEND_SIGNED_IN = 29;    // a sealed request this server takes only signed in (pins, slow mode): send it on the connection
 }
@@ -1191,46 +1144,14 @@ message Event {
     Superseded superseded = 10; // a conversation's: see Ready.superseded
     LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
     ReportsChanged reports_changed = 60; // to moderators: fetch GetReports again
-    WebhookPostsWaiting webhook_posts_waiting = 80;
     StatusChanged status_changed = 100;
     AccountActivity account_activity = 101;
     ToAddAnew to_add_anew = 120;
     TokensEnded tokens_ended = 123;
     CallKeysFrom call_keys = 122;
   }
+  reserved 80;
 }
-
-// -- Webhooks -------------------------------------------------------------------
-//
-// POST https://{server}/v1/hooks/{webhook}/{token as base64url} with a JSON
-// body {"content": text} or {"text": text} (1 to 4,000 characters, at most
-// 16 KiB) queues the text for the webhook's channel. Answers 204, 400
-// (malformed, empty or too long), 404 (no such webhook, a wrong token, or
-// the server takes no webhooks), 413 or 429 (with Retry-After: past 30 posts
-// a minute, burst 10, or 100 waiting). A post waits up to 24 hours for a
-// relayer, who encrypts it into the channel as a message marked with the
-// webhook (encryption.proto WebhookMark).
-
-// Community only: up to 20 waiting posts the signed-in member may relay,
-// oldest first, each held for this device for 60 seconds so no other
-// device relays it meanwhile.
-message GetWebhookPosts {}
-
-message WebhookPosts {
-  repeated WebhookPost posts = 1;
-}
-
-message WebhookPost {
-  uint64 id = 1;
-  uint64 webhook = 2;
-  uint64 channel = 3;
-  string content = 4;
-  uint64 received_at = 5; // Unix seconds
-}
-
-// Space 0, to the members who may relay a webhook that just got a post:
-// ask for posts (GetWebhookPosts).
-message WebhookPostsWaiting {}
 
 // Space 0, to the account's signed-in devices: their home inbox, vault or
 // identity document changed; fetch them (GET /v1/inbox,
@@ -1355,34 +1276,10 @@ message AttestationEvent {
 // conversation's text channel. Needs View Channel and Connect there; what
 // the token may publish follows Speak, Video and Share Screen. UNAVAILABLE
 // when this server has no call service.
-//
-// `via` names the server whose call service the device would rather use
-// (empty: this one). The first device to join a call names its server;
-// every later one gets that server, whatever it names. Only a
-// conversation's call goes elsewhere, and only to the home of one of its
-// members; any other `via` names this server. Where the call is
-// on this server the answer is a VoiceToken, as before; where it is on
-// another, a CallTicket for that server (a server that doesn't run calls
-// for others answers as if `via` were empty).
 message JoinVoice {
+  reserved 2;
+  reserved "via";
   uint64 channel = 1;
-  string via = 2;
-}
-
-// A CallTicket for `via`, which the device presents there
-// (RedeemTicket, servers.proto) for its VoiceToken.
-message CallTicketIssued {
-  Signed ticket = 1;
-  string via = 2;
-}
-
-// A device in a call held on another server says it is in the room
-// (`here`), every 60 seconds while it stays, and when it leaves. Whoever
-// hasn't said so for 150 seconds is taken to have left. Only for a call
-// whose JoinVoice answered a CallTicket; NOT_FOUND otherwise.
-message CallPresence {
-  uint64 channel = 1;
-  bool here = 2;
 }
 
 message VoiceToken {
@@ -1570,7 +1467,7 @@ message AccountActivity {
 
 // -- For whoever runs the server --------------------------------------------
 
-// In space 0, on the server itself, never through a relay: how the machine
+// In space 0, on the server itself: how the machine
 // it runs on is doing, for the owner of this server's own community. Since
 // 0.16 its administrators are answered too, with `needs_owner` alone.
 // NOT_PERMITTED for everybody else. Servers before 0.11 answer MALFORMED:
@@ -1647,7 +1544,7 @@ message HostState {
   uint64 library_most = 39;
 }
 
-// In space 0, on the server itself, never through a relay, by the owner of
+// In space 0, on the server itself, by the owner of
 // this server's own community: has the machine do one of two things. BACKUP:
 // back up now, or 6 hours after the last that was asked for. UPDATE: install
 // the version in HostState.offer tonight, without the rest of its wait.

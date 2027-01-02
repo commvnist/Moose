@@ -34,19 +34,6 @@ that server, whether they did that.
   people there, and to add nobody new from there until it is settled; take
   it out of `MOOSE_NETWORK_SERVERS` if you list it.
 
-## Calls
-
-A conversation's call can run on the call service of one of its members'
-homes, or of a server in the hosting server's network that keeps copies of
-it (see [Server networks](#server-networks)), when that is nearer to its
-callers than the server hosting the conversation. Your server answers such
-calls only for its own accounts and the members of its community, or for
-calls a server in its network vouches for, and only for calls another server
-vouches for with its server key; the call's encryption keys still come from
-its callers alone. To keep every call of your server on your own call
-service and run none for other servers, run
-`sudo moose set MOOSE_FEDERATED_CALLS=false`.
-
 ## Conversations that move
 
 A member of a conversation can move it to the home server of one of its
@@ -275,35 +262,11 @@ conversations or communities over, run
 `sudo moose set MOOSE_FAILOVER=false`; your server still settles
 takeovers made elsewhere, and members can still move conversations by hand.
 
-## Passing traffic on
-
-For the conversations it keeps a copy of, your server also passes its
-accounts' traffic on to the server hosting each one, so their apps need one
-connection, to your server, rather than one to every server their
-conversations are on. Each request is signed by the member's device for the
-hosting server, which checks it as if the device had connected directly, so
-your server can't make or repeat a request its members didn't; it sees what
-the hosting server would see of them (who sends when, and how much), not
-what they say. In the same way, the servers your members are at home on pass
-their traffic on to the conversations your server hosts, at up to 20
-requests a second for each device and up to 10,000 open conversations for
-each of those servers at once, in each server process (past that, their apps
-connect directly). Files and calls still go to the hosting server directly.
-To have apps connect to every conversation's server themselves, and to take
-no traffic passed on by other servers, run
-`sudo moose set MOOSE_RELAY=false`.
-
-## Choosing the nearest server
-
-Apps move a conversation by themselves to the server nearest its members
-once it has been clearly nearer for a day, among the servers that would take
-it. Your server publishes how busy it is at `/.well-known/moose/load` (the
-share of CPU it left unused over the last minute, signed with its server
-key), and apps pass it over while it has less than a tenth spare.
+## Hosting for your community's members
 
 Your server can also host conversations for people who aren't at home on it
 but all belong to its community, so that members who share your community
-can talk through your server when it is the nearest for all of them. This
+can talk through your server. This
 costs your server bandwidth and storage for people it isn't home to, so it
 is off unless you run `sudo moose set MOOSE_HOST_FOR_MEMBERS=true`. Each
 such conversation counts against the member who asked for it as one of the
@@ -395,9 +358,8 @@ lead nowhere: make new ones after the move.
 
 It stays there when the old server comes back: to return, choose "Keep
 copies" again and move it back by hand, a week later at the earliest. **The
-community's webhooks and bots don't follow a move,** and don't work again
-after it moved back; a community that rests on them is better off without
-copies. Before more than 15 minutes of maintenance, stop the copies until it
+community's bots don't follow a move,** and don't work again after it moved
+back; a community that rests on them is better off without copies. Before more than 15 minutes of maintenance, stop the copies until it
 is done.
 
 A member with "Manage community" can also move the community by hand to a

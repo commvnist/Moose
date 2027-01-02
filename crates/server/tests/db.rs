@@ -651,18 +651,9 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     // Put in place by hand, as when it is moved to another machine: every
     // device would have to get into every group again, for nothing.
     let as_they_were = steps().await;
-    sqlx::query(
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at) VALUES (1, 1, 'x', 0)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
     make_settings_again(&pool).await;
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, as_they_were);
-    let posts = "SELECT count(*) FROM webhook_posts";
-    let waiting: i64 = sqlx::query_scalar(posts).fetch_one(&pool).await.unwrap();
-    assert_eq!(waiting, 1, "a post nobody delivered is kept");
 
     // As `moose restore` and `moose restored yes` do. Several server
     // processes then start together.
@@ -678,8 +669,6 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     let start = || moose_server::db::after_restore(&pool);
     let (a, b, c) = tokio::join!(start(), start(), start());
     a.and(b).and(c).unwrap();
-    let waiting: i64 = sqlx::query_scalar(posts).fetch_one(&pool).await.unwrap();
-    assert_eq!(waiting, 0);
     let moved = steps().await;
     let further = moved[0].0 - 7;
     assert_eq!(moved, [(7 + further, 2), (8 + further, 0), (9, 0)]);
@@ -709,8 +698,8 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     }
 }
 
-/// Two processes that start on one database at the same moment, as after an
-/// install with `MOOSE_PROCESSES`, both start: while one waits for the
+/// Two processes that start on one database at the same moment, as a command
+/// run beside the server may, both start: while one waits for the
 /// other's migrations it holds nothing that an index built there waits for.
 #[tokio::test]
 async fn processes_starting_at_once_on_an_empty_database_all_start() {

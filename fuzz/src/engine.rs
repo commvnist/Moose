@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use moose_client::{
     Engine, Event as Told, Intent, Keys, Lasting, Sending, Source, Status, Wish, rich,
 };
-use moose_log::community::ChannelKind;
 use moose_crypto::keys::{Purpose, SigningKey};
+use moose_e2ee::encryption::{GroupMode, HeldKey};
 use moose_e2ee::names;
 use moose_e2ee::report;
-use moose_e2ee::encryption::{GroupMode, HeldKey};
+use moose_log::community::ChannelKind;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
@@ -32,15 +32,14 @@ use crate::seals::member_status;
 /// Who the engine is, and what it knows at first, by an input's first byte.
 /// It was away while others wrote and changed things, and signs in.
 pub const MEMBER: u8 = 0;
-/// In a conversation, its hub reached itself and through the home.
+/// In a conversation.
 pub const TALKING: u8 = 1;
-pub const RELAYED: u8 = 2;
-pub const JOINING: u8 = 3;
-pub const FOUNDING: u8 = 4;
+pub const JOINING: u8 = 2;
+pub const FOUNDING: u8 = 3;
 /// Members others added to their groups meanwhile.
-pub const ADDED: u8 = 5;
-pub const INVITED: u8 = 6;
-const STARTS: u8 = 7;
+pub const ADDED: u8 = 4;
+pub const INVITED: u8 = 5;
+const STARTS: u8 = 6;
 
 /// What a record is; the rest of its tag says which request it answers, who
 /// speaks, or how much later it comes.
@@ -115,8 +114,6 @@ pub const REFUSALS: [Option<pb::ErrorCode>; 6] = [
 ];
 
 const CONVERSATION: u64 = 5;
-/// The replica's id at the home, for a relayed conversation.
-const REPLICA: u64 = 9;
 
 fn keys(who: usize) -> Keys {
     let person = &people()[who];
@@ -303,7 +300,7 @@ impl Run {
     fn new(which: u8) -> Self {
         let which = which % STARTS;
         let log = match which {
-            TALKING | RELAYED | INVITED => GROUP,
+            TALKING | INVITED => GROUP,
             _ => COMMUNITY,
         };
         let new = |intent| Engine::new(keys(JOINER), HOME, intent).expect("the keys fit");
@@ -324,15 +321,9 @@ impl Run {
                 ADDED | INVITED => (1, restored(&kept.fresh)),
                 _ => (1, restored(&kept.whole)),
             };
-            if which == RELAYED {
-                engine
-                    .relay_through("replica.example", REPLICA)
-                    .expect("a conversation can be relayed");
-            }
             engine.use_statuses();
             let founding = which == FOUNDING;
-            let mut side = Side::new(who, engine);
-            side.relayed = (which == RELAYED).then_some(CONVERSATION);
+            let side = Side::new(who, engine);
             let hub = if founding {
                 Hub::new(None, GroupMode::Shared)
             } else {
@@ -754,7 +745,7 @@ impl Run {
         for side in [Some(0), first].into_iter().flatten() {
             let engine = &mut self.world.sides[side].engine;
             match choice % 4 {
-                0 | 1 => engine.join_call(channel, "", now),
+                0 | 1 => engine.join_call(channel, now),
                 2 => engine.call_room(channel, &devices, now),
                 _ => engine.leave_call(channel, now),
             }
@@ -771,7 +762,6 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             Request::PublishKeyPackages(_)
                 | Request::ClaimKeyringRequest(_)
                 | Request::Attest(_)
-                | Request::CallPresence(_)
                 | Request::SetReportKey(_)
                 | Request::SetWake(_)
                 | Request::SetIdle(_)
@@ -796,13 +786,9 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::GetAttestations(_), Answer::Attestations(_))
             | (Request::GetPresence(_), Answer::Online(_))
             | (Request::GetVoice(_), Answer::Voice(_))
-            | (
-                Request::JoinVoice(_),
-                Answer::VoiceToken(_) | Answer::CallTicket(_)
-            )
+            | (Request::JoinVoice(_), Answer::VoiceToken(_))
             | (Request::GetReports(_), Answer::Reports(_))
             | (Request::GetReportKeys(_), Answer::ReportKeys(_))
-            | (Request::GetWebhookPosts(_), Answer::WebhookPosts(_))
             | (Request::GatherReports(_), Answer::GatheredReports(_))
             | (Request::GetSendTokens(_), Answer::SendTokens(_))
             | (Request::CreateUpload(_), Answer::UploadReady(_))
@@ -892,12 +878,6 @@ pub fn engine(data: &[u8]) {
             });
         }
     }
-    let places = ["other.example".to_owned(), HOME.to_owned()];
-    let better = side.engine.hub_contenders(&places, now);
-    assert!(
-        better.iter().all(|to| to != HOME),
-        "it moves to where it is"
-    );
     let saved = side.engine.snapshot();
     let state = pb::ClientState::decode(saved.as_slice()).expect("it saves its state");
     if state.names_key_telling.is_some() {

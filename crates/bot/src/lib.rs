@@ -6,7 +6,8 @@
 //! [`run`] keeps the bot connected, hands each message and each command
 //! sealed to it to the caller as an [`Incoming`], sends each [`Outgoing`]
 //! the caller gives, and, with a forward URL, posts each one as signed
-//! JSON. The `moose-bot` CLI wraps it, speaking JSON lines.
+//! JSON. The `moose-bot` CLI wraps it, speaking JSON lines. [`post`] sends
+//! one text and ends.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+mod post;
+
+pub use post::post;
+use post::{Post, Step};
+
+/// Held by the one run or post that uses the state folder.
+const LOCK_FILE: &str = "lock";
 /// The state file in the state folder.
 pub const STATE_FILE: &str = "bot.json";
 /// The host part of every bot's address: bots have no home server.
@@ -68,6 +76,10 @@ pub enum BotError {
         "that isn't a private server's link: its owner gives it, as https://<server>/<32 letters and digits>/"
     )]
     BadDoor,
+    #[error("the bot in {0} is already running; a second one would spoil its state")]
+    Running(PathBuf),
+    #[error("{0}")]
+    NotPosted(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -471,13 +483,6 @@ pub enum Incoming {
         text: String,
         /// Whether the sender is a bot.
         bot: bool,
-        /// A relayed webhook post's webhook.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        webhook: Option<Id>,
-        /// A post of a webhook that was removed, or that can't be told to be
-        /// one's: not the sender's own words.
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        webhook_gone: bool,
     },
     /// A command sealed to this bot, opened.
     #[serde(rename_all = "camelCase")]
@@ -586,6 +591,21 @@ pub enum Outgoing {
     Send { channel: Id, text: String },
 }
 
+/// Takes the state folder for one run, until the file returned is dropped.
+fn lock(dir: &Path) -> Result<std::fs::File, BotError> {
+    if !dir.join(STATE_FILE).exists() {
+        return Err(BotError::NoState(dir.to_owned()));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let file = options.open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(BotError::Running(dir.to_owned())),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Runs the bot in `dir` until `outgoing` closes: connects, reconnecting
 /// after 1 s doubling to 30 s; gives each message and command to
 /// `incoming`, again at the next run unless [`Handing::done`] was said of
@@ -595,7 +615,20 @@ pub async fn run(
     dir: &Path,
     config: Config,
     incoming: mpsc::UnboundedSender<Handing>,
+    outgoing: mpsc::UnboundedReceiver<Outgoing>,
+) -> Result<(), BotError> {
+    let _lock = lock(dir)?;
+    run_connected(dir, config, incoming, outgoing, None).await
+}
+
+/// [`run`], for the one who holds the state folder. With `post` it hands on
+/// no message and ends once that text is done with.
+async fn run_connected(
+    dir: &Path,
+    config: Config,
+    incoming: mpsc::UnboundedSender<Handing>,
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    mut post: Option<&mut Post>,
 ) -> Result<(), BotError> {
     let mut state = State::load(dir)?;
     let server_name = config.server.clone();
@@ -636,6 +669,11 @@ pub async fn run(
     let mut before = state.handed.clone();
     let mut pause = RECONNECT_FIRST;
     loop {
+        let mut within = CONNECT_WITHIN;
+        if let Some(post) = post.as_deref_mut() {
+            post.connecting();
+            within = within.min(post.deadline() - tokio::time::Instant::now());
+        }
         let session = Session {
             engine: &mut engine,
             secret: &secret,
@@ -643,6 +681,7 @@ pub async fn run(
             incoming: &incoming,
             forward: forward.as_ref(),
             waiting: BTreeMap::new(),
+            post: post.as_deref_mut(),
         };
         let door = state.saved.door.as_deref().filter(|_| by_door);
         let gateway = config
@@ -650,7 +689,7 @@ pub async fn run(
             .clone()
             .unwrap_or_else(|| gateway_at(&config.server, door));
         let connecting = tokio_tungstenite::connect_async(gateway.as_str());
-        let connected = match tokio::time::timeout(CONNECT_WITHIN, connecting).await {
+        let connected = match tokio::time::timeout(within, connecting).await {
             Ok(connected) => connected.map_err(|e| e.to_string()),
             Err(_) => Err("it didn't answer in time".into()),
         };
@@ -685,15 +724,30 @@ pub async fn run(
         };
         by_door |= engine.door().is_some();
         engine.disconnected();
+        let over = post.as_deref().is_some_and(Post::over);
+        if over && let Some(post) = post.as_deref() {
+            post.withdraw(&mut engine);
+        }
         state.keep(&engine);
         // Tried again after the next connection: what changed is still held.
         let saved = state.save();
         if let Err(e) = &saved {
             let _ = incoming.send(unsaved(e).into());
         }
-        let closed = ended == Ended::Closed
+        let deadline = post.as_deref().map(Post::deadline);
+        let closed = over
+            || ended == Ended::Closed
             || tokio::select! {
                 () = tokio::time::sleep(pause) => false,
+                // Looked at again here: what was queued is taken back.
+                () = sleep_until(deadline) => {
+                    if let Some(post) = post.as_deref() {
+                        post.withdraw(&mut engine);
+                        state.keep(&engine);
+                    }
+                    state.save()?;
+                    true
+                }
                 // Sends asked for while away wait in the channel; a closed
                 // one ends the run.
                 () = outgoing.closed_or_never() => true,
@@ -865,6 +919,8 @@ struct Session<'a> {
     forward: Option<&'a Forward>,
     /// The channels it was said of that posts wait there, by what for.
     waiting: BTreeMap<Id, u64>,
+    /// The one text this run is for; `None` for a run that hands on.
+    post: Option<&'a mut Post>,
 }
 
 /// What a bot's owner hears where its posts wait.
@@ -918,8 +974,9 @@ impl Session<'_> {
             // History of a channel the bot never read before is what was
             // said before it could read there: it only marks where to start,
             // opened or not (an empty one starts at 0).
+            let posting = self.post.is_some();
             for event in &events {
-                if let Event::HistoryRead { channel, newest } = *event {
+                if !posting && let Event::HistoryRead { channel, newest } = *event {
                     for known in [&mut *before, &mut state.handed] {
                         known
                             .entry(channel)
@@ -931,7 +988,11 @@ impl Session<'_> {
                 if matches!(event, Event::SignedIn { .. }) {
                     *pause = RECONNECT_FIRST;
                 }
-                self.heard(event, before, receipts, &mut state.handed);
+                // A post leaves what others say to the next run.
+                match self.post.as_deref_mut() {
+                    Some(post) => post.heard(event),
+                    None => self.heard(event, before, receipts, &mut state.handed),
+                }
             }
             if state.handed != saved
                 && let Err(e) = state.save_handed()
@@ -959,10 +1020,23 @@ impl Session<'_> {
                     return Ended::Dropped;
                 }
             }
+            match self.post.as_deref_mut().map(|post| post.look(self.engine)) {
+                Some(Step::Send) => {
+                    changed = true;
+                    continue;
+                }
+                Some(Step::End) => {
+                    let _ = socket.close(None).await;
+                    return Ended::Closed;
+                }
+                Some(Step::Wait) | None => {}
+            }
+            let look_again = self.post.as_deref().map(Post::wake);
             let wakeup = self.engine.next_wakeup().map(|at| {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
             });
             tokio::select! {
+                () = sleep_until(look_again) => {}
                 frame = socket.next() => {
                     heard_at = tokio::time::Instant::now();
                     match frame {
@@ -1142,8 +1216,6 @@ impl Session<'_> {
                 sender_doubt,
                 text: m.text,
                 bot,
-                webhook: m.webhook,
-                webhook_gone: m.webhook_gone,
             }),
         }
     }
@@ -1276,8 +1348,6 @@ mod tests {
                 sender_doubt,
                 text: "hello".into(),
                 bot: false,
-                webhook: None,
-                webhook_gone: false,
             };
             let command = Incoming::Command {
                 channel: 1,
@@ -1377,6 +1447,7 @@ mod tests {
             incoming: &incoming,
             forward: None,
             waiting: BTreeMap::new(),
+            post: None,
         };
         let (done, given) = mpsc::unbounded_channel();
         let mut receipts = Receipts {
@@ -1433,8 +1504,6 @@ mod tests {
             last_reply_at: 0,
             last_reply: 0,
             held: None,
-            webhook: None,
-            webhook_gone: false,
             command: None,
             call: Default::default(),
             poll: None,

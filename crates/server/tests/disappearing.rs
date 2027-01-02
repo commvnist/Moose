@@ -219,10 +219,10 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     assert_eq!(stored(&server, id).await, None);
 }
 
-/// Nor does the hourly upkeep then delete what else goes by its age: posts
-/// nobody relayed yet, and what was used and must not be again.
+/// Nor does the hourly upkeep then delete what else goes by its age: what was
+/// used and must not be again.
 #[tokio::test]
-async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
+async fn a_clock_that_is_ahead_forgets_nothing_that_was_used() {
     for (off_for, stays) in [(7 * 86_400, 1), (60, 0)] {
         let pool = fresh_database().await;
         let (then, old) = (now_seconds() - off_for, now_seconds() - 5 * 86_400);
@@ -231,11 +231,7 @@ async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
             .await
             .unwrap();
         for stored in [
-            "INSERT INTO webhook_posts (webhook, channel, content, received_at)
-             VALUES (9, 1, 'waits', $1)",
             "INSERT INTO spent_tokens (hash, period) SELECT sha256('spent'), 1 WHERE $1::bigint > 0",
-            "INSERT INTO relay_nonces (nonce, until)
-             SELECT substr(sha256('nonce'), 1, 16), to_timestamp($1::bigint)",
         ] {
             sqlx::query(stored)
                 .bind(old as i64)
@@ -244,7 +240,7 @@ async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
                 .unwrap();
         }
         let server = TestServer::start_on(pool).await;
-        for table in ["webhook_posts", "spent_tokens", "relay_nonces"] {
+        for table in ["spent_tokens"] {
             let count = format!("SELECT count(*) FROM {table}");
             let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&server.pool)
@@ -321,8 +317,6 @@ async fn a_clock_ahead_for_hours_deletes_only_what_people_count_on_going() {
         for old in [
             "UPDATE messages SET expires_at = 1 WHERE expires_at IS NOT NULL",
             "INSERT INTO spent_tokens (hash, period) VALUES (sha256('spent'), 1)",
-            "INSERT INTO relay_nonces (nonce, until)
-             VALUES (substr(sha256('nonce'), 1, 16), to_timestamp(1))",
             "INSERT INTO link_relays (id, created_at)
              VALUES (substr(sha256('link'), 1, 16), to_timestamp(1))",
         ] {
@@ -334,7 +328,7 @@ async fn a_clock_ahead_for_hours_deletes_only_what_people_count_on_going() {
         assert_eq!(stored(&server, id).await, None, "{what}");
         // What the upkeep at the start left, or once more after it knew.
         let server = server.restart().await;
-        for table in ["spent_tokens", "relay_nonces", "link_relays"] {
+        for table in ["spent_tokens", "link_relays"] {
             let count = format!("SELECT count(*) FROM {table}");
             let there: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&server.pool)
@@ -412,7 +406,7 @@ async fn what_waited_goes_once_the_upkeep_under_way_is_done() {
         .await
         .unwrap();
     let mut held = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
+    sqlx::query("LOCK TABLE doors IN SHARE MODE")
         .execute(&mut *held)
         .await
         .unwrap();
@@ -859,93 +853,6 @@ async fn an_app_from_before_timers_writes_again_once_nothing_disappears() {
         expiry::sweep(&server.app, now_seconds()).await.unwrap();
         sent(&mut a, &of(3, None)).await.unwrap();
     }
-}
-
-/// A post an app from before timers can't pass on goes to one that can, and
-/// the first isn't given it again at once, or it would ask without end.
-#[tokio::test]
-async fn a_webhook_post_an_older_app_cant_relay_goes_to_a_newer_one() {
-    use base64::Engine as _;
-    use sha2::Digest as _;
-    let (server, owner, mut old) = founded_with(|c| {
-        c.bots = true;
-        c.group_mode = moose_core::encryption::GroupMode::PerChannel;
-    })
-    .await;
-    let entry = old.entry(&owner.identity, invite(b"welcome")).await;
-    old.submit(entry).await.unwrap();
-    let alice = Person::new();
-    let (mut new, _) = Client::login(&server, &alice).await;
-    let entry = new.entry(&alice.identity, join(&alice, b"welcome")).await;
-    new.submit(entry).await.unwrap();
-    let create = Change::CreateChannel(pb::CreateChannel {
-        kind: pb::ChannelKind::Text.into(),
-        name: "chat".into(),
-        ..Default::default()
-    });
-    let entry = old.entry(&owner.identity, create).await;
-    let channel = old.submit(entry).await.unwrap().sequence;
-    let epoch = start_group(&mut old, &owner, channel).await;
-    let hook = Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(b"token").to_vec(),
-        relay_bot: vec![],
-    });
-    let entry = old.entry(&owner.identity, hook).await;
-    let hook = old.submit(entry).await.unwrap().sequence;
-    set_timer(&mut old, &owner, DAY).await;
-
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
-    let answer = reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{hook}/{token}", server.addr))
-        .body(r#"{"content":"built"}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(answer.status().as_u16(), 204);
-    waiting(&mut new).await;
-    let [post] = posts(&mut old).await[..] else {
-        panic!("not given the post")
-    };
-    assert_eq!(posts(&mut new).await, [0u64; 0], "it is the first one's");
-
-    let relay = |disappears_after| pb::SendMessage {
-        channel,
-        epoch,
-        envelope: vec![1; 32],
-        webhook_post: post,
-        disappears_after,
-        ..Default::default()
-    };
-    // One that doesn't hold the post ends nothing.
-    let refused = sent(&mut new, &relay(None)).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::Unavailable);
-    assert_eq!(posts(&mut new).await, [0u64; 0]);
-    let refused = sent(&mut old, &relay(None)).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::Unavailable);
-    assert_eq!(posts(&mut old).await, [0u64; 0], "it would ask without end");
-    waiting(&mut new).await;
-    assert_eq!(posts(&mut new).await, [post]);
-    sent(&mut new, &relay(Some(DAY))).await.unwrap();
-}
-
-/// The posts `client` is given to relay.
-async fn posts(client: &mut Client) -> Vec<u64> {
-    let ask = Request::GetWebhookPosts(pb::GetWebhookPosts {});
-    match client.request(ask).await.unwrap() {
-        Reply::WebhookPosts(p) => p.posts.into_iter().map(|p| p.id).collect(),
-        other => panic!("unexpected reply {other:?}"),
-    }
-}
-
-/// Waits until `client` is told of posts to relay.
-async fn waiting(client: &mut Client) {
-    let told =
-        client.event_where(|e| matches!(e, pb::event::Event::WebhookPostsWaiting(_)).then_some(()));
-    tokio::time::timeout(std::time::Duration::from_secs(10), told)
-        .await
-        .expect("told of a post");
 }
 
 /// A library keeps what is published: no timer is asked for or applied there,

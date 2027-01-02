@@ -9,10 +9,32 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open the community's files with the new server.
+can't open the community's files with the new server. One server process now
+serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
+do nothing any more, and the update removes the Valkey container.
+
+### Removed
+
+- **Webhooks are gone:** they were the one feature where the server read what
+  was posted. Their addresses answer no more, and posts still waiting are
+  dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
+  What they posted before shows as a message of the member whose app passed it
+  on.
+- **Passkeys.** You sign in with your name, password and account code, or with
+  your recovery key. If yours has only a passkey, set a password before you
+  update: after that only the recovery key signs it in. A device that a passkey locks
+  doesn't open after the update: lock it with a PIN or password first.
+- **Getting an account back through friends.** You get back in with another
+  device that is signed in, your password or your recovery key. If you chose
+  friends for this, they can't help any more: make sure you have your
+  recovery key.
+- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Added
 
+- `moose-bot post` sends one message, a line or a file's text, as a bot and
+  ends: for scripts and monitoring tools.
+- Each release has the bot program for Linux on x86-64 ready to download.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -46,9 +68,28 @@ can't open the community's files with the new server.
   device that is signed in, your password or your recovery key. If you chose
   friends for this, they can't help any more: make sure you have your
   recovery key.
+- **Calls on another server.** A call runs on the server its conversation is on,
+  always. `MOOSE_FEDERATED_CALLS` does nothing any more.
+- **Conversations that move by themselves to a nearer server.** You can still
+  move one by hand, and one whose server is gone still goes on at a copy. Apps
+  no longer time how far servers are, and a server no longer publishes how busy
+  it is.
+- **Passing traffic on to other servers.** Your app connects to the server a
+  conversation is on, which then sees your network address, rather than through
+  your own. `MOOSE_RELAY` does nothing any more.
+- **Looking people up on servers you don't use.** To add somebody from another
+  server as a friend, your app has to be signed in to that server. Until now
+  your own server asked there for you.
 
 ### Changed
 
+- A second `moose-bot run` from one bot's folder is refused: the two spoiled
+  each other's saved state.
+- One server process serves a server. A second one started on the same
+  database stops at once and says that another serves it.
+- How many megabytes of files each person sent lately is now kept in the
+  database, under a mark that doesn't name them, so a restart gives nobody
+  more room. Backups leave it out.
 - In a new community, members no longer make invites unless you let them. In
   one you have already, nothing changes: take **Create invites** from
   everyone under **Roles** if you want the same.
@@ -64,17 +105,13 @@ can't open the community's files with the new server.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another
   way. It kept that for 7 days before, and in slow mode as long as the message.
-  Libraries, pin lists, bots and webhooks are as they were.
+  Libraries, pin lists and bots are as they were.
 - In slow mode the app says that the server sees who writes there while it is
   on. Deleting a message doesn't let you write again sooner.
 - Where a server wants to see who writes in a channel without slow mode, your
   message waits until you choose **Send** or **Keep as draft**.
 - Whoever moderates is still told when many messages can't be opened, and can
   remove them. The app no longer says whom the server names as their sender.
-
-### Removed
-
-- **Signed sending for a while.** Use slow mode where a channel is misused.
 
 ### Fixed
 

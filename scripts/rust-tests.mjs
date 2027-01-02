@@ -5,7 +5,9 @@
 //
 //   node scripts/rust-tests.mjs [--jobs n] [--repeat n] [--at-most s] [words...]
 //
-// With words, only tests whose name (program::test) holds one of them; with
+// With words, only tests whose name (program::test) holds one of them. A test
+// its code marks as ignored runs only where a word is all of its name, with or
+// without the program, and then what it prints is shown. With
 // --at-most, only those that took no longer than that the last time. Builds
 // first, and runs only what that build named, so never an older program. Needs
 // what `cargo test` needs (scripts/test-db.sh). Prints the failures and one
@@ -92,9 +94,10 @@ for (const program of programs) {
   for (const test of names(program)) {
     const name = `${program.name}::${test}`;
     if (words.length > 0 && !words.some((w) => name.includes(w))) continue;
-    if (left.has(test)) ignored++;
+    const asked = words.includes(test) || words.includes(name);
+    if (left.has(test) && !asked) ignored++;
     else if ((times[name] ?? 0) > atMost) long++;
-    else for (let i = 0; i < repeat; i++) tests.push({ name, test, program });
+    else for (let i = 0; i < repeat; i++) tests.push({ name, test, program, ignored: left.has(test) });
   }
 }
 if (tests.length === 0) stop(`no test is named ${words.join(" or ")}`);
@@ -130,9 +133,9 @@ const sweeping = setInterval(drop, 250);
 
 let failed = [];
 let passed = 0;
-function runOne({ name, test, program }, done) {
+function runOne({ name, test, program, ignored: asked }, done) {
   const at = Date.now();
-  const child = spawn(program.file, ["--exact", test, "--nocapture"], {
+  const child = spawn(program.file, ["--exact", test, "--nocapture", ...(asked ? ["--include-ignored"] : [])], {
     cwd: program.home,
     env: { ...process.env, CARGO_MANIFEST_DIR: program.home, RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? "0" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -150,6 +153,7 @@ function runOne({ name, test, program }, done) {
     const ms = Date.now() - at;
     if (code === 0 && said.includes("test result: ok. 1 passed")) {
       passed++;
+      if (asked) process.stdout.write(said);
       // A busy machine makes a test look slow: a longer time counts only bit by bit.
       times[name] = Math.min(ms, (times[name] ?? ms) * 1.05);
     } else {

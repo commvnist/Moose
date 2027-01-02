@@ -101,7 +101,6 @@ export function Posts({
   me,
   readTo,
   nameOf,
-  relayed,
   isBlocked,
   reveal,
   undone,
@@ -134,7 +133,6 @@ export function Posts({
   /// after it is new.
   readTo: number | null;
   nameOf: (m: ChatMessage) => string;
-  relayed: (m: ChatMessage) => string | undefined;
   isBlocked: (m: ChatMessage) => boolean;
   /// May see what a rule hides.
   reveal: boolean;
@@ -467,7 +465,6 @@ export function Posts({
           replies={repliesSaid(folding.counts.get(m.id), "Has replies") || "0 replies"}
           when={time(folding.lastActivity(m))}
           fresh={isNew(m)}
-          by={relayed(m)}
           sender={nameOf(m)}
           blocked={isBlocked(m)}
           reveal={reveal}
@@ -596,7 +593,6 @@ const Post = memo(function Post({
   replies,
   when,
   fresh,
-  by,
   sender,
   blocked,
   reveal,
@@ -609,7 +605,6 @@ const Post = memo(function Post({
   when: string;
   /// Written in since this member last looked.
   fresh: boolean;
-  by: string | undefined;
   sender: string;
   blocked: boolean;
   reveal: boolean;
@@ -645,7 +640,6 @@ const Post = memo(function Post({
         {fresh && <span className="post-new">New</span>}
         {!gone && (
           <>
-            {by && <><bdi>{by}</bdi>, relayed by </>}
             <bdi>{sender}</bdi> ·{" "}
           </>
         )}

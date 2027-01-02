@@ -165,8 +165,6 @@ export function groupedWith(above: ChatMessage, m: Shown): boolean {
     above.sender === now.sender &&
     // The mark of what will go stands with the name.
     (above.disappearsAfter ?? 0) === (now.disappearsAfter ?? 0) &&
-    (above.webhook ?? null) === (now.webhook ?? null) &&
-    !above.webhookGone === !now.webhookGone &&
     now.serverTime - above.serverTime < 300 &&
     dayOf(above.serverTime) === dayOf(now.serverTime)
   );

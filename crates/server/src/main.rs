@@ -7,6 +7,8 @@
 //! `moosed private-check` says who and what wouldn't get in through this
 //! server's door (`moose private` asks);
 //! `moosed status` says how the server stands (`moose doctor` asks);
+//! `moosed in-call` exits 0 while somebody is in a call (an update at night
+//! asks);
 //! `moosed front` shares port 443 between the web server and the call server
 //! (`MOOSE_CALLS_ON_443`), and `moosed front check` exits 0 while it runs;
 //! `moosed notice` sends the owner's own address a test (`moose notice` asks);
@@ -14,6 +16,7 @@
 //! health check (for container health checks); `moosed help` lists these.
 
 use moose_server::config::Config;
+use moose_server::db;
 
 const USAGE: &str = "\
 usage: moosed [command]
@@ -26,7 +29,9 @@ commands:
   accounts        list the accounts here; with suspend, resume or delete and
                   a name, do that to one
   status          say how the server stands: database, calls, disk, counts
-  private-check   say how many devices, members, webhooks, invites and which
+  in-call         exit 0 while somebody is in a call, 1 while nobody is, and
+                  2 when the call server can't be asked
+  private-check   say how many devices, members, invites and which
                   servers wouldn't get in if only the server's door led here
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs
@@ -84,6 +89,7 @@ async fn main() -> std::process::ExitCode {
         Some("accounts") => accounts(&config).await,
         Some("notice") => notice(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
+        Some("in-call") => in_call(&config).await,
         Some(other) => {
             eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
             std::process::ExitCode::from(2)
@@ -95,6 +101,14 @@ async fn serve(config: Config) -> std::process::ExitCode {
     moose_server::upkeep::end_with_a_lost_lock();
     moose_server::open_files::raise_limit();
     let listen = config.listen;
+    // Before the database is changed: one that serves it may be older.
+    let only = match db::Only::take(&config.database_url, db::WAIT).await {
+        Ok(only) => only,
+        Err(e) => {
+            tracing::error!(error = %e, "could not start");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let started = match moose_server::start(config).await {
         Ok(started) => started,
         Err(e) => {
@@ -115,7 +129,23 @@ async fn serve(config: Config) -> std::process::ExitCode {
         }
     };
     tracing::info!(%listen, "serving");
-    match moose_server::serve(listener, started.app, stop_signal()).await {
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = {
+        let lost = lost.clone();
+        async move {
+            tokio::select! {
+                () = stop_signal() => {}
+                () = only.lost(db::LOOKED_EVERY) => {
+                    tracing::error!("another moosed serves this database now; stopping");
+                    lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    match moose_server::serve(listener, started.app, shutdown).await {
+        Ok(()) if lost.load(std::sync::atomic::Ordering::Relaxed) => {
+            std::process::ExitCode::FAILURE
+        }
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");
@@ -320,6 +350,22 @@ async fn accounts(config: &Config) -> std::process::ExitCode {
 }
 
 /// Asks the server on this machine for /healthz over plain HTTP.
+async fn in_call(config: &Config) -> std::process::ExitCode {
+    let calls = moose_server::calls::Calls::new(config.livekit.clone());
+    // Without a call server there is no call to be in.
+    if !calls.available() {
+        return std::process::ExitCode::FAILURE;
+    }
+    match calls.somebody_in_a_call().await {
+        Ok(true) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("moosed: {e}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
 async fn healthcheck(config: &Config) -> std::process::ExitCode {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.listen.port()));

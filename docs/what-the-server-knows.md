@@ -23,8 +23,8 @@ It does know a lot about who does what, and when:
 - who is friends with whom, for the accounts here;
 - who is in which call;
 - in readable text: the name of the server's own community, the names of its
-  bots and webhooks, a bot's commands, the words and links that its automatic
-  moderation looks for, and the text of a webhook's post until it is passed on.
+  bots, a bot's commands, and the words and links that its automatic
+  moderation looks for.
 
 Someone who controls the server while you use it can see more than is stored,
 such as your network address and who sends each message signed in.
@@ -108,8 +108,7 @@ signed document, with their address and display name unless they joined under a
 member key; members' roles, and what each role may do; each channel's kind,
 place and settings; invites, as hashes, with their limits; the numbers of
 messages that moderators deleted; which servers keep copies and where the
-conversation moved; bots with their names and commands, and webhooks with their
-names; the rules of automatic moderation, with their words and links; and the
+conversation moved; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
 
 | Table | Columns | What it tells | Until |
@@ -132,7 +131,7 @@ is stored apart from it, and only for some:
 - **Not stored:** messages in direct and group conversations, and texts in a
   community, also those the app sent signed in, as it does in slow mode or
   after very many messages.
-- **Stored as long as the message:** all messages in a library, what bots write or pass on for webhooks, lists of
+- **Stored as long as the message:** all messages in a library, what bots write, lists of
   pinned messages, and messages from an app that gives them no mark to delete
   them by.
 
@@ -181,10 +180,7 @@ What is said and shown in a call is encrypted between the devices.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `call_rooms` | `room`, `space`, `channel`, `participants`, `updated_at`, `via` | Who is in each call now, with which device, and on which server the call is. | The last one leaves. |
-| `call_servers` | `space`, `channel`, `via`, `named_by`, `named_at`, `ticketed` | Which server holds the call, which device chose it, and when. | The call ends. |
-| `call_presence` | `space`, `channel`, `device`, `identity`, `seen_at` | Who is in a call that another server holds, and when their device last said so. | They leave, or about 150 seconds after the device last said so. |
-| `ticket_nonces` | `nonce`, `until` | Random numbers of tickets to calls that were used. They name nobody. | The ticket couldn't be used any more anyway. |
+| `call_rooms` | `room`, `space`, `channel`, `participants`, `updated_at` | Who is in each call now, with which device. | The last one leaves. |
 | `call_groups` | `space`, `channel`, `epoch`, `head_sequence`, `start_epoch`, `updated_at` | Nothing now. Earlier versions counted the changes of a call's keys here. | Rows from then stay. They name nobody. |
 | `call_commits` | `space`, `channel`, `epoch`, `commit`, `welcome`, `tree`, `head_sequence`, `created_at` | Nothing now. Earlier versions kept those changes here. | The server empties it when it starts. |
 
@@ -200,15 +196,6 @@ is closed. What is pushed doesn't say who wrote or what.
 | `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
 | `push_wakes` | `space`, `device`, `home`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |
-
-## Webhooks
-
-Webhooks and who made them are in the log.
-
-| Table | Columns | What it tells | Until |
-|---|---|---|---|
-| `webhook_posts` | `space`, `id`, `webhook`, `channel`, `content`, `received_at`, `claimed_by`, `claimed_until` | What a service posted, in readable text, when, and which device is passing it on. | A member's app or a bot has encrypted it into the channel, the webhook is deleted, or 24 hours. |
-| `webhook_doors` | `webhook`, `door_known` | A hash of the private link that the webhook's service last used. | The webhook is deleted. |
 
 ## Reports
 
@@ -226,12 +213,12 @@ nobody more.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
+| `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
-| `relay_nonces` | `nonce`, `until` | Random numbers of requests that came through another server, so that each counts once. | The request couldn't be used any more anyway. |
 
 ## Other servers
 
@@ -255,7 +242,7 @@ nobody more.
 |---|---|---|---|
 | `server_key` | `id`, `seed`, `created_at` | The server's own secret key. Whoever has it can pass for the server. | For ever. |
 | `token_key` | `id`, `secret`, `created_at` | The secret that it makes sending tokens with. | For ever. |
-| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its processes, its clock, and when a backup was last put back. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
+| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its clock, and when a backup was last put back. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
 | `server_alive` | `id`, `at` | When the server last ran. | It is replaced each minute. |
 | `host_troubles` | `kind`, `since`, `told_at` | What is wrong with the machine, since when, and when the owner was told. | It is mended. |
 | `host_asks` | `wish`, `asked_at` | When someone who may last asked for a backup or an update from the app. Not who. | The next time. |
@@ -280,22 +267,20 @@ stay for months.
 
 ### Only in memory
 
-These are in the memory of the server and of Valkey beside it. They are never
-written to a disk, and are gone when those restart:
+These are in the server's memory. They are never written to a disk, and are
+gone when it restarts:
 
 - who is connected now, with which device, and who is online, away or not to be
   disturbed;
 - the network address of each connection, and counts for each network that keep
   anyone from asking too often;
-- how many megabytes of files each person sent in conversations in the last 30
-  to 60 days;
 - the key to the marks that stand for a device or a person in
   `keyring_answers` and in `blobs`.
 
 ### Backups
 
 A backup holds all that is listed above, as it was when the backup was made,
-other than the contents of `allowances`, `free_tokens`, `slow_turns`,
+other than the contents of `allowances`, `sent_sums`, `free_tokens`, `slow_turns`,
 `spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
 signed in from.

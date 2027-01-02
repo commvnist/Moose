@@ -91,7 +91,6 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
   const carried = (m: ChatMessage) =>
     JSON.stringify([
       !!m.thread,
-      m.webhook ?? null,
       !!m.deleted,
       !!m.disappearsAfter,
       m.attachments.map(({ blob, name, type, size }) => [blob, name, type, size]),
