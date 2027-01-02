@@ -208,22 +208,25 @@ fn attestation_names_its_device_and_counts_as_the_log_lists_it() {
     );
 }
 
-/// What a member's device sent is theirs while the log lists it; of somebody
-/// gone, what they sent before they went.
+/// What a device sent is its person's while the log lists it, and from before
+/// it was taken off or they went.
 #[test]
 fn a_sender_is_known_by_the_devices_the_log_lists() {
     let (mut log, [_, alice], second) = first_removed();
     let (me, lost, kept) = (alice.id(), alice.device.public(), second.public());
-    let at = log.time;
+    let at = log.state.account(&me).unwrap().removed_at(&lost).unwrap();
     assert!(log.state.sender_known(&me, &kept, at + 1_000_000));
-    assert!(!log.state.sender_known(&me, &lost, at));
+    for (at, known) in [(at - 1, true), (at + 300, true), (at + 301, false)] {
+        assert_eq!(log.state.sender_known(&me, &lost, at), known);
+    }
     log.by(&on(&alice, &second), PbChange::Leave(pb::Leave {}));
     let went = log.time;
     for (device, at, known) in [
         (&kept, went, true),
         (&kept, went + 300, true),
         (&kept, went + 301, false),
-        (&lost, at, false),
+        (&lost, at, true),
+        (&lost, at + 301, false),
     ] {
         assert_eq!(log.state.sender_known(&me, device, at), known);
     }

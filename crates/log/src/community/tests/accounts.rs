@@ -485,7 +485,9 @@ fn one_removal_step_takes_a_device_off_in_the_log() {
     for device in [&phone, &tablet] {
         let (id, key) = (alice.id(), device.public());
         assert!(!log.state.lists_device(&id, &key));
-        assert!(!log.state.sender_known(&id, &key, log.time));
+        let left = alice.state.removed_at(&key).unwrap();
+        assert!(log.state.sender_known(&id, &key, left));
+        assert!(!log.state.sender_known(&id, &key, left + 301));
         let refused = tried(&log, alice.by(device), leave());
         assert_eq!(refused, Err(EntryError::UnlistedDevice));
     }

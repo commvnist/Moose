@@ -156,6 +156,14 @@ pub enum Offer {
     Parted,
 }
 
+/// A device that left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    let_in_by: Option<PublicKey>,
+    /// When the step is dated that took it off.
+    at: u64,
+}
+
 /// An account after the steps taken so far, which it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountState {
@@ -165,8 +173,7 @@ pub struct AccountState {
     made_at: u64,
     bot: bool,
     devices: BTreeMap<PublicKey, Device>,
-    /// Devices that left, and who had let them in.
-    gone: BTreeMap<PublicKey, Option<PublicKey>>,
+    gone: BTreeMap<PublicKey, Left>,
     /// Every key this chain ever named as the account, a device or a way: none
     /// comes a second time, in whatever place.
     used: BTreeSet<PublicKey>,
@@ -543,7 +550,11 @@ impl AccountState {
         // Nothing fails from here on.
         for device in &removed {
             if let Some(was) = self.devices.remove(device) {
-                self.gone.insert(*device, was.let_in_by);
+                let left = Left {
+                    let_in_by: was.let_in_by,
+                    at: step.made_at,
+                };
+                self.gone.insert(*device, left);
             }
         }
         if removed.contains(&signer) {
@@ -718,12 +729,13 @@ impl AccountState {
 
     /// When the step is dated that took `key` off.
     pub fn removed_at(&self, key: &PublicKey) -> Option<u64> {
-        if !self.was_device(key) || self.device(key).is_some() {
-            return None;
-        }
-        let removes = |step: &AccountStep| step.remove.iter().any(|r| r == key.as_bytes());
-        let steps = self.steps.iter().rev().filter_map(|s| open(s).ok());
-        { steps }.find(removes).map(|step| step.made_at)
+        self.gone.get(key).map(|left| left.at)
+    }
+
+    /// Whether `key` is a device listed now, or was taken off no earlier than
+    /// `at`, give or take what clocks may differ by.
+    pub fn had_device(&self, key: &PublicKey, at: u64) -> bool {
+        self.devices.contains_key(key) || self.removed_at(key).is_some_and(|left| at <= left.saturating_add(CLOCK_SLACK))
     }
 
     /// Every device that is listed now or was.
@@ -740,7 +752,8 @@ impl AccountState {
     /// those are still listed or not.
     pub fn let_in_by(&self, device: &PublicKey) -> BTreeSet<PublicKey> {
         let listed = self.devices.iter().map(|(key, d)| (key, &d.let_in_by));
-        let all: Vec<_> = listed.chain(&self.gone).collect();
+        let left = self.gone.iter().map(|(key, left)| (key, &left.let_in_by));
+        let all: Vec<_> = listed.chain(left).collect();
         let mut found = BTreeSet::from([*device]);
         // Each round finds one at least, and there are at most MAX_STEPS.
         loop {

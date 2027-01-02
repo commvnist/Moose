@@ -205,34 +205,29 @@ impl Engine {
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
             }
             // The server accepted it at the group's epoch then; a commit
-            // ordered after it has since moved this device on. Whoever is
-            // gone sends nothing new.
-            Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
-                Ok(o) if whose.lists(&o.identity, &o.device) => Ok(o),
-                // Unless they wrote it before they went, and this device
-                // was behind as it came: the server's history shows that.
-                Ok(o) if !m.control && o.channel == channel && whose.wrote(&o, m.server_time) => {
-                    ch.read_late(m.id);
-                    return;
-                }
-                _ => Err(false),
-            },
+            // ordered after it has since moved this device on.
+            Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
             Err(EncryptionError::NoEpochKey(_)) => {
                 of_no_key = true;
                 Err(false)
             }
             Err(_) => Err(false),
-        }
-        // Sealed in another channel of the same group: the server moved it.
-        // Or by a device that isn't the account's it names, or no longer: the
-        // group has it until somebody takes it out.
-        .and_then(|opened| {
-            if opened.channel == channel && whose.lists(&opened.identity, &opened.device) {
-                Ok(opened)
-            } else {
-                Err(false)
+        };
+        let opened = match opened {
+            Ok(o) if o.channel == channel && whose.lists(&o.identity, &o.device) => Ok(o),
+            // Somebody who is gone, or a device that was taken off, sends
+            // nothing new, though the group has it until somebody takes it
+            // out. What it wrote before that, and this device hears of only
+            // now, the server's history shows.
+            Ok(o) if !m.control && o.channel == channel && whose.wrote(&o, m.server_time) => {
+                ch.read_late(m.id);
+                return;
             }
-        });
+            // By a device that isn't the account's it names, or sealed in
+            // another channel of the same group: the server moved it.
+            Ok(_) => Err(false),
+            Err(waits) => Err(waits),
+        };
         match opened {
             Ok(opened) => {
                 ch.see(m.id);

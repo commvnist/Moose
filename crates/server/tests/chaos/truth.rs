@@ -86,7 +86,7 @@ fn faces(
         rows.filter(move |(_, row)| !is_lost(row.id))
     };
     let mut out = BTreeMap::new();
-    // Nobody takes the word of a device its person removed.
+    // A device its person removed counts up to then.
     let counts =
         |row: &super::device::Row| community.sender_known(&row.sender, &row.device, row.time);
     for ((_, reference), row) in here().filter(|(_, row)| row.kind == Shown::Text && counts(row)) {

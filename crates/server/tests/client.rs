@@ -9400,7 +9400,7 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
 }
 
 #[tokio::test]
-async fn history_shows_nothing_sealed_by_a_device_its_owner_took_off() {
+async fn history_shows_nothing_a_device_sealed_after_its_owner_took_it_off() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
@@ -9441,7 +9441,8 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_took_off() {
         sender_device: phone_key.public().to_vec(),
         epoch: sealed.epoch,
         envelope: sealed.envelope,
-        server_time: now_ms() / 1000,
+        // Later than clocks may differ by.
+        server_time: now_ms() / 1000 + 400,
         control: false,
         ..Default::default()
     };

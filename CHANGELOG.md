@@ -156,7 +156,8 @@ or before isn't carried over by it: install anew.
 - **Each of your devices has a key of its own, and none that they share.** What
   you do counts only from a device that is on your account at that moment, for
   the server and for everybody's app alike. A device that was taken off can't
-  come back, sign anything or let another one in, whatever it kept.
+  come back, sign anything or let another one in, whatever it kept. What you
+  wrote with it before stays yours, and everybody can still read it.
 - **You stay the same person for good.** A new password, a new recovery key or a
   removed device changes nothing for your friends: nobody has to check you
   again, and your safety numbers stay.

@@ -164,7 +164,7 @@ impl<'a> Whose<'a> {
     pub(crate) fn sent(&self, who: &PublicKey, device: &PublicKey, at: u64) -> bool {
         let further = self.accounts.further.get(who);
         self.log.is_some_and(|c| c.sender_known(who, device, at))
-            && further.is_none_or(|a| a.device(device).is_some())
+            && further.is_none_or(|a| a.had_device(device, at))
     }
 
     /// [`Whose::sent`], of a message: what one opened without the group's

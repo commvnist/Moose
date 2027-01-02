@@ -104,16 +104,17 @@ impl Community {
     }
 
     /// Whether the log shows `device` as `account`'s when a message the
-    /// server dates `at` was sent: a member's chain lists it, so a device that
-    /// was taken off (lost or stolen) speaks for them no more, or that of
-    /// someone gone did, and they went no earlier than `at`, give or take what
-    /// clocks may differ by.
+    /// server dates `at` was sent: their chain lists it, or it was taken off
+    /// no earlier than `at`, and somebody gone went no earlier than that, give
+    /// or take what clocks may differ by. Whoever got a new device keeps what
+    /// they wrote with the old one. That what a device sent later isn't dated
+    /// back, the server is trusted with.
     pub fn sender_known(&self, account: &PublicKey, device: &PublicKey, at: u64) -> bool {
         if let Some(member) = self.members.get(account) {
-            return member.account.device(device).is_some();
+            return member.account.had_device(device, at);
         }
         self.gone.get(account).is_some_and(|gone| {
-            gone.account.device(device).is_some()
+            gone.account.had_device(device, at)
                 && at <= gone.until.saturating_add(CLOCKS_DIFFER_SECONDS)
         })
     }
