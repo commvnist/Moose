@@ -2119,7 +2119,8 @@ mod tests {
             };
             for (who, code) in [(&me, b"me".as_slice()), (&eve, b"eve")] {
                 both(&mut ada, &mut r, &by, invites(code));
-                both(&mut ada, &mut r, who, joins(who, code));
+                let join = joins(&r, who, code);
+                both(&mut ada, &mut r, who, join);
             }
             r.e.set_member(true);
             r.e.set_signed_in(true);

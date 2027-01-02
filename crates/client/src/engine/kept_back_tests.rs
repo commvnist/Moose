@@ -339,10 +339,8 @@ fn a_member_brings_about_a_notice_of_themselves_alone() {
     );
     other.apply(&made_up).unwrap();
     r.write(&by, renames("Others"), None);
-    let as_bob = Person {
-        device: SigningKey::from_seed(&eve.device.to_seed()),
-        ..bob.clone()
-    };
+    let mut as_bob = bob.clone();
+    as_bob.device = SigningKey::from_seed(&eve.device.to_seed());
     for log in [&theirs, &other, &other] {
         after(&mut r, 11 * MINUTE);
         attests(&mut r, &as_bob, log);
