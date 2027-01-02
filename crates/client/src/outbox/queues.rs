@@ -4,7 +4,7 @@
 //! stays at the head of its queue until that is answered: what drops items
 //! spares that one.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use moose_core::community::Id;
 use moose_core::keys::PublicKey;
@@ -41,17 +41,6 @@ pub(crate) struct Silenced {
 }
 
 impl Outbox {
-    /// The queues themselves, for [`crate::Engine::hosts_queues`] alone.
-    pub(crate) fn lent(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        &self.queues
-    }
-
-    /// As [`Outbox::lent`], to be changed, for
-    /// [`crate::Engine::hosts_queues_mut`] alone.
-    pub(crate) fn lent_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
-        &mut self.queues
-    }
-
     /// Puts `item` behind what waits in `channel`.
     pub(crate) fn push(&mut self, channel: Id, item: Outgoing) {
         self.queues.entry(channel).or_default().push_back(item);

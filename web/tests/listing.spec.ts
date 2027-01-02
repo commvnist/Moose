@@ -8,7 +8,7 @@ import { Layout } from "../src/log/layout";
 import { Listing } from "../src/log/listing";
 import { foldBlocked, keepSame } from "../src/log/rows";
 import type { ChatMessage, Span } from "../src/shared/protocol";
-import { fold, numberOf, type Shown } from "../src/shared/rich";
+import { fold, type Shown } from "../src/shared/rich";
 import { Places } from "../src/shared/sorted";
 import { repliesOf, replyCounts } from "../src/shared/threads";
 import { watchConsole } from "./console";
@@ -87,7 +87,7 @@ function happenings(seed: number) {
     // Now and then a server's lie: another message under the id named.
     const ref = of && (roll(12) ? of.ref : "another");
     // As its sender knew it.
-    const target = of && numberOf(of);
+    const target = of && of.id;
     const what = roll(12);
     if (of && what < 3) Object.assign(m, { reaction: { target, emoji: pick(["👍", "🎉"])!, remove: roll(3) === 0 }, targetRef: ref });
     else if (of && what < 5) Object.assign(m, { edit: { target }, targetRef: ref, sender: roll(5) ? of.sender : m.sender, ...(roll(6) ? {} : { held: "a rule" }) });
@@ -191,17 +191,7 @@ function happenings(seed: number) {
       if (!root || root.thread || !root.hash) return s;
       const told = arrive(change(s, root, { replies: (root.replies ?? 0) + 1, lastReplyAt: next * 40, lastReply: next }), 1);
       const m = told.pages.at(-1)!;
-      return change(told, m, { thread: { id: numberOf(root), hash: root.hash } });
-    }],
-    [3, "another server gives a message's number to another", (s) => {
-      const m = near(s.pages);
-      if (!m || !Number.isInteger(m.id) || kept.has(m.id + 0.5)) return s;
-      const beside = { ...m, id: m.id + 0.5 };
-      kept.set(beside.id, beside);
-      const other = { ...made({ ...s, pages: s.pages.filter((x) => x.id < m.id) }, m.id), ref: `s${m.id}`, hash: `i${m.id}` };
-      kept.set(m.id, other);
-      const at = s.pages.indexOf(m);
-      return { ...s, pages: s.pages.toSpliced(at, 1, other, beside), loaded: s.loaded.filter((x) => x.id !== m.id) };
+      return change(told, m, { thread: { id: root.id, hash: root.hash } });
     }],
     [1, "nothing changes", (s) => ({ ...s, pages: [...s.pages] })],
   ];
@@ -240,7 +230,7 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
       for (const m of right.all) {
         const { folding } = listing;
         const is = [folding.counts.get(m.id) ?? 0, folding.wroteIn(m), m.thread ? 0 : folding.lastActivity(m)];
-        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === numberOf(m) && r.sender === s.me), m.thread ? 0 : right.moved.get(m.id)];
+        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === m.id && r.sender === s.me), m.thread ? 0 : right.moved.get(m.id)];
         if (!isDeepStrictEqual(is, should)) expect(is, `${at}, message ${m.id}`).toEqual(should);
       }
       // A message that shows as it did is the object it was, and so is the

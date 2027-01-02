@@ -143,11 +143,6 @@ impl Engine {
             {
                 Some(DISAPPEARED.into())
             }
-            Some(Outgoing::Text(text))
-                if !taken_back && text.stays(self.out.clock.now).is_none() =>
-            {
-                Some(taken_over::TIME_LEFT.into())
-            }
             Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
@@ -345,12 +340,6 @@ impl Engine {
             Outgoing::Text(text) => text.lasting,
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => Lasting::default(),
         };
-        let again = match next {
-            // One sent again keeps the time it began with.
-            Outgoing::Text(text) if !text.content_is_of_another() => text.stays(self.out.clock.now),
-            _ => None,
-        };
-        let lasting = again.map_or(lasting, Lasting::text);
         let disappears_after =
             Some(lasting.told(self.session.server_clock().at(self.out.clock.now)));
         self.device.disappear_after(lasting.after);
@@ -403,17 +392,9 @@ impl Engine {
         let paid = seal.filter(|_| sealed).map(|class| (channel, class));
         let paid = paid.into_iter().chain(mention).collect();
         let mut repeat = false;
-        let head = self
-            .replay
-            .community
-            .as_ref()
-            .map_or(0, |c| c.head_sequence);
         if let Some(text) = self.outbox.front_text_mut(channel) {
             repeat = std::mem::replace(&mut text.tried, true);
             text.secret = account;
-            if !repeat {
-                text.tried_at = head;
-            }
             let first_signed = !sealed && !std::mem::replace(&mut text.signed, !sealed);
             // Kept before it leaves: a restart that took a text sent signed
             // for a new one could send it sealed, and it would be there twice.

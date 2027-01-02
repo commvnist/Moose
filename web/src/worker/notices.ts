@@ -10,7 +10,6 @@ import { b64, unb64 } from "../shared/bytes";
 import { serverName } from "../shared/links";
 import { plain } from "../shared/markdown";
 import { shownName } from "../shared/names";
-import { numberOf } from "../shared/rich";
 import { FOR_GOOD, isMuted, levelIn, NO_PLACES, threadPlace, wakePlaces, type PlaceEntry } from "../shared/levels";
 import { type Push, type Screen, type ThreadRef, type WakeLevel } from "../shared/protocol";
 import { changePushNames, type SavedNotify, type KeptMessage } from "../shared/store";
@@ -113,8 +112,7 @@ export class NoticesService {
     if (chosen) return chosen !== "none";
     if (saved?.inThreads?.includes(key)) return true;
     const loaded = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
-    // Another may have its number since a failover, and it one beside that.
-    const start = loaded.find((m) => numberOf(m) === root.id && m.hash === root.hash);
+    const start = loaded.find((m) => m.id === root.id && m.hash === root.hash);
     if (start) return start.sender === me;
     if (!this.threadStarters.has(key)) void this.threadStarter(place, k, channel, root).then((who) => who === me && hub.push());
     return this.threadStarters.get(key) === me;
@@ -144,7 +142,7 @@ export class NoticesService {
       const channel = view.community?.channels.find((c) => c.id === m.channel);
       if (m.thread) this.keepThread(place, m.channel, m.thread.id);
       // A library's item is followed by who made it, also with the app closed.
-      else if (channel?.library) this.keepThread(place, m.channel, numberOf(m));
+      else if (channel?.library) this.keepThread(place, m.channel, m.id);
     }
     if (this.host.dnd()) return;
     if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;

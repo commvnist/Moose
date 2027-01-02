@@ -410,8 +410,7 @@ message RotateIdentity {
 }
 
 // Carries a member's recovery-key change (signed by their recovery key).
-// No app writes one yet. One that does has its devices write it again where a
-// failover lost it (moose-client `taken_over`, which only tells the person).
+// No app writes one yet.
 message ChangeRecovery {
   Signed statement = 1;
 }

@@ -144,7 +144,6 @@ pub fn moves_sight(change: &PbChange) -> bool {
             | PbChange::DeleteCategory(_)
             | PbChange::AddBot(_)
             | PbChange::EditBot(_)
-            | PbChange::LostBranch(_)
     )
 }
 
@@ -355,11 +354,8 @@ fn write_bits(set: &mut Overwrites, who: Subject, to: Overwrite, bits: Permissio
 impl Shadow {
     /// Of the state before the first entry that breaks the rules.
     pub fn of(before: &Community) -> Self {
-        let mut state = before.clone();
-        // Not asked for here.
-        (state.carried, state.failover_base) = (None, None);
         Self {
-            state,
+            state: before.clone(),
             left_out: BTreeMap::new(),
             held: BTreeMap::new(),
             invites: BTreeSet::new(),
@@ -477,17 +473,6 @@ impl Shadow {
         self.state.disputed.clone_from(&after.disputed);
         self.order_roles(after);
         self.drop_gone_roles(after);
-        // The only entries that can take a role without saying so.
-        if matches!(
-            entry.change,
-            Some(
-                PbChange::SetOverwrite(_)
-                    | PbChange::DeleteChannel(_)
-                    | PbChange::DeleteCategory(_)
-            )
-        ) {
-            self.take_lost_roles(after);
-        }
         if let (Some(before), Some((here, there)), Some(change)) = (before, &shut, &entry.change) {
             let entitled = before.acts_as_owner(&by);
             let moved = match change {
@@ -495,7 +480,7 @@ impl Shadow {
                 _ => None,
             };
             let may = |id| entitled || !(here.hides(id) || there.hides(id) || moved == Some(id));
-            if !matches!(change, PbChange::LostBranch(_) | PbChange::Join(_)) {
+            if !matches!(change, PbChange::Join(_)) {
                 self.hold(before, after, (entry.sequence, by), may);
             }
             self.release((before, after), change, may);
@@ -535,23 +520,6 @@ impl Shadow {
         self.left_out = differs.into_iter().map(|f| (f, made(&f))).collect();
         self.joined
             .retain(|who, _| self.left_out.contains_key(&Fact::Member(*who)));
-    }
-
-    /// Takes the roles that the log's state, `after`, took as they denied
-    /// nothing more (`settle_carried`), which no entry says, unless one still
-    /// denies something here, where what removed that was left out.
-    fn take_lost_roles(&mut self, after: &Community) {
-        let denying = self.state.denying_roles();
-        for (who, member) in &mut self.state.members {
-            let Some(there) = after.members.get(who) else {
-                continue;
-            };
-            member.roles.retain(|role| {
-                there.roles.contains(role)
-                    || denying.contains(role)
-                    || self.left_out.contains_key(&Fact::Holds(*who, *role))
-            });
-        }
     }
 
     /// Where `who` may let nobody in; `barred`, as they are timed out.
@@ -922,12 +890,6 @@ impl Shadow {
                 for (who, _) in bots {
                     broke |= self.take_grants(before, after, (by, barred), who);
                 }
-            }
-            // Whoever carries it, the replay judged each entry in it.
-            PbChange::LostBranch(_) => {
-                self.state.go_along(before, after, after.head_time, None);
-                let here = |who: &PublicKey| after.members.contains_key(who);
-                self.state.members.retain(|who, _| here(who));
             }
             PbChange::Join(_) => broke = true,
             _ => {}

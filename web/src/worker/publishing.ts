@@ -11,7 +11,6 @@ import { Problem } from "../problem";
 import { MOST_FILES, MOST_INLINE_LIST, MOST_LIST, addsTo, filesOf, type LibraryFile, type LibraryNote, type Publication, type Unfinished } from "../shared/library";
 import type { ChatMessage, Request } from "../shared/protocol";
 import type { LibraryRequest } from "../shared/protocol/library";
-import { numberOf } from "../shared/sorted";
 import type { KeptPublication } from "../shared/store";
 import type { EngineEvent, Keeper, Unsent } from "./conn";
 import { LIST, type FilesService, type Upload } from "./files";
@@ -190,13 +189,13 @@ export class Publishing {
   }
 
   private item(where: string, channel: number, id: number): ChatMessage {
-    const root = this.messages(where, channel).find((m) => !m.thread && numberOf(m) === id && m.library?.item);
+    const root = this.messages(where, channel).find((m) => !m.thread && m.id === id && m.library?.item);
     if (!root?.hash) throw new Problem("That item isn't here any more.");
     return root;
   }
 
   private version(where: string, channel: number, id: number): ChatMessage {
-    const m = this.messages(where, channel).find((x) => !!x.thread && numberOf(x) === id && x.library?.version && !x.deleted);
+    const m = this.messages(where, channel).find((x) => !!x.thread && x.id === id && x.library?.version && !x.deleted);
     if (!m?.ref) throw new Problem("That version isn't here any more.");
     return m;
   }
@@ -378,13 +377,13 @@ export class Publishing {
     }
     const { name: title, notes: text, number, preRelease, madeFrom } = publication;
     const said = version
-      ? { addsTo: { version: numberOf(version), ref: version.ref! } }
+      ? { addsTo: { version: version.id, ref: version.ref! } }
       : { version: { number, preRelease, madeFrom, withdrawn: null } };
     const content = {
       kind: "text",
       text,
       title,
-      thread: { id: numberOf(root), hash: root.hash },
+      thread: { id: root.id, hash: root.hash },
       library: { ...said, ...listed },
       set,
       sendId: publication.sendId,

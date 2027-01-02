@@ -29,18 +29,10 @@ struct Face {
     reactions: BTreeSet<(PublicKey, String)>,
 }
 
-/// The community alone: what it was before a failover stays as it was then,
-/// and nobody is shown it.
-fn alone(community: &Community) -> Community {
-    let mut c = community.clone();
-    (c.failover_base, c.carried) = (None, None);
-    c
-}
-
 /// Whether it lacks a name of something it shows.
 pub fn unnamed(seat: &Seat) -> bool {
     let shown = seat.engine.shown_community();
-    shown.is_some_and(|c| format!("{:?}", alone(&c)).contains("\"…\""))
+    shown.is_some_and(|c| format!("{:?}", c).contains("\"…\""))
 }
 
 /// The text channels `who` sees.
@@ -342,7 +334,7 @@ impl World {
         let seats = self.seats(place, &sight.now);
         let named = |d: usize| &self.devices[d].name;
         // One view of the community, by everyone.
-        let whole = |c: &Community| format!("{:?}", alone(c));
+        let whole = |c: &Community| format!("{:?}", c);
         let views = |named: bool| -> Vec<(usize, Option<String>)> {
             let view = |s: &Seat| {
                 if named {

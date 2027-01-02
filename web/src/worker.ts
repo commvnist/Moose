@@ -142,7 +142,8 @@ import { isRow, Reading } from "./shared/reading";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
 import { copyWaits, openCopies, openCopy, passwordIn, passwordOf, sealCopies, sealCopy, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
 import { changes, clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
-import { editsMessage, isSentAgain, namingNow, numberOf } from "./shared/rich";
+import { serverLost } from "./shared/restored";
+import { editsMessage, isSentAgain, namingNow } from "./shared/rich";
 import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayStore, saysFull, setApp } from "./shared/disk";
 import { dayOf } from "./shared/dates";
 import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
@@ -208,7 +209,6 @@ import {
   type WrittenChanges,
   type Damage,
   type BlockedEntry,
-  sideOf,
   takenOver,
   type HandedOver,
 } from "./shared/store";
@@ -260,7 +260,6 @@ import {
   type Space,
   type Unsent,
   type UnsentEdit,
-  type Unsettled,
   awaitsMuch,
 } from "./worker/conn";
 import { present } from "./shared/standing";
@@ -2326,7 +2325,7 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "message":
         {
           const kept = received(c.host, c, event);
-          if (kept && !isReadAgain(c, event)) arrived(c.host, c, kept, false);
+          if (kept) arrived(c.host, c, kept, false);
         }
         changed = true;
         break;
@@ -2335,14 +2334,6 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "threadRead":
         pageCame(threadAsked, `${c.host}#${event.channel}/${event.root}:${event.before}`, event.next === null ? null : { next: event.next, ids: event.ids, had: event.had });
-        break;
-      case "readAnew":
-        lookAnew(c.host, c);
-        changed = true;
-        break;
-      case "copiedThrough":
-        copiedThrough(c.host, c, event.channel, event.id);
-        changed = true;
         break;
       case "deleted":
         deleted(c.host, c, event.channel, event.id);
@@ -2663,8 +2654,6 @@ function keepOnce(where: string, channel: number, from: number) {
         const place = k && placeOf(where, k);
         if (!k || !place || !history) continue;
         for (const [channel, from] of channels) {
-          // Once its numbers are settled each is there once.
-          if (unsettledIn(where, k, channel)) continue;
           // What fails is said there, and found again at the next start.
           void history.once(place, channel, from, (m) => wasRead(where, k, m)).catch(() => undefined);
         }
@@ -2695,7 +2684,7 @@ function arrived(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   };
   const place = placeOf(where, k);
   const { messages } = k.screen;
-  if (m.id < NUMBERS_JUMP || !m.ref || !history || !place || unsettledIn(where, k, m.channel)) return notify();
+  if (m.id < NUMBERS_JUMP || !m.ref || !history || !place) return notify();
   const all = beforeJumps.get(messages) ?? new Map<number, Promise<Map<string, KeptMessage>>>();
   beforeJumps.set(messages, all);
   let before = all.get(m.channel);
@@ -2831,7 +2820,6 @@ function addMessage(
     channel: m.channel,
     sender: m.sender,
     sentAt: m.sentAt,
-    ...(m.firstSentAt ? { firstSentAt: m.firstSentAt } : {}),
     serverTime: m.serverTime,
     text: m.text,
     attachments: m.attachments.map((a) => fileSvc.shownFile(a)),
@@ -2879,12 +2867,11 @@ async function fetchPinned(c: Conn, channel: number) {
   const { session } = c;
   if (!session) return;
   const missing = () => {
-    const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id).filter((id) => !isStale(c, channel, id)));
+    const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
     return (c.screen.pins[channel] ?? []).map((p) => p.id).filter((id) => !have.has(id));
   };
   const place = placeOf(c.host, c);
-  // Its numbers are the new server's, which what is kept doesn't go by.
-  if (place && !unsettledIn(c.host, c, channel) && missing().length > 0) {
+  if (place && missing().length > 0) {
     const kept = await history!.some(place, channel, missing()).catch(() => []);
     if (c.session !== session) return;
     let added = false;
@@ -3053,271 +3040,8 @@ function keysCame(where: string, k: Keeper, channel: number, lacks: boolean) {
   });
 }
 
-// -- After a failover ----------------------------------------------------------
-//
-// The server that takes a place over from a copy that lagged gives the numbers
-// of messages the copy lacked to others. What this device holds from before may
-// be the only copy, so it stays, shown and kept, while its numbers count for
-// nothing. What comes since is kept beside it (store/history.ts `sideOf`). Once the
-// engine says how far the copy went, what was up to there counts again, and
-// the new server's messages take the place of the rest.
-
-const UNSETTLED = "Another server took over, and the app is still finding out which messages it has. Try again in a moment.";
-
-/// Reads anew what `k`'s engine says is unsettled, and has a new failover
-/// begin its own record, saved with the engine's state that knows of it.
-function lookAnew(where: string, k: Keeper): Unsettled | null {
-  const session = k.session;
-  if (!session || !saved) return null;
-  const channels = new Set(JSON.parse(session.unsettled_channels()) as number[]);
-  const era = session.times_read_anew();
-  if (k.anew?.of === session && k.anew.era === era) for (const channel of k.anew.untold) channels.add(channel);
-  const kept = saved.anew?.[where];
-  if (channels.size > 0 && kept?.eras.at(-1) !== era) {
-    (saved.anew ??= {})[where] = { eras: [...(kept?.eras ?? []), era], read: {}, deleted: [] };
-    void persist().catch(() => undefined);
-  }
-  if (k.anew?.of === session && k.anew.era === era) k.anew.channels = channels;
-  else k.anew = { of: session, era, channels, fresh: new Map(), had: new Set(), dropped: new Set(), through: new Map(), untold: new Set(), moved: new Set() };
-  return k.anew;
-}
-
-/// What is unsettled at `k`, where `channel` is.
-function unsettledIn(where: string, k: Keeper, channel: number): Unsettled | null {
-  const session = k.session;
-  const anew = session && k.anew?.of === session ? k.anew : lookAnew(where, k);
-  return anew?.channels.has(channel) && saved?.anew?.[where] ? anew : null;
-}
-
-/// Whether the number of message `id`, as shown, is that of a server before.
-const isStale = (k: Keeper, channel: number, id: number) => !!k.anew?.channels.has(channel) && !k.anew.fresh.get(channel)?.has(id);
-
-function mustBeSettled(k: Keeper, channel: number, id: number) {
-  if (isStale(k, channel, id) || !Number.isInteger(id)) throw new Problem(UNSETTLED);
-}
-
-/// Whether `event` is history that is only read again: it doesn't ring.
-const isReadAgain = (k: Keeper, event: { channel: number; history?: boolean }) => !!event.history && !!k.anew?.channels.has(event.channel);
-
-/// Where what came since the failovers is kept, the last one's last: of
-/// `channel`, or of any. None where that is settled.
-function sidesOf(where: string, k: Keeper, channel: number | null, place: Place): Place[] {
-  const eras = saved?.anew?.[where]?.eras ?? [];
-  return channel !== null && !unsettledIn(where, k, channel) ? [] : eras.map((era) => sideOf(place, era));
-}
-
-/// Where a message arriving in `channel` is kept.
-function placeFor(where: string, k: Keeper, channel: number, into: History | Held | null): Place | null {
-  const place = placeOf(where, k, into);
-  const anew = unsettledIn(where, k, channel);
-  return place && anew && !anew.moved.has(channel) ? sideOf(place, anew.era) : place;
-}
-
-/// An id just after the number `id` that nothing in `list` has.
-function besideNumber(list: ChatMessage[], id: number): number {
-  let at = id + 0.5;
-  while (list.some((m) => m.id === at)) at = (at + id + 1) / 2;
-  return at;
-}
-
-/// Has `m`, which the new server gave, take its number. What showed under it
-/// goes on just after it, and what is the same message, by its ref, goes.
-/// Answers whether it was here already.
-function takesNumber(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, anew: Unsettled, m: KeptMessage): boolean {
-  const { channel } = m;
-  const fresh = anew.fresh.get(channel) ?? new Set<number>();
-  anew.fresh.set(channel, fresh);
-  if (fresh.has(m.id)) return false;
-  const same = (x: ChatMessage) => m.ref !== undefined && x.ref === m.ref && x.sender === m.sender;
-  const move = (x: ChatMessage, to: number | null) => {
-    fileSvc.moveSecrets(where, channel, x, to);
-    forgotten(k.screen.messages, channel, x.id);
-    // By number, it would take the person to the other.
-    if (Number.isInteger(x.id)) postMessage({ type: "unnotify", place: where, message: x.id } satisfies Push);
-  };
-  let had = false;
-  for (const lists of [k.screen.messages, k.screen.loaded]) {
-    const list = lists?.[channel];
-    if (!lists || !list) continue;
-    const next = list.filter((x) => {
-      if (x.id === m.id || fresh.has(x.id) || !same(x)) return true;
-      had = true;
-      move(x, null);
-      return false;
-    });
-    const at = next.findIndex((x) => x.id === m.id);
-    if (at >= 0 && same(next[at])) {
-      had = true;
-      anew.had.add(`${channel}:${m.id}`);
-    } else if (at >= 0) {
-      const [other] = next.splice(at, 1);
-      const id = lists === k.screen.messages ? besideNumber(next, other.id) : null;
-      move(other, id);
-      if (id !== null) next.splice(placeIn(next, id), 0, { ...other, id });
-    }
-    lists[channel] = next;
-  }
-  fresh.add(m.id);
-  return had;
-}
-
 /// Up to which message `channel` was read, null where it never was shown.
-function readUpTo(where: string | null, k: Keeper | null | undefined, channel: number): number | null {
-  if (where === null) return null;
-  const mark = saved?.read?.[where]?.channels[channel] ?? null;
-  const anew = k && unsettledIn(where, k, channel);
-  if (!anew) return mark;
-  const read = saved!.anew![where].read[channel];
-  if (read !== undefined) return read;
-  const first = Math.min(...[...(anew.fresh.get(channel) ?? [])].filter((id) => !anew.had.has(`${channel}:${id}`)));
-  return mark === null ? null : Math.min(mark, first - 1);
-}
-
-/// Shows what came since the failovers and isn't settled, before what was
-/// here from before. What a version that knows none of this left aside joins
-/// the rest.
-async function showSides(where: string, k: Keeper, place: Place, from: History) {
-  const session = k.session;
-  const anew = lookAnew(where, k);
-  const eras = saved?.anew?.[where]?.eras ?? [];
-  if (!anew || eras.length === 0) return;
-  // Those the engine knows of no more are settled, or nobody can tell.
-  const sides = eras.map((era) => sideOf(place, era));
-  for (const channel of await from.channelsOf(sides)) {
-    if (!anew.channels.has(channel)) await from.settle(place, channel, null, sides, eras.at(-1)!);
-  }
-  if (k.session !== session || k.anew !== anew) return;
-  if (anew.channels.size === 0) {
-    delete saved!.anew![where];
-    await persist().catch(() => undefined);
-    return;
-  }
-  for (const era of [...eras].reverse()) {
-    const { messages } = await from.newest(sideOf(place, era), SIDE_SHOWN);
-    if (k.session !== session || k.anew !== anew) return;
-    for (const m of messages) addKept(where, k, m);
-  }
-}
-/// The most messages shown in a channel of what came since a failover.
-const SIDE_SHOWN = 2_000;
-
-function copiedThrough(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, id: number | null) {
-  const anew = lookAnew(where, k);
-  // That nobody can tell is said once, and the engine may have forgotten the
-  // channel since.
-  if (id === null && anew && saved?.anew?.[where]) {
-    anew.untold.add(channel);
-    anew.channels.add(channel);
-  }
-  if (!anew?.channels.has(channel)) return;
-  anew.through.set(channel, id);
-  void settleNumbers(where, k);
-}
-
-/// Settles, one after the other, the channels of which it is known how far
-/// the copy went. Where the app closes in between, or it fails, the engine
-/// says so again at the next start.
-async function settleNumbers(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }) {
-  const { anew } = k;
-  if (!anew || anew.through.size === 0) return;
-  await k.keptShown;
-  // Until what is kept can be read: `showKept` comes here again.
-  if (!history || !placeOf(where, k)) return;
-  for (const [channel, to] of [...anew.through]) {
-    if (!anew.through.delete(channel)) continue;
-    try {
-      await settleChannel(where, k, anew, channel, to);
-    } catch (error) {
-      console.error(`moose: a channel's messages weren't settled after a failover: ${error instanceof Error ? error.name : typeof error}`);
-      if (!anew.through.has(channel)) anew.through.set(channel, to);
-      setTimeout(() => void settleNumbers(where, k), SETTLE_AGAIN_MS);
-    }
-  }
-}
-/// How long after the disk took none of it it is tried again.
-const SETTLE_AGAIN_MS = 60_000;
-
-/// `to` null: nobody can tell which of what was here the new server has under
-/// the same number. What it gave has its number, and nothing goes for that:
-/// what had it before stays just after it.
-async function settleChannel(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, anew: Unsettled, channel: number, to: number | null) {
-  const session = k.session;
-  const place = placeOf(where, k);
-  const from = history;
-  const eras = saved?.anew?.[where]?.eras;
-  const goesOn = () => k.session === session && k.anew === anew && anew.channels.has(channel) && !!saved?.anew?.[where];
-  if (!from || !place || !eras || !goesOn()) return;
-  const sides = eras.map((era) => sideOf(place, era));
-  await from.settle(place, channel, to, sides, anew.era);
-  if (!goesOn()) return;
-  // What arrived meanwhile was still kept beside.
-  anew.moved.add(channel);
-  await from.settle(place, channel, null, sides, anew.era);
-  if (!goesOn()) return;
-  const fresh = anew.fresh.get(channel) ?? new Set<number>();
-  for (const lists of [k.screen.messages, k.screen.loaded]) {
-    const list = lists?.[channel];
-    if (!lists || !list) continue;
-    lists[channel] = list.filter((m) => {
-      if (to === null || fresh.has(m.id) || (Number.isInteger(m.id) && m.id <= to)) return true;
-      fileSvc.moveSecrets(where, channel, m, null);
-      if (Number.isInteger(m.id)) postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
-      return false;
-    });
-  }
-  // The mark is lowered once, in the write that ends the engine's record.
-  const kept = saved!.anew![where];
-  const marks = saved!.read?.[where]?.channels;
-  if (marks) {
-    const last = to ?? Math.min(...[...fresh].filter((id) => !anew.had.has(`${channel}:${id}`))) - 1;
-    const mark = Math.max(marks[channel] === undefined ? -1 : Math.min(marks[channel], last), kept.read[channel] ?? -1);
-    if (mark >= 0) marks[channel] = mark;
-  }
-  delete kept.read[channel];
-  if (to !== null) forgetThreads(where, channel, (id) => id > to && !fresh.has(id), anew.era * 1000);
-  const gone = kept.deleted.filter(([c]) => c === channel);
-  kept.deleted = kept.deleted.filter(([c]) => c !== channel);
-  for (const name of [...k.dropped]) {
-    const [c, id] = name.split(":").map(Number);
-    if (c === channel && (to === null ? fresh.has(id) : id > to)) k.dropped.delete(name);
-  }
-  for (const name of anew.dropped) if (name.startsWith(`${channel}:`)) k.dropped.add(name);
-  anew.untold.delete(channel);
-  session!.copied_through_kept(channel);
-  if (lookAnew(where, k)?.channels.size === 0) delete saved!.anew![where];
-  // By number alone only what the new server gave under it.
-  for (const [, id] of gone) if (to !== null || fresh.has(id)) deleted(where, k, channel, id);
-  // Read back anew, by the numbers as they are now.
-  readings.get(k.screen.messages)?.delete(channel);
-  sessionOf(where)?.flush();
-  const holds = saved!.spaces[where] ?? saved!.servers[where];
-  if (holds) holds.snapshot = b64(session!.snapshot());
-  push();
-  await persist();
-  await readingOf(where, k, channel, true)?.refresh();
-  const c = conns.get(where);
-  if (c?.thread?.channel === channel) {
-    c.thread.reading = undefined;
-    void fetchThread(c);
-  }
-}
-
-/// Forgets what was noted and chosen, before `until`, of the threads under
-/// messages whose numbers `went`: it would count for others.
-function forgetThreads(where: string, channel: number, went: (id: number) => boolean, until: number) {
-  const its = (place: string) => {
-    const start = threadPlace(where, channel, 0).slice(0, -1);
-    return place.startsWith(start) && went(Number(place.slice(start.length)));
-  };
-  if (saved!.inThreads) saved!.inThreads = saved!.inThreads.filter((place) => !its(place));
-  for (const place of [...notices.threadStarters.keys()]) if (its(place)) notices.threadStarters.delete(place);
-  const chosen = [...notices.placesNow().values()].filter((e) => its(e.place) && e.addedAt < until);
-  if (chosen.length === 0) return;
-  let list = JSON.stringify(saved!.places);
-  for (const { place } of chosen) list = mark_entry(list, "place", place, false, Date.now(), JSON.stringify({ level: null, until: null }));
-  saved!.places = JSON.parse(list) as PlaceEntry[];
-  void syncVault("places");
-}
+const readUpTo = (where: string | null, channel: number): number | null => (where === null ? null : (saved?.read?.[where]?.channels[channel] ?? null));
 
 /// Judges shown messages by the automod rules as they stand: those kept
 /// on this device and shown again, and all of them once the rules change,
@@ -3382,14 +3106,11 @@ function received(
     delete saved.wrote;
     void persist().catch((error: unknown) => console.warn("moose: that a message was written wasn't kept:", error));
   }
-  const anew = unsettledIn(where, k, event.channel);
   let m: KeptMessage = asLeft({
-    ...(anew ? { era: anew.era } : {}),
     id: event.id,
     channel: event.channel,
     sender: event.sender,
     sentAt: event.sentAt,
-    ...(event.firstSentAt ? { firstSentAt: event.firstSentAt } : {}),
     serverTime: event.serverTime,
     text: event.text,
     held: event.held ?? null,
@@ -3407,8 +3128,7 @@ function received(
     received: Math.floor(Date.now() / 1000),
   });
   m = namedNow(k.screen.messages, m);
-  // Before anything goes by its number.
-  const had = (anew !== null && takesNumber(where, k, anew, m)) || otherOf(k.screen.messages, m) !== null;
+  const had = otherOf(k.screen.messages, m) !== null;
   const session = m.disappearsAfter ? k.session : null;
   if (session) m.received = hadAt(clockOf(session).view, Date.now() / 1000, m.serverTime, m.sender === k.screen.view?.me);
   // One its server still gives after its time: at most its place, for the
@@ -3421,7 +3141,7 @@ function received(
   if (over) {
     const asked = wanted.delete(`${where}#${m.channel}:${m.id}`);
     if (asked || !m.replies) {
-      const place = asked || over !== "hidden" ? null : placeFor(where, k, m.channel, history ?? held);
+      const place = asked || over !== "hidden" ? null : placeOf(where, k, history ?? held);
       if (place) (history ?? held)!.keep(place, m);
       return null;
     }
@@ -3450,7 +3170,7 @@ function received(
   const unnamed = there && !there.hash ? there : undefined;
   // Kept before it is shown, so that what goes wrong there loses nothing.
   const into = history ?? held;
-  const place = there && !anew ? null : placeFor(where, k, m.channel, into);
+  const place = there ? null : placeOf(where, k, into);
   if (place) into!.keep(place, over === "hidden" ? whole : m);
   if (!addMessage(k.screen, m, where)) {
     // Its replies, by the server's count, keep its place once it is over.
@@ -3559,17 +3279,15 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
   const shownAs = [k.screen.messages, k.screen.loaded].flatMap((lists) => lists?.[channel] ?? []).filter((m) => m.sender === sender && m.ref === ref);
   let told = false;
   if (place) {
-    // Kept twice while its number isn't settled, perhaps by two numbers: only
-    // what `sender` sent with this ref goes.
-    for (const at of [place, ...sidesOf(where, k, channel, place)]) {
-      for (const as of new Set([id, ...shownAs.map((m) => m.id)].map((id) => numberOf({ id })))) {
-        into!.empty(at, channel, as, sender, ref, hidden, (kept) => {
-          if (!kept) return;
-          remember(what, key);
-          // One found by a search may be on no list here.
-          if (!told) postMessage({ type: "unnotify", place: where, message: as } satisfies Push);
-        });
-      }
+    // It may be here by another number too, where it came again: only what
+    // `sender` sent with this ref goes.
+    for (const as of new Set([id, ...shownAs.map((m) => m.id)])) {
+      into!.empty(place, channel, as, sender, ref, hidden, (kept) => {
+        if (!kept) return;
+        remember(what, key);
+        // One found by a search may be on no list here.
+        if (!told) postMessage({ type: "unnotify", place: where, message: as } satisfies Push);
+      });
     }
   }
   for (const lists of [k.screen.messages, k.screen.loaded]) {
@@ -3583,7 +3301,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
       fileSvc.moveSecrets(where, channel, m, null);
       postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
       forgotten(k.screen.messages, channel, m.id);
-      const root = m.thread && !m.deleted ? list.findIndex((x) => numberOf(x) === m.thread!.id && x.hash === m.thread!.hash) : -1;
+      const root = m.thread && !m.deleted ? list.findIndex((x) => x.id === m.thread!.id && x.hash === m.thread!.hash) : -1;
       if (list[root]?.replies) changeAt(list, root, oneLess(list[root], m));
     }
     lists[channel] = list
@@ -3625,9 +3343,6 @@ function deletionEvent(
     lastReply,
     deleted: true,
   };
-  const anew = unsettledIn(where, k, channel);
-  const other = k.screen.messages[channel]?.find((m) => m.id === id);
-  if (anew && !(other?.hash && other.hash === hash)) takesNumber(where, k, anew, left);
   const shown = k.screen.messages[channel]?.some((m) => m.id === id);
   if (wanted.delete(`${where}#${channel}:${id}`) && !shown) (k.screen.loaded![channel] ??= []).push(left);
   else addMessage(k.screen, left, where);
@@ -3657,12 +3372,11 @@ function markQueued(where: string, k: Emptying): boolean {
     for (const [of, list] of Object.entries(lists ?? {})) {
       const channel = Number(of);
       list.forEach((m, at) => {
-        // By number alone: that of one whose number another took means it.
-        const deleting = deletions.some(([c, id]) => c === channel && id === numberOf(m) && !(Number.isInteger(m.id) && list[at + 1] && numberOf(list[at + 1]) === m.id));
+        const deleting = deletions.some(([c, id]) => c === channel && id === m.id);
         // Of several, the last to go is the one that will show.
-        const edit = edits.findLast((e) => e.channel === channel && e.target === numberOf(m) && e.targetRef === m.ref);
+        const edit = edits.findLast((e) => e.channel === channel && e.target === m.id && e.targetRef === m.ref);
         const saving = edit && { text: edit.text, ...(edit.title ? { title: edit.title } : {}), ...(edit.tags ? { tags: edit.tags } : {}), emoji: edit.emoji, previews: edit.previews, ...(edit.library ? { library: edit.library } : {}) };
-        const key = editKey(where, channel, numberOf(m));
+        const key = editKey(where, channel, m.id);
         // By its ref too: a server may answer the id with another message.
         const refused = keptEdits.get(key);
         const its = refused?.why && refused.ref === m.ref ? { text: refused.text, ...(refused.title ? { title: refused.title } : {}), ...(refused.tags ? { tags: refused.tags } : {}), why: refused.why } : undefined;
@@ -3868,16 +3582,8 @@ function tellDeleting(keys: string[]) {
 /// A thread's root takes its replies with it, as the server deletes them,
 /// and each message its edits (which hold its newer text) and reactions.
 function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, id: number) {
-  const anew = unsettledIn(where, k, channel);
-  // The number is the new server's, and may mean another message here.
-  if (anew && !anew.fresh.get(channel)?.has(id)) {
-    saved!.anew![where].deleted.push([channel, id]);
-    void persist().catch(() => undefined);
-    return;
-  }
-  const of = anew?.fresh.get(channel);
   const list = k.screen.messages[channel] ?? [];
-  const removed = list.filter((m) => m.id === id || (m.thread?.id === id && (!of || of.has(m.id))));
+  const removed = list.filter((m) => m.id === id || m.thread?.id === id);
   const named = (m: ChatMessage) =>
     removed.some(
       (r) => r.ref !== undefined && m.targetRef === r.ref && changes(m) === r.id,
@@ -3889,27 +3595,20 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const place = placeOf(where, k, into);
   // First, while each message is still kept to name them: its edits and
   // reactions kept but not loaded.
-  const places = place ? (anew ? sidesOf(where, k, channel, place).slice(-1) : [place]) : [];
-  // One this device had already, by the same number.
-  if (place && anew && anew.had.has(`${channel}:${id}`)) places.push(place);
-  for (const at of places) {
-    for (const x of removed) if (x.id !== id) into!.dropAnswered(at, channel, x.id);
-    // With the replies that aren't loaded, which a search would find. Those from
-    // before a failover have the old server's numbers, which may be another
-    // message's by now.
-    const before = anew && at === place;
-    into!.dropThread(at, channel, id, (replies) => {
+  if (place) {
+    for (const x of removed) if (x.id !== id) into!.dropAnswered(place, channel, x.id);
+    // With the replies that aren't loaded, which a search would find.
+    into!.dropThread(place, channel, id, (replies) => {
       for (const x of replies) {
-        (before ? k : (anew ?? k)).dropped.add(`${channel}:${x}`);
-        if (before) continue;
+        k.dropped.add(`${channel}:${x}`);
         keepEdit(editKey(where, channel, x), null);
         postMessage({ type: "unnotify", place: where, message: x } satisfies Push);
       }
     });
   }
   for (const x of gone) {
-    (anew ?? k).dropped.add(`${channel}:${x}`);
-    for (const at of places) into!.drop(at, channel, x);
+    k.dropped.add(`${channel}:${x}`);
+    if (place) into!.drop(place, channel, x);
   }
   k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
   const loaded = k.screen.loaded;
@@ -3926,9 +3625,7 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
 function keepAgain(where: string, k: Keeper, channel: number, id: number) {
   const m = k.screen.messages[channel]?.find((x) => x.id === id);
   const into = history ?? held;
-  const anew = unsettledIn(where, k, channel);
-  const fresh = anew !== null && !isStale(k, channel, id);
-  const place = fresh ? placeFor(where, k, channel, into) : placeOf(where, k, into);
+  const place = placeOf(where, k, into);
   // Of one that disappeared more may be kept than is shown.
   if (!m || !place || m.disappeared) return;
   const attachments = m.attachments.flatMap((a, index) => {
@@ -3936,7 +3633,7 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
   const { sentKey: _, saving: _s, unsaved: _u, ...kept } = m;
-  into!.keep(place, { ...kept, ...publishingSvc.keeping(where, channel, id, kept), id: numberOf(m), attachments, ...(fresh ? { era: anew.era } : {}) });
+  into!.keep(place, { ...kept, ...publishingSvc.keeping(where, channel, id, kept), attachments });
 }
 
 /// Shows what this device kept for `k`'s current session, once its root
@@ -3949,11 +3646,10 @@ function showKept(where: string, k: Keeper) {
   k.keptFor = session;
   k.hidden = Math.max(k.hidden ?? 0, overAt(place));
   const from = history;
-  const sides = showSides(where, k, place, from);
   // What a repair brought back first. Else all is looked through once it is
   // shown, as that takes a while; what was heard deleted isn't shown anyway.
-  const looked = store?.unlooked ? sides.then(() => lookThrough(where, k, place)) : null;
-  k.keptShown = (looked ?? sides).then(() => from.newest(place, KEPT_FIRST)).then(
+  const looked = store?.unlooked ? lookThrough(where, k, place) : null;
+  k.keptShown = (looked ?? Promise.resolve()).then(() => from.newest(place, KEPT_FIRST)).then(
     ({ messages, earlier }) => {
       if (k.session !== session) return;
       for (const m of messages) addKept(where, k, m);
@@ -3962,7 +3658,6 @@ function showKept(where: string, k: Keeper) {
       markQueued(where, k);
       push();
       countViewed();
-      void settleNumbers(where, k);
       // Only what isn't drawn, as reactions or replies in threads.
       for (const channel of earlier) if (!k.screen.messages[channel]?.some(isRow)) void readingOf(where, k, channel, true)?.refresh();
       if (!looked) lookThrough(where, k, place).catch((error: unknown) => console.warn("moose: what was deleted wasn't looked for:", error));
@@ -3983,11 +3678,7 @@ const unlooked = new Set<string>();
 /// What became of `m`, message `id` of `channel`, by what this device heard:
 /// null where nothing did.
 function wentAs(k: Keeper, byLog: Set<string>, channel: number, id: number, m: KeptMessage | null): "deleted" | "emptied" | "hidden" | null {
-  const anew = k.anew?.channels.has(channel) && m?.era === k.anew.era ? k.anew : null;
-  // The log's name messages by the number of the server of their day, and it
-  // doesn't say which that was: not before that is settled.
-  const settled = !k.anew?.channels.has(channel);
-  const gone = (id: number) => (anew ?? k).dropped.has(`${channel}:${id}`) || (settled && byLog.has(`${channel}:${id}`));
+  const gone = (id: number) => k.dropped.has(`${channel}:${id}`) || byLog.has(`${channel}:${id}`);
   if (gone(id) || (m?.thread && gone(m.thread.id))) return "deleted";
   // An edit holds its message's newer text.
   if (m?.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return "deleted";
@@ -4010,22 +3701,15 @@ async function lookThrough(where: string, k: Emptying, place: Place): Promise<vo
   if (!unlooked.has(where) || !from || !session) return;
   const byLog = deletedByLog(where, session);
   const oldest = new Map<number, number>();
-  const found = [];
-  for (const at of [place, ...sidesOf(where, k, null, place)]) {
-    found.push(
-      ...(await from.judged(at, (channel, id, m) => {
-        oldest.set(channel, Math.min(id, oldest.get(channel) ?? id));
-        return wentAs(k, byLog, channel, id, m);
-      })),
-    );
-  }
+  const found = await from.judged(place, (channel, id, m) => {
+    oldest.set(channel, Math.min(id, oldest.get(channel) ?? id));
+    return wentAs(k, byLog, channel, id, m);
+  });
   if (k.session !== session) return;
   for (const { channel, id, m, is } of found) {
     if (is === "deleted") deleted(where, k, channel, id);
     else empty(where, k, channel, id, m!.sender, m!.ref!, is === "hidden");
   }
-  // By number, too: the next start after they are settled looks again.
-  if (k.anew && k.anew.channels.size > 0) return;
   // The oldest may be one of them.
   for (const [channel, id] of oldest) session.hear_deletions_again(channel, Math.max(0, id - 1));
   sessionOf(where)?.flush();
@@ -4067,22 +3751,11 @@ function isLeft(where: string): boolean {
 /// Shows `m`, which this device kept, unless it was deleted since. One that
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
-  const anew = unsettledIn(where, k, m.channel);
-  const fresh = anew !== null && m.era === anew.era;
-  if ((fresh ? anew : k).dropped.has(`${m.channel}:${m.id}`)) return;
+  if (k.dropped.has(`${m.channel}:${m.id}`)) return;
   // Over since it was read: its place alone may stay.
   if (!m.disappeared && isOver(k, m)) return;
   try {
     m = namedNow(k.screen.messages, m);
-    if (fresh) takesNumber(where, k, anew, m);
-    else if (anew) {
-      const list = k.screen.messages[m.channel] ?? [];
-      const at = list.find((x) => x.id === m.id);
-      if (at && at.ref === m.ref) return;
-      // The server gave it again, by another number.
-      if (m.ref && list.some((x) => x.ref === m.ref && x.sender === m.sender)) return;
-      if (at) m = { ...m, id: besideNumber(list, m.id) };
-    }
     addMessage(k.screen, m, where);
   } catch (error) {
     console.error(`moose: a kept message couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
@@ -4121,7 +3794,7 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
     list: () => messages[channel] ?? [],
     setList: (list: ChatMessage[]) => void (messages[channel] = list),
     add: (m: KeptMessage) => addKept(where, k, m),
-    readTo: () => readUpTo(where, k, channel) ?? Infinity,
+    readTo: () => readUpTo(where, channel) ?? Infinity,
     live: () => k.screen.messages === messages,
     changed: (span: Span) => {
       k.screen.spans[channel] = span;
@@ -4140,7 +3813,7 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
       history,
       place: place ?? { where, root: "" },
       ask: (before, newest) => askPosts(where, k, channel, before, newest),
-      ...forumAsks(channel, () => (unsettledIn(where, k, channel) ? null : k.session), () => sessionOf(where)?.flush(), () => (k.screen as Screen).pins?.[channel] ?? []),
+      ...forumAsks(channel, () => k.session, () => sessionOf(where)?.flush(), () => (k.screen as Screen).pins?.[channel] ?? []),
     });
   } else {
     if (!history || !place || !(first || bare)) return null;
@@ -4173,10 +3846,10 @@ function threadReading(c: Conn): ThreadReading | null {
   const messages = c.screen.messages;
   const made = thread.reading;
   // Made for a session, a history or a number before.
-  if (made && made.shelf.live() && !made.shelf.history === !history && made.shelf.root.hash === root.hash && made.shelf.root.id === numberOf(root)) return made;
+  if (made && made.shelf.live() && !made.shelf.history === !history && made.shelf.root.hash === root.hash && made.shelf.root.id === root.id) return made;
   const place = placeOf(c.host, c);
   if (history && !place) return null;
-  const its = { id: numberOf(root), hash: root.hash };
+  const its = { id: root.id, hash: root.hash };
   readingOf(c.host, c, channel)?.open(root.id);
   const beside = () => {
     const reading = readings.get(messages)?.get(channel);
@@ -4198,7 +3871,7 @@ function threadReading(c: Conn): ThreadReading | null {
       messages[channel] = inOrder([...all().filter((m) => !mine(m)), ...next]);
     },
     add: (m) => addKept(c.host, c, m),
-    readTo: () => readUpTo(c.host, c, channel) ?? Infinity,
+    readTo: () => readUpTo(c.host, channel) ?? Infinity,
     // One left ends with its newest replies, unless it is opened again.
     live: () => thread.reading === reading && c.screen.messages === messages && (c.thread === thread || c.thread?.channel !== channel || c.thread.root !== thread.root),
     changed: (span) => {
@@ -4211,7 +3884,7 @@ function threadReading(c: Conn): ThreadReading | null {
     ask: (before) => askThread(c, channel, its.id, before),
     again: (ids) => {
       const lost = ids.filter((id) => !c.dropped.has(`${channel}:${id}`));
-      if (lost.length === 0 || unsettledIn(c.host, c, channel)) return;
+      if (lost.length === 0) return;
       c.session?.load_again(channel, JSON.stringify(lost));
       sessionOf(c.host)?.flush();
     },
@@ -4248,8 +3921,8 @@ const askPosts = (where: string, k: Keeper, channel: number, before: number, new
 /// Asks the server of `c` for the messages before message `before` in the
 /// thread message `root` of `channel` begins.
 const askThread = async (c: Conn, channel: number, root: number, before: number): Promise<ThreadAnswer | null> =>
-  // A server that took over without it has nothing of it.
-  !unsettledIn(c.host, c, channel) && isStale(c, channel, root) ? { next: 0, ids: [], had: [] } : askPage(threadAsked, `${c.host}#${channel}/${root}:${before}`, c.host, c, channel, (session) => session.load_thread(channel, root, before));
+  // A server that lost it has nothing of it.
+  serverLost(c.screen.view, root) ? { next: 0, ids: [], had: [] } : askPage(threadAsked, `${c.host}#${channel}/${root}:${before}`, c.host, c, channel, (session) => session.load_thread(channel, root, before));
 
 /// Has `ask` ask the server of `k` for a page of `channel`, which `waiting`
 /// hears of by `name`; null where it can't be asked, or doesn't answer.
@@ -4257,8 +3930,7 @@ async function askPage<T>(waiting: Waiting<T>, name: string, where: string, k: K
   const session = k.session;
   const conn = sessionOf(where)?.conn;
   const ready = () => !!conn?.signedIn && sessionOf(where)?.conn === conn && k.session === session && !!(k.screen as { ready?: number[] }).ready?.includes(channel);
-  // By number: not while those of a failover aren't settled.
-  if (!session || !conn || !ready() || unsettledIn(where, k, channel)) return null;
+  if (!session || !conn || !ready()) return null;
   return new Promise((resolve) => {
     const done = (answer: T | null) => {
       clearInterval(look);
@@ -4354,7 +4026,7 @@ async function sweepDue(of?: [string, Sweeping][]) {
     k.hidden = hidden;
     swept.push({ where, k, session, until, hidden, channels: sweepShown(where, k, until, hidden), back });
     const place = placeOf(where, k);
-    if (place) for (const at of [place, ...sidesOf(where, k, null, place)]) places.push({ ...at, until });
+    if (place) places.push({ ...place, until });
   }
   if (swept.some((s) => s.channels.size > 0)) push();
   for (const c of allConns()) after(c);
@@ -4380,9 +4052,6 @@ async function sweepDue(of?: [string, Sweeping][]) {
     await history.expire(places, (part) => {
       const at = live.find((s) => s.where === part.where);
       if (!at || at.k.session !== at.session) return;
-      // What is shown went already (`sweepShown`), and its numbers may mean
-      // other messages.
-      if (at.k.anew?.channels.has(part.channel)) return;
       wentFromDisk(at.where, at.k, part);
       less.set(at.k, (less.get(at.k) ?? new Set()).add(part.channel));
     });
@@ -4505,7 +4174,6 @@ setInterval(sweepIfTime, SWEEP_LOOK_MS);
 /// The search service: which kept places may be searched and what each
 /// match may show. Its query matches the kept-message index store/searchIndex.ts holds.
 const searchSvc = new SearchService({
-  sidesOf: (where, k, channel, place) => sidesOf(where, k, channel, place),
   wentAs: (k, byLog, channel, id, m) => wentAs(k, byLog, channel, id, m),
   deletedByLog: (where, session) => deletedByLog(where, session),
 });
@@ -4884,14 +4552,13 @@ function forget(host: string) {
   push();
 }
 
-/// `c`'s community goes on with the other side of its log, on which its
-/// session is rebuilt: what was shown is read again from there.
+/// `c`'s community goes on with its server's log, which went back to an older
+/// state, and its session is rebuilt on that: what was shown is read again.
 function giveWayCommunity(c: Conn) {
   const kept = saved?.servers[c.host];
   const { session } = c;
   if (!kept || !session) return;
   kept.snapshot = b64(session.snapshot());
-  lookAnew(c.host, c);
   c.keptFor = null;
   void persist();
   start(c, session);
@@ -4902,7 +4569,6 @@ function giveWay(c: Conn, s: Space) {
   const kept = saved?.spaces[s.key];
   if (!s.session || !kept) return;
   kept.snapshot = b64(s.session.snapshot());
-  lookAnew(s.key, s);
   // What is kept here shows again.
   s.keptFor = null;
   void persist();
@@ -5189,7 +4855,6 @@ function forgetKept(place: string) {
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
-  if (saved?.anew) delete saved.anew[place];
   const token = saved?.notify?.tokens[place];
   if (saved?.notify && token) {
     delete saved.notify.tokens[place];
@@ -5246,7 +4911,7 @@ const notices = new NoticesService({
   dnd: () => statuses.isDnd(),
   authed,
 });
-startReading({ notices, unsettledIn });
+startReading({ notices });
 
 /// Names on `c`'s screen those its messages are from or name, and whoever
 /// opened a channel to others, who are no longer members, as its log and
@@ -5408,10 +5073,6 @@ const outgoing = new Map<string, { request: SendRequest; where: string; files: U
 /// The files service: uploads, cleaning, opening, and each shown message's
 /// file secrets. Its state lives in the service, not in this router.
 const fileSvc = new FilesService({
-  sidesOf: (where, channel, place) => {
-    const k = placeKnown(where);
-    return k ? sidesOf(where, k, channel, place) : [];
-  },
   queued: (key) => queued.has(key),
   notGoing,
   outgoingFiles: (key) => outgoing.get(key)?.files ?? undefined,
@@ -6231,22 +5892,14 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   if (!target) throw new Problem("Not connected yet.");
   const k = placeKnown(where);
   if (k && request.thread) {
-    const { id, hash } = request.thread;
-    mustBeSettled(k, request.channel, id);
-    // Written before a failover: no one would find it under another message.
-    const root = k.screen.messages[request.channel]?.find((m) => m.id === id);
-    if (root?.hash && root.hash !== hash) throw new Problem("The message this thread is under is no longer on the server. Send this in the channel instead.");
+    // Those who never had it would find nothing it is under.
+    if (serverLost(k.screen.view, request.thread.id)) throw new Problem("The message this thread is under is no longer on the server. Send this in the channel instead.");
   }
   if (k && request.replyTo) {
-    const { id, ref } = request.replyTo;
-    mustBeSettled(k, request.channel, id);
-    // Written before a failover, it may name one by a number that isn't its
-    // own any more, or that went with the server before.
-    const list = k.screen.messages[request.channel] ?? [];
-    const at = list.find((m) => m.id === id);
-    const its = at && at.ref !== ref ? list.find((m) => m.ref === ref) : at;
-    if (its && Number.isInteger(its.id)) request.replyTo = { id: its.id, ref };
-    else if (at || its) delete request.replyTo;
+    const { ref } = request.replyTo;
+    // One that came again since has another number.
+    const its = k.screen.messages[request.channel]?.find((m) => m.ref === ref);
+    if (its) request.replyTo = { id: its.id, ref };
   }
   // One tried before may have reached the server all the same.
   const again = request.sendId !== undefined;
@@ -6611,20 +6264,12 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "message":
         {
           const kept = received(s.key, s, event);
-          if (kept && !isReadAgain(s, event)) arrived(s.key, s, kept, true);
+          if (kept) arrived(s.key, s, kept, true);
           if (kept?.call === "declined" && !event.history) {
             const mine = kept.sender === screen.view?.me;
             postMessage({ type: "call", where: s.key, event: { type: "callDeclined", channel: kept.channel, mine, at: kept.serverTime * 1000 } } satisfies Push);
           }
         }
-        changed = true;
-        break;
-      case "readAnew":
-        lookAnew(s.key, s);
-        changed = true;
-        break;
-      case "copiedThrough":
-        copiedThrough(s.key, s, event.channel, event.id);
         changed = true;
         break;
       case "deleted":
@@ -13631,7 +13276,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       const k = placeKnown(where);
-      if (k) mustBeSettled(k, request.channel, request.target);
       const old = request.op === "edit" && k ? withEdits(k, request.channel, request.target)[0] : undefined;
       if (old && old.sender !== k?.screen.view?.me) throw new Problem(NOT_YOURS);
       if (old?.deleted || old?.deleting) throw new Problem("That message was deleted.");
@@ -13672,11 +13316,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const target = sessionOf(where);
       const k = placeKnown(where);
       if (!target || !k) throw new Problem("Not connected yet.");
-      if (!request.hide) {
-        mustBeSettled(k, request.channel, request.id);
-        // Told by number alone, it would show for the one beside it.
-        if (k.screen.messages[request.channel]?.some((m) => m.id !== request.id && numberOf(m) === request.id)) throw new Problem(UNSETTLED);
-      }
       target.screen.notice = null;
       deleteMessage(where, k, request.channel, request.id, request.hide === true, request.agreed === true);
       // Gone from view before the server is asked.
@@ -13715,8 +13354,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "setPins": {
       const c = shown(on);
       const session = c.session!;
-      // The list names messages by number alone.
-      if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
       session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
       c.screen.notice = null;
       after(c);
@@ -13724,7 +13361,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "setPostState": {
       const c = shown(on);
-      if (unsettledIn(c.host, c, request.channel)) throw new Problem(UNSETTLED);
       setPostState(c.session!, [...(c.screen.messages[request.channel] ?? []), ...(c.screen.loaded?.[request.channel] ?? [])], request);
       c.screen.notice = null;
       after(c);
@@ -13851,7 +13487,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const place = request.conversation ?? active;
       const opened = openedAt.get(`${place}#${request.channel}`);
       const left = viewing.place !== place || viewing.channel !== request.channel;
-      return opened === undefined || left ? readUpTo(place, placeKnown(place), request.channel) : opened;
+      return opened === undefined || left ? readUpTo(place, request.channel) : opened;
     }
     case "sortPosts":
       return ((await reading(request)) as ForumReading | null)?.sort(request.by === "newest") ?? null;
@@ -13904,7 +13540,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "viewing": {
       const left = viewing;
       if (request.place !== null && request.channel !== null && (left.place !== request.place || left.channel !== request.channel)) {
-        openedAt.set(`${request.place}#${request.channel}`, readUpTo(request.place, placeKnown(request.place), request.channel));
+        openedAt.set(`${request.place}#${request.channel}`, readUpTo(request.place, request.channel));
       }
       setViewing({ place: request.place, channel: request.channel, visible: request.visible });
       if (left.place !== viewing.place || left.channel !== viewing.channel) {
@@ -14261,31 +13897,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return done;
     }
-    case "letBe": {
-      const c = conns.get(request.host);
-      // What is gone meanwhile the engine passes over.
-      if (!c || !c.session) return null;
-      c.session!.let_be(request.id);
-      after(c);
-      push();
-      return null;
-    }
     case "goOn": {
       const at = sessionOf(request.where);
       const went = at?.session.go_on(request.id) ?? false;
       at?.flush();
       push();
       return went;
-    }
-    case "takeAgain": {
-      const c = conns.get(request.host);
-      if (!c || !c.session || cantTake(c)) return false;
-      c.screen.notice = null;
-      const { failures } = c.screen;
-      const takes = c.session!.take_again(request.id, Date.now());
-      after(c);
-      push();
-      return takes && c.screen.failures === failures;
     }
     case "keysShown":
       keysShown(request.member);
@@ -14360,7 +13977,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "report": {
       const c = shown(on);
-      mustBeSettled(c, request.channel, request.id);
       orRefused(c.screen, () => {
         c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
         after(c);

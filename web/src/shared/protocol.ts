@@ -317,13 +317,6 @@ export type Request =
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
   | WhoSendsRequest
-  /// The person leaves what `leftOpen` or `stillThere` of the community on
-  /// `host` names `id` as it is: this device shows it no more.
-  | { op: "letBe"; host: string; id: string }
-  /// The person takes away themselves what `leftOpen` names `id` ("taken"), or
-  /// gives it back ("given").
-  /// Answers as "act".
-  | { op: "takeAgain"; host: string; id: string }
   /// The person goes on with the state of a server that went back to an older
   /// one (`wentOn`): `where` is a server or a conversation.
   | { op: "goOn"; where: string; id: string }
@@ -865,54 +858,6 @@ export interface BotCard {
   commands: BotCommand[];
 }
 
-export interface LeftOpen {
-  /// For `letBe` and `takeAgain`.
-  id: string;
-  /// "joining": anybody may join; "taken": a member's
-  /// place or a right, taken away where that doesn't count at the server that
-  /// took over: whoever did it had lost the right to, say; "given": the other
-  /// way, somebody is out or without a role that they had been given back before
-  /// an earlier server failed. `text` says why.
-  kind: "invite" | "joining" | "taken" | "given";
-  invite: string | null;
-  /// Who had closed it or taken it away, hex.
-  by: string;
-  /// The whole in words, ready to show.
-  text: string;
-  /// What `takeAgain` takes; null unless "taken".
-  takes: Takes | null;
-  /// What `takeAgain` gives back, for "given" alone: "ban" lifts it, "roles" gives
-  /// them. For "member" it does nothing: only an invite brings them back.
-  gives?: Takes;
-  /// Why that doesn't count at the server that took over: who did it had lost
-  /// the right to, or the member was let in again since.
-  why: "noRight" | "letInAgain" | null;
-}
-
-export interface Takes {
-  /// "roles": those of `member`; "role": all of it; "permissions": of the role;
-  /// "overwrite": of the member or role in `place`.
-  what: "member" | "ban" | "timeout" | "roles" | "role" | "permissions" | "overwrite";
-  member: { id: string; name: string } | null;
-  roles: { id: number; name: string }[];
-  place: { id: number; name: string; category: boolean } | null;
-  /// The bits of those lost, for "permissions" and "overwrite".
-  permissions: number;
-  /// When a time-out ends (Unix seconds).
-  until: number;
-}
-
-export interface StillThere {
-  /// For `letBe`.
-  id: string;
-  channel: number;
-  /// Its number at this server, decimal, and its `ref`; either may be unknown.
-  message: string | null;
-  ref: string | null;
-  /// Who had deleted it, hex, where known.
-  by: string | null;
-}
-
 export type Reply =
   | { ok: true; value?: unknown }
   | { ok: false; message: string; code?: string; identity?: string };
@@ -1163,12 +1108,10 @@ export interface View {
   /// A time two other members have reached, by what they signed (Unix
   /// seconds): the server's clock can't be before it.
   newestSent: number;
-  /// Ways in that another member had closed just before the server failed,
-  /// which stand open at the one that took over; for those who may close them.
-  leftOpen?: LeftOpen[];
-  /// Messages another moderator had deleted just before the server failed,
-  /// which the one that took over still has; for those who may delete them.
-  stillThere?: StillThere[];
+  /// The numbers the server lost as it was put back to an older backup, each
+  /// as what comes after the first up to the second: a message with one of
+  /// them is on this device, and not on the server (restored.ts).
+  numbersLost?: [after: number, through: number][];
   /// The server was put back to an older state and went on from there, and the
   /// person hasn't said whether to follow it: what somebody had taken away or
   /// decided and counts there no more, how many other changes it lacks (`also`
@@ -1245,9 +1188,6 @@ export interface ChatMessage {
   channel: number;
   sender: string;
   sentAt: number;
-  /// When it was first sent (Unix seconds, before `sentAt`), as its sender's app
-  /// says: only on one sent again because the server that took over lacked it.
-  firstSentAt?: number;
   serverTime: number;
   text: string;
   /// Files sent with it, named to `openFile` by their place here.

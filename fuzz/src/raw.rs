@@ -4,7 +4,7 @@
 use moose_crypto::keys::{PublicKey, Purpose};
 use moose_log::community::{
     Attested, Community, entry_hash, equivocation, open_entry, sign_attestation,
-    verify_attestation, verify_vouch, winning_side,
+    verify_attestation, verify_vouch,
 };
 use moose_log::gossip::{
     Heard, MemberChain, answer, catch_up, moderator_last_seen, need, sending_paused, trust,
@@ -28,12 +28,10 @@ pub const VOUCH: u8 = 2;
 pub const SIGNED: u8 = 3;
 /// An entry a member or the other side passes on.
 pub const PASSED_ON: u8 = 4;
-/// Entries of the other of two sides of a log.
-pub const LOST: u8 = 5;
 /// An entry, and in its signature's place a field of a later release: how
 /// it is added, then its bytes.
-pub const LATER_FIELD: u8 = 6;
-pub const KINDS: u8 = 7;
+pub const LATER_FIELD: u8 = 5;
+pub const KINDS: u8 = 6;
 
 pub fn tag(kind: u8, who: usize) -> u8 {
     kind + KINDS * who as u8
@@ -47,7 +45,6 @@ pub fn log(data: &[u8]) {
     let fixed = start(which);
     let mut log = fixed.clone();
     let mut passed_on: Vec<Signed> = vec![];
-    let mut lost: Vec<Signed> = vec![];
     let mut attested: Vec<(PublicKey, Attested)> = vec![];
     for (tag, bytes) in Records(rest).take(16) {
         let who = &people()[usize::from(tag / KINDS) % PEOPLE];
@@ -82,18 +79,13 @@ pub fn log(data: &[u8]) {
                     later_field(&mut log, &both);
                 }
             }
-            PASSED_ON => {
+            _ => {
                 let last = passed_on.last().and_then(|e| open_entry(e).ok());
                 let (hash, sequence) = match (&last, passed_on.last()) {
                     (Some((e, _)), Some(signed)) => (entry_hash(signed), e.sequence),
                     _ => (fixed.state.head_hash, fixed.state.head_sequence),
                 };
                 passed_on.push(entry(&hash, sequence, bytes));
-            }
-            _ => {
-                if let Ok(all) = pb::Entries::decode(bytes) {
-                    lost.extend(all.entries.into_iter().take(8));
-                }
             }
         }
     }
@@ -124,8 +116,6 @@ pub fn log(data: &[u8]) {
             assert_eq!(both, equivocation(other, entry));
         }
     }
-    let _ = winning_side(&fixed.state, ours, &passed_on);
-    let _ = fixed.state.narrowed_by_lost(&lost);
     let _ = answer(&log.entries, u64::from(which), now);
 }
 

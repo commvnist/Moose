@@ -151,6 +151,11 @@ impl Engine {
         self.session.set_signed_in(true);
         self.names_keys_may_come();
         self.session.takes(&mut ready, self.out.clock.now);
+        let lost = std::mem::take(&mut ready.numbers_lost);
+        if ready.member && self.messages.set_numbers_lost(lost) {
+            self.keep(Keep::State);
+            self.look_for_undeleted();
+        }
         self.outbox.sealing_reached();
         self.tokens_ended(ready.tokens_ended);
         self.compare_heads(ready.head.as_ref());

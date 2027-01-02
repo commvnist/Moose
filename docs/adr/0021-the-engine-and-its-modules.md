@@ -44,9 +44,11 @@ Option 1.
 
 **In the server:** one program. Each table is written by one service, and others call its owner inside their own transaction.
 
-### The exception: divergence
+### The exception: restoring
 
-`divergence` decides what happens after a failover or after a server went back to an older state. It keeps its Host. One of its files was converted as a trial, the easiest, and was given up: it needed seven calls through bridges, became no shorter, and only one thing in it read clearly better. In `taken_over.rs` nearly half the methods can change the engine and half of those hand control to it in the middle, and its loops read other modules between their own changes. Converted, most of it would move into `engine/` as it is, in code where a wrong order loses messages. What replaces the whole engine when a log gives way to another was never a module's work, and lies in `engine/give_way.rs`.
+`restoring` decides what happens after a server went back to an older state: what its log lacks by what this device knows, what the person is told of it, and what is given back. It keeps its Host. Many of its methods can change the engine or hand control to it in the middle, and its loops read other modules between their own changes. One of its files was converted as a trial, the easiest, and was given up: it needed seven calls through bridges, became no shorter, and only one thing in it read clearly better. Converted, most of it would move into `engine/` as it is, in code where a wrong order loses messages. What replaces the whole engine when a log gives way to another was never a module's work, and lies in `engine/new_line.rs`.
+
+> Since 0.19.0 a conversation has one history, its server's ([record 0024](0024-a-server-stands-alone.md)). Until then this module was called `divergence` and also dealt with the second history that a failover between servers could leave. That part is gone.
 
 ### Why not the others
 
@@ -61,7 +63,7 @@ Option 1.
 - Good: nothing is taken out while it is used, so nothing looks empty to anyone.
 - Bad: a sequence that was one function is now often two or three, and reading it takes a look in two files.
 - Bad: `engine/` stays the largest part, as the protocol itself crosses modules.
-- Bad: divergence is an exception that a reader has to know of.
+- Bad: `restoring` is an exception that a reader has to know of.
 
 ### Confirmation
 

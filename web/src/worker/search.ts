@@ -9,10 +9,10 @@ import { matches, terms, words } from "../shared/search";
 import { plain } from "../shared/markdown";
 import { conversationChannel } from "../shared/protocol";
 import type { FoundMessage, SearchReply } from "../shared/protocol/search";
-import type { KeptMessage, Place, SearchHit, SearchPlace } from "../shared/store";
+import type { KeptMessage, SearchHit, SearchPlace } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedIn } from "./blocking";
-import { isGivenAgain, numbered, type Keeper } from "./conn";
+import type { Keeper } from "./conn";
 import { devices } from "./document";
 import { blocked, conversationTitle, peopleOf } from "./people";
 import { conns, findSpace, history, placeOf, saved } from "./state";
@@ -21,7 +21,6 @@ import { nameOf } from "./verifying";
 /// What the search service asks of the worker around it: what of a place's
 /// messages is still to be shown, which rests on what the worker alone keeps.
 export interface SearchHost {
-  sidesOf(where: string, k: Keeper, channel: number | null, place: Place): Place[];
   wentAs(k: Keeper, byLog: Set<string>, channel: number, id: number, m: KeptMessage): unknown;
   deletedByLog(where: string, session: Session | null): Set<string>;
 }
@@ -50,7 +49,7 @@ export class SearchService {
     const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
     const channels = shown.map((c) => c.id);
     return {
-      places: [place, ...this.host.sidesOf(where, k, null, place)].map((at): SearchPlace => ({ ...at, channels })),
+      places: [{ ...place, channels }] satisfies SearchPlace[],
       /// One's own messages on screen here that the server hasn't taken
       /// yet, by the same words as kept ones (store/searchIndex.ts `messageWords`),
       /// newest first.
@@ -70,10 +69,8 @@ export class SearchService {
           }))
           .reverse(),
       shows: (h: SearchHit, m: KeptMessage) =>
-        numbered(k, h, m) &&
         !deleting.has(`${h.channel}:${h.id}`) &&
         !this.host.wentAs(k, byLog, m.channel, m.id, m) &&
-        !isGivenAgain(k, m) &&
         (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
       named: (h: SearchHit): FoundMessage => {
         const member = view?.community?.members.find((m) => m.id === h.sender);

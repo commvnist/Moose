@@ -239,6 +239,8 @@ pub struct App {
     own: std::sync::Weak<App>,
     pub config: Config,
     pub pool: PgPool,
+    /// The numbers of the messages that restores lost ([`db::numbers_lost`]).
+    pub(crate) numbers_lost: Vec<(u64, u64)>,
     pub community: Arc<CommunityService>,
     /// Conversations hosted here, each a space beside the community.
     pub spaces: crate::spaces::Spaces,
@@ -344,6 +346,7 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
+    let numbers_lost = db::numbers_lost(&pool).await?;
     let events = events::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
@@ -383,6 +386,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         own: own.clone(),
         config,
         pool,
+        numbers_lost,
         community,
         spaces,
         delivery,

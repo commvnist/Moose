@@ -3,17 +3,12 @@
 //! the server answers to the requests of messages, reports and posts, with
 //! its refusals.
 
-use std::collections::{BTreeMap, VecDeque};
-
 use moose_core::keys::PublicKey;
-use moose_e2ee::encryption::Opened;
 use moose_proto::v1 as pb;
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
-use crate::messages::channel::ChannelMessages;
 use crate::messages::moderation::{self, Filing};
-use crate::messages::own_changes::{self, Compared, Late};
 use crate::messages::{Around, Messages, pages};
 use crate::out::{Clock, Out};
 use crate::session::Session;
@@ -67,25 +62,6 @@ impl Engine {
             self.out.clock,
         );
         (&mut self.messages, around, &mut self.out)
-    }
-
-    /// Each channel's messages, for the Host of divergence, which is handed
-    /// the whole engine (docs/adr/0021). Nothing else reads them this way; the
-    /// same holds for the three below.
-    pub(crate) fn hosts_channels(&self) -> &BTreeMap<Id, ChannelMessages> {
-        self.messages.lent_channels()
-    }
-
-    pub(crate) fn hosts_channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelMessages> {
-        self.messages.lent_channels_mut()
-    }
-
-    pub(crate) fn hosts_sent(&self) -> &VecDeque<SentText> {
-        self.messages.lent_sent()
-    }
-
-    pub(crate) fn hosts_sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        self.messages.lent_sent_mut()
     }
 
     /// Why `text` may not be sent in `channel` under the automod rules
@@ -217,55 +193,6 @@ impl Engine {
         messages.pins_seen(&around.seen, out, channel, id, sender, list)
     }
 
-    /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
-    /// this device or another. What is compared comes first, what that lost is
-    /// told, and only then is the rest taken in.
-    pub(crate) fn own_change_heard(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        self.is_what_was_there(m, o);
-        // Asked first, as the stay costs a copy.
-        let Some(named) = own_changes::own_change(m, o, &self.identity()) else {
-            return;
-        };
-        let here = self.here();
-        self.messages
-            .own_change_heard(m, o, &named, &here, &mut self.out);
-    }
-
-    /// The hub has `text` as message `id` from an earlier try, whose answer
-    /// never came: it is read again where it may say otherwise.
-    pub(crate) fn was_there(&mut self, channel: Id, id: u64, text: &Queued) {
-        if !own_changes::is_compared(text) {
-            return;
-        }
-        let here = self.here();
-        let late = self
-            .messages
-            .was_there(channel, id, text, &here, &mut self.out);
-        if let Late::Ask = late {
-            self.messages.ask_late(channel, &mut self.out);
-        }
-    }
-
-    /// Reads those of `channel` that are still to be compared.
-    pub(crate) fn read_what_was_there(&mut self, channel: Id) {
-        let here = self.here();
-        if let Late::Ask = self.messages.read_what_was_there(channel, &here) {
-            self.messages.ask_late(channel, &mut self.out);
-        }
-    }
-
-    /// `o`, stored as `m`, may be one of those: what it lacks is lost.
-    pub(crate) fn is_what_was_there(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        if o.identity != self.identity() {
-            return;
-        }
-        let here = self.here();
-        let compared = self.messages.is_what_was_there(m, o, &here, &mut self.out);
-        if let Compared::Lost(text) = compared {
-            self.change_was_lost(m.channel, &text);
-        }
-    }
-
     pub(crate) fn messages_answered(
         &mut self,
         pending: Pending,
@@ -326,9 +253,6 @@ impl Engine {
                 },
                 Reply::Messages(m),
             ) => self.headlines_page(channel, roots, before, page, m.messages),
-            (Pending::Numbers { channel, ask }, Reply::Messages(m)) => {
-                self.numbers_looked_at(channel, ask, &m.messages);
-            }
             (Pending::ControlRows { channel }, Reply::Messages(m)) => {
                 let more = m.messages.len() >= BACK_PAGE as usize;
                 self.groups
@@ -373,12 +297,9 @@ impl Engine {
             // Asked again at the next post's notice or sign-in.
             // The slot isn't busy with it: another step may be under way.
             // Of a channel closed to this member the log tells.
-            Pending::History { channel, back } => {
+            Pending::History { channel, .. } => {
                 if code != ErrorCode::NotPermitted || self.can_read(channel) {
                     self.fail(Some(channel), e.message);
-                }
-                if back.is_some() {
-                    self.newest_was_read(channel, true, false);
                 }
             }
             Pending::Posts {
@@ -409,7 +330,6 @@ impl Engine {
                 roots,
                 whole: false,
             }),
-            Pending::Numbers { channel, .. } => self.newest_was_read(channel, true, false),
             // Asked for again on the next connection.
             Pending::PinLists { .. } | Pending::ControlRows { .. } => {}
             Pending::Deletions { channel, from, .. } => {

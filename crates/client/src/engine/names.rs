@@ -88,7 +88,6 @@ impl Engine {
             && !self.fetching_entries()
             && !self.giving_back()
             && !self.log_differs()
-            && self.lost_branch_empty()
             && self.history.heads_settled()
     }
 
@@ -398,7 +397,7 @@ impl Engine {
     /// writes a name names one. Where it holds one by the time the change
     /// goes out, that seals the name as ever.
     pub fn change_anew(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, None, now_ms, true)
+        self.queue_change(change, now_ms, true)
     }
 
     pub(crate) fn no_names_key(&self) -> &'static str {

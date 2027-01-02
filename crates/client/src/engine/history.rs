@@ -471,18 +471,6 @@ impl Engine {
                     0
                 });
                 let submitted = self.out.requests.submitted_mut().take();
-                if let Some(Change::LostBranch(lost)) = open_change(&entry) {
-                    let mut lost_at = lost.entries.iter().filter_map(decode_entry);
-                    let ahead = lost_at.any(|e| e.created_at > self.out.clock.now);
-                    if code == ErrorCode::RateLimited || ahead && code == ErrorCode::NotPermitted {
-                        self.carries_later(ahead.then_some(e.message));
-                        return Ok(());
-                    }
-                    if code == ErrorCode::NotPermitted {
-                        self.carries_never(e.message);
-                        return Ok(());
-                    }
-                }
                 let submitted = match submitted {
                     // Another entry has its place: the log says what became
                     // of a person's change.
@@ -494,7 +482,7 @@ impl Engine {
                 };
                 let deletes = open_change(&entry)
                     .as_ref()
-                    .and_then(taken_over::deleted_by);
+                    .and_then(messages::deletions::deleted_by);
                 if let (ErrorCode::NotFound, Some((channel, id))) = (code, deletes) {
                     self.set_retried(false);
                     self.nothing_to_delete(channel, id);

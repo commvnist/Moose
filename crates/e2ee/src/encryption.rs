@@ -660,9 +660,9 @@ impl Device {
     ///
     /// Opening a welcome uses up the key package it was made with. Where this
     /// device's replay doesn't know the head, the package stays for as long as
-    /// one nobody used: the entry may be on its way, or on the side of a split
-    /// log that this device has yet to change to, and the same welcome lets it
-    /// in then.
+    /// one nobody used: the entry may be on its way, or in the log of a server
+    /// put back to an older state that this device has yet to go on with, and
+    /// the same welcome lets it in then.
     pub fn join_shared_at(
         &self,
         welcome: &[u8],

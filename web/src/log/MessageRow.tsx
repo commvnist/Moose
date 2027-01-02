@@ -15,7 +15,7 @@ import {
   SmilePlusIcon,
   ThreadIcon,
 } from "../icons/index";
-import { bare, before, clock, full, iso, time } from "../shared/dates";
+import { bare, clock, full, iso, time } from "../shared/dates";
 import { onlyEmoji } from "../shared/markdown";
 import { mentionsShown, withMentions } from "../mentions";
 import { DeleteButton } from "../Deleting";
@@ -63,8 +63,6 @@ export interface RowActions {
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
   remove(m: Shown, name: string, how: Removal): void;
-  /// Leaves one there that a moderator had deleted.
-  keep(stillThere: string): void;
   person(id: string): void;
   /// Goes to message `id`.
   jump(id: number): void;
@@ -125,10 +123,8 @@ export interface RowProps {
   /// How many replies its thread has, in words; empty for none.
   replies: string;
   pinned: boolean;
-  /// A moderator had deleted it, and it is there again: what `keep` takes,
-  /// and that moderator's name where known.
-  stillThere?: string;
-  deletedBy?: string;
+  /// The server lost it, as it was put back to an older backup.
+  lost: boolean;
   /// Gone to from a search, a pin or a reply.
   focused: boolean;
   /// The one row the Tab key comes to.
@@ -333,11 +329,6 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               )}
             </>
           )}
-          {message.firstSentAt && !line && !open && (
-            <p className="muted sent-again" title={`First written ${full(message.firstSentAt)}, as its sender's app says. The server had failed, and the one that took over didn't have it.`}>
-              Sent again, first written {before(message.firstSentAt, message.serverTime)}
-            </p>
-          )}
           {props.commandFor && <p className="muted command-used">Used a command for {props.commandFor}</p>}
           {!hidden &&
             message.attachments.map((a, index) =>
@@ -366,18 +357,10 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             <PinIcon size={16} aria-hidden="true" /> Pinned
           </small>
         )}
-        {props.stillThere !== undefined && (
-          <div className="row-end">
-            <span className="undone">{props.deletedBy ?? "A moderator"} had deleted this before the server failed. That deletion was lost.</span>
-            <div className="actions">
-              <button type="button" tabIndex={-1} onClick={() => actions.remove(shown, name, "moderate")}>
-                Delete again
-              </button>
-              <button type="button" tabIndex={-1} onClick={() => actions.keep(props.stillThere!)}>
-                Keep
-              </button>
-            </div>
-          </div>
+        {props.lost && (
+          <small className="muted lost" title="The server was put back to an older state, from before this message. Those who had it by then still have it.">
+            No longer on the server
+          </small>
         )}
         {replies && Boolean(may & MAY.thread) && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => actions.openThread(message.id)}>

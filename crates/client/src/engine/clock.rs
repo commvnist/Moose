@@ -13,7 +13,6 @@ impl Engine {
             .into_iter()
             .chain(self.history.catch_up_wakeup())
             .chain(self.restoring_wakeup())
-            .chain(self.divergence_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
             .chain(self.names.names_ask_wakeup())
@@ -55,8 +54,6 @@ impl Engine {
             self.ask_names();
         }
         self.telling_tick();
-        self.settling_tick();
-        self.divergence_tick(self.out.clock.now_ms);
         if self
             .session
             .unlisted_due_at()
@@ -71,9 +68,6 @@ impl Engine {
         self.names_key_due_tick();
         self.binding_tick();
         self.look_outside();
-        // One that is due isn't sent again after a split that dropped it.
-        let (clock, now) = (*self.session.server_clock(), self.out.clock.now);
-        self.messages.forget_due_sent(clock, now);
         let now_ms = self.out.clock.now_ms;
         let turns = self.groups.turns_due(now_ms);
         for slot in turns {

@@ -79,9 +79,7 @@ impl NamesKeys {
         self.newest_first(log).into_iter().next()
     }
 
-    /// The one that is the log's newest, or opens it, before the others: a
-    /// failover's losing side names keys that come later in the order and
-    /// seal nothing new.
+    /// The one that is the log's newest, or opens it, before the others.
     fn newest_first(&self, log: &Community) -> Vec<NamesKey> {
         let mut roots = self.roots.clone();
         let newest = log.names_key_newest.and_then(|id| self.get(&id));

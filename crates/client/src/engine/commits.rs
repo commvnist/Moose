@@ -61,7 +61,6 @@ impl Engine {
             return Ok(());
         }
         if self.group_lost(slot, &page) {
-            self.doubt_group(slot);
             return self.let_go_of_lost(slot, &page);
         }
         let head = self
@@ -130,13 +129,9 @@ impl Engine {
             let by = match by {
                 Ok(by) => by,
                 Err(e) => {
-                    // Of a server that failed: both sides' groups went on, and
-                    // nobody broke one.
-                    let forked = self.stood_before_a_failover(slot);
-                    self.doubt_group(slot);
                     if let Some(by) = wrong_by {
                         self.note_meddling(slot, by, before, commit.epoch);
-                    } else if !forked && !self.log_differs() {
+                    } else if !self.log_differs() {
                         let by = apart::key(&commit.sent_by);
                         // Lacking keys, as in a group an earlier version
                         // joined, it can't read some that are as they should

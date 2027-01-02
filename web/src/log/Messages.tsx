@@ -27,14 +27,14 @@ import { ArrowDownIcon } from "../icons/index";
 import { plain } from "../shared/markdown";
 import { mentionNames } from "../mentions";
 import { editsLeftIn, leaveEdit, leftEdit, writeEdit } from "../drafts";
-import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere } from "../shared/protocol";
+import type { ChatMessage, Member, PendingMessage, Role, Span, View } from "../shared/protocol";
 import type { Counts } from "../folding";
 import { repliesSaid } from "../shared/threads";
 import type { Shown } from "../shared/rich";
+import { serverLost } from "../shared/restored";
 import { changes, Made, patched, placeOf, Places } from "../shared/sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
-import { stillThereOf } from "../TakenOver";
 import { countVotes } from "../shared/polls";
 import { useToday } from "../ui/today";
 import { nameOf } from "../unnamed";
@@ -177,8 +177,8 @@ export interface Common {
   pinned?: Set<number>;
   /// Replies under each root, by id; none in a thread.
   counts?: Counts;
-  /// Those a moderator had deleted that are there again.
-  stillThere?: StillThere[];
+  /// What the server lost of the numbers it gave.
+  numbersLost?: View["numbersLost"];
   /// Who is blocked; unset where no one can be from here.
   blocked?: ReadonlySet<string>;
   /// Seconds the server's clock is ahead of this one.
@@ -202,7 +202,6 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
   const bot = message.commandFor ? members.get(message.commandFor) : undefined;
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
-  const again = shown.gone || message.deleting || state ? undefined : stillThereOf(common.stillThere, message);
   const mine = message.sender === common.me;
   const replied = shown.replied && typeof shown.replied === "object" ? shown.replied.message : undefined;
   let may = 0;
@@ -243,8 +242,7 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     may,
     replies: repliesSaid(common.counts?.get(message.id), "See replies"),
     pinned: common.pinned?.has(message.id) ?? false,
-    stillThere: again?.id,
-    deletedBy: again?.by ? nameIn(members, again.by) : undefined,
+    lost: !shown.gone && !message.deleting && !state && serverLost(common, message.id),
     actions: common.actions,
   };
 }
