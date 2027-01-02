@@ -130,6 +130,11 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// One more, which is being read here.
+    pub fn and(mut self, name: Option<String>) -> Reading {
+        self.names.extend(name);
+        self
+    }
     pub fn has(&self, name: &str) -> bool {
         self.names.iter().any(|one| one == name)
     }

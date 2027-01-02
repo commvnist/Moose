@@ -102,6 +102,9 @@ impl Terminal for MadeUp {
         out.write_all(&data)?;
         Ok(data.len() as u64)
     }
+    fn is_screen(&self) -> bool {
+        false
+    }
     fn output(&self) -> Box<dyn Out> {
         Box::new(Stdout(self.clone()))
     }

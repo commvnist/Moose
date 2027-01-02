@@ -122,6 +122,10 @@ const OWNERS = {
 /// Tables written by more than one production service: owner, then each other
 /// writer and why it must write the table directly.
 const SHARED = {
+  account_sessions: {
+    owner: "account",
+    others: { db: "a restored database gives up sign-ins that ended since its backup" },
+  },
   attestations: {
     owner: "community",
     others: {
@@ -178,6 +182,10 @@ const SHARED = {
       community: "space deletion and member removal cascade",
     },
   },
+  password_requests: {
+    owner: "account",
+    others: { db: "a restored database gives up the requests that were open" },
+  },
   push_wakes: {
     owner: "notify",
     others: { account: "operator deletion clears wakes" },
@@ -191,6 +199,14 @@ const SHARED = {
     others: {
       community: "writes its own community setting",
     },
+  },
+  tokens_ended: {
+    owner: "delivery",
+    others: { db: "a restored database goes past the number of the one in use" },
+  },
+  vault_versions: {
+    owner: "account",
+    others: { db: "a restored database goes past every version that devices saw" },
   },
 };
 

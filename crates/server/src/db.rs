@@ -2,6 +2,7 @@
 
 pub mod line;
 mod only;
+pub mod restored;
 
 pub use only::{LOOKED_EVERY, Only, SERVING, WAIT};
 

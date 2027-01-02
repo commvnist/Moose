@@ -26,7 +26,7 @@ const PATIENCE: Duration = Duration::from_secs(600);
 /// The same for a part that has nothing to do as it starts.
 const SOON: Duration = Duration::from_secs(60);
 /// The user the server runs as, in its image.
-const SERVER_USER: u32 = 10_001;
+pub const SERVER_USER: u32 = 10_001;
 
 /// The parts that have to run.
 fn needed(settings: &Settings) -> Vec<&'static str> {
