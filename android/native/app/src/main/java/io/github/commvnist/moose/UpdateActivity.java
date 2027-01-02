@@ -11,6 +11,8 @@ import android.widget.TextView;
 import androidx.activity.EdgeToEdge;
 import androidx.appcompat.app.AppCompatActivity;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -154,7 +156,15 @@ public final class UpdateActivity extends AppCompatActivity {
         text(R.id.update_have, getString(R.string.update_have, update.current()));
         auto.setChecked(Boolean.TRUE.equals(notes.auto));
         UpdateFailure.Why why = wrong != null ? wrong : newest != null && newest.equals(notes.failed) ? UpdateFailure.Why.of(notes.why) : null;
-        text(R.id.update_said, doing != null ? getString(doing) : why != null ? getString(why.text) : null);
+        List<String> said = new ArrayList<>();
+        if (doing != null) said.add(getString(doing));
+        else if (why != null) said.add(getString(why.text));
+        if (notes.hides != null) {
+            ReleaseHistory.Fork fork = notes.hides.fork();
+            said.add(getString(R.string.update_hides, notes.hides.version()) + ". " + getString(R.string.update_hides_why, fork.number(), fork.here(), fork.there()));
+        }
+        if (notes.isMissing(System.currentTimeMillis())) said.add(getString(R.string.update_missing, notes.ran) + ". " + getString(R.string.update_missing_why));
+        text(R.id.update_said, said.isEmpty() ? null : String.join("\n\n", said));
         see(R.id.update_allow, Boolean.TRUE.equals(notes.auto) && !update.allowed());
         see(R.id.update_allow_why, Boolean.TRUE.equals(notes.auto) && !update.allowed());
         see(R.id.update_now, newest != null);

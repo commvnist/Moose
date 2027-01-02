@@ -69,8 +69,21 @@ public final class UpdateJob extends JobService {
         AppUpdate update = new AppUpdate(this);
         synchronized (AppUpdate.LOCK) {
             UpdateNotes notes = update.look();
+            boolean missing = notes.isMissing(System.currentTimeMillis());
+            if (notes.hides != null && !notes.hides.told()) {
+                notes.hides = new UpdateNotes.Hides(notes.hides.version(), notes.hides.fork(), true);
+                notes.write();
+                UpdateReceiver.tell(this, notes.hides.version(), R.string.update_hides, null);
+                return;
+            }
+            if (missing && !notes.missing.told()) {
+                notes.missing = new UpdateNotes.Missing(notes.missing.since(), true);
+                notes.write();
+                UpdateReceiver.tell(this, notes.ran, R.string.update_missing, null);
+                return;
+            }
             if (notes.waiting.isEmpty()) {
-                UpdateReceiver.untell(this);
+                if (notes.hides == null && !missing) UpdateReceiver.untell(this);
                 return;
             }
             Releases.Waiting due = Releases.due(notes.waiting, notes.failed);
