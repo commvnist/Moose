@@ -1,6 +1,7 @@
 // Check the normal and build dependency directions between Moose's crates:
 // proto -> crypto -> identity -> (mls-wire, log) -> e2ee -> core, with the
-// server using only the shared crates below e2ee.
+// server using only the shared crates below e2ee. The operator's program
+// (host) uses none of them, and none uses it.
 import { spawnSync } from "node:child_process";
 
 const metadata = spawnSync("cargo", [
@@ -23,6 +24,7 @@ const allowed = {
   "moose-server": ["moose-proto", "moose-crypto", "moose-identity", "moose-log", "moose-mls-wire"],
   "moose-wasm": ["moose-proto", "moose-core", "moose-e2ee", "moose-client"],
   "moose-bot": ["moose-proto", "moose-core", "moose-client"],
+  "moose-host": [],
 };
 
 const packages = JSON.parse(metadata.stdout).packages;

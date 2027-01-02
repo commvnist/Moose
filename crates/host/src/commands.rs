@@ -1,0 +1,61 @@
+//! From the words typed to what is done and the number the program ends with.
+
+use crate::{
+    machine::Machine,
+    output::{Exit, Talk, Trouble},
+    words::{self, Command},
+};
+
+/// Runs the command `typed` names, and says how it ended.
+pub fn main(machine: &Machine, typed: &[String]) -> Exit {
+    let talk = Talk::new(machine);
+    let command = match words::parse(typed) {
+        Ok(command) => command,
+        Err(wrong) => {
+            talk.wrong(&wrong);
+            talk.wrong("To see what there is: sudo moose help");
+            return Exit::WrongUse;
+        }
+    };
+    match command {
+        Command::Help => talk.say(words::HELP),
+        Command::Version => talk.say(concat!("moose-host ", env!("CARGO_PKG_VERSION"))),
+        _ => {
+            return talk.trouble(&Trouble::as_before(
+                "This program can't do that yet: sudo moose does",
+            ));
+        }
+    }
+    Exit::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::made_up::MadeUp;
+
+    fn run(typed: &[&str]) -> (Exit, String) {
+        let world = MadeUp::new();
+        let typed: Vec<String> = typed.iter().map(|w| w.to_string()).collect();
+        let exit = main(&world.machine(), &typed);
+        (exit, world.with(|w| w.terminal.said.join("\n")))
+    }
+
+    #[test]
+    fn says_its_version_and_refuses_what_it_does_not_know() {
+        assert_eq!(
+            run(&["version"]),
+            (
+                Exit::Done,
+                format!("moose-host {}", env!("CARGO_PKG_VERSION"))
+            )
+        );
+        let (exit, said) = run(&["bakcup"]);
+        assert_eq!(exit, Exit::WrongUse);
+        assert!(
+            said.contains("bakcup") && said.contains("moose help"),
+            "{said}"
+        );
+        assert_eq!(run(&["backup"]).0, Exit::NotDone);
+    }
+}

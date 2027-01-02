@@ -21,6 +21,7 @@ made. Designs are in `docs/design`, decisions in `docs/adr`.
 | `crates/wasm` | The engine for the web app |
 | `crates/server` | `moosed`; migrations in `crates/server/migrations` |
 | `crates/bot`, `sdk/bot` | The bot program and its JavaScript wrapper |
+| `crates/host` | `moose-host`, the program for whoever runs a server; not in use yet: `deploy/install.sh` still does its work. It uses none of the other crates |
 | `web` | The web app: the page, and `src/worker.ts`, which holds the keys and runs the engine |
 | `desktop`, `android` | The Electron and Android apps around the web app |
 | `deploy`, `scripts` | Install and update, checks and release scripts |
@@ -36,6 +37,11 @@ no common module trait, both on purpose:
 [record 0021](docs/adr/0021-the-engine-and-its-modules.md) says why, and how
 the worker and the server are divided. `scripts/check.sh borders` checks these
 borders, and `rust` runs it first.
+
+In `crates/host` only `machine` touches files, starts programs or reads the
+clock. A command that changes something is tested by a walk (`src/walk.rs`): it
+is broken at every step in every way. `scripts/host-build.sh` builds the program
+as one static file.
 
 ### Set up
 
