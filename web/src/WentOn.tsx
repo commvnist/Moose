@@ -89,7 +89,7 @@ export function WentOn({ where, view }: { where: string; view?: View | null }) {
 
 function Region({ kind, label = "The server went back to an older state", children }: { kind: "warning" | "info"; label?: string; children: ReactNode }) {
   return (
-    <section className="left-open" aria-label={label}>
+    <section className="went-on" aria-label={label}>
       <div className={`notice ${kind}`} role="status">
         {children}
       </div>

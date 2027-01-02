@@ -16,7 +16,6 @@ import { legible } from "../legible";
 import { hexOf } from "../shared/bytes";
 import { originOf } from "../shared/links";
 import { reach } from "../shared/ways";
-import { numberOf } from "../shared/rich";
 import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type FilesRequest, type UploadChip } from "../shared/protocol/files";
 import type { ChatMessage, Push, View } from "../shared/protocol";
 import type { Place, StoredFile } from "../shared/store";
@@ -34,7 +33,6 @@ export const LIST = -1;
 /// messages that wait, which the worker alone keeps, and on what it alone
 /// builds, as the system's answers and the disk's room.
 export interface FilesHost {
-  sidesOf(where: string, channel: number, place: Place): Place[];
   queued(key: string): boolean;
   notGoing(key: string, error: unknown): void;
   outgoingFiles(key: string): Upload[] | undefined;
@@ -725,7 +723,7 @@ export class FilesService {
     const keep = async (sealed: Uint8Array) => {
       if (!place || !(await this.roomForPictures())) return;
       // With the message that has this file, wherever it is kept meanwhile.
-      for (const at of [place, ...this.host.sidesOf(where, channel, place)]) await history?.keepFile(at, channel, numberOf({ id: message }), index, f.blob, sealed);
+      await history?.keepFile(place, channel, message, index, f.blob, sealed);
     };
     const unkept = (error: unknown) => console.warn(`moose: a picture isn't kept: ${error instanceof Error ? error.name : typeof error}`);
     if (f.sent) {
@@ -745,10 +743,7 @@ export class FilesService {
       }
     }
     if (place) {
-      let kept: Uint8Array | null | undefined = null;
-      for (const at of [place, ...this.host.sidesOf(where, channel, place)]) {
-        kept ??= await history?.file(at, channel, numberOf({ id: message }), index, f.blob).catch(() => null);
-      }
+      const kept = await history?.file(place, channel, message, index, f.blob).catch(() => null);
       try {
         if (kept?.length === expected) return opens(kept);
       } catch {

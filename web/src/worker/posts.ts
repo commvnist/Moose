@@ -4,7 +4,6 @@
 import { Problem } from "../problem";
 import { changes } from "../shared/expiry";
 import type { ChatMessage, CustomEmoji, LinkPreview } from "../shared/protocol";
-import { numberOf } from "../shared/sorted";
 
 /// Has the engine close the post `post` among `list`, or mark it solved. It
 /// stays as long as the post does.
@@ -13,7 +12,7 @@ export function setPostState(
   list: readonly ChatMessage[],
   { channel, post, closed, solved }: { channel: number; post: number; closed: boolean; solved: boolean },
 ) {
-  const m = list.find((x) => x.channel === channel && numberOf(x) === post && changes(x) === undefined);
+  const m = list.find((x) => x.channel === channel && x.id === post && changes(x) === undefined);
   if (!m?.hash || !m.ref) throw new Problem("That post isn't here any more.");
   const named = { id: post, hash: m.hash, ref: m.ref, disappearsAfter: m.disappearsAfter ?? 0, targetTime: m.serverTime };
   session.set_post_state(channel, JSON.stringify(named), closed, solved, Date.now());

@@ -11,7 +11,7 @@
 /// What the focus may go to, nearest first.
 const PLACE = 'li, [role="listitem"], .notice, .message, ul, ol, [role="list"], section, [role="region"], form, dialog';
 /// Of these, the row beside what went comes first.
-const ROWS = 'ul, ol, [role="list"], .left-open';
+const ROWS = 'ul, ol, [role="list"], .went-on';
 /// Lists that find the next of theirs themselves.
 const OWN = ".messages, [data-member]";
 /// What a page is made of: past these nothing is beside what went.

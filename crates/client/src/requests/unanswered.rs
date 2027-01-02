@@ -683,9 +683,8 @@ impl Requests {
                 let entry = decode_entry(entry);
                 let by = { entry.as_ref() }.and_then(|e| {
                     let by = PublicKey::from_bytes(&e.author).ok()?;
-                    match e.change {
-                        Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
-                        _ => {}
+                    if let Some(Change::Leave(_)) = e.change {
+                        gone.push(c.key_here(&by, c).unwrap_or(by));
                     }
                     Some(by)
                 });

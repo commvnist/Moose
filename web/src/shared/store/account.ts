@@ -480,8 +480,6 @@ export interface Saved {
   copyGoes?: true;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
-  /// The places whose messages' numbers are still to be settled.
-  anew?: Record<string, Anew>;
   notify?: SavedNotify;
 }
 
@@ -496,20 +494,6 @@ export interface SavedNotify {
   /// The home holds this device's push subscription, or why it doesn't.
   push: { on: true } | { on: false; problem: string } | null;
   tokens: Record<string, string>;
-}
-
-/// What is still to be settled of a place that another server took over from
-/// a copy that may have lagged: it gives the numbers of messages its copy
-/// lacked to others.
-export interface Anew {
-  /// The failovers since, as the engine counts them. What came after each is
-  /// kept beside the rest (`sideOf`) until it is known how far the copy went.
-  eras: number[];
-  /// How far the person read of what came since the last, by channel.
-  read: Record<number, number>;
-  /// What moderators deleted since the last, `[channel, id]`, by numbers that
-  /// here still mean other messages.
-  deleted: [number, number][];
 }
 
 /// What this device has read of a community or conversation: in each

@@ -100,8 +100,7 @@ function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
   return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
 }
 
-/// The `ref` of the message a report is about, where this device has it: its
-/// number may be another's after a failover.
+/// The `ref` of the message a report is about, where this device has it.
 const refOf = (r: Report, screen: Screen) =>
   [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])].find((m) => m.id === r.message && m.sender === r.sender && m.sentAt === r.sentAt)?.ref;
 

@@ -593,9 +593,7 @@ export class Client {
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
     if (request.op === "act") fake.acted.push(request.action);
-    if (request.op === "takeAgain") fake.taken.push(`${request.host} ${request.id}`);
     if (request.op === "goOn") fake.wentOn.push(`${request.where} ${request.id}`);
-    if (request.op === "letBe") fake.left.push(`${request.host} ${request.id}`);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
     const why = lost[request.op];
@@ -644,12 +642,8 @@ const fake = {
   starts: 0,
   /// What the page asked to change in the community.
   acted: [] as Action[],
-  /// What the person left as it is, by host and id.
-  left: [] as string[],
   /// Where the person went on with an older state.
   wentOn: [] as string[],
-  /// What the person took away again, by the same.
-  taken: [] as string[],
   /// The messages the page asked to send again.
   again: [] as string[],
   /// The warnings the page said were on screen.

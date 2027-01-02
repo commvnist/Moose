@@ -57,7 +57,7 @@ export type {
 } from "./store/lock";
 export type { KeptMessage, Place } from "./store/rows";
 export type { SearchPlace, SearchHit, SearchResult } from "./store/searchIndex";
-export { HISTORY_LIMIT, edits, takenOver, sideOf, Held, FILES_LIMIT, History } from "./store/history";
+export { HISTORY_LIMIT, edits, takenOver, Held, FILES_LIMIT, History } from "./store/history";
 export type { Unwritten, SomePosts, ListedPost, Page, Kept, KeptReplies, Expired } from "./store/history";
 export { socialDefaults, Store, changePushNames } from "./store/account";
 export type {
@@ -73,7 +73,6 @@ export type {
   OutboxItem,
   Saved,
   SavedNotify,
-  Anew,
   ReadMarks,
   KeptKeyChange,
   KeptUnsent,

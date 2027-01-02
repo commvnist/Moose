@@ -86,11 +86,11 @@
 }
 
 .notice.answered > button,
-.left-open > .notice button {
+.went-on > .notice button {
   color: var(--text);
 }
 
-.left-open .says > ul {
+.went-on .says > ul {
   margin: var(--space-4) 0;
   padding-inline-start: var(--space-16);
 }
@@ -110,7 +110,7 @@
    scrolls and its buttons stay in view. Where not even two lines of it would
    be, all of it scrolls, from what it says on: nobody agrees to what they
    were never shown. */
-.conversation > .left-open {
+.conversation > .went-on {
   flex: 0 1 auto;
   min-height: 0;
   display: flex;
@@ -123,26 +123,26 @@
 }
 
 /* Two lines of the messages stay, and all of the field below them. */
-.conversation:has(> :is(.left-open, .banner)) > .log {
+.conversation:has(> :is(.went-on, .banner)) > .log {
   min-height: calc(2 * var(--line-md));
 }
 
 /* A phone on its side. */
 @media (max-height: 24em) {
-  .conversation > .left-open {
+  .conversation > .went-on {
     margin-block: 0;
   }
 
-  .conversation:has(> :is(.left-open, .banner)) > .log {
+  .conversation:has(> :is(.went-on, .banner)) > .log {
     min-height: 1.25rem;
   }
 
-  .left-open > .notice {
+  .went-on > .notice {
     padding-block: var(--space-4);
   }
 }
 
-.left-open > .notice {
+.went-on > .notice {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -152,7 +152,7 @@
   overflow-y: auto;
 }
 
-.left-open .says {
+.went-on .says {
   flex: 0 1 auto;
   min-height: 1lh;
   overflow-y: auto;
@@ -160,16 +160,16 @@
 
 /* Below this it takes two lines or more. */
 @container conversation (max-width: 32rem) {
-  .left-open .says {
+  .went-on .says {
     min-height: 2lh;
   }
 }
 
-.left-open .row {
+.went-on .row {
   flex: none;
 }
 
-.left-open .row > button {
+.went-on .row > button {
   min-width: 0;
   max-width: 100%;
   white-space: normal;
@@ -177,13 +177,9 @@
 
 /* Very large text on a phone: the messages keep the most. */
 @container conversation (max-width: 17rem) {
-  .conversation > .left-open {
+  .conversation > .went-on {
     max-height: 33%;
     margin-inline: var(--space-4);
-  }
-
-  .left-open small > span {
-    display: none;
   }
 }
 

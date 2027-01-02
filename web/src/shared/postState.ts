@@ -4,7 +4,6 @@
 
 import type { ChatMessage } from "./protocol";
 import type { Shown } from "./rich";
-import { numberOf } from "./sorted";
 
 export interface PostStated {
   closed: boolean;
@@ -22,7 +21,7 @@ export function stateOf(root: ChatMessage, states: readonly ChatMessage[]): Post
   const counting = states
     .filter(
       (m) =>
-        m.postState?.target === numberOf(root) &&
+        m.postState?.target === root.id &&
         root.ref !== undefined &&
         m.targetRef === root.ref &&
         (m.sender === root.sender || m.postState.byModerator) &&

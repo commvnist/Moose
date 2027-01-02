@@ -2,12 +2,11 @@
 // place was read, and the badges that follow from it.
 
 import { changes } from "../shared/expiry";
-import type { Badge, ChatMessage, HomeScreen } from "../shared/protocol";
-import { numberOf } from "../shared/rich";
+import type { Badge, HomeScreen } from "../shared/protocol";
 import { channelPlace, isMuted } from "../shared/levels";
 import type { ReadMarks } from "../shared/store";
 import { conns, findSpace, saved, active, atHome, selected, judged } from "./state";
-import { type Keeper, type Space, type Unsettled, serverNow } from "./conn";
+import { type Keeper, type Space, serverNow } from "./conn";
 import { blocked } from "./people";
 import { hub } from "./hub";
 import type { NoticesService } from "./notices";
@@ -15,7 +14,6 @@ import type { NoticesService } from "./notices";
 /// What reading asks of worker.ts.
 interface Doors {
   notices: Pick<NoticesService, "placesNow" | "follows" | "levelOf">;
-  unsettledIn: (where: string, k: Keeper, channel: number) => Unsettled | null;
 }
 let doors: Doors;
 
@@ -80,32 +78,12 @@ export function markSeen() {
   if (!k || !marks) return;
   const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
   for (const channel of channels) {
-    const anew = doors.unsettledIn(place, k, channel);
-    if (anew) {
-      // How far the person read of what came since; the mark itself waits.
-      const { read } = saved!.anew![place];
-      const last = Math.max(...(anew.fresh.get(channel) ?? []));
-      if (last > (read[channel] ?? -1)) {
-        read[channel] = last;
-        readSoon();
-      }
-      continue;
-    }
     const newest = k.screen.messages[channel]?.at(-1)?.id;
     if (newest !== undefined && (marks.channels[channel] ?? -1) < newest) {
       marks.channels[channel] = newest;
       readSoon();
     }
   }
-}
-
-/// Whether `m` counts as read while its channel is unsettled: from before by
-/// the mark from before (`last`, or `since`), what came since only as the
-/// person read it here.
-function isReadAnew(where: string, anew: Unsettled, last: number | undefined, since: number, m: ChatMessage): boolean {
-  if (anew.fresh.get(m.channel)?.has(m.id) && !anew.had.has(`${m.channel}:${m.id}`)) return m.id <= (saved!.anew![where].read[m.channel] ?? -1);
-  // By the number it had, though another has that now.
-  return last === undefined ? m.serverTime <= since : numberOf(m) <= last;
 }
 
 /// The unread messages of a community or conversation by channel, and
@@ -125,7 +103,6 @@ export function badges(place: string, k: Keeper): { channels: Record<number, Bad
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
     const last = marks.channels[channel];
-    const anew = doors.unsettledIn(place, k, channel);
     const muted = all || isMuted(doors.notices.placesNow().get(channelPlace(place, channel)), now);
     if (session) {
       list.forEach((m, i) => {
@@ -140,9 +117,7 @@ export function badges(place: string, k: Keeper): { channels: Record<number, Bad
       const m = list[i];
       // Read before it was sent again.
       if (m.was?.read) continue;
-      if (anew) {
-        if (isReadAnew(place, anew, last, marks.since, m)) continue;
-      } else if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
+      if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
       // Reactions and edits change messages already counted; a call
       // declined was told to its caller as it happened.
       if (m.sender === me || changes(m) !== undefined || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;

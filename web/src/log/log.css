@@ -396,10 +396,6 @@
   color: var(--danger);
 }
 
-:is(.message, .post) .undone {
-  color: var(--warning);
-}
-
 :is(.message, .post) .unsent + .actions {
   width: fit-content;
 }
@@ -485,6 +481,10 @@
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   font-weight: var(--strong);
+}
+
+.message .lost {
+  display: block;
 }
 
 .message .pinned-mark {
@@ -594,14 +594,6 @@
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   /* Readable on a focused or mentioned row's tint too. */
-  color: color-mix(in srgb, var(--muted) 80%, var(--text));
-}
-
-/* As small as "(edited)": the words come first. */
-.message .sent-again {
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
   color: color-mix(in srgb, var(--muted) 80%, var(--text));
 }
 

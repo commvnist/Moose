@@ -6,7 +6,6 @@ import { CallBar } from "../calls/CallBar";
 import { CallSide } from "../calls/CallStage";
 import { VoiceChannel } from "../calls/CallStart";
 import { useOnePane, usePlace } from "../steps";
-import { CommunityNotices } from "../TakenOver";
 import { WentOn } from "../WentOn";
 import { useBack } from "../ui/back";
 import { goToMessage, lastChannel, useChannelKeys, useWantedChannel } from "../Keyboard";
@@ -189,7 +188,6 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
       <WentOn key={`went on ${screen.host}`} where={screen.host} view={screen.view} />
-      <CommunityNotices key={`open ${screen.host}`} screen={screen} onInvite={invites} />
     </>
   );
   const remove =
