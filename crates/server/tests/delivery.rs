@@ -5209,10 +5209,9 @@ async fn small_token_wakes_not_everyone() {
     ];
     let (answer, tokens) = fetch_tokens(&mut client, &classes).await;
     let wake = async |shows, token: Option<&Token>| {
-        let of = if shows == Needs::Everyone { channel } else { 0 };
         let request = pb::WakeTags {
             payment: token.map(|token| payment(&answer, std::slice::from_ref(token))),
-            ..tags::names(&[tags::TEXTS], shows, of)
+            ..tags::names(&[tags::TEXTS], shows, channel)
         };
         let woken = sealed(&server, Request::WakeTags(request)).await;
         woken.map(|_| ()).map_err(|e| code(&e))

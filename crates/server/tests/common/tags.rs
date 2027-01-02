@@ -58,13 +58,13 @@ pub async fn leave(
     }
 }
 
-/// Names `tags` for a text of now.
+/// Names `tags` for a text of now in `channel`, which is said for everyone alone.
 pub fn names(tags: &[Tag], shows: Needs, channel: u64) -> pb::WakeTags {
     pb::WakeTags {
         tags: tags.iter().map(|tag| tag.to_vec()).collect(),
         at: now(),
         shows: shows.number().into(),
-        channel,
+        channel: if shows == Needs::Everyone { channel } else { 0 },
         payment: None,
     }
 }

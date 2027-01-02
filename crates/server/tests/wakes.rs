@@ -267,7 +267,7 @@ async fn removed_member_wakes_nobody() {
         assert!(asked(&mut c.at_carol, shows, tag).await.is_err());
     }
     c.erin_browser.none().await;
-    c.says(Needs::Text, &[TEXTS]).await;
+    asked(&mut c.at_bea, Needs::Text, TEXTS).await.unwrap();
     assert_eq!(c.erin_browser.next().await["k"], "all");
 }
 
