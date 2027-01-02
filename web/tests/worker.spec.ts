@@ -8270,25 +8270,26 @@ test("a deleted thread's replies go too, also those that are only on this device
   await expect.poll(() => keeps(app)).toEqual(["another", "the last"]);
 });
 
-test("the person goes on with the state of a server that went back, in a community and in a conversation", async ({ context }) => {
+test("the owner starts over from the state of a server that went back, in a community and in a conversation", async ({ context }) => {
   await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
   const app = await tab(context);
-  const missing = [{ text: "Ada removed Cara", at: 1, isIn: true, again: "here", who: [] }];
-  const wentOn = { id: "a1", missing, others: 0, also: [], looking: false, readable: true };
+  const missing = [{ id: "m1", text: "Ada removed Cara", at: 1, isIn: true, undue: false, byRight: false, again: "here", who: null }];
+  const wentOn = { id: "a1", decides: "you", owner: null, missing, others: 0, also: [], looking: false, readable: true, starting: false, given: false, knewLess: false, notTheOwner: null };
+  const starts = (where: string, id: string) => ask(app, { op: "startOver", where, id, done: ["m1"] });
   const at = (where: string) => app.worker.evaluate((where) => (globalThis as any).inside.sessionOf(where)?.screen.view?.wentOn ?? null, where);
   await says(app, HOME, { space: "", wentOn });
   await says(app, HOME, { space: ROOM.split("/")[1], wentOn });
   for (const where of [HOME, ROOM]) {
     await expect.poll(() => at(where)).toEqual(wentOn);
     // What was shown says something else by now.
-    expect(await ask(app, { op: "goOn", where, id: "a0" })).toBe(false);
+    expect(await starts(where, "a0")).toBe(false);
     expect(await at(where)).toEqual(wentOn);
-    expect(await ask(app, { op: "goOn", where, id: "a1" })).toBe(true);
+    expect(await starts(where, "a1")).toBe(true);
     await expect.poll(() => at(where)).toBeNull();
     // Pressed twice, or gone meanwhile.
-    expect(await ask(app, { op: "goOn", where, id: "a1" })).toBe(false);
+    expect(await starts(where, "a1")).toBe(false);
   }
-  expect(await ask(app, { op: "goOn", where: "gone.example", id: "a1" })).toBe(false);
+  expect(await starts("gone.example", "a1")).toBe(false);
 });
 
 test("whoever joins a community again keeps the keys of its older messages, unless another is there now or it is refused", async ({ context }) => {

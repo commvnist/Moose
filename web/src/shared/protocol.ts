@@ -269,9 +269,10 @@ export type Request =
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
   | WhoSendsRequest
-  /// The person goes on with the state of a server that went back to an older
-  /// one (`wentOn`): `where` is a server or a conversation.
-  | { op: "goOn"; where: string; id: string }
+  /// The person starts over from the state of a server that went back to an
+  /// older one (`wentOn`), and wants done again, or undone, what the lines
+  /// `done` say: `where` is a server or a conversation.
+  | { op: "startOver"; where: string; id: string; done: string[] }
   /// The list of members said of `member` that their keys changed.
   | { op: "keysShown"; member: string }
   /// Sends what waits in a channel of the shown community, and what is
@@ -987,20 +988,51 @@ export function conversationChannel(view: View | null): Channel | null {
 export type RoleSees = { channel: number; permissions: number }[];
 
 /// Something taken away or decided that a server put back to an older state
-/// went on without, or that somebody did there who may not.
+/// went on without, or that somebody did there since.
 export interface MissingChange {
+  id: string;
   text: string;
   /// Unix seconds; 0: not known.
   at: number;
   /// Somebody, or a device, is in there because of it and reads along.
   isIn: boolean;
-  /// It was done there, and by what this device knows it doesn't count.
+  /// It was done there, by somebody who may not, or who may (`byRight`).
   undue: boolean;
+  byRight: boolean;
   /// Who does it again, or undoes it where it is `undue`, once this person
-  /// goes on: this app, that of `who`, the person by hand, or some of `who` if
-  /// asked.
-  again: "here" | "theirs" | "you" | "ask" | "nobody";
-  who: string[];
+  /// starts over: this app if they want it, that of `who`, or the person by
+  /// hand. Or it comes with that by `itself`.
+  again: "here" | "theirs" | "you" | "itself" | "nobody";
+  who: string | null;
+}
+
+/// A server was put back to an older state and went on from there without
+/// changes that somebody knows.
+export interface WentOnState {
+  /// Another one each time that this says something else.
+  id: string;
+  /// Who says that it counts all the same: this person, `owner`, or nobody who
+  /// is in there.
+  decides: "you" | "owner" | "nobody";
+  owner: string | null;
+  /// For whoever decides: what somebody had taken away or decided and counts
+  /// there no more, and what was done there since. `others` is how many other
+  /// changes it lacks, and `also` what some of them did.
+  missing: MissingChange[];
+  others: number;
+  also: string[];
+  /// It is still being found out.
+  looking: boolean;
+  /// Its log could be read.
+  readable: boolean;
+  /// This person started over, and this app is at it.
+  starting: boolean;
+  /// This device follows it already: others know what it lacks.
+  given: boolean;
+  /// The owner started over without knowing all that this device does.
+  knewLess: boolean;
+  /// Who started over without being the owner, or on a device they removed, by what this device knows.
+  notTheOwner: string | null;
 }
 
 export interface View {
@@ -1029,12 +1061,9 @@ export interface View {
   /// as what comes after the first up to the second: a message with one of
   /// them is on this device, and not on the server (restored.ts).
   numbersLost?: [after: number, through: number][];
-  /// The server was put back to an older state and went on from there, and the
-  /// person hasn't said whether to follow it: what somebody had taken away or
-  /// decided and counts there no more, how many other changes it lacks (`also`
-  /// says what some of them did), and whether its log could be read, or that
-  /// is still under way. `id` changes with what it says.
-  wentOn?: { id: string; missing: MissingChange[]; others: number; also: string[]; othersDone: number; looking: boolean; readable: boolean } | null;
+  /// The server was put back to an older state and went on from there, until
+  /// whoever owns it says that it counts all the same.
+  wentOn?: WentOnState | null;
   /// It went back to before this member joined, and doesn't know them yet.
   joinLost?: boolean;
   /// It knows them by the keys they had before: this app says it again.

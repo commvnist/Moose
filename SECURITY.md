@@ -207,10 +207,14 @@ server sees is under [Security model](README.md#security-model).
   does ([record 0006](docs/adr/0006-reducing-what-servers-can-see.md)).
 - **A server put back to a backup** may lack removals made since. Apps that
   know of them give them back. If the server has gone on without them, such an
-  app says so, also what was done there since by whoever may not, and sends
-  nothing there until its user goes on. Whoever was removed can then read along
-  until removed again. Members who never saw the removal can't tell.
-  After a restore, have a member who manages it open the app at once.
+  app says so and sends nothing there until the community's owner has started
+  over from there, which their app does only after the removals they want are
+  made again. No server can say that in their place. Whoever was removed can
+  read along until then. Members who never saw the removal can't tell.
+  After a restore, have the owner open the app at once.
+  Somebody the owner had offered the community to, and then no longer, can take
+  it at a server put back to before that. Apps that know better don't follow
+  ([record 0026](docs/adr/0026-one-person-says-how-a-restored-log-goes-on.md)).
 - **A member with a changed app** can hold up names or statuses for others for
   up to an hour at a time, or new names for up to three days where nobody has
   the key to the old ones. They can have a channel's encryption start anew, as

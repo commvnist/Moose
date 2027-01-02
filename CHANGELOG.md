@@ -173,6 +173,13 @@ or before isn't carried over by it: install anew.
   message waits until you choose **Send** or **Keep as draft**.
 - Whoever moderates is still told when many messages can't be opened, and can
   remove them. The app no longer says whom the server names as their sender.
+- **After a backup was put back, the owner decides once for everybody** how a
+  community goes on that lacks changes: their app lists what is missing, with
+  whoever was removed or banned first, does again what they leave ticked, and
+  starts over. Everybody else reads who decides, and their app follows by
+  itself. Until now every member was asked. In a conversation of two either one
+  decides. A group whose owner isn't in it there can only be read, and the app
+  offers to start a new one with the same people.
 - **After a backup was put back, the app marks what is gone:** under a message
   that your device has and the server lost stands "No longer on the server".
 

@@ -85,7 +85,9 @@ pub fn requests() -> Seeds {
             bodies(
                 5,
                 &[
-                    format!(r#"{{"proof":{{"recovery":"AAAA"}},"ceremony":"a","upload":"AAAA","document":"AAAA","base":1,"pieces":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA"}},"devices":{{"{key}":"AAAA"}}}}"#),
+                    format!(
+                        r#"{{"proof":{{"recovery":"AAAA"}},"ceremony":"a","upload":"AAAA","document":"AAAA","base":1,"pieces":[{{"name":"AAAA","sealed":"AAAA"}}],"wraps":{{"password":"AAAA","recovery":"AAAA"}},"devices":{{"{key}":"AAAA"}}}}"#
+                    ),
                     r#"{"name":"ada"}"#.into(),
                     format!(r#"{{"ceremony":"a","signature":"AAAA","device_key":"{key}"}}"#),
                     r#"{"recovery":"AAAA","check":true}"#.into(),
@@ -136,13 +138,7 @@ pub fn requests() -> Seeds {
                 ],
             ),
         ),
-        (
-            "vault",
-            one(
-                VAULT,
-                vault_change(),
-            ),
-        ),
+        ("vault", one(VAULT, vault_change())),
         ("inbox", one(ITEM, item.encode_to_vec())),
         ("posted", one(POSTED, br#"{"data":"AAAA"}"#.to_vec())),
         // A point of the group: its base point.

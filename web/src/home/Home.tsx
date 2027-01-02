@@ -134,7 +134,7 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {open && (open.replaced || outOf(open)) && (
         <OverBanner conversation={open.key} kind={open.kind} replaced={open.replaced} out={outOf(open)} />
       )}
-      {open && !open.replaced && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} />}
+      {open && !open.replaced && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} group={open.kind === "group"} />}
       {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
     </>
   );

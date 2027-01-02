@@ -12424,12 +12424,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return done;
     }
-    case "goOn": {
+    case "startOver": {
       const at = sessionOf(request.where);
-      const went = at?.session.go_on(request.id) ?? false;
+      const starts = at?.session.start_over(request.id, request.done) ?? false;
       at?.flush();
       push();
-      return went;
+      return starts;
     }
     case "keysShown":
       keysShown(request.member);

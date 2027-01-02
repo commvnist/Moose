@@ -195,7 +195,6 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::names::names_keys::{Read, channel};
-    use crate::restoring::lacking::Chosen;
 
     fn deletion(channel: Id, id: u64) -> Change {
         Change::DeleteMessage(pb::DeleteMessage {
@@ -211,7 +210,7 @@ mod tests {
         let (general, by) = (r.channel, r.owner_key());
         let there = r.signed(&by, channel("plans"), None);
         r.write(&by, deletion(general, 7), None);
-        assert!(r.e.go_on_with(vec![there], Chosen::default()));
+        assert!(r.e.go_on_with(vec![there], Vec::new()));
         assert_eq!(r.e.deleted_by_log(), [(general, 7)]);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         assert_eq!(kept.deleted_by_log(), [(general, 7)]);

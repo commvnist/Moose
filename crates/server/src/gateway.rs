@@ -775,6 +775,7 @@ async fn opened_ready(
         max_release_files: 0,
         tokens_ended: 0,
         numbers_lost: numbers_lost(app, member),
+        lost_given: member && community.holds_lost().await,
     }
 }
 
@@ -1047,6 +1048,7 @@ async fn run(
             max_release_files: app.config.max_release_files,
             tokens_ended: tokens_ended(&app).await,
             numbers_lost: numbers_lost(&app, member),
+            lost_given: member && app.community.holds_lost().await,
         };
         if through_door
             && member
@@ -1582,6 +1584,14 @@ async fn handle(
             .entries(&session.identity, &session.device, &g)
             .await
         {
+            Ok(entries) => to.reply(id, Reply::Entries(entries)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GiveLost(g) => match community.give_lost(&session.identity, &g.entries).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetLost(g) => match community.lost(g.skip).await {
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
             Err(f) => to.failure(id, f),
         },

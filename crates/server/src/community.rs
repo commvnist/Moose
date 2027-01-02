@@ -40,6 +40,7 @@ use crate::told::{self, Stamp};
 mod append;
 pub mod collecting;
 pub mod log_allowance;
+pub mod lost;
 pub mod spaces;
 
 /// How far an entry's own time may be from the server's clock.
@@ -578,6 +579,7 @@ impl CommunityService {
         for delete in [
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
+            "DELETE FROM lost_entries WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
         ] {
             sqlx::query(delete).bind(space).execute(&mut *tx).await?;
@@ -1786,6 +1788,7 @@ impl CommunityService {
         let concerned = match &entry.change {
             Some(Change::RotateIdentity(r)) => community::key_replaced(r),
             Some(Change::TakeOver(_)) => Some(signer),
+            Some(Change::NewBeginning(c)) if c.owner_since.is_some() => Some(signer),
             Some(Change::SetCommunity(c)) => c
                 .offer_to
                 .as_deref()
@@ -1893,8 +1896,18 @@ impl CommunityService {
             _ => None,
         };
         let writer = replaced.as_ref().unwrap_or(&signer);
+        let begins = matches!(entry.change, Some(Change::NewBeginning(_)));
+        if own && begins && begun_lately(c, now) >= community::beginning::IN_A_DAY {
+            return Err(ApiError::new(
+                ErrorCode::RateLimited,
+                "This community was started over too often today. Try again tomorrow.",
+            )
+            .into());
+        }
+        // A new beginning waits for what others give back, whoever signed it.
         if let (Some(_), Some(collecting)) = (relay, &self.collecting)
-            && !backed_by_more_than_its_author(c, writer, &signer, author, vouched.as_ref())
+            && (begins
+                || !backed_by_more_than_its_author(c, writer, &signer, author, vouched.as_ref()))
             && collecting
                 .word_alone_waits(&self.pool, c.head_sequence, c.members.len(), now)
                 .await
@@ -2779,6 +2792,14 @@ impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
         Failure::Server(e)
     }
+}
+
+/// How many new beginnings the log took in the last day.
+fn begun_lately(c: &Community, now: u64) -> usize {
+    let begun = c.begun().iter();
+    begun
+        .filter(|b| b.at.saturating_add(24 * 60 * 60) > now)
+        .count()
 }
 
 /// Whether an entry by `signer`, given back by `author`, has more behind it

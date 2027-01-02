@@ -70,6 +70,8 @@ message ClientFrame {
     OpenSet open_set = 130;
     GetSets get_sets = 131;
     DropSet drop_set = 132;
+    GiveLost give_lost = 140;
+    GetLost get_lost = 141;
   }
   reserved 80;
 }
@@ -160,6 +162,8 @@ message Ready {
   // For members: the numbers of the messages that this server lost, each
   // time it was put back to an older backup.
   repeated NumbersLost numbers_lost = 31;
+  // For members: GetLost has something to give.
+  bool lost_given = 32;
 }
 
 // A message numbered after `after`, up to and with `through`, is no longer on
@@ -196,6 +200,27 @@ message Entries {
   repeated Signed entries = 1;
   Head head = 2;
 }
+
+// Members only, after the server was put back to an older state and went on
+// from there without changes that this member's log holds: hands those in, so
+// that whoever decides how it goes on learns of them. They don't join the log.
+// Each follows an entry of the log, one handed in before or the one before it
+// here. At most 500 in one request; TOO_LARGE once the server keeps as much of
+// this member as it keeps of anybody.
+message GiveLost {
+  repeated Signed entries = 1;
+}
+
+// Members only: what members handed in with GiveLost, by sequence, after the
+// first `skip`. Answered with Entries, which end with an empty one. Several may
+// have one sequence, as a server can be put back more than once. They are the
+// word of whoever signed them: an app replays them before it believes any.
+message GetLost {
+  uint32 skip = 1;
+}
+
+// To members: GetLost has more to give.
+message LostGiven {}
 
 // A non-member may submit only a Join entry. The founding entry needs the
 // server's one-time claim token.
@@ -1083,6 +1108,7 @@ message Event {
     ToAddAnew to_add_anew = 120;
     TokensEnded tokens_ended = 123;
     CallKeysFrom call_keys = 122;
+    LostGiven lost_given = 140;
   }
   reserved 80;
 }

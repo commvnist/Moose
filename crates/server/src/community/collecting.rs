@@ -44,8 +44,9 @@
 //!
 //! An app that comes only after the wait finds another change in the place of
 //! its own. It doesn't follow by itself where a removal, a ban or a right
-//! taken away is missing then, but asks its person (moose-client `split`), and
-//! what is missing is made again after that.
+//! taken away is missing then. Whoever owns the space decides for all
+//! (moose-client `starting`), and what is missing is handed in for them to see
+//! ([`super::lost`]).
 //!
 //! Where nobody comes back who knew the conversation, the wait ends
 //! [`NOBODY_CAME`] after the restore: people in touch open an app within a

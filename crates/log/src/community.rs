@@ -146,7 +146,7 @@ pub enum ChannelKind {
     Voice,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
     Role(Id),
     Member(PublicKey),
@@ -424,6 +424,9 @@ pub struct Community {
     /// [`identity::MAX_REVOKED`] removed devices drops one for each new one,
     /// so their number stays as it is.
     pub removed_unsaid: u64,
+    /// The new beginnings after the server was put back to an older state
+    /// ([`beginning`]).
+    begun: Arc<Vec<Begun>>,
 }
 
 /// Whether an entry of this kind may narrow what someone may send or read
@@ -448,7 +451,7 @@ fn narrows_rights(change: &PbChange) -> bool {
             | PbChange::RotateIdentity(_)
             | PbChange::SetCommunity(_)
             | PbChange::TakeOver(_)
-    )
+    ) || matches!(change, PbChange::NewBeginning(c) if c.owner_since.is_some())
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -751,6 +754,7 @@ impl Community {
             gone: BTreeMap::new(),
             rights: 0,
             removed_unsaid: 0,
+            begun: Arc::default(),
         };
         community.note_listings(&author, 0);
         let at = BoundAt {
@@ -803,6 +807,7 @@ impl Community {
         let change = entry.change.ok_or(EntryError::Malformed)?;
         let context = Context {
             author,
+            device: key(&entry.device)?,
             sequence: entry.sequence,
             time: entry.created_at,
         };
@@ -1746,6 +1751,8 @@ impl Community {
         let mut after = self.clone();
         let context = Context {
             author: *author,
+            // Nobody signed it yet.
+            device: *author,
             sequence: self.head_sequence + 1,
             time,
         };
@@ -2781,15 +2788,21 @@ impl Community {
                         "a member who is timed out can't take over the community",
                     ));
                 }
-                self.owner = author;
-                self.offered_to = None;
-                self.taken_over_at = Some(cx.time);
-                // As its founder: handing it on later holds nobody back as a
-                // new member.
-                self.members.get_mut(&author).expect("checked").approved = true;
+                self.owner_is(&author, cx.time);
                 Ok(Effect::AccessChanged)
             }
+            PbChange::NewBeginning(c) => self.begin_anew(cx, c),
         }
+    }
+
+    /// `who`, a member here, owns the community from `time` on.
+    fn owner_is(&mut self, who: &PublicKey, time: u64) {
+        self.owner = *who;
+        self.offered_to = None;
+        self.taken_over_at = Some(time);
+        // As its founder: handing it on later holds nobody back as a new
+        // member.
+        self.members.get_mut(who).expect("checked").approved = true;
     }
 
     fn removed_by_others(&mut self, who: &PublicKey, sequence: u64) {
@@ -2949,6 +2962,8 @@ impl Community {
 
 struct Context {
     author: PublicKey,
+    /// The device that signed for them.
+    device: PublicKey,
     sequence: u64,
     time: u64,
 }
@@ -3452,6 +3467,7 @@ pub struct ReplayBenchmark {
     pub restored_ms: f64,
 }
 
+pub mod beginning;
 mod hidden;
 mod keys;
 mod later_fields;
@@ -3460,6 +3476,7 @@ mod onward;
 mod parted;
 mod places;
 mod shadow;
+pub use beginning::{Begun, Word};
 pub use lengths::check_lengths;
 pub use onward::{By, Onward, Stands, Undue};
 pub use parted::{Lack, Lacked};

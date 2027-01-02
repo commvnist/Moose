@@ -645,6 +645,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                     ("changed the community's server", None)
                 }
                 Change::TakeOver(c) => ("took over the community from", Some(c.from.clone())),
+                Change::NewBeginning(_) => ("started over", None),
             };
             let mut v = json!({
                 "sequence": entry.sequence,

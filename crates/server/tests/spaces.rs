@@ -1066,7 +1066,7 @@ async fn an_unreadable_conversation_s_senders_are_forgotten_too() {
 
 /// Every table that holds something of a conversation, by the column naming
 /// which one.
-const STORED: [(&str, &str); 16] = [
+const STORED: [(&str, &str); 17] = [
     ("messages", "space"),
     ("slow_turns", "space"),
     ("deleted_sends", "space"),
@@ -1077,6 +1077,7 @@ const STORED: [(&str, &str); 16] = [
     ("commit_senders", "space"),
     ("key_packages", "space"),
     ("attestations", "space"),
+    ("lost_entries", "space"),
     ("member_presence", "space"),
     ("member_statuses", "space"),
     ("call_rooms", "space"),
@@ -1109,6 +1110,8 @@ async fn fill(pool: &PgPool, space: u64) {
              VALUES ($1, decode(repeat('07', 32), 'hex'), '\\x01')",
         "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation)
              VALUES ($1, decode(repeat('07', 32), 'hex'), 0, 0, '\\x01')",
+        "INSERT INTO lost_entries (space, hash, sequence, entry, giver)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 1, '\\x01', '\\x01')",
         "INSERT INTO member_presence (space, identity_key)
              VALUES ($1, decode(repeat('07', 32), 'hex'))",
         "INSERT INTO member_statuses (space, member, joined)

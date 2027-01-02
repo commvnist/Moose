@@ -5,7 +5,6 @@ use moose_e2ee::encryption::Group;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use super::Restoring;
-use crate::restoring::lacking::Chosen;
 use crate::{Engine, Event, Keys, Pending};
 
 /// Engine's synchronous inputs and effects for the restoring state.
@@ -116,9 +115,13 @@ impl<'a> RestoringHost<'a> {
         &mut self,
         state: &mut Restoring,
         side: Vec<Signed>,
-        chosen: Chosen,
+        told: Vec<String>,
     ) -> bool {
-        self.with_state(state, |engine| engine.go_on_with(side, chosen))
+        self.with_state(state, |engine| engine.go_on_with(side, told))
+    }
+
+    pub(super) fn keep_state(&mut self, state: &mut Restoring) {
+        self.with_state(state, |engine| engine.keep(crate::Keep::State));
     }
 
     pub(super) fn set_member(&mut self, state: &mut Restoring, member: bool) {
@@ -190,6 +193,11 @@ impl<'a> RestoringView<'a> {
 
     pub(super) fn next_time(&self, c: &Community) -> u64 {
         self.0.next_time(c)
+    }
+
+    /// The numbers of the messages the server lost.
+    pub(super) fn numbers_lost(&self) -> &[pb::NumbersLost] {
+        self.0.numbers_lost()
     }
 
     pub(super) fn called_in(&self, c: Option<&Community>, member: &PublicKey) -> crate::Called {

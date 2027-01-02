@@ -49,6 +49,7 @@ message CommunityEntry {
     LostBranch lost_branch = 39;
     TakeOver take_over = 40;
     BindIdentity bind_identity = 41;
+    NewBeginning new_beginning = 42;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -463,6 +464,35 @@ message HandOver {
 // on under an owner who is one no more.
 message TakeOver {
   bytes from = 1; // the owner's identity key
+}
+
+// Signed by the owner, in a conversation of two by either: this log counts
+// from here on, though it lacks changes that were made before the server was
+// put back to an older state. The entry before this one is what it goes on
+// from. An app whose own log parts from this one follows only a statement by
+// whoever owns it in the newest state that app knows, and only where the last
+// entry of its own log is among `known`.
+message NewBeginning {
+  // The newest entry the signer knows of the state this replaces.
+  uint64 replaces_sequence = 1;
+  bytes replaces_hash = 2;
+  // The last entry that state and this log both hold.
+  uint64 parted_sequence = 3;
+  // Entries of that state, one after another, the first after `known_after`:
+  // their hashes, 32 bytes each, at most 400. More of them take more
+  // statements.
+  uint64 known_after = 4;
+  bytes known = 5;
+  // Where the signer became the owner in what was lost, so that this log
+  // knows another: what shows it. They own it from here on. Such a statement
+  // names no `known`: nobody follows before what was lost is done again, and
+  // another one says that.
+  OwnerSince owner_since = 6;
+}
+
+message OwnerSince {
+  Signed offer = 1; // the entry with SetCommunity.offer_to, by the owner then
+  Signed taken = 2; // the TakeOver, by the signer
 }
 
 // Not taken: a server keeps no copies elsewhere.
