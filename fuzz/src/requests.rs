@@ -1,8 +1,6 @@
 //! What anyone may send a server before it knows who they are, and what an
 //! account's app sends it.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::Purpose;
 use moose_mls_wire::encryption::{key_package_owner, key_package_ref};
 use moose_proto::Message;
