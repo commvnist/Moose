@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use moose_crypto::keys::{PublicKey, Purpose, Signer, SigningKey};
 use moose_identity::chain::AccountState;
-use moose_identity::proof::{DAY, Met, ProofError, Seat, Told, check_proof, whose};
+use moose_identity::proof::{DAY, ProofError, Seat, Told, check_proof, whose};
 use moose_log::community::masks::MAX_MASK_KEYS;
 use moose_log::community::parted::Lacked;
 use moose_log::community::{
@@ -313,7 +313,7 @@ fn proof(bytes: &[u8]) {
         in_log: Some(proof.clone()),
         later: Some(proof.clone()),
     };
-    let whose = whose(&seat.space, &seat.mask, &[told], &nobody, Met::Before, NOW);
+    let whose = whose(&seat.space, &seat.mask, &[told], &nobody, Some(0), NOW);
     let Ok(proven) = proven else {
         // A device that is gone still tells whose the mask is.
         assert!(whose.is_err() || whose.is_ok_and(|whose| whose.keys.is_empty()));

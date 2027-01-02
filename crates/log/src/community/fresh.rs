@@ -407,6 +407,12 @@ impl Community {
         Ok(())
     }
 
+    /// Whether the time of `invite` is over at `now`. Among masks it works through
+    /// the whole day that it names.
+    pub fn is_late(&self, invite: &Invite, now: u64) -> bool {
+        invite.expires_at != 0 && self.by_day(now) > invite.expires_at
+    }
+
     /// Whether whoever made `invite` was removed or banned from this
     /// community since: it lets nobody in then. A group's invites name who
     /// they are for, whom its owner keeps out apart from who asked them in; but

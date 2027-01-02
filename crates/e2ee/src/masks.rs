@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use moose_crypto::keys::PublicKey;
 use moose_identity::proof::{
-    Found, Known, Met, ProofError, Proven, Seat, Told, Whose, check_proof,
+    Found, Known, ProofError, Proven, Seat, Told, Whose, check_proof, day_of, has_good_key, named,
 };
 use moose_log::community::{Community, Mask, MaskKey};
 use moose_log::names::PROOF_PLAIN;
@@ -38,14 +38,21 @@ pub fn open_proof(keys: &NamesKeys, sealed: &[u8]) -> Option<MaskProof> {
 pub struct Proofs {
     /// By the key each is for, the newest alone.
     later: BTreeMap<PublicKey, MaskProof>,
+    /// For each mask the day, by this device's clock, on which one of its keys was
+    /// first shown to be its person's.
+    good_since: BTreeMap<PublicKey, u64>,
     found: Found,
 }
 
 impl Proofs {
-    /// With those that were saved ([`Self::later`]).
-    pub fn holding(later: BTreeMap<PublicKey, MaskProof>) -> Self {
+    /// With what was saved ([`Self::later`], [`Self::good_since`]).
+    pub fn holding(
+        later: BTreeMap<PublicKey, MaskProof>,
+        good_since: BTreeMap<PublicKey, u64>,
+    ) -> Self {
         Self {
             later,
+            good_since,
             found: Found::default(),
         }
     }
@@ -53,6 +60,12 @@ impl Proofs {
     /// Those that came since, to be saved.
     pub fn later(&self) -> &BTreeMap<PublicKey, MaskProof> {
         &self.later
+    }
+
+    /// Since when each mask is known here as somebody's, to be saved as well. Lost,
+    /// a mask whose person has no device here any more is nobody's.
+    pub fn good_since(&self) -> &BTreeMap<PublicKey, u64> {
+        &self.good_since
     }
 
     /// Takes a newer proof for `key`, listed by the mask `who`, if it is good. One
@@ -94,12 +107,23 @@ impl Proofs {
         keys: &NamesKeys,
         who: &PublicKey,
         known: &Known<'_>,
-        met: Met,
         now: u64,
     ) -> Option<Arc<Result<Whose, ProofError>>> {
         let (space, mask) = (log.mask_space()?, log.behind(who)?.mask()?);
         let told = told(mask, keys, &self.later);
-        Some(self.found.whose(space, who, &told, known, met, now))
+        let since = self.good_since.get(who).copied();
+        let whose = self.found.whose(space, who, &told, known, since, now);
+        if since.is_none() && has_good_key(&whose) {
+            self.good_since.insert(*who, day_of(now));
+        }
+        Some(whose)
+    }
+
+    /// The account that `who` came in as, where [`Self::whose`] finds nobody: for
+    /// its person, who asks to be put back under another mask, and to show nobody.
+    pub fn named(&self, log: &Community, keys: &NamesKeys, who: &PublicKey) -> Option<PublicKey> {
+        let (space, mask) = (log.mask_space()?, log.behind(who)?.mask()?);
+        named(space, who, told(mask, keys, &self.later).first()?)
     }
 }
 

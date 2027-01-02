@@ -482,7 +482,7 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "removed"
             } else if i.max_uses != 0 && i.uses >= i.max_uses {
                 "used"
-            } else if i.expires_at != 0 && now > i.expires_at {
+            } else if c.is_late(i, now) {
                 "expired"
             } else {
                 "open"

@@ -261,7 +261,7 @@ fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a 
         .invites
         .get(&hash)
         .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
-    let expired = invite.expires_at != 0 && now > invite.expires_at;
+    let expired = c.is_late(invite, now);
     let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
     if invite.revoked || used_up || c.maker_out(invite) {
         return Err(ApiError::new(

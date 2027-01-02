@@ -537,7 +537,8 @@ impl Community {
                 if c.max_uses != 1
                     || c.expires_at == 0
                     || c.expires_at != day_of(c.expires_at)
-                    || !(day_of(at)..=day_of(at) + INVITE_LASTS).contains(&c.expires_at) =>
+                    || !(day_of(at)..=day_of(at).saturating_add(INVITE_LASTS))
+                        .contains(&c.expires_at) =>
             {
                 Err(EntryError::Invalid(
                     "an invite to a conversation lets one in, and ends with a day of the next 31",

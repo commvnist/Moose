@@ -662,6 +662,10 @@ fn an_invite_of_a_mask_ends_with_it_and_with_its_root() {
     // It works through the day it names, and not after.
     log.time = 12 * DAY + DAY / 2;
     judged(&log, &again, &again.key, root, join.clone()).unwrap();
+    // By the clock as well, which the server and the apps ask.
+    let invite = log.state.invites.values().find(|i| i.uses == 0).unwrap();
+    let late = |now| log.state.is_late(invite, now);
+    assert!(!late(12 * DAY) && !late(13 * DAY - 1) && late(13 * DAY));
     log.time = 13 * DAY;
     assert!(is_invalid(judged(&log, &again, &again.key, root, join)));
 }
@@ -716,4 +720,23 @@ fn an_entry_among_masks_says_the_day_alone() {
     assert!(of_now(2 * DAY, 3 * DAY + 299) && !of_now(2 * DAY, 3 * DAY + 300));
     assert!(of_now(4 * DAY, 4 * DAY - 300) && !of_now(4 * DAY, 4 * DAY - 301));
     assert!(is_of_now(false, 700, 1_000, 300) && !is_of_now(false, 699, 1_000, 300));
+}
+
+/// A message may be as young as the end of the day the timer was changed on.
+#[test]
+fn messages_among_masks_may_be_timed_a_day_longer() {
+    let (mut log, owner, _) = two();
+    log.time = 3 * DAY + 50_000;
+    let timer = |seconds| {
+        PbChange::SetCommunity(pb::SetCommunity {
+            message_timer_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    for seconds in [2 * DAY as u32, 0] {
+        log.try_masked(&owner.mask, &owner.key, None, timer(seconds))
+            .unwrap();
+    }
+    assert!(log.state.has_timed_messages(log.time + 2 * DAY));
+    assert!(!log.state.has_timed_messages(6 * DAY));
 }

@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
 use moose_proto::Message;
-use moose_proto::v1::{MaskClaim, MaskProof, Signed};
+use moose_proto::v1::{AccountStep, MaskClaim, MaskProof, Signed};
 use sha2::{Digest, Sha256};
 
 use crate::chain::{AccountState, CLOCK_SLACK, Offer, StepError, StepHash};
@@ -194,6 +194,12 @@ fn claimed(proof: &MaskProof, seat: &Seat) -> Result<Claimed, ProofError> {
     Ok((claim, account, device))
 }
 
+/// The number of the first of `steps`.
+fn number_of(steps: &[Signed]) -> Option<u64> {
+    let first = AccountStep::decode(steps.first()?.body.as_slice()).ok()?;
+    Some(first.number.into())
+}
+
 /// The newest of `account` with what `steps` add to what is known.
 fn newest(
     account: &PublicKey,
@@ -201,12 +207,16 @@ fn newest(
     known: &Known<'_>,
     now: u64,
 ) -> Result<Arc<AccountState>, ProofError> {
+    let held = known(account);
+    let count = held.as_ref().map_or(0, |held| held.steps().len() as u64);
     let refused = |e: StepError| match e {
-        // They begin after what is known ends.
-        StepError::Order => ProofError::Lacks(*account),
+        // They begin after what is known ends. Out of order among themselves
+        // they never fit, and aren't to be read again.
+        StepError::Order if number_of(steps).is_some_and(|first| first > count) => {
+            ProofError::Lacks(*account)
+        }
         e => ProofError::Steps(Arc::new(e)),
     };
-    let held = known(account);
     let next = match &held {
         Some(held) => match held.offer(steps).map_err(refused)? {
             Offer::Known | Offer::Parted => return Ok(held.clone()),
@@ -280,18 +290,6 @@ pub struct Told {
     pub later: Option<MaskProof>,
 }
 
-/// Whether the app has taken a mask for somebody's before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Met {
-    /// It comes in now, or its conversation does: one of its keys has to be
-    /// shown as a device that the account lists. By the log alone a lost device
-    /// could found a conversation dated to before it was taken off, where the
-    /// server lets it.
-    Now,
-    /// It was. Its person may have no device here now.
-    Before,
-}
-
 /// Whose a mask is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Whose {
@@ -316,16 +314,22 @@ pub struct Whose {
 /// they add: that one alone is left out.
 ///
 /// That proof has to be backed by the account: by a listed key that is shown to
-/// be one of its devices now, or as the device that signed it is listed still
-/// or was until after the day the mask came in. Of a device taken off that same
-/// day nobody can say which was first, so it backs nothing. On which of two
-/// chains that parted it was signed doesn't matter for this.
+/// be one of its devices now; or, where the app saw such a key before, by a
+/// device that is listed still or was until after the day it did. `good_since`
+/// is that day, the first one, by the app's own clock: a lost device can date
+/// what it writes back, and a server can hold back that it was taken off. Of a
+/// device taken off on that same day nobody can say which was first, so it
+/// backs nothing. On which of two chains that parted a proof was made doesn't
+/// matter for this.
+///
+/// Where nothing backs it the error says what to ask for, if anything would
+/// help: steps first, then a proof on the chain that counts.
 pub fn whose(
     space: &PublicKey,
     mask: &PublicKey,
     told: &[Told],
     known: &Known<'_>,
-    met: Met,
+    good_since: Option<u64>,
     now: u64,
 ) -> Result<Whose, ProofError> {
     let first = told.first().ok_or(ProofError::Missing)?;
@@ -336,7 +340,7 @@ pub fn whose(
         key: told.key,
         root: told.root,
     };
-    let (named, who, device) = claimed(in_log, &seat(first))?;
+    let (named, who, _) = claimed(in_log, &seat(first))?;
 
     /// A proof as it was read.
     struct Read<'a> {
@@ -427,13 +431,27 @@ pub fn whose(
             Err(e) => drop(others.insert(told.key, e)),
         }
     }
-    // Whoever dated either may have had a clock that was off.
-    let day_over = first.added_at.saturating_add(DAY + 2 * CLOCK_SLACK);
-    let backed = account.device(&device).is_some() || { account.removed_at(&device) }
-        .is_some_and(|left| day_over <= left);
-    if keys.is_empty() && !(backed && met == Met::Before) {
-        let why = best(&all[0]).err();
-        return Err(why.unwrap_or(ProofError::Missing));
+    if keys.is_empty() {
+        let backed = good_since.is_some_and(|since| {
+            let claims = |read: &Read<'_>| Some(read.claimed.as_ref().ok()?.2);
+            told.iter().zip(&all).any(|(told, read)| {
+                // Whoever dated either may have had a clock that was off.
+                let since = since.max(told.added_at);
+                let day_over = since.saturating_add(DAY + 2 * CLOCK_SLACK);
+                read.iter().filter_map(claims).any(|device| {
+                    let left = account.removed_at(&device);
+                    account.device(&device).is_some() || left.is_some_and(|left| day_over <= left)
+                })
+            })
+        });
+        if !backed {
+            let all_why = || others.values().cloned().chain(best(&all[0]).err());
+            let lacks = all_why().find(|e| matches!(e, ProofError::Lacks(_)));
+            let parted = || all_why().find(|e| matches!(e, ProofError::Parted(_)));
+            let first = || best(&all[0]).err().or_else(|| all_why().next());
+            let why = lacks.or_else(parted).or_else(first);
+            return Err(why.unwrap_or(ProofError::Missing));
+        }
     }
     let newest = keys.values().max_by_key(|p| (p.number, p.made_at));
     Ok(Whose {
@@ -442,6 +460,19 @@ pub fn whose(
         keys,
         others,
     })
+}
+
+/// The account that the first proof of a mask in its log names, which the device
+/// it names has signed. Where [`whose`] finds nobody that shows nothing, but that
+/// the mask was never anybody else's.
+pub fn named(space: &PublicKey, mask: &PublicKey, first: &Told) -> Option<PublicKey> {
+    let seat = Seat {
+        space: *space,
+        mask: *mask,
+        key: first.key,
+        root: first.root,
+    };
+    Some(claimed(first.in_log.as_ref()?, &seat).ok()?.1)
 }
 
 /// What [`whose`] found of the masks of one conversation, kept until something
@@ -454,7 +485,7 @@ pub struct Found(BTreeMap<PublicKey, Kept>);
 struct Kept {
     told: [u8; 32],
     known: Option<StepHash>,
-    met: Met,
+    good_since: Option<u64>,
     whose: Arc<Result<Whose, ProofError>>,
 }
 
@@ -466,7 +497,7 @@ impl Found {
         mask: &PublicKey,
         told: &[Told],
         known: &Known<'_>,
-        met: Met,
+        good_since: Option<u64>,
         now: u64,
     ) -> Arc<Result<Whose, ProofError>> {
         let named = told.first().and_then(|first| first.in_log.as_ref());
@@ -476,11 +507,12 @@ impl Found {
         let head = named.and_then(|who| known(&who)).map(|held| *held.head());
         let digest = digest_of(space, told);
         if let Some(kept) = self.0.get(mask)
-            && (kept.told, kept.known, kept.met) == (digest, head, met)
+            && (kept.told, kept.known) == (digest, head)
+            && (kept.good_since == good_since || has_good_key(&kept.whose))
         {
             return kept.whose.clone();
         }
-        let whose = Arc::new(whose(space, mask, told, known, met, now));
+        let whose = Arc::new(whose(space, mask, told, known, good_since, now));
         // What is dated ahead counts when its time has come.
         let waits = match &*whose {
             Ok(whose) => whose.others.values().any(|e| *e == ProofError::Ahead),
@@ -493,12 +525,17 @@ impl Found {
         let kept = Kept {
             told: digest,
             known: head,
-            met,
+            good_since,
             whose: whose.clone(),
         };
         self.0.insert(*mask, kept);
         whose
     }
+}
+
+/// Whether one of the mask's keys is shown to be its person's device now.
+pub fn has_good_key(whose: &Result<Whose, ProofError>) -> bool {
+    whose.as_ref().is_ok_and(|whose| !whose.keys.is_empty())
 }
 
 fn digest_of(space: &PublicKey, told: &[Told]) -> [u8; 32] {
