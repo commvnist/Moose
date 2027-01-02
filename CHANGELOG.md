@@ -149,6 +149,12 @@ or before isn't carried over by it: install anew.
   under **Settings › Profile**, and it changes everywhere.
 - **You have one name in each community,** not a name and a nickname. Who may
   change nicknames may change names.
+- **A hidden channel's name is hidden too.** The server gives the names of
+  channels and categories, topics, and the reasons of bans, kicks and time-outs
+  only to members who may see them. Before, every member's app was given all of
+  them and left them out. The audit log says of a channel you can't see only that
+  it changed. What this doesn't cover is in
+  [What the server knows](docs/what-the-server-knows.md).
 - **The server can't read automod's words and links any more.** Apps go by them
   as before.
 - **Friends are added by a friend link,** or from a community or group you are
@@ -243,7 +249,16 @@ or before isn't carried over by it: install anew.
 - **The server no longer keeps who wrote a community's text,** also where it was
   sent signed in: in slow mode, over the hourly limit, or for want of another
   way. It kept that for 7 days before, and in slow mode as long as the message.
-  Libraries, pin lists and bots are as they were.
+  Pin lists and bots are as they were.
+- **The server no longer knows who publishes in a library.** Releases are opened,
+  uploaded and published without saying who does it, and the server keeps no
+  name with them. By the time and the network address whoever runs it can often
+  still guess: [what the server knows](docs/what-the-server-knows.md) says how.
+  The limits stay as they are. If you have uploaded a lot within an hour, the
+  rest waits and goes on by itself. A library file can be 45,000 MB at most.
+- The server isn't told any more which library items you made or published in.
+  To hear of new versions of those while the app is closed, turn that on in the
+  item's own notifications.
 - In slow mode the app says that the server sees who writes there while it is
   on. Deleting a message doesn't let you write again sooner.
 - Where a server wants to see who writes in a channel without slow mode, your
@@ -264,6 +279,8 @@ or before isn't carried over by it: install anew.
 
 - What was deleted after a backup was made no longer stays on the server once
   that backup is put back: the app of whoever deleted it deletes it again.
+- A changed app could get more mentions in one go than an hour allows. The
+  server now gives nobody more at once than their whole limit.
 - Sending limits no longer start anew when the server restarts.
 - A suspended account's app can't send to the server's own community or open its
   files from that moment, also while nobody who manages the community is

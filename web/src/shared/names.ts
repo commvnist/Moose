@@ -10,10 +10,13 @@ export const CLOSED = "Name not here yet";
 /// `view` with a word in place of each name this device can't open yet,
 /// and nothing in place of a topic. Its key comes with the first
 /// sealed message it reads; this device may hold others already. `closed`:
-/// with none that would.
+/// with none that would. What this member can't see has no name here, and none
+/// is waited for.
 export function readable(view: View, closed = false): View {
   const c = view.community;
   if (!c) return view;
+  for (const channel of c.channels) if (!channel.canView && SEALED_PLACEHOLDERS.includes(channel.name)) channel.name = "Hidden channel";
+  for (const category of c.categories) if (!category.canRead && SEALED_PLACEHOLDERS.includes(category.name)) category.name = "Hidden category";
   for (const named of [...c.channels, ...c.categories, ...c.roles]) {
     if (SEALED_PLACEHOLDERS.includes(named.name)) named.name = closed ? CLOSED : LOADING;
   }

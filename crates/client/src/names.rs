@@ -7,6 +7,7 @@
 //! tell goes to `Out`; the sequences with other modules are in
 //! `engine/names.rs`.
 
+pub(crate) mod beside;
 pub(crate) mod called;
 pub(crate) mod leaving;
 pub(crate) mod lost;
@@ -149,6 +150,8 @@ pub(crate) struct Names {
     names_moved: bool,
     /// What the last `take` told of `names_lost` and `may_name_anew`.
     names_told: (bool, bool, Option<u64>),
+    /// The sealed names beside the log, as far as this connection goes.
+    beside: beside::Beside,
 }
 
 impl Default for Names {
@@ -176,6 +179,7 @@ impl Default for Names {
             own_name_written: false,
             names_moved: false,
             names_told: (false, false, None),
+            beside: Default::default(),
         }
     }
 }
@@ -587,6 +591,7 @@ impl Names {
         state.names_key_told = self.names_keys_told.iter().map(|id| id.to_vec()).collect();
         state.names_key_telling = self.names_key_telling.as_ref().map(Telling::saved);
         state.names_lacked_since_ms = self.names_lacked_since.unwrap_or_default();
+        state.sealed_names = self.beside_saved();
     }
 
     pub(crate) fn restore_waiting(&mut self, keys: &[Vec<u8>], from: &[Vec<u8>]) {
@@ -621,5 +626,6 @@ impl Names {
         self.names_key_looked = false;
         self.own_name_written = false;
         self.names_ask = None;
+        self.beside = Default::default();
     }
 }

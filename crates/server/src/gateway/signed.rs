@@ -213,6 +213,7 @@ async fn opened_ready(
         // At the sign-in alone.
         account_number: 0,
         account_head: Vec::new(),
+        names_lacked: community.names_lacked(&session.identity).await,
         lines_ended: 0,
     }
 }
@@ -420,6 +421,7 @@ async fn run(
             lost_given: member && app.community.holds_lost().await,
             account_number: chain.number(),
             account_head: chain.head().to_vec(),
+            names_lacked: app.community.names_lacked(&session.identity).await,
         };
         if through_door
             && member

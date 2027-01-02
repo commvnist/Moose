@@ -54,23 +54,8 @@ pub(super) async fn handle(
         Request::OpenLine(_) | Request::OpenSpaces(_) => {
             to.error(id, &ApiError::malformed(), "for a line alone")
         }
-        Request::OpenSet(o) => {
-            match crate::media::sets::open(app, community, session, &o, now_seconds()).await {
-                Ok(opened) => to.reply(id, Reply::SetOpened(opened)),
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::GetSets(g) => {
-            match crate::media::sets::unfinished(app, community, session, g.channel).await {
-                Ok(sets) => to.reply(id, Reply::Sets(sets)),
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::DropSet(d) => {
-            match crate::media::sets::drop_set(app, community, session, &d.set).await {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => to.failure(id, f),
-            }
+        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => {
+            to.error(id, &ApiError::malformed(), "a release set signed in")
         }
         Request::SetStatus(s) => {
             let shown = s.hidden == Some(false);
@@ -170,12 +155,23 @@ pub(super) async fn handle(
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
             Err(f) => to.failure(id, f),
         },
-        Request::GiveLost(g) => match community.give_lost(&session.identity, &g.entries).await {
+        Request::GiveLost(g) => match community
+            .give_lost(&session.identity, &g.entries, &g.names)
+            .await
+        {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
-        Request::GetLost(g) => match community.lost(g.skip).await {
+        Request::GetLost(g) => match community.lost(&session.identity, g.skip).await {
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetNames(g) => match community.names(&session.identity, &g.hashes).await {
+            Ok(names) => to.reply(id, Reply::Names(names)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GiveNames(g) => match community.give_names(&session.identity, &g.names).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
         Request::SubmitEntry(s) => {
@@ -216,6 +212,7 @@ pub(super) async fn handle(
                     &session.identity,
                     &session.device,
                     &entry,
+                    &s.names,
                     &s.claim_token,
                     s.relay.as_ref(),
                     s.key_packages.as_ref(),

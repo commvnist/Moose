@@ -247,7 +247,7 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
 
     let ban = Change::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: alice.id().to_vec(),
         reason: "spam".into(),
     });
@@ -403,7 +403,17 @@ async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
     let submitted = async |entry: &Signed, device: &Person, relay: Option<pb::Relay>| {
         let (id, device) = (device.id(), device.device.public());
         let taken = log
-            .submit(&id, &device, entry, "", relay.as_ref(), None, None, now())
+            .submit(
+                &id,
+                &device,
+                entry,
+                &[],
+                "",
+                relay.as_ref(),
+                None,
+                None,
+                now(),
+            )
             .await;
         taken.map(|a| a.sequence).map_err(|e| match e {
             moose_server::community::Failure::Refused(e) => e.code,
@@ -994,7 +1004,7 @@ async fn a_removed_members_attestation_is_not_kept() {
             owner.signer(),
             Change::Ban(pb::Ban {
                 suspend: false,
-                sealed_reason: Default::default(),
+                reason_hash: Default::default(),
                 member: alice.id().to_vec(),
                 reason: String::new(),
             }),
@@ -1068,7 +1078,7 @@ async fn without_network_bans_no_address_is_kept_and_a_ban_stays_with_the_member
     alice_client.submit(entry).await.unwrap();
     let ban = Change::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: alice.id().to_vec(),
         reason: String::new(),
     });
@@ -1699,6 +1709,7 @@ async fn told_and_closed(mut client: Client) -> (Vec<u64>, u16) {
                 WsMessage::Binary(bytes) => {
                     if let Some(Frame::Event(pb::Event {
                         event: Some(pb::event::Event::EntryAppended(entry)),
+                        ..
                     })) = pb::ServerFrame::decode(bytes.as_ref()).unwrap().frame
                     {
                         let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();

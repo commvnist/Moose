@@ -180,6 +180,7 @@ fn a_step_tells_the_app_then_fetches_the_log_then_sends_keys() {
         &mut r.e,
         Frame::Event(pb::Event {
             event: Some(pb::event::Event::CallKeys(from)),
+            names: Vec::new(),
         }),
         now + 2,
     );
@@ -397,6 +398,7 @@ fn removed_member_gets_no_later_call_keys() {
         &mut r.e,
         Frame::Event(pb::Event {
             event: Some(pb::event::Event::EntryAppended(entry)),
+            names: Vec::new(),
         }),
         now,
     );
@@ -459,6 +461,7 @@ fn removal_from_the_log_ends_this_devices_call() {
         &mut r.e,
         Frame::Event(pb::Event {
             event: Some(pb::event::Event::EntryAppended(entry)),
+            names: Vec::new(),
         }),
         now,
     );

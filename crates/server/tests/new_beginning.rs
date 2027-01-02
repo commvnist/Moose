@@ -29,7 +29,10 @@ fn another(author: &Person, after: &pb::Head, count: u64) -> Vec<Signed> {
 
 async fn gives(client: &mut Client, entries: &[Signed]) -> Result<(), ErrorCode> {
     let entries = entries.to_vec();
-    let answer = client.request(Request::GiveLost(pb::GiveLost { entries }));
+    let answer = client.request(Request::GiveLost(pb::GiveLost {
+        entries,
+        names: Vec::new(),
+    }));
     answer.await.map(drop).map_err(|e| code(&e))
 }
 

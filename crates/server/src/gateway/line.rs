@@ -433,13 +433,17 @@ impl Spaces {
         self.seats.insert(space, seat);
         // From before its head is read, so that no entry falls between.
         events.hear(space, member, key);
-        Ok(events.during(ready(app, &community, &key)).await)
+        Ok(events.during(ready(app, &community, (&member, &key))).await)
     }
 }
 
-/// The `Ready` of a space opened on a line for its member's `key`. What is an
+/// The `Ready` of a space opened on a line for its `member`'s `key`. What is an
 /// account's isn't in it.
-async fn ready(app: &App, community: &CommunityService, key: &PublicKey) -> pb::Ready {
+async fn ready(
+    app: &App,
+    community: &CommunityService,
+    (member, key): (&PublicKey, &PublicKey),
+) -> pb::Ready {
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, community.space(), key).await;
     pb::Ready {
@@ -453,6 +457,7 @@ async fn ready(app: &App, community: &CommunityService, key: &PublicKey) -> pb::
         max_file: app.media.max_file(),
         numbers_lost: numbers_lost(app, true),
         lost_given: community.holds_lost().await,
+        names_lacked: community.names_lacked(member).await,
         ..Default::default()
     }
 }

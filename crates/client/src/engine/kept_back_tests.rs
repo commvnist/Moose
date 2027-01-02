@@ -24,7 +24,7 @@ fn attests_at(r: &mut Read, who: &Person, theirs: &Community, now: u64) {
     };
     let event = pb::event::Event::Attestation(event);
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(pb::Event::from(event))),
         space: r.e.space(),
     };
     r.e.receive(&frame.encode_to_vec(), r.e.now_ms()).unwrap();

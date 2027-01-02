@@ -15,6 +15,7 @@ fn held(key: NamesKey) -> NamesKeys {
     NamesKeys {
         keys: [(check(&key), key)].into(),
         roots: vec![key],
+        sealed: BTreeMap::new(),
     }
 }
 
@@ -73,19 +74,43 @@ fn a_change_sealed_twice_keeps_its_first_seal() {
         name: "plans".into(),
         ..Default::default()
     });
-    seal_change(&mut change, &KEY, false);
+    let beside = seal_change(&mut change, &KEY, false);
     let once = change.clone();
-    seal_change(&mut change, &KEY, false);
+    assert!(seal_change(&mut change, &KEY, false).is_empty());
     assert_eq!(change, once);
     let Change::CreateChannel(c) = change else {
         unreachable!()
     };
     assert_eq!(c.name, PLACEHOLDER);
-    assert!(c.sealed_topic.is_empty(), "an empty topic stays unsealed");
+    assert!(c.topic_hash.is_empty(), "an empty topic stays unsealed");
+    // The entry has the hash alone, and the name goes beside it.
+    assert_eq!(beside.len(), 1);
+    assert_eq!(c.name_hash, hash_of(&beside[0]));
     assert_eq!(
-        open_text(&KEY, Field::ChannelName, &c.sealed_name).as_deref(),
+        open_text(&KEY, Field::ChannelName, &beside[0]).as_deref(),
         Some("plans")
     );
+}
+
+/// Whoever isn't given a name holds its hash, and may guess what it says.
+#[test]
+fn the_hash_of_a_name_says_neither_what_it_is_nor_that_two_are_alike() {
+    let hash = || {
+        let mut change = Change::CreateChannel(pb::CreateChannel {
+            name: "ok".into(),
+            ..Default::default()
+        });
+        seal_change(&mut change, &KEY, false);
+        let Change::CreateChannel(c) = change else {
+            unreachable!()
+        };
+        c.name_hash
+    };
+    let (one, same) = (hash(), hash());
+    assert_ne!(one, same);
+    // Not even with the key, which every member has: the nonce is drawn, and
+    // only whoever is given the name learns it.
+    assert_ne!(one, hash_of(&seal(&KEY, Field::ChannelName, b"ok")));
 }
 
 #[test]
@@ -189,8 +214,9 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         time: 1000,
     };
     log.admit(&owner, &bob);
-    let sealed = |log: &mut Log, mut change: PbChange| {
-        seal_change(&mut change, &key, false);
+    let mut beside = Vec::new();
+    let mut sealed = |log: &mut Log, mut change: PbChange| {
+        beside.extend(seal_change(&mut change, &key, false));
         log.by(&owner, change);
     };
     sealed(
@@ -227,7 +253,7 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         (c.name.as_str(), c.channels[&channel].name.as_str()),
         (PLACEHOLDER, PLACEHOLDER)
     );
-    let shown = shown(c, &NamesKeys::of(c, [key]));
+    let shown = shown(c, &holding(c, NamesKeys::of(c, [key]), &beside));
     assert_eq!(shown.name, "Friends");
     assert_eq!(shown.channels[&channel].name, "plans");
     assert_eq!(shown.channels[&channel].topic, "the trip");
@@ -235,10 +261,14 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     assert!(shown.roles.values().any(|r| r.name == "Mods"));
     // Another key, or none: placeholders, plain names still shown.
     for other in [None, Some(new_key(owner.secrets.newest()).0)] {
-        let unread = super::shown(c, &NamesKeys::of(c, other));
+        let unread = super::shown(c, &holding(c, NamesKeys::of(c, other), &beside));
         assert_eq!(unread.channels[&channel].name, PLACEHOLDER);
         assert!(unread.roles.values().any(|r| r.name == "Mods"));
     }
+    // With the key but without the name, which wasn't given.
+    let unseen = super::shown(c, &NamesKeys::of(c, [key]));
+    assert_eq!(unseen.channels[&channel].name, PLACEHOLDER);
+    assert_eq!(unseen.name, "Friends");
 }
 
 #[test]
@@ -256,11 +286,25 @@ fn the_first_names_key_is_named_once() {
     assert_eq!(log.state.names_key_newest, Some(first));
 }
 
+/// `keys` with those of the names `beside` that `log` holds the hashes of.
+fn holding(log: &Community, mut keys: NamesKeys, beside: &[Vec<u8>]) -> NamesKeys {
+    for place in log.named_places() {
+        let hashes = log.hashes_at(place);
+        let here = |sealed: &&Vec<u8>| hashes.iter().any(|(_, h)| *h == hash_of(sealed));
+        for sealed in beside.iter().filter(here) {
+            keys.keep(place, sealed.clone());
+        }
+    }
+    keys
+}
+
 /// A log whose names are sealed, as an app writes it: the keys each person
 /// holds, and a new key with the first name after one is due.
 struct Named {
     log: Log,
     key: NamesKey,
+    /// The names that went beside its entries.
+    beside: Vec<Vec<u8>>,
 }
 
 impl Named {
@@ -271,11 +315,13 @@ impl Named {
     fn on(mut log: Log, owner: &Person) -> Self {
         let (key, id) = new_key(owner.secrets.newest());
         log.by(owner, naming(&id));
-        Named { log, key }
+        let beside = Vec::new();
+        Named { log, key, beside }
     }
 
     fn keys(&self, given: NamesKey) -> NamesKeys {
-        NamesKeys::of(&self.log.state, [given])
+        let log = &self.log.state;
+        holding(log, NamesKeys::of(log, [given]), &self.beside)
     }
 
     /// `change` as `author`'s app signs it, under a new key where one is due
@@ -287,7 +333,8 @@ impl Named {
             let (key, next) = next_step(author.secrets.newest(), &self.log.state, &held);
             (self.key, step) = (key, Some(next));
         }
-        seal_change(&mut change, &self.key, false);
+        let beside = seal_change(&mut change, &self.key, false);
+        self.beside.extend(beside);
         let at = self.log.time + 10;
         let asks = self.log.state.needs_second(&author.id(), &change, at);
         let way = asks.then_some(&author.password);
@@ -637,7 +684,7 @@ fn tag_names_are_sealed_and_open_again() {
     let tag = |id, name: &str| pb::ForumTag {
         id,
         name: name.into(),
-        sealed_name: Vec::new(),
+        name_hash: Vec::new(),
     };
     let mut change = Change::EditChannel(pb::EditChannel {
         channel: forum,
@@ -647,17 +694,19 @@ fn tag_names_are_sealed_and_open_again() {
         ..Default::default()
     });
     assert!(writes_name(&change, true));
-    seal_change(&mut change, &KEY, true);
+    let beside = seal_change(&mut change, &KEY, true);
     let Change::EditChannel(edit) = &change else {
         unreachable!()
     };
-    for tag in &edit.tags.as_ref().unwrap().tags {
+    for (tag, sealed) in edit.tags.as_ref().unwrap().tags.iter().zip(&beside) {
         assert_eq!(tag.name, PLACEHOLDER);
-        assert_eq!(open_text(&KEY, Field::ChannelName, &tag.sealed_name), None);
+        assert_eq!(tag.name_hash, hash_of(sealed));
+        assert_eq!(open_text(&KEY, Field::ChannelName, sealed), None);
     }
     log.by(&owner, change);
     // Those of both tags, and the owner's own.
-    assert_eq!(names_under(&log.state).len(), 3);
+    let with = holding(&log.state, held(KEY), &beside);
+    assert_eq!(names_under(&log.state, &with).len(), 3);
     let names = |keys: &NamesKeys| {
         let channel = &shown(&log.state, keys).channels[&forum];
         channel
@@ -666,7 +715,7 @@ fn tag_names_are_sealed_and_open_again() {
             .map(|t| t.name.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&held(KEY)), ["bug", "question"]);
+    assert_eq!(names(&with), ["bug", "question"]);
     assert_eq!(names(&NamesKeys::default()), [PLACEHOLDER; 2]);
 }
 

@@ -160,12 +160,12 @@ impl Community {
     }
 
     fn ban_of(&self, key: &PublicKey) -> pb::Ban {
-        let sealed = self.sealed_ban_reasons.get(key).cloned();
+        let hash = self.ban_reason(key).map(|(_, hash)| hash.to_vec());
         pb::Ban {
             suspend: false,
             member: key.to_vec(),
             reason: self.bans.get(key).cloned().unwrap_or_default(),
-            sealed_reason: sealed.unwrap_or_default(),
+            reason_hash: hash.unwrap_or_default(),
         }
     }
 
