@@ -262,6 +262,11 @@ impl Media {
         member: &PublicKey,
         bytes: u64,
     ) -> Result<bool, sqlx::Error> {
+        // What it costs may be more than all there is, as the cap fills; what is
+        // given for it may not.
+        if bytes as f64 > self.per_hour {
+            return Ok(false);
+        }
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
             .fetch_one(&mut *tx)
             .await?;
@@ -278,11 +283,7 @@ impl Media {
         tokens: u32,
     ) -> Result<bool, sqlx::Error> {
         let bytes = f64::from(tokens) * LARGE_TOKEN_BYTES as f64;
-        Ok(self
-            .library_allowance
-            .take(tx, member, bytes)
-            .await?
-            .is_ok())
+        self.library_allowance.take_within(tx, member, bytes).await
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.

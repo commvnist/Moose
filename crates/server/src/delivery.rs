@@ -355,7 +355,7 @@ pub(crate) async fn charge_texts(
     units: u32,
 ) -> Result<bool, sqlx::Error> {
     let texts = fair_use::texts(space, new);
-    if texts.take(tx, member, units.into()).await?.is_err() {
+    if !texts.take_within(tx, member, units.into()).await? {
         return Ok(false);
     }
     let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;

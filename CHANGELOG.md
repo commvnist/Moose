@@ -273,6 +273,8 @@ or before isn't carried over by it: install anew.
 
 - What was deleted after a backup was made no longer stays on the server once
   that backup is put back: the app of whoever deleted it deletes it again.
+- A changed app could get more mentions in one go than an hour allows. The
+  server now gives nobody more at once than their whole limit.
 - Sending limits no longer start anew when the server restarts.
 - A suspended account's app can't send to the server's own community or open its
   files from that moment, also while nobody who manages the community is

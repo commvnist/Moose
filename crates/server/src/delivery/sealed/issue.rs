@@ -158,20 +158,19 @@ async fn pay(
                 Class::Mention | Class::MentionAll => {
                     let mentions = crate::delivery::fair_use::mentions(space, new);
                     mentions
-                        .take(&mut tx, member, charged.into())
+                        .take_within(&mut tx, member, charged.into())
                         .await?
-                        .is_ok()
                 }
                 Class::Send | Class::SendFiles => {
                     crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
                 }
                 Class::Read | Class::ReadOlder => {
                     let passes = super::pass::allowance();
-                    passes.take(&mut tx, member, charged.into()).await?.is_ok()
+                    passes.take_within(&mut tx, member, charged.into()).await?
                 }
                 Class::Publish => {
                     let sets = Allowance::everywhere(What::Publications, PUBLICATIONS_PER_HOUR);
-                    sets.take(&mut tx, member, charged.into()).await?.is_ok()
+                    sets.take_within(&mut tx, member, charged.into()).await?
                 }
                 Class::UploadLarge => app.media.charge_large(&mut tx, member, charged).await?,
                 // Never here: [`pay_by_line`].
@@ -184,7 +183,7 @@ async fn pay(
                 Class::Control => {
                     let bytes = charged as usize * token::TOKEN_BYTES;
                     let stored = crate::delivery::stored_bytes();
-                    stored.take(&mut tx, member, bytes as f64).await?.is_ok()
+                    stored.take_within(&mut tx, member, bytes as f64).await?
                 }
             };
     }
@@ -345,7 +344,7 @@ async fn pay_by_line(
             free.take(class, line, count) == count
         } else {
             let theirs = crate::delivery::fair_use::by_line(class, new);
-            theirs.take(&mut tx, who, count.into()).await?.is_ok()
+            theirs.take_within(&mut tx, who, count.into()).await?
         };
     }
     free.keep(&mut tx, who, 0).await?;
