@@ -11,7 +11,7 @@ doesn't exist.
 **If you run a server:** update the server and the apps together. An older app
 can't open the community's files with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
-do nothing any more, and the update removes the Valkey container.
+do nothing any more.
 
 **The server's own program is new.** `moose-host` takes the place of the long
 install script: `install.sh` only checks the release's signature, fetches it and
