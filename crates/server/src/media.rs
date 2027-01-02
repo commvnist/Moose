@@ -261,17 +261,17 @@ impl Media {
         tx: &mut sqlx::PgConnection,
         member: &PublicKey,
         bytes: u64,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<Result<(), Wait>, sqlx::Error> {
         // What it costs may be more than all there is, as the cap fills; what is
         // given for it may not.
         if bytes as f64 > self.per_hour {
-            return Ok(false);
+            return Ok(Err(Wait(3600)));
         }
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
             .fetch_one(&mut *tx)
             .await?;
         let amount = self.costs(bytes, used as u64);
-        Ok(self.allowance.take(tx, member, amount).await?.is_ok())
+        self.allowance.take(tx, member, amount).await
     }
 
     /// Charges `member` for `tokens` UPLOAD_LARGE tokens, if their allowance of

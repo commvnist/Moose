@@ -38,8 +38,6 @@ pub fn mark(member: &[u8]) -> Vec<u8> {
 /// What an allowance is of. The numbers are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum What {
-    Texts = 1,
-    NewTexts = 2,
     Mentions = 3,
     NewMentions = 4,
     StoredBytes = 5,
@@ -179,7 +177,20 @@ impl Allowance {
         member: &PublicKey,
         amount: f64,
     ) -> Result<bool, sqlx::Error> {
-        Ok(self.holds(amount) && self.take(tx, member, amount).await?.is_ok())
+        Ok(self.take_or_wait(tx, member, amount).await?.is_ok())
+    }
+
+    /// The same, and how long until it can be.
+    pub(crate) async fn take_or_wait(
+        &self,
+        tx: &mut PgConnection,
+        member: &PublicKey,
+        amount: f64,
+    ) -> Result<Result<(), Wait>, sqlx::Error> {
+        if !self.holds(amount) {
+            return Ok(Err(Wait(self.what.refill() as u64)));
+        }
+        self.take(tx, member, amount).await
     }
 
     /// Whether `member` could take `amount` now, without taking it.
@@ -204,26 +215,6 @@ impl Allowance {
             Some(wait) if wait > 0.001 => Err(Wait(wait.ceil().max(1.0) as u64)),
             _ => Ok(()),
         })
-    }
-
-    /// Puts back `amount` that [`Allowance::take`] took in this transaction.
-    pub(crate) async fn give_back(
-        &self,
-        tx: &mut PgConnection,
-        member: &PublicKey,
-        amount: f64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE allowances SET full_at = full_at - make_interval(secs => $4)
-             WHERE member = $1 AND space = $2 AND what = $3",
-        )
-        .bind(mark(member.as_bytes()))
-        .bind(self.space)
-        .bind(self.what as i16)
-        .bind(self.seconds(amount))
-        .execute(&mut *tx)
-        .await?;
-        Ok(())
     }
 }
 

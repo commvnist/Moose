@@ -23,10 +23,11 @@ use moose_core::permissions::Permissions;
 use moose_core::secrets::{Secret, Secrets};
 use moose_core::sets;
 use moose_core::tokens::{self, Blinded, Class, LARGE_TOKEN_BYTES, Token};
+use moose_core::wait;
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 use super::sealed::Upload;
-use super::wallet::WINDOW_MS;
+use super::wallet::{Held, WINDOW_MS, in_batches};
 use super::{Around, Outbox};
 use crate::out::Out;
 use crate::{Event, MAX_UNFINISHED_SETS, Pending, random_below};
@@ -149,14 +150,6 @@ fn shown(t: &Token) -> pb::SendToken {
         input: t.input.to_vec(),
         output: t.output.clone(),
     }
-}
-
-/// `count` tokens in batches that a fetch takes.
-fn in_batches(channel: Id, class: Class, count: usize) -> Vec<(Id, Class, usize)> {
-    (0..count)
-        .step_by(tokens::MAX_BATCH)
-        .map(|at| (channel, class, (count - at).min(tokens::MAX_BATCH)))
-        .collect()
 }
 
 /// `count`, or up to twice that.
@@ -316,15 +309,22 @@ impl Outbox {
             let paid = front.payment.as_ref();
             if !paid.is_some_and(|p| self.good_now(around, p)) {
                 match self.held_plan(around, out, channel, Class::Publish, 1) {
-                    Some(true) => {
+                    Held::Yes => {
                         let payment = self.pay(channel, Class::Publish, 1);
                         self.publishing.openings[0].payment = payment;
                     }
-                    Some(false) => {
+                    Held::Coming => return,
+                    Held::Later(until) => {
+                        let wait = until.saturating_sub(around.clock.now_ms).div_ceil(1000);
+                        let why =
+                            format!("You've published a lot. Try again {}.", wait::after(wait));
+                        self.next_opening_refused(out, &why);
+                        continue;
+                    }
+                    Held::Lacking => {
                         self.next_opening_refused(out, WITHHELD);
                         continue;
                     }
-                    None => return,
                 }
             }
             let lacks = self.lacks_places(around);
@@ -493,6 +493,7 @@ impl Outbox {
             };
             let pending = Pending::Upload {
                 handle: upload.handle,
+                agreed: false,
                 sealed: Some(Box::new(upload)),
             };
             out.ask(pending, Request::CreateUpload(request));
@@ -528,7 +529,8 @@ impl Outbox {
         let used_up = none && asking.fewer;
         asking.fewer |= none;
         let fewer = asking.fewer;
-        if used_up || self.sealing.withheld || !self.in_servers_hour(around) {
+        let used = self.sealing.used_up.remove(&(channel, Class::UploadLarge));
+        if used_up || used.is_some() || self.sealing.withheld || !self.in_servers_hour(around) {
             self.publishing.asking.entry(channel).or_default().at = now_ms + WINDOW_MS;
             let open = self.publishing.sets.entry(set.to_vec()).or_default();
             if !std::mem::replace(&mut open.told, true) {
@@ -687,10 +689,10 @@ pub(crate) mod tests {
             let found = r.log().channels.iter().find(|(_, c)| c.library);
             let library = *found.expect("it was made").0;
             r.e.outbox_mut().passes.needed = true;
-            r.e.set_sealed_sending(true);
+            r.e.set_time((HOUR * PERIOD_SECONDS + 1_800) * 1_000);
             // The hour's fixed batches are done with.
             r.e.outbox_mut().sealing.hourly = Some(HOUR);
-            r.e.set_time((HOUR * PERIOD_SECONDS + 1_800) * 1_000);
+            r.e.set_sealed_sending(true);
             r.e.clear_queued_requests();
             r.e.take();
             r.e.take_sealed();
@@ -741,6 +743,7 @@ pub(crate) mod tests {
                     pb::IssuedTokens {
                         evaluated: issued.evaluated,
                         proof: issued.proof,
+                        ..Default::default()
                     }
                 };
                 let class = |b: &pb::TokenBatch| Class::from_u32(b.class).unwrap();

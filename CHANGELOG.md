@@ -156,6 +156,18 @@ or before isn't carried over by it: install anew.
 
 ### Changed
 
+- **Nothing goes with your name unless you say so.** Where the server gives the
+  app no way to send without it, the app asks: *Send* or *Wait*. That goes for
+  messages, files and deletions. What waits goes by itself once it can. Before,
+  messages and files went with your name without a word. In slow mode nothing is
+  asked, as the channel says that the server sees who writes.
+- **Preparing to send no longer tells the server who is about to write.** Every
+  app asks for what it sends with in the same amounts at the same kind of
+  moments, for every channel. What still shows is who writes much in a channel.
+- **The sending limits are 300 messages an hour in a channel and 2,400 in a
+  community,** 100 and 1,200 for new members, for all of a person's devices
+  together. They were 600 and 200 in a community. Up to 40 messages an hour may
+  mention people, 12 of a new member.
 - **The server can't read what people are called any more.** When you sign up you
   choose two names: what people call you, which members and friends see and the
   server doesn't, and what you sign in with, which only you and whoever runs the

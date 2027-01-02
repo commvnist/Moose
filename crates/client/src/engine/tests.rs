@@ -2369,6 +2369,8 @@ fn what_is_due_at_once_goes_out_in_one_order() {
 
     let mut r = Read::owned();
     r.e.set_time((500_000 * moose_core::tokens::PERIOD_SECONDS + 1_800) * 1_000);
+    // An app that was started in this hour before.
+    r.e.outbox.fetched_in(r.e.now());
     r.e.set_sealed_sending(true);
     r.e.set_idle(true, r.e.now_ms());
     r.e.statuses_ready(true, false);
@@ -2389,6 +2391,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         paid: 0,
         // Goes signed in, without waiting for tokens.
         refusals: 2,
+        word: crate::outbox::sealed::Word::Agreed,
     });
     r.e.ask_pins(r.channel, 1, 1);
     r.e.ask_pins(r.channel, 2, 1);

@@ -1,5 +1,5 @@
 // What the page says of who sends: that slow mode shows it to the server, the
-// question where a server asks for it by itself, and the notice of messages
+// question where something can only go with the person's name, and the notice of messages
 // that can't be opened. The page as it is, on a made-up worker
 // (tests/fake/client.ts), with no server.
 
@@ -75,23 +75,37 @@ test("slow mode says that the server sees who writes", async ({ page }) => {
   await expect(line).toBeVisible();
 });
 
-test("a text the server takes only signed in asks first", async ({ page }) => {
-  await open(page);
-  await tell(page, (fake) => {
+/// What waits in #general can only go with the person's name.
+const signedAsks = (page: Page, asks: "asks" | "waits") =>
+  page.evaluate((asks) => {
+    const { fake } = window as unknown as { fake: Fake };
     fake.screen.view = structuredClone(fake.screen.view);
-    fake.screen.view!.community!.channels[0].signedAsks = true;
+    fake.screen.view!.community!.channels[0].signedAsks = asks;
     fake.set({ pending: [{ key: "k1", channel: 1, text: "written before", at: Math.floor(Date.now() / 1000), files: [], failed: false }] });
-    // Sending gives nothing back.
-    fake.answer({ answerSigned: null });
-  });
-  const ask = page.getByRole("status").filter({ hasText: "This server wants to see who writes here, and slow mode is off." });
+  }, asks);
+
+test("what can only go with the person's name asks first, and waits where they say so", async ({ page }) => {
+  await open(page);
+  await signedAsks(page, "asks");
+  // Neither answer gives anything back.
+  await tell(page, (fake) => fake.answer({ answerSigned: null }));
+  const ask = page.getByRole("status").filter({ hasText: "The server gives no anonymous sending right now. Send this with your name?" });
   await expect(ask).toBeVisible();
   await ask.getByRole("button", { name: "Send" }).click();
-  await expect.poll(async () => (await asked(page, "answerSigned")).map((r) => r.send)).toEqual([true]);
+  await ask.getByRole("button", { name: "Wait" }).click();
+  const answers = async () => (await asked(page, "answerSigned")).map((r) => r.answer);
+  await expect.poll(answers).toEqual(["send", "wait"]);
+
+  await signedAsks(page, "waits");
+  const waits = page.getByRole("status").filter({ hasText: "What you sent here waits until it can go without your name." });
+  await expect(waits).toBeVisible();
+  await expect(ask).toHaveCount(0);
+  await waits.getByRole("button", { name: "Send with my name" }).click();
+  await expect.poll(answers).toEqual(["send", "wait", "send"]);
   await expect.poll(() => asked(page, "takeBack")).toEqual([]);
 
   await tell(page, (fake) => fake.answer({ answerSigned: { keys: ["k1"] } }));
-  await ask.getByRole("button", { name: "Keep as draft" }).click();
+  await waits.getByRole("button", { name: "Keep as draft" }).click();
   await expect.poll(async () => (await asked(page, "takeBack")).map((r) => r.key)).toEqual(["k1"]);
   await expect(field(page)).toHaveValue("written before");
 });

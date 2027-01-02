@@ -5857,7 +5857,7 @@ async fn tokens_past_the_free_batches_spend_the_store_allowance() {
     let (_server, owner, mut client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     // Of a class that the hourly limit of texts doesn't count.
-    // 64 MiB an hour is 16,384 tokens of 4 KiB; the first 4 are free.
+    // 64 MiB an hour is 16,384 tokens of 4 KiB; the first 8 are free.
     let batch = [(Class::Control, channel, 64); 8];
     let mut issued = 0;
     for _ in 0..33 {

@@ -1822,7 +1822,7 @@ type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
 async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: () => false | (() => void)) {
   let answer: Uint8Array | null = null;
   // Not found: a server without sealed sending (older, or rolled back to
-  // one) stored nothing, so a text goes signed in at once.
+  // one) stored nothing, so the person is asked at once.
   let notServed = false;
   try {
     const response = await fetch(`${originOf(c.host)}/v1/sealed`, {
@@ -2876,9 +2876,6 @@ let remembered: { of: Saved | null } & Record<Remembered, Set<string>> = {
 };
 /// A save of them is on its way.
 let remembering = false;
-/// Messages (as deletionKey) whose deletion would tell the server who wrote
-/// them: the person is asked first.
-const tellsServer = new Set<string>();
 
 function memory(): typeof remembered {
   if (remembered.of !== saved) {
@@ -2998,8 +2995,6 @@ function deletionEvent(
     return;
   }
   if (event.type === "deletionRefused") {
-    const m = withEdits(k, event.channel, event.id)[0];
-    if (event.ask && m?.ref) tellsServer.add(deletionKey(m.sender, m.ref));
     k.screen.notice = `Your message wasn't deleted. ${event.message}`;
     k.screen.failures += 1;
     return;
@@ -3179,20 +3174,9 @@ function withEdits(k: Emptying, channel: number, id: number): ChatMessage[] {
   return [m, ...[...edited.values()].sort((a, b) => a.id - b.id)];
 }
 
-/// Whether deleting this member's own message `id` for everyone tells the
-/// server that they wrote it, which it doesn't know.
-function deletingTells(where: string, k: Emptying, channel: number, id: number): boolean {
-  if (where.includes("/")) return false;
-  const named = withEdits(k, channel, id);
-  const m = named[0];
-  if (!m?.ref || m.library || named.every((x) => x.known)) return false;
-  return tellsServer.has(deletionKey(m.sender, m.ref)) || k.session?.seals_deletions(channel) === false;
-}
-
 /// Deletes this member's own message `id` for everyone, or (`hide`) any
-/// message on this device alone. `agreed`: the server may learn from it
-/// who wrote the message.
-function deleteMessage(where: string, k: Emptying, channel: number, id: number, hide: boolean, agreed: boolean) {
+/// message on this device alone.
+function deleteMessage(where: string, k: Emptying, channel: number, id: number, hide: boolean) {
   const own = withEdits(k, channel, id);
   const m = own[0];
   if (!m?.ref || m.deleted) throw new Problem("That message can't be deleted from here.");
@@ -3202,17 +3186,17 @@ function deleteMessage(where: string, k: Emptying, channel: number, id: number, 
     return;
   }
   if (m.deleting) return;
-  sendDeletion(where, k, channel, own, agreed);
-  deletingChannel.postMessage({ where, channel, id, ref: m.ref, secret: m.secret, agreed });
+  sendDeletion(where, k, channel, own);
+  deletingChannel.postMessage({ where, channel, id, ref: m.ref, secret: m.secret });
 }
 
 /// Has the engine at `where` delete this member's own message and its edits
 /// (`own`, as `withEdits` gives them).
-function sendDeletion(where: string, k: Emptying, channel: number, own: ChatMessage[], agreed: boolean) {
+function sendDeletion(where: string, k: Emptying, channel: number, own: ChatMessage[]) {
   const named = own.map((x) => ({ id: x.id, ref: x.ref!, secret: x.secret }));
-  const signing = own.every((x) => x.known) ? "known" : agreed ? "agreed" : "";
+  const known = own.every((x) => x.known === true);
   const thread = own[0].thread ? JSON.stringify(own[0].thread) : "";
-  k.session?.delete_message(channel, JSON.stringify(named), thread, signing, Date.now());
+  k.session?.delete_message(channel, JSON.stringify(named), thread, known, Date.now());
   markQueued(where, k);
 }
 
@@ -3225,16 +3209,15 @@ interface Deleting {
   id: number;
   ref: string;
   secret?: number;
-  agreed: boolean;
 }
 const deletingChannel = new BroadcastChannel("moose-deletions");
-deletingChannel.onmessage = ({ data: { where, channel, id, ref, secret, agreed } }: MessageEvent<Deleting>) => {
+deletingChannel.onmessage = ({ data: { where, channel, id, ref, secret } }: MessageEvent<Deleting>) => {
   const k = placeKnown(where);
   if (!k || !holds(editsIn(k.session), where, editKey(where, channel, id), { text: "", ref })) return;
   const own = withEdits(k, channel, id);
   // Not shown here, where only its edit went on after a restart.
   const alone = { id, ref, secret } as ChatMessage;
-  sendDeletion(where, k, channel, own[0]?.ref === ref ? own : [alone], agreed);
+  sendDeletion(where, k, channel, own[0]?.ref === ref ? own : [alone]);
   sessionOf(where)?.flush();
   push();
 };
@@ -3248,7 +3231,7 @@ function tellDeleting(keys: string[]) {
     const waiting = JSON.parse((k && k.session?.deletions_queued()) ?? "[]") as [number, number][];
     const of = waiting.find(([channel, id]) => editKey(where, channel, id) === key);
     const m = k && of && withEdits(k, ...of)[0];
-    if (of && m?.ref) deletingChannel.postMessage({ where, channel: of[0], id: of[1], ref: m.ref, secret: m.secret, agreed: false });
+    if (of && m?.ref) deletingChannel.postMessage({ where, channel: of[0], id: of[1], ref: m.ref, secret: m.secret });
   }
 }
 
@@ -9862,17 +9845,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
-    case "deletingTells": {
-      const k = connAt(request.community);
-      return k ? deletingTells(request.community, k, request.channel, request.id) : false;
-    }
     case "deleteMessage": {
       const where = writtenAt(request);
       const target = sessionOf(where);
       const k = placeKnown(where);
       if (!target || !k) throw new Problem("Not connected yet.");
       target.screen.notice = null;
-      deleteMessage(where, k, request.channel, request.id, request.hide === true, request.agreed === true);
+      deleteMessage(where, k, request.channel, request.id, request.hide === true);
       // Gone from view before the server is asked.
       push();
       target.flush();

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use app::*;
 use common::*;
-use moose_client::{Engine, Event, Signing};
+use moose_client::{Engine, Event, Question, Signing};
 use moose_core::names::{self, Field, NamesKey, NamesKeys};
 use moose_core::secrets::Secrets;
 use moose_core::status::{self, Status};
@@ -236,6 +236,7 @@ impl Issuer {
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             }
         });
         Some(Reply::SendTokens(pb::SendTokens {
@@ -250,7 +251,8 @@ impl Issuer {
 }
 
 /// Has `app` say `body` where `issuer` answers its request for tokens, and
-/// gives back whether the text first goes with no sender.
+/// gives back whether the text goes with no sender, or else waits for whoever
+/// wrote it to say that it goes with their name.
 async fn goes_sealed(app: &mut App, channel: u64, body: &str, issuer: Issuer) -> bool {
     app.instead = Some(Box::new(move |request| issuer.answer(request)));
     app.sent.clear();
@@ -262,15 +264,26 @@ async fn goes_sealed(app: &mut App, channel: u64, body: &str, issuer: Issuer) ->
             _ => None,
         })
     };
-    run("the text sent", [&mut *app], |[a]| text(a).is_some()).await;
-    let asked = |r: &Request| matches!(r, Request::GetSendTokens(_));
-    assert!(app.sent.iter().any(asked), "it asked for tokens first");
-    text(app).unwrap()
+    let asked = |app: &App| {
+        let asks = |r: &Request| matches!(r, Request::GetSendTokens(_));
+        app.sent.iter().any(asks)
+    };
+    run("it asks for tokens", [&mut *app], |[a]| asked(a)).await;
+    run_for(Duration::from_millis(300), [&mut *app]).await;
+    if text(app).is_none() {
+        // What mostly ends within seconds is waited for.
+        app.ahead_ms += 30_000;
+    }
+    let asks = |app: &App| app.engine.asks_to_sign(channel) == Some(Question::Asks);
+    run("the text goes or asks", [&mut *app], |[a]| {
+        text(a).is_some() || asks(a)
+    })
+    .await;
+    text(app).unwrap_or(false)
 }
 
-/// A server that gives one member tokens it would know again gets their
-/// texts signed in, as they are sent without tokens, and never as if they
-/// told nobody who wrote them.
+/// A server that gives one member tokens it would know again gets no text for
+/// them: whoever wrote it is asked whether it goes with their name.
 #[tokio::test]
 async fn tokens_made_to_know_their_member_again_are_never_spent() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
@@ -316,8 +329,8 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
 }
 
 /// A server that leaves a member's requests for tokens unanswered holds
-/// neither their texts nor their deletions back: the texts go signed in, and
-/// a deletion that would tell who sent them is asked about first.
+/// neither their texts nor their deletions back without a word: they are asked
+/// whether those go with their name.
 #[tokio::test]
 async fn nobody_waits_for_tokens_that_never_come() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
@@ -358,10 +371,11 @@ async fn nobody_waits_for_tokens_that_never_come() {
     run_for(Duration::from_millis(300), [&mut app]).await;
     assert!(sealed(&app).is_empty(), "it waits for tokens");
     app.ahead_ms += 30_000;
-    run("it waits no longer", [&mut app], |[app]| {
-        !sealed(app).is_empty()
-    })
-    .await;
+    let asks = |a: &App| a.engine.asks_to_sign(general) == Some(Question::Asks);
+    run("it asks", [&mut app], |[app]| asks(app)).await;
+    assert!(sealed(&app).is_empty(), "nothing went before they said so");
+    app.engine.send_signed(general, app.clock());
+    run("it goes", [&mut app], |[app]| !sealed(app).is_empty()).await;
     assert_eq!(sealed(&app), [false], "without a token");
     run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
         owner.heard("two")
@@ -371,17 +385,13 @@ async fn nobody_waits_for_tokens_that_never_come() {
     let now = app.clock();
     app.engine
         .delete_message(general, &[one.unwrap()], None, Signing::Never, now);
-    let asks = |a: &App| {
-        let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
-        a.events.iter().any(asks)
-    };
     run("it asks", [&mut app], |[app]| asks(app)).await;
     assert!(app.clock() < now + 25_000, "without waiting again");
     assert_eq!(sealed(&app), [false], "and nothing was sent");
 }
 
-/// Where a member's clock and the server's are in different hours, their
-/// texts go out all the same.
+/// Where a member's clock and the server's are in different hours, no tokens can
+/// be had, and their texts go out as soon as they say so.
 #[tokio::test]
 async fn a_text_goes_out_whatever_the_time_is_on_its_members_device() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
@@ -394,6 +404,11 @@ async fn a_text_goes_out_whatever_the_time_is_on_its_members_device() {
         app.engine.set_sealed_sending(true);
         let text = format!("from {hours} hours away");
         app.say(general, &text);
+        run_for(Duration::from_millis(300), [&mut app]).await;
+        app.ahead_ms += 30_000;
+        let asks = |a: &App| a.engine.asks_to_sign(general).is_some();
+        run("it asks", [&mut app], |[app]| asks(app)).await;
+        app.engine.send_signed(general, app.clock());
         run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
             owner.heard(&text)
         })

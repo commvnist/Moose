@@ -16,7 +16,7 @@ use common::*;
 use futures_util::future::BoxFuture;
 use moose_client::{
     Again, Awaits, Decides, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text,
-    Notice, Place, Restored, Signing, ThreadRef, Took, Trust, rich,
+    Notice, Place, Question, Restored, Signing, ThreadRef, Took, Trust, rich,
 };
 use moose_core::permissions::Permissions;
 use tokio::sync::mpsc;
@@ -1193,6 +1193,16 @@ impl Peer {
             .unwrap_or_else(|| panic!("no channel {name}"))
             .0
     }
+}
+
+/// What waits in `channel` of `peer` can only go with their name: it does.
+async fn agrees(peer: &mut Peer, channel: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while peer.engine.asks_to_sign(channel) != Some(Question::Asks) {
+        assert!(tokio::time::Instant::now() < deadline, "it doesn't ask");
+        peer.run_for(Duration::from_millis(50)).await;
+    }
+    peer.engine.send_signed(channel, peer.clock());
 }
 
 /// A server set up by its owner's engine from the setup link, with the
@@ -11762,10 +11772,14 @@ async fn a_server_that_refuses_token_fetches_gets_texts_signed_in() {
         Peer::connect_with(&server, keys_for(&alice, &alice.device), joining(), double).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     alice_peer.engine.set_sealed_sending(true);
-    alice_peer.send(general, "older server").await;
+    for text in ["older server", "still signed in", "and still"] {
+        alice_peer
+            .engine
+            .send_text(general, text, alice_peer.clock());
+        agrees(&mut alice_peer, general).await;
+        alice_peer.text(general, text).await;
+    }
     owner_peer.text(general, "older server").await;
-    alice_peer.send(general, "still signed in").await;
-    alice_peer.send(general, "and still").await;
     // The first text asks, and the app itself once at a random moment of the
     // hour, which may be now.
     let asked = alice_peer.double.token_fetches;
@@ -11952,13 +11966,18 @@ async fn a_file_uploaded_sealed_goes_with_a_text_that_must_be_signed_in() {
 }
 
 #[tokio::test]
-async fn a_server_with_no_sealed_path_gets_texts_signed_in_at_once() {
+async fn a_server_with_no_sealed_path_gets_texts_as_soon_as_their_writer_agrees() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
     owner_peer.double.sealed_not_found = true;
-    // Within the send's own wait: no retry with the same tokens.
-    owner_peer.send(general, "still here").await;
-    owner_peer.send(general, "and again").await;
+    // No retry with the same tokens.
+    for text in ["still here", "and again"] {
+        owner_peer
+            .engine
+            .send_text(general, text, owner_peer.clock());
+        agrees(&mut owner_peer, general).await;
+        owner_peer.text(general, text).await;
+    }
     assert_eq!(owner_peer.double.sealed_posts, 1);
     assert_eq!(sealed_texts(&server).await, 0);
 }
@@ -11968,7 +11987,11 @@ async fn a_server_without_sealed_sending_is_asked_again_on_the_next_connection()
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
     owner_peer.double.sealed_not_found = true;
-    owner_peer.send(general, "still here").await;
+    owner_peer
+        .engine
+        .send_text(general, "still here", owner_peer.clock());
+    agrees(&mut owner_peer, general).await;
+    owner_peer.text(general, "still here").await;
     assert_eq!(sealed_texts(&server).await, 0);
     // The server comes back with sealed sending, on a new connection of
     // the same session.
@@ -12971,7 +12994,7 @@ async fn what_was_deleted_since_the_backup_is_deleted_again_and_shown_to_nobody(
         back_up(&server).await;
         let named = [(regretted.id, regretted.reference)];
         b.engine
-            .delete_message(general, &named, None, Signing::IfNeeded, now_ms());
+            .delete_message(general, &named, None, Signing::Never, now_ms());
         alongside(&mut b, a.until(|e| deletes(e, &regretted))).await;
         assert!(a.engine.delete_as_moderator(general, spam.id, now_ms()));
         let gone = Event::MessageDeleted {
@@ -14528,17 +14551,14 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_takes_no_
     assert_eq!(signed_texts(&server).await, 0);
     // His app stops sending sealed, so his deletion can only go signed in.
     bob_peer.engine.set_sealed_sending(false);
-    assert!(!bob_peer.engine.seals_deletions(general));
     let named = [(text.id, text.reference)];
-    let delete = |peer: &mut Peer, signing| {
-        let now = peer.clock();
-        peer.engine
-            .delete_message(general, &named, None, signing, now);
-    };
-    delete(&mut bob_peer, Signing::Never);
+    let now = bob_peer.clock();
     bob_peer
-        .until(|e| matches!(e, Event::DeletionRefused { id, ask: true, .. } if *id == text.id))
-        .await;
+        .engine
+        .delete_message(general, &named, None, Signing::Never, now);
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let asks = bob_peer.engine.asks_to_sign(general);
+    assert_eq!(asks, Some(Question::Asks));
     assert_eq!(signed_texts(&server).await, 0);
     assert!(rows(&server).await.contains(&(text.id as i64)));
     // Slow mode starts; he agrees.
@@ -14558,7 +14578,7 @@ async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_takes_no_
     let before = bob_peer
         .engine
         .slowmode_wait(general, bob_peer.clock() / 1000);
-    delete(&mut bob_peer, Signing::IfNeeded);
+    bob_peer.engine.send_signed(general, bob_peer.clock());
     alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
     bob_peer.until(|e| deletes(e, &text)).await;
     assert!(!rows(&server).await.contains(&(text.id as i64)));
@@ -14675,9 +14695,9 @@ async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_delet
     phone
         .engine
         .delete_message(general, &named, None, Signing::Never, now);
-    phone
-        .until(|e| matches!(e, Event::DeletionRefused { id, ask: true, .. } if *id == text.id))
-        .await;
+    phone.run_for(Duration::from_secs(1)).await;
+    let asks = phone.engine.asks_to_sign(general);
+    assert_eq!(asks, Some(Question::Asks));
     assert_eq!(signed_texts(&server).await, before);
 }
 
@@ -14747,7 +14767,7 @@ async fn a_deletion_survives_closing_before_the_next_whole_save_and_is_sent_once
         general,
         &[(text.id, text.reference)],
         None,
-        Signing::IfNeeded,
+        Signing::Known,
         bob_peer.clock(),
     );
     let mut beside = bob_peer.engine.take_queued();
@@ -14830,7 +14850,7 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
             let named = [(spam.id, spam.reference)];
             phone
                 .engine
-                .delete_message(general, &named, None, Signing::IfNeeded, now);
+                .delete_message(general, &named, None, Signing::Known, now);
             alongside(&mut owner_peer, phone.until(|e| deletes(e, &spam))).await;
         }
         assert_eq!(texts().await, before);
@@ -15240,7 +15260,7 @@ async fn an_edit_that_waits_to_be_posted_again_doesnt_go_once_its_message_is_del
 }
 
 #[tokio::test]
-async fn a_deletion_that_asks_first_gives_back_the_edit_it_kept_from_going() {
+async fn a_deletion_that_waits_for_a_word_keeps_back_the_edit_before_it() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     let now = bob_peer.clock();
     bob_peer.engine.send_text(general, "kept", now);
@@ -15258,11 +15278,10 @@ async fn a_deletion_that_asks_first_gives_back_the_edit_it_kept_from_going() {
     );
     let mut bob_peer = opened_from(&server, &away.snapshot(), 0, Double::default()).await;
     bob_peer.engine.set_sealed_sending(false);
-    let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
-    alongside(&mut owner_peer, bob_peer.until(asks)).await;
-    let back =
-        |e: &Event| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "better");
-    assert!(bob_peer.events.iter().any(back));
+    agrees(&mut bob_peer, general).await;
+    alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
+    let edited = |e: &Event| matches!(e, Event::Message(m) if m.text == "better");
+    assert!(!owner_peer.events.iter().any(edited));
 }
 
 /// What became of a change on its way as the connection dropped.

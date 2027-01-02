@@ -1,5 +1,6 @@
-//! Giving out tokens: what a member is entitled to, the free ones of each hour
-//! and the charge for the rest; and places, of which each has three a week.
+//! Giving out tokens: what a member is entitled to, how many a person gets in an
+//! hour, whichever device asks, which of them are free and what the rest is
+//! charged to; and places, of which each has three a week.
 
 use moose_crypto::keys::PublicKey;
 use moose_crypto::tokens::{self as token, Class};
@@ -10,20 +11,27 @@ use sha2::{Digest, Sha256};
 
 use crate::App;
 use crate::account::steps::Session;
-use crate::allowances::{Allowance, What};
+use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure};
 use crate::delivery::ended::{self, Of};
+use crate::delivery::fair_use::{self, Texts};
 use crate::error::{ApiError, ServerError};
 
 /// Batches one `GetSendTokens` may ask for.
 pub const MAX_BATCHES: usize = 256;
 /// Tokens it may ask for in all of them.
 pub const MAX_TOKENS: usize = 2048;
-/// Tokens a member gets free for each channel and class in a period; the
-/// rest are charged to the allowances signed-in requests spend.
-pub const FREE_PER_PERIOD: u32 = 4;
-/// The same of passes: each entry that narrows what somebody may do ends
-/// everybody's, and every app asks for all of its groups' anew.
+/// How often in an hour a person's devices may fetch the amounts that every app
+/// fetches by itself before more is charged: two devices, at the hour or as
+/// they sign in, and anew after an entry that ends everybody's tokens, with as
+/// much again to spare.
+pub const FREE_FETCHES: u32 = 8;
+/// UPLOAD tokens of such a fetch. Only those of two are free: what is charged
+/// for the rest rises as the disk fills.
+const UPLOADS_FETCHED: u32 = 8;
+/// Passes a member gets free for each channel and class in a period: each entry
+/// that narrows what somebody may do ends everybody's, and every app asks for
+/// all of its groups' anew.
 pub const FREE_PASSES_PER_PERIOD: u32 = 24;
 /// Release sets a member may open in an hour, beyond the free ones.
 const PUBLICATIONS_PER_HOUR: f64 = 20.0;
@@ -40,12 +48,14 @@ pub const REPORTS_PER_PERIOD: u32 = 10;
 /// The same of a period in which tokens ended: those of before are good for
 /// nothing, so as many are given anew, up to this.
 pub const REPORTS_PER_PERIOD_AT_MOST: u32 = 30;
-/// The free tokens a member was given in one period, held until the
-/// transaction ends.
-struct Free(Vec<i64>);
+/// What somebody was given in one period, held until the transaction ends: three
+/// numbers for each channel and class, which are those two and how many of
+/// them were free; for SEND how many units of text there were in the channel,
+/// files and texts sent signed in among them.
+struct Given(Vec<i64>);
 
-impl Free {
-    /// Those of `member` in `space` and `period`, or none yet.
+impl Given {
+    /// What `member` was given in `space` and `period`, or nothing yet.
     async fn of(
         tx: &mut sqlx::PgConnection,
         member: &PublicKey,
@@ -67,21 +77,9 @@ impl Free {
         .map(Self)
     }
 
-    /// How many of `count` tokens of `class` for `channel` are free; counts
-    /// them as given.
-    fn take(&mut self, class: Class, channel: u64, count: u32) -> u32 {
+    /// How many of `class` for `channel` there were.
+    fn count(&mut self, class: Class, channel: u64) -> &mut i64 {
         let of = [channel as i64, i64::from(class.to_u32())];
-        let free = if class == Class::UploadLarge {
-            // Each is for as much as a library's files take in minutes. Which
-            // library they are for is noted nowhere.
-            return 0;
-        } else if class == Class::Line {
-            LINES_PER_PERIOD
-        } else if class.is_pass() {
-            FREE_PASSES_PER_PERIOD
-        } else {
-            FREE_PER_PERIOD
-        };
         let at = match self.0.chunks_exact(3).position(|g| g[..2] == of) {
             Some(at) => at * 3 + 2,
             None => {
@@ -89,14 +87,53 @@ impl Free {
                 self.0.len() - 1
             }
         };
-        let take = count.min(free.saturating_sub(self.0[at] as u32));
-        self.0[at] += i64::from(take);
+        &mut self.0[at]
+    }
+
+    /// How many of `count` tokens of `class` for `channel` are free; counts
+    /// them as given.
+    fn free(&mut self, class: Class, channel: u64, count: u32) -> u32 {
+        let free = match class {
+            // Each is for as much as a library's files take in minutes. Which
+            // library they are for is noted nowhere.
+            Class::UploadLarge => return 0,
+            // Limited by number, all of them.
+            Class::Send | Class::SendFiles | Class::Mention => return 0,
+            Class::Line => LINES_PER_PERIOD,
+            Class::Upload => 2 * UPLOADS_FETCHED,
+            // Every app fetches two at a time.
+            Class::Pin => 2 * FREE_FETCHES,
+            _ if class.is_pass() => FREE_PASSES_PER_PERIOD,
+            _ => FREE_FETCHES,
+        };
+        let given = self.count(class, channel);
+        let take = count.min(free.saturating_sub(*given as u32));
+        *given += i64::from(take);
         take
+    }
+
+    /// Counts `units` of text in `channel`, where `most` has room for them all.
+    fn texts(&mut self, channel: u64, units: u32, most: Texts) -> bool {
+        let texts = i64::from(Class::Send.to_u32());
+        let all: i64 = (self.0.chunks_exact(3))
+            .filter(|g| g[1] == texts)
+            .map(|g| g[2])
+            .sum();
+        let units = i64::from(units);
+        if all + units > most.in_all.into() {
+            return false;
+        }
+        let here = self.count(Class::Send, channel);
+        let fits = *here + units <= most.in_channel.into();
+        if fits {
+            *here += units;
+        }
+        fits
     }
 
     /// Whether `count` REPORT tokens may be given still; counts them as given.
     /// `after` rises each time tokens end.
-    fn take_reports(&mut self, after: u64, count: u32) -> bool {
+    fn reports(&mut self, after: u64, count: u32) -> bool {
         let class = i64::from(Class::Report.to_u32());
         let after = i64::try_from(after).unwrap_or(i64::MAX);
         let given = |of: Option<i64>| -> i64 {
@@ -155,17 +192,39 @@ fn charged_in(class: Class) -> u8 {
     }
 }
 
-/// Charges `member` for the batches asked of each `(class, channel, count)`,
-/// beyond the free tokens, and says which are paid. `after` rises each time
-/// tokens end.
+/// Seconds until the period after the one of `now`, when texts are counted anew.
+fn next_period(now: u64) -> Wait {
+    Wait(token::PERIOD_SECONDS - now % token::PERIOD_SECONDS)
+}
+
+/// Counts `units` of a text that `member`, `new` or not, sends signed in, with
+/// those they got tokens for: whether there is room for it, or when.
+pub(crate) async fn count_text(
+    tx: &mut sqlx::PgConnection,
+    member: &PublicKey,
+    (space, channel, new): (u64, u64, bool),
+    units: u32,
+    now: u64,
+) -> Result<Result<(), Wait>, sqlx::Error> {
+    let mut given = Given::of(tx, member, space, token::period(now)).await?;
+    if !given.texts(channel, units, fair_use::texts(new)) {
+        return Ok(Err(next_period(now)));
+    }
+    given.keep(tx, member, space).await?;
+    Ok(Ok(()))
+}
+
+/// Counts and charges what `member` is given for the batches asked of each
+/// `(class, channel, count)`, and says which they get, or how long they wait.
+/// `after` rises each time tokens end.
 async fn pay(
     app: &App,
     member: &PublicKey,
-    (space, period, new): (u64, u64, bool),
+    (space, now, new): (u64, u64, bool),
     after: u64,
     batches: &[Option<(Class, u64, u32)>],
-) -> Result<Vec<bool>, ServerError> {
-    let mut paid = vec![false; batches.len()];
+) -> Result<Vec<Result<(), Wait>>, ServerError> {
+    let mut paid = vec![Err(Wait(0)); batches.len()];
     let mut asked: Vec<_> = batches
         .iter()
         .enumerate()
@@ -176,62 +235,79 @@ async fn pay(
     }
     asked.sort_by_key(|(_, (class, ..))| charged_in(*class));
     let mut tx = app.pool.begin().await?;
-    let mut free = Free::of(&mut tx, member, space, period).await?;
+    let mut given = Given::of(&mut tx, member, space, token::period(now)).await?;
     for (at, (class, channel, count)) in asked {
         if class == Class::Report {
-            paid[at] = free.take_reports(after, count);
+            // Those that end give others: how long it takes isn't known.
+            paid[at] = given.reports(after, count).then_some(()).ok_or(Wait(0));
             continue;
         }
-        let charged = count - free.take(class, channel, count);
-        paid[at] = charged == 0
-            || match class {
-                Class::Upload => {
-                    let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
-                    app.media.charge(&mut tx, member, bytes).await?
+        let free = given.free(class, channel, count);
+        let charged = count - free;
+        if charged == 0 {
+            paid[at] = Ok(());
+            continue;
+        }
+        let bytes = f64::from(charged) * token::TOKEN_BYTES as f64;
+        let stored = crate::delivery::stored_bytes();
+        let amount = f64::from(charged);
+        paid[at] = match class {
+            Class::Upload => {
+                let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
+                app.media.charge(&mut tx, member, bytes).await?
+            }
+            // Both kinds of mention come from one allowance.
+            Class::Mention | Class::MentionAll => {
+                let mentions = fair_use::mentions(space, new);
+                mentions.take_or_wait(&mut tx, member, amount).await?
+            }
+            Class::Send | Class::SendFiles => {
+                if given.texts(channel, count, fair_use::texts(new)) {
+                    let taken = stored.take_or_wait(&mut tx, member, bytes).await?;
+                    if taken.is_err() {
+                        *given.count(Class::Send, channel) -= i64::from(count);
+                    }
+                    taken
+                } else {
+                    Err(next_period(now))
                 }
-                // Both kinds of mention come from one allowance.
-                Class::Mention | Class::MentionAll => {
-                    let mentions = crate::delivery::fair_use::mentions(space, new);
-                    mentions
-                        .take_within(&mut tx, member, charged.into())
-                        .await?
-                }
-                Class::WakeHere => {
-                    let wakes = crate::delivery::fair_use::wakes_here(space);
-                    wakes.take_within(&mut tx, member, charged.into()).await?
-                }
-                Class::Send | Class::SendFiles => {
-                    crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
-                }
-                Class::Read | Class::ReadOlder => {
-                    let passes = super::pass::allowance();
-                    passes.take_within(&mut tx, member, charged.into()).await?
-                }
-                Class::Publish => {
-                    let sets = Allowance::everywhere(What::Publications, PUBLICATIONS_PER_HOUR);
-                    sets.take_within(&mut tx, member, charged.into()).await?
-                }
-                Class::UploadLarge => app.media.charge_large(&mut tx, member, charged).await?,
-                Class::Pin => {
-                    let pins = crate::delivery::fair_use::pins(space);
-                    pins.take_within(&mut tx, member, charged.into()).await?
-                }
-                // Never here: taken above, and [`pay_by_line`].
-                Class::Report
-                | Class::Line
-                | Class::Talk
-                | Class::Begin
-                | Class::Inbox
-                | Class::Wake
-                | Class::ReadTalk => false,
-                Class::Control => {
-                    let bytes = charged as usize * token::TOKEN_BYTES;
-                    let stored = crate::delivery::stored_bytes();
-                    stored.take_within(&mut tx, member, bytes as f64).await?
-                }
-            };
+            }
+            Class::Read | Class::ReadOlder => {
+                let passes = super::pass::allowance();
+                passes.take_or_wait(&mut tx, member, amount).await?
+            }
+            Class::Publish => {
+                let sets = Allowance::everywhere(What::Publications, PUBLICATIONS_PER_HOUR);
+                sets.take_or_wait(&mut tx, member, amount).await?
+            }
+            Class::UploadLarge => {
+                let taken = app.media.charge_large(&mut tx, member, charged).await?;
+                taken.then_some(()).ok_or(Wait(0))
+            }
+            Class::WakeHere => {
+                let wakes = fair_use::wakes_here(space);
+                wakes.take_or_wait(&mut tx, member, amount).await?
+            }
+            Class::Pin => {
+                let pins = fair_use::pins(space);
+                pins.take_or_wait(&mut tx, member, amount).await?
+            }
+            Class::Control => stored.take_or_wait(&mut tx, member, bytes).await?,
+            // Never here: counted above, and [`pay_by_line`].
+            Class::Report
+            | Class::Line
+            | Class::Talk
+            | Class::Begin
+            | Class::Inbox
+            | Class::Wake
+            | Class::ReadTalk => Err(Wait(0)),
+        };
+        if free > 0 && paid[at].is_err() {
+            // All or nothing: the free ones of it weren't given either.
+            *given.count(class, channel) -= i64::from(free);
+        }
     }
-    free.keep(&mut tx, member, space).await?;
+    given.keep(&mut tx, member, space).await?;
     tx.commit().await?;
     Ok(paid)
 }
@@ -397,16 +473,16 @@ async fn pay_by_line(
     let mut asked: Vec<_> = batches.iter().enumerate().collect();
     asked.sort_by_key(|(_, (class, _))| charged_in(*class));
     let mut tx = app.pool.begin().await?;
-    let mut free = Free::of(&mut tx, who, 0, period).await?;
+    let mut given = Given::of(&mut tx, who, 0, period).await?;
     for (at, &(class, count)) in asked {
         paid[at] = if class == Class::Line {
-            free.take(class, line, count) == count
+            given.free(class, line, count) == count
         } else {
-            let theirs = crate::delivery::fair_use::by_line(class, new);
+            let theirs = fair_use::by_line(class, new);
             theirs.take_within(&mut tx, who, count.into()).await?
         };
     }
-    free.keep(&mut tx, who, 0).await?;
+    given.keep(&mut tx, who, 0).await?;
     tx.commit().await?;
     Ok(paid)
 }
@@ -455,8 +531,8 @@ async fn issue_by_line(
 }
 
 /// Answers `GetSendTokens` for a signed-in member: each batch evaluated where
-/// the member is entitled and its charge, beyond the free tokens, is allowed;
-/// empty otherwise. In a conversation, where everything is sent signed in, only
+/// the member is entitled and has that many left of what one person gets;
+/// empty otherwise, with how long until they have more. In a conversation, where everything is sent signed in, only
 /// the one pass that all its members share is given ([`super::pass`]):
 /// it costs nothing, and that somebody asked is noted nowhere. Tokens that are
 /// an account's ask for no membership ([`issue_by_line`]).
@@ -520,11 +596,11 @@ pub(crate) async fn issue(
         entitled_to.push(is.then_some((class, b.channel, b.blinded.len() as u32)));
     }
     let paid = if shared {
-        vec![true; entitled_to.len()]
+        vec![Ok(()); entitled_to.len()]
     } else {
         let new = community.is_new(&session.identity, now).await;
         let after = rights.saturating_add(ended);
-        let of = (space, period, new);
+        let of = (space, now, new);
         pay(app, &session.identity, of, after, &entitled_to).await?
     };
     let publishes = !g.places.is_empty()
@@ -550,13 +626,20 @@ pub(crate) async fn issue(
         .collect();
     let evaluate = entitled_to
         .iter()
-        .zip(paid)
+        .zip(&paid)
         .map(|(of, paid)| {
-            let (class, channel, _) = of.filter(|_| paid)?;
+            let (class, channel, _) = of.filter(|_| paid.is_ok())?;
             Some(token::info(space, class, channel, (rights, ended), period))
         })
         .collect();
-    evaluated(app, &g.batches, evaluate, of_weeks, (rights, ended), period).await
+    let numbers = (rights, ended);
+    let mut answer = evaluated(app, &g.batches, evaluate, of_weeks, numbers, period).await?;
+    for (batch, paid) in answer.batches.iter_mut().zip(paid) {
+        if let Err(Wait(seconds)) = paid {
+            batch.wait_seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
+        }
+    }
+    Ok(answer)
 }
 
 /// Which of a member's asks for a week's places is answered, for what, and its
@@ -580,6 +663,7 @@ async fn evaluated(
             key.issue(info, blinded).map(|i| pb::IssuedTokens {
                 evaluated: i.evaluated,
                 proof: i.proof,
+                ..Default::default()
             })
         };
         let issued = batches
@@ -620,28 +704,65 @@ async fn evaluated(
 mod tests {
     use super::*;
 
+    const MOST: Texts = Texts {
+        in_channel: 300,
+        in_all: 2400,
+    };
+
+    #[test]
+    fn a_person_gets_300_units_in_a_channel_and_2400_in_all() {
+        let mut given = Given(Vec::new());
+        assert!(!given.texts(1, 301, MOST), "more at once than there is");
+        assert!(given.texts(1, 299, MOST));
+        assert!(!given.texts(1, 2, MOST) && given.texts(1, 1, MOST));
+        assert!(!given.texts(1, 1, MOST));
+        for channel in 2..=8 {
+            assert!(given.texts(channel, 300, MOST), "{channel}");
+        }
+        assert!(!given.texts(9, 1, MOST), "another channel has none left");
+    }
+
+    /// Of what an app fetches by itself nothing is charged for two devices, each
+    /// of which fetches anew three times after entries that end tokens.
+    #[test]
+    fn what_every_app_fetches_is_free_for_a_second_device_and_after_bans() {
+        let mut given = Given(Vec::new());
+        for _ in 0..8 {
+            for (class, count) in [
+                (Class::Control, 1),
+                (Class::MentionAll, 1),
+                (Class::Read, 1),
+            ] {
+                assert_eq!(given.free(class, 1, count), count, "{class:?}");
+            }
+        }
+        assert_eq!(given.free(Class::Control, 1, 1), 0);
+        assert_eq!(given.free(Class::Upload, 0, 64), 16);
+        assert_eq!(given.free(Class::Send, 1, 8), 0, "counted, never free");
+    }
+
     #[test]
     fn eleventh_report_is_refused() {
-        let mut free = Free(vec![]);
-        assert!(!free.take_reports(5, 64), "more than there are is none");
+        let mut given = Given(vec![]);
+        assert!(!given.reports(5, 64), "more than there are is none");
         for _ in 0..REPORTS_PER_PERIOD {
-            assert!(free.take_reports(5, 1));
+            assert!(given.reports(5, 1));
         }
-        assert!(!free.take_reports(5, 1));
+        assert!(!given.reports(5, 1));
         // What else they are given is counted apart.
-        assert_eq!(free.take(Class::Send, 5, 9), FREE_PER_PERIOD);
-        assert!(!free.take_reports(5, 1));
+        assert_eq!(given.free(Class::Control, 5, 9), FREE_FETCHES);
+        assert!(!given.reports(5, 1));
     }
 
     #[test]
     fn reports_start_anew_where_tokens_ended_but_not_for_ever() {
-        let mut free = Free(vec![]);
+        let mut given = Given(vec![]);
         // More at once than there are is none at all.
-        assert!(!free.take_reports(5, REPORTS_PER_PERIOD + 1));
+        assert!(!given.reports(5, REPORTS_PER_PERIOD + 1));
         for after in 5..8 {
-            assert!(free.take_reports(after, REPORTS_PER_PERIOD), "{after}");
-            assert!(!free.take_reports(after, 1), "{after}");
+            assert!(given.reports(after, REPORTS_PER_PERIOD), "{after}");
+            assert!(!given.reports(after, 1), "{after}");
         }
-        assert!(!free.take_reports(8, 1), "as many as there are in an hour");
+        assert!(!given.reports(8, 1), "as many as there are in an hour");
     }
 }

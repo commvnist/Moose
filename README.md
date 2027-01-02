@@ -460,18 +460,20 @@ machine, and a full disk; with their names it runs only those
   in a channel with slow mode, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
-  send without. By the time and the
+  send without and you say that it may be told. By the time and the
   network address, whoever runs a server can often tell the sender of the
   others too.
 
-  The app sends a text signed in where slow mode is on, when it is over its
-  hourly limit, and when the server gives it no other way. The server then
+  The app sends a text signed in where slow mode is on, and when the server
+  gives it no other way and you agreed to it. The server then
   sees who sent it as it arrives, and doesn't keep it: it is stored as any
   other, and backups don't say who wrote it. In
   slow mode the server notes until when somebody can't write again in that
   channel, under a hash, and deletes that once the time is over. The app says
-  so where slow mode is on. A server that wants to see who writes where it is
-  off gets nothing until you say so. What bots post keeps its
+  so where slow mode is on. Where it is off the app asks you first, also for a
+  file and for a deletion, and you can have it wait. Every app asks for what it
+  sends with in the same amounts at the same kind of moments, so that doesn't
+  tell who is about to write. What bots post keeps its
   sender. Who pins or reports a message, and whose profiles an app fetches, goes
   to the server without a name too.
 
