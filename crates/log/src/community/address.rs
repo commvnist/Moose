@@ -175,9 +175,7 @@ impl Community {
             let Some(member) = member.and_then(|who| known.members.get_mut(&who)) else {
                 continue;
             };
-            let Behind::Account(held) = &mut member.account else {
-                continue;
-            };
+            let held = &mut member.account;
             if let Ok(Offer::Newer(newer) | Offer::Replaces(newer)) = held.offer(&account.steps) {
                 *held = Arc::new(newer);
             }

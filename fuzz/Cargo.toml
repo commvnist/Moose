@@ -56,13 +56,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "mask_entry"
-path = "fuzz_targets/mask_entry.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "text_forms"
 path = "fuzz_targets/text_forms.rs"
 test = false

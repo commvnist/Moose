@@ -9,60 +9,39 @@ use std::collections::VecDeque;
 
 /// How long the number may take to reach everybody, seconds.
 const REACHES_ALL_SECONDS: u64 = 5 * 60;
-/// How often it may rise, and in how many seconds: that of the community's
-/// tokens, and that of passes for lines ([`crate::line`]). What rose while this
-/// device was away counts once.
-const HOURLY: (usize, u64) = (6, 60 * 60);
-const DAILY: (usize, u64) = (24, 24 * 60 * 60);
+/// How often it may rise in an hour. What rose while this device was away
+/// counts once.
+const HOURLY: usize = 6;
+const HOUR_SECONDS: u64 = 60 * 60;
 /// The most rises remembered.
-const KEPT: usize = 32;
+const KEPT: usize = 16;
 
 /// What this device was told of the number, and heard others name.
-#[derive(Debug)]
-pub(crate) struct Ended {
+#[derive(Debug, Default)]
+pub(super) struct Ended {
     /// Each number told, oldest first, and when by the server's clock.
     told: VecDeque<(u64, u64)>,
     /// A later one somebody named, and since when it is known.
     ahead: Option<(u64, u64)>,
-    /// How often it may rise in how long.
-    most: (usize, u64),
-}
-
-impl Default for Ended {
-    fn default() -> Self {
-        Self {
-            told: VecDeque::new(),
-            ahead: None,
-            most: HOURLY,
-        }
-    }
 }
 
 /// Whether the server treats members as it should.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Judged {
+pub(super) enum Judged {
     Fair,
     /// It may be telling them apart.
     Unfair,
 }
 
 impl Ended {
-    /// For the number that ends passes for lines.
-    pub(crate) fn daily() -> Self {
-        Self {
-            most: DAILY,
-            ..Self::default()
-        }
-    }
-
     /// The newest this device was told, 0 before any.
-    pub(crate) fn number(&self) -> u64 {
+    pub(super) fn number(&self) -> u64 {
         self.told.back().map_or(0, |&(number, _)| number)
     }
 
     /// The server says `number` at `now`, its own time.
-    pub(crate) fn told(&mut self, number: u64, now: u64) -> Judged {
+    pub(super) fn told(&mut self, number: u64, now: u64) -> Judged {
         let before = self.number();
         if number == before || number == 0 {
             return Judged::Fair;
@@ -80,8 +59,8 @@ impl Ended {
         self.ahead = self.ahead.filter(|(ahead, _)| *ahead > number);
         // The first says what it was all along.
         let lately = self.told.iter().skip(1);
-        let lately = lately.filter(|(_, at)| at.saturating_add(self.most.1) > now);
-        if !first && (number < before || lately.count() > self.most.0) {
+        let lately = lately.filter(|(_, at)| at.saturating_add(HOUR_SECONDS) > now);
+        if !first && (number < before || lately.count() > HOURLY) {
             Judged::Unfair
         } else {
             Judged::Fair
@@ -90,7 +69,7 @@ impl Ended {
 
     /// Another member's message, stored at `stored`, names `number`; it is
     /// `now`, both by the server's clock.
-    pub(crate) fn heard(&mut self, number: u64, stored: u64, now: u64) -> Judged {
+    pub(super) fn heard(&mut self, number: u64, stored: u64, now: u64) -> Judged {
         let mine = self.number();
         if mine == 0 || number == 0 || number == mine {
             return Judged::Fair;
@@ -139,16 +118,6 @@ mod tests {
         for n in 1..=40 {
             assert_eq!(slower.told(3 + n, T + n * 600), Judged::Fair, "{n}");
         }
-    }
-
-    #[test]
-    fn passes_may_end_twenty_four_times_in_a_day_and_not_once_more() {
-        let mut ended = Ended::daily();
-        for n in 0..=24 {
-            assert_eq!(ended.told(3 + n, T + n * 3_000), Judged::Fair, "{n}");
-        }
-        assert_eq!(ended.told(28, T + 80_000), Judged::Unfair);
-        assert_eq!(ended.told(29, T + 200_000), Judged::Fair);
     }
 
     #[test]

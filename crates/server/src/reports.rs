@@ -136,7 +136,7 @@ impl Reports {
         let of = |c: &Community| {
             let members = c.moderators(now).into_iter();
             let devices = members.filter_map(|who| c.members.get(&who));
-            let devices = devices.flat_map(|m| m.account.devices());
+            let devices = devices.flat_map(|m| m.account.devices().keys());
             devices.map(PublicKey::to_vec).collect::<Vec<_>>()
         };
         let devices = community.inspect(of).await.unwrap_or_default();

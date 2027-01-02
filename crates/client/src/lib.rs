@@ -25,7 +25,6 @@ use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
 mod groups;
 mod history;
 mod layout;
-mod line;
 use layout::{Layout, Seen};
 mod messages;
 mod names;
@@ -40,7 +39,6 @@ pub mod wake;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
-pub use line::{LineSaid, LineSeat};
 pub use messages::timer::{Lasting, ServerClock};
 use messages::{filing, polls, timer};
 pub use messages::{library, mentions, rich};
@@ -382,7 +380,7 @@ impl Keys {
     /// where the account doesn't list this device, which then signs nothing.
     pub(crate) fn steps_for(&self, c: &Community) -> Option<Change> {
         self.account.device(&self.device.public())?;
-        let there = c.members.get(&self.id())?.account.known()?;
+        let there = &c.members.get(&self.id())?.account;
         accounts::goes_on(there, &self.account).then(|| {
             Change::Account(
                 self.account
@@ -992,8 +990,6 @@ enum Pending {
     /// Asked after tokens (at this time, Unix ms) that are long in coming:
     /// once it is answered, they aren't waited for.
     TokensOverdue(u64),
-    /// Passes and tokens for the line ([`line`]).
-    LineTokens,
     Head,
     Entries,
     Submit(Signed),

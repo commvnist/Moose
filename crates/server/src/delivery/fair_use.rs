@@ -3,8 +3,6 @@
 //! are given out, which is signed in already, and for a text sent signed in
 //! as it is stored, so the server learns nothing about who writes sealed.
 
-use moose_crypto::tokens::Class;
-
 use crate::allowances::{Allowance, What};
 
 /// How long somebody who joined counts as new (seconds).
@@ -38,26 +36,13 @@ const NEW_MENTIONS: f64 = 12.0;
 /// stays until the channel goes.
 const PINS: f64 = 60.0;
 
-/// Texts an account sends in an hour in all its conversations together, and how
-/// many conversations it starts and items it puts into inboxes in a day.
+/// Texts an account sends in an hour in all its conversations together.
 const TALKS: f64 = 600.0;
-const NEW_TALKS: f64 = 200.0;
-const BEGUN: f64 = 20.0;
-const INBOX_ITEMS: f64 = 20.0;
 
-/// What an account may have of `class`, one that is for no space; fewer where
-/// it is `new`.
-pub(crate) fn by_line(class: Class, new: bool) -> Allowance {
-    let (what, most) = match class {
-        Class::Begin => (What::Begun, BEGUN),
-        Class::Inbox => (What::InboxItems, INBOX_ITEMS),
-        // One for each text, wherever it is sent.
-        Class::Wake => (What::Wakes, f64::from(TEXTS.in_all) + TALKS),
-        Class::ReadTalk => return super::sealed::pass::allowance(),
-        _ if new => (What::NewTalks, NEW_TALKS),
-        _ => (What::Talks, TALKS),
-    };
-    Allowance::everywhere(what, most)
+/// How often an account may have devices woken for its conversations in an
+/// hour: once for each text, wherever it is sent.
+pub(crate) fn wakes_in_talks() -> Allowance {
+    Allowance::everywhere(What::Wakes, f64::from(TEXTS.in_all) + TALKS)
 }
 
 /// How many units of text one person gets in an hour.

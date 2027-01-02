@@ -211,6 +211,8 @@ const SHARED = {
 /// reason; a listed table no migration writes any more is stale.
 const HISTORICAL_SQL = new Set([
   "account_sessions",
+  // Lets go of what was used of limits that are gone.
+  "allowances",
   "call_commits",
   "claimed_key_packages",
   "failover_notices",

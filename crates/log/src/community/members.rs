@@ -80,7 +80,8 @@ impl Community {
             return member.account.had_device(device, at);
         }
         self.gone.get(account).is_some_and(|gone| {
-            gone.account.had_device(device, at) && at <= gone.account.until(gone.until)
+            gone.account.had_device(device, at)
+                && at <= gone.until.saturating_add(CLOCKS_DIFFER_SECONDS)
         })
     }
 
@@ -93,76 +94,69 @@ impl Community {
         }
     }
 
-    /// What this record knows of who `who` is, whether they are a member or
+    /// What this record knows of `who`'s account, whether they are a member or
     /// were one.
-    pub fn behind(&self, who: &PublicKey) -> Option<&Behind> {
+    pub fn account(&self, who: &PublicKey) -> Option<&Arc<AccountState>> {
         let member = self.members.get(who).map(|m| &m.account);
         member.or_else(|| self.gone.get(who).map(|gone| &gone.account))
     }
 
-    /// The same of their account, which a mask doesn't name.
-    pub fn account(&self, who: &PublicKey) -> Option<&Arc<AccountState>> {
-        self.behind(who)?.known()
-    }
-
     /// Refuses an account that lists a device of another member.
-    pub(super) fn check_devices(&self, account: &Behind) -> Result<(), EntryError> {
+    pub(super) fn check_devices(&self, account: &AccountState) -> Result<(), EntryError> {
         let theirs = |device| match self.listed.get(device) {
-            Some(who) => who == account.id(),
+            Some(who) => who == account.account(),
             None => true,
         };
-        match account.devices().all(theirs) {
+        match account.devices().keys().all(theirs) {
             true => Ok(()),
             false => Err(EntryError::Invalid("another member has this device")),
         }
     }
 
     /// Notes `who`'s devices as they are now, where they were those of `was`.
-    pub(super) fn relist(&mut self, who: &PublicKey, was: Option<&Behind>) {
+    pub(super) fn relist(&mut self, who: &PublicKey, was: Option<&AccountState>) {
         let listed = Arc::make_mut(&mut self.listed);
-        for device in was.iter().flat_map(|was| was.devices()) {
+        for device in was.iter().flat_map(|was| was.devices().keys()) {
             listed.remove(device);
         }
         if let Some(member) = self.members.get(who) {
-            listed.extend(member.account.devices().map(|device| (*device, *who)));
+            listed.extend(
+                member
+                    .account
+                    .devices()
+                    .keys()
+                    .map(|device| (*device, *who)),
+            );
         }
     }
 
     /// The account as an entry by `author` at `at` leaves it, where that brings
-    /// steps of one: the joiner's, or a member's in [`PbChange::Account`]; or
-    /// the author's mask, where the members go by masks. Who was here before
-    /// comes back by nothing older than is known of them, so no device taken
-    /// off meanwhile brings them.
+    /// steps of one: the joiner's, or a member's in [`PbChange::Account`]. Who
+    /// was here before comes back by nothing older than is known of them, so
+    /// no device taken off meanwhile brings them.
     pub(super) fn brings(
         &self,
         author: &PublicKey,
         change: &PbChange,
         at: u64,
-    ) -> Result<Option<Behind>, EntryError> {
-        self.check_masks(change, at)?;
-        if self.masks.is_some() {
-            return self.brings_mask(author, change, at);
-        }
+    ) -> Result<Option<Arc<AccountState>>, EntryError> {
         match change {
             PbChange::Join(c) => {
                 if c.steps.is_empty() {
                     return Err(EntryError::Malformed);
                 }
                 let account = brought(author, self.account(author), &c.steps, at)?;
-                let account = Behind::Account(account);
                 self.check_devices(&account)?;
                 Ok(Some(account))
             }
             PbChange::Account(c) => {
                 let who = key(&c.account)?;
                 let member = self.members.get(&who);
-                let held = member.and_then(|member| member.account.known());
-                let held = held.ok_or(EntryError::NotFound("member"))?;
+                let held = &member.ok_or(EntryError::NotFound("member"))?.account;
                 let account = brought(&who, Some(held), &c.steps, at)?;
                 if Arc::ptr_eq(held, &account) {
                     return Err(EntryError::Invalid("the steps are known"));
                 }
-                let account = Behind::Account(account);
                 self.check_devices(&account)?;
                 Ok(Some(account))
             }
@@ -179,7 +173,7 @@ impl Community {
         &self,
         entry: &CommunityEntry,
         author: &PublicKey,
-    ) -> Result<Option<Behind>, EntryError> {
+    ) -> Result<Option<Arc<AccountState>>, EntryError> {
         let device = key(&entry.device)?;
         let change = entry.change.as_ref().ok_or(EntryError::Malformed)?;
         // Whoever neither is a member nor asks to be one is told that first.
@@ -187,12 +181,8 @@ impl Community {
             self.require_member(author)?;
         }
         let brings = self.brings(author, change, entry.created_at)?;
-        if self.masks.is_some() {
-            self.check_mask_signer(entry, author, brings.as_ref())?;
-            return Ok(brings);
-        }
         let account = match &brings {
-            Some(account) if account.id() == author => account,
+            Some(account) if account.account() == author => account,
             _ => {
                 &self
                     .members
@@ -201,12 +191,12 @@ impl Community {
                     .account
             }
         };
-        if !account.lists(&device) {
+        if account.device(&device).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
         if !entry.approver.is_empty() {
             let way = key(&entry.approver)?;
-            if !account.is_way(&way, entry.created_at) {
+            if account.which_way(&way, entry.created_at).is_none() {
                 return Err(EntryError::NotAWay);
             }
             if entry.root_hash != self.root_hash {
@@ -221,13 +211,8 @@ impl Community {
     /// Whether `device` is `who`'s or was before it left their account, by what
     /// this record knows: who wrote something back then.
     pub fn ever_listed(&self, who: &PublicKey, device: &PublicKey) -> bool {
-        let behind = self.behind(who);
-        behind.is_some_and(|b| b.lists(device) || b.was_device(device))
-    }
-
-    /// Whether any member lists `device` now.
-    pub fn lists_any(&self, device: &PublicKey) -> bool {
-        self.listed.contains_key(device)
+        let account = self.account(who);
+        account.is_some_and(|a| a.device(device).is_some() || a.was_device(device))
     }
 
     /// Who signs with `device` or did before it left their account, whatever
@@ -237,7 +222,7 @@ impl Community {
         if self.ever_listed(said, device) {
             return Some(*said);
         }
-        let had = |b: &Behind| b.lists(device) || b.was_device(device);
+        let had = |a: &AccountState| a.device(device).is_some() || a.was_device(device);
         let here = self.members.iter().find(|(_, m)| had(&m.account));
         let here = here.map(|(who, _)| *who);
         here.or_else(|| {
@@ -250,7 +235,7 @@ impl Community {
     /// `device`: whether what it signs is theirs.
     pub fn lists_device(&self, member: &PublicKey, device: &PublicKey) -> bool {
         let known = self.members.get(member);
-        known.is_some_and(|m| m.account.lists(device))
+        known.is_some_and(|m| m.account.device(device).is_some())
     }
 
     /// Whether `device` is one of `who`'s by what this record knows, where
@@ -261,13 +246,13 @@ impl Community {
         &self,
         who: &PublicKey,
         device: &PublicKey,
-        there: Option<&Behind>,
+        there: Option<&AccountState>,
     ) -> bool {
-        let Some(known) = self.behind(who) else {
+        let Some(known) = self.account(who) else {
             return true;
         };
-        known.lists(device)
-            || there.is_some_and(|there| there.lists(device) && known.goes_on(there))
+        known.device(device).is_some()
+            || there.is_some_and(|there| there.device(device).is_some() && goes_on(known, there))
     }
 
     /// Whether `way` approves for `who` at `at` by what this record knows, where
@@ -278,10 +263,13 @@ impl Community {
         who: &PublicKey,
         way: &PublicKey,
         at: u64,
-        there: Option<&Behind>,
+        there: Option<&AccountState>,
     ) -> bool {
-        let known = self.behind(who);
-        known.is_none_or(|known| known.takes_way(way, at, there))
+        let Some(known) = self.account(who) else {
+            return true;
+        };
+        let approves = |account: &AccountState| account.which_way(way, at).is_some();
+        approves(known) || there.is_some_and(|there| approves(there) && goes_on(known, there))
     }
 
     /// Whether `signed`, were it the next entry, is by a device of the author it
@@ -290,4 +278,11 @@ impl Community {
     pub fn is_by_its_author(&self, signed: &Signed) -> bool {
         open_entry(signed).is_ok_and(|(entry, author)| self.check_signer(&entry, &author).is_ok())
     }
+}
+
+/// Whether `there`, the same account in another record, takes `known` further or
+/// its place.
+fn goes_on(known: &AccountState, there: &AccountState) -> bool {
+    let offer = known.offer_all(there);
+    matches!(offer, Ok(Offer::Newer(_) | Offer::Replaces(_)))
 }

@@ -5,7 +5,7 @@
 //! waits seconds for the database, while more are told of the others: closed
 //! for that, they would come again and make it worse.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -59,38 +59,10 @@ fn weight(out: &Outgoing) -> usize {
         + keys.len() * size_of::<PublicKey>() / Arc::strong_count(keys)
 }
 
-/// Whose events a connection takes in.
-enum Hears {
-    /// All that go to this device of this identity, in whichever space.
-    One(PublicKey, PublicKey),
-    /// Of each space, those that go to this member's device there.
-    Spaces(HashMap<u64, (PublicKey, PublicKey)>),
-}
-
-impl Hears {
-    /// As whom it is in `space`: the identity and the device.
-    fn whom(&self, space: u64) -> Option<(&PublicKey, &PublicKey)> {
-        match self {
-            Hears::One(identity, device) => Some((identity, device)),
-            Hears::Spaces(all) => all.get(&space).map(|(identity, device)| (identity, device)),
-        }
-    }
-
-    fn takes(&self, out: &Outgoing) -> bool {
-        self.whom(out.space)
-            .is_some_and(|(identity, device)| out.reaches(identity, device))
-    }
-
-    /// The bytes that `out`, which it takes, is for it.
-    fn bytes(&self, out: &Outgoing) -> usize {
-        self.whom(out.space)
-            .map_or(0, |(_, device)| out.frame_for(device).len())
-    }
-}
-
 pub(crate) struct Hearing {
     events: broadcast::Receiver<Arc<Outgoing>>,
-    hears: Hears,
+    identity: PublicKey,
+    device: PublicKey,
     kept: VecDeque<Arc<Outgoing>>,
     bytes: usize,
     waiting: Waiting,
@@ -100,52 +72,18 @@ pub(crate) struct Hearing {
 
 impl Hearing {
     pub fn new(
-        events: (broadcast::Receiver<Arc<Outgoing>>, Waiting),
+        (events, waiting): (broadcast::Receiver<Arc<Outgoing>>, Waiting),
         identity: PublicKey,
         device: PublicKey,
     ) -> Self {
-        Self::of(events, Hears::One(identity, device))
-    }
-
-    /// One that hears nothing but of the spaces it is given ([`Self::hear`]).
-    pub fn of_spaces(events: (broadcast::Receiver<Arc<Outgoing>>, Waiting)) -> Self {
-        Self::of(events, Hears::Spaces(HashMap::new()))
-    }
-
-    fn of((events, waiting): (broadcast::Receiver<Arc<Outgoing>>, Waiting), hears: Hears) -> Self {
         Self {
             events,
             waiting,
-            hears,
+            identity,
+            device,
             kept: VecDeque::new(),
             bytes: 0,
             ended: None,
-        }
-    }
-
-    /// Takes in what goes to `device` of `identity` in `space` from now on, and
-    /// nothing more there for who it was before.
-    pub fn hear(&mut self, space: u64, identity: PublicKey, device: PublicKey) {
-        self.stop(space);
-        if let Hears::Spaces(all) = &mut self.hears {
-            all.insert(space, (identity, device));
-        }
-    }
-
-    /// Takes in nothing more of `space`, and drops what waits of it.
-    pub fn stop(&mut self, space: u64) {
-        let (before, hears, bytes) = (self.kept.len(), &self.hears, &mut self.bytes);
-        self.kept.retain(|out| {
-            let stays = out.space != space;
-            if !stays {
-                *bytes -= hears.bytes(out);
-            }
-            stays
-        });
-        let gone = before - self.kept.len();
-        self.waiting.fetch_sub(gone * POINTER, Relaxed);
-        if let Hears::Spaces(all) = &mut self.hears {
-            all.remove(&space);
         }
     }
 
@@ -153,7 +91,7 @@ impl Hearing {
     /// dropped before it is done.
     pub async fn next(&mut self) -> Result<Arc<Outgoing>, RecvError> {
         if let Some(out) = self.kept.pop_front() {
-            self.bytes -= self.hears.bytes(&out);
+            self.bytes -= out.frame_for(&self.device).len();
             self.waiting.fetch_sub(POINTER, Relaxed);
             if self.kept.is_empty() {
                 // Its room goes too: most never need it again.
@@ -166,7 +104,7 @@ impl Hearing {
         }
         loop {
             let out = self.events.recv().await?;
-            if self.hears.takes(&out) {
+            if out.reaches(&self.identity, &self.device) {
                 return Ok(out);
             }
         }
@@ -187,7 +125,7 @@ impl Hearing {
                 biased;
                 done = &mut work => return done,
                 event = self.events.recv() => match event {
-                    Ok(out) if self.hears.takes(&out) => {
+                    Ok(out) if out.reaches(&self.identity, &self.device) => {
                         self.keep(out);
                     }
                     Ok(_) => {}
@@ -204,7 +142,7 @@ impl Hearing {
             of.fetch_add(bytes, Relaxed);
             Part { bytes, of }
         });
-        self.bytes += self.hears.bytes(&out);
+        self.bytes += out.frame_for(&self.device).len();
         let in_all = self.waiting.fetch_add(POINTER, Relaxed);
         if self.kept.len() == self.kept.capacity() {
             // Not twice as much each time: thousands may keep thousands.
@@ -265,34 +203,6 @@ mod tests {
             hearing.next().await.unwrap();
         }
         assert!(matches!(hearing.next().await, Err(RecvError::Lagged(_))));
-    }
-
-    #[tokio::test]
-    async fn a_space_given_up_takes_what_waits_of_it_along() {
-        let me = moose_crypto::keys::SigningKey::generate().public();
-        let other = moose_crypto::keys::SigningKey::generate().public();
-        let (tx, rx) = broadcast::channel(8);
-        let waiting = Waiting::default();
-        let mut hearing = Hearing::of_spaces((rx, waiting.clone()));
-        let send = async || {
-            for (space, who) in [(1, me), (2, me), (1, other), (2, other), (3, me)] {
-                let event = pb::event::Event::InboxChanged(pb::InboxChanged {});
-                let _ = tx.send(Outgoing::to_these(space, [who].into(), event));
-                tokio::task::yield_now().await;
-            }
-        };
-        hearing.hear(1, me, me);
-        hearing.hear(2, other, me);
-        hearing.during(send()).await;
-        assert_eq!(hearing.kept.len(), 2);
-        // As another member there, what was for the one before isn't heard.
-        hearing.hear(1, other, me);
-        assert_eq!(hearing.next().await.unwrap().space, 2);
-        assert_eq!((hearing.bytes, waiting.load(Relaxed)), (0, 0));
-        hearing.stop(2);
-        hearing.during(send()).await;
-        assert_eq!(hearing.next().await.unwrap().space, 1);
-        assert!(hearing.is_empty());
     }
 
     /// A server that runs out of memory loses every connection at once.

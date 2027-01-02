@@ -16,7 +16,7 @@ use moose_proto::v1::ErrorCode;
 use crate::App;
 use crate::account::steps;
 use crate::community::CommunityService;
-use crate::delivery::ended::{self as numbers, By, Of};
+use crate::delivery::ended::By;
 use crate::error::{ApiError, ServerError};
 
 /// Carries the id (unpadded base64url) of an account that may no
@@ -76,7 +76,7 @@ pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
     if !shut(&mut tx, name, false).await? {
         return Err(Refusal::Unknown(name.into()));
     }
-    numbers::raise(&mut tx, Of::Community, By::Operator).await?;
+    crate::delivery::ended::raise(&mut tx, By::Operator).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -106,7 +106,6 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
         sqlx::query(of_name).bind(name).execute(&mut *tx).await?;
     }
     ended(tx, &key).await?;
-    numbers::raise(tx, Of::Lines, By::Operator).await?;
     Ok(true)
 }
 
@@ -254,8 +253,7 @@ pub(crate) async fn erase(
         true => By::Member(chain.account()),
         false => By::Operator,
     };
-    numbers::raise(tx, Of::Lines, by).await?;
-    numbers::raise(tx, Of::Community, by).await?;
+    crate::delivery::ended::raise(tx, by).await?;
     Ok(true)
 }
 

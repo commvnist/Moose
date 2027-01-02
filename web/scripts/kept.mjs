@@ -15,11 +15,9 @@ const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
   ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,server-holds,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,safety-number,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
-    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,line-space,way password,vault-id")
+    .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
     .concat(",vault-renewed,vault-wrap device,account seal")
-    // A conversation's masks (crates/log/src/community/masks.rs, crates/identity/src/proof.rs, crates/log/src/names.rs).
-    .concat(",mask-consent,conversation-proof,name proof")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
     // What closed apps are woken by (crates/crypto/src/wake.rs).

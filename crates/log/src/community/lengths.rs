@@ -55,8 +55,6 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             kind: _,
             names_key_id,
             sealed_name,
-            root: _,
-            devices: _,
             sealed_own_name,
         }) => {
             at_most(names_key_id, KEY_ID_BYTES, "names key id")?;
@@ -107,8 +105,6 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             steps: _,
             code_proof: _,
             code_hash,
-            root: _,
-            devices: _,
             sealed_name,
         }) => {
             sealed(sealed_name, Field::Nickname)?;
@@ -121,8 +117,8 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             sealed_nickname,
         }) => sealed(sealed_nickname, Field::Nickname),
         // Nothing of any length that replay takes: ids, keys, an account's
-        // steps, a mask's keys, a card or lists it checks item by item, hashes
-        // of names (`hashed`); or a kind no log takes.
+        // steps, a card or lists it checks item by item, hashes of names
+        // (`hashed`); or a kind no log takes.
         C::SetMemberRoles(_)
         | C::CreateCategory(_)
         | C::EditCategory(_)
@@ -142,7 +138,6 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::Timeout(_)
         | C::DeleteMessage(_)
         | C::Account(_)
-        | C::MaskDevices(_)
         | C::HubMove(_)
         | C::ReplicaSet(_)
         | C::LostBranch(_)
