@@ -134,7 +134,7 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
   );
 }
 
-function GettingBackIn({ home, screen, covered, onOpen }: { home: HomeScreen; screen: Screen; covered: boolean; onOpen: (open: Open) => void }) {
+function GettingBackIn({ screen, covered, onOpen }: { screen: Screen; covered: boolean; onOpen: (open: Open) => void }) {
   return (
     <>
       <Setting name="Password" about="What you sign in with on a new device.">
@@ -223,7 +223,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     <>
       <Standing screen={screen} onFix={fix} />
       {heading("keys", "Getting back in")}
-      {home ? <GettingBackIn home={home} screen={screen} covered={open !== null} onOpen={setOpen} /> : waits}
+      {home ? <GettingBackIn screen={screen} covered={open !== null} onOpen={setOpen} /> : waits}
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />

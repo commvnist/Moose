@@ -412,8 +412,8 @@ async fn a_device_taken_off_by_any_route_does_not_come_back() {
             _ => {
                 let new = Person::new();
                 let address = format!("owner@{DOMAIN}");
-                let change = key_change(&a.owner, &new, &address, &a.owner.recovery, Some("new"));
-                assert_eq!(rotate(http, &a.laptop, &change).await.0.status, 204);
+                let change = key_change(&a.owner, &new, &address, &a.owner.recovery, "new");
+                assert_eq!(rotate(http, &a.laptop, &change).await.status, 204);
                 let proved: Option<Vec<u8>> =
                     a.read("SELECT proved_device FROM account_sessions").await;
                 assert_eq!(proved, None, "its new key is still to be shown");

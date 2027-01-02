@@ -1276,7 +1276,6 @@ function keeping<T>(job: () => Promise<T>): Promise<T> {
 /// Whether the system's key store may be given this device's key to keep, or
 /// what stands in the way, but for the store itself.
 function keepable(): KeyStoreState | null {
-  const at = globalStore();
   if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
   if (saved.home !== location.host || movedTo()) return "moved";
   if (!saved.keyStore) return "password";

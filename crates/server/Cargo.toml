@@ -54,4 +54,5 @@ moose-core = { workspace = true, features = ["spoiling"] }
 moose-e2ee = { workspace = true, features = ["spoiling"] }
 moose-client.workspace = true
 moose-bot.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

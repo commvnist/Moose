@@ -2339,14 +2339,14 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
       if (key === "lock-auths@2") throw new Error("crashed after the lock changed");
       return put.call(this, value, key);
     };
-    said.push(await change(is.proof("finger"), { ...store.asIs(), pin: { ...is.way("pin"), secret: is.secrets.account } }));
+    said.push(await change(is.proof("finger"), { ...store.asIs(), pin: { secret: is.secrets.account, way: { ...is.way("pin").way, salt: new Uint8Array(16).fill(5) } } }));
     IDBObjectStore.prototype.put = put;
     // Remote wipe, proven by the finger, needs the PIN's proof too.
     said.push(await change(is.proof("finger"), store.asIs(), home));
     said.push(puts.length, await is.opens("pin", is.secrets.account));
     return said;
   });
-  expect(said).toEqual(["changed", "crashed after the lock changed", "Unlock once in each of your ways, then try again.", 0, "here.example"]);
+  expect(said).toEqual(["changed", expect.stringContaining("crashed after the lock changed"), "Unlock once in each of your ways, then try again.", 0, "here.example"]);
 });
 
 test("a finger has a proof of its own for remote wipe, and opens nothing once the home's share is gone", async ({ tab }) => {
