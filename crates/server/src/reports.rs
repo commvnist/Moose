@@ -17,9 +17,9 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
 use crate::Outgoing;
-use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
+use crate::bus::Events;
 use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::told;

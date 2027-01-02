@@ -10,14 +10,13 @@ use std::sync::{Arc, Weak};
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use moose_log::community::Community;
-use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
+use crate::bus::Events;
 use moose_log::community::Hub;
 
 /// Pulls back the space times a clock that was ahead set to times which are
@@ -234,9 +233,8 @@ impl Spaces {
     }
 
     /// The space, if it exists: one not loaded here is read from the
-    /// database. Another process may have made it, and a copy is stored as
-    /// complete, which its members may tell others, before this one serves
-    /// it. One deleted anywhere is dropped.
+    /// database: a copy is stored as complete, which its members may tell
+    /// others, before it is served. One deleted anywhere is dropped.
     pub async fn get(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
         if let Some(service) = self.map.read().await.get(&space) {
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
@@ -280,18 +278,8 @@ impl Spaces {
             return Ok(None);
         };
         let service = self.replay(row).await?;
-        // Another process may have stored who appears offline since it was
-        // read, and told of it before this one serves the space: read again
-        // once it does, and nobody is shown until then.
-        let shared = self.events.is_shared();
-        if shared {
-            service.statuses.unread();
-        }
         self.map.write().await.insert(space, service.clone());
         self.events.membership_changed();
-        if shared {
-            crate::status::read_again(&self.pool, &service).await;
-        }
         Ok(Some(service))
     }
 
@@ -333,68 +321,6 @@ impl Spaces {
         .await?)
     }
 
-    /// Catches up every space loaded here with entries other processes
-    /// stored, in one query, and drops those another process deleted.
-    pub async fn sync_all(&self) -> Result<(), ServerError> {
-        let loaded = self.all().await;
-        if loaded.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<i64> = loaded.iter().map(|s| s.space() as i64).collect();
-        type Row = (i64, Option<i64>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT s.id, (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id),
-                    s.landed, s.superseded, s.lost_side
-             FROM spaces s WHERE s.id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut superseded = HashMap::new();
-        let mut lost_sides = HashMap::new();
-        let stored: HashMap<u64, (Option<u64>, bool)> = rows
-            .into_iter()
-            .map(|(id, head, landed, side, lost)| {
-                if let Some(side) = side.and_then(|b| pb::Superseded::decode(b.as_slice()).ok()) {
-                    superseded.insert(id as u64, side);
-                }
-                if let Some(lost) = lost.and_then(|b| pb::LostBranch::decode(b.as_slice()).ok()) {
-                    lost_sides.insert(id as u64, lost.entries);
-                }
-                (id as u64, (head.map(|h| h as u64), landed))
-            })
-            .collect();
-        // A failover's split another process settled.
-        for service in &loaded {
-            service.adopt_superseded(superseded.remove(&service.space()));
-            service
-                .adopt_lost_side(lost_sides.remove(&service.space()))
-                .await;
-        }
-        // One space that fails holds up none of the others.
-        for service in &loaded {
-            let found = stored.get(&service.space());
-            let synced = service
-                .sync_to(
-                    found.and_then(|(head, _)| *head),
-                    found.map(|(_, landed)| *landed),
-                )
-                .await;
-            if let Err(e) = match synced {
-                Ok(()) => service.purge_if_deleted_elsewhere().await,
-                Err(e) => Err(e),
-            } {
-                tracing::warn!(error = %e, space = service.space(), "catching up with a conversation failed; retrying within 5 seconds");
-            }
-        }
-        // A deleted space stays until what writes here stored for it is gone.
-        self.map
-            .write()
-            .await
-            .retain(|_, s| !s.is_deleted() || !s.is_purged());
-        Ok(())
-    }
-
     /// The space if this process has it loaded, deleted or not.
     pub async fn loaded(&self, space: u64) -> Option<Arc<CommunityService>> {
         self.map.read().await.get(&space).cloned()
@@ -426,11 +352,11 @@ impl Spaces {
         hosted
     }
 
-    /// Loads the communities another process took in and this one hasn't
-    /// served yet; whether all here can be read.
+    /// Loads the communities set aside as they didn't replay, should they
+    /// now; whether all here can be read.
     pub(crate) async fn load_communities(&self) -> Result<bool, ServerError> {
         let whole = self.set_aside.lock().expect("set aside lock").is_empty();
-        if whole && !self.events.is_shared() {
+        if whole {
             return Ok(true);
         }
         let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -454,8 +380,8 @@ impl Spaces {
         self.map.read().await.values().cloned().collect()
     }
 
-    /// Every space stored, those only other processes have served so far
-    /// among them, for what must miss none: an error if one can't be read.
+    /// Every space stored, those not loaded yet among them, for what must miss
+    /// none: an error if one can't be read.
     pub async fn all_stored(&self) -> Result<Vec<Arc<CommunityService>>, ServerError> {
         let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM spaces WHERE {SERVED} ORDER BY id"
@@ -588,10 +514,8 @@ impl Spaces {
                 tracing::warn!(error = %e, space, "a conversation is still set aside; trying again in an hour");
             }
         }
-        // Spaces other processes made since this one started, which no client
-        // here opened, are judged here too: the process that made one may
-        // have stopped for good. So is one made as the database went away,
-        // whose maker never heard of it.
+        // A space made as the database went away, whose maker never heard of
+        // it, is judged here too.
         let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM spaces WHERE {SERVED}"
         )))

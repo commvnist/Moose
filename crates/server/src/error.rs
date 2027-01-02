@@ -147,8 +147,6 @@ pub enum ServerError {
     /// A conversation whose stored log doesn't replay (spaces.rs).
     #[error("space {0} is set aside, since its stored log doesn't replay")]
     SetAside(u64),
-    #[error("Valkey at MOOSE_VALKEY_URL: {0}")]
-    Valkey(String),
     #[error(
         "another moosed serves this database, and only one may. Stop the other one, or give this one a database of its own"
     )]

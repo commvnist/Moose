@@ -254,7 +254,7 @@ impl Underway {
     fn warn(&self, what: &'static str) {
         if self.told.first(what, Instant::now()) {
             tracing::warn!(
-                "{what} at once; the slowest end early, and their apps try again. If nobody is flooding this server, run more server processes (MOOSE_PROCESSES)"
+                "{what} at once; the slowest end early, and their apps try again. If nobody is flooding this server, it is too small for those who use it"
             );
         }
     }

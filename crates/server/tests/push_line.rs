@@ -1,7 +1,6 @@
 //! The Android app's own line to its home (docs/design/0011): the pushes a
 //! phone gets over a connection it keeps open, end to end against a real
-//! PostgreSQL (MOOSE_TEST_DATABASE_URL), and between processes through
-//! Valkey (MOOSE_TEST_VALKEY_URL).
+//! PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 
@@ -367,34 +366,6 @@ async fn guesses_at_line_tokens_are_limited_by_the_network() {
         }
     }
     assert!(limited, "200 guesses at once were all looked up");
-}
-
-#[tokio::test]
-async fn a_push_taken_in_by_one_process_reaches_a_line_at_another() {
-    let pool = fresh_database().await;
-    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let start = async || {
-        let valkey = valkey.clone();
-        TestServer::start_configured(pool.clone(), move |c| c.valkey_url = Some(valkey)).await
-    };
-    let (a, b) = (start().await, start().await);
-    let phone = Phone::new(&a, "erin").await;
-    let mut line = phone.listen().await;
-    let token = phone.wake_token().await;
-    let body = json!({ "wakes": [{ "token": token, "kind": "message" }] });
-    let elsewhere = format!("http://{}/v1/push/wake", b.addr);
-    let answer = phone.http.post(elsewhere).json(&body).send().await.unwrap();
-    assert_eq!(answer.status(), 200);
-    line.soon().await;
-    // And a line opened there ends the one here.
-    let there = Phone {
-        base: format!("http://{}", b.addr),
-        http: phone.http.clone(),
-        token: phone.token.clone(),
-        line: phone.line.clone(),
-    };
-    let _new = there.listen().await;
-    line.ends().await;
 }
 
 #[tokio::test]

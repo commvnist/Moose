@@ -4,10 +4,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use moose_identity::address::Host;
-use moose_log::community::Hub;
 use moose_crypto::keys::Purpose;
 use moose_e2ee::status::SEALED_BYTES;
+use moose_identity::address::Host;
+use moose_log::community::Hub;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::{self as pb, Signed};
@@ -34,9 +34,7 @@ pub const CARD: u8 = 5;
 pub const LIST: u8 = 6;
 /// The header that says which door a request came through.
 pub const DOOR: u8 = 7;
-/// What another process of this server says of a status it stored.
-pub const NOTICE: u8 = 8;
-const PEER_KINDS: u8 = 9;
+const PEER_KINDS: u8 = 8;
 
 pub const HERE: &str = "home.example";
 pub const FROM: &str = "other.example";
@@ -93,20 +91,6 @@ pub fn peer(data: &[u8]) {
                     let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
                     assert!(bytes.len() == 32 && bytes.iter().all(hex));
                     reached("door");
-                }
-            }
-            NOTICE => {
-                if let Some((here, again)) = fuzzing::status_notice(bytes) {
-                    // Its last byte is 1 or anything else.
-                    let whose = bytes.len() - usize::from(here.is_some());
-                    assert_eq!(again.len(), bytes.len());
-                    assert_eq!(again[..whose], bytes[..whose]);
-                    assert_eq!(here, bytes.get(whose).map(|&b| b == 1));
-                    reached(if here.is_some() {
-                        "notice"
-                    } else {
-                        "notice of all"
-                    });
                 }
             }
             GRANT_HEADER => {

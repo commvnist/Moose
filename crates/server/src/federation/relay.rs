@@ -570,7 +570,6 @@ pub async fn listen(
     // Subscribed before the head is read, as a connection is, so no
     // event falls between them.
     let mut events = Hearing::new(app.events.subscribe(), r.session.identity, r.session.device);
-    let resets = app.events.resets();
     let returns = app.events.returns();
     let connected = events
         .during(Connected::new(
@@ -601,7 +600,7 @@ pub async fn listen(
         _connected: connected,
         _opened: opened,
     };
-    tokio::spawn(stream.run(first, events, resets, returns, revocations, tx));
+    tokio::spawn(stream.run(first, events, returns, revocations, tx));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -778,7 +777,6 @@ impl Stream {
         mut self,
         first: Bytes,
         mut events: Hearing,
-        mut resets: tokio::sync::watch::Receiver<u64>,
         mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
         mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::bus::Revoked>>,
         tx: mpsc::Sender<Bytes>,
@@ -813,7 +811,6 @@ impl Stream {
                     // Fell behind, or the server is stopping.
                     Err(_) => return,
                 },
-                _ = resets.changed() => return,
                 returned = returns.recv() => match returned {
                     Ok(r) if !r.names(
                         |space| *space == self.space,

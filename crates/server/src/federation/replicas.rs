@@ -1281,11 +1281,8 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
     Some(f)
 }
 
-/// Shows members reading replica `id` the entries it took, here and at the
-/// other processes, which would refuse what builds on them until they catch up
-/// by themselves.
+/// Shows members reading replica `id` the entries it took.
 async fn tell_readers(app: &App, id: u64) {
-    app.events.log_advanced(id);
     match app.spaces.get(id).await {
         Ok(Some(service)) => {
             if let Err(e) = service.sync().await {

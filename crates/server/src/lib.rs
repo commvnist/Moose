@@ -8,8 +8,8 @@
 pub mod account;
 pub use account::{came_back, device_lock, doors, helpers, link, operator, places};
 pub mod android;
-pub mod bus;
 pub mod calls;
+pub mod bus;
 pub use calls::tickets;
 pub mod community;
 pub use community::{log_allowance, spaces, takeovers};
@@ -104,7 +104,7 @@ pub enum Audience {
     Devices(Keys),
 }
 
-/// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
+/// Shared by the events that go to the same ones ([`bus::Events::send`]).
 pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
@@ -258,8 +258,6 @@ pub struct App {
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<moose_identity::address::Host>>,
     pub events: Arc<bus::Events>,
-    /// Valkey, when several processes serve the community.
-    pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
         std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
@@ -369,7 +367,7 @@ fn claim_link(config: &Config, token: &str) -> String {
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::open(config).await?;
     let community =
-        CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
+        CommunityService::load(pool, bus::Events::new(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| claim_link(config, &token)))
 }
@@ -383,21 +381,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
     came_back::settle(&pool).await?;
-    let (bus, events) = match &config.valkey_url {
-        Some(url) => {
-            // Processes that serve one community share its database, and
-            // its name keeps communities sharing one Valkey apart.
-            let database: String = sqlx::query_scalar("SELECT current_database()")
-                .fetch_one(&pool)
-                .await?;
-            let prefix = format!("moose:{}:{database}:", config.domain);
-            let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
-                .await
-                .map_err(|e| ServerError::Valkey(e.to_string()))?;
-            (Some(bus), events)
-        }
-        None => (None, bus::Events::local(EVENTS)),
-    };
+    let events = bus::Events::new(EVENTS);
     events.set_group_mode(config.group_mode);
     if !config.network_bans {
         CommunityService::forget_networks(&pool).await?;
@@ -434,7 +418,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         config.max_library_file_mb,
         config.media_max_gb,
         beside,
-        bus.clone(),
     )
     .await?;
     let places = places::Places::load(&config.media_dir)?;
@@ -455,7 +438,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
         events,
-        bus,
         sign_ins: gateway::SignInLimits::default(),
         allowances: Arc::default(),
         signing_in: Arc::default(),
@@ -858,12 +840,8 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
 /// Whether this process can serve, and nothing more: Docker and Caddy act on
 /// it, and anyone can ask. What the owner should know is in health.rs.
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
-    let trouble = if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        Some("cut off from the other processes through Valkey".to_string())
-    } else {
-        let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
-        asked.err().map(|e| format!("database unreachable: {e}"))
-    };
+    let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
+    let trouble = asked.err().map(|e| format!("database unreachable: {e}"));
     // Asked every few seconds, so each outage is logged once.
     if app.unable.now(trouble.is_some()) {
         match &trouble {
@@ -882,7 +860,8 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
 /// read, since those it lists would go too.
 pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     let spaces = app.spaces.all_stored().await?;
-    // With the members other processes took in since.
+    // With every entry stored, one whose commit the database gave no answer
+    // to among them.
     app.community.sync().await?;
     for space in &spaces {
         space.sync().await?;
@@ -899,7 +878,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
 
 /// How long requests under way are waited for as the server stops: a slow
 /// phone's download could take it past the 10 seconds Docker gives it, which
-/// then ends it before it told the other processes and noted the time.
+/// then ends it before it noted the time.
 const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 type Running = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -911,7 +890,6 @@ pub async fn serve(
     app: Arc<App>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
     let kept = |what, run: fn(Arc<App>) -> Running| {
         let app = app.clone();
@@ -1022,6 +1000,11 @@ pub async fn serve(
                     )
                     .await;
                     step("forgetting allowances", allowances::expire(&expiring.pool)).await;
+                    step(
+                        "forgetting what was sent long ago",
+                        media::sent::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
                     step(
                         "forgetting spent send tokens",
                         sealed::expire(&expiring.pool, gateway::now_seconds()),
@@ -1137,7 +1120,6 @@ pub async fn serve(
         }
     });
     // The files of messages people delete go at once, not within the hour.
-    // Where another process took the deletion, its own loop does this.
     let emptying = app.clone();
     let emptied = keep_running("deleting deleted messages' files", move || {
         let emptying = emptying.clone();
@@ -1179,7 +1161,7 @@ pub async fn serve(
             }
         }
     });
-    // Replicas kept here, followed by every process.
+    // Replicas kept here.
     let replicas = kept("following replicas", |app| Box::pin(replicas::follow(app)));
     // The servers each failover that landed here names, told until each
     // answers.
@@ -1254,7 +1236,6 @@ pub async fn serve(
             Ok(())
         }
     };
-    bus::leave(&app_for_leave).await;
     expiry::note(&app_for_leave).await;
     expiry.abort();
     disappear.abort();
@@ -1279,7 +1260,7 @@ pub async fn serve(
     missing.abort();
     claims.abort();
     files.abort();
-    for task in bus.into_iter().chain(calls) {
+    for task in calls {
         task.abort();
     }
     result

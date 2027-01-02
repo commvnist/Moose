@@ -234,6 +234,7 @@ nobody more.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
+| `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
 | `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
@@ -262,7 +263,7 @@ nobody more.
 |---|---|---|---|
 | `server_key` | `id`, `seed`, `created_at` | The server's own secret key. Whoever has it can pass for the server. | For ever. |
 | `token_key` | `id`, `secret`, `created_at` | The secret that it makes sending tokens with. | For ever. |
-| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its processes, its clock, and when a backup was last put back. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
+| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its clock, and when a backup was last put back. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
 | `server_alive` | `id`, `at` | When the server last ran. | It is replaced each minute. |
 | `host_troubles` | `kind`, `since`, `told_at` | What is wrong with the machine, since when, and when the owner was told. | It is mended. |
 | `host_asks` | `wish`, `asked_at` | When someone who may last asked for a backup or an update from the app. Not who. | The next time. |
@@ -287,22 +288,20 @@ stay for months.
 
 ### Only in memory
 
-These are in the memory of the server and of Valkey beside it. They are never
-written to a disk, and are gone when those restart:
+These are in the server's memory. They are never written to a disk, and are
+gone when it restarts:
 
 - who is connected now, with which device, and who is online, away or not to be
   disturbed;
 - the network address of each connection, and counts for each network that keep
   anyone from asking too often;
-- how many megabytes of files each person sent in conversations in the last 30
-  to 60 days;
 - the key to the marks that stand for a device or a person in
   `keyring_answers` and in `blobs`.
 
 ### Backups
 
 A backup holds all that is listed above, as it was when the backup was made,
-other than the contents of `allowances`, `free_tokens`, `spent_tokens` and
+other than the contents of `allowances`, `sent_sums`, `free_tokens`, `spent_tokens` and
 `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
 signed in from.

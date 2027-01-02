@@ -345,7 +345,7 @@ pub async fn issue(
         }
         asked.push(class);
     }
-    community.catch_up().await?;
+    community.refuse_moved().await?;
     // Read before judging entitlement: an entry that narrows rights after
     // this read makes these tokens stale, never ones judged before it.
     let rights = community.rights().await;

@@ -13,8 +13,8 @@ use moose_proto::v1 as pb;
 use crate::peer::{self, PeerHeader};
 use crate::webhooks::Posted;
 use crate::{
-    account, bus, calls, device_lock, doors, failover, gateway, helpers, identity, inbox, link,
-    media, moves, network, push, relay, sealed, servers, status, tickets,
+    account, calls, device_lock, doors, failover, gateway, helpers, identity, inbox, link, media,
+    moves, network, push, relay, sealed, servers, status, tickets,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -196,13 +196,6 @@ pub fn copied_statuses(state: &Community, page: pb::PeerStatuses) -> Vec<StoredS
     let rows = all.members.into_iter().zip(all.hidden).zip(sealed);
     rows.map(|((member, hidden), (tag, sealed))| (member, hidden, tag, sealed))
         .collect()
-}
-
-/// What another process says of a status it stored, and that written again.
-pub fn status_notice(body: &[u8]) -> Option<(Option<bool>, Vec<u8>)> {
-    let (space, of) = bus::read_status_notice(body)?;
-    let again = bus::status_notice(space, of.as_ref().map(|(who, here)| (who, *here)));
-    Some((of.map(|(_, here)| here), again))
 }
 
 /// Until when a body quiets an account's pushes, as stored.

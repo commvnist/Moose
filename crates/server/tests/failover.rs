@@ -2,7 +2,7 @@
 //! home that keeps a replica, and once the link is back the split settles
 //! by the shared rule at every server holding a copy; three real servers
 //! on real PostgreSQL (MOOSE_TEST_DATABASE_URL), the hub reached through
-//! a link the test cuts. One needs a Valkey (MOOSE_TEST_VALKEY_URL).
+//! a link the test cuts.
 
 mod common;
 
@@ -4782,98 +4782,6 @@ async fn a_copy_that_ends_at_any_write_as_it_follows_or_takes_over_loses_nothing
     let each = (1..=all).step_by(step as usize);
     let mut each = futures_util::stream::iter(each.map(ends_at_a_write_on_the_way)).buffered(6);
     while each.next().await.is_some() {}
-}
-
-/// Servers of several processes each follow one that took over, and take over
-/// in turn, as one of a single process does: whichever of them its members are
-/// at, all are told, no text is lost or doubled, and no number is given twice.
-#[tokio::test]
-async fn servers_of_several_processes_follow_and_take_over_as_one() {
-    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL")
-        .expect("set MOOSE_TEST_VALKEY_URL, as tests/fanout.rs has it");
-    let shared = |_: usize, _: &[TestServer], c: &mut Config| c.valkey_url = Some(valkey.clone());
-    let mut t = took_over_once(false, 0, shared, async |_| ()).await;
-    let beside = async |of: &TestServer| {
-        let config = of.app.config.clone();
-        TestServer::start_configured(of.pool.clone(), |c| *c = config).await
-    };
-    let (b, c) = (beside(&t.all[1]).await, beside(&t.all[2]).await);
-    let (channel, epoch, at_c) = (t.chat.channel, t.epoch, t.at_c);
-    async fn at(server: &TestServer, person: &Person, called: &str, space: u64) -> Client {
-        let document = person.document_at(called, 1);
-        let (mut client, _) = Client::login_with(server, person, document).await;
-        client.open_space(space).await.unwrap();
-        client
-    }
-    // Each tries until it is taken, as apps do.
-    async fn all_sent(mut client: Client, texts: Vec<pb::SendMessage>) -> (Client, Vec<u64>) {
-        let mut given = Vec::new();
-        for text in texts {
-            let since = std::time::Instant::now();
-            given.push(loop {
-                match sent(&mut client, text.clone()).await {
-                    Ok(id) => break id,
-                    Err(e) => assert!(since.elapsed() < Duration::from_secs(20), "{e:?}"),
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            });
-        }
-        (client, given)
-    }
-    let some = |numbers: std::ops::Range<u8>| -> Vec<pb::SendMessage> {
-        numbers.map(|n| text_of(channel, epoch, n)).collect()
-    };
-
-    let one = at(&t.all[1], &t.chat.bob, "bob@b.example", t.at_b).await;
-    let other = at(&b, &t.chat.bob, "bob@b.example", t.at_b).await;
-    // The third again, by both.
-    let (one, other) = tokio::join!(
-        all_sent(one, [some(3..4), some(20..40)].concat()),
-        all_sent(other, [some(3..4), some(40..60)].concat())
-    );
-    assert_eq!(one.1[0], other.1[0]);
-    let mut expected = texts(&t.all[1], t.at_b).await;
-    assert_eq!(expected.len(), 2 + 1 + 40);
-    until("c's copy to follow", || async {
-        texts(&t.all[2], at_c).await == expected
-    })
-    .await;
-    drop((one.0, other.0));
-    b.stop().await;
-    t.all.remove(1).stop().await;
-    let first = &t.all[1];
-    until_out_of_reach(first, at_c).await;
-    a_week_on(first).await;
-
-    let here = at(first, &t.carol, "carol@c.example", at_c).await;
-    let mut there = at(&c, &t.carol, "carol@c.example", at_c).await;
-    let mut listening = at(first, &t.carol, "carol@c.example", at_c).await;
-    let moved = failover_entry_naming(&mut there, &t.carol, C, at_c, B).await;
-    let taking = async {
-        there.submit(moved).await.unwrap();
-        all_sent(there, some(60..80)).await
-    };
-    let ((_, one), (_, other)) = tokio::join!(all_sent(here, some(80..100)), taking);
-    let given: std::collections::BTreeSet<u64> = one.iter().chain(&other).copied().collect();
-    assert_eq!(given.len(), 40);
-    assert!(given.iter().all(|id| *id > t.given[4]));
-    expected.extend((3..5).map(|n| (t.given[n], vec![n as u8 + 1; 32])));
-    expected.extend((80..100).zip(&one).map(|(n, id)| (*id, vec![n; 32])));
-    expected.extend((60..80).zip(&other).map(|(n, id)| (*id, vec![n; 32])));
-    assert_eq!(texts(first, at_c).await, expected);
-    assert!(aside(first, at_c).await.is_empty());
-    let mut left = given;
-    while !left.is_empty() {
-        let id = listening.event_where(|e| match e {
-            pb::event::Event::Message(m) => Some(m.id),
-            _ => None,
-        });
-        left.remove(
-            &tokio::time::timeout(Duration::from_secs(10), id)
-                .await
-                .expect("all are told"),
-        );
-    }
 }
 
 /// While what was set aside comes back, people's apps already send: new texts,

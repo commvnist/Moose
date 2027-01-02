@@ -709,8 +709,8 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     }
 }
 
-/// Two processes that start on one database at the same moment, as after an
-/// install with `MOOSE_PROCESSES`, both start: while one waits for the
+/// Two processes that start on one database at the same moment, as a command
+/// run beside the server may, both start: while one waits for the
 /// other's migrations it holds nothing that an index built there waits for.
 #[tokio::test]
 async fn processes_starting_at_once_on_an_empty_database_all_start() {

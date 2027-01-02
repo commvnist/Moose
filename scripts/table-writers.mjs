@@ -47,6 +47,7 @@ const DYNAMIC_TABLES = {
 /// Every SQL table and the one service that owns its writes.
 const OWNERS = {
   allowances: "operations",
+  sent_sums: "media",
   free_tokens: "delivery",
   read_passes: "media",
   account_admissions: "account",

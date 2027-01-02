@@ -452,29 +452,16 @@ impl Client {
         server: &TestServer,
         header: Option<(&'static str, &str)>,
     ) -> (Self, pb::Challenge) {
-        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
         if let Some((name, value)) = header {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        let socket = loop {
-            // In a box, so that no caller's stack has to hold all of it.
-            let connects = Box::pin(tokio_tungstenite::connect_async(request.clone()));
-            match connects.await {
-                Ok((socket, _)) => break socket,
-                // A process that can't reach Valkey says so until it knows
-                // that no other serves the community. Apps come again too.
-                Err(Error::Http(refused))
-                    if refused.status() == 503 && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => panic!("{e:?}"),
-            }
-        };
+        // In a box, so that no caller's stack has to hold all of it.
+        let connects = Box::pin(tokio_tungstenite::connect_async(request));
+        let (socket, _) = connects.await.unwrap();
         let mut client = Client {
             socket,
             next_id: 1,
