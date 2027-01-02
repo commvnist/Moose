@@ -1568,13 +1568,14 @@ fn links_after_restore_lead_over_the_steps_that_are_lost() {
         panic!("no link over the steps that are lost");
     };
     assert_eq!((link.from_epoch, link.to_epoch), (7, 1_000));
-    // Further up than a channel's first step none leads over anything.
+    // Where whoever began the group was alone at the first step, the second
+    // leads over that too: nobody else has its key.
     group.uncarry(20).unwrap();
     group.carry(20, 999, 0, vec![HeldKey::confirmed(7, old)]);
-    assert!(matches!(
-        group.judge_links(0, 20, 1_000, &[]),
-        LinkFound::Unknown
-    ));
+    let LinkFound::Lacking(link) = group.judge_links(0, 20, 1_000, &[]) else {
+        panic!("no link over the step at which one person was alone");
+    };
+    assert_eq!((link.from_epoch, link.to_epoch), (7, 1_000));
 }
 
 #[test]
