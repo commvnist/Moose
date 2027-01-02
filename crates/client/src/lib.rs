@@ -45,8 +45,8 @@ pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
 pub use outbox::passes::ReadPass;
-pub use outbox::sealed::Signing;
-use outbox::sealed::{DeletionPlan, Pay, TextPlan};
+use outbox::sealed::{DeletionPlan, Pay, TextPlan, Word};
+pub use outbox::sealed::{Question, Signing};
 pub use presence::{Source, Wish};
 
 use std::borrow::Cow;
@@ -260,7 +260,7 @@ const MAX_UNKNOWN_CHANNELS: usize = 16;
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// What a person is told before a deletion goes signed in.
-const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
+
 /// Why an edit wasn't saved whose message was then deleted, but stayed.
 const EDIT_HELD: &str = "You deleted the message before it was sent, and the message wasn't deleted. To delete it after all, cancel this first.";
 /// What a person is told when a server's community isn't the one their
@@ -589,9 +589,6 @@ pub enum Event {
         channel: Id,
         id: u64,
         message: String,
-        /// It could only go signed in, which tells the server who sent the
-        /// message: asked for again with [`Signing::IfNeeded`], it goes.
-        ask: bool,
     },
     /// This member's edit won't be sent, `message` saying why: the message
     /// it names stands as it was.
@@ -1157,6 +1154,8 @@ enum Pending {
     Call(call::PendingCall),
     Upload {
         handle: u64,
+        /// The person agreed that it goes with their name.
+        agreed: bool,
         /// The file, where it was paid for with tokens.
         sealed: Option<Box<outbox::sealed::Upload>>,
     },
@@ -1317,6 +1316,14 @@ struct Queued {
     /// The person agreed that it goes signed in, with no slow mode to
     /// explain why ([`Engine::send_signed`]).
     agreed: bool,
+    /// What it waits for, where the server gave no tokens for it; how many its
+    /// last try was too long for; and how often the server refused them. None
+    /// of it is kept over a restart, nor is the next.
+    lacks: Option<outbox::sealed::Lacks>,
+    needs: usize,
+    refusals: u8,
+    /// The person said that it waits until it can go without their name.
+    held_back: bool,
     /// The attach secret of each of its files, empty for one uploaded signed
     /// in; none where all were.
     secrets: Vec<Vec<u8>>,
@@ -1346,6 +1353,10 @@ impl Queued {
             quiet: false,
             lasting: Lasting::default(),
             agreed: false,
+            lacks: None,
+            needs: 0,
+            refusals: 0,
+            held_back: false,
             secrets: Vec::new(),
             set: Vec::new(),
         }
@@ -1492,6 +1503,10 @@ impl Queued {
                 since: q.target_time,
             },
             agreed: q.agreed_signed,
+            lacks: None,
+            needs: 0,
+            refusals: 0,
+            held_back: false,
             secrets: q.attach_secrets,
             set: q.set,
         }

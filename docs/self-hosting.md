@@ -1279,7 +1279,7 @@ Who wrote a community's message it normally doesn't know (README.md, "Who
 wrote a message"). It keeps the sender of a pin list and of a bot's
 post. Of a library it keeps which files form one release, and not who published
 them. Of any text sent signed in,
-in slow mode or over the sending limit, say, it sees the sender as it arrives
+in slow mode or where its writer agreed to it, it sees the sender as it arrives
 and doesn't keep it. In slow mode it notes until when a member can't write
 again in that channel, under a hash, and deletes that once the time is over.
 It also keeps which messages
@@ -1408,19 +1408,21 @@ one device. It sees nothing else. The server learns which members
 each message mentions, so it can wake them; it stores none of it. In a
 community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each
-member may send some 30 such messages an hour without their name, and a new
-member 5; the app sends any more signed in. The server wakes nobody for a
-mention that comes with neither.
+member may send up to 40 such messages an hour, and a new member 12; the next
+waits in the app and goes by itself. The server wakes nobody for a mention that
+doesn't pay for it.
 
-Each member may also send 600 texts an hour in a community, and a new member
-200: one who joined less than 24 hours ago and has no role. A text counts as
+Each member may also send 300 texts an hour in one channel and 2,400 in a
+community, whichever of their devices they use. A new member, one who joined less
+than 24 hours ago and has no role, may send 100 and 1,200. A text counts as
 one for each 4 KiB begun, and one that changes how a post is listed as four
-more. One over the limit waits in the app and goes by itself, signed in, so the
-server sees its sender, and doesn't keep it. Bots,
-deletions and conversations are not counted. This and the other hourly limits
+more. It is counted as the app fetches what it sends with, and every app fetches
+9 for each channel as it starts and each hour, so somebody can send a little less
+than that. One over the limit waits in the app and goes by itself in the next
+hour. Bots, deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
-each is only when it will be whole again, for an hour at most (a day for
-invites), under a hash that the database alone can't tie to a member, and
+each is only how much was used this hour or when it will be whole again, for an
+hour at most (a day for invites), under a hash that the database alone can't tie to a member, and
 backups leave it out.
 
 A device that is connected gets messages directly and isn't woken. When one

@@ -105,6 +105,7 @@ fn an_hour_of_tokens_is_small_on_the_wire() {
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             }
         };
         answered_bytes(&Reply::SendTokens(pb::SendTokens {
@@ -146,6 +147,7 @@ fn issue(key: &TokenKey, info: &[u8], blinded: &[Vec<u8>]) -> Issued {
     Issued {
         evaluated: evaluated.collect(),
         proof: result.proof.serialize().to_vec(),
+        ..Default::default()
     }
 }
 

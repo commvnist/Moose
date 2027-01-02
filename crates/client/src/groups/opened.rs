@@ -949,7 +949,7 @@ pub(crate) mod tests {
         let head = r.log().head_sequence;
         assert!(r.send_queued(head).is_none());
         let named = [(7, [1; 16])];
-        r.e.delete_message(channel, &named, None, crate::Signing::IfNeeded, now);
+        r.e.delete_message(channel, &named, None, crate::Signing::Never, now);
         let queued = &mut r.e.outbox_mut().queue_mut(channel);
         if let Some(Outgoing::Text(deletion)) = queued.back_mut() {
             deletion.signed = true;

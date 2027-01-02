@@ -44,6 +44,7 @@ fn given(r: &Read, key: &TokenKey, ended: u64, period: u64) -> pb::SendTokens {
         pb::IssuedTokens {
             evaluated: issued.evaluated,
             proof: issued.proof,
+            ..Default::default()
         }
     });
     pb::SendTokens {

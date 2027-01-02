@@ -24,6 +24,15 @@ const KEEP_OPEN_MS: u64 = 60_000;
 
 pub type Reference = [u8; 16];
 
+/// The person agrees that what can only go with their name does.
+fn agree_to_sign(engine: &mut Engine, now: u64) {
+    for (channel, _) in engine.text_channels() {
+        if engine.asks_to_sign(channel).is_some() {
+            engine.send_signed(channel, now);
+        }
+    }
+}
+
 /// A message as a device shows it.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -468,6 +477,7 @@ impl Device {
             if seat.engine.next_wakeup().is_some_and(|at| at <= now) {
                 seat.engine.tick(now);
             }
+            agree_to_sign(&mut seat.engine, now);
         }
         moved
     }

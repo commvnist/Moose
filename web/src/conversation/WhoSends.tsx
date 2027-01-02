@@ -1,5 +1,5 @@
-// What is said over the message field of who sends: the server asks to see who
-// wrote what waits here, or messages came that can't be opened, which whoever
+// What is said over the message field of who sends: what waits here can only go
+// with the person's name, or messages came that can't be opened, which whoever
 // moderates is told.
 
 import { useEffect, useState } from "react";
@@ -25,17 +25,28 @@ export function WhoSends({
   /// Takes back the messages of `keys`, which waited.
   onKeep: (keys: string[]) => void;
 }) {
-  const answer = (send: boolean) =>
-    orSay(client.request<{ keys: string[] } | null>({ op: "answerSigned", channel: channel.id, send }).then((back) => back && onKeep(back.keys)));
+  const answer = (answer: "send" | "wait" | "keep") =>
+    orSay(client.request<{ keys: string[] } | null>({ op: "answerSigned", channel: channel.id, answer }).then((back) => back && onKeep(back.keys)));
   return (
     <>
-      {channel.signedAsks && (
+      {channel.signedAsks === "asks" && (
         <div className="notice answered warning" role="status">
-          <span>This server wants to see who writes here, and slow mode is off. What you wrote waits: sending it tells this server that you wrote it.</span>
-          <button type="button" onClick={() => answer(true)}>
+          <span>The server gives no anonymous sending right now. Send this with your name?</span>
+          <button type="button" onClick={() => answer("send")}>
             Send
           </button>
-          <button type="button" onClick={() => answer(false)}>
+          <button type="button" onClick={() => answer("wait")}>
+            Wait
+          </button>
+        </div>
+      )}
+      {channel.signedAsks === "waits" && (
+        <div className="notice answered" role="status">
+          <span>What you sent here waits until it can go without your name.</span>
+          <button type="button" onClick={() => answer("send")}>
+            Send with my name
+          </button>
+          <button type="button" onClick={() => answer("keep")}>
             Keep as draft
           </button>
         </div>

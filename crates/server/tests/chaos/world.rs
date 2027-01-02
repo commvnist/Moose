@@ -511,13 +511,8 @@ impl World {
                 named.push((other.id, *reference));
             }
         }
-        seat.engine.delete_message(
-            channel,
-            &named,
-            row.thread,
-            Signing::IfNeeded,
-            clock::now_ms(),
-        );
+        seat.engine
+            .delete_message(channel, &named, row.thread, Signing::Never, clock::now_ms());
     }
 
     pub fn attach(&mut self, device: usize, place: usize, channel: u64, text: String) {

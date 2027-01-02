@@ -12,28 +12,43 @@ use super::ended::{Ended, Judged};
 use super::sealed::Upload;
 use super::{Around, Outbox};
 use crate::out::Out;
-use crate::{Event, Notice, Pending, random_below};
+use crate::{Event, Keep, Notice, Pending, random_below};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 256;
 /// Tokens it may ask for in all of them.
 const MAX_TOKENS: usize = 2048;
 /// Tokens that one text or file may take, a file so many MiB: what needs more
-/// goes signed in.
+/// goes only signed in, as the person says.
 const MOST_FOR_ONE: usize = 512;
-/// Tokens fetched for each channel at the hour and after rights narrow.
-const FIXED_BATCH: usize = 2;
+/// SEND tokens fetched for each channel at the hour, at sign-in and after
+/// rights narrow. All that is fetched then is the same for every device.
+const FIXED_BATCH: usize = 8;
 /// CONTROL tokens fetched then for each channel: a deletion takes one.
 const FIXED_CONTROL_BATCH: usize = 1;
 /// SEND_FILES and MENTION_ALL tokens fetched then for each channel they may
 /// be used in.
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
-const FIXED_MENTION_BATCH: usize = 2;
+const FIXED_MENTION_BATCH: usize = 3;
 /// UPLOAD tokens fetched then: one pays for a MiB.
 const FIXED_UPLOAD_BATCH: usize = 8;
-/// Tokens a channel is topped up with at least when it runs out.
-pub(super) const TOP_UP: usize = 4;
+/// Channels whose tokens are asked for with those of the channel somebody
+/// writes in, where this device holds none of any yet: which of them it was
+/// for doesn't show.
+pub(super) const DECOYS: usize = 5;
+/// The looks: every ten minutes but at the hour, each up to two minutes later,
+/// a device asks for more of what it holds less than half of.
+const LOOK_EVERY_MS: u64 = 10 * 60 * 1000;
+const LOOKS: u64 = 5;
+const LOOK_WINDOW_MS: u64 = 2 * 60 * 1000;
+/// A look that is later than this, as a device slept, is left out.
+const LOOK_LATE_MS: u64 = 60 * 1000;
+/// Answers in a row that may be for a moment that has passed, as an entry or the
+/// hour's turn got in between, before the person is asked.
+pub(super) const PASSED_ANSWERS: u8 = 2;
+/// The longest that the server may say to wait for more (seconds).
+const MOST_WAIT_SECONDS: u32 = 3600;
 /// The window after the hour, or after rights narrow, in which the fixed
 /// batches are fetched at a random moment (ms).
 pub(super) const WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -50,6 +65,37 @@ pub(super) const TOKENS_WAIT_MS: u64 = 30_000;
 /// Token keys other than this device's told of per connection: more say
 /// nothing new, and a member could name any number.
 const MAX_OTHER_KEYS_TOLD: usize = 8;
+
+/// How many tokens of `class` are asked for at once, and at a look, where the
+/// fixed ones are used up.
+pub(super) fn more_of(class: Class) -> usize {
+    match class {
+        Class::Send => 16,
+        Class::SendFiles | Class::Control => 4,
+        Class::Mention => FIXED_MENTION_BATCH,
+        Class::Upload => FIXED_UPLOAD_BATCH,
+        // Of those few hours see more than one.
+        _ => FIXED_RARE_BATCH,
+    }
+}
+
+/// `count` tokens in batches that the server takes.
+pub(super) fn in_batches(channel: Id, class: Class, count: usize) -> Vec<(Id, Class, usize)> {
+    let batches = (0..count).step_by(tokens::MAX_BATCH);
+    batches.map(|at| (channel, class, count - at)).collect()
+}
+
+/// What [`Outbox::held_plan`] found of the tokens that something takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    Yes,
+    /// They are on their way.
+    Coming,
+    /// None come now: it goes only with the person's name, or waits.
+    Lacking,
+    /// This person had all that one gets, signed in or not, until then (ms).
+    Later(u64),
+}
 
 /// Whether the texts that wait for tokens may go on.
 #[must_use]
@@ -78,7 +124,7 @@ pub(crate) struct Sealing {
     /// The app sends sealed where it can ([`Engine::set_sealed_sending`]).
     pub(super) on: bool,
     /// The server has no sealed sending (`GetSendTokens` refused as unknown,
-    /// or `/v1/sealed` not found): texts go signed in until the next
+    /// or `/v1/sealed` not found): the person is asked until the next
     /// connection.
     pub(super) refused: bool,
     /// The token key the server gave, and the rights and period of the
@@ -106,20 +152,42 @@ pub(crate) struct Sealing {
     pub(super) asked_ms: u64,
     pub(super) overdue: bool,
     /// The server left a fetch unanswered, and none brought tokens since on
-    /// this connection: what the wallet can't pay for goes signed in without
-    /// waiting, in every channel. That is no more than a server gets by
-    /// refusing each fetch, so it learns nothing by it.
+    /// this connection: what the wallet can't pay for isn't waited for, and the
+    /// person is asked, in every channel.
     pub(super) withheld: bool,
-    /// When the next fixed batches are fetched, Unix ms.
+    /// When the next fixed batches are fetched, Unix ms, and whether the
+    /// request under way is for those.
     pub(super) fetch_at: Option<u64>,
+    pub(super) fixed: bool,
+    /// Rights and [`Sealing::ended`] that the fixed batches were last fetched
+    /// or scheduled for.
+    pub(super) fixed_for: Option<(u64, u64)>,
+    /// The period in which this device's fixed batches last came, over a
+    /// restart too.
+    pub(super) fetched_in: u64,
+    /// When the next look is, Unix ms.
+    pub(super) look_at: Option<u64>,
+    /// Channels and classes that tokens came for, under the rights and in the
+    /// period of those held.
+    pub(super) filled: BTreeSet<(Id, Class)>,
     /// The period whose fixed batches were fetched or scheduled.
     pub(super) hourly: Option<u64>,
     /// When a fetch was last scheduled for narrowed rights, Unix ms.
     pub(super) rights_fetch_ms: Option<u64>,
-    /// Channels and classes a top-up came back empty for, at these rights
-    /// and period: what they would pay for goes signed in until either
-    /// changes.
+    /// Channels and classes that the server gave nothing for, at these rights
+    /// and period: asked for again at each look.
     pub(super) unpaid: BTreeSet<(Id, Class)>,
+    /// Those this person had all of that one gets, and until when (ms).
+    pub(super) used_up: BTreeMap<(Id, Class), u64>,
+    /// Since when (ms) tokens can't be asked for or spent, as the server is in
+    /// another hour or ahead of this device's log, and whether what waits was
+    /// told that it takes long.
+    pub(super) stalled: Option<(u64, bool)>,
+    /// Answers in a row that were for a moment that had passed.
+    pub(super) passed: u8,
+    /// Files uploaded signed in as the person agreed: a message with them
+    /// tells nothing more.
+    pub(super) by_name: BTreeSet<Vec<u8>>,
     /// Channels where the server took a text only signed in, until one goes
     /// that way or is kept: the next is tried sealed again.
     pub(super) asked_who: BTreeSet<Id>,
@@ -139,6 +207,7 @@ pub(crate) struct Sealing {
 impl Sealing {
     pub(super) fn clear_wallet(&mut self) {
         self.wallet.clear();
+        self.filled.clear();
         self.unpaid.clear();
     }
 }
@@ -194,9 +263,17 @@ impl Outbox {
             == tokens::period(around.clock.now)
     }
 
-    /// Whether `count` tokens of `class` for `channel` are held:
-    /// `Some(true)` go sealed, `Some(false)` go signed in, `None` wait for
-    /// the tokens being fetched.
+    /// Whether this device's log is behind the rights that its tokens are for. A
+    /// server could give each member a rights value of its own and tell their
+    /// sealed texts apart by it, so they are spent only once the log is there.
+    fn is_ahead_of_log(&self, around: &Around<'_>) -> bool {
+        around
+            .community()
+            .is_some_and(|c| c.rights < self.sealing.rights)
+    }
+
+    /// Whether `count` tokens of `class` for `channel` are held. Where they
+    /// aren't, they are asked for, unless it is known that none come.
     pub(super) fn held_plan(
         &mut self,
         around: &Around<'_>,
@@ -204,47 +281,104 @@ impl Outbox {
         channel: Id,
         class: Class,
         count: usize,
-    ) -> Option<bool> {
+    ) -> Held {
         if !self.wallet_current(around) {
             self.sealing.clear_wallet();
         }
-        // Tokens issued under rights this device's replay hasn't reached
-        // are spent only once it does: a server could otherwise give each
-        // member a rights value of its own and tell their sealed texts
-        // apart by it. Meanwhile texts go signed in.
-        if around
-            .community()
-            .is_some_and(|c| c.rights < self.sealing.rights)
-        {
-            return Some(false);
+        let of = (channel, class);
+        let now_ms = around.clock.now_ms;
+        if self.is_ahead_of_log(around) {
+            return self.stalls(now_ms);
         }
-        let wallet = &self.sealing.wallet;
-        let held = wallet.get(&(channel, class)).map_or(0, Vec::len);
+        let held = self.sealing.wallet.get(&of).map_or(0, Vec::len);
         if held >= count {
-            return Some(true);
+            return Held::Yes;
         }
-        // Of those few hours see more than one.
-        let least = if class == Class::Publish { 1 } else { TOP_UP };
-        let mut missing = (count - held).max(least);
+        if let Some(&until) = self.sealing.used_up.get(&of)
+            && until > now_ms
+        {
+            return Held::Later(until);
+        }
+        let mut missing = (count - held).max(more_of(class));
         if class == Class::Upload {
             // The number asked for says less of the size that follows.
             missing = missing.next_power_of_two();
         }
-        if missing > MOST_FOR_ONE {
-            return Some(false);
-        }
         // An hour's refusal says nothing of the next.
         let asked = self.sealing.period == tokens::period(around.clock.now)
-            && self.sealing.unpaid.contains(&(channel, class));
-        if asked || self.sealing.withheld || !self.in_servers_hour(around) {
-            return Some(false);
+            && self.sealing.unpaid.contains(&of);
+        if asked || self.sealing.withheld || missing > MOST_FOR_ONE {
+            return Held::Lacking;
+        }
+        if !self.in_servers_hour(around) {
+            return self.stalls(now_ms);
         }
         if self.sealing.fetching.is_none() {
-            let batches = (0..missing).step_by(tokens::MAX_BATCH);
-            let batches = batches.map(|at| (channel, class, missing - at)).collect();
-            self.fetch_tokens(around, out, batches);
+            let batches = self.at_once(around, of, missing);
+            let _ = self.fetch_tokens(around, out, batches);
         }
-        None
+        Held::Coming
+    }
+
+    /// Nothing can be asked for now, for a reason that mostly ends by itself
+    /// within seconds: after [`TOKENS_WAIT_MS`] it isn't waited for.
+    fn stalls(&mut self, now_ms: u64) -> Held {
+        let (since, _) = *self.sealing.stalled.get_or_insert((now_ms, false));
+        if now_ms >= since + TOKENS_WAIT_MS {
+            Held::Lacking
+        } else {
+            Held::Coming
+        }
+    }
+
+    /// Whether `count` tokens of `of` still aren't there to be spent.
+    pub(super) fn still_lacks(
+        &self,
+        around: &Around<'_>,
+        (channel, class, count): (Id, Class, usize),
+    ) -> bool {
+        let held = self.sealing.wallet.get(&(channel, class));
+        !self.wallet_current(around)
+            || self.is_ahead_of_log(around)
+            || held.map_or(0, Vec::len) < count
+    }
+
+    /// What is asked for the moment `missing` tokens of `of` are needed. Where
+    /// some came before, and are used up, those alone. Else, as after a ban, all
+    /// that the channel gets at the hour, and the same for [`DECOYS`] others
+    /// drawn at random; the rest follows at its time.
+    fn at_once(
+        &self,
+        around: &Around<'_>,
+        of: (Id, Class),
+        missing: usize,
+    ) -> Vec<(Id, Class, usize)> {
+        let (channel, class) = of;
+        let this_hour = self.sealing.period == tokens::period(around.clock.now);
+        let filled = |of: &(Id, Class)| this_hour && self.sealing.filled.contains(of);
+        if filled(&of) {
+            return in_batches(channel, class, missing);
+        }
+        let mut fixed = self.fixed_batches(around);
+        fixed.retain(|&(ch, c, _)| !c.is_pass() && !filled(&(ch, c)));
+        let mut others: Vec<Id> = fixed
+            .iter()
+            .filter(|&&(ch, c, _)| c == class && ch != channel)
+            .map(|b| b.0)
+            .collect();
+        let mut drawn = BTreeSet::from([0, channel]);
+        while drawn.len() < 2 + DECOYS && !others.is_empty() {
+            let at = random_below(others.len() as u64) as usize;
+            drawn.insert(others.swap_remove(at));
+        }
+        fixed.retain(|b| drawn.contains(&b.0));
+        if !fixed.iter().any(|b| (b.0, b.1) == of) {
+            fixed.push((channel, class, missing));
+        }
+        let each = |(ch, c, n): (Id, Class, usize)| {
+            in_batches(ch, c, if c == class { n.max(missing) } else { n })
+        };
+        fixed.into_iter().flat_map(each).collect()
     }
 
     /// Whether tokens given out after `rights` and `ended`, in `period`, are
@@ -417,7 +551,7 @@ impl Outbox {
 
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
-    pub(crate) fn sealing_tick(&mut self, around: &Around<'_>, out: &mut Out) {
+    pub(crate) fn sealing_tick(&mut self, around: &Around<'_>, out: &mut Out) -> Waiting {
         if self
             .tokens_overdue_at()
             .is_some_and(|at| around.clock.now_ms >= at)
@@ -430,35 +564,46 @@ impl Outbox {
         }
         if around.session.space() != 0 {
             self.pass_tick(around, out);
-            return;
+            return Waiting::Stays;
         }
         if !self.fetches_tokens(around) {
-            return;
+            return Waiting::Stays;
         }
+        let mut waiting = self.stall_ends(around);
         let period = tokens::period(around.clock.now);
         if self.sealing.hourly != Some(period) {
-            // A random moment in the first minutes of the hour, or soon
-            // when the hour's window has passed (a device just online).
+            // A random moment in the first minutes of the hour, or soon when
+            // those have passed (a device just online). Right away as the app
+            // starts, which says nothing of who writes; but once an hour, as
+            // what it held then counts in what the person gets.
+            let now_ms = around.clock.now_ms;
+            let starts = self.sealing.hourly.is_none() && self.sealing.fetched_in != period;
             let start = around
                 .clock
                 .waits_until(period * tokens::PERIOD_SECONDS * 1000);
-            let at = if around.clock.now_ms < start + WINDOW_MS {
+            let at = if starts {
+                now_ms
+            } else if now_ms < start + WINDOW_MS {
                 start + random_below(WINDOW_MS)
             } else {
-                around.clock.now_ms + random_below(WINDOW_MS)
+                now_ms + random_below(WINDOW_MS)
             };
             self.sealing.hourly = Some(period);
+            self.sealing.fixed_for = Some(self.numbers_now(around));
             self.sealing.left.clear();
-            self.sealing.fetch_at = Some(at.max(around.clock.now_ms));
-        } else if !self.sealing.wallet.is_empty()
-            && (self.sealing.ended != self.sealing.numbers.number()
-                || around
-                    .community()
-                    .is_some_and(|c| c.rights > self.sealing.rights))
-        {
-            // Rights narrowed, or the server ended tokens: the wallet is stale. The fixed batches are
-            // fetched again once an hour at most, else at the next hour.
-            self.sealing.clear_wallet();
+            self.sealing.fetch_at = Some(at.max(now_ms));
+        } else if self.sealing.fixed_for.is_some_and(|(rights, ended)| {
+            let now = self.numbers_now(around);
+            now.0 > rights || now.1 != ended
+        }) {
+            // Rights narrowed, or the server ended tokens: those held before are
+            // void. The fixed batches are fetched again once an hour at most,
+            // else at the next hour.
+            let now = self.numbers_now(around);
+            self.sealing.fixed_for = Some(now);
+            if self.sealing.rights < now.0 || self.sealing.ended != now.1 {
+                self.sealing.clear_wallet();
+            }
             let recent = self
                 .sealing
                 .rights_fetch_ms
@@ -482,7 +627,7 @@ impl Outbox {
                 self.sealing.asked_in = period;
                 self.sealing.left.clear();
                 self.sealing.fetch_at = Some(around.clock.now_ms + 1 + random_below(WINDOW_MS));
-                return;
+                return waiting;
             }
             self.look_at_scopes(around);
             let left = std::mem::take(&mut self.sealing.left);
@@ -490,19 +635,113 @@ impl Outbox {
                 .fixed_batches(around)
                 .into_iter()
                 .filter(|b| left.is_empty() || left.contains(b))
-                .filter(|&(ch, class, n)| {
-                    self.sealing
-                        .wallet
-                        .get(&(ch, class))
-                        .is_none_or(|t| t.len() < n)
+                .filter(|&(ch, class, _)| {
+                    // What some came for says by its number how many are used.
+                    !self.sealing.filled.contains(&(ch, class))
                         || !self.wallet_current(around)
                         || self.sealing.period != period
                 })
                 .collect();
             // The rest follow as each answer comes.
             self.sealing.left = self.fetch_tokens(around, out, batches);
+            self.sealing.fixed = self.sealing.fetching.is_some();
             self.sealing.fetch_at = (!self.sealing.left.is_empty()).then_some(around.clock.now_ms);
         }
+        if self.look(around, out) {
+            waiting = Waiting::GoOn;
+        }
+        waiting
+    }
+
+    /// The rights and the number that tokens have to be for now.
+    fn numbers_now(&self, around: &Around<'_>) -> (u64, u64) {
+        let rights = around.community().map_or(0, |c| c.rights);
+        (rights, self.sealing.numbers.number())
+    }
+
+    /// Whether what couldn't ask for tokens or spend them can again, or waited
+    /// for that long enough.
+    fn stall_ends(&mut self, around: &Around<'_>) -> Waiting {
+        let Some((since, told)) = self.sealing.stalled else {
+            return Waiting::Stays;
+        };
+        if !self.is_ahead_of_log(around) && self.in_servers_hour(around) {
+            self.sealing.stalled = None;
+            self.try_anew();
+            return Waiting::GoOn;
+        }
+        if told || around.clock.now_ms < since + TOKENS_WAIT_MS {
+            return Waiting::Stays;
+        }
+        self.sealing.stalled = Some((since, true));
+        Waiting::GoOn
+    }
+
+    /// The first look after now, drawn anew.
+    fn next_look(around: &Around<'_>) -> u64 {
+        let hour = tokens::period(around.clock.now) * tokens::PERIOD_SECONDS * 1000;
+        let start = around.clock.waits_until(hour);
+        let looks = (1..=LOOKS).map(|nth| start + nth * LOOK_EVERY_MS);
+        let next = looks.into_iter().find(|at| *at > around.clock.now_ms);
+        let next = next.unwrap_or(start + tokens::PERIOD_SECONDS * 1000 + LOOK_EVERY_MS);
+        next + random_below(LOOK_WINDOW_MS)
+    }
+
+    /// Asks at a look for more of what is nearly used up, and again for what the
+    /// server didn't give. Whether what it took only signed in may be tried once
+    /// more.
+    fn look(&mut self, around: &Around<'_>, out: &mut Out) -> bool {
+        let now_ms = around.clock.now_ms;
+        let at = *self
+            .sealing
+            .look_at
+            .get_or_insert_with(|| Self::next_look(around));
+        // What is asked for now comes first.
+        if now_ms < at || (self.is_fetching() && now_ms < at + LOOK_LATE_MS) {
+            return false;
+        }
+        self.sealing.look_at = Some(Self::next_look(around));
+        if now_ms >= at + LOOK_LATE_MS || !self.in_servers_hour(around) {
+            return false;
+        }
+        let batches = self.nearly_used(around);
+        let _ = self.fetch_tokens(around, out, batches);
+        let refused = self.refused_deletions();
+        !std::mem::take(&mut self.sealing.asked_who).is_empty() || refused
+    }
+
+    /// What a look asks for: more of the fixed batches less than half of which
+    /// is left, those that nothing came for, where no fetch of them all is due,
+    /// and what waits here lacks.
+    fn nearly_used(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
+        let now_ms = around.clock.now_ms;
+        let s = &self.sealing;
+        let held = |of: &(Id, Class)| s.wallet.get(of).map_or(0, Vec::len);
+        let current = self.wallet_current(around) && s.period == tokens::period(around.clock.now);
+        let mut wanted = BTreeMap::new();
+        for (channel, class, n) in self.fixed_batches(around) {
+            let of = (channel, class);
+            let filled = s.filled.contains(&of);
+            if !current || class.is_pass() {
+                continue;
+            }
+            if filled && held(&of) * 2 < n {
+                wanted.insert(of, more_of(class));
+            } else if !filled && s.fetch_at.is_none() {
+                wanted.insert(of, n);
+            }
+        }
+        for (channel, class, count) in self.lacked() {
+            let of = (channel, class);
+            if self.still_lacks(around, (channel, class, count)) {
+                let missing = count.saturating_sub(held(&of)).max(more_of(class));
+                let most = wanted.entry(of).or_insert(0);
+                *most = missing.min(MOST_FOR_ONE).max(*most);
+            }
+        }
+        wanted.retain(|of, _| s.used_up.get(of).is_none_or(|until| *until <= now_ms));
+        let each = |((channel, class), n)| in_batches(channel, class, n);
+        wanted.into_iter().flat_map(each).collect()
     }
 
     /// When the fetch under way will have taken too long, Unix ms.
@@ -513,8 +752,8 @@ impl Outbox {
 
     /// The server answered what it was asked after the tokens asked for at
     /// `asked_ms`: if those still haven't come they aren't waited for, and
-    /// count for nothing when they do. Texts in every channel go signed in
-    /// until a later fetch brings some.
+    /// count for nothing when they do. Until a later fetch brings some the
+    /// person is asked, in every channel.
     pub(crate) fn tokens_unanswered(
         &mut self,
         around: &Around<'_>,
@@ -525,6 +764,7 @@ impl Outbox {
         if !s.overdue || s.asked_ms != asked_ms {
             return Waiting::Stays;
         }
+        self.sealing.fixed = false;
         let Some(asked) = self.sealing.fetching.take() else {
             return Waiting::Stays;
         };
@@ -564,9 +804,13 @@ impl Outbox {
             around.clock.now_ms + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
         });
         let fetch = self.sealing.fetch_at;
+        let look = self.sealing.look_at;
+        let stalled = self.sealing.stalled.filter(|(_, told)| !told);
         fetch
-            .filter(|_| self.sealing.fetching.is_none())
             .into_iter()
+            .chain(look)
+            .filter(|_| self.sealing.fetching.is_none())
+            .chain(stalled.map(|(since, _)| since + TOKENS_WAIT_MS))
             .chain([next_hour])
             .chain(servers_hour)
             .chain(self.tokens_overdue_at())
@@ -595,6 +839,7 @@ impl Outbox {
         out: &mut Out,
         mut answer: pb::SendTokens,
     ) -> Came {
+        let fixed = std::mem::take(&mut self.sealing.fixed);
         let Some(asked) = self.sealing.fetching.take() else {
             return Came {
                 carry: None,
@@ -632,9 +877,18 @@ impl Outbox {
         let ended = answer.ended != self.sealing.numbers.number();
         if !this_hour || answer.rights < rights || ended {
             self.sealing.clear_wallet();
+            if fixed {
+                self.fetch_later(around.clock.now_ms);
+            }
+            self.sealing.passed += 1;
+            if self.sealing.passed <= PASSED_ANSWERS {
+                // What waits asks once more, for what holds by now.
+                return came(Waiting::GoOn);
+            }
             self.fetch_later(around.clock.now_ms);
             return came(self.not_paid(around, asked));
         }
+        self.sealing.passed = 0;
         let of = (answer.rights, answer.ended, answer.period);
         if of != (self.sealing.rights, self.sealing.ended, self.sealing.period) {
             self.sealing.clear_wallet();
@@ -642,10 +896,24 @@ impl Outbox {
             self.sealing.ended = answer.ended;
             self.sealing.period = answer.period;
         }
+        if fixed {
+            self.sealing.fixed_for = Some((answer.rights, answer.ended));
+            if self.sealing.fetched_in != answer.period {
+                self.sealing.fetched_in = answer.period;
+                out.keep(Keep::Soon);
+            }
+        }
         let mut unpaid = Vec::new();
         for ((channel, class, blinded), issued) in asked.into_iter().zip(answer.batches) {
             if issued.evaluated.is_empty() {
-                unpaid.push((channel, class));
+                let wait = issued.wait_seconds.min(MOST_WAIT_SECONDS);
+                if wait > 0 && !class.is_pass() {
+                    let until = around.clock.now_ms + u64::from(wait) * 1000;
+                    self.sealing.used_up.insert((channel, class), until);
+                    self.sealing.unpaid.remove(&(channel, class));
+                } else {
+                    unpaid.push((channel, class));
+                }
                 continue;
             }
             let space = around.session.space();
@@ -655,6 +923,8 @@ impl Outbox {
                 Ok(got) => {
                     self.sealing.withheld = false;
                     self.sealing.unpaid.remove(&(channel, class));
+                    self.sealing.used_up.remove(&(channel, class));
+                    self.sealing.filled.insert((channel, class));
                     self.sealing
                         .wallet
                         .entry((channel, class))
@@ -674,9 +944,9 @@ impl Outbox {
     }
 
     /// The server refused a token fetch: one that predates sealed sending
-    /// is not asked again on this connection; otherwise texts go signed in
-    /// until the next fetch.
+    /// is not asked again on this connection.
     pub(crate) fn tokens_refused(&mut self, around: &Around<'_>, code: ErrorCode) -> Waiting {
+        self.sealing.fixed = false;
         let asked = self.sealing.fetching.take().unwrap_or_default();
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
             self.sealing.refused = true;
@@ -684,8 +954,8 @@ impl Outbox {
         self.not_paid(around, asked)
     }
 
-    /// No tokens came for what was `asked`: it goes signed in this hour, or
-    /// until a later fetch brings some.
+    /// No tokens came for what was `asked`: what needs them waits for a later
+    /// fetch, or for the person to say that it goes signed in.
     pub(super) fn not_paid(
         &mut self,
         around: &Around<'_>,

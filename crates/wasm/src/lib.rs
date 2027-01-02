@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, Notice, Place, ReadPass, Restored, Sending,
-    Signing, Trust, Unsent, UnsentEdit, library, rich,
+    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, Notice, Place, Question, ReadPass,
+    Restored, Sending, Signing, Trust, Unsent, UnsentEdit, library, rich,
 };
 use moose_core::account::{AccountCode, Suite, VaultKey};
 use moose_core::address::{self, Host};
@@ -1464,14 +1464,13 @@ impl Session {
     /// Deletes this member's own message for everyone
     /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref, secret}]`, the
     /// message and then its edits, each with its `secret` as it came; `thread` as `{id, hash}`, or empty;
-    /// `signing` is `known` when the server knows who sent them, `agreed`
-    /// when the person agreed that it may learn it, or empty.
+    /// `known` is whether the server knows who sent them.
     pub fn delete_message(
         &mut self,
         channel: f64,
         named: &str,
         thread: &str,
-        signing: &str,
+        known: bool,
         now_ms: f64,
     ) -> Result<(), JsError> {
         let given: Vec<Value> =
@@ -1495,10 +1494,10 @@ impl Session {
                 &serde_json::from_str(t).map_err(|_| JsError::new("a thread is a JSON object"))?,
             )?),
         };
-        let signing = match signing {
-            "known" => Signing::Known,
-            "agreed" => Signing::IfNeeded,
-            _ => Signing::Never,
+        let signing = if known {
+            Signing::Known
+        } else {
+            Signing::Never
         };
         self.engine
             .delete_message(channel as Id, &named, thread, signing, now_ms as u64);
@@ -1525,7 +1524,13 @@ impl Session {
         self.changing().send_signed(channel as Id, now_ms as u64);
     }
 
-    /// The other answer to it: nothing that waits there goes. Gives the send
+    /// Another answer to it: what waits there goes once it can without the
+    /// person's name.
+    pub fn wait_unsigned(&mut self, channel: f64, now_ms: f64) {
+        self.changing().wait_unsigned(channel as Id, now_ms as u64);
+    }
+
+    /// The last answer to it: no message that waits there goes. Gives the send
     /// ids of the messages among it as a JSON array of base64, for the app to
     /// take into a field ([`Session::take_back`]); edits and reactions are
     /// given up.
@@ -1622,12 +1627,6 @@ impl Session {
     /// who signed in there; else undefined. Never logged.
     pub fn door(&self) -> Option<String> {
         self.engine.door().map(str::to_owned)
-    }
-
-    /// Whether a deletion in `channel` may go without telling the server
-    /// who sends it ([`Engine::seals_deletions`]).
-    pub fn seals_deletions(&self, channel: f64) -> bool {
-        self.engine.seals_deletions(channel as Id)
     }
 
     /// The edits still to be sent, oldest first: a JSON array of `{channel,
@@ -2260,8 +2259,11 @@ impl Session {
                         "forum": ch.forum,
                         "library": ch.library,
                         "tags": ch.tags.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
-                        // The server asks who wrote what waits here.
-                        "signedAsks": !self.engine.held_for_signed(*id).is_empty(),
+                        // What waits here can only go with the person's name.
+                        "signedAsks": self.engine.asks_to_sign(*id).map(|asks| match asks {
+                            Question::Asks => "asks",
+                            Question::Waits => "waits",
+                        }),
                         "category": ch.category,
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
@@ -3297,13 +3299,11 @@ fn event_json(event: &Event) -> Value {
             channel,
             id,
             message,
-            ask,
         } => json!({
             "type": "deletionRefused",
             "channel": channel,
             "id": id,
             "message": message,
-            "ask": ask,
         }),
         Event::EditRefused { edit, message } => {
             json!({"type": "editRefused", "edit": edit_json(edit), "message": message})

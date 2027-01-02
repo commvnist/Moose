@@ -159,6 +159,18 @@ impl Outbox {
         }
     }
 
+    /// The person said that the texts `send_ids` of `channel` wait until they can
+    /// go without their name.
+    pub(crate) fn hold_back(&mut self, channel: Id, send_ids: &[[u8; 16]]) {
+        for item in self.queues.get_mut(&channel).into_iter().flatten() {
+            if let Outgoing::Text(text) = item
+                && send_ids.contains(&text.send_id)
+            {
+                text.held_back = true;
+            }
+        }
+    }
+
     /// The texts queued, and those done with, since the last call, encoded.
     pub(crate) fn take_queued(&mut self) -> Vec<Vec<u8>> {
         self.queued

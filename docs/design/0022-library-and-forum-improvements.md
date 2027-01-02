@@ -161,7 +161,7 @@ So the server must be told, and that sentence goes. Library items can be followe
 
 Who writes in a community is hidden from its server (record 0006). That stays the default. It also means that the server can't help where somebody misuses a channel, so limits are added. (Signed sending for a channel, which was added with them, is gone since: [record 0023](../adr/0023-signed-sending-for-a-while.md).)
 
-**Limits by number.** A member may send 600 texts an hour in a community, and a new member 200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post or item is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **counting tells the server nothing new**. A text over the limit waits and goes by itself. It goes signed in, so the server sees who sent that one as it arrives, and doesn't keep it.
+**Limits by number.** A member may send 300 texts an hour in a channel and 2,400 in a community, and a new member 100 and 1,200: one who joined less than a day ago and has no role. A long text counts as several, and one that changes how a post or item is listed as five. New members may mention fewer people. The limits are counted as the app fetches its sending tokens, which it does signed in already, so **counting tells the server nothing new**. A text over the limit waits and goes by itself in the next hour.
 
 Whoever moderates is told once 10 messages of the last 10 minutes can't be opened, and can remove them.
 
@@ -206,7 +206,6 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 - **An item is deleted only once it has no versions.** Versions are deleted one by one.
 - **Added while building:** an item's name and description can be changed by its maker, a withdrawal can be undone, and versions and items can be reported.
 - **Closed and notifications:** a thread followed only because somebody wrote in it is not told to the server (part 4).
-- **A text over the sending limit goes signed in** once it goes. The server stores it with no sender, as every text a member's app sends signed in.
 - **Release files don't count toward the 20 uploads** someone may have waiting to be sent. Their set has limits of its own.
 - **Large files between servers take turns:** a server that sends slowly gives up its place to others and goes on later from where it stood.
 - **Library files are published byte for byte** as chosen, so that their SHA-256 is the publisher's. Hidden data in a photo or document stays in it.

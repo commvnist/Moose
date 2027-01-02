@@ -321,7 +321,7 @@ export type EngineEvent =
   /// sent it, by the log.
   | { type: "unopened"; channel: number; id: number; serverTime: number }
   | { type: "deletedRoot"; channel: number; id: number; hash: string; serverTime: number; replies: number; lastReplyAt: number; lastReply: number }
-  | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
+  | { type: "deletionRefused"; channel: number; id: number; message: string }
   | { type: "editRefused"; edit: UnsentEdit; message: string }
   | { type: "deletionKept"; channel: number; id: number }
   /// The server had the message, edit or reaction with this `ref` before,

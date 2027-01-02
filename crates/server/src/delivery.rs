@@ -344,28 +344,6 @@ pub(crate) fn stored_bytes() -> Allowance {
     Allowance::everywhere(What::StoredBytes, STORE_BUDGET_BYTES)
 }
 
-/// Charges what `units` of sending tokens for texts stand for to both of
-/// `member`'s allowances in `space`, the number and the bytes; neither where
-/// one of them lacks it.
-pub(crate) async fn charge_texts(
-    tx: &mut sqlx::PgConnection,
-    space: u64,
-    member: &PublicKey,
-    new: bool,
-    units: u32,
-) -> Result<bool, sqlx::Error> {
-    let texts = fair_use::texts(space, new);
-    if !texts.take_within(tx, member, units.into()).await? {
-        return Ok(false);
-    }
-    let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;
-    let stored = stored_bytes().take(tx, member, bytes as f64).await?.is_ok();
-    if !stored {
-        texts.give_back(tx, member, units.into()).await?;
-    }
-    Ok(stored)
-}
-
 /// Refuses what goes over an allowance, which has room in `wait` seconds.
 fn too_much(said: String, wait: u64) -> ApiError {
     let mut refused = ApiError::new(ErrorCode::RateLimited, said);
@@ -2646,18 +2624,23 @@ impl Delivery {
         if counted {
             let new = community.is_new(&session.identity, now).await;
             let units = moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline);
-            fair_use::texts(community.space(), new)
-                .take(tx, &session.identity, units as f64)
-                .await?
-                .map_err(|Wait(wait)| {
-                    too_much(
-                        format!(
-                            "You're sending a lot. Your message goes {}.",
-                            wait::after(wait)
-                        ),
-                        wait,
-                    )
-                })?;
+            sealed::count_text(
+                tx,
+                &session.identity,
+                (community.space(), m.channel, new),
+                units as u32,
+                now,
+            )
+            .await?
+            .map_err(|Wait(wait)| {
+                too_much(
+                    format!(
+                        "You're sending a lot. Your message goes {}.",
+                        wait::after(wait)
+                    ),
+                    wait,
+                )
+            })?;
         }
         self.charge(tx, session, m.envelope.len()).await
     }

@@ -10,12 +10,18 @@ use crate::names::names_keys::Read;
 use crate::{Engine, Event, Frame, Queued, Reply};
 
 impl Engine {
-    /// How a short text goes out.
+    /// Whether a short text goes sealed now, or else only with the person's
+    /// name, which is asked; none where it waits for tokens on their way.
     fn sealed_plan(&mut self, channel: Id) -> Option<bool> {
-        match self.text_plan(channel, false, None, 1) {
+        let text = Paying {
+            count: 1,
+            ..Default::default()
+        };
+        match self.text_plan(channel, &text) {
             TextPlan::Sealed { .. } => Some(true),
-            TextPlan::Signed => Some(false),
+            TextPlan::Ask(_) => Some(false),
             TextPlan::Wait => None,
+            other => panic!("{other:?}"),
         }
     }
 }
@@ -83,11 +89,10 @@ fn a_headline_asks_for_the_tokens_it_needs() {
         .push_back(Outgoing::Text(Queued::placed(closed, Some(post))));
     assert!(r.send_queued(head).is_none(), "it waits for tokens");
     let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
-    let [(of, Class::Send, blinded)] = &asked[..] else {
-        panic!("one batch for its texts");
-    };
+    let texts = |(of, class, _): &&(Id, Class, Blinded)| (*of, *class) == (ch, Class::Send);
+    let (.., blinded) = asked.iter().find(texts).expect("a batch for its texts");
     let needs = tokens::tokens_for_message(bytes, true);
-    assert_eq!((*of, blinded.blinded.len()), (ch, needs));
+    assert!(needs > 1 && blinded.blinded.len() >= needs);
 
     answer(&mut r, &key, hour, rights);
     assert!(r.send_queued(head).is_none(), "nothing goes signed in");
@@ -220,6 +225,7 @@ fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
         pb::IssuedTokens {
             evaluated: issued.evaluated,
             proof: issued.proof,
+            ..Default::default()
         }
     });
     let answer = pb::SendTokens {
@@ -231,6 +237,17 @@ fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
         places: Vec::new(),
     };
     r.e.tokens_came(answer);
+}
+
+/// Has `of`, answers that help nothing, come until a text in `channel` isn't
+/// kept waiting for more.
+fn passed_answers(r: &mut Read, channel: Id, of: impl Fn(&mut Read)) {
+    for _ in 0..PASSED_ANSWERS {
+        of(r);
+        assert_eq!(r.e.sealed_plan(channel), None, "it asks once more");
+    }
+    of(r);
+    assert_eq!(r.e.sealed_plan(channel), Some(false));
 }
 
 /// Someone who sends sealed, at `seconds` past the hour this gives too.
@@ -266,6 +283,7 @@ fn after_an_entry_that_ends_tokens_apps_ask_for_new_ones_over_five_minutes() {
     for _ in 0..5_000 {
         r.e.outbox_mut().sealing.hourly = Some(hour);
         r.e.outbox_mut().sealing.wallet = wallet.clone();
+        r.e.outbox_mut().sealing.fixed_for = Some((rights, 0));
         (
             r.e.outbox_mut().sealing.fetch_at,
             r.e.outbox_mut().sealing.rights_fetch_ms,
@@ -320,8 +338,7 @@ fn only_tokens_of_this_devices_hour_are_taken() {
     let (mut r, hour) = sender(1800);
     let (ch, rights) = (r.channel, r.log().rights);
     assert_eq!(r.e.sealed_plan(ch), None);
-    answer(&mut r, &key, hour - 1, rights);
-    assert_eq!(r.e.sealed_plan(ch), Some(false));
+    passed_answers(&mut r, ch, |r| answer(r, &key, hour - 1, rights));
     assert!(r.e.outbox().sealing.fetching.is_none(), "it asks later");
 
     // The next hour starts anew.
@@ -335,8 +352,7 @@ fn only_tokens_of_this_devices_hour_are_taken() {
     assert_eq!(r.e.sealed_plan(ch), Some(true));
     at(&mut r, hour + 2, HOUR_BEFORE_SECONDS);
     assert_eq!(r.e.sealed_plan(ch), None);
-    answer(&mut r, &key, hour + 3, rights);
-    assert_eq!(r.e.sealed_plan(ch), Some(false));
+    passed_answers(&mut r, ch, |r| answer(r, &key, hour + 3, rights));
 }
 
 #[test]
@@ -351,9 +367,9 @@ fn tokens_on_their_way_at_the_turn_of_the_hour_are_taken() {
 
     // Asked for after it, those of the hour before aren't.
     let (mut r, hour) = sender(1);
-    assert_eq!(r.e.sealed_plan(r.channel), None);
-    answer(&mut r, &key, hour - 1, rights);
-    assert_eq!(r.e.sealed_plan(r.channel), Some(false));
+    let ch = r.channel;
+    assert_eq!(r.e.sealed_plan(ch), None);
+    passed_answers(&mut r, ch, |r| answer(r, &key, hour - 1, rights));
 }
 
 /// Someone who sends sealed and holds tokens, as the next hour starts;
@@ -391,12 +407,16 @@ fn tokens_of_the_hour_before_end_as_new_ones_are_asked_for() {
     r.e.hear_server_clock(r.e.now() - 600, r.e.now());
     assert_eq!(r.e.sealed_plan(ch), Some(true));
     at(&mut r, hour, 100);
-    assert_eq!(r.e.sealed_plan(ch), Some(false), "before a tick");
+    assert_eq!(r.e.sealed_plan(ch), None, "before a tick");
+    at(&mut r, hour, 130);
+    assert_eq!(r.e.sealed_plan(ch), Some(false), "it lasts");
     let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
     r.e.hear_server_clock(r.e.now() - 600, r.e.now());
     r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
     assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms()));
-    assert_eq!(r.e.sealed_plan(ch), Some(false), "after one");
+    assert_eq!(r.e.sealed_plan(ch), None, "after one");
+    at(&mut r, hour, 130);
+    assert_eq!(r.e.sealed_plan(ch), Some(false), "it lasts after one");
 }
 
 #[test]
@@ -422,12 +442,17 @@ fn no_tokens_are_asked_for_while_the_server_is_in_another_hour() {
     r.e.set_member(true);
     let now = r.e.now();
     r.e.hear_server_clock(now + 200, now);
-    assert_eq!(r.e.sealed_plan(r.channel), Some(false));
-    assert!(r.e.outbox().sealing.fetching.is_none());
     assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms() + 100_000));
     // A clock that is behind: at the server's hour.
     r.e.hear_server_clock(now - 3550, now);
     assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms() + 50_000));
+    // It mostly ends within seconds; then the person is asked.
+    assert_eq!(r.e.sealed_plan(r.channel), None);
+    let asks = r.e.now_ms() + TOKENS_WAIT_MS;
+    assert_eq!(r.e.sealing_wakeup(), Some(asks));
+    r.e.set_time(asks);
+    assert_eq!(r.e.sealed_plan(r.channel), Some(false));
+    assert!(r.e.outbox().sealing.fetching.is_none());
 }
 
 #[test]
@@ -438,8 +463,7 @@ fn a_text_waits_for_no_tokens_that_are_no_use() {
     // For rights older than the log's.
     r.e.community_mut().as_mut().unwrap().rights = 7;
     assert_eq!(r.e.sealed_plan(ch), None);
-    answer(&mut r, &key, hour, 6);
-    assert_eq!(r.e.sealed_plan(ch), Some(false));
+    passed_answers(&mut r, ch, |r| answer(r, &key, hour, 6));
 
     // Refused, before any came.
     let (mut r, _) = sender(1800);
@@ -546,20 +570,18 @@ fn answer_with_none(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
 }
 
 #[test]
-fn a_channel_out_of_tokens_is_topped_up_and_goes_signed_in_where_none_come() {
+fn a_channel_out_of_tokens_asks_for_its_own_alone() {
     let key = TokenKey::generate();
     let (mut r, hour) = sender(1800);
     let (ch, rights) = (r.channel, r.log().rights);
     assert_eq!(r.e.sealed_plan(ch), None);
     answer(&mut r, &key, hour, rights);
-    assert!(
-        r.e.outbox_mut().pay(ch, Class::Send, TOP_UP).is_some(),
-        "all it holds"
-    );
+    let held = r.e.outbox().sealing.wallet[&(ch, Class::Send)].len();
+    assert!(r.e.outbox_mut().pay(ch, Class::Send, held).is_some());
     assert!(r.e.outbox_mut().pay(ch, Class::Send, 1).is_none());
 
     assert_eq!(r.e.sealed_plan(ch), None);
-    assert_eq!(fetched(&r), [(ch, Class::Send, TOP_UP)]);
+    assert_eq!(fetched(&r), [(ch, Class::Send, more_of(Class::Send))]);
     answer_with_none(&mut r, &key, hour, rights);
     assert_eq!(r.e.sealed_plan(ch), Some(false));
     assert!(r.e.outbox().sealing.fetching.is_none(), "not asked again");
@@ -594,8 +616,16 @@ fn file_waiting(seconds: u64) -> (Read, u64) {
         list: false,
         paid: 0,
         refusals: 0,
+        word: Word::default(),
     });
     (r, hour)
+}
+
+/// What waits in the channel is asked about, and may go with the name.
+fn send_signed(r: &mut Read) {
+    assert_eq!(r.e.asks_to_sign(r.channel), Some(Question::Asks));
+    r.e.send_signed(r.channel, r.e.now_ms());
+    assert_eq!(r.e.asks_to_sign(r.channel), None);
 }
 
 fn refuse_upload(r: &mut Read, code: ErrorCode) {
@@ -614,7 +644,7 @@ fn refused_uploads(r: &Read) -> usize {
 }
 
 #[test]
-fn a_file_whose_tokens_are_refused_is_announced_again_and_then_signed_in() {
+fn a_file_whose_tokens_are_refused_is_announced_again_and_then_asks() {
     let key = TokenKey::generate();
     for code in [
         ErrorCode::StaleToken,
@@ -640,7 +670,9 @@ fn a_file_whose_tokens_are_refused_is_announced_again_and_then_signed_in() {
 
         refuse_upload(&mut r, code);
         assert_eq!(refused_uploads(&r), 0);
-        assert_eq!(announced(&mut r), [false], "{code:?}, twice");
+        assert_eq!(announced(&mut r), [] as [bool; 0], "{code:?}, twice");
+        send_signed(&mut r);
+        assert_eq!(announced(&mut r), [false], "{code:?}, as agreed");
         refuse_upload(&mut r, code);
         assert_eq!(refused_uploads(&r), 1, "{code:?}, signed in");
         assert_eq!(announced(&mut r), [] as [bool; 0]);
@@ -765,7 +797,7 @@ fn a_failed_post_of_a_text_taken_back_since_leaves_its_slot_to_go_on() {
 }
 
 #[test]
-fn with_no_sealed_path_a_text_and_a_file_go_signed_in_at_once() {
+fn with_no_sealed_path_a_text_and_a_file_ask_at_once() {
     let key = TokenKey::generate();
     let (mut r, hour) = sender(1800);
     let (ch, rights) = (r.channel, r.log().rights);
@@ -782,6 +814,8 @@ fn with_no_sealed_path_a_text_and_a_file_go_signed_in_at_once() {
 
     let (mut r, id) = posted_file(&key);
     r.e.sealed_not_served(id, r.e.now_ms());
+    assert_eq!(announced(&mut r), [] as [bool; 0]);
+    send_signed(&mut r);
     assert_eq!(announced(&mut r), [false]);
 
     // Also where the request it answers is gone.
@@ -925,4 +959,229 @@ fn a_token_fetch_is_due_only_while_one_can_be_made() {
     e.outbox_mut().sealing.fetching = None;
     e.set_space(5);
     assert_eq!(e.sealing_wakeup(), None);
+}
+
+/// What a device asks for in an hour, at each moment it does: how far into the
+/// hour, and the batches. It sends `texts` as the hour's tokens have come.
+fn fetched_in_an_hour(texts: usize) -> Vec<(u64, Vec<(Id, Class, usize)>)> {
+    let key = TokenKey::generate();
+    let (mut r, hour) = sender(1);
+    r.e.set_signed_in(true);
+    r.e.set_member(true);
+    let (ch, rights) = (r.channel, r.log().rights);
+    let mut all = Vec::new();
+    for seconds in (1..tokens::PERIOD_SECONDS + 330).step_by(30) {
+        at(&mut r, hour, seconds);
+        r.e.sealing_tick();
+        if r.e.outbox().sealing.fetching.is_some() {
+            all.push((seconds, fetched(&r)));
+            answer(
+                &mut r,
+                &key,
+                hour + seconds / tokens::PERIOD_SECONDS,
+                rights,
+            );
+        }
+        if seconds == 1 && texts > 0 {
+            let paid = r.e.outbox_mut().pay(ch, Class::Send, texts);
+            assert!(paid.is_some());
+        }
+    }
+    all
+}
+
+/// Of two devices of which one writes, both ask for the same as they start and
+/// at the next hour; only at a look does the one ask for more.
+#[test]
+fn two_devices_fetch_alike() {
+    let quiet = fetched_in_an_hour(0);
+    let [(1, starts), (next, hourly)] = &quiet[..] else {
+        panic!("{quiet:?}");
+    };
+    assert_eq!(starts, hourly);
+    assert!((3600..3930).contains(next), "{next}");
+    for texts in [1, 4] {
+        assert_eq!(fetched_in_an_hour(texts).len(), 2, "{texts} leave half");
+    }
+    let writes = fetched_in_an_hour(5);
+    let [(1, first), (look, more), (_, last)] = &writes[..] else {
+        panic!("{writes:?}");
+    };
+    assert_eq!([first, last], [starts, hourly]);
+    assert!((600..=750).contains(look), "at {look} s");
+    let [(_, Class::Send, 16)] = more[..] else {
+        panic!("{more:?}");
+    };
+}
+
+/// Queues the texts `said`, sent signed in where they may be.
+fn says(r: &mut Read, text: &str) -> Option<pb::SendMessage> {
+    r.e.queue_text(r.channel, Queued::text(text));
+    let head = r.log().head_sequence;
+    r.send_queued(head).map(|(sent, _)| sent)
+}
+
+/// Lets time go to the next look, at which the device asks.
+fn looks(r: &mut Read) {
+    r.e.sealing_tick();
+    let look = r.e.outbox().sealing.look_at.expect("one is due");
+    r.e.set_time(look);
+    r.e.sealing_tick();
+    assert!(r.e.outbox().sealing.fetching.is_some(), "it asks again");
+}
+
+/// Where the server gives no tokens, nothing goes with the person's name
+/// before they say so; told to wait, it goes sealed once it can.
+#[test]
+fn withheld_tokens_ask_first() {
+    let key = TokenKey::generate();
+    for waits in [false, true] {
+        let (mut r, hour) = file_waiting(1800);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
+        let (ch, rights) = (r.channel, r.log().rights);
+        let head = r.log().head_sequence;
+        assert!(says(&mut r, "hello").is_none());
+        answer_with_none(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none(), "nothing goes signed in");
+        if r.e.outbox().sealing.fetching.is_some() {
+            // For the file and for the text, one after the other.
+            answer_with_none(&mut r, &key, hour, rights);
+            assert!(r.send_queued(head).is_none());
+        }
+        assert_eq!(announced(&mut r), [] as [bool; 0]);
+        assert_eq!(r.e.asks_to_sign(ch), Some(Question::Asks));
+        assert_eq!(r.e.held_for_signed(ch).len(), 1);
+
+        if !waits {
+            send_signed(&mut r);
+            assert!(r.send_queued(head).is_some(), "it goes as agreed");
+            continue;
+        }
+        r.e.wait_unsigned(ch, r.e.now_ms());
+        assert_eq!(r.e.asks_to_sign(ch), Some(Question::Waits));
+        assert!(r.send_queued(head).is_none());
+        looks(&mut r);
+        answer(&mut r, &key, hour, rights);
+        assert!(r.send_queued(head).is_none(), "nor does it now");
+        let posted = r.e.take_sealed().into_iter().map(|(_, frame)| {
+            let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            matches!(frame.request, Some(Request::SendMessage(_)))
+        });
+        assert!(posted.collect::<Vec<_>>().contains(&true), "it goes sealed");
+        assert_eq!(r.e.asks_to_sign(ch), None);
+    }
+}
+
+/// A deletion that can only tell who sent the message waits as a text does.
+#[test]
+fn a_deletion_the_server_gives_no_tokens_for_asks_first() {
+    let key = TokenKey::generate();
+    let (mut r, hour) = sender(1800);
+    let (ch, rights) = (r.channel, r.log().rights);
+    let head = r.log().head_sequence;
+    let now = r.e.now_ms();
+    r.e.delete_message(ch, &[(7, [1; 16])], None, Signing::Never, now);
+    assert!(r.send_queued(head).is_none());
+    answer_with_none(&mut r, &key, hour, rights);
+    assert!(r.send_queued(head).is_none());
+    assert!(r.e.outbox().front(ch).is_some(), "it stays queued");
+    send_signed(&mut r);
+    let (sent, _) = r.send_queued(head).expect("it goes as agreed");
+    assert!(sent.payment.is_none() && !sent.deletes.is_empty());
+}
+
+/// Who writes in slow mode is said there all the time.
+#[test]
+fn slow_mode_asks_nothing() {
+    let (mut r, _) = sender(1800);
+    let by = r.owner_key();
+    let edit = pb::EditChannel {
+        channel: r.channel,
+        slowmode_seconds: Some(5),
+        ..Default::default()
+    };
+    r.write(&by, Change::EditChannel(edit), None);
+    r.e.outbox_mut().sealing.withheld = true;
+    let sent = says(&mut r, "slowly").expect("it goes at once");
+    assert!(sent.payment.is_none());
+    assert_eq!(r.e.asks_to_sign(r.channel), None);
+}
+
+/// Who writes as others' rights narrowed asks at once, for five more channels
+/// too, and for each the same; the rest follows within five minutes.
+#[test]
+fn after_a_ban_decoys_go_along() {
+    let key = TokenKey::generate();
+    let (mut r, hour) = sender(1800);
+    r.e.set_signed_in(true);
+    r.e.set_member(true);
+    let by = r.owner_key();
+    for n in 0..9 {
+        let another = crate::names::names_keys::channel(&format!("room {n}"));
+        r.write(&by, another, None);
+    }
+    let (ch, rights) = (r.channel, r.log().rights);
+    r.e.sealing_tick();
+    let all = fetched(&r);
+    answer(&mut r, &key, hour, rights);
+    assert_eq!(r.e.sealed_plan(ch), Some(true));
+
+    let empty = pb::SetCommunity::default();
+    r.write(&by, Change::SetCommunity(empty), None);
+    let narrowed = r.log().rights;
+    assert!(narrowed > rights);
+    r.e.sealing_tick();
+    r.e.outbox_mut().sealing.fetching = None;
+    assert_eq!(r.e.sealed_plan(ch), None);
+    let first = fetched(&r);
+    let of = |channel: Id| -> Vec<(Class, usize)> {
+        let of = first.iter().filter(|b| b.0 == channel);
+        of.map(|b| (b.1, b.2)).collect()
+    };
+    let channels: std::collections::BTreeSet<Id> = first.iter().map(|b| b.0).collect();
+    assert_eq!(channels.len(), 1 + 1 + DECOYS, "{first:?}");
+    for &channel in channels.iter().filter(|c| **c != 0) {
+        assert_eq!(of(channel), of(ch), "{channel}");
+    }
+    answer(&mut r, &key, hour, narrowed);
+    assert_eq!(r.e.sealed_plan(ch), Some(true));
+
+    r.e.set_time(r.e.now_ms() + WINDOW_MS);
+    r.e.sealing_tick();
+    let rest = fetched(&r);
+    let those = |b: &[(Id, Class, usize)]| -> std::collections::BTreeSet<(Id, Class)> {
+        let those = b.iter().filter(|b| !b.1.is_pass());
+        those.map(|b| (b.0, b.1)).collect()
+    };
+    assert!(those(&rest).is_disjoint(&those(&first)));
+    assert_eq!(&those(&rest) | &those(&first), those(&all));
+}
+
+/// Who had all that one person gets isn't asked for their name: their text
+/// waits for the next hour.
+#[test]
+fn who_had_all_of_an_hour_waits_and_is_told_how_long() {
+    let key = TokenKey::generate();
+    let (mut r, hour) = sender(1800);
+    let (ch, rights) = (r.channel, r.log().rights);
+    let head = r.log().head_sequence;
+    assert!(says(&mut r, "too much").is_none());
+    let asked = r.e.outbox().sealing.fetching.as_ref().unwrap().len();
+    let none = pb::IssuedTokens {
+        wait_seconds: 1800,
+        ..Default::default()
+    };
+    r.e.tokens_came(pb::SendTokens {
+        key: key.public().to_vec(),
+        rights,
+        period: hour,
+        batches: vec![none; asked],
+        ..Default::default()
+    });
+    assert!(r.send_queued(head).is_none());
+    assert_eq!(r.e.asks_to_sign(ch), None);
+    let until = r.e.now_ms() + 1_800_000;
+    assert_eq!(r.e.outbox().held_until(ch, r.e.now_ms()), Some(until));
+    assert!(r.e.outbox().sealing.fetching.is_none(), "nor asks again");
 }

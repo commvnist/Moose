@@ -8,7 +8,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::out::{Clock, Out};
 use crate::outbox::passes::Reads;
-use crate::outbox::sealed::{NotServed, Signing};
+use crate::outbox::sealed::{NotServed, Paying};
 use crate::outbox::wallet::{CarriesNone, Waiting};
 use crate::outbox::{Around, Outbox};
 use crate::requests::by_pass;
@@ -99,7 +99,8 @@ impl Engine {
 
     /// The server has no sealed path (`/v1/sealed` answered not found: an
     /// older server, or one rolled back to it), so request `id` stored
-    /// nothing: it and every later text go signed in on this connection.
+    /// nothing: the person is asked about it and every later text on this
+    /// connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
         let taken = self.out.requests.inflight_request(id);
         let only_so = |request: &Request| {
@@ -127,42 +128,28 @@ impl Engine {
         }
     }
 
-    /// Whether a deletion in `channel` may go sealed now, tokens aside:
-    /// wherever a text may, and in slow mode.
-    pub fn seals_deletions(&self, channel: Id) -> bool {
-        self.outbox.seals_deletions(&self.outbox_around(), channel)
-    }
-
-    /// How the deletion `text` goes out of `channel` now, passing over what
-    /// was refused or can't be paid for.
+    /// How a deletion goes out of `channel` now, passing over what was refused
+    /// or can't be paid for. `named`: it may tell who sent the messages.
     pub(crate) fn deletion_plan(
         &mut self,
         channel: Id,
         pay: &mut Pay,
-        signing: Signing,
+        named: bool,
     ) -> DeletionPlan {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.deletion_plan(&around, out, channel, pay, signing)
+        outbox.deletion_plan(&around, out, channel, pay, named)
     }
 
     /// How long `content` is once it is sealed, or a little longer, never less:
-    /// a text that takes more tokens than it asked for would go signed in.
+    /// a text that takes more tokens than it asked for is sealed again.
     pub(crate) fn sealed_bytes(&self, content: &pb::Content) -> usize {
         self.outbox.sealed_bytes(&self.outbox_around(), content)
     }
 
-    /// How a text that takes `count` tokens goes out in `channel`, before it
-    /// is sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
-    /// it names.
-    pub(crate) fn text_plan(
-        &mut self,
-        channel: Id,
-        files: bool,
-        wake: Option<&pb::Wake>,
-        count: usize,
-    ) -> TextPlan {
+    /// How `text` goes out in `channel`, before it is sealed.
+    pub(crate) fn text_plan(&mut self, channel: Id, text: &Paying) -> TextPlan {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.text_plan(&around, out, channel, files, wake, count)
+        outbox.text_plan(&around, out, channel, text)
     }
 
     /// What a file of `channel` is asked for with now.
@@ -237,13 +224,14 @@ impl Engine {
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self) {
         let (outbox, around, out) = self.outbox_parts();
-        outbox.sealing_tick(&around, out);
+        let waiting = outbox.sealing_tick(&around, out);
+        self.resume_sealed_texts(waiting);
     }
 
     /// The server answered what it was asked after the tokens asked for at
     /// `asked_ms`: if those still haven't come they aren't waited for, and
-    /// count for nothing when they do. Texts in every channel go signed in
-    /// until a later fetch brings some.
+    /// count for nothing when they do. Until a later fetch brings some the
+    /// person is asked, in every channel.
     pub(crate) fn tokens_unanswered(&mut self, asked_ms: u64) {
         let (outbox, around, out) = self.outbox_parts();
         let waiting = outbox.tokens_unanswered(&around, out, asked_ms);
@@ -272,8 +260,7 @@ impl Engine {
     }
 
     /// The server refused a token fetch: one that predates sealed sending
-    /// is not asked again on this connection; otherwise texts go signed in
-    /// until the next fetch.
+    /// is not asked again on this connection.
     pub(crate) fn tokens_refused(&mut self, code: ErrorCode) {
         let (outbox, around, _) = self.outbox_parts();
         let waiting = outbox.tokens_refused(&around, code);
@@ -545,8 +532,8 @@ impl Engine {
                 self.sync_slot(slot);
             }
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
-            (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
-                self.outbox.uploaded(&u.blob, u.attach_secret.clone());
+            (Pending::Upload { handle, agreed, .. }, Reply::UploadReady(u)) => {
+                (self.outbox).uploaded(&u.blob, u.attach_secret.clone(), agreed);
                 self.out.tell(Event::UploadReady {
                     handle,
                     blob: u.blob,
@@ -592,7 +579,7 @@ impl Engine {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
             Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
-            Pending::Upload { handle, sealed } => {
+            Pending::Upload { handle, sealed, .. } => {
                 if !sealed.is_some_and(|upload| self.outbox.sealed_upload_refused(*upload, code)) {
                     self.out.tell(Event::UploadRefused {
                         handle,

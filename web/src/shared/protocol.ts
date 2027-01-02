@@ -246,12 +246,8 @@ export type Request =
   /// (`ChatMessage.unsaved`).
   | { op: "dropEdit"; channel: number; community?: string; conversation?: string; id: number }
   /// Deletes this member's own message `id`, for everyone; or, `hide`, any
-  /// message on this device only. `agreed`: the server may learn by it who
-  /// wrote the message.
-  | { op: "deleteMessage"; channel: number; community?: string; conversation?: string; id: number; hide?: boolean; agreed?: boolean }
-  /// Whether deleting this member's own message `id` in the community shown
-  /// tells the server who wrote it: boolean.
-  | { op: "deletingTells"; channel: number; community: string; id: number }
+  /// message on this device only.
+  | { op: "deleteMessage"; channel: number; community?: string; conversation?: string; id: number; hide?: boolean }
   /// Sends `/name args` sealed to the bot `bot` (hex identity).
   | { op: "command"; channel: number; community: string; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
@@ -715,12 +711,14 @@ export interface Report {
   closedByName: string | null;
 }
 
-/// What is asked where a server wants to see who sends, or nobody can.
+/// What is asked where something can only go with the person's name, or nobody
+/// can see who sent it.
 export type WhoSendsRequest =
   /// The person's answer where a channel's view says `signedAsks`: what waits
-  /// goes signed in, or nothing of it does, which answers `{ keys }`, those of
-  /// the messages to take back (`takeBack`).
-  | { op: "answerSigned"; channel: number; send: boolean }
+  /// goes with their name (`send`), or once it can without (`wait`), or no
+  /// message of it does (`keep`), which answers `{ keys }`, those of the messages
+  /// to take back (`takeBack`).
+  | { op: "answerSigned"; channel: number; answer: "send" | "wait" | "keep" }
   /// A moderator removes messages that can't be opened.
   | { op: "removeUnopened"; channel: number; messages: number[] };
 
@@ -759,9 +757,10 @@ export interface Channel {
   publishers?: string[] | null;
   /// The tags a forum's posts may carry.
   tags?: { id: number; name: string }[];
-  /// The server takes what was written here only signed in, with no slow mode
-  /// to explain it: it waits for the person's answer (`answerSigned`).
-  signedAsks?: boolean;
+  /// What was sent, added or deleted here can only go with the person's name now:
+  /// it waits for their answer (`answerSigned`), or (`waits`) goes on waiting as
+  /// they said.
+  signedAsks?: "asks" | "waits" | null;
   category: number | null;
   position: number;
   canView: boolean;

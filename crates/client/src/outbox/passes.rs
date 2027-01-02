@@ -621,6 +621,7 @@ mod tests {
             batches: vec![pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             }],
             places: Vec::new(),
         };
@@ -817,6 +818,7 @@ mod tests {
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             }
         });
         let tokens = pb::SendTokens {

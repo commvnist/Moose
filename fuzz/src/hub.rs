@@ -126,6 +126,7 @@ impl Hub {
             issued.map_or_else(Default::default, |issued| pb::IssuedTokens {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
+                ..Default::default()
             })
         });
         Answer::SendTokens(pb::SendTokens {

@@ -1,7 +1,8 @@
 //! What goes to the server next: the group brought in step, and the oldest
 //! item queued for it sealed and sent.
 
-use crate::outbox::{Outbox, publishing};
+use crate::outbox::publishing;
+use crate::outbox::sealed::{Lacks, Paying};
 use crate::*;
 
 impl Engine {
@@ -53,6 +54,22 @@ impl Engine {
         })
     }
 
+    /// The text at the head of `channel`'s queue can only go with the person's
+    /// name, for now where it `lacks` tokens: it waits for their word, and
+    /// what is behind it goes on.
+    fn ask_to_sign(
+        &mut self,
+        slot: Id,
+        channel: Id,
+        lacks: Option<Lacks>,
+    ) -> Result<(), ClientError> {
+        if let Some(text) = self.outbox.front_text_mut(channel) {
+            text.lacks = lacks;
+        }
+        self.out.tell(Event::CommunityChanged);
+        self.send_next(slot)
+    }
+
     /// Seals and sends the oldest item queued in a channel the slot's
     /// group carries (the first such channel by id), if the group is
     /// ready.
@@ -92,10 +109,17 @@ impl Engine {
             }
         }
         let group = self.groups.group_of(slot);
+        // One taken back that was never tried is only put away.
+        let put_away = |c: Id, next: &Outgoing| {
+            self.outbox.front_says_nothing(c)
+                && matches!(next, Outgoing::Text(t) if !t.tried || t.content.kind.is_none())
+        };
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
                 && self.outbox.front(*c).is_some_and(|next| {
-                    !self.waits(*c, next) && !self.outbox.over_limit(*c, next, now_ms)
+                    !self.waits(*c, next)
+                        && (!self.waits_before_signing(*c, next) || put_away(*c, next))
+                        && !self.outbox.over_limit(*c, next, now_ms)
                 })
         });
         if self.groups.wants_sync(slot) {
@@ -168,16 +192,21 @@ impl Engine {
             _ => false,
         };
         // A text goes sealed where the wallet pays for it; one waiting for
-        // tokens goes once they come. One with a file that was uploaded signed
-        // in goes signed in, as the server knows who uploaded it.
+        // tokens goes once they come. What can only go with the person's name
+        // waits for their word.
         let plain = match self.outbox.front(channel) {
             Some(Outgoing::Text(t)) if !t.signed => {
-                let files = t.files().len();
-                let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
+                let (signed_file, named_file) = self.outbox.signed_files(t);
                 let bytes = self.sealed_bytes(&t.content);
                 let count = moose_core::tokens::tokens_for_message(bytes, headline);
-                let carries = files > 0 || !t.set.is_empty();
-                (sealed == files).then(|| (carries, mentions::wake_hints(t.body()), count))
+                Some(Paying {
+                    files: !t.files().is_empty() || !t.set.is_empty(),
+                    signed_file,
+                    named_file,
+                    wake: mentions::wake_hints(t.body()),
+                    count: count.max(t.needs),
+                    agreed: t.agreed,
+                })
             }
             _ => None,
         };
@@ -185,15 +214,17 @@ impl Engine {
         let deletion = match self.outbox.front(channel) {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
-                Some((Pay::Signed, Signing::IfNeeded))
+                Some((Pay::Signed, true))
             }
-            Some(Outgoing::Text(t)) if !t.deletes.is_empty() => Some((t.pay, t.signing)),
+            Some(Outgoing::Text(t)) if !t.deletes.is_empty() => {
+                Some((t.pay, t.agreed || t.signing == Signing::Known))
+            }
             _ => None,
         };
         let seal = if self.history.hiding() {
             None
-        } else if let Some((mut pay, signing)) = deletion {
-            let plan = self.deletion_plan(channel, &mut pay, signing);
+        } else if let Some((mut pay, named)) = deletion {
+            let plan = self.deletion_plan(channel, &mut pay, named);
             if let Some(t) = self.outbox.front_text_mut(channel) {
                 t.pay = pay;
             }
@@ -204,16 +235,10 @@ impl Engine {
                     self.idle(slot);
                     return Ok(());
                 }
-                DeletionPlan::Ask => {
-                    if let Some(Outgoing::Text(t)) = self.outbox.pop(channel) {
-                        Outbox::undeleted(&mut self.out, channel, &t, TELLS_SERVER, true);
-                        self.done_with(channel, &t);
-                    }
-                    return self.send_next(slot);
-                }
+                DeletionPlan::Ask(lacks) => return self.ask_to_sign(slot, channel, lacks),
             }
-        } else if let Some((files, wake, count)) = plain {
-            match self.text_plan(channel, files, wake.as_ref(), count) {
+        } else if let Some(text) = plain {
+            match self.text_plan(channel, &text) {
                 TextPlan::Sealed { class, mention: of } => {
                     mention = of;
                     Some(class)
@@ -223,6 +248,17 @@ impl Engine {
                     self.idle(slot);
                     return Ok(());
                 }
+                TextPlan::Later(until) => {
+                    self.groups.look_by(slot, until);
+                    if self.outbox.hold_texts(channel, now_ms, until) {
+                        let wait = (until - now_ms).div_ceil(1000);
+                        let after = moose_core::wait::after(wait);
+                        let why = format!("You're sending a lot. Your message goes {after}.");
+                        self.fail(Some(channel), why);
+                    }
+                    return self.send_next(slot);
+                }
+                TextPlan::Ask(lacks) => return self.ask_to_sign(slot, channel, lacks),
             }
         } else {
             None
@@ -369,13 +405,16 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let hash = moose_e2ee::encryption::envelope_hash(&envelope);
-        // One too long for the tokens held goes signed in.
         let count = moose_core::tokens::tokens_for_message(envelope.len(), headline);
         let payment = seal.and_then(|class| self.outbox.pay(channel, class, count));
-        if deletion.is_some() && seal.is_some() && payment.is_none() {
-            // Not one that deletes: it would tell who sent the messages.
+        if seal.is_some() && payment.is_none() {
+            // Too long for the tokens it asked for: it asks for as many as it
+            // takes, and never goes signed in for that.
             if let Some(t) = self.outbox.front_text_mut(channel) {
-                t.pay = t.pay.next();
+                if deletion.is_some() {
+                    t.pay = t.pay.next();
+                }
+                t.needs = count;
             }
             return self.send_next(slot);
         }

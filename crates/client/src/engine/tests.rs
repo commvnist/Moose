@@ -2389,6 +2389,7 @@ fn what_is_due_at_once_goes_out_in_one_order() {
         paid: 0,
         // Goes signed in, without waiting for tokens.
         refusals: 2,
+        word: crate::outbox::sealed::Word::Agreed,
     });
     r.e.ask_pins(r.channel, 1, 1);
     r.e.ask_pins(r.channel, 2, 1);

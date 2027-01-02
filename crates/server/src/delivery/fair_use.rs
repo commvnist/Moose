@@ -9,15 +9,26 @@ use crate::allowances::{Allowance, What};
 
 /// How long somebody who joined counts as new (seconds).
 pub(crate) const NEW_SECONDS: u64 = 24 * 60 * 60;
-/// Units of text a member has an hour, and at once. A unit is a SEND or
-/// SEND_FILES token, or 4 KiB begun of a text sent signed in.
-const TEXTS: f64 = 600.0;
-const NEW_TEXTS: f64 = 200.0;
-/// Mention tokens a member gets an hour beyond the free ones. A sealed
-/// message that wakes people names nobody the server could stop, so this
-/// bounds how many one member can send.
-const MENTIONS: f64 = 30.0;
-const NEW_MENTIONS: f64 = 5.0;
+/// Units of text given out to one person in an hour: in one channel, and in all
+/// of them together. However many devices they have, and however often what
+/// they were given ended. A unit is a SEND or SEND_FILES token, or 4 KiB begun
+/// of a text sent signed in.
+const TEXTS: Texts = Texts {
+    in_channel: 300,
+    in_all: 2400,
+};
+/// Of somebody new: a few times what one device fetches by itself (9 for each
+/// channel), so that their app has tokens wherever they may write.
+const NEW_TEXTS: Texts = Texts {
+    in_channel: 100,
+    in_all: 1200,
+};
+/// Mention tokens a person gets an hour, those their devices fetch by
+/// themselves (3 each time) among them. A sealed message that wakes people
+/// names nobody the server could stop, so this bounds how many one member can
+/// send.
+const MENTIONS: f64 = 40.0;
+const NEW_MENTIONS: f64 = 12.0;
 
 /// Texts an account sends in an hour in all its conversations together, and how
 /// many conversations it starts and items it puts into inboxes in a day.
@@ -33,7 +44,7 @@ pub(crate) fn by_line(class: Class, new: bool) -> Allowance {
         Class::Begin => (What::Begun, BEGUN),
         Class::Inbox => (What::InboxItems, INBOX_ITEMS),
         // One for each text, wherever it is sent.
-        Class::Wake => (What::Wakes, TEXTS + TALKS),
+        Class::Wake => (What::Wakes, f64::from(TEXTS.in_all) + TALKS),
         Class::ReadTalk => return super::sealed::pass::allowance(),
         _ if new => (What::NewTalks, NEW_TALKS),
         _ => (What::Talks, TALKS),
@@ -41,16 +52,20 @@ pub(crate) fn by_line(class: Class, new: bool) -> Allowance {
     Allowance::everywhere(what, most)
 }
 
-/// Units of text a member may send in `space`; fewer where they are `new`.
-pub(crate) fn texts(space: u64, new: bool) -> Allowance {
-    if new {
-        Allowance::in_space(What::NewTexts, space, NEW_TEXTS)
-    } else {
-        Allowance::in_space(What::Texts, space, TEXTS)
-    }
+/// How many units of text one person gets in an hour.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Texts {
+    pub(crate) in_channel: u32,
+    pub(crate) in_all: u32,
 }
 
-/// The same for mention tokens.
+/// The units of text a person gets; fewer where they are `new`.
+pub(crate) fn texts(new: bool) -> Texts {
+    if new { NEW_TEXTS } else { TEXTS }
+}
+
+/// How many mention tokens a member gets in `space`; fewer where they are
+/// `new`.
 pub(crate) fn mentions(space: u64, new: bool) -> Allowance {
     if new {
         Allowance::in_space(What::NewMentions, space, NEW_MENTIONS)
