@@ -9,6 +9,8 @@
 //!   its sum before it is unpacked, loaded, run or given to anybody.
 //! - **The state says which one is too old, or held back**, never the page:
 //!   an old release is signed too, and could bring back what a newer one mended.
+//! - **Each names all before it** ([`history`]), and the state remembers what was
+//!   seen. One that hides another is refused, whoever signed it.
 //! - Where it comes from doesn't count. The connection protects nothing here.
 //!
 //! An update, as the command will have it:
@@ -27,12 +29,14 @@
 //! releases.renew_age(&release)?;
 //! let image = releases.image(&release)?;
 //! let compose = releases.bytes(&release, "compose.yaml")?;
-//! // ... a new set, and the change. Well: updated(state, version); if not: failed(...)
+//! // ... a new set; taken(state, &release), and the change.
+//! // Well: updated(state, version); if not: failed(...)
 //! ```
 //!
 //! The run each minute calls [`clear`] and [`Releases::drop_images`] while it
 //! has the lock: what a command that was cut off left goes then.
 
+pub mod history;
 pub mod notice;
 pub mod signature;
 
@@ -40,14 +44,17 @@ mod image;
 #[cfg(test)]
 pub mod made_up;
 mod program;
+mod shown;
 #[cfg(test)]
 mod tests;
 mod waiting;
 #[cfg(test)]
 mod walk_tests;
 
+pub use history::taken;
 pub use image::image_name;
 pub use program::{clear, own_version};
+pub use shown::{command, warnings};
 pub use waiting::{Next, Wait, auto_update, failed, offers, updated};
 
 use crate::{
@@ -163,9 +170,11 @@ pub struct Release {
     sums: BTreeMap<String, String>,
     /// Of its SHA256SUMS.
     sha256: String,
+    /// All releases up to this one. None: it is older than the list of them.
+    history: Option<history::History>,
     place: Place,
-    /// SHA256SUMS, its signatures and RELEASE, as they were checked: for the
-    /// program of this release, which checks them again.
+    /// SHA256SUMS, its signatures, RELEASE and RELEASES, as they were checked:
+    /// for the program of this release, which checks them again.
     papers: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -244,6 +253,7 @@ pub struct Releases<'m> {
     source: Source,
     /// The version of the program that runs.
     own: Version,
+    trust: Done<signature::Trust>,
 }
 
 impl<'m> Releases<'m> {
@@ -252,6 +262,10 @@ impl<'m> Releases<'m> {
             machine,
             source,
             own: own_version(),
+            #[cfg(not(test))]
+            trust: signature::Trust::built_in(),
+            #[cfg(test)]
+            trust: Ok(made_up::trust()),
         }
     }
 
@@ -263,7 +277,8 @@ impl<'m> Releases<'m> {
 
     /// The newest release there is, for a server in this state or, without
     /// one, for a first install. Refuses one that is older than what ran here
-    /// and, unless the owner says `though_held`, any after a rollback.
+    /// or hides another release and, unless the owner says `though_held`, any
+    /// after a rollback.
     pub fn newest(&self, state: Option<&State>, though_held: bool) -> Done<Release> {
         if let Some(held) = state.and_then(|state| state.held.as_ref())
             && !though_held
@@ -278,8 +293,12 @@ impl<'m> Releases<'m> {
                 ),
             ));
         }
-        let release = self.get(Which::Newest)?;
+        let release = self.get(Which::Newest, None)?;
         self.not_older(&release, state)?;
+        shown::hides_none(
+            &release,
+            state.and_then(|state| state.history.known.as_ref()),
+        )?;
         Ok(release)
     }
 
@@ -292,7 +311,7 @@ impl<'m> Releases<'m> {
                 format!("{version} never ran here, so there is no going back to it"),
             ));
         }
-        self.get(Which::Version(version))
+        self.get(Which::Version(version), state.history.known.as_ref())
     }
 
     /// A file of a server that its owner builds, which nobody signed.
@@ -393,9 +412,9 @@ impl<'m> Releases<'m> {
         })
     }
 
-    fn get(&self, which: Which) -> Done<Release> {
+    fn get(&self, which: Which, known: Option<&history::Known>) -> Done<Release> {
         let place = self.place(which)?;
-        let release = self.checked(place, |place, name| self.read(place, name, SMALL))?;
+        let release = self.checked(place, known, |place, name| self.read(place, name, SMALL))?;
         if let Which::Version(version) = which
             && release.version() != version
         {
@@ -412,19 +431,28 @@ impl<'m> Releases<'m> {
     }
 
     /// Reads what a release says of itself, and takes nothing of it that isn't
-    /// signed. `paper` gets one of its files.
+    /// signed. `paper` gets one of its files. Of a release that is `known` one
+    /// signature is enough, as those of the newer ones vouch for it too: so a
+    /// server can go back to one from before a second key was needed.
     fn checked(
         &self,
         place: Place,
+        known: Option<&history::Known>,
         mut paper: impl FnMut(&Place, &'static str) -> Done<Vec<u8>>,
     ) -> Done<Release> {
-        let keys = signature::trusted()?;
+        let trust = self.trust.clone()?;
+        let (keys, needed) = (&trust.keys, trust.needed);
         let sums = paper(&place, SUMS)?;
-        let signatures = signature::FILES
-            .into_iter()
-            .map(|name| paper(&place, name))
-            .collect::<Done<Vec<_>>>()?;
-        signature::check(&sums, &signatures, &keys, signature::NEEDED).map_err(|why| {
+        let mut signatures = Vec::new();
+        for name in trust.files() {
+            match paper(&place, name) {
+                Err(fault) if fault.is(Kind::Gone) && known.is_some() && !signatures.is_empty() => {
+                }
+                file => signatures.push((*name, file?)),
+            }
+        }
+        let files: Vec<Vec<u8>> = signatures.iter().map(|(_, file)| file.clone()).collect();
+        let refused = |why: signature::Why| {
             Fault::new(
                 Kind::Refused,
                 format!(
@@ -434,19 +462,49 @@ impl<'m> Releases<'m> {
                      More: \"If a release is refused\" in docs/releases.md"
                 ),
             )
-        })?;
+        };
+        let by_enough = signature::check(&sums, &files, keys, needed);
+        // With too few it has to be a known one, which is looked at below.
+        let least = if known.is_some() { 1 } else { needed };
+        signature::check(&sums, &files, keys, least).map_err(&refused)?;
         let wrong = |why| Fault::damaged(format!("The release at {place} can't be used: {why}"));
         let files = notice::sums(&sums).map_err(wrong)?;
-        let said = paper(&place, NOTICE)?;
-        if files.get(NOTICE) != Some(&Sum::of(&said).sha256) {
-            return Err(not_signed(NOTICE, &place));
-        }
+        let mut signed = |name: &'static str| -> Done<Vec<u8>> {
+            let data = paper(&place, name)?;
+            if files.get(name) == Some(&Sum::of(&data).sha256) {
+                Ok(data)
+            } else {
+                Err(not_signed(name, &place))
+            }
+        };
+        let said = signed(NOTICE)?;
         let notice = notice::notice(&said).map_err(wrong)?;
         let sha256 = Sum::of(&sums).sha256;
+        let list = match files.contains_key(history::LIST) {
+            true => Some(signed(history::LIST)?),
+            false => None,
+        };
+        let history = list
+            .as_ref()
+            .map(|list| history::read(&said, list, &sha256))
+            .transpose()
+            .map_err(wrong)?;
+        let is_known = || {
+            let (Some(known), Some(history)) = (known, &history) else {
+                return false;
+            };
+            known.has(history)
+        };
+        if let Err(why) = by_enough
+            && !is_known()
+        {
+            return Err(refused(why));
+        }
         let papers = [(SUMS, sums)]
             .into_iter()
-            .chain(signature::FILES.into_iter().zip(signatures))
+            .chain(signatures)
             .chain([(NOTICE, said)])
+            .chain(list.map(|list| (history::LIST, list)))
             .collect();
         // No longer by the name "latest", which may come to mean another.
         let place = self.place(Which::Version(notice.version))?;
@@ -454,6 +512,7 @@ impl<'m> Releases<'m> {
             notice,
             sums: files,
             sha256,
+            history,
             place,
             papers,
         })

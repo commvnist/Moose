@@ -5,7 +5,7 @@
 //! itself saw go by since it first saw exactly these signed sums: neither the
 //! date a release gives nor its number shortens it.
 
-use super::{Release, Releases, Source, Which, is_false};
+use super::{Release, Releases, Source, Which, history, is_false, shown};
 use crate::{
     fault::{Done, Fault, Kind},
     log,
@@ -133,6 +133,7 @@ pub fn offers(machine: &Machine, state: &State, wait: &Wait) -> Done<Vec<Next>> 
 /// For the write in which a version got well: it is the newest that ran, and
 /// nothing holds the server back any more.
 pub fn updated(state: &mut State, version: Version) {
+    history::runs(state, version);
     state.newest_ran = state.newest_ran.max(Some(version));
     (state.held, state.update_failed, state.look.behind) = (None, None, None);
     state.seen.retain(|seen| seen.version > version);
@@ -141,6 +142,7 @@ pub fn updated(state: &mut State, version: Version) {
 /// For one that didn't: no night tries it again, nor one before it.
 pub fn failed(state: &mut State, version: Version) {
     state.update_failed = state.update_failed.max(Some(version));
+    state.history.taken = None;
 }
 
 impl Releases<'_> {
@@ -152,7 +154,7 @@ impl Releases<'_> {
                     return Ok(Offer::Same);
                 }
             }
-            Ok(Offer::Other(Box::new(self.get(which)?)))
+            Ok(Offer::Other(Box::new(self.get(which, None)?)))
         };
         match look() {
             Err(fault) if fault.is(Kind::Stopped) => Err(fault),
@@ -170,12 +172,14 @@ impl Releases<'_> {
 
     /// Each night: learns which version is the newest, and asks for each one
     /// that waits. One that isn't there as it was is let go, and starts anew if
-    /// it comes back. True if there was an answer for all of them.
+    /// it comes back. One that hides another is none that waits. True if there
+    /// was an answer for all of them.
     pub fn look(&self, store: &mut Store) -> Done<bool> {
         if matches!(self.source, Source::Built(_) | Source::Folder(_)) {
             store.write(|s| {
                 s.seen.clear();
                 s.look = Default::default();
+                s.history.hides = None;
             })?;
             return Ok(true);
         }
@@ -196,7 +200,7 @@ impl Releases<'_> {
                 Offer::NoAnswer => blind = true,
                 Offer::None => continue,
                 Offer::Other(release) => {
-                    others.push(now.seen(&release));
+                    others.push(release);
                     continue;
                 }
             }
@@ -210,11 +214,23 @@ impl Releases<'_> {
                 None
             }
         };
-        others.extend(newest.iter().map(|release| now.seen(release)));
-        for one in others {
-            if !seen.iter().any(|old: &Seen| old.sha256 == one.sha256) {
-                seen.push(one);
+        others.extend(newest.clone());
+        let mut known = store.state().history.known.clone();
+        let (mut hidden, mut hides) = (false, None);
+        for (at, release) in others.iter().enumerate() {
+            match shown::hides(release, known.as_ref()) {
+                Ok(None) => {
+                    let history = release.history.as_ref();
+                    known = history.map(|history| history.seen_after(known.as_ref()));
+                    if !seen.iter().any(|old: &Seen| old.sha256 == release.sha256()) {
+                        seen.push(now.seen(release));
+                    }
+                    continue;
+                }
+                Ok(found) => hides = found,
+                Err(fault) => log::note(self.machine, &fault.what),
             }
+            hidden |= newest.is_some() && at + 1 == others.len();
         }
         // Where more wait than are remembered, those that waited longest stay.
         // Else with a release each day none would ever have waited long enough.
@@ -233,7 +249,7 @@ impl Releases<'_> {
             };
             let look = &mut s.look;
             look.no_answer = if blind { since(look.no_answer) } else { None };
-            if let Some(release) = &newest {
+            if let Some(release) = newest.as_ref().filter(|_| !hidden) {
                 look.newest = Some(release.version());
                 look.date = release.date().map(str::to_string);
                 look.asked = Some(now.clock);
@@ -244,6 +260,8 @@ impl Releases<'_> {
                     .newest
                     .is_some_and(|newest| Some(newest) > s.newest_ran);
             look.behind = if is_behind { since(look.behind) } else { None };
+            s.history.known = known;
+            shown::looked(s, now.clock, newest.as_deref(), hides);
         })?;
         Ok(!blind)
     }
@@ -270,7 +288,7 @@ impl Releases<'_> {
             );
             Ok(None)
         };
-        let release = match self.get(Which::Version(next.version)) {
+        let release = match self.get(Which::Version(next.version), None) {
             Err(fault) if fault.is(Kind::Gone) || is_false(&fault) => {
                 log::note(self.machine, &fault.what);
                 return not_as_it_was();
@@ -281,6 +299,8 @@ impl Releases<'_> {
             return not_as_it_was();
         }
         self.not_older(&release, Some(state))?;
+        // That it hides none was seen as it began to wait. By now it may be from
+        // before all that is remembered.
         Ok(Some(release))
     }
 }

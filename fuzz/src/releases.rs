@@ -1,6 +1,7 @@
 //! What the operator's program reads of a release before it trusts it, and the
 //! signature by which it does.
 
+use moose_host::release::history;
 use moose_host::release::notice;
 use moose_host::release::signature::{self, Keys};
 
@@ -10,6 +11,7 @@ use crate::reach::reached;
 pub const SUMS: &[u8] = include_bytes!("../../crates/host/src/release/kept/SHA256SUMS");
 pub const SIGNATURE: &[u8] = include_bytes!("../../crates/host/src/release/kept/SHA256SUMS.sig");
 pub const NOTICE: &[u8] = include_bytes!("../../crates/host/src/release/kept/RELEASE");
+pub const LIST: &[u8] = include_bytes!("../../crates/host/src/release/kept/RELEASES");
 const SIGNERS: &str = include_str!("../../crates/host/src/release/kept/signers");
 
 pub fn release(data: &[u8]) {
@@ -42,7 +44,21 @@ pub fn release(data: &[u8]) {
         assert!(notice.back_to.is_none_or(|back| back <= notice.version));
         reached("notice");
     }
+    // There is one way to write a list of releases, and each of its lines is
+    // one that goes on from those before it.
+    if let Ok(read) = history::lines(data) {
+        let known = read.seen_after(None);
+        assert!(read.goes_on_from(&known).is_ok() && known.has(&read));
+        if let Some(at) = data[..data.len() - 1].iter().rposition(|b| *b == b'\n') {
+            let shorter = history::lines(&data[..=at]).expect("a list without its last line");
+            assert!(read.goes_on_from(&shorter.seen_after(None)).is_ok());
+            assert!(shorter.number() + 1 == read.number());
+            reached("list");
+        }
+    }
+    let _ = history::read(data, history::BEGIN.as_bytes(), "");
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = Keys::read(text);
+        let _ = signature::needed(text);
     }
 }

@@ -88,6 +88,9 @@ fn install<'m>(
         databases: Some(switch::copied()),
         env: Some((env.clone(), env)),
     };
+    if let Some(release) = release {
+        store.write(|s| release::taken(s, release))?;
+    }
     talk.say(&format!(
         "Changing over to {version}, which takes the server away for a moment"
     ));

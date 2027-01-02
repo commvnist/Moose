@@ -244,7 +244,8 @@ By itself a version is installed once this phone has seen it on the releases
 page, unchanged, for three days (one day if the release is marked urgent), on
 Wi-Fi, and while you aren't using Moose. **Install now** skips only the wait.
 The app takes only a file that is the release's by its signed list of hashes
-(`Releases.java`) and by the certificate above
+(`Releases.java`), of a release that hides none it saw before
+(`ReleaseHistory.java`), and by the certificate above
 (`AppUpdate.java`); Android checks the certificate again. One that failed isn't
 tried again by itself, and the window says why, also when there is no room for it. Why it is done this way:
 [record 0019](../docs/adr/0019-updates-that-install-themselves.md).

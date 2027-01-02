@@ -202,7 +202,8 @@ three days (one day if the release is marked urgent).
   works.
 
 It never asks during a call. It takes only files that `SHA256SUMS` lists, signed
-by a key the app carries (`src/install.js`), and asks again right before whether
+by a key the app carries (`src/install.js`), of a release that hides none it saw
+before (`src/releaseHistory.js`), and asks again right before whether
 the version is still offered. Without room on the disk it says so and changes
 nothing. One that failed isn't tried again by itself, and the version you have
 goes on working. Why it is done this way:

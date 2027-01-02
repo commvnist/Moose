@@ -258,6 +258,18 @@ export function selfUpdate(installs, on) {
         if (answer === 0 && !wontStart) on.download();
       });
     }
+    if (what === "hides" || what === "missing") {
+      const { hides } = installs.kept;
+      const whom = `Ask people you know who use ${APP}, or its maintainers elsewhere than on the releases page.`;
+      return ask(over, {
+        type: "warning",
+        buttons: ["OK"],
+        message: what === "hides" ? `${APP} ${version} hides another release. Don't install it` : `${APP} ${version}, which runs here, isn't among the releases that everybody gets`,
+        detail: what === "hides"
+          ? `Each version names all before it, and this one doesn't go on from what this app saw: number ${hides?.number} is ${hides?.here} here and ${hides?.there} there. One of the two is false. ${whom}`
+          : `Either it was taken back, and then a newer version mends this, or it was made for this computer alone. ${whom}`,
+      }, () => installs.told(what).catch((error) => console.error(`couldn't keep that it was told: ${error}`)));
+    }
     if (what === "ready") {
       const often = !WINDOWS && triedOften(installs.kept);
       return ask(over, {

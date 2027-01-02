@@ -10,6 +10,10 @@
     <string name="update_available">Moose %s is available</string>
     <string name="update_ready">Moose %s is ready to install</string>
     <string name="update_failed">Moose %s couldn\'t be installed</string>
+    <string name="update_hides">Moose %s hides another release. Don\'t install it</string>
+    <string name="update_hides_why">Each version names all before it, and this one doesn\'t go on from what this phone saw: number %1$d is %2$s here and %3$s there. One of the two is false. Ask people you know who use Moose, or its maintainers elsewhere than on the releases page.</string>
+    <string name="update_missing">Moose %s, which runs here, isn\'t among the releases that everybody gets</string>
+    <string name="update_missing_why">Either it was taken back, and then a newer version mends this, or it was made for this phone alone. Ask people you know who use Moose, or its maintainers elsewhere than on the releases page.</string>
     <string name="update_tap">Tap to see more.</string>
     <string name="update_ask">Moose can install its new versions by itself while you aren\'t using it.</string>
     <string name="update_see">See more</string>

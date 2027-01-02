@@ -5,6 +5,7 @@ import static org.junit.Assert.assertTrue;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -12,7 +13,7 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class ReleasesOnPhoneTest {
     /** A key made for this alone, and thrown away. */
-    private static final String SIGNERS = "releases@moose namespaces=\"git,moose-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILuyH7KITznVgo+kwl+LGafY5/VRv0YoK6TdDCgbFxlk Moose releases\n";
+    private static final String SIGNERS = "# Needed: 1\nreleases@moose namespaces=\"git,moose-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILuyH7KITznVgo+kwl+LGafY5/VRv0YoK6TdDCgbFxlk Moose releases\n";
     private static final String SIGNATURE =
             "-----BEGIN SSH SIGNATURE-----\n" +
             "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgu7IfsohPOdWCj6TCX4sZp9jn9V\n" +
@@ -24,8 +25,9 @@ public class ReleasesOnPhoneTest {
     @Test
     public void aSignatureOfSshKeygenIsChecked() {
         byte[] sums = ("0".repeat(64) + "  RELEASE\n").getBytes(StandardCharsets.UTF_8);
-        assertTrue(Releases.signedBy(SIGNERS, sums, SIGNATURE));
+        List<byte[]> signature = List.of(SIGNATURE.getBytes(StandardCharsets.UTF_8));
+        assertTrue(Releases.signed(SIGNERS, sums, signature));
         sums[0] = '1';
-        assertFalse(Releases.signedBy(SIGNERS, sums, SIGNATURE));
+        assertFalse(Releases.signed(SIGNERS, sums, signature));
     }
 }

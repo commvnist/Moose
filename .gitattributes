@@ -1,1 +1,3 @@
 crates/client/tests/saved_state/* binary
+RELEASES -text
+crates/host/src/release/kept/* -text
