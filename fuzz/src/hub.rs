@@ -444,7 +444,6 @@ impl Hub {
                     through: vec![],
                 })
             }
-            Request::GatherReports(_) => Answer::GatheredReports(Default::default()),
             Request::GetSendTokens(_) => refused(ErrorCode::Unavailable),
             Request::CreateUpload(_) => Answer::UploadReady(pb::UploadReady {
                 blob: vec![4; 16],

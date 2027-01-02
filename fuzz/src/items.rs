@@ -242,17 +242,15 @@ fn proof(choice: u8, bytes: &[u8]) {
         _ => {
             let (device, key) = (me.device.public(), me.key.public());
             let challenge = [6; 32];
-            let digests = [rest, last].map(|s| <[u8; 32]>::from(Sha256::digest(s)));
-            let orders = |subject, digest| match rest.len() % 4 {
+            let orders = |subject| match rest.len() % 4 {
                 0 => RecoveryOrder::Erase(&device),
                 1 => RecoveryOrder::SignIn(&challenge),
                 2 => RecoveryOrder::Password(subject),
                 _ => RecoveryOrder::Delete(&key),
             };
             let recovery = me.recovery.signing_key();
-            let made = orders(rest, &digests[0]).sign(&recovery, &host, name);
-            let good =
-                orders(last, &digests[1]).verify(&recovery.public(), &made, &other, &hash(others));
+            let made = orders(rest).sign(&recovery, &host, name);
+            let good = orders(last).verify(&recovery.public(), &made, &other, &hash(others));
             let same = rest.len() % 4 != 2 || rest == last;
             (good, same && (&host, name) == (&other, others))
         }

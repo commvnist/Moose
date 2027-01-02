@@ -5,9 +5,7 @@ use moose_proto::v1::set_overwrite::{Subject, Target};
 use moose_proto::v1::{self as pb, Signed};
 
 use super::Seeds;
-use crate::log::{
-    self, COMMUNITY, GROUP, PROVEN_CODE, SHOWN_CODE, SPLIT, bot_card, failover, ids, input, join,
-};
+use crate::log::{self, COMMUNITY, GROUP, PROVEN_CODE, SHOWN_CODE, bot_card, ids, input, join};
 use crate::people::{BOT, JOINER, SPARE, people, unsigned};
 
 fn id(n: usize) -> Vec<u8> {
@@ -149,12 +147,6 @@ pub fn entries() -> Seeds {
                 })),
                 owner(Change::DeleteChannel(pb::DeleteChannel {
                     channel: i.general,
-                })),
-                // Signed sending until a time gone by.
-                owner(Change::EditChannel(pb::EditChannel {
-                    channel: next + 1,
-                    signed_until: Some(1),
-                    ..Default::default()
                 })),
             ],
         ),
@@ -443,14 +435,6 @@ pub fn entries() -> Seeds {
             }),
         )],
     ));
-    let replicas = |add: &[&str], remove: &[&str], homes: pb::ReplicaHomes| {
-        Change::ReplicaSet(pb::ReplicaSet {
-            add: add.iter().map(|d| d.to_string()).collect(),
-            remove: remove.iter().map(|d| d.to_string()).collect(),
-            homes: homes as i32,
-        })
-    };
-    let group = &log::start(GROUP).state;
     out.push((
         "group",
         GROUP,
@@ -463,73 +447,7 @@ pub fn entries() -> Seeds {
                     ..Default::default()
                 }),
             ),
-            (
-                2,
-                1,
-                replicas(&["third.example"], &[], pb::ReplicaHomes::Off),
-            ),
-            (
-                2,
-                1,
-                replicas(&[], &["third.example"], pb::ReplicaHomes::On),
-            ),
-            (
-                3,
-                1,
-                Change::HubMove(pb::HubMove {
-                    space: 4,
-                    to_domain: "third.example".into(),
-                    reason: pb::MoveReason::Placement as i32,
-                    base_sequence: group.head_sequence + 3,
-                    reachability: vec![],
-                }),
-            ),
             (0, 1, Change::Leave(pb::Leave {})),
-        ],
-    ));
-    let at = group.head_time + 4_000;
-    out.push((
-        "failover",
-        GROUP,
-        vec![(1, 4, failover(group, &[1, 2], at))],
-    ));
-    let lost = |author: usize, change: Change| {
-        unsigned(&pb::CommunityEntry {
-            author: id(author),
-            created_at: group.head_time + 60,
-            change: Some(change),
-            ..Default::default()
-        })
-    };
-    out.push((
-        "lost-branch",
-        SPLIT,
-        vec![
-            (
-                1,
-                1,
-                Change::LostBranch(pb::LostBranch {
-                    entries: vec![
-                        lost(
-                            0,
-                            overwrite(
-                                Target::Channel(*group.channels.keys().next().expect("one")),
-                                Subject::Role(0),
-                                Permissions::NONE,
-                                Permissions::SEND_MESSAGES,
-                            ),
-                        ),
-                        lost(3, Change::Leave(pb::Leave {})),
-                    ],
-                }),
-            ),
-            (
-                2,
-                1,
-                Change::LostBranch(pb::LostBranch {
-                    entries: vec![lost(0, Change::Leave(pb::Leave {}))],
-                }),
-            ),
         ],
     ));
     let step = |new: u8, older: &[u8]| {

@@ -98,12 +98,6 @@ pub fn engine() -> Seeds {
         member: people()[2].id(),
         ..Default::default()
     }));
-    let moved = change(Change::HubMove(pb::HubMove {
-        to_domain: "other.example".into(),
-        space: 6,
-        reason: pb::MoveReason::Manual as i32,
-        ..Default::default()
-    }));
     let voice = event(Event::VoiceChanged(pb::VoiceChanged {
         channel: ids().voice,
         participants: vec![pb::VoiceParticipant {
@@ -235,21 +229,6 @@ pub fn engine() -> Seeds {
                     (WRITE, b"hello".to_vec()),
                     settle(),
                     other("answer"),
-                    settle(),
-                ],
-            ),
-        ),
-        (
-            "moved",
-            input(
-                &[TALKING],
-                &[
-                    settle(),
-                    moved,
-                    settle(),
-                    later(3),
-                    settle(),
-                    (AGAIN, vec![]),
                     settle(),
                 ],
             ),
