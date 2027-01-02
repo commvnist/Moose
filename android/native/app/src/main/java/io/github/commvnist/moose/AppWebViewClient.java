@@ -266,6 +266,16 @@ final class AppWebViewClient extends BridgeWebViewClient {
         return back;
     }
 
+    /** The person looks at the page of `origin` again, or it has no account any more. */
+    void seen(String origin) {
+        pushes.seen(origin);
+    }
+
+    /** Whether pushes came for `origin` that its page hasn't shown. */
+    boolean news(String origin) {
+        return pushes.news(origin);
+    }
+
     /** The app goes out of sight with the page of `origin`. */
     void left(String origin) {
         pushes.left(origin);

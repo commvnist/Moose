@@ -18,7 +18,7 @@ export function inDesktopApp(page: Pick<Page, "addInitScript">, own: () => Parti
       mend: none,
       systemIdle: async () => null,
       restartable: () => {},
-      servers: { signedIn: () => {}, show: () => {} },
+      servers: { signedIn: () => {}, signedOut: () => {}, called: () => {}, list: () => () => {}, open: () => {}, show: () => {} },
     };
   };
   return page.addInitScript(`globalThis.mooseDesktop = { ...(${rest})(), ...(${own})() };`);

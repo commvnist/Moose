@@ -22,6 +22,8 @@ public final class PushReceiver extends BroadcastReceiver {
     private static final String ACK = "org.unifiedpush.android.distributor.MESSAGE_ACK";
     /** Tells the app, if it is before the person, that its page has to look at where pushes go. */
     static final String NEWS = "io.github.commvnist.moose.PUSH_NEWS";
+    /** Tells it that something came for a page it doesn't show, for the list of servers. */
+    static final String ARRIVED = "io.github.commvnist.moose.PUSH_ARRIVED";
     private static final int LONGEST_ID = 100;
 
     static PushBook book(Context context) {
@@ -62,6 +64,14 @@ public final class PushReceiver extends BroadcastReceiver {
         // Looked at, the page shows what arrived itself.
         if (outcome.notice() == null || (inFront(context) && outcome.notice().origin().equals(book.front()))) return;
         new Notices(context).show(outcome.notice());
+        if (!outcome.notice().isNews()) return;
+        try {
+            book.arrived(outcome.entry().token());
+        } catch (IOException e) {
+            Log.w("Moose", "a server's mark for news wasn't kept", e);
+            return;
+        }
+        context.sendBroadcast(new Intent(ARRIVED).setPackage(context.getPackageName()));
     }
 
     private static boolean inFront(Context context) {

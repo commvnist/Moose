@@ -21,6 +21,7 @@ import { AddFirst } from "../HomeScreen";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "../shared/refusal";
 import { domainOf, isServer, joinLink, serverName } from "../shared/links";
 import { JoinInApp, OfferApp, doorTo } from "../InApp";
+import { suggestedName } from "../arrive";
 import { useTypedName } from "../typedName";
 import { platform } from "../platform";
 import type { Admission } from "../shared/protocol";
@@ -127,7 +128,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
   const [looking, setLooking] = useState(false);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`);
+  const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`, route.page === "invite" ? suggestedName : "");
   /// The name to sign in with: what the display name gives, the one the
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");

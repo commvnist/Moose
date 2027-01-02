@@ -38,7 +38,7 @@ import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { inLocksPlace, mayWrite } from "./lock.js";
-import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
+import { isAppOrigin, isAppPage, isAppRoot, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf, serverToOpen } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { ANY, dropOld, keepSpare, keptOf, mendDatabases, nameOf, refused, tellMended, toldOf } from "./mend.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
@@ -161,6 +161,17 @@ async function respond(/** @type {string} */ file, /** @type {Record<string, str
 /// also takes one off.
 /** @type {string[]} */
 let servers = [];
+/// What the page of each said its community is called.
+/** @type {Map<string, string>} */
+const names = new Map();
+/// Those where nobody is signed in any more: still on the list, for whoever
+/// signs in again, and no longer among the other servers a page shows.
+/** @type {Set<string>} */
+let signedOut = new Set();
+/// Those with something unread as their page was open last. No page but the
+/// one shown runs, and no push reaches this app, so it hears of nothing later.
+/** @type {Set<string>} */
+let unreadAt = new Set();
 /// Windows and Linux keep the app in the tray (a call goes on, and
 /// notifications come) when its window closes; macOS keeps it in the Dock.
 const TRAY = process.platform !== "darwin";
@@ -201,6 +212,13 @@ async function loadState() {
     }
   });
   for (const origin of servers) appOrigins.add(origin);
+  const listed = (/** @type {unknown} */ origins) => new Set(servers.filter((origin) => Array.isArray(origins) && origins.includes(origin)));
+  signedOut = listed(saved?.signedOut);
+  unreadAt = listed(saved?.unreadAt);
+  for (const origin of servers) {
+    const name = saved?.names?.[origin];
+    if (typeof name === "string") names.set(origin, name);
+  }
 }
 
 /// Saves run one after another, each written whole beside the file, to the
@@ -209,7 +227,7 @@ async function loadState() {
 let saving = Promise.resolve();
 
 function saveState() {
-  const text = JSON.stringify({ servers, closeToTray, toldVersion, theme });
+  const text = JSON.stringify({ servers, names: Object.fromEntries(names), signedOut: [...signedOut], unreadAt: [...unreadAt], closeToTray, toldVersion, theme });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text, { flush: true }))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
@@ -217,17 +235,34 @@ function saveState() {
 }
 
 function rememberServer(/** @type {string} */ origin) {
-  if (servers[0] === origin) return;
+  const anew = signedOut.delete(origin);
+  if (servers[0] === origin && !anew) return;
   servers = [origin, ...servers.filter((o) => o !== origin)];
-  saveState();
+  serversChanged();
   menu();
 }
 
 /// Takes a server off the list. What the app keeps of it stays.
 function forgetServer(/** @type {string} */ origin) {
   servers = servers.filter((o) => o !== origin);
-  saveState();
+  for (const kept of [names, signedOut, unreadAt]) kept.delete(origin);
+  serversChanged();
   menu();
+}
+
+/// Saves the list, and has the pages that show it ask for it again. What is on
+/// it goes only in the answer to them.
+function serversChanged() {
+  saveState();
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send("moose:servers-changed");
+}
+
+/// Notes whether the page of `origin` has something unread.
+function noteUnread(/** @type {string} */ origin, /** @type {boolean} */ unread) {
+  if (!servers.includes(origin) || unreadAt.has(origin) === unread) return;
+  if (unread) unreadAt.add(origin);
+  else unreadAt.delete(origin);
+  serversChanged();
 }
 
 /// The setup page with the servers listed, and `to` filled in.
@@ -733,6 +768,7 @@ ipcMain.handle("moose:badge", (event, /** @type {unknown} */ count) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
+  noteUnread(origin, count > 0);
   return showUnread(count);
 });
 
@@ -888,6 +924,49 @@ async function copyLeft(/** @type {string} */ folder) {
 /// The page's word that somebody is signed in there, and its way back to the
 /// setup page, where the person goes on or doesn't (web/src/appServers.ts).
 ipcMain.handle("moose:signed-in", forPage(rememberServer));
+ipcMain.handle(
+  "moose:signed-out",
+  forPage((origin) => {
+    if (!servers.includes(origin) || signedOut.has(origin)) return;
+    signedOut.add(origin);
+    names.delete(origin);
+    unreadAt.delete(origin);
+    serversChanged();
+  }),
+);
+/// How much of a community's name is kept: as long as one may be.
+const NAME_MOST = 100;
+ipcMain.handle(
+  "moose:called",
+  forPage((origin, name) => {
+    if (typeof name !== "string" || !servers.includes(origin)) return;
+    const called = name.slice(0, NAME_MOST);
+    if (called === (names.get(origin) ?? "")) return;
+    if (called) names.set(origin, called);
+    else names.delete(origin);
+    serversChanged();
+  }),
+);
+/// The server on the list whose page of the app asks, or null: no other page
+/// hears of the others or opens one.
+function listedPage(/** @type {Electron.IpcMainInvokeEvent} */ event) {
+  const origin = pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins);
+  return origin !== null && servers.includes(origin) && isAppPage(new URL(event.senderFrame?.url ?? "")) ? origin : null;
+}
+ipcMain.handle("moose:servers", (event) => {
+  const own = listedPage(event);
+  if (own === null) return [];
+  return servers
+    .filter((origin) => origin !== own && !signedOut.has(origin))
+    .map((origin) => ({ origin, name: names.get(origin) ?? "", news: unreadAt.has(origin) }));
+});
+ipcMain.handle("moose:open-server", (event, /** @type {unknown} */ link) => {
+  const to = listedPage(event) !== null && typeof link === "string" ? serverToOpen(link) : null;
+  // By its bare address only one the person has here; an invite may lead to a new one.
+  if (!to || (isAppRoot(to) && !servers.includes(to.origin))) return;
+  appOrigins.add(to.origin);
+  load(event.sender, to.href);
+});
 ipcMain.handle("moose:show-servers", (event, /** @type {unknown} */ to) => {
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) !== null) load(event.sender, setupUrl(typeof to === "string" ? to : ""));
 });

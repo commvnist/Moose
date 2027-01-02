@@ -19,6 +19,8 @@ and Caddy (for HTTPS).
 - **One account, many servers.** Your account lives on a home server. Join
   communities on other servers from an invite link with the same account;
   your list of servers is saved and appears on every device you sign in on.
+  Or have an account of its own on each: the desktop and Android apps list
+  those side by side.
 - **Communities.** Text and voice channels, forum and library channels,
   categories that group them, roles, per-channel permissions by role and
   member, and a member list grouped by role that shows who is online.
@@ -152,11 +154,13 @@ is wrong, and every setting.
   - Rather use the desktop or Android app? The invite page offers the one for
     your system, from this project's releases, and opens the invite in it.
   - Add a friend by their address under **Home**; join more servers with
-    **Add a server**.
+    **Add a server**. An invite to another server opens that server's page,
+    where you make an account of its own, or you join with the one you have.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
   sign in to an account you have, or paste an invite link or your server's
   setup link. **File › Open a Server or Link…** adds another or takes one off
-  the list, and the **File** menu switches between servers. See
+  the list, and the **File** menu and the list
+  at the left switch between servers. See
   [desktop/README.md](desktop/README.md).
 - **Android.** On first start, type your server's name to sign in to an
   account you have, paste an invite link or your server's setup link, or

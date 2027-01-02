@@ -116,6 +116,25 @@ public class PushesTest {
     }
 
     @Test
+    public void whatArrivedIsNewsUntilItsPageIsSeen() throws Exception {
+        assertFalse(book.news(ORIGIN));
+        book.arrived(TOKEN);
+        assertTrue(book.news(ORIGIN));
+        assertFalse(book.news("https://other.example"));
+        book.seen("https://other.example");
+        assertTrue(book.news(ORIGIN));
+        book.seen(ORIGIN);
+        assertFalse(book.news(ORIGIN));
+        // Nothing of it stays once the pushes end, whichever comes first.
+        book.arrived(TOKEN);
+        book.forget(TOKEN);
+        book.arrived(TOKEN);
+        assertEquals(0, new File(folder.getRoot(), "push").list().length);
+        assertTrue(new Pushes.Notice(Pushes.What.MENTION, ORIGIN, null).isNews());
+        assertFalse(new Pushes.Notice(Pushes.What.STOPPED, ORIGIN, null).isNews());
+    }
+
+    @Test
     public void mutesAndDoNotDisturbHoldButNotForTheAccount() throws Exception {
         for (Long until : new Long[] { 0L, NOW + 1 }) {
             Map<String, PushBook.Place> places = new LinkedHashMap<>();

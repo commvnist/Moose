@@ -118,6 +118,7 @@ export function App() {
     setArrived(r.account);
     if (!r.account) {
       noPushes();
+      appServers?.signedOut();
       quietly(
         client
           .request<boolean>({ op: "signupOpen" })

@@ -134,6 +134,25 @@ export function linkToOpen(text) {
 }
 
 /**
+ * The page a page of the app may have opened at a server by its list: an
+ * invite there, or the server's front page, whose address holds nothing else.
+ * Null for anything else, a setup link too.
+ * @param {string} text
+ * @returns {URL | null}
+ */
+export function serverToOpen(text) {
+  let url;
+  try {
+    url = pageOf(new URL(text.trim()));
+  } catch {
+    return null;
+  }
+  if (!isAppOrigin(url) || url.search) return null;
+  if (url.pathname === "/invite") return linkToOpen(url.href);
+  return url.pathname === "/" && !url.hash ? url : null;
+}
+
+/**
  * The page to open for what someone typed: a link, with or without the
  * `https://`.
  * @param {string} text

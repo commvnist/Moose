@@ -26,6 +26,16 @@ It takes another server or link, and takes a server off the list, which deletes
 nothing. File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
+A page's own rail lists the other servers somebody is signed in to
+(`web/src/shell/ServerRail.tsx`), by their community's name, and opens one in
+place of itself. Only a page of the app whose server is on the list is told of
+the others, and it sends that to no server. It can have the app open nothing
+but the front page of one of them or an invite, which may be to a new one
+(`src/setup/routes.js` `serverToOpen`). Each server's data stays under its own
+origin. Only the page shown runs, and no push reaches this app. So the mark
+beside a server says that something was unread there when its page was last
+open, and not what came since. The names and marks are in `state.json`.
+
 Servers' pages show in one window. Only an account that moves home gets a second, for the
 two servers' pages to talk (`src/setup/routes.js` `mayMove`).
 

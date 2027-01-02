@@ -171,6 +171,7 @@ async function comes(page: Page, invite: string, community: string) {
   await page.getByRole("button", { name: "Add a server" }).click();
   await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Join with the account you have" }).click();
   const dialog = page.getByRole("dialog", { name: `Join ${community}` });
   await dialog.getByRole("button", { name: `Join ${community}` }).click();
   await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: new RegExp(`^${community}`) }).click({ timeout: 60_000 });

@@ -579,6 +579,7 @@ test("a server that isn't private shows no door, and someone from another server
   await eve.getByRole("button", { name: "Add a server" }).click();
   await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+  await eve.getByRole("button", { name: "Join with the account you have" }).click();
   await eve.getByRole("dialog", { name: "Join Night owls" }).getByRole("button", { name: "Join Night owls" }).click();
   await expect(eve.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible({ timeout: 60_000 });
   await send(eve, "from elsewhere");
@@ -653,6 +654,7 @@ async function adds(page: Page, invite: string, name: string) {
   await page.getByRole("button", { name: "Add a server" }).click();
   await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await page.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Join with the account you have" }).click();
   await page.getByRole("dialog", { name: `Join ${name}` }).getByRole("button", { name: `Join ${name}` }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 60_000 });
 }

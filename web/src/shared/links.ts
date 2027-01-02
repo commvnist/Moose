@@ -88,12 +88,45 @@ export function behindDoor(url: string, door: string): string {
   return through.toString();
 }
 
+/// The name an invite's fragment suggests for a new account at its server,
+/// which no request carries. Neither a code nor a door has a "&" in it.
+const SUGGESTS = /&name=([^&!]*)/;
+const NAME_MOST = 64;
+
+/// `invite`, which suggests `name` to whoever opens it.
+export function suggesting(invite: string, name: string): string {
+  const url = new URL(invite);
+  let written: string;
+  try {
+    // A "!" in it would read as a door's.
+    written = encodeURIComponent(name.trim()).replace(/!/g, "%21");
+  } catch {
+    return invite;
+  }
+  if (written) url.hash = `${url.hash.slice(1)}&name=${written}`;
+  return url.toString();
+}
+
+/// `fragment` without the name it suggests, and that name, "" where there is
+/// none. Anybody can write one into a link, so it only fills in a field.
+export function splitSuggested(fragment: string): { rest: string; name: string } {
+  const found = SUGGESTS.exec(fragment);
+  if (!found) return { rest: fragment, name: "" };
+  const rest = fragment.replace(SUGGESTS, "");
+  try {
+    const name = decodeURIComponent(found[1]).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "").trim();
+    return { rest, name: name.slice(0, NAME_MOST).replace(/[\ud800-\udbff]$/, "") };
+  } catch {
+    return { rest, name: "" };
+  }
+}
+
 /// An invite link's server and secret code, with the server's door where it
 /// has one, or null when `text` isn't one this app can open (over HTTPS, an
 /// invite on a plain-HTTP server can't be).
 export function parseInvite(text: string): { host: string; code: string; door: string | null } | null {
   const link = parseLink(text);
-  const code = link?.url.hash.slice(1);
+  const code = link && splitSuggested(link.url.hash.slice(1)).rest;
   if (!link || link.url.pathname !== "/invite" || !code || DOOR_LAST.test(link.url.hash)) return null;
   return { host: link.host, code, door: link.door };
 }

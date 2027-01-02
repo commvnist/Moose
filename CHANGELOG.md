@@ -22,6 +22,15 @@ can't open the community's files with the new server.
   need it where you sign in with your password and none of your devices lets
   the new one in: a signed-in device shows it under **Settings › Privacy and
   security**. It changes with the password. The recovery key works without it.
+- **Your servers side by side** in the desktop and Android apps: the list at the
+  left also shows the other servers you are signed in to, and a press opens one.
+  On Android a dot marks a server that notified you since you last opened it, if
+  notifications are on there. On a computer it marks one where something was
+  unread when you left it. Only the app knows this list, and it tells no server.
+- **An invite to another server opens that server's own page,** where you make
+  an account of its own. Your name is filled in, and you can change it. The
+  other server isn't told of the account you have. You can still join with that
+  one instead.
 - [What the server knows](docs/what-the-server-knows.md) lists everything the
   server stores, what it tells of whom, and for how long.
 - **The app asks now and then whether you still have your recovery key:** 30

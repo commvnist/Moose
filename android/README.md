@@ -27,6 +27,13 @@ as does "Servers and invites" when you long-press the app icon: it opens another
 link, switches to another server you have an account on, or takes one off the list, which deletes nothing
 (`ServersBridge.java`).
 
+A page's rail lists the other servers somebody is signed in to and opens one in
+its place, as in the desktop app. Only a page whose server is on the list is told
+of the others. A server has a mark once a push came for it while its page wasn't
+looked at, until that page is open again: `PushReceiver` leaves an empty file
+beside what it keeps of that server (`PushBook.java`). Without notifications on
+there, no push comes and it has no mark.
+
 An account that moves home takes two servers' pages at once, which message each
 other as a browser's window and its `opener`. So the account's page asks the app
 (`mooseMove`, `web/src/phoneMove.ts`) for one window at one address, `/move` on
