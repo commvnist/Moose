@@ -474,7 +474,9 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route(
             "/v1/account/password/register/finish",
-            post(account::password_register_finish),
+            post(account::password_register_finish).layer(axum::extract::DefaultBodyLimit::max(
+                vault::MAX_REQUEST_BYTES,
+            )),
         )
         .route(
             "/v1/account/password/login/start",
@@ -524,7 +526,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/account/rotate/finish",
             post(account::rotate_finish).layer(axum::extract::DefaultBodyLimit::max(
-                account::MAX_ROTATE_BYTES,
+                vault::MAX_REQUEST_BYTES,
             )),
         )
         .route(
@@ -544,10 +546,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
-        .route("/v1/account/vault", get(vault::vault_list))
+        .route(
+            "/v1/account/vault",
+            get(vault::vault_list).merge(post(vault::vault_change).layer(
+                axum::extract::DefaultBodyLimit::max(vault::MAX_REQUEST_BYTES),
+            )),
+        )
+        .route("/v1/account/vault/wraps/{way}", put(vault::wrap_put))
         .route("/v1/link", post(link::make))
         .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
-        .route("/v1/account/vault/{*item}", put(vault::vault_put))
         .route(
             "/v1/account/settings",
             get(inbox::settings).put(inbox::put_settings),

@@ -334,6 +334,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("sealed", "profile", &["profile"]),
     ("sealed", "whole profile", &["profile"]),
     ("sealed", "vault item", &["vault item"]),
+    ("sealed", "vault piece", &["vault piece"]),
     ("sealed", "vault key", &["vault key"]),
     ("sealed", "member key", &["member key"]),
     ("sealed", "link", &["link down", "link up"]),
@@ -542,7 +543,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         &[
             "DeviceRemoval",
             "Move",
-            "VaultPut",
+            "VaultChange",
             "SessionRequest",
             "IdentityPut",
             "RotateStart",

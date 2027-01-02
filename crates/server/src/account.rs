@@ -3,7 +3,7 @@
 //! documents of this server's users.
 //!
 //! The server never learns a secret that opens the vault: OPAQUE's export
-//! key stays on the device, and the vault's items arrive encrypted.
+//! key stays on the device, and the vault arrives encrypted.
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url.
 
@@ -56,7 +56,7 @@ pub(crate) mod records;
 pub mod signin;
 pub mod vault;
 use signin::{drop_password, note_removal};
-use vault::{VaultWrite, parse_vault};
+use vault::{VaultPiece, Wraps};
 
 /// A session's token lasts this long from its making, so one that leaked
 /// ends however often it is used. The device's signature gets it a new one
@@ -69,8 +69,6 @@ const NOTICE_DAYS: i32 = signin::RETURN_DAYS;
 /// news to the others.
 const KNOWN_DAYS: i32 = 90;
 const CEREMONY_MINUTES: i32 = 5;
-/// A vault key wrapped under a password is 72 bytes.
-const MAX_WRAPPED_KEY_BYTES: usize = 256;
 const OPAQUE_SETUP: &str = "opaque_server_setup";
 /// Advisory lock key serialising account creation.
 const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
@@ -410,13 +408,15 @@ pub struct MemberProof {
 const MOVE_PROOF_SECONDS: u64 = 5 * 60;
 
 /// What a new account starts with: its identity document, naming
-/// `{name}@{this server}`, and its first encrypted vault items (the
-/// wrapped vault key among them).
+/// `{name}@{this server}`, its first vault, and the vault key wrapped for
+/// each way in.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct NewAccount {
     pub identity_document: String,
     #[serde(default)]
-    pub vault: Vec<VaultWrite>,
+    pub vault: Vec<VaultPiece>,
+    #[serde(default)]
+    pub wraps: Wraps,
     /// The device making the account, one the document lists. Apps before
     /// 0.7 leave it out: theirs is the last, added for this.
     #[serde(default)]
@@ -486,8 +486,7 @@ pub struct PasswordChangeFinish {
     pub recovery: Option<String>,
     pub ceremony: String,
     pub upload: String,
-    /// The vault key wrapped under the new password: the vault item
-    /// `wrap/password`.
+    /// The vault key wrapped under the new password.
     pub wrapped: String,
 }
 
@@ -1248,7 +1247,7 @@ fn name_taken_failure() -> Failure {
 const HAS_ACCOUNT: &str = "You already have an account here. Sign in to it instead.";
 
 /// Verifies a new account's document (it must name `{name}@{this server}`)
-/// and stores the account, its first vault items and its password's OPAQUE
+/// and stores the account, its first vault and its password's OPAQUE
 /// record, in one transaction. Returns a session.
 async fn create_account(
     app: &App,
@@ -1271,7 +1270,7 @@ async fn create_account(
         _ => None,
     };
     not_shut_out(app, &document.identity_key, known).await?;
-    let items = parse_vault(&account.vault)?;
+    let whole = vault::parse_whole(&account.vault, &account.wraps)?;
     let device = match device_key(account.device_key.as_deref())? {
         Some(key) if document.device(&key).is_err() => {
             return Err(Failure::bad_request(
@@ -1375,7 +1374,6 @@ async fn create_account(
         .execute(&mut *tx)
         .await?;
         for delete in [
-            "DELETE FROM vault_items WHERE name = $1",
             "DELETE FROM account_sessions WHERE name = $1",
             // Remote-wipe shares of devices the key change retired.
             "DELETE FROM device_locks WHERE name = $1",
@@ -1440,16 +1438,7 @@ async fn create_account(
             .execute(&mut *tx)
             .await?;
     }
-    for (item, ciphertext) in items {
-        sqlx::query(
-            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)",
-        )
-        .bind(name)
-        .bind(item)
-        .bind(ciphertext)
-        .execute(&mut *tx)
-        .await?;
-    }
+    vault::replace(&mut tx, name, whole, &document.recovery.sign_key).await?;
     crate::identity::note_listed(&mut tx, &document).await?;
     // What an account they left behind here had said stands with this one.
     for table in ["removed_devices", "announced_moves"] {
@@ -2023,10 +2012,7 @@ pub async fn password_change_finish(
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let session = bearer_hash(&headers)?;
-    let wrapped = decode_b64(&body.wrapped)?;
-    if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
-        return Err(Failure::malformed());
-    }
+    let wrapped = vault::parse_wrap(&body.wrapped)?;
     let sent = decode_b64(&body.upload)?;
     let upload =
         RegistrationUpload::<Suite>::deserialize(&sent).map_err(|_| Failure::malformed())?;
@@ -2104,7 +2090,7 @@ pub async fn recovery_login_start(
 
 /// `POST /v1/account/recovery/login/finish`: a session for whoever holds
 /// the recovery key that the account's document pins, for someone who lost
-/// every other way in. The vault's `wrap/recovery` opens with the same key.
+/// every other way in. The vault key's wrap for it opens with the same key.
 /// It gives nothing the key can't take already by changing the account's
 /// keys, and the other sessions are told as of any sign-in.
 pub async fn recovery_login_finish(
@@ -3766,8 +3752,8 @@ pub struct RotateStarted {
 
 /// Finishes a key change. `statement` is the `RotationStatement` signed
 /// by the account's recovery key, `document` the new identity's first
-/// document (listing only the device making the change), and `vault` every
-/// vault item again, under the new vault key: it replaces the whole vault.
+/// document (listing only the device making the change), and `vault` and
+/// `wraps` the whole vault again, under the new vault key.
 /// `upload` ends the new password's registration.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct RotateFinish {
@@ -3775,11 +3761,9 @@ pub struct RotateFinish {
     pub upload: String,
     pub statement: String,
     pub document: String,
-    pub vault: Vec<VaultWrite>,
+    pub vault: Vec<VaultPiece>,
+    pub wraps: Wraps,
 }
-
-/// The largest key-change request: the whole vault travels in it.
-pub const MAX_ROTATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// `POST /v1/account/rotate/start` (session required).
 pub async fn rotate_start(
@@ -3850,7 +3834,7 @@ pub async fn rotate_finish(
         .map_err(|_| Failure::malformed())?;
     let presented =
         Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
-    let items = parse_vault(&body.vault)?;
+    let whole = vault::parse_whole(&body.vault, &body.wraps)?;
     let (owner, _) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
     if owner.as_deref() != Some(name.as_str()) {
         return Err(Failure::new(
@@ -3934,20 +3918,7 @@ pub async fn rotate_finish(
         .bind(&name)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM vault_items WHERE name = $1")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    for (item, ciphertext) in items {
-        sqlx::query(
-            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)",
-        )
-        .bind(&name)
-        .bind(item)
-        .bind(ciphertext)
-        .execute(&mut *tx)
-        .await?;
-    }
+    vault::replace(&mut tx, &name, whole, &document.recovery.sign_key).await?;
     // Sign-ins and key changes under way began with the old password.
     sqlx::query("DELETE FROM ceremonies WHERE name = $1")
         .bind(&name)

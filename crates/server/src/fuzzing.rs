@@ -198,10 +198,12 @@ pub fn link_message(body: &[u8]) -> Option<usize> {
     link::read_message(&message).ok().map(|m| m.len())
 }
 
-/// How many items a vault sent whole holds.
-pub fn vault(body: &[u8]) -> Option<usize> {
-    let items: Vec<vault::VaultWrite> = serde_json::from_slice(body).ok()?;
-    vault::parse_vault(&items).ok().map(|items| items.len())
+/// How many pieces a change of a vault puts there and drops.
+pub fn vault(body: &[u8]) -> Option<(usize, usize)> {
+    let sent: vault::VaultChange = serde_json::from_slice(body).ok()?;
+    vault::parse_change(&sent)
+        .ok()
+        .map(|change| change.counts())
 }
 
 /// What a password sign-up or sign-in sends, sealed by OPAQUE.
@@ -238,10 +240,11 @@ bodies! {
         PasswordChangeStart, PasswordChangeFinish, RecoveryLoginStart, RecoveryLoginFinish,
         AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
         Move;
-    vault: VaultPut;
+    vault: VaultChange;
     account: SessionRequest, IdentityPut, RotateStart, RotateFinish;
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;
     account: Quiet;
+    vault: WrapPut;
 }

@@ -57,6 +57,7 @@ const OWNERS = {
   account_notices_seen: "account",
   account_sessions: "account",
   account_settings: "directory",
+  account_wraps: "account",
   announced_moves: "account",
   attestations: "community",
   ban_prefixes: "community",
@@ -126,7 +127,8 @@ const OWNERS = {
   tokens_ended: "delivery",
   takeovers: "community",
   token_key: "delivery",
-  vault_items: "account",
+  vault_pieces: "account",
+  vault_versions: "account",
 };
 
 /// Tables written by more than one production service: owner, then each other

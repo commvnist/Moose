@@ -1,236 +1,494 @@
 //! The encrypted vault: what an account's devices keep here for each other.
-//! Its items arrive sealed, and the server can open none of them.
+//! It lies here as sealed pieces of one size under random names
+//! ([`moose_identity::pieces`]), so the server sees how many there are and
+//! when they change, and nothing of what they hold. Beside them are the vault
+//! key, sealed for each way into the account, and the recovery key's word on
+//! whose it is.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
 use moose_identity::account::RecoveryOrder;
+use moose_identity::pieces::{self, Name};
 use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::App;
 use crate::account::{
-    Failure, bearer_hash, check_order, code_name, commit_changed, decode_b64, lock_account,
-    signed_in,
+    Failure, account_document, bearer_hash, check_order, code_name, commit_changed, decode_b64,
+    lock_account, signed_in,
 };
+use crate::error::ServerError;
 use crate::json::Json;
 
-const MAX_ITEM_BYTES: usize = 256 * 1024;
-const MAX_ITEMS: i64 = 1000;
-/// All of a vault's items together: what a key change, which sends the
-/// whole vault again, can carry under its request limit.
-const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
+/// A vault key wrapped under a password is 72 bytes, and its account code
+/// beside it 50.
+const MAX_WRAPPED_KEY_BYTES: usize = 256;
+/// The recovery key's word names a server and an account.
+const MAX_SAID_BYTES: usize = 1024;
+/// The largest request that carries a vault whole: 256 pieces take up
+/// 5.7 MB as text.
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
+/// A sealed piece under its random name.
 #[derive(Deserialize, Serialize, Debug)]
-pub struct VaultWrite {
-    pub item: String,
-    pub ciphertext: String,
+pub struct VaultPiece {
+    pub name: String,
+    pub sealed: String,
 }
 
-#[derive(Deserialize, Serialize, Debug)]
-pub struct VaultItem {
-    pub item: String,
-    pub ciphertext: String,
-    pub version: i64,
-}
-
-#[derive(Deserialize, Serialize, Debug)]
-pub struct VaultItems {
-    pub items: Vec<VaultItem>,
-}
-
-/// Replaces an item. `version` is the version being replaced, 0 for a new
-/// item; a mismatch returns 409 with the current item, for the client to
-/// merge and retry.
-#[derive(Deserialize, Serialize, Debug)]
-pub struct VaultPut {
-    pub ciphertext: String,
-    pub version: i64,
-    /// For `wrap/recovery/identity`: the recovery key's order for this
-    /// ciphertext (`RecoveryOrder::Account`), unpadded base64url.
+/// The vault key sealed for each way into the account, and the recovery
+/// key's word on whose it is (`said`).
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub struct Wraps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-pub struct VaultPutResult {
+pub struct Vault {
+    pub version: i64,
+    pub pieces: Vec<HeldPiece>,
+    pub wraps: Wraps,
+    /// The recovery key that the account had as `wraps.recovery` was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct HeldPiece {
+    pub name: String,
+    /// Left out where the piece came by the version the request names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultAfter {
+    /// A version whose pieces the device still has.
+    #[serde(default)]
+    pub after: i64,
+}
+
+/// A change of the vault, taken whole or not at all: of however many items,
+/// their new pieces and the old ones they take the place of. `base` is the
+/// version it was made from.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultChange {
+    pub base: i64,
+    #[serde(default)]
+    pub put: Vec<VaultPiece>,
+    #[serde(default)]
+    pub drop: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultChanged {
     pub version: i64,
 }
 
+/// The answer to a change made from another version than the newest. The
+/// device reads the vault again and puts its change on top.
 #[derive(Deserialize, Serialize, Debug)]
-pub struct Conflict {
+pub struct VaultConflict {
     pub code: String,
     pub message: String,
-    pub current: Option<VaultItem>,
+    pub version: i64,
 }
 
-/// Checks a whole vault sent at once (a new account's, or a key change's):
-/// valid item names, each once, within the item, count and total caps.
-pub(crate) fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
-    let items = vault
-        .iter()
-        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
-        .collect::<Result<Vec<_>, Failure>>()?;
-    let total: usize = items.iter().map(|(_, c)| c.len()).sum();
-    if items.len() as i64 > MAX_ITEMS
-        || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES)
-        || total > MAX_VAULT_BYTES
-    {
-        return Err(Failure::bad_request("The vault is too large."));
-    }
-    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
-    if names.len() != items.len() {
-        return Err(Failure::bad_request("Each vault item is named once."));
-    }
-    Ok(items)
+/// What a wrap is replaced by, with the recovery key's order for it
+/// (`RecoveryOrder::Wrap` or `RecoveryOrder::Account`).
+#[derive(Deserialize, Serialize, Debug)]
+pub struct WrapPut {
+    pub sealed: String,
+    #[serde(default)]
+    pub recovery: String,
 }
 
-fn check_item(item: &str) -> Result<String, Failure> {
-    let valid = (1..=128).contains(&item.len())
-        && item
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b));
-    if valid {
-        Ok(item.to_string())
-    } else {
-        Err(Failure::bad_request(
-            "A vault item name has 1 to 128 lowercase letters, digits or / _ . -",
-        ))
+pub(crate) type Pieces = BTreeMap<Name, Vec<u8>>;
+
+/// A change of the vault, checked.
+pub(crate) struct Change {
+    put: Pieces,
+    drop: BTreeSet<Name>,
+}
+
+impl Change {
+    /// How many pieces it puts there, and how many it drops.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.put.len(), self.drop.len())
     }
 }
 
+/// Checks pieces as they were sent: each of the one size, under a name of
+/// its own, and no more than a vault holds.
+pub(crate) fn parse_pieces(sent: &[VaultPiece]) -> Result<Pieces, Failure> {
+    if sent.len() > pieces::MOST {
+        return Err(full());
+    }
+    let mut read = Pieces::new();
+    for piece in sent {
+        let sealed = decode_b64(&piece.sealed)?;
+        if sealed.len() != pieces::SEALED {
+            return Err(Failure::bad_request(
+                "A piece of the vault has another size.",
+            ));
+        }
+        if read.insert(parse_name(&piece.name)?, sealed).is_some() {
+            return Err(named_twice());
+        }
+    }
+    Ok(read)
+}
+
+fn parse_name(name: &str) -> Result<Name, Failure> {
+    decode_b64(name)?
+        .try_into()
+        .map_err(|_| Failure::malformed())
+}
+
+pub(crate) fn parse_change(sent: &VaultChange) -> Result<Change, Failure> {
+    let put = parse_pieces(&sent.put)?;
+    if sent.drop.len() > pieces::MOST {
+        return Err(Failure::malformed());
+    }
+    let mut drop = BTreeSet::new();
+    for name in &sent.drop {
+        let name = parse_name(name)?;
+        if put.contains_key(&name) || !drop.insert(name) {
+            return Err(named_twice());
+        }
+    }
+    if put.is_empty() && drop.is_empty() {
+        return Err(Failure::malformed());
+    }
+    Ok(Change { put, drop })
+}
+
+fn full() -> Failure {
+    Failure::bad_request("The vault is full.")
+}
+
+fn named_twice() -> Failure {
+    Failure::bad_request("Each piece of the vault is named once.")
+}
+
+/// A vault key wrapped for a way in, as sent.
+pub(crate) fn parse_wrap(sealed: &str) -> Result<Vec<u8>, Failure> {
+    parse_within(sealed, MAX_WRAPPED_KEY_BYTES)
+}
+
+fn parse_within(sealed: &str, most: usize) -> Result<Vec<u8>, Failure> {
+    let sealed = decode_b64(sealed)?;
+    if sealed.is_empty() || sealed.len() > most {
+        return Err(Failure::malformed());
+    }
+    Ok(sealed)
+}
+
+/// A vault sent whole, with its wraps: a new account's, or that of a change
+/// of keys.
+pub(crate) struct Whole {
+    pieces: Pieces,
+    wraps: Vec<(&'static str, Vec<u8>)>,
+}
+
+pub(crate) fn parse_whole(vault: &[VaultPiece], wraps: &Wraps) -> Result<Whole, Failure> {
+    let ways = [
+        (PASSWORD, &wraps.password, MAX_WRAPPED_KEY_BYTES),
+        (RECOVERY, &wraps.recovery, MAX_WRAPPED_KEY_BYTES),
+        (SAID, &wraps.said, MAX_SAID_BYTES),
+    ];
+    let wraps = ways
+        .into_iter()
+        .filter_map(|(way, sealed, most)| Some((way, parse_within(sealed.as_deref()?, most))))
+        .map(|(way, sealed)| Ok((way, sealed?)))
+        .collect::<Result<_, Failure>>()?;
+    Ok(Whole {
+        pieces: parse_pieces(vault)?,
+        wraps,
+    })
+}
+
+const PASSWORD: &str = "password";
+const RECOVERY: &str = "recovery";
+const SAID: &str = "said";
+
+/// Puts `whole` in place of the vault of `name` and of its wraps. The
+/// account's recovery key is `recovery`.
+pub(super) async fn replace(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    whole: Whole,
+    recovery: &PublicKey,
+) -> Result<(), sqlx::Error> {
+    let version = next_version(conn, name).await?;
+    for delete in [
+        "DELETE FROM vault_pieces WHERE name = $1",
+        "DELETE FROM account_wraps WHERE name = $1",
+    ] {
+        sqlx::query(delete).bind(name).execute(&mut *conn).await?;
+    }
+    insert(conn, name, version, &whole.pieces).await?;
+    for (way, sealed) in whole.wraps {
+        let of = (way != PASSWORD).then_some(recovery);
+        put_wrap(conn, name, way, &sealed, of).await?;
+    }
+    Ok(())
+}
+
+/// The version that a change under way gives the vault of `name`.
+async fn next_version(conn: &mut sqlx::PgConnection, name: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO vault_versions (name, version) VALUES ($1, 1)
+         ON CONFLICT (name) DO UPDATE SET version = vault_versions.version + 1
+         RETURNING version",
+    )
+    .bind(name)
+    .fetch_one(conn)
+    .await
+}
+
+/// Stores `put`, and answers how many of them were new.
+async fn insert(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    version: i64,
+    put: &Pieces,
+) -> Result<u64, sqlx::Error> {
+    let names: Vec<&[u8]> = put.keys().map(Name::as_slice).collect();
+    let sealed: Vec<&[u8]> = put.values().map(Vec::as_slice).collect();
+    let stored = sqlx::query(
+        "INSERT INTO vault_pieces (name, piece, sealed, version)
+         SELECT $1, piece, sealed, $4 FROM unnest($2::bytea[], $3::bytea[]) AS p (piece, sealed)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(name)
+    .bind(names)
+    .bind(sealed)
+    .bind(version)
+    .execute(conn)
+    .await?;
+    Ok(stored.rows_affected())
+}
+
+async fn put_wrap(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    way: &str,
+    sealed: &[u8],
+    recovery: Option<&PublicKey>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO account_wraps (name, way, sealed, recovery_key) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (name, way) DO UPDATE
+             SET sealed = excluded.sealed, recovery_key = excluded.recovery_key",
+    )
+    .bind(name)
+    .bind(way)
+    .bind(sealed)
+    .bind(recovery.map(|key| key.as_bytes().as_slice()))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Stores the vault key `wrapped` under the account's new password, which
+/// whoever calls this stores beside it.
+pub(super) async fn put_password_wrap(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    wrapped: &[u8],
+) -> Result<(), sqlx::Error> {
+    put_wrap(conn, name, PASSWORD, wrapped, None).await
+}
+
+/// `GET /v1/account/vault?after=<version>`: the names of all pieces, and the
+/// pieces that came after that version.
 pub async fn vault_list(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-) -> Result<Json<VaultItems>, Failure> {
+    Query(asked): Query<VaultAfter>,
+) -> Result<Json<Vault>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT item, ciphertext, version FROM vault_items WHERE name = $1 ORDER BY item",
+    // All of it as it was at one moment.
+    let mut tx = app.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let version = version_of(&mut tx, &name).await?;
+    let held: Vec<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT piece, CASE WHEN version > $2 THEN sealed END FROM vault_pieces
+         WHERE name = $1 ORDER BY piece",
     )
     .bind(&name)
-    .fetch_all(&app.pool)
+    .bind(asked.after)
+    .fetch_all(&mut *tx)
     .await?;
-    let items = rows
-        .into_iter()
-        .map(|(item, ciphertext, version)| VaultItem {
-            item,
-            ciphertext: B64.encode(ciphertext),
-            version,
-        })
-        .collect();
-    Ok(Json(VaultItems { items }))
+    let ways: Vec<(String, Vec<u8>, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT way, sealed, recovery_key FROM account_wraps WHERE name = $1")
+            .bind(&name)
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let pieces = held.into_iter().map(|(name, sealed)| HeldPiece {
+        name: B64.encode(name),
+        sealed: sealed.map(|sealed| B64.encode(sealed)),
+    });
+    let wrap = |of: &str| {
+        let way = ways.iter().find(|(way, ..)| way == of);
+        way.map(|(_, sealed, key)| (B64.encode(sealed), key.as_ref().map(|key| B64.encode(key))))
+    };
+    let (recovery, recovery_key) = wrap(RECOVERY).unzip();
+    Ok(Json(Vault {
+        version,
+        pieces: pieces.collect(),
+        wraps: Wraps {
+            password: wrap(PASSWORD).map(|(sealed, _)| sealed),
+            recovery,
+            said: wrap(SAID).map(|(sealed, _)| sealed),
+        },
+        recovery_key: recovery_key.flatten(),
+    }))
 }
 
-pub async fn vault_put(
+/// 0 where nothing was stored yet.
+async fn version_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<i64, sqlx::Error> {
+    let version: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM vault_versions WHERE name = $1")
+            .bind(name)
+            .fetch_optional(conn)
+            .await?;
+    Ok(version.unwrap_or(0))
+}
+
+/// `POST /v1/account/vault`: changes the vault. One sent again after its
+/// answer was lost is answered as done.
+pub async fn vault_change(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Path(item): Path<String>,
-    Json(body): Json<VaultPut>,
+    Json(body): Json<VaultChange>,
 ) -> Result<Response, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let item = check_item(&item)?;
-    // Set with the password it opens with, and only with proof of who does:
-    // a session alone may not change it.
-    if item == "wrap/password" {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
-            "That changes only with the password it belongs to.",
-        ));
-    }
-    let ciphertext = decode_b64(&body.ciphertext)?;
-    if ciphertext.len() > MAX_ITEM_BYTES {
-        return Err(Failure::bad_request("A vault item holds at most 256 KiB."));
-    }
+    let change = parse_change(&body)?;
     let mut tx = app.pool.begin().await?;
-    // The account's row is locked, so concurrent creates cannot pass the cap.
+    // The account's row is locked, so changes come one after another.
     lock_account(&mut tx, &name, &headers).await?;
-    // The recovery key's own word, which nobody without the key changes.
-    if item == "wrap/recovery/identity" {
-        let order = RecoveryOrder::Account(&ciphertext);
-        let signature = body.recovery.as_deref().unwrap_or_default();
-        let session = bearer_hash(&headers)?;
-        check_order(&app, &mut tx, &name, order, signature, &session).await?;
-    }
-    let others: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items
-         WHERE name = $1 AND item <> $2",
-    )
-    .bind(&name)
-    .bind(&item)
-    .fetch_one(&mut *tx)
-    .await?;
-    let total: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items WHERE name = $1",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await?;
-    // A write that doesn't grow the vault is taken even past the cap.
-    let after = others as usize + ciphertext.len();
-    if after > MAX_VAULT_BYTES && after > total as usize {
-        return Err(Failure::bad_request("The vault is full."));
-    }
-    let written: Option<i64> = if body.version == 0 {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_items WHERE name = $1")
-            .bind(&name)
-            .fetch_one(&mut *tx)
-            .await?;
-        if count >= MAX_ITEMS {
-            return Err(Failure::bad_request("The vault is full."));
+    let version = version_of(&mut tx, &name).await?;
+    if body.base != version {
+        if is_done(&mut tx, &name, &change).await? {
+            return Ok(Json(VaultChanged { version }).into_response());
         }
-        sqlx::query_scalar(
-            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)
-             ON CONFLICT DO NOTHING RETURNING version",
-        )
-        .bind(&name)
-        .bind(&item)
-        .bind(&ciphertext)
-        .fetch_optional(&mut *tx)
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "UPDATE vault_items SET ciphertext = $3, version = version + 1
-             WHERE name = $1 AND item = $2 AND version = $4 RETURNING version",
-        )
-        .bind(&name)
-        .bind(&item)
-        .bind(&ciphertext)
-        .bind(body.version)
-        .fetch_optional(&mut *tx)
-        .await?
-    };
-    if let Some(version) = written {
-        let identity: Vec<u8> =
-            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&mut *tx)
-                .await?;
-        match PublicKey::from_bytes(&identity) {
-            Ok(identity) => commit_changed(&app, tx, identity).await?,
-            Err(_) => tx.commit().await?,
-        }
-        return Ok(Json(VaultPutResult { version }).into_response());
-    }
-    let current: Option<(Vec<u8>, i64)> =
-        sqlx::query_as("SELECT ciphertext, version FROM vault_items WHERE name = $1 AND item = $2")
-            .bind(&name)
-            .bind(&item)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let conflict = Conflict {
-        code: code_name(ErrorCode::StaleHead),
-        message: "This changed on another device. The app will merge and save again.".into(),
-        current: current.map(|(c, version)| VaultItem {
-            item: item.clone(),
-            ciphertext: B64.encode(c),
+        let conflict = VaultConflict {
+            code: code_name(ErrorCode::StaleHead),
+            message: "This changed on another device. The app will merge and save again.".into(),
             version,
-        }),
+        };
+        return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
+    }
+    let gone = sqlx::query("DELETE FROM vault_pieces WHERE name = $1 AND piece = ANY($2)")
+        .bind(&name)
+        .bind(change.drop.iter().map(Name::as_slice).collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await?;
+    if gone.rows_affected() != change.drop.len() as u64 {
+        return Err(Failure::bad_request("The vault has no such piece."));
+    }
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_pieces WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+    if held as usize + change.put.len() > pieces::MOST {
+        return Err(full());
+    }
+    let version = next_version(&mut tx, &name).await?;
+    if insert(&mut tx, &name, version, &change.put).await? != change.put.len() as u64 {
+        return Err(named_twice());
+    }
+    let identity = identity_of(&mut tx, &name).await?;
+    commit_changed(&app, tx, identity).await?;
+    Ok(Json(VaultChanged { version }).into_response())
+}
+
+/// Whether the vault of `name` has all that `change` puts there, and nothing
+/// that it drops.
+async fn is_done(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    change: &Change,
+) -> Result<bool, sqlx::Error> {
+    let named = change.put.keys().chain(&change.drop);
+    let held: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT piece, sealed FROM vault_pieces WHERE name = $1 AND piece = ANY($2)",
+    )
+    .bind(name)
+    .bind(named.map(Name::as_slice).collect::<Vec<_>>())
+    .fetch_all(conn)
+    .await?;
+    let same = |(piece, sealed): &(Vec<u8>, Vec<u8>)| {
+        let put = change.put.iter().find(|(name, _)| name[..] == piece[..]);
+        put.is_some_and(|(_, put)| put == sealed)
     };
-    Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+    Ok(held.len() == change.put.len() && held.iter().all(same))
+}
+
+async fn identity_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<PublicKey, Failure> {
+    let identity: Vec<u8> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+            .bind(name)
+            .fetch_one(conn)
+            .await?;
+    PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()).into())
+}
+
+/// `PUT /v1/account/vault/wraps/{way}`: stores the vault key sealed to the
+/// recovery key (`recovery`), or that key's word on whose it is (`said`), by
+/// its own order. A session alone changes neither. The password's wrap
+/// changes only with the password.
+pub async fn wrap_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(way): Path<String>,
+    Json(body): Json<WrapPut>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let (way, most) = match way.as_str() {
+        RECOVERY => (RECOVERY, MAX_WRAPPED_KEY_BYTES),
+        SAID => (SAID, MAX_SAID_BYTES),
+        PASSWORD => {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                "That changes only with the password it belongs to.",
+            ));
+        }
+        _ => return Err(Failure::malformed()),
+    };
+    let sealed = parse_within(&body.sealed, most)?;
+    let order = match way {
+        RECOVERY => RecoveryOrder::Wrap(&sealed),
+        _ => RecoveryOrder::Account(&sealed),
+    };
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let session = bearer_hash(&headers)?;
+    check_order(&app, &mut tx, &name, order, &body.recovery, &session).await?;
+    let document = account_document(&mut tx, &name)
+        .await?
+        .ok_or_else(|| ServerError::Corrupt("an account without a document".into()))?;
+    let recovery = &document.recovery.sign_key;
+    put_wrap(&mut tx, &name, way, &sealed, Some(recovery)).await?;
+    commit_changed(&app, tx, document.identity_key).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

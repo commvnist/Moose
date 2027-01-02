@@ -9,7 +9,7 @@ use moose_e2ee::status::Status;
 use moose_e2ee::{attachment, status};
 use moose_identity::account::VaultKey;
 use moose_identity::address::Address;
-use moose_identity::{device_lock, link, member};
+use moose_identity::{device_lock, link, member, pieces};
 use moose_log::community::Community;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
@@ -56,7 +56,9 @@ pub const STATUS: u8 = 10;
 /// An invite's preview: the community's name, sealed under the names key its
 /// first byte means, and the steps back to that from the one the tag means.
 pub const STEPS: u8 = 11;
-pub const KINDS: u8 = 12;
+/// What a piece of a vault holds before it is sealed.
+pub const PIECE: u8 = 12;
+pub const KINDS: u8 = 13;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -100,6 +102,16 @@ pub fn sealed(data: &[u8]) {
             ITEM => try_both("vault item", with_nonce(&KEY, b"item", bytes), &|s| {
                 VaultKey::from_bytes(KEY).open("item", s).is_ok()
             }),
+            PIECE => {
+                let name = [5; pieces::NAME];
+                let mut plain = bytes.to_vec();
+                plain.resize(pieces::SEALED - 24 - 16, 0);
+                let label = [b"moose.v1 vault-piece".as_slice(), &name].concat();
+                try_both("vault piece", with_nonce(&KEY, &label, &plain), &|s| {
+                    let opened = pieces::open(&VaultKey::from_bytes(KEY), [(&name, s)]);
+                    opened.items.iter().any(|i| i.bytes.is_some())
+                })
+            }
             VAULT_RECOVERY => try_both(
                 "vault key",
                 boxed(b"moose.v1 vault-wrap recovery", &recovery_key, bytes),
