@@ -1,19 +1,18 @@
 //! The harness the server's integration tests share: a server on a fresh
-//! database per test, people with identities, and gateway connections.
+//! database per test, people with accounts, and gateway connections.
 #![allow(dead_code, unused_imports)]
 
 pub use std::net::SocketAddr;
 pub use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use futures_util::{SinkExt, StreamExt};
-pub use moose_core::address::Address;
+pub use moose_core::chain::{AccountState, StepDraft};
 pub use moose_core::community::{
     Community, entry_hash, invite_code_hash, sign_attestation, sign_entry,
 };
-pub use moose_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-};
 pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
+pub use moose_core::recovery::RecoveryKey;
+pub use moose_core::testing::adding;
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -26,7 +25,9 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
 pub mod files;
+pub mod home;
 pub mod kept;
+pub mod restore;
 pub mod sets;
 pub mod tokens;
 pub mod unanswered;
@@ -348,60 +349,73 @@ impl Drop for TestServer {
 
 // -- People and their connections -----------------------------------------
 
+/// Somebody with an account that begins now, and one of its devices.
+#[derive(Clone)]
 pub struct Person {
-    pub identity: SigningKey,
-    pub device: SigningKey,
-    pub recovery: RecoveryKey,
+    held: moose_core::testing::Person,
+    /// What came with the newest renewal, where the account was made or renewed
+    /// over HTTPS ([`home`]).
+    pub kept: Option<home::Kept>,
+}
+
+impl std::ops::Deref for Person {
+    type Target = moose_core::testing::Person;
+
+    fn deref(&self) -> &Self::Target {
+        &self.held
+    }
+}
+
+impl std::ops::DerefMut for Person {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.held
+    }
+}
+
+pub fn same_key(key: &SigningKey) -> SigningKey {
+    SigningKey::from_seed(&key.to_seed())
 }
 
 impl Person {
     pub fn new() -> Self {
-        Self {
-            identity: SigningKey::generate(),
-            device: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
+        Self::at(now())
     }
 
-    pub fn id(&self) -> PublicKey {
-        self.identity.public()
+    /// Whose account begins at `at`.
+    pub fn at(at: u64) -> Self {
+        Self::of(moose_core::testing::Person::at(at))
     }
 
-    /// Their device, signing for them.
-    pub fn signer(&self) -> Signer<'_> {
-        Signer {
-            account: self.id(),
-            device: &self.device,
-        }
+    /// A bot, which has one device and no way.
+    pub fn bot() -> Self {
+        Self::of(moose_core::testing::Person::bot(now()))
     }
 
-    pub fn document(&self, version: u64, revoked: Vec<PublicKey>) -> Signed {
-        self.document_with("someone@home.example", version, revoked)
+    pub fn of(held: moose_core::testing::Person) -> Self {
+        Self { held, kept: None }
     }
 
-    /// A document naming `address`.
-    pub fn document_at(&self, address: &str, version: u64) -> Signed {
-        self.document_with(address, version, vec![])
+    /// The same person at another device of theirs.
+    pub fn on(&self, device: &SigningKey) -> Self {
+        let mut there = self.clone();
+        there.device = same_key(device);
+        there
     }
 
-    /// A document naming `address`, with `revoked` removed.
-    pub fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
-        sign_document(
-            &self.identity,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse(address).unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![issue_device_certificate(
-                    &self.identity,
-                    self.device.public(),
-                    "Laptop",
-                    1,
-                )],
-                revoked,
-                version,
-            },
-        )
+    /// Lets in a new device, and returns the person at it.
+    pub fn another_device(&mut self) -> Self {
+        let new = self.add_device();
+        self.on(&new)
+    }
+
+    /// The whole chain, as it is sent.
+    pub fn account(&self) -> pb::Account {
+        self.state.to_proto(0)
+    }
+
+    /// The entry's change that takes their account in a log to where it is.
+    pub fn steps(&self) -> Change {
+        Change::Account(self.account())
     }
 }
 
@@ -474,48 +488,60 @@ impl Client {
         (client, challenge)
     }
 
-    /// Signs in with `document` and the person's device.
-    pub async fn login_with(
+    /// Signs in with the person's device, or hears why not.
+    pub async fn try_login(
         server: &TestServer,
         person: &Person,
-        document: Signed,
     ) -> (Self, Result<pb::Ready, pb::Error>) {
-        Client::login_from(server, person, document, None).await
+        Client::login_from(server, person, None).await
     }
 
     pub async fn login_from(
         server: &TestServer,
         person: &Person,
-        document: Signed,
         forwarded_for: Option<&str>,
     ) -> (Self, Result<pb::Ready, pb::Error>) {
         let (mut client, challenge) = Client::open_from(server, forwarded_for).await;
-        let result = client.sign_in(person, document, challenge).await;
+        let result = client.sign_in(person, challenge).await;
         (client, result)
     }
 
-    /// Answers `challenge` with `document` and the person's device.
+    /// Answers `challenge` with the person's device.
     pub async fn sign_in(
         &mut self,
         person: &Person,
-        document: Signed,
         challenge: pb::Challenge,
     ) -> Result<pb::Ready, pb::Error> {
-        self.sign_in_saying(person, document, challenge, pb::Hidden::No)
-            .await
+        self.sign_in_saying(person, challenge, pb::Hidden::No).await
     }
 
     /// As [`Client::sign_in`], with what the app says of appearing offline.
+    /// Gives the steps of the account that the server lacks.
     pub async fn sign_in_saying(
         &mut self,
         person: &Person,
-        document: Signed,
         challenge: pb::Challenge,
         hidden: pb::Hidden,
     ) -> Result<pb::Ready, pb::Error> {
         if self.makes_account {
-            account_for(&self.pool, &document).await;
+            account_for(&self.pool, person).await;
         }
+        let stored = steps_held(&self.pool, &person.id()).await;
+        let steps = match stored > 0 && stored < person.state.steps().len() {
+            true => person.state.signed(),
+            false => vec![],
+        };
+        self.sign_in_giving(person, steps, challenge, hidden).await
+    }
+
+    /// As [`Client::sign_in_saying`], with exactly these steps.
+    pub async fn sign_in_giving(
+        &mut self,
+        person: &Person,
+        steps: Vec<Signed>,
+        challenge: pb::Challenge,
+        hidden: pb::Hidden,
+    ) -> Result<pb::Ready, pb::Error> {
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -525,7 +551,8 @@ impl Client {
             .encode_to_vec(),
         );
         let auth = pb::Auth {
-            identity_document: Some(document),
+            account: person.id().to_vec(),
+            steps,
             device_key: person.device.public().to_vec(),
             challenge_signature: Some(signature),
             hidden: hidden.into(),
@@ -538,20 +565,32 @@ impl Client {
         }
     }
 
-    /// As [`Client::login_with`], for one who is made no account.
+    /// As [`Client::try_login`], for one who is made no account.
     pub async fn login_without_account(
         server: &TestServer,
         person: &Person,
-        document: Signed,
     ) -> (Self, Result<pb::Ready, pb::Error>) {
         let (mut client, challenge) = Client::open(server).await;
         client.makes_account = false;
-        let result = client.sign_in(person, document, challenge).await;
+        let result = client.sign_in(person, challenge).await;
+        (client, result)
+    }
+
+    /// As [`Client::login_without_account`], with exactly these steps.
+    pub async fn login_giving(
+        server: &TestServer,
+        person: &Person,
+        steps: Vec<Signed>,
+    ) -> (Self, Result<pb::Ready, pb::Error>) {
+        let (mut client, challenge) = Client::open(server).await;
+        let hidden = pb::Hidden::No;
+        let result = client.sign_in_giving(person, steps, challenge, hidden);
+        let result = result.await;
         (client, result)
     }
 
     pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
-        let (client, ready) = Client::login_with(server, person, person.document(1, vec![])).await;
+        let (client, ready) = Client::try_login(server, person).await;
         (client, ready.unwrap())
     }
 
@@ -562,11 +601,20 @@ impl Client {
         hidden: pb::Hidden,
     ) -> (Self, pb::Ready) {
         let (mut client, challenge) = Client::open(server).await;
-        let document = person.document(1, vec![]);
-        let ready = client
-            .sign_in_saying(person, document, challenge, hidden)
-            .await;
+        let ready = client.sign_in_saying(person, challenge, hidden).await;
         (client, ready.unwrap())
+    }
+
+    /// Gives the server steps of an account; answers with those it holds
+    /// beyond them.
+    pub async fn give_steps(&mut self, account: pb::Account) -> Result<pb::Account, pb::Error> {
+        let give = pb::GiveSteps {
+            account: Some(account),
+        };
+        match self.request(Request::GiveSteps(give)).await? {
+            Reply::Account(beyond) => Ok(beyond),
+            other => panic!("unexpected reply {other:?}"),
+        }
     }
 
     /// Whether the server closes this connection within ten seconds.
@@ -733,10 +781,6 @@ impl Client {
     }
 }
 
-pub fn verified(document: &Signed) -> moose_core::identity::Document {
-    moose_core::identity::verify_document(document).unwrap()
-}
-
 pub fn code(e: &pb::Error) -> ErrorCode {
     ErrorCode::try_from(e.code).unwrap()
 }
@@ -744,7 +788,7 @@ pub fn code(e: &pb::Error) -> ErrorCode {
 pub fn found(owner: &Person) -> Signed {
     let change = Change::Found(pb::Found {
         name: "Friends".into(),
-        owner_document: Some(owner.document(1, vec![])),
+        steps: owner.state.signed(),
         ..Default::default()
     });
     sign_entry(owner.signer(), 0, None, now(), change)
@@ -762,7 +806,7 @@ pub fn invite(code: &[u8]) -> Change {
 pub fn join(person: &Person, code: &[u8]) -> Change {
     Change::Join(pb::Join {
         invite_code: code.to_vec(),
-        identity_document: Some(person.document(1, vec![])),
+        steps: person.state.signed(),
         ..Default::default()
     })
 }
@@ -900,38 +944,86 @@ impl Log {
     }
 }
 
-/// Makes the person of `document` an account with a name of its own, as
-/// open sign-up would, unless they have one, had one that is closed, or
-/// changed this key for another. A bot gets none.
-pub async fn account_for(pool: &PgPool, document: &Signed) {
-    let Ok(known) = moose_core::identity::verify_document(document) else {
-        return;
-    };
-    if known.address.host().as_str() == "bot.invalid" {
+/// How many steps of `account` the server holds.
+pub async fn steps_held(pool: &PgPool, account: &PublicKey) -> usize {
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM account_steps WHERE account = $1")
+        .bind(account.to_vec())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    held as usize
+}
+
+/// The chain of `account` that the server holds.
+pub async fn chain_held(pool: &PgPool, account: &PublicKey) -> Option<AccountState> {
+    let held: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT signed FROM account_steps WHERE account = $1 ORDER BY number")
+            .bind(account.to_vec())
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let steps = held.iter().map(|s| Signed::decode(s.as_slice()).unwrap());
+    let steps: Vec<Signed> = steps.collect();
+    (!steps.is_empty()).then(|| AccountState::replay(&steps).unwrap())
+}
+
+/// Makes `person` an account with a name of its own, as open sign-up would,
+/// unless they have one or had one that is closed. A bot gets none.
+pub async fn account_for(pool: &PgPool, person: &Person) {
+    account_of_chain(pool, &person.state).await;
+}
+
+pub async fn account_of_chain(pool: &PgPool, chain: &AccountState) {
+    if chain.is_bot() {
         return;
     }
-    let key = known.identity_key.to_vec();
+    let key = chain.account().to_vec();
     let name: String = key[..12].iter().map(|b| format!("{b:02x}")).collect();
-    sqlx::query(
-        "WITH person AS (
-             INSERT INTO identities (identity_key, document, version, recovery_key, address)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING)
-         INSERT INTO home_accounts (name, identity_key, open_signup)
-         SELECT $6, $1, true
-         WHERE NOT EXISTS (SELECT 1 FROM identity_rotations WHERE old_identity_key = $1)
-           AND NOT EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = $7)
-         ON CONFLICT DO NOTHING",
+    let closed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = sha256($1))",
     )
     .bind(&key)
-    .bind(document.encode_to_vec())
-    .bind(known.version as i64)
-    .bind(known.recovery.sign_key.to_vec())
-    .bind(known.address.to_string())
-    .bind(format!("p{name}"))
-    .bind(<sha2::Sha256 as sha2::Digest>::digest(&key).as_slice())
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
+    if closed {
+        return;
+    }
+    let mut tx = pool.begin().await.unwrap();
+    store_chain(&mut tx, chain).await;
+    sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, open_signup)
+         VALUES ($1, $2, true) ON CONFLICT DO NOTHING",
+    )
+    .bind(format!("p{name}"))
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Has the server hold `chain` where it holds nothing of that account.
+pub async fn store_chain(conn: &mut sqlx::PgConnection, chain: &AccountState) {
+    let account = chain.account().to_vec();
+    let new =
+        sqlx::query("INSERT INTO account_chains (account) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(&account)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    if new.rows_affected() == 0 {
+        return;
+    }
+    for (number, step) in (0i32..).zip(chain.steps()) {
+        sqlx::query("INSERT INTO account_steps (account, number, signed) VALUES ($1, $2, $3)")
+            .bind(&account)
+            .bind(number)
+            .bind(step.encode_to_vec())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
 }
 
 /// As [`account_for`], for the person whose device `engine` runs.
@@ -939,49 +1031,52 @@ pub fn account_for_engine<'a>(
     pool: &'a PgPool,
     engine: &moose_client::Engine,
 ) -> impl Future<Output = ()> + use<'a> {
-    let state = pb::ClientState::decode(engine.snapshot().as_slice()).unwrap();
-    async move { account_for(pool, &state.document.unwrap()).await }
+    let chain = engine.account().clone();
+    async move { account_of_chain(pool, &chain).await }
 }
 
 /// Makes `person` an account of `server` named `name`, as an invite to its
 /// community would, or gives the one they have that name.
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
-    account_for(&server.pool, &person.document(1, vec![])).await;
+    account_for(&server.pool, person).await;
     sqlx::query("UPDATE home_accounts SET name = $1, open_signup = false WHERE identity_key = $2")
         .bind(name)
-        .bind(person.id().as_bytes().as_slice())
+        .bind(person.id().to_vec())
         .execute(&server.pool)
         .await
         .unwrap();
 }
 
-/// What the device `device` asks with to have `new` linked: its key and the
-/// signed order for it, over a challenge the server gave out just now.
-pub async fn link_ordered(
-    server: &TestServer,
-    device: &SigningKey,
-    new: &PublicKey,
-) -> serde_json::Value {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    let (id, challenge): ([u8; 16], [u8; 32]) =
-        (moose_server::random_bytes(), moose_server::random_bytes());
+/// Gives `device` of the account `name` a session, as the token a request
+/// carries.
+pub async fn session_of_device(server: &TestServer, name: &str, device: &PublicKey) -> String {
+    use base64::Engine as _;
+    let token: [u8; 32] = moose_server::random_bytes();
     sqlx::query(
-        "INSERT INTO ceremonies (id, kind, state, expires_at)
-         VALUES ($1, 'device', $2, now() + interval '5 minutes')",
+        "INSERT INTO account_sessions (token_hash, name, device_key, expires_at)
+         VALUES ($1, $2, $3, now() + interval '30 days')",
     )
-    .bind(id.as_slice())
-    .bind(challenge.as_slice())
+    .bind(<sha2::Sha256 as sha2::Digest>::digest(token).as_slice())
+    .bind(name)
+    .bind(device.to_vec())
     .execute(&server.pool)
     .await
     .unwrap();
-    let home = moose_core::address::Host::parse(DOMAIN).unwrap();
-    let signature = moose_core::account::DeviceOrder::Link(new).sign(device, &home, &challenge);
-    serde_json::json!({
-        "device_key": B64.encode(new.as_bytes()),
-        "ceremony": B64.encode(id),
-        "signature": B64.encode(signature),
-    })
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
+}
+
+/// Whether `server` takes steps dated long before now, as it does for a while
+/// once it was put back to a backup.
+pub async fn takes_steps_dated_back(server: &TestServer) -> bool {
+    let mut person = Person::at(now() - 3_600);
+    let (mut client, _) = Client::login(server, &person).await;
+    person.rename("Before");
+    client.give_steps(person.account()).await.is_ok()
+}
+
+/// As [`session_of_device`], of some device that nothing else is known of.
+pub async fn session_of_some_device(server: &TestServer, name: &str) -> String {
+    session_of_device(server, name, &SigningKey::generate().public()).await
 }
 
 impl Client {
@@ -1018,7 +1113,7 @@ pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
         names_key_id: Default::default(),
         sealed_name: Default::default(),
         name: "Chat".into(),
-        owner_document: Some(owner.document(1, vec![])),
+        steps: owner.state.signed(),
         kind: kind.into(),
     });
     sign_entry(owner.signer(), 0, None, now(), change)
@@ -1035,11 +1130,7 @@ pub fn invite_for(code: &[u8], invitee: &Person) -> Change {
 
 /// The person's device as the shared core holds it.
 pub fn device(person: &Person) -> Device {
-    Device::new(
-        SigningKey::from_seed(&person.device.to_seed()),
-        issue_device_certificate(&person.identity, person.device.public(), "Laptop", 1),
-    )
-    .unwrap()
+    Device::new(same_key(&person.device), person.id()).unwrap()
 }
 
 /// Starts `channel`'s group as `owner`, committed at the server; the
@@ -1129,7 +1220,6 @@ pub fn vouch(attester: &Person, root: &[u8], sequence: u64, entry: &Signed) -> p
         .device
         .sign(Purpose::Vouch, attestation.encode_to_vec());
     pb::Relay {
-        replaced: vec![],
         attester: attester.id().to_vec(),
         attestation: Some(attestation),
     }

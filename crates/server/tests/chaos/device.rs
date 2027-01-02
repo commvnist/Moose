@@ -267,8 +267,6 @@ pub struct Device {
     pub person: usize,
     pub name: String,
     pub key: SigningKey,
-    pub certificate: pb::Signed,
-    pub document: pb::Signed,
     pub seats: Vec<Seat>,
     pub line: Line,
     /// Its app is closed or it has no network.

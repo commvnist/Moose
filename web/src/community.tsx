@@ -16,9 +16,9 @@ export function can(permissions: number, bit: bigint): boolean {
   return (p & P.administrator) !== 0n || (p & bit) !== 0n;
 }
 
-/// The member who has, or once had, the key `id`.
+/// The member with the account `id`.
 export function memberWith(community: Community, id: string | null): Member | undefined {
-  return id === null ? undefined : community.members.find((m) => m.id === id || m.earlier?.includes(id));
+  return id === null ? undefined : community.members.find((m) => m.id === id);
 }
 
 /// How many acts came to no answer: `useLocal` then drops what it shows.

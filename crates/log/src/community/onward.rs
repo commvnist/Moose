@@ -8,7 +8,7 @@
 //! anew says nothing of a role that was taken here and that they were still
 //! shown.
 //!
-//! Somebody did it by right who is in this record by the same key and may here
+//! Somebody did it by right who is in this record as well and may here
 //! all that they may there, or who came in there by a way that is open here or
 //! that such a person opened, and has no more than everybody. Anything else
 //! counts as undue, also where a longer look would find a right to it: then
@@ -34,9 +34,9 @@ pub enum Undue {
     Unbanned(PublicKey),
     TimedOut(PublicKey),
     Approved(PublicKey),
-    /// A member there has a key that isn't theirs here.
-    Keys(PublicKey),
-    Recovery(PublicKey),
+    /// A member's account there isn't the one known here, nor what goes on from
+    /// it.
+    Devices(PublicKey),
     Owner,
     Offered(PublicKey),
     Role(PublicKey, Id),
@@ -161,15 +161,10 @@ impl Onward {
         }
     }
 
-    /// The key here of whoever has `key` there.
-    fn key(&self, key: &PublicKey) -> PublicKey {
-        self.here.key_here(key, &self.there).unwrap_or(*key)
-    }
-
     fn subject(&self, subject: &Subject) -> Subject {
         match subject {
             Subject::Role(id) => Subject::Role(self.id(*id)),
-            Subject::Member(who) => Subject::Member(self.key(who)),
+            Subject::Member(who) => Subject::Member(*who),
         }
     }
 
@@ -184,7 +179,8 @@ impl Onward {
     pub fn take(&mut self, signed: &Signed) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;
-        let by_right = self.by_right(&author, &change, entry.created_at);
+        let by_right = self.by_their_device(&author, &entry.device, &change, entry.created_at)
+            && self.by_right(&author, &change, entry.created_at);
         let does = self.does(&author, entry.sequence, &change);
         self.there.apply(signed)?;
         if by_right {
@@ -202,13 +198,6 @@ impl Onward {
                 PbChange::CreateInvite(c) => {
                     let hash = Hash::try_from(c.code_hash.as_slice());
                     self.opened.extend(hash);
-                }
-                PbChange::RotateIdentity(_) => {
-                    let moved = does.iter().filter_map(|(what, _)| match what {
-                        Undue::Keys(new) => Some(*new),
-                        _ => None,
-                    });
-                    self.came.extend(moved);
                 }
                 _ => {}
             }
@@ -243,35 +232,43 @@ impl Onward {
             Some(member) if member.timeout_until > at => return false,
             Some(_) => here.base_permissions(author),
             None if !self.came.contains(author) => return false,
-            // By a key of after the two part, or somebody new.
-            None => match here.key_here(author, there) {
-                Some(mine) if here.members[&mine].timeout_until > at => return false,
-                Some(mine) => here.base_permissions(&mine),
-                None => here.roles[&EVERYONE].permissions,
-            },
+            None => here.roles[&EVERYONE].permissions,
         };
-        may.minus(mine).is_empty()
-            && (!there.acts_as_owner(author) || here.acts_as_owner(&self.key(author)))
+        may.minus(mine).is_empty() && (!there.acts_as_owner(author) || here.acts_as_owner(author))
+    }
+
+    /// Whether the device that signed `change`, next there, is `author`'s by
+    /// this record: one they took off here does nothing by right.
+    fn by_their_device(
+        &self,
+        author: &PublicKey,
+        device: &[u8],
+        change: &PbChange,
+        at: u64,
+    ) -> bool {
+        let brings = self.there.brings(author, change, at).ok().flatten();
+        let brings = brings.filter(|account| account.account() == author);
+        let there = brings.as_ref().or_else(|| self.there.account(author));
+        key(device).is_ok_and(|device| {
+            let there = there.map(|account| &**account);
+            self.here.takes_device(author, &device, there)
+        })
     }
 
     /// Whether `author` may make `change`, next there, by this record.
     fn by_right(&self, author: &PublicKey, change: &PbChange, at: u64) -> bool {
         let (there, here) = (&self.there, &self.here);
-        let recovery = |c: &Community, who: &PublicKey| {
-            let member = c.members.get(who)?;
-            Some(member.identity.recovery())
-        };
-        // Signed by a recovery key: that of whoever has `key`, as it is here.
-        let same_recovery = |key: Option<PublicKey>| {
-            let who = key.and_then(|key| there.member_with_key(&key).ok());
-            who.is_some_and(|who| match here.key_here(&who, there) {
-                Some(mine) => recovery(here, &mine) == recovery(there, &who),
-                None => self.came.contains(&who),
-            })
+        // Their account there is the one here, or takes it further.
+        let goes_on = |who: &PublicKey, after: Option<&AccountState>| {
+            let account = after.or(there.members.get(who).map(|m| &*m.account));
+            match (here.account(who), account) {
+                (Some(mine), Some(account)) => follows(mine, account),
+                (None, account) => account.is_some() && self.came.contains(who),
+                (Some(_), None) => false,
+            }
         };
         match change {
             PbChange::Join(c) => {
-                let keys = here.keys_of(author, there);
                 let Ok(named) = invite_named(c) else {
                     return false;
                 };
@@ -279,32 +276,22 @@ impl Onward {
                     self.opened.contains(&hash) || { here.invites.get(&hash) }
                         .is_some_and(|i| is_open(i, at) && !here.maker_out(i))
                 });
-                // Somebody known here has the recovery key they have here.
-                let document = c.identity_document.as_ref().map(identity::verify_document);
-                let document = document.and_then(Result::ok).map(|d| d.recovery);
-                let same = here
-                    .key_here(author, there)
-                    .is_none_or(|mine| document == Some(here.members[&mine].identity.recovery()));
-                open && same && !keys.iter().any(|key| here.bans.contains_key(key))
+                let account = there.brings(author, change, at).ok().flatten();
+                let same = { here.account(author) }
+                    .is_none_or(|mine| account.is_some_and(|account| follows(mine, &account)));
+                open && same && !here.bans.contains_key(author)
             }
-            PbChange::RotateIdentity(c) => same_recovery(key_replaced(c)),
-            PbChange::ChangeRecovery(c) => {
-                let named = c.statement.as_ref();
-                let named = named.and_then(|s| pb::RecoveryChange::decode(s.body.as_slice()).ok());
-                same_recovery(named.and_then(|n| key(&n.identity_key).ok()))
-            }
-            PbChange::UpdateIdentity(c) => {
-                let document = c.document.as_ref().map(identity::verify_document);
-                same_recovery(document.and_then(Result::ok).map(|d| d.identity_key))
+            PbChange::Account(c) => {
+                let account = there.brings(author, change, at).ok().flatten();
+                key(&c.account).is_ok_and(|who| goes_on(&who, account.as_deref()))
             }
             PbChange::SetCommunity(c) if c.offer_to.as_ref().is_some_and(|to| !to.is_empty()) => {
                 let order = c.offer_order.as_ref();
                 self.is_entitled(author, at)
-                    && here.acts_as_owner(&self.key(author))
+                    && here.acts_as_owner(author)
                     && order.is_some_and(|order| !self.orders.contains(&order.signature))
-                    && same_recovery(Some(*author))
+                    && goes_on(author, None)
             }
-            // Anybody may, but by a key they replaced here it isn't they.
             PbChange::Leave(_) => here.is_member(author) || self.came.contains(author),
             // Who owns it was known here to be somebody else.
             PbChange::TakeOver(_) | PbChange::NewBeginning(_) => false,
@@ -342,33 +329,9 @@ impl Onward {
             }
             PbChange::Join(_) => all(vec![
                 Some(Undue::Member(*author)),
-                Some(Undue::Keys(*author)),
-                Some(Undue::Recovery(*author)),
+                Some(Undue::Devices(*author)),
             ]),
-            PbChange::UpdateIdentity(c) => {
-                let document = c.document.as_ref().map(identity::verify_document);
-                let document = document.and_then(Result::ok);
-                all(vec![document.map(|d| Undue::Recovery(d.identity_key))])
-            }
-            PbChange::ChangeRecovery(c) => {
-                let named = c.statement.as_ref();
-                let named = named.and_then(|s| pb::RecoveryChange::decode(s.body.as_slice()).ok());
-                let member = named.and_then(|n| there.member_with_key(&who(&n.identity_key)?).ok());
-                all(vec![member.map(Undue::Recovery)])
-            }
-            PbChange::RotateIdentity(c) => {
-                let named = c.statement.as_ref();
-                let named =
-                    named.and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok());
-                let new = named.as_ref().and_then(|n| who(&n.new_identity_key));
-                let old = named.and_then(|n| there.member_with_key(&who(&n.old_identity_key)?).ok());
-                all(vec![
-                    new.map(Undue::Keys),
-                    new.map(Undue::Recovery),
-                    old.map(Undue::Gone),
-                ])
-            }
-            // By a key they replaced here, it is somebody else who leaves.
+            PbChange::Account(c) => all(vec![who(&c.account).map(Undue::Devices)]),
             PbChange::Leave(_) => all(vec![Some(Undue::Gone(*author))]),
             PbChange::Kick(c) => all(vec![who(&c.member).map(Undue::Gone)]),
             PbChange::RemoveBot(c) => all(vec![who(&c.bot).map(Undue::Gone)]),
@@ -386,7 +349,7 @@ impl Onward {
             PbChange::SetCommunity(c) => self.sets(c),
             PbChange::AddBot(c) => {
                 let bot = c.card.as_ref().and_then(|card| open_card(card).ok());
-                let bot = bot.map(|card| card.identity.current_key());
+                let bot = bot.map(|card| *card.account.account());
                 all(vec![bot.map(Undue::Member), bot.map(Undue::Grants)])
             }
             PbChange::EditBot(c) => all(vec![who(&c.bot).map(Undue::Grants)]),
@@ -558,10 +521,7 @@ impl Onward {
 
     fn is_so(&self, what: &Undue, bits: u64, now: u64) -> bool {
         let (there, here) = (&self.there, &self.here);
-        let both = |who: &PublicKey| {
-            let mine = here.key_here(who, there)?;
-            Some((there.members.get(who)?, &here.members[&mine]))
-        };
+        let both = |who: &PublicKey| there.members.get(who).zip(here.members.get(who));
         let bits = Permissions::from_bits(bits);
         let within = |a: Permissions| !a.minus(a.minus(bits)).is_empty();
         let differs = |place, subject: &Subject| {
@@ -571,33 +531,16 @@ impl Onward {
             })
         };
         match what {
-            Undue::Member(who) => there.is_member(who) && !here.has_person(who, there),
-            Undue::Gone(who) => !there.has_person(who, here) && here.has_person(who, there),
-            Undue::Banned(who) => {
-                let keys = here.keys_of(who, there);
-                keys.iter().any(|key| there.bans.contains_key(key))
-                    && !keys.iter().any(|key| here.bans.contains_key(key))
-            }
-            Undue::Unbanned(who) => {
-                let keys = here.keys_of(who, there);
-                keys.iter().any(|key| here.bans.contains_key(key))
-                    && !keys.iter().any(|key| there.bans.contains_key(key))
-            }
+            Undue::Member(who) => there.is_member(who) && !here.is_member(who),
+            Undue::Gone(who) => !there.is_member(who) && here.is_member(who),
+            Undue::Banned(who) => there.bans.contains_key(who) && !here.bans.contains_key(who),
+            Undue::Unbanned(who) => here.bans.contains_key(who) && !there.bans.contains_key(who),
             Undue::TimedOut(who) => both(who)
                 .is_some_and(|(a, b)| a.timeout_until > now && a.timeout_until > b.timeout_until),
             Undue::Approved(who) => both(who).is_some_and(|(a, b)| a.approved && !b.approved),
-            Undue::Keys(who) => {
-                there.is_member(who)
-                    && !here.been_members.contains(who)
-                    && here.has_person(who, there)
-            }
-            Undue::Recovery(who) => {
-                both(who).is_some_and(|(a, b)| a.identity.recovery() != b.identity.recovery())
-            }
-            Undue::Owner => self.key(&there.owner) != here.owner,
-            Undue::Offered(to) => {
-                there.offered_to == Some(*to) && here.offered_to != Some(self.key(to))
-            }
+            Undue::Devices(who) => both(who).is_some_and(|(a, b)| !follows(&b.account, &a.account)),
+            Undue::Owner => there.owner != here.owner,
+            Undue::Offered(to) => there.offered_to == Some(*to) && here.offered_to != Some(*to),
             Undue::Role(who, id) => {
                 let mine = both(who).map(|(_, b)| &b.roles);
                 let theirs = there.members.get(who).map(|a| &a.roles);
@@ -683,13 +626,12 @@ impl Onward {
         let deleted = |id: &Id| *id <= self.after && !here.roles.contains_key(id);
         let mut all = Vec::new();
         for (who, member) in &there.members {
-            let Some(mine) = here.key_here(who, there) else {
+            let Some(mine) = here.members.get(who) else {
                 all.push(Undue::Member(*who));
                 all.extend(member.roles.iter().map(|id| Undue::Role(*who, *id)));
                 continue;
             };
-            all.extend([Undue::Keys(*who), Undue::Recovery(*who)]);
-            let mine = &here.members[&mine];
+            all.push(Undue::Devices(*who));
             let more = member.roles.iter().copied();
             let more = more.filter(|id| !deleted(id) && !mine.roles.contains(&self.id(*id)));
             all.extend(more.map(|id| Undue::Role(*who, id)));
@@ -723,11 +665,9 @@ impl Onward {
                 // One made there: that is named itself.
                 continue;
             };
-            // Somebody a rule is about only here is looked up by their key
-            // there.
             let back = |subject: &Subject| match subject {
                 Subject::Role(id) => (*id <= self.after).then_some(Subject::Role(*id)),
-                Subject::Member(who) => there.key_here(who, here).map(Subject::Member),
+                Subject::Member(who) => there.is_member(who).then_some(*subject),
             };
             let subjects: BTreeSet<Subject> = { theirs.keys().copied() }
                 .chain(mine.keys().filter_map(back))
@@ -761,17 +701,14 @@ impl Onward {
             Undue::Member(who) if there.is_bot(who) => {
                 PbChange::RemoveBot(pb::RemoveBot { bot: who.to_vec() })
             }
-            Undue::Member(who) | Undue::Keys(who) | Undue::Recovery(who) => {
-                PbChange::Kick(pb::Kick {
-                    member: who.to_vec(),
-                    ..Default::default()
-                })
-            }
+            Undue::Member(who) | Undue::Devices(who) => PbChange::Kick(pb::Kick {
+                member: who.to_vec(),
+                ..Default::default()
+            }),
             Undue::Banned(who) => {
-                let mut keys = here.keys_of(who, there).into_iter();
-                let member = keys.find(|key| next.bans.contains_key(key))?;
+                next.bans.contains_key(who).then_some(())?;
                 PbChange::Unban(pb::Unban {
-                    member: member.to_vec(),
+                    member: who.to_vec(),
                 })
             }
             Undue::TimedOut(who) => PbChange::Timeout(pb::Timeout {
@@ -899,6 +836,16 @@ impl Onward {
     }
 }
 
+/// Whether who holds `mine` of an account takes `there` too: it is the same, a
+/// part of it, or what the account's rules let take its place.
+fn follows(mine: &AccountState, there: &AccountState) -> bool {
+    let offer = mine.offer_all(there);
+    matches!(
+        offer,
+        Ok(Offer::Known | Offer::Newer(_) | Offer::Replaces(_))
+    )
+}
+
 /// What `a` lets somebody do and `b` doesn't.
 fn more_of(a: Overwrite, b: Overwrite) -> Permissions {
     a.allow.minus(b.allow).union(b.deny.minus(a.deny))
@@ -932,10 +879,7 @@ fn named(what: &Undue, lacks: &[Lack]) -> bool {
                 Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_)
             )
         }),
-        Undue::Keys(who) => of(who, |what| matches!(what, Lacked::Keys(..))),
-        Undue::Recovery(who) => of(who, |what| {
-            matches!(what, Lacked::Recovery(_) | Lacked::Keys(..))
-        }),
+        Undue::Devices(who) => of(who, |what| matches!(what, Lacked::Devices(_))),
         Undue::Offered(who) => of(who, |what| matches!(what, Lacked::Offer(_))),
         Undue::Joining => is(&Lacked::Joining),
         Undue::Verification => is(&Lacked::Verification),

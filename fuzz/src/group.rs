@@ -36,7 +36,7 @@ pub struct Small {
 fn device(n: usize) -> Device {
     let person = &people()[n];
     let key = moose_crypto::keys::SigningKey::from_seed(&person.device.to_seed());
-    Device::new(key, person.certificate()).expect("the certificate is its own")
+    Device::new(key, person.public()).expect("a new device")
 }
 
 fn readers(sequence: u64, who: &[usize]) -> Readers {
@@ -48,9 +48,9 @@ fn readers(sequence: u64, who: &[usize]) -> Readers {
         },
         devices: people
             .clone()
-            .map(|p| (p.device.public(), p.key.public()))
+            .map(|p| (p.device.public(), p.public()))
             .collect(),
-        history: people.map(|p| p.key.public()).collect::<BTreeSet<_>>(),
+        history: people.map(|p| p.public()).collect::<BTreeSet<_>>(),
     }
 }
 
@@ -146,6 +146,13 @@ pub fn text(body: &str) -> pb::Content {
     }
 }
 
+/// Whether every device in `group` is that of the account it names, by what
+/// the log is said to name.
+fn stand(group: &Group, said: &Readers) -> bool {
+    let members = group.members().into_iter();
+    { members }.all(|(identity, device)| said.devices.get(&device) == Some(&identity))
+}
+
 /// What a record changes; the rest of the tag picks the readers that the
 /// log is said to name, and which of the two commits.
 pub const COMMIT: u8 = 0;
@@ -227,8 +234,9 @@ impl Handed {
         let small = &mut self.small;
         let taken = small
             .second
-            .process_commit(&mut small.seconds, commit, |_| Ok(said));
+            .process_commit(&mut small.seconds, commit, |_| Ok(said.clone()));
         if taken.is_ok() {
+            assert!(stand(&small.seconds, &said), "a stranger's leaf was taken");
             reached("commit");
         } else {
             small.still_opens();
@@ -249,9 +257,10 @@ impl Handed {
         joiner.import_store(self.joiner.clone());
         let hint = commit_head_hint(&self.commits[0].commit);
         let joined: Result<Group, EncryptionError> =
-            joiner.join_at(welcome, tree, hint, |_| Ok(said));
+            joiner.join_at(welcome, tree, hint, |_| Ok(said.clone()));
         if let Ok(group) = joined {
             assert!(group.is_active());
+            assert!(stand(&group, &said), "joined a stranger's leaf");
             reached("joined");
             joiner
                 .seal(&group, text("hello"), None, 0)
@@ -260,15 +269,17 @@ impl Handed {
     }
 
     fn package(&mut self, package: &[u8]) {
-        let _ = (key_package_ref(package), key_package_owner(package));
+        let _ = key_package_ref(package);
+        let owner = key_package_owner(package);
+        let said = readers(2, &[0, 1, 2, 3]);
         let small = &mut self.small;
-        let added = small.first.reconcile(
-            &mut small.firsts,
-            &readers(2, &[0, 1, 2, 3]),
-            &|_| Some(package.to_vec()),
-            false,
-        );
+        let added =
+            small
+                .first
+                .reconcile(&mut small.firsts, &said, &|_| Some(package.to_vec()), false);
         if added.is_ok_and(|commit| commit.is_some_and(|c| c.welcome.is_some())) {
+            let owner = owner.expect("whose it is can be read");
+            assert_eq!(said.devices.get(&owner.1), Some(&owner.0), "a stranger's");
             reached("added");
         }
         let _ = small.firsts.discard_own_commit(&small.first);

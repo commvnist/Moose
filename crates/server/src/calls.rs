@@ -21,10 +21,10 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::account::steps::Session;
 use crate::community::CommunityService;
 use crate::config::LiveKitConfig;
 use crate::error::{ApiError, ServerError};
-use crate::identity::Session;
 use crate::upkeep::keep_running;
 use crate::{App, Outgoing, told};
 
@@ -422,9 +422,10 @@ impl Calls {
         for value in listed["participants"].as_array().into_iter().flatten() {
             let participant = read_participant(value);
             let ended = match &participant {
-                Some(p) => shut_out(&mut tx, community, &p.identity)
+                Some(p) => crate::operator::shut_out(&mut *tx, &p.identity)
                     .await
-                    .map_err(db)?,
+                    .map_err(db)?
+                    .is_some(),
                 None => false,
             };
             let permissions = match &participant {
@@ -693,19 +694,6 @@ async fn store(
         .await?;
     }
     Ok(previous.unwrap_or(Value::Array(vec![])) != Value::Array(stored))
-}
-
-/// Whether `identity`'s account here is suspended or was deleted, by any key
-/// `community` knows it had.
-async fn shut_out(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    community: &CommunityService,
-    identity: &PublicKey,
-) -> Result<bool, sqlx::Error> {
-    let known = community.member_identity(identity).await;
-    let keys = crate::operator::keys_of(identity, known.as_ref());
-    let why = crate::operator::shut_out(&mut **tx, &keys).await?;
-    Ok(why.is_some())
 }
 
 /// Commits `tx`, and tells the readers of `channel` who is in its call, where

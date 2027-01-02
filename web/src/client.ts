@@ -22,7 +22,7 @@ export class WorkerError extends Error {
   constructor(
     message: string,
     public code?: string,
-    /// With `KEYS_DIFFER`: the key it was said of, hex.
+    /// With `OTHER_ACCOUNT`: the account it was said of, hex.
     public identity?: string,
   ) {
     super(message);
@@ -96,7 +96,7 @@ export class Client {
   private waiting = new Map<number, { answer: (reply: ReplyEnvelope["reply"]) => void; again: Envelope | null }>();
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
-  private removedListeners = new Set<(keysChanged: boolean, copy: boolean) => void>();
+  private removedListeners = new Set<(copy: boolean) => void>();
   /// What is said of an account that left and isn't deleted yet.
   private leaving: { says: string | null; stay: boolean } = { says: null, stay: false };
   private leavingListeners = new Set<() => void>();
@@ -241,7 +241,7 @@ export class Client {
         } else if (data.type === "clean") {
           this.clean(data);
         } else if (data.type === "removed") {
-          for (const listener of this.removedListeners) listener(data.keysChanged, data.copy);
+          for (const listener of this.removedListeners) listener(data.copy);
         } else if (data.type === "leaving") {
           this.leaves(data.says, !!data.stay);
         } else if (data.type === "left") {
@@ -413,7 +413,7 @@ export class Client {
     for (const listener of this.leavingListeners) listener();
   }
 
-  onRemoved(listener: (keysChanged: boolean, copy: boolean) => void): () => void {
+  onRemoved(listener: (copy: boolean) => void): () => void {
     this.removedListeners.add(listener);
     return () => this.removedListeners.delete(listener);
   }

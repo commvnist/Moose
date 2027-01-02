@@ -252,10 +252,6 @@ impl Engine {
     /// the old group's keys, and each channel goes on in it from its epoch
     /// after the old group's epoch `at`, so history still opens.
     pub(crate) fn replace_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
-        if self.contested() {
-            self.outside(slot);
-            return Ok(());
-        }
         let Some(readers) = self.readers_with_me(self.lead(slot)) else {
             self.idle(slot);
             return Ok(());
@@ -343,10 +339,6 @@ impl Engine {
     /// Starts the slot's group here, committed under the log's first entry
     /// so the server orders it; another device starting it first wins.
     pub(crate) fn start_group(&mut self, slot: Id) -> Result<(), ClientError> {
-        if self.contested() {
-            self.outside(slot);
-            return Ok(());
-        }
         if self.replay.log.is_empty() {
             self.idle(slot);
             return Ok(());

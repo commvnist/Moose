@@ -6,7 +6,7 @@ syntax = "proto3";
 // hand to new readers as keyrings.
 package moose.v1;
 
-import "moose/v1/identity.proto";
+import "moose/v1/signed.proto";
 
 // What the server sees: the channel (`group_id`, its id, 8 bytes
 // big-endian), the channel epoch whose key sealed it, and
@@ -24,12 +24,15 @@ message Envelope {
   bytes key_mark = 5;
 }
 
-// The plaintext of an envelope: a body signed by the sending device, and
-// that device's certificate, so any reader of the epoch can tell who sent
-// it without the group's member list of that time.
+// The plaintext of an envelope: a body signed by the sending device, and who
+// that is. Nothing here shows that the device is that account's: a reader
+// looks it up in the account's chain.
 message Sealed {
-  Signed body = 1;               // a SealedBody, signed by the device key
-  Signed device_certificate = 2; // a DeviceCertificate
+  reserved 2;
+  reserved "device_certificate";
+  Signed body = 1;   // a SealedBody, signed by the device key
+  bytes account = 4; // 32 bytes
+  bytes device = 5;  // 32 bytes
   // Zero bytes that round the sealed size up (see encryption::padded_len),
   // so a message's length gives less of its content away. Not signed;
   // readers ignore it.
@@ -79,9 +82,9 @@ message SealedBody {
   // delete_tag was made from, so that its devices can delete it later. Counts
   // from 1; 0 where nothing says it.
   uint64 secret = 105;
-  // Zero bytes in every message of everybody: as many as make it, the device
-  // certificate beside the body, `secret` and a text's `profile_key` the same
-  // length together, with the lengths before them. So a message's size doesn't
+  // Zero bytes in every message of everybody: as many as make it, `secret` and
+  // a text's `profile_key` the same length together, with the lengths before
+  // them. So a message's size doesn't
   // tell who wrote it. Readers ignore it.
   bytes room = 106;
 }
@@ -243,7 +246,7 @@ enum CallNote {
 // A slash command sealed to a bot's command key (its card), with the
 // label "moose.v1 bot command".
 message Command {
-  bytes bot = 1;    // the bot's identity key
+  bytes bot = 1;    // the bot's account
   bytes sealed = 2; // a sealed CommandBody
 }
 
@@ -414,7 +417,7 @@ message KeyringRequest {
   // is empty or reaches epoch 0.
   optional uint64 before_epoch = 2;
   // Asked again after a keyring's keys failed to open history: the
-  // identity keys of the members whose keyrings offered the keys that
+  // accounts of the members whose keyrings offered the keys that
   // failed. Their devices neither claim nor answer it, so another reader
   // claims and answers it, as any request. The server can't see these
   // names, so a named member's modified client may claim it first: a
@@ -458,7 +461,7 @@ message ReportKey {
 
 // What a reporter seals to each moderator device. `sealed_message` is the
 // reported message's Sealed exactly as it opened, so its author's device
-// signature and certificate verify for any moderator.
+// signature verifies for any moderator.
 message ReportBody {
   uint64 channel = 1;
   uint64 message = 2;

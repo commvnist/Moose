@@ -11,33 +11,26 @@ export interface SignInKept {
 }
 
 export interface SignInHands {
-  /// The account here: its token and what is kept of it, and this device's
-  /// key. Null while none is.
-  now(): { token: string | null; kept?: SignInKept; device: string } | null;
+  /// The account here: its token and what is kept of it. Null while none is.
+  now(): { token: string | null; kept?: SignInKept } | null;
   /// The token another tab may have kept for the same account meanwhile.
   stored(): Promise<string | null>;
   /// Takes `kept.token` in place of `was` as the account's, and keeps it; not
   /// where the account's token isn't `was` any more.
   take(was: string, kept: SignInKept): Promise<void>;
-  /// This device's order signed over a challenge of the home's.
-  sign(order: string, subject: string, challenge: string): string;
-  post(path: string, body: unknown): Promise<Response>;
+  /// Signs this device in by its key: the home's next token, or null where it
+  /// lets this device in no more. Throws where it gives no answer.
+  enter(): Promise<string | null>;
   /// The person asked for their password every 90 days.
   strict(): boolean;
-}
-
-/// An order (`moose_core::account::DeviceOrder`), as a request carries it.
-export interface Ordered {
-  ceremony: string;
-  signature: string;
 }
 
 const DAY_MS = 24 * 3600 * 1000;
 const RENEW_AFTER_MS = 7 * DAY_MS;
 /// A token given by then ends within 90 days of the sign-in.
 const STRICT_LAST_MS = 60 * DAY_MS;
-/// A renewal the home refused is asked for again after so long: the account
-/// may list this device again.
+/// A renewal the home refused is asked for again after so long: one put back to
+/// a backup hears of this device meanwhile.
 const REFUSED_MS = 10 * 60 * 1000;
 
 export class SignIns {
@@ -63,14 +56,6 @@ export class SignIns {
     let last = token;
     for (let next = this.next.get(last); next && !seen.has(next); next = this.next.get(last)) seen.add((last = next));
     return last;
-  }
-
-  /// This device's order `order`.
-  async order(order: string, subject = ""): Promise<Ordered> {
-    const response = await this.hands.post("/v1/account/challenge", {});
-    if (!response.ok) throw new Error(`the home's challenge answered ${response.status}`);
-    const { ceremony, challenge } = (await response.json()) as { ceremony: string; challenge: string };
-    return { ceremony, signature: this.hands.sign(order, subject, challenge) };
   }
 
   /// What is kept of the sign-in with `token`: one not seen before was made
@@ -128,19 +113,14 @@ export class SignIns {
         await this.took(token, { ...kept, token: stored });
         return stored;
       }
-      const ordered = await this.order("renew");
-      const now = this.hands.now();
-      if (now?.token !== token) return null;
-      const response = await this.hands.post("/v1/account/session/renew", { device_key: now.device, ...ordered });
-      if (response.status === 401) {
+      const next = await this.hands.enter();
+      if (next === null) {
         this.refused = { token, at: Date.now() };
         return null;
       }
-      if (!response.ok) throw new Error(`the home's renewal answered ${response.status}`);
-      const given = (await response.json()) as { token: string };
       // Lost before it is kept, the next request here renews again.
-      await this.took(token, { token: given.token, at: kept.at, renewed: Date.now() });
-      return given.token;
+      await this.took(token, { token: next, at: kept.at, renewed: Date.now() });
+      return next;
     });
   }
 

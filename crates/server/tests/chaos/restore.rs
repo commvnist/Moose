@@ -11,7 +11,7 @@
 //!   comes back by itself from people's apps, and then everyone reads and
 //!   writes again. Whoever joined unseen by any other app is invited again.
 //! - Conversations made since the backup are gone.
-//! - Someone who changed their keys since makes their account again.
+//! - Someone who renewed their account since has it again from their devices.
 //! - Until the owner says that a disk was put back, nothing written in the
 //!   meantime is promised to arrive. Afterwards all of the above holds.
 //! - Whoever joins or changes something before the record is back waits, and
@@ -39,21 +39,17 @@ pub struct Backup {
 }
 
 /// What somebody lost since the backup.
-pub const FOUL: [&str; 9] = [
+pub const FOUL: [&str; 7] = [
     "removed",
     "demoted",
     "banned",
     "an invite",
     "anybody may join",
     "nothing",
-    "a recovery key",
     "removed, and writes without end",
-    "their keys",
 ];
 const NOTHING: usize = 5;
-const RECOVERY: usize = 6;
-const FLOOD: usize = 7;
-const KEYS: usize = 8;
+const FLOOD: usize = 6;
 
 /// Somebody who uses a right at a server put back that they lost since.
 pub struct Foul {
@@ -94,7 +90,7 @@ impl World {
         let turn = by as usize % others.len().max(1);
         others.rotate_left(turn);
         let (mallory, mallorys) = *others.first()?;
-        let (eves, eve) = *others.iter().find(|(_, key)| *key != mallorys)?;
+        let (_, eve) = *others.iter().find(|(_, key)| *key != mallorys)?;
         let role = |name: &str| {
             Change::CreateRole(pb::CreateRole {
                 name: name.into(),
@@ -129,11 +125,9 @@ impl World {
                 ..Default::default()
             }),
             4 => policy(pb::JoinPolicy::Open),
-            // Whoever is back first manages the community, and knows nothing.
-            RECOVERY => of(eve, vec![made[0]]),
             _ => of(mallorys, vec![made[0]]),
         };
-        let first = if kind == RECOVERY { eves } else { mallory };
+        let first = mallory;
         self.change(owner, 0, before);
         self.run(20_000).await;
         self.back_up().await;
@@ -154,18 +148,7 @@ impl World {
             3 => Change::RevokeInvite(pb::RevokeInvite {
                 code_hash: moose_core::community::invite_code_hash(LOST_CODE).to_vec(),
             }),
-            RECOVERY => {
-                let new = moose_core::identity::RecoveryKey::generate();
-                let old = &self.people[self.devices[mallory].person].recovery;
-                let now = clock::now_ms() / 1000;
-                let statement =
-                    moose_core::identity::sign_recovery_change(old, mallorys, new.public(), now);
-                self.recovery_new = Some(new.public());
-                Change::ChangeRecovery(pb::ChangeRecovery {
-                    statement: Some(statement),
-                })
-            }
-            NOTHING | KEYS => Change::CreateChannel(pb::CreateChannel {
+            NOTHING => Change::CreateChannel(pb::CreateChannel {
                 name: "since".into(),
                 ..Default::default()
             }),
@@ -174,17 +157,7 @@ impl World {
                 JoinPolicy::InviteOnly => pb::JoinPolicy::InviteOnly,
             }),
         };
-        if kind == KEYS {
-            // They change them themself, on a new device.
-            let new = moose_core::identity::RecoveryKey::generate();
-            let mut own = Breaker::new(format!("own{}", self.told.len()));
-            let person = &self.people[self.devices[mallory].person];
-            let server = self.host.door().unwrap();
-            own.takes_the_place(server, person, new.public()).await;
-            own.close();
-        } else {
-            self.change(owner, 0, after);
-        }
+        self.change(owner, 0, after);
         self.run(20_000).await;
         self.tell(format!(
             "{} lost since the backup: {}",
@@ -215,13 +188,6 @@ impl World {
         }
         self.floods = None;
         self.all_may = false;
-        let by_old_keys = |text: &String| text.contains(" left in their place");
-        if kind == KEYS && !self.shown.iter().any(by_old_keys) {
-            self.wrong.push(format!(
-                "nobody is told that somebody left by keys that were replaced: {:?}",
-                self.shown
-            ));
-        }
         let c = self.host.community(self.places[0].space).await?;
         let wrong = self.wrong.len();
         let gives = kind < 3 || kind == FLOOD;
@@ -258,7 +224,7 @@ impl World {
     }
 
     fn key_of(&self, device: usize) -> PublicKey {
-        self.people[self.devices[device].person].identity.public()
+        self.people[self.devices[device].person].who.id()
     }
 
     /// They do it, as soon as the server takes it.
@@ -269,10 +235,10 @@ impl World {
             let code = if foul.kind == 3 { LOST_CODE } else { b"" };
             for _ in 0..30 {
                 let server = self.host.door().unwrap();
-                new.open(server, &self.host.domain).await;
+                new.open(server).await;
                 new.join(code).await;
                 self.run(5_000).await;
-                new.open(self.host.door().unwrap(), &self.host.domain).await;
+                new.open(self.host.door().unwrap()).await;
                 if new.channels().await.is_some() {
                     break;
                 }
@@ -301,40 +267,6 @@ impl World {
                 self.change(foul.mallory, 0, change);
                 self.run(10_000).await;
             }
-        }
-        if foul.kind == RECOVERY {
-            let new = self.recovery_new.take().unwrap();
-            let mut thief = Breaker::new(format!("foul{}", self.told.len()));
-            let mut is_in = false;
-            // Until the server takes changes again.
-            for _ in 0..30 {
-                let old = &self.people[self.devices[foul.mallory].person];
-                let server = self.host.door().unwrap();
-                thief.takes_the_place(server, old, new.clone()).await;
-                thief.close();
-                self.run(5_000).await;
-                let c = self.host.community(self.places[0].space).await;
-                is_in = c.is_some_and(|c| c.is_member(&thief.identity()));
-                if is_in {
-                    break;
-                }
-            }
-            if !is_in {
-                self.wrong.push(
-                    "a story of a lost right came to nothing: nobody took their place".into(),
-                );
-            }
-            return;
-        }
-        if foul.kind == KEYS {
-            self.change(foul.mallory, 0, Change::Leave(pb::Leave::default()));
-            self.run(20_000).await;
-            let c = self.host.community(self.places[0].space).await;
-            if c.is_none_or(|c| c.is_member(&self.key_of(foul.mallory))) {
-                self.wrong
-                    .push("a story of a lost right came to nothing: nobody left".into());
-            }
-            return;
         }
         let gives = Change::SetMemberRoles(pb::SetMemberRoles {
             member: foul.eve.to_vec(),
@@ -418,8 +350,6 @@ impl World {
             self.host.start().await;
             self.tell("the owner says that the server went back");
         }
-        // They make their accounts again.
-        self.new_keys.extend(0..self.people.len());
         let knew = self.who_knows_the_record().await;
         if late {
             let more = self.who_knows_more().await;
@@ -445,7 +375,7 @@ impl World {
         let mut stranger = Breaker::new(format!("new{}", self.told.len()));
         for _ in 0..3 {
             let server = self.host.door().unwrap();
-            stranger.open(server, &self.host.domain).await;
+            stranger.open(server).await;
             stranger.join(COMMUNITY_CODE).await;
             self.run(300).await;
         }
@@ -483,7 +413,7 @@ impl World {
         for _ in 0..80 {
             let mut new = Breaker::new(format!("late{}", self.told.len()));
             let server = self.host.door().unwrap();
-            new.open(server, &self.host.domain).await;
+            new.open(server).await;
             new.join(COMMUNITY_CODE).await;
             new.close();
             self.run(10_000).await;
@@ -502,7 +432,7 @@ impl World {
         let until = clock::now_ms() + 12 * 60_000;
         loop {
             let server = self.host.door().unwrap();
-            stranger.open(server, &self.host.domain).await;
+            stranger.open(server).await;
             if stranger.channels().await.is_some() {
                 break;
             }
@@ -675,15 +605,15 @@ impl World {
                 let Some(ours) = seat.engine.community() else {
                     continue;
                 };
-                let known = |key: &&PublicKey| ours.knew_person(key, &theirs);
+                let known = |key: &&PublicKey| ours.knew_person(key);
                 let back: Vec<PublicKey> = { theirs.members.keys() }
-                    .filter(|key| !ours.has_person(key, &theirs))
+                    .filter(|key| !ours.is_member(key))
                     .filter(known)
                     .copied()
                     .collect();
                 let waiting = seat.engine.queued().iter().map(|u| u.reference).collect();
                 let out: BTreeSet<usize> = (0..self.people.len())
-                    .filter(|&p| back.contains(&self.people[p].identity.public()))
+                    .filter(|&p| back.contains(&self.people[p].who.id()))
                     .collect();
                 self.not_for.push((place, waiting, out));
                 if lacks.decides == Decides::Nobody && place > 0 {

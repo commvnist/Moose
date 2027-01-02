@@ -17,7 +17,7 @@ import { Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { isUnread, nameOfBan, shownName } from "./shared/names";
-import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, PERMISSIONS, rank, roleBelow } from "./shared/permissions";
 import { SLOWMODES } from "./slowmode";
@@ -1371,7 +1371,6 @@ export function MemberCard({
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
   const name = shownName(member);
-  const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
   const verified = screen.contacts.verified.includes(member.id);
 
   function setRole(role: number, on: boolean) {
@@ -1388,7 +1387,6 @@ export function MemberCard({
           {member.address} · {STATE_NAMES[useStateOf(member, me)]}
           <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
-        {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && first}
         {!self && (
           <Setting

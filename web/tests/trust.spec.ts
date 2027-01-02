@@ -253,9 +253,8 @@ const accepts = async (page: Page, whose: string) => {
 /// The two of them have a conversation with each other.
 const befriended = (page: Page, whose: string) =>
   expect(page.getByRole("region", { name: "Your friends" }).locator("li", { hasText: whose }).getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
-const twoKeys = (page: Page) => page.getByRole("region", { name: /^Two keys for / });
 
-test("a server that gives a key of its own for somebody is found out, as they are added and once they are a friend", async ({ browser }) => {
+test("a server that gives an account of its own for somebody is found out, as they are added and once they are a friend", async ({ browser }) => {
   test.setTimeout(300_000);
   // One that says it is that server, and has an Ada of its own.
   const posing = new Server(browser, "lieposing", PORT + 312, "lie");
@@ -273,21 +272,21 @@ test("a server that gives a key of its own for somebody is found out, as they ar
       await lies();
       await adds(ben, address);
       const asks = ben.getByRole("dialog", { name: "This may be someone else" });
-      await expect(asks).toContainText(`${a.host} gives another key for ${address} than someone called Ada in Book club shows. Someone may be posing as Ada.`, { timeout: 30_000 });
+      await expect(asks).toContainText(`Your server gives another account for ${address} than the one you know as Ada. Someone may be posing as them.`, { timeout: 30_000 });
       await shot(ben, "24-adding");
       await asks.getByRole("button", { name: "Cancel" }).click();
       await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
 
-      // What is agreed to holds for the key warned of, and no other.
+      // What is agreed to holds for the account warned of, and no other.
       await adds(ben, address);
       await expect(asks).toBeVisible({ timeout: 30_000 });
       await ben.context().unroute(lookup);
       await asks.getByRole("button", { name: "Add anyway" }).click();
-      await expect(ben.getByText(`${address} belongs to someone else now, or they changed their keys.`)).toBeVisible({ timeout: 30_000 });
+      await expect(ben.getByText(`${address} belongs to someone else.`)).toBeVisible({ timeout: 30_000 });
       await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
       await lies();
 
-      // Her link has her own key.
+      // Her link has her own account.
       await friendsOf(ada);
       await ada.evaluate(() => {
         navigator.clipboard.writeText = async (text) => void ((globalThis as unknown as { copied: string }).copied = text);
@@ -306,7 +305,7 @@ test("a server that gives a key of its own for somebody is found out, as they ar
       await ada.keyboard.press("Escape");
       expect(link).toMatch(new RegExp(`/friend#ada\\.[\\w-]{43}$`));
       await adds(ben, link);
-      await expect(ben.getByText(/^This link doesn't match the key /)).toBeVisible({ timeout: 30_000 });
+      await expect(ben.getByText(/^This link is for another account than /)).toBeVisible({ timeout: 30_000 });
       await shot(ben, "24-link-refused");
       await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
 
@@ -316,26 +315,14 @@ test("a server that gives a key of its own for somebody is found out, as they ar
       await expect(ben.getByRole("region", { name: "Sent requests" })).toBeVisible({ timeout: 30_000 });
       await accepts(ada, "Ben");
       await befriended(ben, "Ada");
-      await expect(twoKeys(ben)).toHaveCount(0);
 
-      // It lies again later, and is told of by itself.
+      // It lies again later: the friend stays who they were.
       await lies();
       await adds(ben, address);
-      await asks.getByRole("button", { name: "Cancel" }).click({ timeout: 30_000 });
-      await expect(twoKeys(ben)).toContainText(`Your friend Ada is still the one you added, and nothing was changed. But ${a.host} now gives another key for ${address}: someone may be posing as Ada.`, { timeout: 30_000 });
-      await shot(ben, "24-notice");
-      await twoKeys(ben).getByRole("button", { name: "Verify…" }).click();
-      const which = ben.getByRole("dialog", { name: "Which one is Ada?" });
-      await expect(which.locator(".safety-number")).toHaveCount(2);
-      const [mine, theirs] = await which.locator(".safety-number").allTextContents();
-      expect(mine).not.toBe(theirs);
-      await shot(ben, "24-verify");
-      await which.getByRole("button", { name: "It's this one" }).first().click();
-      await expect(which).toContainText(`${a.host} isn't telling the truth about them.`);
-      await ben.setViewportSize({ width: 390, height: 844 });
-      await shot(ben, "24-verify-phone");
-      await which.getByRole("button", { name: "Done" }).click();
-      await expect(twoKeys(ben)).toHaveCount(0);
+      await expect(asks).toContainText(`than the one you know as Ada.`, { timeout: 30_000 });
+      await asks.getByRole("button", { name: "Cancel" }).click();
+      await expect(ben.getByRole("region", { name: "Your friends" }).getByRole("listitem")).toHaveCount(1);
+      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
 
       // Opened where nobody is signed in, the link says how to use it.
       const guest = await a.person(true);
@@ -543,81 +530,3 @@ const settingsAt = async (page: Page, part: string) => {
   await settings.getByRole("button", { name: part, exact: true }).click();
   return settings;
 };
-
-type Follow = { old: string; next: string; at: number };
-type Account = { friends: { identity: string; address: string }[]; follows?: Follow[] };
-
-/// The account `page`'s browser keeps, with `follows` put in it first where
-/// they are given.
-function accountOf(page: Page, follows?: Follow[]): Promise<Account> {
-  return page.evaluate(async (follows) => {
-    const done = <T,>(r: IDBRequest<T>) =>
-      new Promise<T>((resolve, reject) => {
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => reject(r.error);
-      });
-    const db = await done(indexedDB.open("moose"));
-    const kv = (mode?: IDBTransactionMode) => db.transaction("kv", mode).objectStore("kv");
-    const key = (await done(kv().get("key"))) as CryptoKey;
-    const sealed = (await done(kv().get("account"))) as { iv: BufferSource; data: ArrayBuffer };
-    const account = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv }, key, sealed.data)));
-    if (follows) {
-      account.follows = follows;
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(account)));
-      await done(kv("readwrite").put({ iv, data }, "account"));
-    }
-    db.close();
-    return account as Account;
-  }, follows);
-}
-
-test("a key that a community and the server give a friend, but not their recovery key, never reaches the inbox, and is asked about for a month at most", async ({ browser }) => {
-  test.setTimeout(300_000);
-  const posing = new Server(browser, "kepposing", PORT + 382, "kep");
-  try {
-    await posing.start();
-    await withBen(browser, "kep", 380, async (a, ada, ben) => {
-      await adds(ben, `ada@${a.host}`);
-      await accepts(ada, "Ben");
-      await befriended(ben, "Ada");
-      // Another Ada, whose key a friend of theirs knows.
-      const other = await posing.founded("Book club", "Ada");
-      const zoe = await posing.joined(await inviteOf(other), "Book club", "Zoe");
-      await adds(zoe, `ada@${a.host}`);
-      await accepts(other, "Zoe");
-      await befriended(zoe, "Ada");
-      const next = (await accountOf(zoe)).friends[0].identity;
-      const lie = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 382}/.well-known/moose/id/ada`)).arrayBuffer());
-
-      const friends = () => accountOf(ben).then((s) => s.friends.map((f) => f.identity));
-      const [old] = await friends();
-      expect(next).not.toBe(old);
-      await ben.context().route(asksFor("ada", a), (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: lie }));
-      const letIn: string[] = [];
-      await ben.context().route((url) => url.pathname.includes("/v1/inbox/contacts/"), (route) => {
-        if (route.request().method() === "PUT") letIn.push(route.request().url());
-        return route.continue();
-      });
-      const from = async (at: number) => {
-        await ben.goto(`${a.origin}/healthz`);
-        await accountOf(ben, [{ old, next, at }]);
-        await ben.goto(a.origin);
-      };
-      await from(Date.now());
-      await expect(twoKeys(ben)).toBeVisible({ timeout: 60_000 });
-      // Longer than it takes to follow one.
-      await ben.waitForTimeout(5_000);
-      expect(letIn).toEqual([]);
-      expect(await friends()).toEqual([old]);
-      expect((await accountOf(ben)).follows).toHaveLength(1);
-
-      await from(Date.now() - 31 * DAY);
-      await expect.poll(async () => (await accountOf(ben)).follows, { timeout: 60_000 }).toEqual([]);
-      expect(letIn).toEqual([]);
-      expect(await friends()).toEqual([old]);
-    });
-  } finally {
-    await posing.stop();
-  }
-});

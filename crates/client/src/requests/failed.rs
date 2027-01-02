@@ -47,7 +47,7 @@ pub(crate) fn goes_again(
         // This device's own, which nobody asked for: its channels stay
         // closed to it until the log has it.
         Pending::Submit(entry) => {
-            at.member && matches!(crate::open_change(entry), Some(Change::UpdateIdentity(_)))
+            at.member && matches!(crate::open_change(entry), Some(Change::Account(_)))
         }
         Pending::Head
         | Pending::Split
@@ -100,15 +100,13 @@ impl Requests {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::signing::steps_for;
     use moose_core::encryption::Head;
-    use moose_core::keys::SigningKey;
     use moose_proto::v1::ErrorCode;
 
     use super::*;
     use crate::names::names_keys::Read;
-    use crate::{
-        Change, Event, KEYS_RETRY_MS, KEYS_TRIES, Outgoing, Pending, Queued, Reply, Request,
-    };
+    use crate::{Event, KEYS_RETRY_MS, KEYS_TRIES, Outgoing, Pending, Queued, Reply, Request};
 
     pub(crate) fn failure(code: ErrorCode) -> Reply {
         Reply::Error(pb::Error {
@@ -374,15 +372,12 @@ pub(crate) mod tests {
 
     /// Until the log lists it, a device reads nothing.
     #[test]
-    fn a_devices_own_document_goes_again_after_the_server_failed() {
-        let mut r = Read::joined();
+    fn a_devices_own_steps_go_again_after_the_server_failed() {
+        let (mut r, me) = Read::unlisted();
         r.requests();
-        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
         let (at, hash) = (r.log().head_sequence + 1, r.log().head_hash);
-        let update = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(r.e.keys().document.clone()),
-        });
-        let entry = crate::signing::sign_entry(&me, at, Some(hash), r.e.now(), update);
+        let steps = steps_for(r.log(), &me);
+        let entry = crate::signing::sign_entry(&me, at, Some(hash), r.e.now(), steps);
         r.e.submit(entry, String::new());
         r.e.pump();
         let submits = |r: &mut Read| {

@@ -10,7 +10,7 @@
 
 ## Problem
 
-Each device keeps its account (identity seed, device key, engine state with every epoch key, vault key, session token, an unsaved recovery key) and every message it received in IndexedDB, sealed under a key the browser keeps beside them (`web/src/store.ts`). The key can't be exported by scripts, but a copy of the browser profile, or malware running as the user, opens everything. This hurts anyone whose computer or phone is copied, stolen while unlocked, or shared.
+Each device keeps its account (device key, the secrets its devices share, engine state with every epoch key, vault key, session token, an unsaved recovery key) and every message it received in IndexedDB, sealed under a key the browser keeps beside them (`web/src/store.ts`). The key can't be exported by scripts, but a copy of the browser profile, or malware running as the user, opens everything. This hurts anyone whose computer or phone is copied, stolen while unlocked, or shared.
 
 Signal once shipped: a profile copied from a locked device opens nothing; today it opens everything (reading: by construction, `Store.open` reads the key from the same database).
 
@@ -232,7 +232,7 @@ The other threads changing `store.ts`, `worker.ts` and `App.tsx` (profiles, meta
 | re-keying loses data (R5) | browser test: kept messages, lock on, reopen; resuming re-keying shown by a test that stops the page after step 2 through a test-only pause (`VITE_MOOSE_TEST_HOOKS`) |
 | stale tab writes (R10) | browser test: two pages, lock on in one, the other reloads to the unlock screen |
 | passkey lock (R3) | browser test with the virtual authenticator, which gives PRF output, as the sign-up tests use |
-| share released to a removed device, past 10 tries, after a key change (R4) | server integration tests in `crates/server/tests/accounts.rs` |
+| share released to a removed device, past 10 tries, after a renewal (R4) | server integration tests in `crates/server/tests/accounts.rs` |
 | remote wipe end to end (R4) | browser test: lock with remote wipe; wrong tries counted at the home, "N tries left" from the 5th, told once at the next unlock; the home's row deleted (as a removal does, which the server tests cover), reload: "can't be opened", then erase |
 | changes need the current unlock (R6) | browser test: `lockSet` with a wrong current PIN is refused and the old PIN still unlocks |
 | "Forgot your PIN?" erases (R8) | browser test: it erases both databases and lands on sign-in |

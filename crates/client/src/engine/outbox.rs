@@ -26,7 +26,7 @@ fn around<'a>(
         seen: Seen {
             layout,
             replay,
-            me: keys.identity.public(),
+            me: keys.id(),
             device,
             now: clock.now,
         },
@@ -395,7 +395,7 @@ impl Engine {
                         self.outbox.secret_done(&file.blob);
                     }
                     if !a.deleted.contains(&a.id) {
-                        let me = self.keys.identity.public();
+                        let me = self.keys.id();
                         self.outbox.name_in_deletion(
                             &mut self.out,
                             &me,
@@ -415,7 +415,7 @@ impl Engine {
                     && self.messages.see(channel, a.id)
                     && let Some(pb::content::Kind::Pins(list)) = &content.kind
                 {
-                    let me = self.keys.identity.public();
+                    let me = self.keys.id();
                     self.pins_seen(channel, a.id, me, list);
                 }
                 if let Some(Outgoing::Text(queued)) = &sent
@@ -464,7 +464,7 @@ impl Engine {
                         let at = Sent {
                             channel,
                             id: a.id,
-                            sender: self.keys.identity.public(),
+                            sender: self.keys.id(),
                             device: self.keys.device.public(),
                             sent_at: self.out.clock.now,
                             server_time: a.server_time,

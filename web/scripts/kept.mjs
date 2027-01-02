@@ -13,13 +13,13 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,member-proof,server-card,call-ask,call-setup,invite-proof,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+  ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,hand-over,safety-number,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
-    .concat(",vault-renewed,vault-wrap device")
+    .concat(",vault-renewed,vault-wrap device,account seal")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
-    .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign,recovery seal,recovery account")
+    .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
     .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name older-key,name status,name tag")
     .concat(",bot command,invite code key,report seal,report,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
@@ -37,13 +37,16 @@ const PROTOCOL = [
 /// holds it: the text must stand there as it is.
 const KEPT = {
   // Between servers, and between app and server.
-  "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server"]
+  "crates/server/src/lib.rs": ["account/{id}", "profile/{name}", "id/{name}", "server"]
     .map((path) => `"/.well-known/moose/${path}"`),
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker/profiles.ts": [`/.well-known/moose/profile/`],
-  "web/src/worker.ts": ["server", "id/", "rotation/"]
+  "web/src/worker/hub.ts": [`"id" | "account" | "profile"`],
+  // In the account's vault, which every device of it reads.
+  "web/src/worker/renewal.ts": [`secrets: JSON.stringify(own)`, `"last-renewal": JSON.stringify(last)`],
+  "web/src/worker.ts": ["server", "${what}/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)

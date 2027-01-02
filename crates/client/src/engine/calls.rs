@@ -11,10 +11,11 @@ impl Engine {
         let current = self.signed_in() && !self.fetching_entries();
         let listed = self.log_lists_this_device();
         let around = Around {
-            me: self.keys.identity.public(),
+            me: self.keys.id(),
             device: &self.keys.device,
             session: &self.session,
             community: self.replay.community.as_ref(),
+            accounts: &self.accounts,
             log: &self.replay.log,
             groups: &self.groups,
             current,

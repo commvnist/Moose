@@ -36,12 +36,12 @@ use tokio::sync::mpsc;
 use moose_crypto::keys::PublicKey;
 use moose_proto::v1::{self as pb, ErrorCode};
 
+use crate::account::steps::Session;
 use crate::account::{Failure, bearer_hash, signed_in};
 use crate::community::{CommunityService, Failure as Refusal, Mentioned, Mentioner};
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::error::ServerError;
-use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::Limiter;
 use crate::notify::places::{Places, stored_level};
@@ -303,14 +303,13 @@ impl Push {
         self.wake_account_but(pool, name, kind, &[]).await;
     }
 
-    /// As `wake_account`, leaving out the session whose token hashes to
-    /// `but`.
+    /// As `wake_account`, leaving out the device `but`.
     pub async fn wake_account_but(&self, pool: &PgPool, name: &str, kind: Kind, but: &[u8]) {
         let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
             "SELECT p.session FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
              JOIN home_accounts a ON a.name = s.name
-             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2
+             WHERE s.name = $1 AND s.expires_at > now() AND s.device_key <> $2
                AND ($3 OR NOT coalesce(a.quiet_until > now(), false))",
         )
         .bind(name)

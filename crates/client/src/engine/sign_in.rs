@@ -162,7 +162,7 @@ impl Engine {
         if ready.lost_given {
             self.lost_was_given();
         }
-        self.set_restoring_replaced(ready.keys_replaced);
+        self.compare_account(ready.account_number, &ready.account_head);
         self.session.holds_packages(&mut ready);
         // Sent on the last connection, they may have been stored.
         self.out.requests.clear_offered();
@@ -231,7 +231,7 @@ impl Engine {
             Intent::Start { .. } => self.out.tell(Event::AdmissionRefused {
                 message: "This conversation was already set up.".into(),
             }),
-            Intent::Join { .. } | Intent::Rotate { .. } => {
+            Intent::Join { .. } => {
                 self.request(Pending::Head, Request::GetHead(self.session.head_request()));
             }
             Intent::SignIn => {}
@@ -245,7 +245,7 @@ impl Engine {
         let community = kind == pb::SpaceKind::Community as i32;
         let found = self.found_change(pb::Found {
             name,
-            owner_document: Some(self.keys.document.clone()),
+            steps: self.keys.account.signed(),
             kind,
             everyone: community.then_some(Permissions::EVERYONE_FOUNDED.0),
             ..Default::default()

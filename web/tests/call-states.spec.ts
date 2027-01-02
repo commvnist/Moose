@@ -44,12 +44,11 @@ const screen: Screen = {
   view, ready: [1], atHome: true,
   home: {
     friends: [], requests: [], asked: [], devices: [], address: "ben@here.example", displayName: "Ben", notice: null,
-    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+    passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {},
       notice: null, replaced: false, joining: null, invited: [], people: {}, host: "here.example",
-      keyChange: null,
       blocked: null,
     },
   },
@@ -1320,16 +1319,16 @@ test("a call that reaches the server but can't get through names the network, by
 
 test("someone verified carries the mark in a call", async ({ page }) => {
   const names = { [ANA]: { name: "Ana", address: "ana@here.example" }, [ME]: { name: "Ben", address: "ben@here.example" } };
-  const app = await open(page, { ...screen, contacts: { verified: [], changed: [] } }, PLACE, names);
+  const app = await open(page, { ...screen, contacts: { verified: [] } }, PLACE, names);
   await talking(app);
   const there = (name: string) => page.getByRole("list", { name: "In this call" }).getByRole("listitem").filter({ hasText: name });
   const mark = there("Ana").getByTitle("Verified");
   await expect(there("Ana")).toBeVisible();
   await expect(mark).toHaveCount(0);
-  await app.show({ contacts: { verified: [ANA], changed: [] } });
+  await app.show({ contacts: { verified: [ANA] } });
   await expect(mark).toHaveCount(1);
   await expect(there("Ben").getByTitle("Verified")).toHaveCount(0);
-  await app.show({ contacts: { verified: [], changed: [] } });
+  await app.show({ contacts: { verified: [] } });
   await expect(mark, "gone with a change of their key").toHaveCount(0);
 });
 

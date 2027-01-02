@@ -7,12 +7,10 @@
 import { cleaned, visible } from "../shared/clean";
 import { readable } from "../shared/names";
 import { isEmoji, oneLine, type MemberStatus } from "../shared/status";
-import type { Push, Screen, View } from "../shared/protocol";
+import type { Member, Push, Screen, View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import { Views } from "../views";
 import { Sent } from "../shared/changes";
-import { learnBlocked } from "./blocking";
-import { learnChanged } from "./verifying";
 
 /// What the views service asks of the worker around it: when the screen may
 /// be shown and what it is, which only the worker knows.
@@ -57,10 +55,12 @@ export class ViewsService {
     this.namesClosedIn.add(session);
   }
 
-  /// `view` with what `session`'s members say of themselves, as it may be shown.
+  /// `view` with its members' addresses, and what they say of themselves, as it
+  /// may be shown.
   private withStatuses(view: View, session: Session): View {
     const said = JSON.parse(session.statuses()) as Record<string, MemberStatus>;
-    for (const m of view.community?.members ?? []) {
+    for (const m of (view.community?.members ?? []) as (Member & { loginName: string })[]) {
+      m.address = `${m.loginName}@${location.hostname}`;
       const status = said[m.id];
       if (status) m.status = { ...status, text: visible(oneLine(status.text)), emoji: isEmoji(status.emoji) ? status.emoji : "" };
     }
@@ -69,10 +69,7 @@ export class ViewsService {
 
   /// What `session` shows, its names as they may be shown.
   viewOf(session: Session): View {
-    const view = this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session);
-    learnBlocked(view);
-    learnChanged(view);
-    return view;
+    return this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session);
   }
 
   /// Tells the page what changed, once for all that happens in one go.

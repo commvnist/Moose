@@ -5,22 +5,21 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_proto::Message;
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
-use moose_identity::identity::{Document, KnownIdentity};
-use moose_proto::v1::{self as pb, ErrorCode};
+use moose_identity::chain::AccountState;
+use moose_proto::v1::ErrorCode;
 
 use crate::App;
+use crate::account::steps;
 use crate::community::CommunityService;
 use crate::delivery::ended::By;
 use crate::error::{ApiError, ServerError};
 
-/// Carries the identity key (unpadded base64url) of an account that may no
+/// Carries the id (unpadded base64url) of an account that may no
 /// longer be connected.
 const CHANNEL: &str = "moose_account_ended";
 
@@ -99,53 +98,51 @@ async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<b
     let Some(key) = key_of(&mut *tx, name).await? else {
         return Ok(false);
     };
-    let keys = with_earlier(&mut *tx, &[key]).await?;
-    sqlx::query("DELETE FROM account_sessions WHERE name = $1")
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-    ended(tx, &keys).await?;
+    for of_name in [
+        "DELETE FROM account_sessions WHERE name = $1",
+        "DELETE FROM tickets WHERE name = $1",
+    ] {
+        sqlx::query(of_name).bind(name).execute(&mut *tx).await?;
+    }
+    ended(tx, &key).await?;
     Ok(true)
 }
 
-/// The accounts here of whoever has one of `keys`, by name.
-async fn named_by(
+/// The name of the account here of `who`, if they have one.
+async fn name_of(
     tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT name FROM home_accounts WHERE identity_key = ANY($1) ORDER BY name")
-        .bind(keys)
-        .fetch_all(tx)
+    who: &PublicKey,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM home_accounts WHERE identity_key = $1")
+        .bind(who.as_bytes().as_slice())
+        .fetch_optional(tx)
         .await
 }
 
-/// Suspends the account here of whoever has one of `keys`, if there is one,
-/// in the transaction that bans them from this server's community.
+/// Suspends the account here of `who`, if there is one, in the transaction
+/// that bans them from this server's community.
 pub(crate) async fn suspend_banned(
     tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
+    who: &PublicKey,
 ) -> Result<(), ServerError> {
-    for name in named_by(&mut *tx, keys).await? {
-        shut(&mut *tx, &name, true).await?;
+    if let Some(name) = name_of(&mut *tx, who).await? {
+        shut(tx, &name, true).await?;
     }
     Ok(())
 }
 
-/// Lets the accounts in again that the ban of whoever has one of `keys`
-/// suspended.
+/// Lets the account in again that the ban of `who` suspended.
 pub(crate) async fn resume_unbanned(
     tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
+    who: &PublicKey,
 ) -> Result<(), ServerError> {
-    for name in named_by(&mut *tx, keys).await? {
-        sqlx::query(
-            "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false
-             WHERE name = $1 AND suspended_by_ban",
-        )
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
-    }
+    sqlx::query(
+        "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false
+         WHERE identity_key = $1 AND suspended_by_ban",
+    )
+    .bind(who.as_bytes().as_slice())
+    .execute(tx)
+    .await?;
     Ok(())
 }
 
@@ -198,11 +195,7 @@ pub(crate) async fn owns(community: &CommunityService, key: &[u8]) -> bool {
     owner.await == Some(true)
 }
 
-/// How long what was said to a deleted account's devices can still be heard:
-/// as long as a device may stay away and come back.
-const WORD_DAYS: i32 = crate::account::signin::RETURN_DAYS;
-
-/// The identity key of `name`'s account; `None` for a name without one.
+/// The id of `name`'s account; `None` for a name without one.
 pub(crate) async fn key_of(
     tx: &mut sqlx::PgConnection,
     name: &str,
@@ -213,55 +206,14 @@ pub(crate) async fn key_of(
         .await
 }
 
-/// `keys`, and each that they replaced by a key change here.
-async fn with_earlier(
-    tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>, sqlx::Error> {
-    sqlx::query_scalar(
-        // A key change's statement names the key it moved to.
-        "WITH RECURSIVE earlier AS (
-             SELECT unnest($1::bytea[]) AS key
-             UNION
-             SELECT r.old_identity_key FROM identity_rotations r JOIN earlier e
-                 ON position(e.key IN r.statement) > 0)
-         SELECT key FROM earlier",
-    )
-    .bind(keys)
-    .fetch_all(tx)
-    .await
-}
-
-/// Whether a session of `device`, which showed that it holds its key, is
-/// signed in to an account here that none of `keys` is or was the key of.
-pub(crate) async fn signed_in_to_another(
-    pool: &PgPool,
-    device: &PublicKey,
-    keys: &[PublicKey],
-) -> Result<bool, sqlx::Error> {
-    let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT DISTINCT a.identity_key FROM account_sessions s JOIN home_accounts a USING (name)
-         WHERE s.proved_device = $1 AND s.device_key = $1",
-    )
-    .bind(device.to_vec())
-    .fetch_all(pool)
-    .await?;
-    if accounts.is_empty() {
-        return Ok(false);
-    }
-    let known = with_earlier(&mut *pool.acquire().await?, &accounts).await?;
-    Ok(!keys.iter().any(|k| known.contains(&k.to_vec())))
-}
-
 /// Deletes the account `name`, and with it its ways in, its vault, what
-/// waited for it and every table's note of its keys, earlier ones too, but
-/// these: a hash of each, by which none comes back; the word to a device to
-/// delete what it kept, for [`WORD_DAYS`], which the person had ordered or,
-/// with `devices`, goes to each; and what others' spaces, messages, requests
-/// and reports hold of it, which are theirs. Devices that aren't told so go
-/// on opening what they keep, so their remote-wipe shares stay, naming
-/// nobody. Its document goes once no space here lists it
-/// (`identity::expire`).
+/// waited for it and every table's note of it, but these: a hash of its id,
+/// by which it never comes back; and what others' spaces, messages, requests
+/// and reports hold of it, which are theirs. With `devices` the person ordered
+/// it, and each device that asks deletes what it kept
+/// (`changes::by_id`). Devices that aren't told so go on opening what they
+/// keep, so their remote-wipe shares stay, naming nobody. Its chain goes once
+/// no space here lists it (`steps::expire`).
 /// Returns false for a name without an account.
 pub(crate) async fn erase(
     tx: &mut sqlx::PgConnection,
@@ -276,11 +228,7 @@ pub(crate) async fn erase(
     let Some(key) = key else {
         return Ok(false);
     };
-    let keys = with_earlier(&mut *tx, std::slice::from_ref(&key)).await?;
-    // An account from before the table may have none of its devices noted.
-    for document in documents_of(&mut *tx, &keys).await? {
-        crate::identity::note_listed(&mut *tx, &document).await?;
-    }
+    let chain = steps::named(&mut *tx, name).await?;
     sqlx::query(if devices {
         "DELETE FROM device_locks WHERE name = $1"
     } else {
@@ -297,131 +245,71 @@ pub(crate) async fn erase(
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    if devices {
-        sqlx::query(
-            "INSERT INTO removed_devices (identity_key, device_key)
-             SELECT identity_key, device_key FROM listed_devices WHERE identity_key = ANY($1)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&keys)
-        .execute(&mut *tx)
-        .await?;
-    }
-    erase_from_spaces(tx, &keys).await?;
-    sqlx::query(
-        "UPDATE removed_devices SET lapses_at = now() + make_interval(days => $2)
-         WHERE identity_key = ANY($1)",
-    )
-    .bind(&keys)
-    .bind(WORD_DAYS)
-    .execute(&mut *tx)
-    .await?;
-    crate::identity::erase_listed(&mut *tx, &keys).await?;
-    sqlx::query("DELETE FROM signed_out_devices WHERE identity_key = ANY($1)")
-        .bind(&keys)
-        .execute(&mut *tx)
-        .await?;
-    ended(tx, &keys).await?;
-    let own = PublicKey::from_bytes(&key).ok();
-    let by = own
-        .as_ref()
-        .filter(|_| devices)
-        .map_or(By::Operator, By::Member);
+    erase_from_spaces(tx, &chain, devices).await?;
+    ended(tx, &key).await?;
+    let by = match devices {
+        true => By::Member(chain.account()),
+        false => By::Operator,
+    };
     crate::delivery::ended::raise(tx, by).await?;
     Ok(true)
 }
 
-/// Every key of the people whom the keys `banned` name: those they changed
-/// to since. Asked for each conversation someone opens, so it reads nobody
-/// else's.
-pub(crate) async fn all_keys_of(
-    pool: &PgPool,
-    banned: Vec<Vec<u8>>,
-) -> Result<std::collections::HashSet<Vec<u8>>, ServerError> {
-    let mut named: std::collections::HashSet<Vec<u8>> = banned.iter().cloned().collect();
-    let mut changed = banned;
-    while !changed.is_empty() {
-        let statements: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT statement FROM identity_rotations WHERE old_identity_key = ANY($1)",
-        )
-        .bind(&changed)
-        .fetch_all(pool)
-        .await?;
-        changed.clear();
-        for statement in statements {
-            let corrupt = |e| ServerError::Corrupt(format!("a stored key change: {e}"));
-            let signed = pb::Signed::decode(statement.as_slice()).map_err(corrupt)?;
-            let to = pb::RotationStatement::decode(signed.body.as_slice()).map_err(corrupt)?;
-            if named.insert(to.new_identity_key.clone()) {
-                changed.push(to.new_identity_key);
-            }
-        }
-    }
-    Ok(named)
-}
-
-/// The stored documents of `keys`.
-async fn documents_of(
-    tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
-) -> Result<Vec<Document>, ServerError> {
-    let stored: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT document FROM identities WHERE identity_key = ANY($1)")
-            .bind(keys)
-            .fetch_all(tx)
-            .await?;
-    let corrupt = |e: String| ServerError::Corrupt(format!("a stored document: {e}"));
-    stored
-        .iter()
-        .map(|document| {
-            let signed =
-                pb::Signed::decode(document.as_slice()).map_err(|e| corrupt(e.to_string()))?;
-            moose_identity::identity::verify_document(&signed).map_err(|e| corrupt(e.to_string()))
-        })
-        .collect()
-}
-
-/// Deletes what the holder of `keys` left ready for others in spaces here
-/// and where they were seen, and lets none of the keys in again.
+/// Deletes what the account of `chain` left ready for others in spaces here
+/// and where it was seen, and lets it in never again. `ordered`: by the
+/// person, and not by whoever runs the server.
 async fn erase_from_spaces(
     tx: &mut sqlx::PgConnection,
-    keys: &[Vec<u8>],
+    chain: &AccountState,
+    ordered: bool,
 ) -> Result<(), ServerError> {
-    for of_keys in [
-        "DELETE FROM key_packages WHERE device_key IN
-             (SELECT device_key FROM listed_devices WHERE identity_key = ANY($1))",
-        "DELETE FROM claimed_key_packages WHERE device_key IN
-             (SELECT device_key FROM listed_devices WHERE identity_key = ANY($1))",
-        "DELETE FROM push_wakes WHERE device IN
-             (SELECT device_key FROM listed_devices WHERE identity_key = ANY($1))",
-        "DELETE FROM member_presence WHERE identity_key = ANY($1)",
-        "DELETE FROM attestations WHERE signer = ANY($1)",
-        "DELETE FROM lost_entries WHERE giver = ANY($1)",
-        "DELETE FROM member_statuses WHERE member = ANY($1)",
-        "DELETE FROM commit_senders WHERE identity = ANY($1)",
-        "UPDATE commit_senders SET start_by = NULL WHERE start_by = ANY($1)",
-        "DELETE FROM commit_pace WHERE identity = ANY($1)",
-        "INSERT INTO closed_identities (key_hash) SELECT sha256(key) FROM unnest($1::bytea[]) key
-         ON CONFLICT DO NOTHING",
-        "DELETE FROM identity_rotations WHERE old_identity_key = ANY($1)",
+    let account = chain.account().as_bytes().as_slice();
+    let devices: Vec<Vec<u8>> = chain.devices().keys().map(PublicKey::to_vec).collect();
+    for of_devices in [
+        "DELETE FROM key_packages WHERE device_key = ANY($1)",
+        "DELETE FROM claimed_key_packages WHERE device_key = ANY($1)",
+        "DELETE FROM push_wakes WHERE device = ANY($1)",
     ] {
-        sqlx::query(of_keys).bind(keys).execute(&mut *tx).await?;
+        sqlx::query(of_devices)
+            .bind(&devices)
+            .execute(&mut *tx)
+            .await?;
     }
+    for of_account in [
+        "DELETE FROM member_presence WHERE identity_key = $1",
+        "DELETE FROM attestations WHERE signer = $1",
+        "DELETE FROM lost_entries WHERE giver = $1",
+        "DELETE FROM member_statuses WHERE member = $1",
+        "DELETE FROM commit_senders WHERE identity = $1",
+        "UPDATE commit_senders SET start_by = NULL WHERE start_by = $1",
+        "DELETE FROM commit_pace WHERE identity = $1",
+    ] {
+        sqlx::query(of_account)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO closed_identities (key_hash, ordered) VALUES (sha256($1), $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(account)
+    .bind(ordered)
+    .execute(&mut *tx)
+    .await?;
     // Kept as anyone's who has no account here: until no space lists it.
-    crate::identity::mark_erased(tx, keys).await?;
+    steps::mark_erased(tx, account).await?;
     Ok(())
 }
 
 /// Tells every process, once the transaction commits, to close the
-/// connections of `keys`.
-async fn ended(tx: &mut sqlx::PgConnection, keys: &[Vec<u8>]) -> Result<(), ServerError> {
-    for key in keys {
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(CHANNEL)
-            .bind(B64.encode(key))
-            .execute(&mut *tx)
-            .await?;
-    }
+/// connections of the account `key`.
+async fn ended(tx: &mut sqlx::PgConnection, key: &[u8]) -> Result<(), ServerError> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(CHANNEL)
+        .bind(B64.encode(key))
+        .execute(tx)
+        .await?;
     Ok(())
 }
 
@@ -430,55 +318,27 @@ pub(crate) const SUSPENDED: &str = "Your account is suspended on this server. As
 /// And whose account here was deleted.
 const DELETED: &str = "Your account on this server was deleted.";
 
-/// Every key that `identity` is known by here: those `known`, a log's
-/// record of it, holds too, so that a key change leaves no way past what the
-/// operator did.
-pub(crate) fn keys_of(identity: &PublicKey, known: Option<&KnownIdentity>) -> Vec<PublicKey> {
-    let mut keys = known.map(KnownIdentity::key_history).unwrap_or_default();
-    if !keys.contains(identity) {
-        keys.push(*identity);
-    }
-    keys
-}
-
-/// Why nobody signs in at this server with an identity that had `keys`:
-/// its account here is suspended, or was deleted. An older key of a
-/// suspended account counts as its present one.
+/// Why nobody signs in at this server as `account`: it is suspended here, or
+/// was deleted.
 pub(crate) async fn shut_out(
     db: impl sqlx::PgExecutor<'_>,
-    keys: &[PublicKey],
+    account: &PublicKey,
 ) -> Result<Option<ApiError>, sqlx::Error> {
-    Ok(shut_out_since(db, keys).await?.map(|(why, _)| why))
+    Ok(shut_out_since(db, account).await?.map(|(why, _)| why))
 }
 
 /// As [`shut_out`], with the time since when, in Unix seconds.
 pub(crate) async fn shut_out_since(
     db: impl sqlx::PgExecutor<'_>,
-    keys: &[PublicKey],
+    account: &PublicKey,
 ) -> Result<Option<(ApiError, u64)>, sqlx::Error> {
-    let hashes: Vec<Vec<u8>> = keys
-        .iter()
-        .map(|k| Sha256::digest(k.as_bytes()).to_vec())
-        .collect();
-    let keys: Vec<Vec<u8>> = keys.iter().map(PublicKey::to_vec).collect();
     let (suspended, deleted): (Option<i64>, Option<i64>) = sqlx::query_as(
-        "WITH RECURSIVE later AS (
-             SELECT old_identity_key, statement FROM identity_rotations
-             WHERE old_identity_key = ANY($1)
-             UNION
-             SELECT r.old_identity_key, r.statement FROM identity_rotations r JOIN later l
-                 ON position(r.old_identity_key IN l.statement) > 0)
-         SELECT (SELECT floor(extract(epoch FROM min(suspended_at)))::bigint FROM (
-                     SELECT identity_key AS key, suspended_at FROM home_accounts
-                     WHERE suspended_at IS NOT NULL) suspended
-                 WHERE key = ANY($1)
-                    OR EXISTS (SELECT 1 FROM later
-                               WHERE position(suspended.key IN statement) > 0)),
-                (SELECT floor(extract(epoch FROM min(closed_at)))::bigint
-                 FROM closed_identities WHERE key_hash = ANY($2))",
+        "SELECT (SELECT floor(extract(epoch FROM suspended_at))::bigint
+                 FROM home_accounts WHERE identity_key = $1),
+                (SELECT floor(extract(epoch FROM closed_at))::bigint
+                 FROM closed_identities WHERE key_hash = sha256($1))",
     )
-    .bind(keys)
-    .bind(hashes)
+    .bind(account.as_bytes().as_slice())
     .fetch_one(db)
     .await?;
     let Some(since) = suspended.into_iter().chain(deleted).min() else {
@@ -493,40 +353,17 @@ pub(crate) async fn shut_out_since(
     Ok(Some((why, u64::try_from(since).unwrap_or(0))))
 }
 
-/// Every key that `identity` is known by in a space here: a log may hold a
-/// key change that the account doesn't.
-pub(crate) async fn keys_anywhere(app: &App, identity: &PublicKey) -> Vec<PublicKey> {
-    let known = app.community.member_identity(identity).await;
-    let mut keys = keys_of(identity, known.as_ref());
-    for space in app.spaces.all().await {
-        let known = space.member_identity(identity).await;
-        for key in known.iter().flat_map(KnownIdentity::key_history) {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-    }
-    keys
-}
-
-/// Everyone connected here, with every key they are known by.
-async fn connected(app: &App) -> Vec<(PublicKey, Vec<PublicKey>)> {
-    let identities: Vec<PublicKey> = {
-        let presence = app.presence.lock().expect("presence lock");
-        presence.keys().copied().collect()
-    };
-    let mut connected = Vec::with_capacity(identities.len());
-    for identity in identities {
-        connected.push((identity, keys_anywhere(app, &identity).await));
-    }
-    connected
+/// Everyone connected here.
+fn connected(app: &App) -> Vec<PublicKey> {
+    let presence = app.presence.lock().expect("presence lock");
+    presence.keys().copied().collect()
 }
 
 /// Closes the connections here of accounts that ended unheard, and has the
 /// calls checked.
 async fn close_ended(app: &App) -> Result<(), sqlx::Error> {
-    for (identity, keys) in connected(app).await {
-        if shut_out(&app.pool, &keys).await?.is_some() {
+    for identity in connected(app) {
+        if shut_out(&app.pool, &identity).await?.is_some() {
             app.events.shut_out(identity);
         }
     }
@@ -565,11 +402,6 @@ pub(crate) async fn watch(app: &App) {
                 .and_then(|k| PublicKey::from_bytes(&k).ok());
             if let Some(ended) = identity {
                 app.events.shut_out(ended);
-                for (identity, keys) in connected(app).await {
-                    if identity != ended && keys.contains(&ended) {
-                        app.events.shut_out(identity);
-                    }
-                }
                 // Its connection to a call isn't to this server.
                 app.calls.recheck_all();
             }

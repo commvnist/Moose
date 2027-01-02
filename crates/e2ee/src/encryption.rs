@@ -3,8 +3,9 @@
 //! Each channel (and each conversation) is an MLS group (RFC 9420, OpenMLS)
 //! of devices, using the hybrid post-quantum ciphersuite
 //! `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`. A device's MLS
-//! signature key is its device key, and its MLS credential is its device
-//! certificate, so every leaf chains to an identity key.
+//! signature key is its device key, and its MLS credential names its account
+//! and that key. A leaf proves nothing of whose it is: each is held against the
+//! devices that the accounts' chains list ([`Readers`]).
 //!
 //! Membership follows the community log: a commit carries the log head it
 //! was made under, and a device accepts a commit or a welcome only if its
@@ -144,12 +145,12 @@ pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
 const TAG_BYTES: usize = 16;
 /// The smallest ciphertext a message seals to: short messages all look alike.
 pub const MIN_CIPHERTEXT_BYTES: usize = 512;
-/// What every sealed body and its certificate hold of who the sender is: the
-/// certificate, the key of their picture and description, the number of their
+/// What every sealed body and what is beside it hold of who the sender is:
+/// their account and device, the key of their picture and description, the number of their
 /// secret, and room that makes up for what one's are shorter by than
 /// another's. At least 128 bytes of it are room, so that its own length always
 /// takes two.
-pub const SENDER_BYTES: usize = 480;
+pub const SENDER_BYTES: usize = 256;
 
 /// The ciphertext length a message of `len` plaintext bytes is padded to:
 /// the next power of two of at least [`MIN_CIPHERTEXT_BYTES`], at most
@@ -289,12 +290,11 @@ pub fn commit_head_hint(bytes: &[u8]) -> Option<Head> {
 /// Checks every leaf (credential, signature key) of a group state against
 /// `readers`.
 fn check_members(
-    verified: &Verified,
     members: impl Iterator<Item = (Credential, Vec<u8>)>,
     readers: &Readers,
 ) -> Result<(), EncryptionError> {
     for (credential, signature_key) in members {
-        let (identity, device) = verified.leaf_owner(&credential, &signature_key)?;
+        let (identity, device) = leaf_owner(&credential, &signature_key)?;
         if readers.devices.get(&device) != Some(&identity) {
             return Err(EncryptionError::NotEntitled);
         }
@@ -321,9 +321,7 @@ pub struct Device {
     pub misdirects: Option<(Vec<u8>, Vec<u8>)>,
     provider: Provider,
     key: SigningKey,
-    certificate: Signed,
     identity: PublicKey,
-    verified: Verified,
     /// The names key every sealed body carries, once set.
     names_key: Option<crate::names::NamesKey>,
     newest_names_key: Option<crate::names::NamesKey>,
@@ -341,12 +339,8 @@ pub struct Device {
 }
 
 impl Device {
-    /// A device with its key and the certificate its identity issued it.
-    pub fn new(key: SigningKey, certificate: Signed) -> Result<Self, EncryptionError> {
-        let (identity, device) = certificate_owner(&certificate)?;
-        if device != key.public() {
-            return Err(EncryptionError::BadCredential);
-        }
+    /// The device whose key is `key`, of the account `identity`.
+    pub fn new(key: SigningKey, identity: PublicKey) -> Result<Self, EncryptionError> {
         Ok(Self {
             #[cfg(any(test, feature = "spoiling"))]
             renews: false,
@@ -360,9 +354,7 @@ impl Device {
             misdirects: None,
             provider: Provider::new().map_err(mls)?,
             key,
-            certificate,
             identity,
-            verified: Verified::default(),
             names_key: None,
             newest_names_key: None,
             disappears_after: 0,
@@ -370,16 +362,6 @@ impl Device {
             tokens_ended: None,
             secret: 0,
         })
-    }
-
-    /// Shows `certificate`, which its identity issued this same device anew,
-    /// in what it makes from now on. Another's is refused.
-    pub fn set_certificate(&mut self, certificate: Signed) -> Result<(), EncryptionError> {
-        if certificate_owner(&certificate)? != (self.identity, self.key.public()) {
-            return Err(EncryptionError::BadCredential);
-        }
-        self.certificate = certificate;
-        Ok(())
     }
 
     /// Carries `key`, the log's first names key, in every body sealed from
@@ -436,7 +418,7 @@ impl Device {
 
     fn credential(&self) -> CredentialWithKey {
         CredentialWithKey {
-            credential: BasicCredential::new(self.certificate.encode_to_vec()).into(),
+            credential: BasicCredential::new(credential(&self.identity, &self.key.public())).into(),
             signature_key: self.key.public().to_vec().into(),
         }
     }
@@ -490,7 +472,7 @@ impl Device {
     }
 
     /// Whether `reference` names the last-resort package of the newest set
-    /// this device made, with its present certificate and after `since`
+    /// this device made, after `since`
     /// (seconds): the set a server holds is then one this device can be
     /// added by. One dated after `now` isn't the newest, but from while
     /// this device's clock ran ahead.
@@ -707,9 +689,7 @@ impl Device {
             e => mls(e),
         })?;
         let by = staged.welcome_sender().map_err(mls)?;
-        let by = self
-            .verified
-            .leaf_owner(by.credential(), by.signature_key().as_slice());
+        let by = leaf_owner(by.credential(), by.signature_key().as_slice());
         let context_head =
             group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
         let head = match hint {
@@ -729,7 +709,6 @@ impl Device {
             Err(e) => return Err(e),
         };
         check_members(
-            &self.verified,
             staged.members().map(|m| (m.credential, m.signature_key)),
             &readers,
         )?;
@@ -859,10 +838,7 @@ impl Device {
         let repeated = parents.len() < above.len();
         let mut kept = Vec::new();
         for member in group.mls.members() {
-            match self
-                .verified
-                .leaf_owner(&member.credential, &member.signature_key)
-            {
+            match leaf_owner(&member.credential, &member.signature_key) {
                 Ok((identity, device))
                     if readers.devices.get(&device) == Some(&identity)
                         && (device == self.device_key()
@@ -882,10 +858,8 @@ impl Device {
         let usable = |device: &PublicKey, used: &mut BTreeSet<Vec<u8>>| {
             let package = verify_key_package(&self.provider, &key_package(device)?).ok()?;
             let leaf = package.leaf_node();
-            let (owner, key) = self
-                .verified
-                .leaf_owner(leaf.credential(), leaf.signature_key().as_slice())
-                .ok()?;
+            let (owner, key) =
+                leaf_owner(leaf.credential(), leaf.signature_key().as_slice()).ok()?;
             let theirs = key == *device && readers.devices.get(device) == Some(&owner);
             #[cfg(any(test, feature = "spoiling"))]
             if theirs && self.adds_any {
@@ -1062,9 +1036,7 @@ impl Device {
             .mls
             .member_at(leaf)
             .ok_or(EncryptionError::Malformed)?;
-        let (by, _) = self
-            .verified
-            .leaf_owner(&committer.credential, &committer.signature_key)?;
+        let (by, _) = leaf_owner(&committer.credential, &committer.signature_key)?;
         let verdict = (|| {
             let sets_context = staged
                 .queued_proposals()
@@ -1090,16 +1062,13 @@ impl Device {
             if readers.head != head {
                 return Err(EncryptionError::UnknownHead);
             }
-            check_members(
-                &self.verified,
-                staged_members(&group.mls, &staged)?.into_iter(),
-                &readers,
-            )
-            .inspect_err(|e| {
-                if *e == EncryptionError::NotEntitled {
-                    *wrong_by = Some(by);
-                }
-            })?;
+            check_members(staged_members(&group.mls, &staged)?.into_iter(), &readers).inspect_err(
+                |e| {
+                    if *e == EncryptionError::NotEntitled {
+                        *wrong_by = Some(by);
+                    }
+                },
+            )?;
             // None for a commit removing this device, which then never
             // encapsulates in this group again.
             let tree = staged
@@ -1183,7 +1152,7 @@ impl Device {
         // Messages name the channel, not the group, so they open with the
         // keys of whichever group carried the channel when they were sealed.
         let group_id = channel.to_be_bytes().to_vec();
-        // What else it says of its sender: their certificate and, in a text of
+        // What else it says of its sender: their account and device and, in a text of
         // someone who has one, the key of their picture and description.
         let length = |content: pb::Content| {
             pb::SealedBody {
@@ -1198,7 +1167,8 @@ impl Device {
         }
         // With the lengths before them, which can take a byte more too.
         let beside = pb::Sealed {
-            device_certificate: Some(self.certificate.clone()),
+            account: self.identity.to_vec(),
+            device: self.key.public().to_vec(),
             ..Default::default()
         }
         .encoded_len()
@@ -1230,7 +1200,8 @@ impl Device {
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
-            device_certificate: Some(self.certificate.clone()),
+            account: self.identity.to_vec(),
+            device: self.key.public().to_vec(),
             padding: Vec::new(),
         };
         let padding = padding(sealed.encoded_len()).ok_or(EncryptionError::TooLarge)?;
@@ -1752,8 +1723,6 @@ pub struct Group {
     leaving: BTreeMap<(Id, u64), Leaving>,
     /// A key a keyring offered became one held ([`Group::took_offered`]).
     took_offered: bool,
-    /// Device certificates of its members and of the messages opened so far.
-    verified: Verified,
     /// The log head the group was last committed under: set by the last
     /// commit, from its group context or, for an add-only commit, its
     /// authenticated data. Kept beside the MLS state.
@@ -2124,11 +2093,13 @@ impl HeldKey {
     }
 }
 
-/// A message that opened and whose signature verified.
+/// A message that opened and that the device it names signed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
     /// The channel it was sealed in.
     pub channel: Id,
+    /// The account it says it is from: whether the device is that account's,
+    /// the log tells ([`Community::sender_known`]).
     pub identity: PublicKey,
     pub device: PublicKey,
     pub epoch: u64,
@@ -2171,7 +2142,6 @@ impl Group {
             channels: BTreeMap::new(),
             leaving: BTreeMap::new(),
             took_offered: false,
-            verified: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
             names_keys: None,
@@ -2403,10 +2373,9 @@ impl Group {
 
     /// The (identity, device) of every member.
     pub fn members(&self) -> Vec<(PublicKey, PublicKey)> {
-        let verified = &self.verified;
         self.mls
             .members()
-            .filter_map(|m| verified.leaf_owner(&m.credential, &m.signature_key).ok())
+            .filter_map(|m| leaf_owner(&m.credential, &m.signature_key).ok())
             .collect()
     }
 
@@ -2421,7 +2390,7 @@ impl Group {
         let leaves = staged.add_proposals().filter_map(|add| {
             let leaf = add.add_proposal().key_package().leaf_node();
             let key = leaf.signature_key().as_slice();
-            self.verified.leaf_owner(leaf.credential(), key).ok()
+            leaf_owner(leaf.credential(), key).ok()
         });
         leaves.map(|(_, device)| device).collect()
     }
@@ -2577,11 +2546,7 @@ impl Group {
             .mls
             .members()
             .find(|m| m.signature_key == opened.device.as_bytes().as_slice())
-            .and_then(|m| {
-                self.verified
-                    .leaf_owner(&m.credential, &m.signature_key)
-                    .ok()
-            });
+            .and_then(|m| leaf_owner(&m.credential, &m.signature_key).ok());
         if owner != Some((opened.identity, opened.device)) {
             return Err(EncryptionError::NotEntitled);
         }
@@ -2602,14 +2567,18 @@ impl Group {
     /// a restart and passed on), and a held key is confirmed by such a
     /// message signed by someone other than who vouched for it
     /// ([`HeldKey::vouched_by`]) whose signed body commits to that key
-    /// ([`key_commitment`]).
+    /// ([`key_commitment`]). Only one that `known` says is by a device of the
+    /// account it names shows anything of a key.
     pub fn open_history(
         &mut self,
         envelope: &[u8],
         stored_epoch: u64,
+        known: impl FnOnce(&Opened) -> bool,
     ) -> Result<Opened, EncryptionError> {
         let (opened, used, committed) = self.open_with(envelope)?;
-        if let Some(carried) = self.channels.get_mut(&opened.channel) {
+        if known(&opened)
+            && let Some(carried) = self.channels.get_mut(&opened.channel)
+        {
             self.took_offered |= carried.opened_with(
                 opened.epoch,
                 used,
@@ -2625,13 +2594,14 @@ impl Group {
     /// `from` told ([`pb::KeysTold`]), if the envelope is marked as that key's.
     /// It is held from then on as an offered one would be
     /// ([`Group::open_history`]), or, where those that vouch for it have no
-    /// room, not at all. Whose message it is only its own signature says.
+    /// room, not at all. Nor is it where `known` says that the message isn't by
+    /// a device of the account it names.
     pub fn open_told(
         &mut self,
         envelope: &[u8],
         stored_epoch: u64,
-        key: &[u8; 32],
-        from: PublicKey,
+        (key, from): (&[u8; 32], PublicKey),
+        known: impl FnOnce(&Opened) -> bool,
     ) -> Result<Opened, EncryptionError> {
         let id = envelope_hash(envelope);
         let (envelope, channel) = envelope_read(envelope)?;
@@ -2640,6 +2610,9 @@ impl Group {
         }
         let (plaintext, _) = opened_by(&envelope, key).ok_or(EncryptionError::BadMessage)?;
         let opened = self.checked(id, &envelope, channel, &plaintext)?;
+        if !known(&opened) {
+            return Ok(opened);
+        }
         let carried = self
             .channels
             .get_mut(&channel)
@@ -2745,7 +2718,7 @@ impl Group {
         channel: Id,
         plaintext: &[u8],
     ) -> Result<Opened, EncryptionError> {
-        let checked = verify_sealed_by(plaintext, &self.verified)?;
+        let checked = verify_sealed(plaintext)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
@@ -2997,13 +2970,7 @@ pub fn benchmark(
     let devices: Vec<Device> = (0..size + 1 + later_adds)
         .map(|_| {
             let (identity, device) = (SigningKey::generate(), SigningKey::generate());
-            let certificate = moose_identity::identity::issue_device_certificate(
-                &identity,
-                device.public(),
-                "bench",
-                0,
-            );
-            Device::new(device, certificate)
+            Device::new(device, identity.public())
         })
         .collect::<Result<_, _>>()?;
     let mut readers = Readers {

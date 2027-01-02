@@ -190,25 +190,6 @@ impl Allowance {
     }
 }
 
-/// What is used up under the key `old` is so under `new`, which replaces it.
-pub(crate) async fn pass_on(
-    tx: &mut PgConnection,
-    old: &[u8],
-    new: &[u8],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO allowances AS a (member, space, what, full_at)
-         SELECT $2, space, what, full_at FROM allowances WHERE member = $1 AND $1 <> $2
-         ON CONFLICT (member, space, what) DO UPDATE
-             SET full_at = greatest(a.full_at, EXCLUDED.full_at)",
-    )
-    .bind(mark(old))
-    .bind(mark(new))
-    .execute(tx)
-    .await?;
-    Ok(())
-}
-
 /// Forgets allowances that are whole again. One that a clock set ahead says
 /// will be whole much later than it can be goes too.
 pub(crate) async fn expire(pool: &PgPool) -> Result<(), sqlx::Error> {

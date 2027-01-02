@@ -37,7 +37,7 @@ export const here = (): string => saved?.home ?? location.host;
 /// The connection, where `where` names the community and no conversation.
 export const connAt = (where: string): Conn | null => (conn?.host === where ? conn : null);
 
-/// This account's identity key, base64url and hex.
+/// This account's id, base64url and hex.
 export let me: { identity: string; hex: string } | null = null;
 export function setMe(to: typeof me) {
   me = to;

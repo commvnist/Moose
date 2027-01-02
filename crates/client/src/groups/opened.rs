@@ -381,16 +381,16 @@ impl Groups {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::{Engine, Outgoing};
-    use moose_core::keys::SigningKey;
     use moose_core::permissions::Permissions;
+    use moose_core::testing::Person;
     use moose_proto::Message as _;
     use moose_proto::v1::community_entry::Change;
     use moose_proto::v1::set_overwrite::{Subject, Target};
 
     use super::*;
     const VIEW: Permissions = Permissions::VIEW_CHANNEL;
-    use crate::names::names_keys::{Read, document_for};
-    use crate::signing::sign_card;
+    use crate::names::names_keys::Read;
+    use crate::signing::{me_of, sign_card};
     use crate::{Pending, Request};
 
     fn sees(c: &Community, who: &PublicKey, channel: Id) -> bool {
@@ -408,15 +408,15 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) fn member(who: &SigningKey) -> Subject {
-        Subject::Member(who.public().to_vec())
+    pub(crate) fn member(who: &Person) -> Subject {
+        Subject::Member(who.id().to_vec())
     }
 
     /// The owner's app, a channel only the owner sees, and Mallory, who
     /// manages roles.
-    pub(crate) fn private() -> (Read, SigningKey, SigningKey) {
+    pub(crate) fn private() -> (Read, Person, Person) {
         let mut r = Read::owned();
-        let (by, mallory) = (r.owner_key(), SigningKey::generate());
+        let (by, mallory) = (r.owner_key(), Person::new());
         r.admit(&mallory);
         let role = Change::CreateRole(pb::CreateRole {
             name: "Keepers".into(),
@@ -425,7 +425,7 @@ pub(crate) mod tests {
         });
         r.write(&by, role, None);
         let given = Change::SetMemberRoles(pb::SetMemberRoles {
-            member: mallory.public().to_vec(),
+            member: mallory.id().to_vec(),
             roles: vec![r.log().head_sequence],
         });
         r.write(&by, given, None);
@@ -448,7 +448,7 @@ pub(crate) mod tests {
         let channel = r.channel;
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         let first = r.e.opening(channel).unwrap().clone();
-        assert_eq!(first.by, mallory.public());
+        assert_eq!(first.by, mallory.id());
         says(&mut r, "secret");
         assert!(r.send_queued(99).is_none());
         // Mallory sees it now, and so sets who does by the rules.
@@ -507,17 +507,17 @@ pub(crate) mod tests {
         state.log.truncate(base as usize + 1);
         goes_on_otherwise(&mut state, base);
         let other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        assert_eq!(other.opening(channel).unwrap().by, mallory.public());
+        assert_eq!(other.opening(channel).unwrap().by, mallory.id());
     }
 
     #[test]
     fn a_channel_opened_twice_asks_again_and_lets_neither_in() {
         let (mut r, by, mallory) = private();
-        let (channel, nina) = (r.channel, SigningKey::generate());
+        let (channel, nina) = (r.channel, Person::new());
         r.admit(&nina);
-        let roles = r.log().members[&mallory.public()].roles.iter();
+        let roles = r.log().members[&mallory.id()].roles.iter();
         let given = Change::SetMemberRoles(pb::SetMemberRoles {
-            member: nina.public().to_vec(),
+            member: nina.id().to_vec(),
             roles: roles.copied().collect(),
         });
         r.write(&by, given, None);
@@ -526,20 +526,20 @@ pub(crate) mod tests {
         r.write(&nina, sight(channel, member(&nina), true), None);
         let second = r.e.opening(channel).unwrap();
         // Named is who began it.
-        assert_eq!(second.by, mallory.public());
+        assert_eq!(second.by, mallory.id());
         assert_ne!(second.mark(), first);
         // Whom the first let in saw it when the second came, but not by right.
-        assert!(r.e.let_in(channel, &mallory.public()));
-        assert!(r.e.let_in(channel, &nina.public()));
-        assert!(!r.e.let_in(channel, &by.public()));
+        assert!(r.e.let_in(channel, &mallory.id()));
+        assert!(r.e.let_in(channel, &nina.id()));
+        assert!(!r.e.let_in(channel, &by.id()));
 
         // Sent anyway after one, the person is asked again after the next.
         let (mut r, by, mallory) = private();
         let channel = r.channel;
         r.admit(&nina);
-        let roles = r.log().members[&mallory.public()].roles.iter();
+        let roles = r.log().members[&mallory.id()].roles.iter();
         let given = Change::SetMemberRoles(pb::SetMemberRoles {
-            member: nina.public().to_vec(),
+            member: nina.id().to_vec(),
             roles: roles.copied().collect(),
         });
         r.write(&by, given, None);
@@ -548,28 +548,28 @@ pub(crate) mod tests {
         r.e.send_anyway(channel, first, now);
         assert_eq!(r.e.opening(channel), None);
         r.write(&nina, sight(channel, member(&nina), true), None);
-        assert_eq!(r.e.opening(channel).unwrap().by, nina.public());
+        assert_eq!(r.e.opening(channel).unwrap().by, nina.id());
     }
 
     #[test]
     fn who_saw_a_channel_before_settles_who_sees_it() {
         let (mut r, by, mallory) = private();
-        let (channel, bob) = (r.channel, SigningKey::generate());
+        let (channel, bob) = (r.channel, Person::new());
         r.admit(&bob);
         r.write(&by, sight(channel, member(&mallory), false), None);
         let everyone = Subject::Role(EVERYONE);
         r.write(&mallory, sight(channel, everyone.clone(), true), None);
         let opened = r.e.opening(channel).unwrap();
-        assert!(opened.outside().contains(&bob.public()));
-        assert!(r.e.let_in(channel, &bob.public()));
-        assert!(!r.e.let_in(channel, &by.public()));
+        assert!(opened.outside().contains(&bob.id()));
+        assert!(r.e.let_in(channel, &bob.id()));
+        assert!(!r.e.let_in(channel, &by.id()));
         says(&mut r, "secret");
         // It names nobody anew: Bob saw it as much before.
         r.write(&by, sight(channel, everyone.clone(), true), None);
         assert!(r.e.opening(channel).is_some());
         // Bob is meant to see it, but not whoever joins.
         r.write(&by, sight(channel, member(&bob), true), None);
-        assert!(!r.e.let_in(channel, &bob.public()));
+        assert!(!r.e.let_in(channel, &bob.id()));
         let waits = r.e.opening(channel).unwrap();
         assert!(waits.outside().is_empty() && waits.is_to_everyone());
         assert!(r.send_queued(99).is_none());
@@ -580,7 +580,7 @@ pub(crate) mod tests {
         assert!(r.send_queued(99).is_some());
     }
 
-    fn role(r: &mut Read, by: &SigningKey, holders: &[&SigningKey]) -> Id {
+    fn role(r: &mut Read, by: &Person, holders: &[&Person]) -> Id {
         let new = Change::CreateRole(pb::CreateRole {
             name: "Readers".into(),
             ..Default::default()
@@ -588,14 +588,14 @@ pub(crate) mod tests {
         r.write(by, new, None);
         let role = r.log().head_sequence;
         for who in holders {
-            let held = r.log().members[&who.public()].roles.iter().copied();
+            let held = r.log().members[&who.id()].roles.iter().copied();
             gives(r, by, who, held.chain([role]).collect());
         }
         role
     }
 
-    fn gives(r: &mut Read, by: &SigningKey, who: &SigningKey, roles: Vec<Id>) {
-        let member = who.public().to_vec();
+    fn gives(r: &mut Read, by: &Person, who: &Person, roles: Vec<Id>) {
+        let member = who.id().to_vec();
         let given = Change::SetMemberRoles(pb::SetMemberRoles { member, roles });
         r.write(by, given, None);
     }
@@ -612,9 +612,9 @@ pub(crate) mod tests {
 
     /// [`private`], where Mallory let herself and Eve in, and the owner has
     /// written since.
-    fn two_let_in() -> (Read, SigningKey, SigningKey, SigningKey) {
+    fn two_let_in() -> (Read, Person, Person, Person) {
         let (mut r, by, mallory) = private();
-        let (channel, eve) = (r.channel, SigningKey::generate());
+        let (channel, eve) = (r.channel, Person::new());
         r.admit(&eve);
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         r.write(&mallory, sight(channel, member(&eve), true), None);
@@ -623,9 +623,9 @@ pub(crate) mod tests {
     }
 
     /// What waits goes to nobody the owner didn't take out.
-    fn waits_for(r: &mut Read, who: &[&SigningKey]) {
+    fn waits_for(r: &mut Read, who: &[&Person]) {
         let left = r.e.opening(r.channel).expect("it still waits");
-        assert_eq!(*left.outside(), who.iter().map(|w| w.public()).collect());
+        assert_eq!(*left.outside(), who.iter().map(|w| w.id()).collect());
         assert!(r.send_queued(99).is_none());
     }
 
@@ -640,7 +640,7 @@ pub(crate) mod tests {
         r.write(&by, sets(channel, member(&eve), view, files), None);
         waits_for(&mut r, &[&eve]);
         r.e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
-        assert!(r.e.let_in(channel, &eve.public()));
+        assert!(r.e.let_in(channel, &eve.id()));
         let entry = r.signed(&by, sets(channel, member(&eve), none, none), None);
         assert!(r.e.take_entry(&entry).contains(&channel));
         assert_eq!(r.e.opening(channel), None);
@@ -652,12 +652,12 @@ pub(crate) mod tests {
         let (view, files) = (Permissions::VIEW_CHANNEL, Permissions::ATTACH_FILES);
         r.write(&by, sets(r.channel, member(&eve), view, files), None);
         waits_for(&mut r, &[&mallory, &eve]);
-        let bob = SigningKey::generate();
+        let bob = Person::new();
         r.admit(&bob);
         // Letting in somebody else says nothing of them either.
         r.write(&by, sight(r.channel, member(&bob), true), None);
         waits_for(&mut r, &[&mallory, &eve]);
-        assert!(!r.e.let_in(r.channel, &bob.public()));
+        assert!(!r.e.let_in(r.channel, &bob.id()));
     }
 
     #[test]
@@ -670,7 +670,7 @@ pub(crate) mod tests {
         let readers = Subject::Role(readers);
         r.write(&by, sight(channel, readers.clone(), true), None);
         assert_eq!(r.e.opening(channel), None);
-        assert!(!r.e.let_in(channel, &eve.public()));
+        assert!(!r.e.let_in(channel, &eve.id()));
         r.e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         // Out of that again, she still sees it as Mallory let her in.
         let clear = sets(
@@ -680,18 +680,12 @@ pub(crate) mod tests {
             Permissions::NONE,
         );
         r.write(&by, clear, None);
-        assert_eq!(
-            r.e.opening(channel).unwrap().outside(),
-            &[eve.public()].into()
-        );
+        assert_eq!(r.e.opening(channel).unwrap().outside(), &[eve.id()].into());
         // The same once the role is taken from her.
         r.write(&by, sight(channel, readers, true), None);
         assert_eq!(r.e.opening(channel), None);
         gives(&mut r, &by, &eve, vec![]);
-        assert_eq!(
-            r.e.opening(channel).unwrap().outside(),
-            &[eve.public()].into()
-        );
+        assert_eq!(r.e.opening(channel).unwrap().outside(), &[eve.id()].into());
         // Taken out and let in by the owner, she sees it by right.
         let clear = sets(channel, member(&eve), Permissions::NONE, Permissions::NONE);
         r.write(&by, clear, None);
@@ -703,7 +697,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_was_let_in_by_a_role_and_for_themselves_is_out_once_both_are_gone() {
         let (mut r, by, mallory) = private();
-        let (channel, eve, dana) = (r.channel, SigningKey::generate(), SigningKey::generate());
+        let (channel, eve, dana) = (r.channel, Person::new(), Person::new());
         r.admit(&eve);
         r.admit(&dana);
         let readers = Subject::Role(role(&mut r, &by, &[&eve, &dana]));
@@ -732,7 +726,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_loses_what_let_them_read_there_sees_it_by_what_was_opened() {
         let (mut r, by, mallory) = private();
-        let (channel, dana) = (r.channel, SigningKey::generate());
+        let (channel, dana) = (r.channel, Person::new());
         r.admit(&dana);
         let readers = role(&mut r, &by, &[&dana]);
         r.write(&by, sight(channel, Subject::Role(readers), true), None);
@@ -755,7 +749,7 @@ pub(crate) mod tests {
     #[test]
     fn an_administrator_no_more_sees_it_by_what_was_opened() {
         let (mut r, by, mallory) = private();
-        let (channel, dana) = (r.channel, SigningKey::generate());
+        let (channel, dana) = (r.channel, Person::new());
         r.admit(&dana);
         let admin = Change::EditRole(pb::EditRole {
             role: role(&mut r, &by, &[&dana]),
@@ -814,7 +808,7 @@ pub(crate) mod tests {
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert!(r.e.opening(channel).is_some());
         let kick = pb::Kick {
-            member: mallory.public().to_vec(),
+            member: mallory.id().to_vec(),
             ..Default::default()
         };
         r.write(&by, Change::Kick(kick), None);
@@ -824,7 +818,7 @@ pub(crate) mod tests {
     #[test]
     fn a_channel_waits_while_anyone_let_in_sees_it_and_again_once_one_is_back() {
         let (mut r, by, mallory) = private();
-        let (channel, eve) = (r.channel, SigningKey::generate());
+        let (channel, eve) = (r.channel, Person::new());
         r.admit(&eve);
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         says(&mut r, "secret");
@@ -832,7 +826,7 @@ pub(crate) mod tests {
         r.write(&mallory, sight(channel, member(&eve), true), None);
         r.write(&mallory, Change::Leave(pb::Leave {}), None);
         assert!(r.e.opening(channel).is_some());
-        assert!(r.e.let_in(channel, &eve.public()));
+        assert!(r.e.let_in(channel, &eve.id()));
         assert!(r.send_queued(99).is_none());
         let entry = r.signed(&eve, Change::Leave(pb::Leave {}), None);
         assert!(r.e.take_entry(&entry).contains(&channel));
@@ -841,7 +835,7 @@ pub(crate) mod tests {
         assert!(r.e.opening(channel).is_some());
 
         // Whoever comes by someone entitled is, and settles it as well.
-        let (nina, view) = (SigningKey::generate(), Subject::Role(EVERYONE));
+        let (nina, view) = (Person::new(), Subject::Role(EVERYONE));
         r.admit(&nina);
         let role = Change::CreateRole(pb::CreateRole {
             name: "Lead".into(),
@@ -850,11 +844,11 @@ pub(crate) mod tests {
         });
         r.write(&by, role, None);
         let given = Change::SetMemberRoles(pb::SetMemberRoles {
-            member: nina.public().to_vec(),
+            member: nina.id().to_vec(),
             roles: vec![r.log().head_sequence],
         });
         r.write(&by, given, None);
-        assert!(!r.e.let_in(channel, &nina.public()));
+        assert!(!r.e.let_in(channel, &nina.id()));
         assert!(r.e.opening(channel).is_some());
         // Eve isn't whom she names.
         r.write(&nina, sight(channel, view, false), None);
@@ -863,9 +857,9 @@ pub(crate) mod tests {
         assert_eq!(r.e.opening(channel), None);
     }
 
-    fn kicks(who: &SigningKey) -> Change {
+    fn kicks(who: &Person) -> Change {
         Change::Kick(pb::Kick {
-            member: who.public().to_vec(),
+            member: who.id().to_vec(),
             ..Default::default()
         })
     }
@@ -881,10 +875,10 @@ pub(crate) mod tests {
         };
         for kicked_first in [true, false] {
             let (mut r, by, mallory) = private();
-            let (channel, nina) = (r.channel, SigningKey::generate());
-            r.admit(&SigningKey::generate());
+            let (channel, nina) = (r.channel, Person::new());
+            r.admit(&Person::new());
             // Hidden by what everyone may do, and from Mallory's role.
-            let keepers = *r.log().members[&mallory.public()].roles.first().unwrap();
+            let keepers = *r.log().members[&mallory.id()].roles.first().unwrap();
             let role = Change::EditRole(pb::EditRole {
                 role: keepers,
                 permissions: Some(Permissions::MANAGE_ROLES.0 | Permissions::VIEW_CHANNEL.0),
@@ -989,7 +983,7 @@ pub(crate) mod tests {
         assert_eq!(kept(&r).judges_from, r.log().head_sequence + 1);
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         let first = r.log().head_sequence;
-        r.admit(&SigningKey::generate());
+        r.admit(&Person::new());
         let mut state = kept(&r);
         assert_eq!(state.judges_from, first);
         let restored = |state: &pb::ClientState| {
@@ -1023,7 +1017,7 @@ pub(crate) mod tests {
             None,
         );
         assert_eq!(r.e.opening(channel), None);
-        assert!(!r.e.let_in(channel, &mallory.public()));
+        assert!(!r.e.let_in(channel, &mallory.id()));
         says(&mut r, "hello");
         assert!(r.send_queued(99).is_some());
         let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
@@ -1045,7 +1039,7 @@ pub(crate) mod tests {
 
     /// [`Read::write`], and the state kept is what judging the whole log
     /// anew finds, also after a restart.
-    fn step(r: &mut Read, by: &SigningKey, change: Change) {
+    fn step(r: &mut Read, by: &Person, change: Change) {
         r.write(by, change, None);
         agrees(r);
     }
@@ -1076,9 +1070,9 @@ pub(crate) mod tests {
         );
     }
 
-    fn admitted<const N: usize>(r: &mut Read) -> [SigningKey; N] {
+    fn admitted<const N: usize>(r: &mut Read) -> [Person; N] {
         std::array::from_fn(|_| {
-            let who = SigningKey::generate();
+            let who = Person::new();
             r.admit(&who);
             who
         })
@@ -1096,8 +1090,8 @@ pub(crate) mod tests {
         })
     }
 
-    fn keepers(r: &Read, mallory: &SigningKey) -> Id {
-        *r.log().members[&mallory.public()].roles.first().unwrap()
+    fn keepers(r: &Read, mallory: &Person) -> Id {
+        *r.log().members[&mallory.id()].roles.first().unwrap()
     }
 
     #[test]
@@ -1188,7 +1182,7 @@ pub(crate) mod tests {
             } else {
                 step(&mut r, &by, sight(channel, Subject::Role(readers), true));
             }
-            assert!(sees(r.log(), &dana.public(), channel));
+            assert!(sees(r.log(), &dana.id(), channel));
             let allowed = r.signed(&mallory, sight(channel, member(&dana), true), None);
             assert_eq!(r.log().check_new(&allowed), Ok(()));
             let mut let_in = [&mallory, &dana];
@@ -1206,7 +1200,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn category(r: &mut Read, by: &SigningKey) -> Id {
+    fn category(r: &mut Read, by: &Person) -> Id {
         let new = pb::CreateCategory {
             name: "Rooms".into(),
             ..Default::default()
@@ -1263,7 +1257,7 @@ pub(crate) mod tests {
         step(&mut r, &by, in_category(rooms, everyone, false));
         step(&mut r, &by, in_category(rooms, member(&eve), true));
         step(&mut r, &by, moves(channel, Some(rooms), true));
-        assert!(sees(r.log(), &eve.public(), channel));
+        assert!(sees(r.log(), &eve.id(), channel));
         assert_eq!(r.e.opening(channel), None);
     }
 
@@ -1314,7 +1308,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_is_let_in_by_what_a_role_may_do_or_who_holds_it_waits() {
         // Hidden by what everyone may do.
-        let hidden = |r: &mut Read, by: &SigningKey, mallory: &SigningKey| {
+        let hidden = |r: &mut Read, by: &Person, mallory: &Person| {
             let (channel, keepers) = (r.channel, keepers(r, mallory));
             let everyone = r.log().roles[&EVERYONE].permissions;
             step(r, by, may(keepers, Permissions::MANAGE_ROLES.union(VIEW)));
@@ -1423,7 +1417,7 @@ pub(crate) mod tests {
         step(&mut r, &by, in_category(rooms, member(&eve), true));
         step(&mut r, &nina, moves(channel, Some(rooms), true));
         waits_for(&mut r, &[&eve]);
-        assert_eq!(r.e.opening(channel).unwrap().by, nina.public());
+        assert_eq!(r.e.opening(channel).unwrap().by, nina.id());
     }
 
     #[test]
@@ -1432,28 +1426,27 @@ pub(crate) mod tests {
         let (channel, keepers) = (r.channel, keepers(&r, &mallory));
         let manages = Permissions::MANAGE_ROLES.union(Permissions::MANAGE_SERVER);
         step(&mut r, &by, may(keepers, manages));
-        let adds = |r: &Read, bot: &SigningKey| {
-            let document = document_for(&r.e, bot);
+        let adds = |bot: &Person| {
             let grant = pb::ChannelGrant {
                 channel,
                 permissions: VIEW.0,
             };
             Change::AddBot(pb::AddBot {
-                card: Some(sign_card(bot, document)),
+                card: Some(sign_card(bot)),
                 grants: vec![grant],
             })
         };
-        let [theirs, ours] = [SigningKey::generate(), SigningKey::generate()];
+        let [theirs, ours] = [Person::bot(1), Person::bot(1)];
         step(&mut r, &mallory, sight(channel, member(&mallory), true));
-        let bot = adds(&r, &theirs);
+        let bot = adds(&theirs);
         step(&mut r, &mallory, bot);
-        let bot = adds(&r, &ours);
+        let bot = adds(&ours);
         step(&mut r, &by, bot);
         says(&mut r, "secret");
         waits_for(&mut r, &[&mallory, &theirs]);
         step(&mut r, &by, clear(channel, member(&mallory)));
         waits_for(&mut r, &[&theirs]);
-        let bot = theirs.public().to_vec();
+        let bot = theirs.id().to_vec();
         step(&mut r, &by, Change::RemoveBot(pb::RemoveBot { bot }));
         assert_eq!(r.e.opening(channel), None);
     }
@@ -1529,16 +1522,16 @@ pub(crate) mod tests {
             }
             let channel = r.channel;
             let opening = r.e.opening(channel).unwrap();
-            assert_eq!(opening.by, mallory.public());
-            assert_eq!(*opening.outside(), [eve.public()].into());
+            assert_eq!(opening.by, mallory.id());
+            assert_eq!(*opening.outside(), [eve.id()].into());
             // The same once the channel keeps for itself what was set there.
             let files = Permissions::ATTACH_FILES;
             let none = Permissions::NONE;
             step(&mut r, &by, sets(channel, member(&mallory), none, files));
             let opening = r.e.opening(r.channel).unwrap();
-            assert_eq!(opening.by, mallory.public());
+            assert_eq!(opening.by, mallory.id());
             step(&mut r, &by, clear_in_category(rooms, member(&eve)));
-            assert!(r.e.let_in(r.channel, &eve.public()));
+            assert!(r.e.let_in(r.channel, &eve.id()));
             step(&mut r, &by, clear(channel, member(&eve)));
             assert!(r.e.groups().openings.shadow.is_none());
         }
@@ -1619,7 +1612,7 @@ pub(crate) mod tests {
         step(&mut r, &by, sight(other, Subject::Role(new), true));
         gives(&mut r, &mallory, &dana, vec![new]);
         assert_eq!(r.e.opening(channel), None);
-        assert!(r.e.let_in(other, &dana.public()));
+        assert!(r.e.let_in(other, &dana.id()));
         gives(&mut r, &by, &dana, vec![]);
         assert!(r.e.groups().openings.shadow.is_none());
         gives(&mut r, &mallory, &dana, vec![old]);
@@ -1674,7 +1667,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_was_let_in_isn_t_kept_from_their_own_words() {
         let mut r = Read::joined();
-        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
+        let me = me_of(&r.e);
         let (by, channel, [eve]) = (r.owner_key(), r.channel, admitted(&mut r));
         let role = Change::CreateRole(pb::CreateRole {
             name: "Keepers".into(),
@@ -1693,7 +1686,7 @@ pub(crate) mod tests {
         // By the rules, as she sees it now, but not without the first.
         r.write(&me, sight(channel, member(&eve), true), None);
         let opening = r.e.opening(channel).unwrap();
-        assert_eq!(*opening.outside(), [eve.public()].into());
+        assert_eq!(*opening.outside(), [eve.id()].into());
         agrees(&r);
     }
 
@@ -1710,20 +1703,20 @@ pub(crate) mod tests {
                 ..Default::default()
             })
         };
-        let timeout = |who: &SigningKey, until| {
+        let timeout = |who: &Person, until| {
             Change::Timeout(pb::Timeout {
-                member: who.public().to_vec(),
+                member: who.id().to_vec(),
                 until,
                 ..Default::default()
             })
         };
-        let [eve, bob, carol] = [(); 3].map(|()| SigningKey::generate());
+        let [eve, bob, carol] = [(); 3].map(|()| Person::new());
         let until = r.e.now() + 3_600;
         // Each joins by the invite whose code is their key.
-        step(&mut r, &mallory, invites(eve.public().as_bytes()));
+        step(&mut r, &mallory, invites(eve.id().as_bytes()));
         step(&mut r, &by, timeout(&mallory, until));
         assert_eq!(r.e.opening(channel), None);
-        step(&mut r, &mallory, invites(bob.public().as_bytes()));
+        step(&mut r, &mallory, invites(bob.id().as_bytes()));
         assert_eq!(r.e.opening(channel), None);
         // Made before, by one who is only timed out.
         r.join(&eve);
@@ -1732,7 +1725,7 @@ pub(crate) mod tests {
         r.join(&bob);
         agrees(&r);
         let opening = r.e.opening(channel).unwrap();
-        assert_eq!(opening.by, mallory.public());
+        assert_eq!(opening.by, mallory.id());
         assert_eq!(opening.joined, Some(Joined::ByTimedOut));
         step(&mut r, &by, kicks(&bob));
         assert_eq!(r.e.opening(channel), None);
@@ -1743,21 +1736,21 @@ pub(crate) mod tests {
         r.join(&carol);
         agrees(&r);
         let opening = r.e.opening(channel).unwrap();
-        assert_eq!(opening.by, carol.public());
+        assert_eq!(opening.by, carol.id());
         assert_eq!(opening.joined, Some(Joined::TimedOut));
         step(&mut r, &by, kicks(&carol));
         assert_eq!(r.e.opening(channel), None);
 
         step(&mut r, &by, kicks(&eve));
         let ban = pb::Ban {
-            member: mallory.public().to_vec(),
+            member: mallory.id().to_vec(),
             ..Default::default()
         };
         step(&mut r, &by, Change::Ban(ban));
         r.join(&eve);
         agrees(&r);
         let opening = r.e.opening(channel).unwrap();
-        assert_eq!(opening.by, mallory.public());
+        assert_eq!(opening.by, mallory.id());
         assert_eq!(opening.joined, Some(Joined::ByBanned));
 
         // Beside someone let in otherwise, that is what it is about.
@@ -1768,8 +1761,8 @@ pub(crate) mod tests {
         step(&mut r, &by, sight(channel, member(&fred), false));
         step(&mut r, &dana, sight(channel, member(&fred), true));
         let opening = r.e.opening(channel).unwrap();
-        assert_eq!(*opening.outside(), [eve.public(), fred.public()].into());
-        assert_eq!((opening.by, opening.joined), (dana.public(), None));
+        assert_eq!(*opening.outside(), [eve.id(), fred.id()].into());
+        assert_eq!((opening.by, opening.joined), (dana.id(), None));
     }
 
     #[test]
@@ -1798,9 +1791,9 @@ pub(crate) mod tests {
         step(&mut r, &mallory, sight(channel, member(&eve), true));
         step(&mut r, &eve, sight(channel, member(&dana), true));
         step(&mut r, &mallory, Change::Leave(pb::Leave {}));
-        assert_eq!(r.e.opening(channel).unwrap().by, mallory.public());
+        assert_eq!(r.e.opening(channel).unwrap().by, mallory.id());
         // Of what Eve did alone, she is.
         step(&mut r, &by, clear(channel, member(&eve)));
-        assert_eq!(r.e.opening(channel).unwrap().by, eve.public());
+        assert_eq!(r.e.opening(channel).unwrap().by, eve.id());
     }
 }

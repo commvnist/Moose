@@ -6,7 +6,7 @@ use moose_proto::v1::{self as pb};
 use crate::encryption::{VerifiedSealed, verify_sealed};
 use moose_crypto::keys::SigningKey;
 use moose_crypto::sealed_box;
-use moose_log::community::Id;
+use moose_log::community::{Community, Id};
 
 const LABEL: &[u8] = b"moose.v1 report";
 
@@ -40,11 +40,17 @@ pub struct Listed<'a> {
 
 /// Checks an opened report against what the server lists: the body names
 /// the listed channel and message, and its message verifies, was sealed in
-/// that channel, by the device and at the epoch the server recorded. Then
+/// that channel, by the device and at the epoch the server recorded, and that
+/// device is or was its author's by `log`: whoever reports it could name
+/// another author. Then
 /// the moderator sees the author's real message, and actions taken on the
 /// listed message reach that one, unless the server and the reporter
 /// together name another message of the same device and epoch.
-pub fn verify(body: &pb::ReportBody, listed: &Listed) -> Result<VerifiedSealed, ReportError> {
+pub fn verify(
+    log: &Community,
+    body: &pb::ReportBody,
+    listed: &Listed,
+) -> Result<VerifiedSealed, ReportError> {
     if body.channel != listed.channel || body.message != listed.message {
         return Err(ReportError::Mismatch);
     }
@@ -52,6 +58,7 @@ pub fn verify(body: &pb::ReportBody, listed: &Listed) -> Result<VerifiedSealed, 
     if checked.channel != listed.channel
         || checked.device.as_bytes().as_slice() != listed.sender_device
         || checked.epoch != listed.epoch
+        || !log.ever_listed(&checked.identity, &checked.device)
     {
         return Err(ReportError::Mismatch);
     }
@@ -61,16 +68,12 @@ pub fn verify(body: &pb::ReportBody, listed: &Listed) -> Result<VerifiedSealed, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_crypto::keys::PublicKey;
     use moose_crypto::keys::Purpose;
-    use moose_identity::identity::issue_device_certificate;
+    use moose_log::testing::{Log, Person};
 
-    /// A message's `Sealed` as `device` of `identity` seals it.
-    fn sealed_message(
-        identity: &SigningKey,
-        device: &SigningKey,
-        channel: Id,
-        epoch: u64,
-    ) -> Vec<u8> {
+    /// A message's `Sealed` as `device` seals it, naming `account`.
+    fn sealed_message(account: PublicKey, device: &SigningKey, channel: Id, epoch: u64) -> Vec<u8> {
         let body = pb::SealedBody {
             group_id: channel.to_be_bytes().to_vec(),
             epoch,
@@ -85,7 +88,8 @@ mod tests {
         };
         pb::Sealed {
             body: Some(device.sign(Purpose::Message, body.encode_to_vec())),
-            device_certificate: Some(issue_device_certificate(identity, device.public(), "", 1)),
+            account: account.to_vec(),
+            device: device.public().to_vec(),
             padding: Vec::new(),
         }
         .encode_to_vec()
@@ -93,27 +97,59 @@ mod tests {
 
     #[test]
     fn a_report_verifies_only_as_the_message_the_server_lists() {
-        let (dan, dans_device) = (SigningKey::generate(), SigningKey::generate());
+        let (mut dan, erin) = (Person::new(), Person::new());
+        let mut log = Log::found(&dan);
+        log.admit(&dan, &erin);
         let moderator = SigningKey::generate();
         let body = pb::ReportBody {
             channel: 7,
             message: 42,
-            sealed_message: sealed_message(&dan, &dans_device, 7, 3),
+            sealed_message: sealed_message(dan.id(), &dan.device, 7, 3),
             reason: pb::ReportReason::Spam as i32,
             comment: String::new(),
         };
         let (device, seal_key) = verify_report_key(&report_key(&moderator)).unwrap();
         assert_eq!(device, moderator.public());
         let opened = open(&moderator, &seal(&seal_key, &body)).unwrap();
-        let dans = dans_device.public();
+        let dans = dan.device.public();
         let listed = Listed {
             channel: 7,
             message: 42,
             sender_device: dans.as_bytes(),
             epoch: 3,
         };
-        let checked = verify(&opened, &listed).unwrap();
-        assert_eq!(checked.identity, dan.public());
+        let checked = verify(&log.state, &opened, &listed).unwrap();
+        assert_eq!(checked.identity, dan.id());
+        // As somebody else's, by whoever reports it: of a member who doesn't
+        // list the device, or an account that isn't there.
+        for other in [erin.id(), Person::new().id()] {
+            let framed = pb::ReportBody {
+                sealed_message: sealed_message(other, &dan.device, 7, 3),
+                ..body.clone()
+            };
+            let framed = verify(&log.state, &framed, &listed);
+            assert_eq!(framed.err(), Some(ReportError::Mismatch));
+        }
+        // As his, by a device that never was.
+        let unlisted = SigningKey::generate();
+        let made_up = pb::ReportBody {
+            sealed_message: sealed_message(dan.id(), &unlisted, 7, 3),
+            ..body.clone()
+        };
+        let its = unlisted.public();
+        let named = Listed {
+            sender_device: its.as_bytes(),
+            ..listed
+        };
+        let made_up = verify(&log.state, &made_up, &named);
+        assert_eq!(made_up.err(), Some(ReportError::Mismatch));
+        // What he wrote stays his once the device is off his account.
+        let (had, lost) = (dan.state.steps().len(), dan.device.public());
+        dan.device = dan.add_device();
+        dan.remove(&lost);
+        log.try_key(dan.signer(), moose_log::testing::steps(&dan, had))
+            .unwrap();
+        verify(&log.state, &opened, &listed).unwrap();
         // The server lists another message: one of Eve's, another epoch,
         // or another id in the body.
         let eve = SigningKey::generate().public();
@@ -133,7 +169,10 @@ mod tests {
             },
         ];
         for other in others {
-            assert_eq!(verify(&opened, &other).err(), Some(ReportError::Mismatch));
+            assert_eq!(
+                verify(&log.state, &opened, &other).err(),
+                Some(ReportError::Mismatch)
+            );
         }
     }
 

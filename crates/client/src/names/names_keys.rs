@@ -6,11 +6,12 @@ use std::collections::BTreeSet;
 use moose_core::community::{invite_code_hash, open_entry};
 use moose_core::encryption::Head;
 
-use crate::engine::tests::engine;
+use crate::engine::tests::{engine, engine_of};
 use crate::names::telling;
-use crate::signing::{first_certificate, sign_entry, sign_entry_with};
+use crate::signing::{goes_to, lets_in, me_of, sign_entry, sign_entry_with, steps_for};
 use crate::*;
 use moose_core::names::{self, NamesKey, NamesKeys};
+use moose_core::testing::Person;
 
 const T0: u64 = 1_750_000_000;
 
@@ -18,20 +19,19 @@ const T0: u64 = 1_750_000_000;
 /// engine `e` of `owner` itself or of a member.
 pub(crate) struct Read {
     pub(crate) e: Engine,
-    owner: SigningKey,
+    owner: Person,
     pub(crate) first: NamesKey,
     pub(crate) channel: Id,
 }
 
 impl Read {
     pub(crate) fn owned() -> Self {
-        Self::owned_with(&moose_core::identity::RecoveryKey::generate())
+        Self::owned_by(Person::new())
     }
 
-    pub(crate) fn owned_with(recovery: &moose_core::identity::RecoveryKey) -> Self {
-        let e = crate::engine::tests::engine_of(recovery);
-        let owner = SigningKey::from_seed(&e.keys().identity.to_seed());
-        Self::of(e, owner)
+    /// Whose founder, and the engine's person, is `owner`.
+    pub(crate) fn owned_by(owner: Person) -> Self {
+        Self::of(engine_of(&owner), owner)
     }
 
     pub(crate) fn joined() -> Self {
@@ -40,20 +40,33 @@ impl Read {
 
     /// `e`'s own member came in by an entry that binds their key to nobody.
     pub(crate) fn member(e: Engine) -> Self {
-        let mut read = Self::of(e, SigningKey::generate());
-        let me = SigningKey::from_seed(&read.e.keys().identity.to_seed());
+        let mut read = Self::of(e, Person::new());
+        let me = me_of(&read.e);
         read.admit(&me);
         read.e.set_member(true);
         read
     }
 
-    fn of(mut e: Engine, owner: SigningKey) -> Self {
+    /// A member whose device another of theirs let in, by a step that the log
+    /// hasn't got; and that member, who signs with it.
+    pub(crate) fn unlisted() -> (Self, Person) {
+        let before = Person::new();
+        let mut me = before.clone();
+        me.device = me.add_device();
+        let mut read = Self::of(engine_of(&me), Person::new());
+        read.admit(&before);
+        read.e.set_member(true);
+        (read, me)
+    }
+
+    /// Founded by `owner`, on `e`'s device or another.
+    pub(crate) fn of(mut e: Engine, owner: Person) -> Self {
         e.set_assignment(Assignment::new(GroupMode::PerChannel));
         e.set_time(T0 * 1000);
-        let (first, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
+        let (first, id) = names::new_key(owner.secrets.newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(document_for(&e, &owner)),
+            steps: owner.state.signed(),
             names_key_id: id.to_vec(),
             ..Default::default()
         });
@@ -61,7 +74,7 @@ impl Read {
         e.offer_names_key(first);
         e.set_signed_in(true);
         e.set_names_key_looked(true);
-        e.set_member(e.identity() == owner.public());
+        e.set_member(e.identity() == owner.id());
         let mut read = Self {
             e,
             owner,
@@ -84,8 +97,8 @@ impl Read {
         }
     }
 
-    pub(crate) fn owner_key(&self) -> SigningKey {
-        SigningKey::from_seed(&self.owner.to_seed())
+    pub(crate) fn owner_key(&self) -> Person {
+        self.owner.clone()
     }
 
     pub(crate) fn log(&self) -> &Community {
@@ -95,7 +108,7 @@ impl Read {
     /// `change` by `author` on top of the log, naming `step`.
     pub(crate) fn signed(
         &self,
-        author: &SigningKey,
+        author: &Person,
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) -> Signed {
@@ -106,7 +119,7 @@ impl Read {
 
     pub(crate) fn write(
         &mut self,
-        author: &SigningKey,
+        author: &Person,
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) {
@@ -116,9 +129,9 @@ impl Read {
         assert_eq!(self.e.log().len(), length + 1);
     }
 
-    pub(crate) fn admit(&mut self, who: &SigningKey) {
+    pub(crate) fn admit(&mut self, who: &Person) {
         let by = self.owner_key();
-        let code = who.public().to_vec();
+        let code = who.id().to_vec();
         let invite = pb::CreateInvite {
             code_hash: invite_code_hash(&code).to_vec(),
             ..Default::default()
@@ -128,10 +141,10 @@ impl Read {
     }
 
     /// `who` comes in by the invite [`Read::admit`] made for them.
-    pub(crate) fn join(&mut self, who: &SigningKey) {
+    pub(crate) fn join(&mut self, who: &Person) {
         let join = pb::Join {
-            invite_code: who.public().to_vec(),
-            identity_document: Some(document_for(&self.e, who)),
+            invite_code: who.id().to_vec(),
+            steps: who.state.signed(),
             ..Default::default()
         };
         self.write(who, Change::Join(join), None);
@@ -141,8 +154,7 @@ impl Read {
     pub(crate) fn step(&mut self, name: &str) -> NamesKey {
         let by = self.owner_key();
         let held = NamesKeys::of(self.log(), [self.first]);
-        let (key, step) =
-            names::next_step(Secrets::first(by.to_seed()).newest(), self.log(), &held);
+        let (key, step) = names::next_step(by.secrets.newest(), self.log(), &held);
         let mut change = channel(name);
         names::seal_change(&mut change, &key, true);
         self.write(&by, change, Some(step));
@@ -253,28 +265,6 @@ impl Read {
     }
 }
 
-/// The document `e`'s own identity has, or one for another.
-pub(crate) fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
-    if e.identity() == identity.public() {
-        return e.keys().document.clone();
-    }
-    document_of(identity, 1)
-}
-
-pub(crate) fn document_of(identity: &SigningKey, version: u64) -> Signed {
-    use moose_core::address::Address;
-    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
-    let content = DocumentContent {
-        recovery: RecoveryKey::generate().public(),
-        address: Address::parse("someone@home.example").unwrap(),
-        display_name: "Someone".into(),
-        devices: vec![first_certificate(identity)],
-        revoked: vec![],
-        version,
-    };
-    sign_document(identity, &content)
-}
-
 pub(crate) fn channel(name: &str) -> Change {
     Change::CreateChannel(pb::CreateChannel {
         name: name.into(),
@@ -282,9 +272,9 @@ pub(crate) fn channel(name: &str) -> Change {
     })
 }
 
-fn kick(member: &SigningKey) -> Change {
+fn kick(member: &Person) -> Change {
     Change::Kick(pb::Kick {
-        member: member.public().to_vec(),
+        member: member.id().to_vec(),
         ..Default::default()
     })
 }
@@ -300,7 +290,7 @@ fn written(entry: &Signed, key: &NamesKey) -> Option<String> {
 #[test]
 fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     let mut r = Read::owned();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
     let with_bob = r.log().head_sequence;
     let by = r.owner_key();
@@ -322,13 +312,13 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
 #[test]
 fn a_message_carries_the_newest_names_key_its_sender_holds() {
     let mut r = Read::owned();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
     let key = r.step("plans");
     let held = NamesKeys::of(r.log(), [r.first]);
-    let (theirs, step) = names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
+    let (theirs, step) = names::next_step(bob.secrets.newest(), r.log(), &held);
     let mut nickname = Change::SetNickname(pb::SetNickname {
-        member: bob.public().to_vec(),
+        member: bob.id().to_vec(),
         nickname: "Bobby".into(),
         ..Default::default()
     });
@@ -451,8 +441,8 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
 fn a_device_with_an_unusable_key_package_is_not_asked_for_one_at_every_turn() {
     let mut r = Read::owned();
     let owner = r.owner_key();
-    let document = Some(two_devices(&r.e, 2));
-    let listed = Change::UpdateIdentity(pb::UpdateIdentity { document });
+    lets_in(&mut r.e);
+    let listed = steps_for(r.log(), &me_of(&r.e));
     r.write(&owner, listed, None);
     let head = Head {
         sequence: r.log().head_sequence,
@@ -552,7 +542,7 @@ fn read_only() -> (Read, Id, Id) {
         deny: Permissions::SEND_MESSAGES.0,
     });
     r.write(&by, quiet, None);
-    r.admit(&SigningKey::generate());
+    r.admit(&Person::new());
     r.e.tick(T0 * 1_000);
     (r, rules, chat)
 }
@@ -566,7 +556,7 @@ fn a_key_is_told_where_this_device_can_move_the_group() {
         nickname: "Al".into(),
         ..Default::default()
     });
-    let gone = SigningKey::generate();
+    let gone = Person::new();
     r.admit(&gone);
     r.write(&gone, Change::Leave(pb::Leave {}), None);
     assert!(r.e.change(nickname, T0 * 1_000));
@@ -594,7 +584,7 @@ fn a_key_is_told_where_this_device_can_move_the_group() {
 #[test]
 fn those_who_heard_a_key_wait_a_turn_more_once_a_group_can_take_it() {
     let (mut r, _, chat) = read_only();
-    let dave = SigningKey::generate();
+    let dave = Person::new();
     r.admit(&dave);
     let key = r.step("plans");
     r.e.offer_names_key(key);
@@ -631,13 +621,13 @@ fn those_who_heard_a_key_wait_a_turn_more_once_a_group_can_take_it() {
 #[test]
 fn members_who_see_their_first_channel_later_are_told_the_newest_key_there() {
     let mut r = Read::owned();
-    let (bob, by) = (SigningKey::generate(), r.owner_key());
+    let (bob, by) = (Person::new(), r.owner_key());
     r.admit(&bob);
     let sees = |channel: Id, allow: bool| {
         let view = Permissions::VIEW_CHANNEL.0;
         Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(channel)),
-            subject: Some(pb::set_overwrite::Subject::Member(bob.public().to_vec())),
+            subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
             allow: if allow { view } else { 0 },
             deny: if allow { 0 } else { view },
         })
@@ -718,7 +708,7 @@ fn a_name_waits_for_nobodys_key_and_whoever_holds_both_joins_them() {
 #[test]
 fn a_community_with_only_voice_channels_goes_on_under_its_key() {
     let mut r = Read::owned();
-    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    let (bob, carol) = (Person::new(), Person::new());
     r.admit(&bob);
     r.admit(&carol);
     let by = r.owner_key();
@@ -745,7 +735,7 @@ fn a_community_with_only_voice_channels_goes_on_under_its_key() {
 #[test]
 fn a_kick_and_whatever_is_written_after_someone_went_carry_a_new_names_key() {
     let mut r = Read::owned();
-    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    let (bob, carol) = (Person::new(), Person::new());
     r.admit(&bob);
     r.admit(&carol);
     let carried = |r: &mut Read, change: Change| {
@@ -776,7 +766,7 @@ fn a_kick_and_whatever_is_written_after_someone_went_carry_a_new_names_key() {
 #[test]
 fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held() {
     let mut r = Read::owned();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
     assert!(r.e.change(channel("plans"), T0 * 1000));
     let entry = r.submitted().pop().expect("the channel is submitted");
@@ -813,7 +803,7 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     let id = r.log().names_key_newest.unwrap();
     assert_eq!(r.e.names_key_to_tell(), None, "there is nobody else");
     assert_eq!(r.e.names_keys_told(), &BTreeSet::from([id]));
-    let carol = SigningKey::generate();
+    let carol = Person::new();
     r.admit(&carol);
     r.e.names_keys_told_mut().clear();
     r.e.plan_telling(0);
@@ -848,12 +838,12 @@ fn after_the_wait(r: &mut Read) -> Option<Signed> {
 #[test]
 fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key() {
     let mut r = Read::owned();
-    let people: [SigningKey; 6] = std::array::from_fn(|_| SigningKey::generate());
+    let people: [Person; 6] = std::array::from_fn(|_| Person::new());
     for who in &people {
         r.admit(who);
     }
     let me = r.e.identity();
-    let leave = |r: &mut Read, who: &SigningKey| {
+    let leave = |r: &mut Read, who: &Person| {
         r.write(who, Change::Leave(pb::Leave {}), None);
         r.e.after_entry(vec![]);
     };
@@ -925,8 +915,8 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     leave(&mut r, &people[2]);
     assert!(r.e.names_key_due_at().is_some());
     let held = NamesKeys::of(r.log(), [r.e.names_key().unwrap()]);
-    let (_, step) = names::next_step(Secrets::first(people[3].to_seed()).newest(), r.log(), &held);
-    let theirs = names::nickname_again(r.log(), &held, &people[3].public()).unwrap();
+    let (_, step) = names::next_step(people[3].secrets.newest(), r.log(), &held);
+    let theirs = names::nickname_again(r.log(), &held, &people[3].id()).unwrap();
     r.write(&people[3], theirs.clone(), Some(step));
     let own = names::nickname_again(r.log(), r.e.names_keys(), &me).unwrap();
     assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
@@ -938,11 +928,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
 
     // Whoever appears offline is not shown to be there.
     r.e.offer_names_key(
-        names::recover(
-            &Secrets::first(people[3].to_seed()),
-            &r.log().names_key_newest.unwrap(),
-        )
-        .unwrap(),
+        names::recover(&people[3].secrets, &r.log().names_key_newest.unwrap()).unwrap(),
     );
     leave(&mut r, &people[4]);
     assert!(r.e.names_key_due_at().is_some());
@@ -954,15 +940,11 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
 }
 
 /// Another member names a key that opens nothing before it, and tells it.
-fn part(r: &mut Read, who: &SigningKey, nickname: &str) -> NamesKey {
-    let (key, step) = names::next_step(
-        Secrets::first(who.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+fn part(r: &mut Read, who: &Person, nickname: &str) -> NamesKey {
+    let (key, step) = names::next_step(who.secrets.newest(), r.log(), &NamesKeys::default());
     assert!(step.older.is_empty());
     let change = Change::SetNickname(pb::SetNickname {
-        member: who.public().to_vec(),
+        member: who.id().to_vec(),
         nickname: nickname.into(),
         ..Default::default()
     });
@@ -975,7 +957,7 @@ fn part(r: &mut Read, who: &SigningKey, nickname: &str) -> NamesKey {
 #[test]
 fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anything() {
     let mut r = Read::owned();
-    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    let (bob, carol) = (Person::new(), Person::new());
     r.admit(&bob);
     r.admit(&carol);
     r.e.after_entry(vec![]);
@@ -1007,8 +989,8 @@ fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anythin
     // Another app joins them first: this one waits for its key, and writes
     // no more, though it doesn't hold it yet.
     let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
-    let (key, step) = names::next_step(Secrets::first(carol.to_seed()).newest(), r.log(), &held);
-    let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
+    let (key, step) = names::next_step(carol.secrets.newest(), r.log(), &held);
+    let again = names::nickname_again(r.log(), &held, &carol.id()).unwrap();
     r.write(&carol, again, Some(step));
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_keys().roots().len(), 2);
@@ -1021,8 +1003,8 @@ fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anythin
 /// However often someone names keys that link to nothing.
 #[test]
 fn apps_join_keys_no_more_than_once_in_ten_minutes() {
-    let (mut r, bob) = (Read::owned(), SigningKey::generate());
-    let carol = SigningKey::generate();
+    let (mut r, bob) = (Read::owned(), Person::new());
+    let carol = Person::new();
     r.admit(&bob);
     r.admit(&carol);
     let (start, mut written) = (r.e.now_ms(), Vec::new());
@@ -1039,9 +1021,8 @@ fn apps_join_keys_no_more_than_once_in_ten_minutes() {
         if minute == 60 {
             // Another app's, just as this one's turn comes nearer.
             let held = NamesKeys::of(r.log(), r.e.names_keys().roots().to_vec());
-            let (key, step) =
-                names::next_step(Secrets::first(carol.to_seed()).newest(), r.log(), &held);
-            let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
+            let (key, step) = names::next_step(carol.secrets.newest(), r.log(), &held);
+            let again = names::nickname_again(r.log(), &held, &carol.id()).unwrap();
             r.write(&carol, again, Some(step));
             r.e.after_entry(vec![]);
             r.e.offer_names_key(key);
@@ -1062,15 +1043,15 @@ fn apps_join_keys_no_more_than_once_in_ten_minutes() {
 #[test]
 fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
     let mut r = Read::owned();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
     let mine = r.step("plans");
     let (theirs, step) = {
         let held = NamesKeys::of(r.log(), [r.first]);
-        names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held)
+        names::next_step(bob.secrets.newest(), r.log(), &held)
     };
     let mut nickname = Change::SetNickname(pb::SetNickname {
-        member: bob.public().to_vec(),
+        member: bob.id().to_vec(),
         nickname: "Bobby".into(),
         ..Default::default()
     });
@@ -1087,8 +1068,8 @@ fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
 #[test]
 fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
     let mut r = Read::owned();
-    r.admit(&SigningKey::generate());
-    let people: Vec<SigningKey> = (0..53).map(|_| SigningKey::generate()).collect();
+    r.admit(&Person::new());
+    let people: Vec<Person> = (0..53).map(|_| Person::new()).collect();
     for who in &people {
         r.admit(who);
     }
@@ -1154,27 +1135,6 @@ fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
     assert_eq!((telling.id, &telling.told), (newest, &[r.channel].into()));
 }
 
-/// The account's new identity derives none of the keys its old one made.
-#[test]
-fn names_stay_shown_after_a_key_change() {
-    let mut r = Read::owned();
-    r.step("plans");
-    r.step("trips");
-    let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
-    let mut next = engine();
-    for key in r.e.kept_names_keys() {
-        next.offer_names_key(key);
-    }
-    for entry in &state.log {
-        next.take_entry(entry);
-    }
-    r.e = next;
-    assert_eq!(
-        r.names(),
-        ["general", "plans", "trips"].map(String::from).into()
-    );
-}
-
 /// The only member, on their only device, in a group of its own, having read
 /// all there is, without the key of the names.
 fn lost() -> Read {
@@ -1208,9 +1168,9 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
     type Case = (&'static str, bool, fn(&mut Read));
     // Each with whether the person may say that names go anew.
     let cases: [Case; 21] = [
-        ("another member", true, |r| r.admit(&SigningKey::generate())),
+        ("another member", true, |r| r.admit(&Person::new())),
         ("a member with no device in the group", true, |r| {
-            r.admit(&SigningKey::generate());
+            r.admit(&Person::new());
             let head = Head {
                 sequence: r.log().head_sequence,
                 hash: r.log().head_hash,
@@ -1225,13 +1185,11 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             r.e.community_mut().as_mut().unwrap().kind = pb::SpaceKind::Group;
         }),
         ("another device in the log", true, |r| {
-            let own = r.e.keys().document.clone();
-            r.e.keys_mut().document = two_devices(&r.e, 2);
-            let document = Some(r.e.keys().document.clone());
             let owner = r.owner_key();
-            let listed = Change::UpdateIdentity(pb::UpdateIdentity { document });
+            lets_in(&mut r.e);
+            let listed = steps_for(r.log(), &me_of(&r.e));
             r.write(&owner, listed, None);
-            r.e.keys_mut().document = own;
+            goes_to(&mut r.e, &owner);
             let sequence = r.log().head_sequence;
             let head = Head {
                 sequence,
@@ -1241,7 +1199,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             *r.e.slots_mut().get_mut(&r.channel).unwrap().group_mut() = Some(group);
         }),
         ("another device not in the log yet", true, |r| {
-            r.e.keys_mut().document = two_devices(&r.e, 2);
+            lets_in(&mut r.e);
         }),
         ("another device in the group", true, |r| {
             let (other, head) = (
@@ -1442,14 +1400,10 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
 fn names_wait_for_an_entry_a_message_tells_of() {
     let mut r = lost();
     let owner = r.owner_key();
-    let (key, step) = names::next_step(
-        Secrets::first(owner.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+    let (key, step) = names::next_step(owner.secrets.newest(), r.log(), &NamesKeys::default());
     let entry = r.signed(&owner, channel("plans"), Some(step));
     let carried = CarriedNamesKeys {
-        from: owner.public(),
+        from: owner.id(),
         first: None,
         newest: Some(key),
     };
@@ -1466,19 +1420,15 @@ fn names_wait_for_an_entry_a_message_tells_of() {
 fn one_member_pushes_out_no_key_another_brought() {
     let mut r = lost();
     let owner = r.owner_key();
-    let (key, step) = names::next_step(
-        Secrets::first(owner.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
-    let from = |who: &SigningKey, newest| CarriedNamesKeys {
-        from: who.public(),
+    let (key, step) = names::next_step(owner.secrets.newest(), r.log(), &NamesKeys::default());
+    let from = |who: &Person, newest| CarriedNamesKeys {
+        from: who.id(),
         first: None,
         newest: Some(newest),
     };
     let channel_id = r.channel;
     r.e.offer_carried_names_keys(channel_id, &from(&owner, key));
-    let mallory = SigningKey::generate();
+    let mallory = Person::new();
     // Nor over several starts of the app.
     for start in 0..5 {
         for n in 0..20 {
@@ -1500,7 +1450,7 @@ fn one_member_pushes_out_no_key_another_brought() {
 #[test]
 fn what_was_said_of_one_change_holds_for_no_later_one() {
     let mut r = lost();
-    r.admit(&SigningKey::generate());
+    r.admit(&Person::new());
     let (change, now) = (rename(&r, "lobby"), r.e.now_ms());
     assert!(!r.e.change(change.clone(), now));
     assert!(r.e.change_anew(change.clone(), now));
@@ -1541,7 +1491,7 @@ fn the_keys_that_open_names_outlast_those_no_entry_names_at_a_change_of_keys() {
 /// The log's first key is gone, and two named one each since.
 #[test]
 fn keys_that_parted_are_joined_where_the_first_is_gone() {
-    let (mut r, bob) = (lost(), SigningKey::generate());
+    let (mut r, bob) = (lost(), Person::new());
     r.admit(&bob);
     let (change, now) = (rename(&r, "lobby"), r.e.now_ms());
     assert!(r.e.change_anew(change, now));
@@ -1556,19 +1506,6 @@ fn keys_that_parted_are_joined_where_the_first_is_gone() {
     let entry = after_the_wait(&mut r).expect("it is submitted");
     let step = open_entry(&entry).unwrap().0.names_key.unwrap();
     assert_eq!(step.older.len(), 2);
-}
-
-/// The document of `e`'s identity, with another device beside its own.
-pub(crate) fn two_devices(e: &Engine, version: u64) -> Signed {
-    use moose_core::identity::issue_device_certificate;
-    use moose_core::keys::Purpose;
-    let phone = SigningKey::generate().public();
-    let phone = issue_device_certificate(&e.keys().identity, phone, "Phone", 1);
-    let mut body = pb::IdentityDocument::decode(e.keys().document.body.as_slice()).unwrap();
-    body.devices.push(phone);
-    body.version = version;
-    let purpose = Purpose::IdentityDocument;
-    e.keys().identity.sign(purpose, body.encode_to_vec())
 }
 
 #[test]
@@ -1653,8 +1590,8 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
 
 /// A group conversation whose names nobody can read, to `r`'s member, who
 /// manages nothing there.
-pub(crate) fn lost_in_a_group() -> (Read, SigningKey) {
-    let (mut r, bob) = (lost(), SigningKey::generate());
+pub(crate) fn lost_in_a_group() -> (Read, Person) {
+    let (mut r, bob) = (lost(), Person::new());
     r.admit(&bob);
     r.e.community_mut().as_mut().unwrap().kind = pb::SpaceKind::Group;
     let _ = r.e.take();
@@ -1701,7 +1638,7 @@ fn a_device_that_reads_no_name_plans_at_once_to_ask_for_the_key() {
     // The key came before that: nobody is asked, and the app saves it at
     // once, as nobody may tell it again.
     let heard = CarriedNamesKeys {
-        from: r.owner.public(),
+        from: r.owner.id(),
         first: Some(r.first),
         newest: None,
     };
@@ -1713,9 +1650,9 @@ fn a_device_that_reads_no_name_plans_at_once_to_ask_for_the_key() {
 }
 
 /// The keys carried by a message of `who`, who holds none.
-fn blank(who: &SigningKey) -> CarriedNamesKeys {
+fn blank(who: &Person) -> CarriedNamesKeys {
     CarriedNamesKeys {
-        from: who.public(),
+        from: who.id(),
         first: None,
         newest: None,
     }
@@ -1729,7 +1666,7 @@ fn others_who_ask_for_the_names_put_ones_own_request_off_by_minutes() {
     let mut r = lost();
     let start = r.e.now_ms();
     let due = |r: &Read| r.e.names_ask().and_then(|a| a.wakeup());
-    let (eve, bob) = (SigningKey::generate(), SigningKey::generate());
+    let (eve, bob) = (Person::new(), Person::new());
     assert!(r.e.leaves_names_ask(&blank(&eve), false));
     let planned = due(&r).expect("it is planned");
     assert!(planned < start + 15_000);
@@ -1750,8 +1687,8 @@ fn others_who_ask_for_the_names_put_ones_own_request_off_by_minutes() {
 #[test]
 fn whoever_joined_after_a_key_was_named_asks_for_it_soon() {
     for joined_after in [true, false] {
-        let mut r = Read::of(engine(), SigningKey::generate());
-        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
+        let mut r = Read::of(engine(), Person::new());
+        let me = me_of(&r.e);
         for joins in [!joined_after, joined_after] {
             r.e.set_time(r.e.now_ms() + 60_000);
             if joins {
@@ -1774,18 +1711,18 @@ fn whoever_joined_after_a_key_was_named_asks_for_it_soon() {
     }
 }
 
-fn nickname(of: &SigningKey, nickname: &str) -> Change {
+fn nickname(of: &Person, nickname: &str) -> Change {
     Change::SetNickname(pb::SetNickname {
-        member: of.public().to_vec(),
+        member: of.id().to_vec(),
         nickname: nickname.into(),
         ..Default::default()
     })
 }
 
 /// `who` names a key with their nickname.
-fn names_a_key(r: &mut Read, who: &SigningKey) {
+fn names_a_key(r: &mut Read, who: &Person) {
     let held = NamesKeys::of(r.log(), [r.first]);
-    let (key, step) = names::next_step(Secrets::first(who.to_seed()).newest(), r.log(), &held);
+    let (key, step) = names::next_step(who.secrets.newest(), r.log(), &held);
     let mut change = nickname(who, "Bob");
     names::seal_change(&mut change, &key, false);
     r.write(who, change, Some(step));
@@ -1880,12 +1817,8 @@ fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_
 
 /// Another member names a key and tells nobody, or `told` this device, in an
 /// entry that says it opens `links`, which it doesn't.
-fn names_untruly(r: &mut Read, who: &SigningKey, n: u64, links: &[NamesKey], told: bool) {
-    let (key, mut step) = names::next_step(
-        Secrets::first(who.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+fn names_untruly(r: &mut Read, who: &Person, n: u64, links: &[NamesKey], told: bool) {
+    let (key, mut step) = names::next_step(who.secrets.newest(), r.log(), &NamesKeys::default());
     step.older = links
         .iter()
         .map(|older| pb::OlderKey {
@@ -1928,7 +1861,7 @@ fn joined_within(r: &mut Read, minutes: u64, mut each: impl FnMut(&mut Read, u64
 fn a_member_who_goes_on_naming_keys_puts_off_no_joining() {
     // Told or not, saying each time that theirs opens the others.
     for told in [true, false] {
-        let (mut r, bob) = (Read::owned(), SigningKey::generate());
+        let (mut r, bob) = (Read::owned(), Person::new());
         r.admit(&bob);
         let other = part(&mut r, &bob, "Rob");
         let first = r.first;
@@ -1945,7 +1878,7 @@ fn a_member_who_goes_on_naming_keys_puts_off_no_joining() {
 #[test]
 fn members_who_go_on_naming_keys_put_naming_anew_off_by_an_hour_at_most() {
     let (mut r, bob) = lost_in_a_group();
-    let carol = SigningKey::generate();
+    let carol = Person::new();
     r.admit(&carol);
     let _ = r.e.take();
     let (start, minute) = (r.e.now_ms(), 60 * 1000);
@@ -1968,7 +1901,7 @@ fn members_who_go_on_naming_keys_put_naming_anew_off_by_an_hour_at_most() {
 /// opens nothing but their own name.
 #[test]
 fn a_link_carries_the_key_that_opens_the_most_names() {
-    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    let (mut r, bob) = (Read::owned(), Person::new());
     r.admit(&bob);
     let real = r.step("plans");
     assert_eq!(r.e.names_key_for_links(), Some(real));
@@ -1981,7 +1914,7 @@ fn a_link_carries_the_key_that_opens_the_most_names() {
 
 #[test]
 fn whoever_asks_for_the_names_is_answered_though_the_newest_key_never_came() {
-    let (mut r, bob) = (Read::joined(), SigningKey::generate());
+    let (mut r, bob) = (Read::joined(), Person::new());
     r.admit(&bob);
     let told = part(&mut r, &bob, "Rob");
     let first = r.first;
@@ -2006,7 +1939,7 @@ fn whoever_asks_for_the_names_is_answered_though_the_newest_key_never_came() {
 
 #[test]
 fn a_key_is_told_on_though_a_newer_one_is_told_nobody() {
-    let (mut r, bob) = (Read::joined(), SigningKey::generate());
+    let (mut r, bob) = (Read::joined(), Person::new());
     r.admit(&bob);
     let told = part(&mut r, &bob, "Rob");
     names_untruly(&mut r, &bob, 1, &[], false);
@@ -2023,7 +1956,7 @@ fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
         r.e.names_keys_may_come();
         r.e.look_for_names_key();
     };
-    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    let (mut r, bob) = (Read::owned(), Person::new());
     r.admit(&bob);
     let first = r.first;
     ready(&mut r);
@@ -2049,7 +1982,7 @@ fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
 fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
     // Each with the names there under keys of others, or only their own.
     for over_others in [false, true] {
-        let (mut r, bob) = (Read::owned(), SigningKey::generate());
+        let (mut r, bob) = (Read::owned(), Person::new());
         r.admit(&bob);
         let real = r.step("plans");
         let mut given = vec![real];
@@ -2059,8 +1992,7 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
                 false => NamesKeys::default(),
             };
             for n in 0..3 {
-                let (key, step) =
-                    names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
+                let (key, step) = names::next_step(bob.secrets.newest(), r.log(), &held);
                 let mut name = nickname(&bob, &format!("Bob {chain} {n}"));
                 if n == 2 {
                     names::seal_change(&mut name, &key, true);
@@ -2074,8 +2006,7 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
         let held = NamesKeys::of(r.log(), given);
         assert_eq!(held.roots().len(), names::MAX_OLDER + 2);
         let owner = r.owner_key();
-        let (key, step) =
-            names::next_step(Secrets::first(owner.to_seed()).newest(), r.log(), &held);
+        let (key, step) = names::next_step(owner.secrets.newest(), r.log(), &held);
         assert_eq!(step.older.len(), names::MAX_OLDER);
         let mut change = channel("news");
         names::seal_change(&mut change, &key, true);
@@ -2086,22 +2017,14 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
 
 #[test]
 fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys() {
-    let (mut r, bob, carol) = (
-        Read::owned(),
-        SigningKey::generate(),
-        SigningKey::generate(),
-    );
+    let (mut r, bob, carol) = (Read::owned(), Person::new(), Person::new());
     r.admit(&bob);
     r.admit(&carol);
     let theirs = part(&mut r, &carol, "Cy");
     for n in 0..2 * names::MAX_OLDER {
         part(&mut r, &bob, &format!("Bob {n}"));
     }
-    let (key, step) = names::next_step(
-        Secrets::first(r.owner_key().to_seed()).newest(),
-        r.log(),
-        r.e.names_keys(),
-    );
+    let (key, step) = names::next_step(r.owner_key().secrets.newest(), r.log(), r.e.names_keys());
     let owner = r.owner_key();
     let mut change = channel("news");
     names::seal_change(&mut change, &key, true);
@@ -2112,18 +2035,14 @@ fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys(
 
 #[test]
 fn many_keys_that_open_nothing_push_out_none_that_opens_names() {
-    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    let (mut r, bob) = (Read::owned(), Person::new());
     r.admit(&bob);
     let real = r.step("plans");
     for n in 0..names::MAX_OLDER + 1 {
         part(&mut r, &bob, &format!("Bob {n}"));
     }
     let owner = r.owner_key();
-    let (key, step) = names::next_step(
-        Secrets::first(owner.to_seed()).newest(),
-        r.log(),
-        r.e.names_keys(),
-    );
+    let (key, step) = names::next_step(owner.secrets.newest(), r.log(), r.e.names_keys());
     let mut change = channel("news");
     names::seal_change(&mut change, &key, true);
     r.write(&owner, change, Some(step));

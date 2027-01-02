@@ -6,6 +6,8 @@ decision-makers: project owner
 
 # Finding swapped keys without comparing numbers
 
+> **Accounts are chains of steps since 0.19.0.** An account has an id that never changes, so there is no statement of a new key to read and no doubt between two keys of one person. An app goes on only by steps that follow on what it knows of an account, and says so once where what it hears doesn't go together with that. A friend link holds the account's id, and a safety number compares two of them. What follows on key changes is how it was.
+
 > **Parts removed since 0.19.0.** The statement is read at the person's home only where the device deals with that server anyway, no longer through one's own home. What follows on these is how it was.
 
 > **An account belongs to one server since 0.19.0.** Every friend is on the same server as the person, and nobody moves ([record 0025](0025-an-account-belongs-to-one-server.md)). No member has a key of their own for one community, and no message carries a profile ([record 0028](0028-a-member-is-who-the-log-names.md)). What follows on these, on other servers and on moves is how it was.

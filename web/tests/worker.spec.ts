@@ -50,14 +50,13 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 const INSIDE = `
 import * as stores from "./shared/store";
 import { readProfile } from "./worker/profiles";
-globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, signInWith, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
-/// Requests that wait, that the home was asked about a removal, and an account
-/// a link sent.
-Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests, removalAsked: () => (removalAsked = true), sent: (a) => (sentAgain = a) });
-/// Whether a founding invite of this secret is shown, and what a link's relay
-/// gives; and signing in with a recovery key.
-Object.assign(inside, { invitesOf, signInRecovery, sureOfAccount, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
-Object.assign(inside, { badges, readNotices, joiningOf, lookForKeyChange, uploads: { values: () => fileSvc.allUploads().values(), get: (id) => fileSvc.get(id) }, unsentOf: (key) => unsent.get(key) });
+globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, get conn() { return conn; }, way, saver, finishAccount, readyForAccount, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (where, channel, message) => fileSvc.moveSecrets(where, channel, { id: message, attachments: [{}] }, null) }, sealItems, lookAtHome, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles: profilesRead, push, readProfile, storeProfile, kept: () => history, store: () => store, enqueue, flushOutbox, setFriend, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, learnProfileKey, syncInbox, profileKeys: () => saved.profileKeys ?? {} };
+/// Requests that wait.
+Object.assign(inside, { rejoin, fail, waits: (r) => setRequests(r), requests: () => requests });
+/// Whether a founding invite of this secret is shown, and signing in with a
+/// recovery key.
+Object.assign(inside, { invitesOf, signInRecovery, made: (key) => (unsaved = key), showsKey: () => unsavedRecovery(), invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
+Object.assign(inside, { badges, readNotices, joiningOf, uploads: { values: () => fileSvc.allUploads().values(), get: (id) => fileSvc.get(id) }, unsentOf: (key) => unsent.get(key) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -129,6 +128,8 @@ const OTHER = `${HOME}/8`;
 /// Keeps an account in two conversations in this browser; `community`, also in
 /// its home's; `more`, with that in its account.
 async function device(context: BrowserContext, community = false, more: Record<string, unknown> = {}) {
+  // By its secret the browser knows a device that left it.
+  const identity = JSON.stringify({ account: "", secrets: "1", deviceSeed: `seed ${Math.random()}` });
   const page = await context.newPage();
   await page.goto(origin);
   await page.evaluate(
@@ -140,8 +141,8 @@ async function device(context: BrowserContext, community = false, more: Record<s
       const { setApp } = await import(disk);
       setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
-        ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null },
-        ...{ friends: [], verified: [], keyNotices: [], conversations: [] },
+        ...{ home, list: [], vaultKey: null, token: null },
+        ...{ friends: [], verified: [], conversations: [] },
         ...{ asked: {}, outbox: [], dmsToStart: [], profileKey: "AA" },
         ...(community ? { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } : {}),
         spaces: Object.fromEntries(rooms.map((r) => [r, { snapshot: snapshotOf(r.split("/")[1]), intent: null, invites: [] }])),
@@ -149,7 +150,7 @@ async function device(context: BrowserContext, community = false, more: Record<s
       };
       await (await Store.open()).save(account, []);
     },
-    [HOME, [ROOM, OTHER], community, "/src/shared/store.ts", "/tests/fake/engine.ts", more] as const,
+    [HOME, [ROOM, OTHER], community, "/src/shared/store.ts", "/tests/fake/engine.ts", { identity, ...more }] as const,
   );
   await page.close();
 }
@@ -751,8 +752,6 @@ test("what a person chose shows, and is answered, only once it is kept", async (
   const orders = await app.worker.evaluate(async () => {
     const g = globalThis as any;
     g.marks = true;
-    const next = "A".repeat(43);
-    g.inside.saved().keyNotices = [{ old: "an old key", next, name: "Bea", at: Date.now(), seen: false }];
     let seen: string[] = [];
     const at = g.inside.store();
     const save = at.save.bind(at);
@@ -771,7 +770,6 @@ test("what a person chose shows, and is answered, only once it is kept", async (
     await g.until(() => seen.includes("shown"));
     const orders: Record<string, string[]> = {};
     for (const request of [
-      { op: "keyChangeSeen", identity: "00".repeat(32) },
       { op: "block", identity: "ab".repeat(32), name: "Mal" },
       { op: "unblock", identity: "ab".repeat(32) },
     ]) {
@@ -827,14 +825,14 @@ test("a write that hangs holds up what is asked only once", async ({ context }) 
   const app = await tab(context);
   const took = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    g.inside.saved().keyNotices = [{ old: "an old key", next: "A".repeat(43), name: "Bea", at: Date.now(), seen: false }];
+    g.marks = true;
     g.inside.store().save = () => new Promise(() => {});
     const asks = async (request: object) => {
       const from = performance.now();
       await g.onmessage({ data: { id: 9_999, request } });
       return performance.now() - from;
     };
-    return [await asks({ op: "keyChangeSeen", identity: "00".repeat(32) }), await asks({ op: "canTellHome" }), await asks({ op: "canTellHome" })];
+    return [await asks({ op: "setVerified", identity: "ab".repeat(32), verified: true }), await asks({ op: "canTellHome" }), await asks({ op: "canTellHome" })];
   });
   expect(took[0]).toBeGreaterThan(1_900);
   expect(took[1]! + took[2]!).toBeLessThan(1_500);
@@ -2231,7 +2229,7 @@ test("an app that ended after its text arrived and before that was stored sends 
   })).toEqual([]);
 });
 
-test("only a proven change of keys has this device delete what it keeps, not a server that fails, is away or knows nothing of it", async ({ context }) => {
+test("only a step of the account's has this device delete what it keeps, not a server that fails, is away, knows nothing of it or says that it was taken off", async ({ context }) => {
   await device(context);
   const app = await tab(context);
   await says(app, HOME, { space: "7", events: [message(1, "kept")] });
@@ -2240,20 +2238,25 @@ test("only a proven change of keys has this device delete what it keeps, not a s
   const look = (answer: number | number[] | null) =>
     app.worker.evaluate(async (answer) => {
       const g = globalThis as any;
-      g.proven = ["Bw"];
+      const { removed: off } = g;
+      g.accounts = { off, older: off, another: { ...off, id: "another" } };
+      g.offers = { Bw: { is: "newer", account: "off" }, CA: { is: "older" }, CQ: { is: "parted" }, Cg: { is: "ahead" } };
       g.fetch = (url: unknown) => {
         if (answer === null) return Promise.reject(new TypeError("offline"));
-        if (!String(url).includes("/.well-known/moose/rotation/")) return Promise.resolve(new Response(null, { status: 404 }));
+        if (!String(url).endsWith("/.well-known/moose/account/me")) return Promise.resolve(Response.json({ code: "DEVICE_REVOKED", message: "Not yours." }, { status: 403 }));
         return Promise.resolve(typeof answer === "number" ? new Response(null, { status: answer }) : new Response(Uint8Array.from(answer)));
       };
-      return [await g.inside.lookForKeyChange(), g.inside.saved() !== null];
+      return [await g.inside.lookAtHome(), g.inside.saved() !== null];
     }, answer);
-  // Away, broken, put back to before it, and one that says what nobody signed.
-  for (const answer of [null, 500, 404, [9]]) expect(await look(answer), String(answer)).toEqual([false, true]);
+  await app.worker.evaluate(() => ((globalThis as any).removed = { devices: [{ device: "another", label: "", addedAt: 1, letInBy: null, gone: null }] }));
+  // Away, broken, put back to before it, and steps that are older, went
+  // another way, are dated ahead or are nobody's here.
+  for (const [answer, is] of [[null, "away"], [500, "away"], [404, "none"], [[8], "here"], [[9], "here"], [[10], "here"], [[11], "here"]] as const)
+    expect(await look(answer && typeof answer === "object" ? [...answer] : answer), String(answer)).toEqual([is, true]);
   const told = () => app.page.evaluate(() => (globalThis as any).told ?? []);
   expect(await told()).not.toContainEqual(expect.stringMatching(/^mendGone/));
   expect(await keeps(app)).toEqual(["kept"]);
-  expect(await look([7])).toEqual([true, false]);
+  expect(await look([7])).toEqual(["here", false]);
   expect(await told()).toContainEqual(expect.stringMatching(/^mendGone /));
   await app.page.close();
   const next = await tab(context);
@@ -2401,12 +2404,13 @@ test("whoever was shut out is told where the app's copy of what was damaged may 
     expect(
       await app.worker.evaluate(() => {
         const g = globalThis as any;
-        g.proven = ["Bw"];
-        g.fetch = (url: unknown) => Promise.resolve(String(url).includes("/.well-known/moose/rotation/") ? new Response(Uint8Array.from([7])) : new Response(null, { status: 404 }));
-        return g.inside.lookForKeyChange();
+        g.accounts = { off: { devices: [] } };
+        g.offers = { Bw: { is: "newer", account: "off" } };
+        g.fetch = async () => new Response(Uint8Array.from([7]));
+        return g.inside.lookAtHome();
       }),
-    ).toBe(true);
-    await expect.poll(() => app.page.evaluate(() => (globalThis as any).removed)).toEqual({ type: "removed", keysChanged: true, copy });
+    ).toBe("here");
+    await expect.poll(() => app.page.evaluate(() => (globalThis as any).removed)).toEqual({ type: "removed", copy });
     await app.page.close();
   }
 });
@@ -2482,7 +2486,7 @@ test("before anything of a new account is stored, or what is damaged deleted, th
       Store.prototype.load = load;
       if (op === "erase") return inside.serve({ op: "eraseDamaged" }).then(() => "deleted", (e: Error) => e.message);
       if (kept) return "somebody is signed in";
-      const account = { home: "here.example", identity: JSON.stringify({ document: "" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
+      const account = { home: "here.example", identity: JSON.stringify({ account: "", secrets: "1", deviceSeed: "seed" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
       return inside.readyForAccount().then(() => inside.finishAccount(account, { token: "t" })).then(() => "signed in", (e: Error) => e.message);
     }, [op, snapshotOf("9")] as const);
     const told = await app.page.evaluate(() => ((globalThis as any).told as string[]).filter((call) => call === "mendNew").length);
@@ -2687,13 +2691,13 @@ test("where somebody signed out here, a copy the app made since goes too, at eac
 
 test("a tab that opens while another asks the home for its sign-out waits for what it says", async ({ context }) => {
   test.setTimeout(60_000);
-  await device(context, false, { token: "a token", identity: JSON.stringify({ document: "AQ" }) });
+  await device(context, false, { token: "a token", identity: JSON.stringify({ account: "AQ", secrets: "1", deviceSeed: "seed" }) });
   const app = await loaded(context);
   await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    g.documents = { AQ: { devices: [{ device: "device" }] } };
+    g.accounts = { out: { number: 1, head: "out" } };
     await g.inside.serve({ op: "init" });
-    g.fetch = (_: unknown, how: RequestInit) => (how.method === "PUT" ? new Promise((says) => (g.says = says)) : Promise.reject(new TypeError("offline")));
+    g.fetch = (_: unknown, how: RequestInit) => (how.method === "POST" ? new Promise((says) => (g.says = says)) : Promise.reject(new TypeError("offline")));
     void g.inside.serve({ op: "signOutHere", anyway: false }).catch((e: any) => (g.said = e.code));
   });
   await expect.poll(() => app.worker.evaluate(() => "says" in globalThis)).toBe(true);
@@ -2715,7 +2719,7 @@ test("a tab that opens while another asks the home for its sign-out waits for wh
 
 test("the person's word that they didn't sign out holds from then on, on a locked device", async ({ context }) => {
   test.setTimeout(60_000);
-  await device(context, false, { token: "a token", identity: JSON.stringify({ document: "AQ" }) });
+  await device(context, false, { token: "a token", identity: JSON.stringify({ account: "AQ", secrets: "1", deviceSeed: "seed" }) });
   const app = await tab(context);
   const { signIn, epoch } = await marksOf(app.page);
   await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "lockSet", current: null, pin: { pin: "482913" } }));
@@ -2816,7 +2820,7 @@ test("an account that somebody signs in with stays, though what an earlier one l
   expect((await opensWith(app))[0]).toBe(false);
   const said = await app.worker.evaluate(async (snapshot) => {
     const g = globalThis as any;
-    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
+    const account = { home: "here.example", identity: JSON.stringify({ account: "", secrets: "1", deviceSeed: "seed" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
     return g.inside.readyForAccount().then(() => g.inside.finishAccount(account, { token: "t" })).then(() => (g.works(), "signed in"), (e: Error) => e.message);
   }, snapshotOf("9"));
   expect(said).toBe("signed in");
@@ -3239,8 +3243,8 @@ const messagesKept = ({ page }: Tab): Promise<number> =>
 const signIn = ({ worker }: Tab) =>
   worker.evaluate(async (home) => {
     const account = {
-      ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null, spaces: {} },
-      ...{ friends: [], verified: [], keyNotices: [], conversations: [] },
+      ...{ home, identity: JSON.stringify({ account: "", secrets: "1", deviceSeed: "seed" }), list: [], vaultKey: null, token: null, spaces: {} },
+      ...{ friends: [], verified: [], conversations: [] },
       ...{ asked: {}, outbox: [], dmsToStart: [], profileKey: "AA" },
     };
     await (globalThis as any).inside.finishAccount(account, { token: "t" });
@@ -5298,10 +5302,9 @@ test("an account isn't deleted while a server that collects what changed since a
   await app.worker.evaluate(() => {
     const g = globalThis as any;
     g.marks = true;
-    g.documents = { AQ: { recovery: "public of my key" } };
-    g.inside.saved().identity = JSON.stringify({ document: "AQ" });
     g.deletes = [];
     g.fetch = async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith("/v1/account/challenge")) return Response.json({ ceremony: "c", challenge: "AA" });
       if (!url.endsWith("/v1/account/delete")) throw new TypeError("offline");
       g.deletes.push(JSON.parse(String(init.body)).check === true ? "asked" : "deleted");
       return Response.json({});
@@ -5313,7 +5316,7 @@ test("an account isn't deleted while a server that collects what changed since a
   await app.worker.evaluate(() => {
     const g = globalThis as any;
     g.answer = null;
-    g.inside.serve({ op: "deleteAccount", recovery: "my key", confirmed: [] }).then(
+    g.inside.serve({ op: "deleteAccount", way: { recovery: "my key" } }).then(
       (done: unknown) => (g.answer = done),
       (e: Error) => (g.answer = e.message),
     );
@@ -5372,23 +5375,16 @@ test("a save that fails once doesn't stop later direct conversations from starti
   expect(await start(false)).toEqual(["done", []]);
 });
 
-test("kept messages open while the home takes requests and answers none, and nothing connects before they end", async ({ context }) => {
+test("kept messages open while the home takes requests and answers none, and the app connects all the same", async ({ context }) => {
   await device(context);
   const one = await tab(context);
   await says(one, HOME, { space: "7", events: [message(1, "kept")] });
   await save(one);
   await one.page.close();
   const next = await loaded(context);
-  // The home accepts each request; its time is up when the test says so.
+  // The home accepts each request, and no time is ever up.
   await next.worker.evaluate(() => {
-    const limits: AbortController[] = ((globalThis as any).limits = []);
-    AbortSignal.timeout = () => {
-      const limit = new AbortController();
-      limits.push(limit);
-      return limit.signal;
-    };
-    globalThis.fetch = (_, options) =>
-      new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new DOMException("too long", "TimeoutError"))));
+    globalThis.fetch = () => new Promise(() => {});
     const from = performance.now();
     void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = performance.now() - from));
   });
@@ -5396,8 +5392,6 @@ test("kept messages open while the home takes requests and answers none, and not
   // A tunnel, say: what is kept isn't held back for longer than this.
   expect(await next.worker.evaluate(() => (globalThis as any).shown)).toBeLessThan(2_000);
   await expect.poll(() => shows(next)).toEqual(["kept"]);
-  expect(await connections(next, HOME)).toBe(0);
-  await next.worker.evaluate(() => (globalThis as any).limits.forEach((l: AbortController) => l.abort()));
   await expect.poll(() => connections(next, HOME)).toBe(1);
 });
 
@@ -5436,17 +5430,17 @@ test("what a server says at the start waits until what is kept shows, and not fo
   await expect.poll(() => shows(stuck), { timeout: 10_000 }).toEqual(["said now"]);
 });
 
-test("the account's own document is read once, not at each change of the screen", async ({ context }) => {
+test("the account's own steps are read once, not at each change of the screen", async ({ context }) => {
   await device(context);
   const app = await tab(context);
   const read = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const before = g.documentsRead;
+    const before = g.accountsRead;
     for (let i = 0; i < 20; i++) {
       g.inside.push();
       await new Promise((done) => setTimeout(done));
     }
-    return [before > 0, g.documentsRead - before];
+    return [before > 0, g.accountsRead - before];
   });
   expect(read).toEqual([true, 0]);
 });
@@ -5471,32 +5465,8 @@ test("what can be large is read from the home however long it takes, and the res
     return (globalThis as any).inside.serve({ op: "init" });
   });
   const limited = (path: string) => app.worker.evaluate((p) => (globalThis as any).limited[p], path);
-  await expect.poll(() => limited("/v1/account/session")).toBe(true);
+  await expect.poll(() => limited("/.well-known/moose/account/me")).toBe(true);
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
-});
-
-test("at each start the home is told which device its sign-in is, as one that signed in by a link while off the account couldn't say, and shown its key", async ({ context }) => {
-  await device(context, false, { token: "a session" });
-  const app = await loaded(context);
-  await app.worker.evaluate(() => {
-    const g = globalThis as any;
-    g.proves = true;
-    g.named = [];
-    g.fetch = async (path: string, options?: RequestInit) => {
-      if (path === "/v1/account/session") {
-        g.named.push(JSON.parse(String(options!.body)));
-        return new Response(null, { status: 400 });
-      }
-      // The one shown before it was named doesn't count.
-      if (path === "/v1/account/session/proof" && g.named.length > 0) {
-        g.named.push(JSON.parse(String(options!.body)));
-        return new Response(null, { status: 204 });
-      }
-      throw new TypeError("offline");
-    };
-    return (globalThis as any).inside.serve({ op: "init" });
-  });
-  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).named)).toEqual([{ device_key: "device" }, { signature: "proof" }]);
 });
 
 test("a connection on which nothing is said before it is signed in is closed and made again", async ({ context }) => {
@@ -5761,14 +5731,13 @@ const leaves = ({ worker }: Tab, how: "removed" | "signed out" | "deleted" | "er
     if (how === "damaged") return g.inside.serve({ op: "eraseDamaged" });
     if (how === "signed out") return g.inside.serve({ op: "signOutHere", anyway: true });
     if (how === "deleted") {
-      g.documents = { AQ: { recovery: "public of my key" } };
-      g.inside.saved().identity = JSON.stringify({ document: "AQ" });
       g.fetch = async () => Response.json({});
-      return g.inside.serve({ op: "deleteAccount", recovery: "my key", confirmed: [] });
+      return g.inside.serve({ op: "deleteAccount", way: { recovery: "my key" } });
     }
-    g.proven = ["Bw"];
-    g.fetch = (url: unknown) => Promise.resolve(String(url).includes("/.well-known/moose/rotation/") ? new Response(Uint8Array.from([7])) : new Response(null, { status: 404 }));
-    return g.inside.lookForKeyChange();
+    g.accounts = { off: { devices: [] } };
+    g.offers = { Bw: { is: "newer", account: "off" } };
+    g.fetch = async () => new Response(Uint8Array.from([7]));
+    return g.inside.lookAtHome();
   }, how);
 /// What the page was told of a removal, and of what isn't deleted yet.
 const hearsLeaving = ({ page }: Pick<Tab, "page">) =>
@@ -5984,7 +5953,7 @@ test("an account that can't be read goes though a sleeping tab holds its message
     await inside.serve({ op: "init" }).catch(() => null);
     Store.prototype.load = load;
     await inside.serve({ op: "eraseDamaged" });
-    const account = { home: "here.example", identity: JSON.stringify({ document: "" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
+    const account = { home: "here.example", identity: JSON.stringify({ account: "", secrets: "1", deviceSeed: "seed" }), server: { snapshot, intent: null, inviteLink: null }, list: [], vaultKey: null, friends: [], verified: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: {} };
     await inside.readyForAccount();
     await inside.finishAccount(account, { token: "t" });
     const there = await inside.store().hasAccount();
@@ -6376,12 +6345,12 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
     await Promise.all([tab.page.evaluate(badDisk, disk), tab.worker.evaluate(badDisk, disk)]);
     await tab.worker.evaluate(() => {
       const g = globalThis as any;
-      g.documents = { AQ: { devices: [{ device: "device" }] } };
+      g.accounts = { out: { number: 1, head: "out" } };
       g.fetch = (url: unknown, how: RequestInit = {}) => {
         const [home, wait] = [g.home ?? "yes", (ms: number) => new Promise((done) => setTimeout(done, ms))];
         const answer = async () => {
           if ((how.method ?? "GET") !== "GET") return home.endsWith("no") ? Response.json({ message: "No." }, { status: 403 }) : Response.json({});
-          return String(url).includes("/.well-known/moose/id/") ? new Response(Uint8Array.from([1])) : new Response(null, { status: 404 });
+          return /\/\.well-known\/moose\/(id|account)\//.test(String(url)) ? new Response(Uint8Array.from([1])) : new Response(null, { status: 404 });
         };
         if (home === "never") return new Promise((_, no) => how.signal?.addEventListener("abort", () => no(how.signal!.reason)));
         return home.startsWith("late") ? wait(6_000).then(answer) : answer();
@@ -6480,7 +6449,7 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
         if (!tab || (await here())) return;
         const said = await tab.worker.evaluate(async (snapshot) => {
           const { inside } = globalThis as any;
-          const made = { home: "here.example", identity: JSON.stringify({ document: "AQ" }), list: [], vaultKey: null, friends: [], verified: [], keyNotices: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: { "here.example/7": { snapshot, intent: null, invites: [] } } };
+          const made = { home: "here.example", identity: JSON.stringify({ account: "AQ", secrets: "1", deviceSeed: crypto.randomUUID() }), list: [], vaultKey: null, friends: [], verified: [], conversations: [], asked: {}, outbox: [], dmsToStart: [], profileKey: "AA", spaces: { "here.example/7": { snapshot, intent: null, invites: [] } } };
           try {
             await inside.readyForAccount();
             await inside.finishAccount(made, { token: "a token" });
@@ -6512,7 +6481,7 @@ const walkOfLeaving = async (browser: Browser, seed: number): Promise<string | n
   for (const move of moves) move[0] *= one(0.3, 1, 1, 4);
   const all = moves.reduce((sum, [weight]) => sum + weight, 0);
   try {
-    await device(context, false, { token: "a token", identity: JSON.stringify({ document: "AQ" }) });
+    await device(context, false, { token: "a token", identity: JSON.stringify({ account: "AQ", secrets: "1", deviceSeed: "seed" }) });
     account = { sign: (await here())!, is: "here", cut: false, noted: new Set() };
     await start();
     for (let step = 0; step < LEAVING_STEPS; step++) {
@@ -6891,62 +6860,42 @@ test("what was written to rid the files of an old key goes though there is no ro
   await expect.poll(() => filler(false)).toBe(0);
 });
 
-for (const [what, said, more, goes] of [
-  ["the account it was made for", {}, {}, "on"],
-  ["another account than the one it was made for", { identity: "another" }, {}, "made for another account"],
-  ["another than the one it was made for, which the person takes", { identity: "another" }, { anyway: true }, "on"],
-  ["one that nobody with the key named", { forged: true }, {}, "wasn't written with your recovery key"],
-  ["one that nobody with the key named, which the person takes", { forged: true }, { anyway: true }, "on"],
-  ["one nothing names, with another warning taken", null, { anyway: "another warning" }, "UNCONFIRMED"],
-  ["one nothing names", null, {}, "UNCONFIRMED"],
-  ["one nothing names, which the person takes", null, { anyway: true }, "on"],
-  ["one an earlier recovery key named", { by: "key before" }, {}, "UNCONFIRMED"],
-  ["one named for another server", { home: "b.example" }, {}, "UNCONFIRMED"],
-  ["one of another name", { name: "bob" }, {}, "UNCONFIRMED"],
+for (const [what, of, more, goes] of [
+  ["its account", "me", {}, "signed in"],
+  ["another account than the home signs in to", "another", {}, "isn't the one you have the keys to"],
+  ["an account that another key opens", "me", { ways: { password: null, recovery: "public of key two" } }, "isn't the one you have the keys to"],
+  ["an account dated ahead", "me", { ahead: true }, "isn't the one you have the keys to"],
+  ["an account whose steps name another vault", "me", { vaultId: "id of another" }, "didn't give what opens your account"],
 ] as const) {
-  test(`a recovery key given ${what} ${goes === "on" ? "opens it" : "doesn't open it"}`, async ({ context }) => {
+  test(`a recovery key given ${what} ${goes === "signed in" ? "opens it" : "doesn't open it"}`, async ({ context }) => {
     const app = await tab(context);
     const after = await app.worker.evaluate(
-      async ([said, more]) => {
+      async ([of, more]) => {
         const g = globalThis as any;
-        const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-        const given = {
-          version: 1,
-          pieces: [
-            { name: "AA", sealed: sealed({ item: "identity", text: JSON.stringify({ identitySeed: "seed", document: "" }) }) },
-            { name: "AB", sealed: sealed({ item: "secrets", text: JSON.stringify({ secrets: "1" }) }) },
-          ],
-          wraps: { recovery: "AAAA", ...(said ? { said: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }) } : {}) },
-        };
+        g.accounts = { AQ: { ways: { password: null, recovery: "public of key one" }, ...more } };
+        const pieces = g.inside.sealItems("a vault key", { secrets: JSON.stringify({ secrets: "1", keys: {} }) });
         const asked: string[] = [];
-        g.fetch = async (url: string, init: RequestInit = {}) => {
+        g.fetch = async (url: string) => {
           const { pathname } = new URL(url, "http://home.example");
           asked.push(pathname);
-          if (pathname.endsWith("/recovery/login/start")) return Response.json({ ceremony: "c", challenge: "AA" });
-          if (pathname.endsWith("/recovery/login/finish")) return Response.json({ token: "t", name: "ada" });
-          if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json(given);
-          if (pathname === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1));
+          if (pathname === "/v1/account/challenge") return Response.json({ ceremony: "c", challenge: "AA" });
+          if (pathname === "/v1/account/recovery/login") return Response.json({ ticket: "t", name: "ada", account: of });
+          if (pathname === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: { recovery: "AAAA" } });
+          if (/^\/\.well-known\/moose\/(id\/ada|account\/(me|another))$/.test(pathname)) return new Response(Uint8Array.of(1));
           return Response.json({ message: "closed" }, { status: 503 });
         };
-        const { anyway } = more as { anyway?: string | true };
-        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", undefined, warned);
-        const why = await signIn(anyway === true ? undefined : anyway)
-          .catch((e: any) => {
-            if (anyway === true && e.code === "UNCONFIRMED") return signIn(e.message);
-            throw e;
-          })
-          .then(
-            () => "signed in",
-            (e: any) => `${e.code ?? ""} ${e.message}`,
-          );
-        return { why, changes: asked.some((path) => path.startsWith("/v1/account/renew")) };
+        const why = await g.inside.signInRecovery("ada", "key one").then(
+          () => "signed in",
+          (e: Error) => e.message,
+        );
+        return { why, changes: asked.some((path) => /^\/v1\/account\/(renew|steps)/.test(path)) };
       },
-      [said, more] as const,
+      [of, more] as const,
     );
     // Nothing is changed before the person chose a password and looked at the
     // devices.
     expect(after.changes).toBe(false);
-    expect(after.why).toContain(goes === "on" ? "signed in" : goes);
+    expect(after.why).toContain(goes);
   });
 }
 
@@ -6962,58 +6911,11 @@ test("a mistyped recovery key is said to be none, and asks the server nothing", 
   expect(after).toEqual({ why: "That isn't a recovery key. Check it for a missing or mistyped character.", asked: 0 });
 });
 
-for (const [what, said, asks] of [
-  ["its own word", {}, false],
-  ["nothing", null, true],
-  ["a word nobody with the key gave", { forged: true }, true],
-  ["another account's word", { identity: "another" }, true],
-  ["another server's word", { home: "b.example" }, true],
-  ["another name's word", { name: "bob" }, true],
-] as const) {
-  test(`a device not shown whose account it is ${asks ? "asks" : "doesn't ask"} once the recovery key is typed, with ${what} there`, async ({ context }) => {
-    const app = await amongFriends(context, { friends: [], accountUnsure: true }, {});
-    const after = await app.worker.evaluate(async (said) => {
-      const g = globalThis as any;
-      const { serve, saved, lockToRecovery } = g.inside;
-      g.documents = { AQ: { recovery: "public of key one" } };
-      saved().identity = JSON.stringify({ document: "AQ" });
-      const text = btoa(JSON.stringify({ by: "key one", home: location.hostname, name: "ada", identity: "me", number: 1, ...said }));
-      const given = {
-        version: 1,
-        pieces: [{ name: "AA", sealed: btoa(JSON.stringify({ item: "identity", text: '{"identitySeed":"seed"}' })).replace(/=+$/, "") }],
-        wraps: { recovery: "AAAA", ...(said ? { said: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_") } : {}) },
-        recovery_key: "public of key one",
-      };
-      const { fetch } = g;
-      let wrote = 0;
-      g.fetch = async (url: string, init: RequestInit = {}) => {
-        if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
-        if (/\/v1\/account\/vault(\?|$)/.test(String(url))) return Response.json(given);
-        if (String(url).endsWith("/wraps/said")) wrote++;
-        return fetch(url, init);
-      };
-      // Not while it is being typed, nor by another key.
-      const early = [await serve({ op: "askCompared", recovery: "key ?" }), await serve({ op: "askCompared", recovery: "key other" })];
-      const marked = saved().accountUnsure;
-      const asks = await serve({ op: "askCompared", recovery: "key one" });
-      // "Check…" looks for itself, and says it too.
-      saved().accountUnsure = true;
-      const checked = await serve({ op: "checkRecovery", recovery: "key one" });
-      await lockToRecovery("key one");
-      return { early, marked, asks, checked, still: !!saved().accountUnsure, wrote };
-    }, said);
-    expect(after).toEqual({ early: [false, false], marked: true, asks, checked: asks, still: asks, wrote: 0 });
-  });
-}
-
 test("a vault that never comes holds up nothing the recovery key does", async ({ context }) => {
-  const app = await amongFriends(context, { friends: [], accountUnsure: true }, {});
+  const app = await amongFriends(context, { friends: [], identity: JSON.stringify({ account: "AQ", secrets: "1", deviceSeed: "seed" }) }, {});
   const after = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const { serve, saved } = g.inside;
-    const devices = [{ device: "device", label: "", issuedAt: 1 }];
-    g.documents = { AQ: { recovery: "public of key one", devices }, BQ: { recovery: "public of key fresh", version: 2, devices } };
-    saved().identity = JSON.stringify({ document: "AQ" });
+    const { serve } = g.inside;
     // Time runs fifty times as fast.
     const { fetch, setTimeout: later } = g;
     const limit = AbortSignal.timeout.bind(AbortSignal);
@@ -7021,7 +6923,7 @@ test("a vault that never comes holds up nothing the recovery key does", async ({
     AbortSignal.timeout = (ms) => limit(ms / 50);
     const silent = "/v1/account/vault";
     g.fetch = async (url: string, init: RequestInit = {}) => {
-      if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
+      if (String(url).includes("/.well-known/moose/")) return new Response(new Uint8Array([1]));
       if (!String(url).endsWith(silent)) return fetch(url, init);
       return new Promise((_, stop) => init.signal?.addEventListener("abort", () => stop(new DOMException("too late", "TimeoutError"))));
     };
@@ -7033,45 +6935,15 @@ test("a vault that never comes holds up nothing the recovery key does", async ({
         ),
         new Promise((done) => later(done, 8000, "still waits")),
       ]);
-    const ask = { way: { recovery: "key one" }, next: "correct horse battery staple", off: [], seen: ["device"] };
+    const ask = { way: { recovery: "my key" }, next: "correct horse battery staple", off: [], seen: ["device"] };
     return {
-      checked: await does({ op: "checkRecovery", recovery: "key one" }),
+      checked: await does({ op: "checkRecovery", recovery: "my key" }),
       password: await does({ op: "renew", ask }),
-      recovery: await does({ op: "renew", ask: { ...ask, recovery: { current: "key one", fresh: "key fresh" } } }),
-      marked: saved().accountUnsure,
+      recovery: await does({ op: "renew", ask: { ...ask, recovery: { current: "my key", fresh: "key fresh" } } }),
     };
   });
   const unreachable = "Can't reach your server. Check your connection and try again.";
-  expect(after).toEqual({
-    ...{ checked: unreachable, password: unreachable, recovery: unreachable, marked: true },
-  });
-});
-
-test("a recovery key just typed says which account it is for, once", async ({ context }) => {
-  const app = await amongFriends(context, { friends: [] }, {});
-  const said = await app.worker.evaluate(async () => {
-    const g = globalThis as any;
-    g.documents = { AQ: { recovery: "public of key one" } };
-    g.inside.saved().identity = JSON.stringify({ document: "AQ" });
-    const { fetch } = g;
-    const said: any[] = [];
-    g.fetch = async (url: string, init: RequestInit = {}) => {
-      if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
-      if (String(url).endsWith("/v1/account/vault/wraps/said"))
-        said.push(JSON.parse(atob(JSON.parse(init.body as string).sealed.replaceAll("-", "+").replaceAll("_", "/"))));
-      return fetch(url, init);
-    };
-    await g.inside.lockToRecovery("key other");
-    await g.inside.lockToRecovery();
-    // Nor while nothing showed whose account it is.
-    g.inside.saved().accountUnsure = true;
-    await g.inside.lockToRecovery("key one");
-    const before = said.length;
-    await g.inside.sureOfAccount(true);
-    for (let i = 0; i < 2; i++) await g.inside.lockToRecovery("key one");
-    return { before, said: said.map(({ number, ...rest }) => ({ ...rest, dated: number > 1 })), here: location.hostname };
-  });
-  expect(said).toEqual({ before: 0, said: [{ by: "key one", home: said.here, name: "ada", identity: "me", dated: true }], here: said.here });
+  expect(after).toEqual({ checked: unreachable, password: unreachable, recovery: unreachable });
 });
 
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
@@ -7084,11 +6956,12 @@ test("a profile just saved isn't replaced by an answer from before", async ({ co
     let answer = (_: Response) => {};
     globalThis.fetch = (_path, options) =>
       options?.method === "PUT" ? Promise.resolve(new Response()) : new Promise((resolve) => (answer = resolve));
-    const read = inside.readProfile("ada@here.example");
+    const own = `ada@${location.hostname}`;
+    const read = inside.readProfile(own);
     await inside.storeProfile({ status: "Out sailing", about: "", picture: null, pictureType: null });
     answer(new Response(null, { status: 404 }));
     await read;
-    return inside.profiles.get("ada@here.example")?.profile?.status;
+    return inside.profiles.get(own)?.profile?.status;
   });
   expect(status).toBe("Out sailing");
 });
@@ -7177,7 +7050,6 @@ async function amongFriends(context: BrowserContext, more: Record<string, unknow
       g.asked = [];
       g.posted = [];
       const pieces = new Map<string, string>();
-      const wraps: Record<string, string> = {};
       let version = 1;
       const sealed = (item: string, of: unknown) => btoa(JSON.stringify({ item, text: JSON.stringify(of) })).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
       for (const [item, list] of Object.entries(vault ?? {})) pieces.set(item, sealed(item, list));
@@ -7195,11 +7067,7 @@ async function amongFriends(context: BrowserContext, more: Record<string, unknow
             return Response.json({ version: ++version });
           }
           if (path === "/v1/account/vault")
-            return vault ? Response.json({ version, pieces: [...pieces].map(([name, sealed]) => ({ name, sealed })), wraps }) : Response.json({}, { status: 503 });
-          if (path.startsWith("/v1/account/vault/wraps/")) {
-            wraps[path.slice("/v1/account/vault/wraps/".length)] = JSON.parse(init.body as string).sealed;
-            return new Response(null, { status: 204 });
-          }
+            return vault ? Response.json({ version, pieces: [...pieces].map(([name, sealed]) => ({ name, sealed })), wraps: {} }) : Response.json({}, { status: 503 });
           if (path.startsWith("/v1/inbox/") && init.method === "POST") {
             g.posted.push(path.slice("/v1/inbox/".length));
             return new Response(null, { status: 204 });
@@ -7312,7 +7180,7 @@ test("an odd answer where the home should say what was done to the account leave
       await new Promise((done) => setTimeout(done, 50));
       return homeScreen().passwordChanged?.ids;
     };
-    const good = { notices: [{ id: 3, kind: "password", device_key: null, at: 5 }] };
+    const good = { notices: [{ id: 3, kind: "password", device_key: "another", by: "another", at: 5 }] };
     const cut = JSON.stringify(good).slice(0, 40);
     const first = await shows(JSON.stringify(good));
     const odd: unknown[] = [];
@@ -7323,7 +7191,8 @@ test("an odd answer where the home should say what was done to the account leave
 });
 
 test("a new conversation given the number of one there is leaves that one as it is and invites nobody", async ({ context }) => {
-  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
+  const one = { conversation: `${HOME}/7`, host: HOME, space: "7", kind: "group", name: "one", addedAt: 1 };
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], conversations: [one] });
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   const start = (given: string) =>
     app.worker.evaluate(
@@ -7348,11 +7217,13 @@ test("a profile key is kept only from whom the address's home names", async ({ c
   const keys = await app.worker.evaluate(
     async ([ann, bob, annKey]) => {
       const g = globalThis as any;
-      g.published = { identity: annKey, address: "ann@here.example", name: "Ann" };
+      g.accounts = { AQ: { id: annKey, loginName: "ann", displayName: "Ann" } };
+      g.inside.saved().home = location.host;
       g.fetch = async () => new Response(new Uint8Array([1]));
       const learn = async (identity: string, key: string) => {
-        await g.inside.learnProfileKey("ann@here.example", identity, key);
-        return g.inside.profileKeys()["ann@here.example"] ?? null;
+        const address = `ann@${location.hostname}`;
+        await g.inside.learnProfileKey(address, identity, key);
+        return g.inside.profileKeys()[address] ?? null;
       };
       return [await learn(bob, "KB"), await learn(ann, "KA"), await learn(bob, "KB")];
     },
@@ -7364,22 +7235,27 @@ test("a profile key is kept only from whom the address's home names", async ({ c
 test("whoever asks to be a friend is shown by a name that can be read", async ({ context }) => {
   const app = await amongFriends(context, { friends: [] });
   const names = await app.worker.evaluate(
-    async ([one, identity]) => {
+    async (people) => {
       const g = globalThis as any;
       const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-      const asks = (name: string) => sealed({ sender: identity, senderHex: one, address: "eve@here.example", name, sentAt: 1, recipient: "me", kind: { type: "friendRequest" } });
-      g.published = { identity, address: "eve@here.example", name: "Eve" };
+      const items = people.map(([hex, id], at) => ({ id: at + 1, item: sealed({ sender: id, senderHex: hex, sentAt: 1, recipient: "me", kind: { type: "friendRequest" } }) }));
+      // Who they are is what their steps say.
+      g.accounts = Object.fromEntries(people.map(([hex, id, displayName], at) => [btoa(String.fromCharCode(at + 1)).replace(/=+$/, ""), { id, hex, loginName: "eve", displayName }]));
       const { fetch } = g;
       g.fetch = (url: string, init?: RequestInit) => {
-        if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items: [{ id: 1, item: asks("\u202Eecila") }, { id: 2, item: asks(" ") }] }));
-        if (String(url).includes("/id/")) return Promise.resolve(new Response(new Uint8Array([1])));
+        if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items }));
+        const at = people.findIndex(([, id]) => String(url).endsWith(`/account/${id}`));
+        if (at >= 0) return Promise.resolve(new Response(new Uint8Array([at + 1])));
         return fetch(url, init);
       };
       await g.inside.syncInbox();
       await g.until(() => g.inside.requests().length === 2);
       return g.inside.requests().map((r: any) => r.name);
     },
-    [hex(3), key(3)] as const,
+    [
+      [hex(3), key(3), "\u202Eecila"],
+      [hex(4), key(4), " "],
+    ] as const,
   );
   expect(names).toEqual(["ecila", "No name"]);
 });
@@ -7401,16 +7277,21 @@ test("a link's relay that answers at once with nothing isn't asked without a pau
   const app = await tab(context);
   const asked = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    const link = { id: "a", ended: false };
     let asked = 0;
-    g.fetch = async () => (asked++, g.sent ? Response.json({ data: "sealed" }) : new Response(null, { status: 204 }));
-    const got = g.inside.relayed(link);
+    g.fetch = async (_: string, how: RequestInit = {}) => {
+      if (how.method === "POST") return Response.json({ id: "a" });
+      if (how.method === "PUT") return new Response(null, { status: 204 });
+      asked++;
+      return g.sent ? Response.json({ data: "k".repeat(43) }) : new Response(null, { status: 204 });
+    };
+    await g.inside.serve({ op: "linkStart" });
+    const got = g.inside.serve({ op: "linkCode" });
     await new Promise((next) => setTimeout(next, 1500));
     const before = asked;
     g.sent = true;
     return { got: await got, before };
   });
-  expect(asked).toEqual({ got: "sealed", before: 2 });
+  expect(asked).toEqual({ got: { code: "123456" }, before: 2 });
 });
 
 test("the page learns whom a channel waits for", async ({ context }) => {
@@ -8131,19 +8012,30 @@ test("what a server has due in more than 24 days isn't looked at all the time un
   expect(ticks).toBe(0);
 });
 
+/// In the worker: a signed-in device offers this one an account, of which its
+/// home says `more`, over a link that this one shows.
+const offersAccount = async (more: object) => {
+  const g = globalThis as any;
+  const { fetch } = g;
+  const offer = { account: "me", number: 0, head: "", seen: { of: "", n: 0, items: {} }, answer: "r" };
+  g.accounts = { ...g.accounts, AQ: more };
+  g.fetch = async (path: string, how: RequestInit = {}) => {
+    if (path === "/v1/link") return Response.json({ id: "l" });
+    if (path.startsWith("/v1/link/")) return how.method === "PUT" ? new Response(null, { status: 204 }) : Response.json({ data: path.endsWith("/3") ? btoa(JSON.stringify(offer)).replace(/=+$/, "") : "k".repeat(43) });
+    if (path === "/v1/account/challenge") return Response.json({ ceremony: "c", challenge: "AA" });
+    if (path === "/v1/account/session") return Response.json({ token: "another session", name: "ada" });
+    if (path === "/.well-known/moose/account/me") return new Response(Uint8Array.of(1));
+    return fetch(path, how);
+  };
+  for (const op of ["linkStart", "linkCode", "linkFinish"]) await g.inside.serve({ op });
+};
+
 test("what a person confirms is what they were shown, or nothing is done", async ({ context }) => {
   const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
-  const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "", changes: [] }, seen: { key: key(2), recovery: "", changes: [] }, from: { kind: "home" }, at: 1, shown: true };
-  await device(context, false, { keyDoubts: [doubt] });
+  await device(context);
   const app = await tab(context);
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
-
-  // Two keys, of which another has come meanwhile.
-  await expect(ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(3) })).rejects.toThrow("has just changed");
-  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(false);
-  await ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(2) });
-  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(true);
 
   // A friend request whose place another took.
   await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", address: "eve@there.example", name: "Eve", sentAt: 1 }])`);
@@ -8151,15 +8043,15 @@ test("what a person confirms is what they were shown, or nothing is done", async
   expect(await look("(i) => i.requests().length")).toBe(1);
 
   // An account that another link sent.
-  await look(`(i) => void i.sent({ token: "t", name: "mallory", vaultKey: "v" })`);
+  await app.worker.evaluate(offersAccount, { loginName: "mallory" });
   await expect(ask(app, { op: "linkUse", address: "ada@here.example" })).rejects.toThrow("Start linking again.");
 
   // The recovery key, changed since it was shown.
   await app.worker.evaluate(() => {
     const g = globalThis as any;
     // By a name of its own: what "" says is read already.
-    g.documents = { own: { recovery: "public of K2" } };
-    g.inside.saved().identity = JSON.stringify({ document: "own", identitySeed: "seed" });
+    g.accounts = { own: { ways: { password: null, recovery: "public of K2" } } };
+    g.inside.saved().identity = JSON.stringify({ account: "own", secrets: "1", deviceSeed: "seed" });
   });
   await look('(i) => void i.made("K2")');
   await expect(ask(app, { op: "recoverySaved", key: "K1" })).rejects.toThrow("isn't your recovery key any more");
@@ -8170,39 +8062,36 @@ test("what a person confirms as they were shown it is done", async ({ context })
   const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
   const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
   await device(context, false, {
-    ...{ identity: JSON.stringify({ document: "", identitySeed: "seed" }) },
     // A friend before, whose conversation goes on.
-    friends: [{ identity: key(4), address: "eve@here.example", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
+    friends: [{ identity: key(4), address: "eve@127.0.0.1", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
   });
   const app = await tab(context);
   const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
   await app.worker.evaluate(
     ([key, hex]) => {
       const g = globalThis as any;
-      const own = { recovery: "public of K1", devices: [{ device: "device", label: "", issuedAt: 1 }] };
       // By a name of its own: what "" says is read already.
-      g.documents = { own };
-      g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "", changes: [] } } };
+      g.accounts = { own: { ways: { password: null, recovery: "public of K1" } }, [btoa("eve")]: { id: key, hex, loginName: "eve", displayName: "Eve" } };
       g.marks = true;
       g.asked = [];
       g.fetch = async (path: string, how: RequestInit = {}) => {
         const asked = `${how.method ?? "GET"} ${path}`;
         g.asked.push(asked);
         if (asked === "GET /.well-known/moose/id/eve") return new Response("eve");
-        if (asked === "GET /v1/account/vault") return Response.json({ version: 1, pieces: g.pieces, wraps: {} });
-        if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked) || asked === "PUT /v1/account/session") return new Response(null, { status: 204 });
+        if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked)) return new Response(null, { status: 204 });
         throw new TypeError("offline");
       };
       g.inside.saved().token = "a session";
-      g.inside.saved().identity = JSON.stringify({ document: "own", identitySeed: "seed" });
+      g.inside.saved().home = location.host;
+      g.inside.saved().identity = JSON.stringify({ account: "own", secrets: "1", deviceSeed: "seed" });
     },
     [key(4), hex(4)] as const,
   );
   const asked = () => app.worker.evaluate(() => (globalThis as any).asked as string[]);
 
   // Two friend requests: one refused, one taken.
-  const eve = `identity: "${key(4)}", hex: "${hex(4)}", address: "eve@here.example", name: "Eve", sentAt: 1`;
-  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", address: "dan@here.example", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
+  const eve = `identity: "${key(4)}", hex: "${hex(4)}", address: "eve@127.0.0.1", name: "Eve", sentAt: 1`;
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", address: "dan@127.0.0.1", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
   await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
   expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual([6]);
   await ask(app, { op: "answerRequest", id: 6, identity: hex(4), accept: true });
@@ -8216,12 +8105,62 @@ test("what a person confirms as they were shown it is done", async ({ context })
   expect(await look("(i) => i.showsKey()")).toBe(null);
 
   // The account a link sent, to a device that is signed out of it.
-  await look(`(i) => {
-    globalThis.pieces = i.sealedLists("v", { identitySeed: "seed", secrets: "2", document: "", list: [], friends: [], conversations: [] }, "a seed");
-    i.sent({ token: "another session", name: "ada", vaultKey: "v" });
-  }`);
+  await app.worker.evaluate(offersAccount, {});
   await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
-  expect(await look("(i) => [i.saved().token, i.saved().vaultKey]")).toEqual(["another session", "v"]);
+  expect(await look("(i) => i.saved().token")).toBe("another session");
+});
+
+test("a link carries whose account it is, how far its steps go and a consent: no sign-in, and no key that opens anything", async ({ context }) => {
+  const secrets = { token: "the token", vaultKey: "the vault key", secrets: "77", deviceSeed: "the seed" };
+  /// In the worker: a home whose relay keeps what it is given in `carried`,
+  /// and answers from `answers`.
+  const relays = async (answers: Record<string, unknown>) => {
+    const g = globalThis as any;
+    g.carried = {};
+    g.stepsSent = [];
+    const written = (of: unknown) => (typeof of === "string" ? of : btoa(JSON.stringify(of)).replace(/=+$/, ""));
+    g.fetch = async (path: string, how: RequestInit = {}) => {
+      const slot = /^\/v1\/link\/(.+)$/.exec(path)?.[1];
+      if (path === "/v1/link") return Response.json({ id: "answer" });
+      if (slot && how.method === "PUT") {
+        const { data } = JSON.parse(how.body as string) as { data: string };
+        g.carried[slot] = data.startsWith("ppp") || data === "AQ" ? data : JSON.parse(atob(data.replaceAll("-", "+").replaceAll("_", "/")));
+        return new Response(null, { status: 204 });
+      }
+      if (slot) return slot in answers ? Response.json({ data: written(answers[slot]) }) : new Response(null, { status: 404 });
+      if (path === "/v1/account/steps") return g.stepsSent.push(how.body), new Response(null, { status: 204 });
+      if (path === "/v1/account/challenge") return Response.json({ ceremony: "c", challenge: "AA" });
+      if (path === "/v1/account/session") return Response.json({ token: "another session", name: "ada" });
+      if (path.startsWith("/.well-known/moose/")) return new Response(Uint8Array.of(1));
+      throw new TypeError("offline");
+    };
+  };
+  // The signed-in device: what it says, and what it does with the answer.
+  const { token, vaultKey, ...identity } = secrets;
+  await device(context, false, { token, vaultKey, identity: JSON.stringify({ account: "AQ", ...identity }) });
+  const old = await tab(context);
+  await old.worker.evaluate((kept) => {
+    const g = globalThis as any;
+    // By a name of its own: what the first says is read already.
+    g.accounts = { own: { number: 4, head: "the head" }, "let in": { number: 5, head: "next" } };
+    g.inside.saved().identity = JSON.stringify({ account: "own", ...kept });
+  }, identity);
+  const asks = { device: "new device", consent: "a consent", label: "Firefox", browser: true };
+  const link = "i".repeat(22);
+  await old.worker.evaluate(relays, { [`${link}/2`]: { key: "p".repeat(43), text: "{}" }, "answer/1": { key: "p".repeat(43), text: JSON.stringify(asks) } });
+  await ask(old, { op: "linkAccept", link: `${await old.worker.evaluate(() => location.origin)}/link#${link}.${"s".repeat(43)}` });
+  await ask(old, { op: "linkConfirm", code: "123456" });
+  const carried = () => old.worker.evaluate(() => (globalThis as any).carried as Record<string, any>);
+  await expect.poll(async () => (await carried())["answer/2"]).toBe("AQ");
+  const said = await carried();
+  expect(Object.keys(said).sort()).toEqual(["answer/2", `${link}/1`, `${link}/3`]);
+  expect(Object.keys(said[`${link}/3`]).sort()).toEqual(["account", "answer", "head", "number", "seen"]);
+  expect(said[`${link}/3`]).toMatchObject({ account: "me", number: 4, head: "the head", answer: "answer" });
+  for (const secret of Object.values(secrets)) expect(JSON.stringify(said)).not.toContain(secret);
+  // The new one was let in at their home, and by nothing else.
+  const sent = await old.worker.evaluate(() => (globalThis as any).stepsSent as string[]);
+  expect(sent).toHaveLength(1);
+  expect(JSON.parse(sent[0])).toMatchObject({ devices: { "new device": "the vault key, sealed" } });
 });
 
 test("a new device signs in to the account a link sent it, as shown", async ({ context }) => {
@@ -8229,16 +8168,18 @@ test("a new device signs in to the account a link sent it, as shown", async ({ c
   const used = await app.worker.evaluate(async () => {
     const g = globalThis as any;
     await g.inside.serve({ op: "init" });
-    const own = { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] };
-    g.documents = { "": own, AQID: own };
-    const pieces = g.inside.sealedLists("a vault key", { identitySeed: "seed", secrets: "1", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    const pieces = g.inside.sealItems("a vault key", { secrets: JSON.stringify({ secrets: "1", keys: {} }) });
+    const device = btoa(JSON.stringify({ vaultKey: "a vault key", number: 1 })).replace(/=+$/, "");
     g.fetch = async (path: string) => {
-      if (path === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: {} });
-      if (path === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1, 2, 3));
+      if (path === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: { device } });
+      if (path === "/v1/account/challenge") return Response.json({ ceremony: "c", challenge: "AA" });
+      if (path === "/v1/account/session") return Response.json({ token: "t", name: "ada" });
+      if (path === "/.well-known/moose/account/me") return new Response(Uint8Array.of(1, 2, 3));
       throw new TypeError("offline");
     };
-    const linked = { token: "t", name: "ada", vaultKey: "a vault key" };
-    await g.inside.store().saveSigningIn({ deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada", linked });
+    // The other device let this one in before.
+    const offered = { account: "me", number: 0, head: "", name: "ada", seen: { of: "", n: 0, items: {} }, answer: "r", signedIn: "s", public: "p" };
+    await g.inside.store().saveSigningIn({ deviceSeed: "s", deviceKey: "device", of: "me", offered });
     const shown = `ada@${location.host}`;
     const other = await g.inside.serve({ op: "linkUse", address: "mallory@here.example" }).then(() => "used", (e: Error) => e.message);
     const before = !!g.inside.saved();
@@ -8511,40 +8452,9 @@ test("what a member writes who is blocked isn't counted, notified of or found, a
   await expect.poll(notified).toEqual(["word one ada", "word one bea", "word two bea"]);
   await expect.poll(found).toEqual([2, 4]);
   await expect.poll(counted).toBe(2);
-  // They change their keys: the log says that both are theirs.
-  const m3 = "03".repeat(32);
-  await says(app, HOME, { space: "", community: { members: [{ ...person(m3, "Ada"), earlier: [m1] }, person(m2, "Bea")] }, events: [{ type: "changed" }] });
-  await says(app, HOME, { space: "", events: [message(5, "word three ada", { serverTime: ago(0), sender: m3 }), message(6, "word three bea", { serverTime: ago(0), sender: m2 })] });
-  await expect.poll(notified).toEqual(["word one ada", "word one bea", "word two bea", "word three bea"]);
-  await expect.poll(found).toEqual([2, 4, 6]);
-  await expect.poll(counted).toBe(3);
-  await ask(app, { op: "unblock", identity: m3 });
-  await expect.poll(found).toEqual([1, 2, 3, 4, 5, 6]);
-  await expect.poll(counted).toBe(6);
-});
-
-test("whoever this account verified or has as a friend is followed as their community's log moves them to a new key", async ({ context }) => {
-  const hex = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
-  const key = (n: number) => Buffer.from(hex(n), "hex").toString("base64url");
-  const [zed, since, eve, later] = [1, 2, 3, 4];
-  await device(context, false, {
-    server: { snapshot: snapshotOf(""), intent: null, inviteLink: null },
-    verified: [{ identity: key(zed), addedAt: 1 }],
-  });
-  const app = await tab(context);
-  await app.worker.evaluate(() => void ((globalThis as any).marks = true));
-  const person = (n: number, name: string, before: number) => ({ id: hex(n), name, nickname: "", address: `${name}@here.example`, roles: [], earlier: [hex(before)] });
-  const told = () =>
-    app.worker.evaluate(() => {
-      const { keyNotices, follows, verified } = (globalThis as any).inside.saved();
-      return { notices: keyNotices.map((n: any) => n.next), follows: (follows ?? []).map((f: any) => f.next), verified: verified.map((v: any) => v.identity) };
-    });
-  // Nobody is told of the other, whom this account doesn't know.
-  const members = [person(since, "zed", zed), person(later, "eve", eve)];
-  for (let i = 0; i < 3; i++) {
-    await says(app, HOME, { space: "", community: { members }, events: [{ type: i ? "changed" : "signedIn", member: true }] });
-    await expect.poll(told).toEqual({ notices: [key(since)], follows: [key(since)], verified: [key(zed)] });
-  }
+  await ask(app, { op: "unblock", identity: m1 });
+  await expect.poll(found).toEqual([1, 2, 3, 4]);
+  await expect.poll(counted).toBe(4);
 });
 
 /// An account whose home can wake this device, signed in there, and what its

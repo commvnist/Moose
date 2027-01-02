@@ -24,11 +24,11 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::App;
+use crate::account::steps::Session;
 use crate::community::{CommunityService, Failure, MayMention, Mentioner};
 use crate::delivery::ended;
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{To, client_ip, now_seconds};
-use crate::identity::Session;
 use moose_proto::v1::response::Result as Reply;
 
 /// Batches one `GetSendTokens` may ask for.
@@ -143,29 +143,6 @@ impl Free {
             .await?;
         Ok(())
     }
-}
-
-/// The free tokens given under the key `old` in `space` count as given under
-/// `new`, which replaces it.
-pub(crate) async fn pass_on_free(
-    tx: &mut sqlx::PgConnection,
-    space: u64,
-    old: &[u8],
-    new: &[u8],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO free_tokens (member, space, period, given)
-         SELECT $2, space, period, given FROM free_tokens
-         WHERE member = $1 AND space = $3 AND $1 <> $2
-         ON CONFLICT (member, space) DO UPDATE
-             SET period = EXCLUDED.period, given = EXCLUDED.given",
-    )
-    .bind(crate::allowances::mark(old))
-    .bind(crate::allowances::mark(new))
-    .bind(space as i64)
-    .execute(tx)
-    .await?;
-    Ok(())
 }
 
 /// The order in which batches are charged. A text sent signed in takes from
@@ -354,8 +331,7 @@ pub async fn issue(
     let rights = community.rights().await;
     let ended = ended::current(&app.pool).await?.number;
     // Its connection closes a moment after the account ended.
-    let keys = crate::operator::keys_anywhere(app, &session.identity).await;
-    if let Some(why) = crate::operator::shut_out(&app.pool, &keys).await? {
+    if let Some(why) = crate::operator::shut_out(&app.pool, &session.identity).await? {
         return Err(why.into());
     }
     let period = token::period(now);

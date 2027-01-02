@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 
 pub use moose_crypto::EncryptionError;
 use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
-use moose_identity::identity::verify_device_certificate;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 
@@ -79,89 +78,33 @@ impl Signer for DeviceSigner<'_> {
     }
 }
 
-/// Device certificates already verified, by the SHA-256 of their bytes,
-/// so checking a group of thousands of leaves verifies each certificate
-/// once per device rather than once per commit.
-#[derive(Default)]
-#[doc(hidden)]
-pub struct Verified(
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>,
-);
-
-/// The most certificates a group's [`Verified`] keeps; past this, one a
-/// message brings has it start again. A member can sign any number of
-/// device certificates for its own identity.
-const MAX_VERIFIED: usize = 4096;
-
-impl Verified {
-    #[cfg(feature = "spoiling")]
-    pub fn cached_certificates(&self) -> usize {
-        self.0.borrow().len()
-    }
-
-    /// Who a message's device certificate belongs to, verified once per
-    /// distinct certificate: [`certificate_owner`] depends on nothing but
-    /// the certificate's fields, so the same encoding always gives the same
-    /// answer. Only certificates that verify are kept.
-    fn sender(&self, certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
-        let digest: [u8; 32] = Sha256::digest(certificate.encode_to_vec()).into();
-        if let Some(owner) = self.0.borrow().get(&digest).copied() {
-            return Ok(owner);
-        }
-        let owner = certificate_owner(certificate)?;
-        let mut known = self.0.borrow_mut();
-        if known.len() >= MAX_VERIFIED {
-            known.clear();
-        }
-        known.insert(digest, owner);
-        Ok(owner)
-    }
-
-    /// Who a leaf belongs to: its credential is a device certificate for
-    /// the leaf's signature key.
-    #[doc(hidden)]
-    pub fn leaf_owner(
-        &self,
-        credential: &Credential,
-        signature_key: &[u8],
-    ) -> Result<(PublicKey, PublicKey), EncryptionError> {
-        let basic = BasicCredential::try_from(credential.clone())
-            .map_err(|_| EncryptionError::BadCredential)?;
-        let digest: [u8; 32] = Sha256::digest(basic.identity()).into();
-        let known = self.0.borrow().get(&digest).copied();
-        let (identity, device) = match known {
-            Some(owner) => owner,
-            None => {
-                let certificate =
-                    Signed::decode(basic.identity()).map_err(|_| EncryptionError::BadCredential)?;
-                let owner = certificate_owner(&certificate)?;
-                let mut known = self.0.borrow_mut();
-                // Not begun again here: a group with more leaves than fit
-                // would find none of them the next time.
-                if known.len() < MAX_VERIFIED {
-                    known.insert(digest, owner);
-                }
-                owner
-            }
-        };
-        if device.as_bytes().as_slice() != signature_key {
-            return Err(EncryptionError::BadCredential);
-        }
-        Ok((identity, device))
-    }
+/// What a leaf says of itself: the account it is for and its device's key, 32
+/// bytes each.
+pub fn credential(account: &PublicKey, device: &PublicKey) -> Vec<u8> {
+    [account.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
-/// The identity and device a device certificate names, once its signature
-/// verifies against the identity key inside it.
-#[doc(hidden)]
-pub fn certificate_owner(certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
-    let body = pb::DeviceCertificate::decode(certificate.body.as_slice())
+/// The account and device a leaf names, where its signature key is that
+/// device's. **Anybody can name any account**: whoever asks looks up in the
+/// account's chain whether it lists the device.
+pub fn leaf_owner(
+    credential: &Credential,
+    signature_key: &[u8],
+) -> Result<(PublicKey, PublicKey), EncryptionError> {
+    let bad = |_| EncryptionError::BadCredential;
+    let basic = BasicCredential::try_from(credential.clone())
         .map_err(|_| EncryptionError::BadCredential)?;
-    let identity =
-        PublicKey::from_bytes(&body.identity_key).map_err(|_| EncryptionError::BadCredential)?;
-    let device = verify_device_certificate(&identity, certificate)
-        .map_err(|_| EncryptionError::BadCredential)?;
-    Ok((identity, device.device_key))
+    let (account, device) = match basic.identity().as_chunks::<32>() {
+        ([account, device], []) => (account, device),
+        _ => return Err(EncryptionError::BadCredential),
+    };
+    if device.as_slice() != signature_key {
+        return Err(EncryptionError::BadCredential);
+    }
+    Ok((
+        PublicKey::from_bytes(account).map_err(bad)?,
+        PublicKey::from_bytes(device).map_err(bad)?,
+    ))
 }
 
 /// The group id and epoch a commit's framing names, read without any key:
@@ -368,16 +311,14 @@ pub fn key_package_adds(package: &[u8]) -> bool {
         .is_ok_and(|p| fits_beside(&provider, &p, &mut BTreeSet::new()))
 }
 
-/// The identity and the device a key package names, each having signed for
-/// the other: the identity the device's certificate, the device the
-/// package that holds it. `None` for bytes that are no valid key package.
+/// The account and the device a key package names. The device signed it, and
+/// whether it is that account's is for the account's chain to say. `None` for
+/// bytes that are no valid key package.
 pub fn key_package_owner(package: &[u8]) -> Option<(PublicKey, PublicKey)> {
     let provider = Provider::new().ok()?;
     let package = verify_key_package(&provider, package).ok()?;
     let leaf = package.leaf_node();
-    Verified::default()
-        .leaf_owner(leaf.credential(), leaf.signature_key().as_slice())
-        .ok()
+    leaf_owner(leaf.credential(), leaf.signature_key().as_slice()).ok()
 }
 
 /// The welcome cut down to the entries sealed to the key packages
@@ -437,12 +378,13 @@ pub fn message_ref(identity: &PublicKey, nonce: &[u8]) -> [u8; 16] {
     digest[..16].try_into().expect("16 of 32 bytes")
 }
 
-/// A `Sealed` whose signature verifies under the device certificate it
-/// carries, which its identity signed.
+/// A `Sealed` that the device it names signed.
 #[derive(Clone, Debug)]
 pub struct VerifiedSealed {
     /// The channel its signed body names.
     pub channel: u64,
+    /// The account it says it is from. Whether the device is that account's is
+    /// for the account's chain to say.
     pub identity: PublicKey,
     pub device: PublicKey,
     pub epoch: u64,
@@ -469,25 +411,13 @@ pub struct VerifiedSealed {
     pub disappears_after: u32,
 }
 
-/// Checks a message's `Sealed` (its plaintext) on its own: the device
-/// certificate's signature by the identity inside it, and the body's
-/// signature by that device. Says nothing of whether the identity is a
-/// member; the caller judges that by its replay.
+/// Checks a message's `Sealed` (its plaintext) on its own: that the device it
+/// names signed its body. Says nothing of whose that device is; the caller
+/// judges that by the account's chain, and its being a member by its replay.
 pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
-    verify_sealed_by(sealed, &Verified::default())
-}
-
-/// [`verify_sealed`], with the certificates `senders` verified already.
-#[doc(hidden)]
-pub fn verify_sealed_by(
-    sealed: &[u8],
-    senders: &Verified,
-) -> Result<VerifiedSealed, EncryptionError> {
     let sealed = pb::Sealed::decode(sealed).map_err(|_| EncryptionError::Malformed)?;
-    let certificate = sealed
-        .device_certificate
-        .ok_or(EncryptionError::Malformed)?;
-    let (identity, device) = senders.sender(&certificate)?;
+    let key = |bytes: &[u8]| PublicKey::from_bytes(bytes).map_err(|_| EncryptionError::Malformed);
+    let (identity, device) = (key(&sealed.account)?, key(&sealed.device)?);
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
     let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device
@@ -537,36 +467,53 @@ mod tests {
     }
 
     #[test]
-    fn a_certificate_verified_once_still_needs_its_own_leaf_key() {
-        use moose_identity::identity::issue_device_certificate;
-
-        let identity = SigningKey::generate();
-        let device = SigningKey::generate().public();
-        let signed = issue_device_certificate(&identity, device, "", 0);
-        let credential = Credential::from(BasicCredential::new(signed.encode_to_vec()));
-        let verified = Verified::default();
-        let owner = (identity.public(), device);
-        assert_eq!(
-            verified.leaf_owner(&credential, device.as_bytes()).unwrap(),
-            owner
+    fn a_leaf_names_an_account_and_the_device_whose_key_it_has() {
+        let (account, device, other) = (
+            SigningKey::generate().public(),
+            SigningKey::generate().public(),
+            SigningKey::generate().public(),
         );
-        let other = SigningKey::generate().public();
-        assert!(verified.leaf_owner(&credential, other.as_bytes()).is_err());
-
-        for n in 0..MAX_VERIFIED {
-            verified
-                .0
-                .borrow_mut()
-                .insert(Sha256::digest(n.to_be_bytes()).into(), owner);
+        let named = |bytes: Vec<u8>| Credential::from(BasicCredential::new(bytes));
+        let good = named(credential(&account, &device));
+        let owner = leaf_owner(&good, device.as_bytes()).unwrap();
+        assert_eq!(owner, (account, device));
+        let bad = Err(EncryptionError::BadCredential);
+        assert_eq!(leaf_owner(&good, other.as_bytes()), bad);
+        assert_eq!(leaf_owner(&good, &[]), bad);
+        let long = [credential(&account, &device), vec![0]].concat();
+        // Not every 32 bytes are a key.
+        let mut all = (0..=u8::MAX).map(|byte| [byte; 32]);
+        let none = all.find(|key| PublicKey::from_bytes(key).is_err()).unwrap();
+        for bytes in [device.to_vec(), long, Vec::new(), none.repeat(2)] {
+            let key = bytes.last_chunk::<32>().copied().unwrap_or_default();
+            assert_eq!(leaf_owner(&named(bytes), &key), bad);
         }
-        let full = verified.0.borrow().len();
-        let late = SigningKey::generate();
-        let signed = issue_device_certificate(&late, other, "", 0);
-        let credential = Credential::from(BasicCredential::new(signed.encode_to_vec()));
-        assert_eq!(
-            verified.leaf_owner(&credential, other.as_bytes()).unwrap(),
-            (late.public(), other)
-        );
-        assert_eq!(verified.0.borrow().len(), full);
+    }
+
+    #[test]
+    fn a_sealed_message_is_signed_by_the_device_it_names() {
+        let (account, device) = (SigningKey::generate().public(), SigningKey::generate());
+        let body = pb::SealedBody {
+            group_id: 7u64.to_be_bytes().to_vec(),
+            content: Some(pb::Content::default()),
+            ..Default::default()
+        };
+        let sealed = pb::Sealed {
+            body: Some(device.sign(Purpose::Message, body.encode_to_vec())),
+            account: account.to_vec(),
+            device: device.public().to_vec(),
+            ..Default::default()
+        };
+        let opened = verify_sealed(&sealed.encode_to_vec()).unwrap();
+        assert_eq!((opened.identity, opened.device), (account, device.public()));
+        let named = |device: Vec<u8>| {
+            let sealed = pb::Sealed {
+                device,
+                ..sealed.clone()
+            };
+            verify_sealed(&sealed.encode_to_vec()).map(|_| ())
+        };
+        assert_eq!(named(account.to_vec()), Err(EncryptionError::BadMessage));
+        assert_eq!(named(Vec::new()), Err(EncryptionError::Malformed));
     }
 }

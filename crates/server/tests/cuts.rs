@@ -1,8 +1,8 @@
 //! Members of one community whose connections drop, whose apps close at any
 //! moment and come back with what they saved, now and then an older state, and
 //! whose server fails a request here and there: whatever they were at, in the
-//! end everyone is in step, and each message is there once. They also change
-//! their keys, and join and leave a call, in which each then hears all others.
+//! end everyone is in step, and each message is there once. They also come
+//! back on a new device, and join and leave a call, in which each then hears all others.
 //!
 //! What happens follows from a seed: `MOOSE_CUTS=17` runs that one alone, and
 //! `MOOSE_CUTS=100..200` those. Keys and the server's timing are chance, so a
@@ -20,7 +20,7 @@ use common::*;
 use moose_client::{Engine, Event, Intent, Keep, Keys, Signing, rich};
 use moose_core::community::ChannelKind;
 use moose_core::permissions::Permissions;
-use moose_core::secrets::Secrets;
+use moose_e2ee::encryption::HeldKey;
 
 const CODE: &[u8] = b"welcome";
 const NAMES: [&str; 5] = ["ann", "bob", "cat", "dan", "eve"];
@@ -76,9 +76,11 @@ type Key = (u8, [u8; 16]);
 struct App {
     name: &'static str,
     person: Person,
-    document: Signed,
-    /// What moves the member to these keys, until the app is in with them.
-    statement: Option<Signed>,
+    /// On a new device of a member, until the app is in on it.
+    returning: bool,
+    /// The keys of the device before it, which every engine made until then
+    /// is given.
+    held: BTreeMap<u64, Vec<HeldKey>>,
     /// In the call's room, and LiveKit's keyring there: the key it sends by, and
     /// others' by slot.
     in_call: bool,
@@ -140,18 +142,11 @@ struct World {
     story: String,
 }
 
-fn keys(person: &Person, document: &Signed) -> Keys {
+fn keys(person: &Person) -> Keys {
     Keys {
-        secrets: Secrets::first(person.identity.to_seed()),
-        identity: SigningKey::from_seed(&person.identity.to_seed()),
-        device: SigningKey::from_seed(&person.device.to_seed()),
-        document: document.clone(),
-        certificate: issue_device_certificate(
-            &person.identity,
-            person.device.public(),
-            "Laptop",
-            1,
-        ),
+        secrets: person.secrets.clone(),
+        device: same_key(&person.device),
+        account: std::sync::Arc::new(person.state.clone()),
     }
 }
 
@@ -204,14 +199,13 @@ fn failure(id: u64, code: ErrorCode) -> Vec<u8> {
 
 impl App {
     fn new(name: &'static str, person: Person, intent: Intent) -> Self {
-        let document = person.document(1, vec![]);
-        let engine = Engine::new(keys(&person, &document), DOMAIN, intent).unwrap();
+        let engine = Engine::new(keys(&person), DOMAIN, intent).unwrap();
         let state = engine.snapshot();
         App {
             name,
             person,
-            document,
-            statement: None,
+            returning: false,
+            held: BTreeMap::new(),
             in_call: false,
             sends_by: None,
             opens: BTreeMap::new(),
@@ -238,11 +232,13 @@ impl App {
 
     /// An engine with nothing of the community yet.
     fn anew(&self) -> Engine {
-        let intent = match self.statement.clone() {
-            Some(statement) => Intent::Rotate { statement },
-            None => joining(),
+        let intent = match self.returning {
+            true => Intent::SignIn,
+            false => joining(),
         };
-        Engine::new(keys(&self.person, &self.document), DOMAIN, intent).unwrap()
+        let mut engine = Engine::new(keys(&self.person), DOMAIN, intent).unwrap();
+        engine.inherit_keys(self.held.clone());
+        engine
     }
 
     /// Nothing of the connection or of what went on before stays.
@@ -437,7 +433,12 @@ impl World {
         let mut room = false;
         for event in events {
             match event {
-                Event::SignedIn { .. } => a.signed_in = true,
+                Event::SignedIn { member } => {
+                    a.signed_in = true;
+                    // Taken out meanwhile, which a new device has no log to
+                    // tell from: the app says so, and they use an invite.
+                    a.refused |= a.returning && !member;
+                }
                 Event::CallToken { .. } => (a.in_call, room) = (true, true),
                 Event::CallLeft { message, .. } => {
                     let step = self.step;
@@ -875,12 +876,12 @@ impl World {
         self.after(app);
     }
 
-    fn act(&mut self, app: usize) {
+    async fn act(&mut self, app: usize) {
         let now = self.clock();
         match self.dice.below(24) {
             0..=2 => return self.call(app),
             3 if app != 0 && self.apps[app].signed_in && self.apps[app].engine.is_member() => {
-                return self.change_keys(app);
+                return self.change_device(app).await;
             }
             _ => {}
         }
@@ -1040,7 +1041,8 @@ impl World {
         }
         self.tell(app, "joins again");
         let a = &mut self.apps[app];
-        a.statement = None;
+        a.returning = false;
+        a.held.clear();
         a.engine = a.anew();
         self.comes_anew(app);
     }
@@ -1057,31 +1059,19 @@ impl World {
         self.tell_room();
     }
 
-    /// The person signs in on a new device, whose keys take the place of all
-    /// they had.
-    fn change_keys(&mut self, app: usize) {
-        self.tell(app, "changes keys");
-        let now = self.clock();
+    /// The person comes back by the recovery key on a new device, which takes
+    /// the one they had off.
+    async fn change_device(&mut self, app: usize) {
+        self.tell(app, "comes back on a new device");
         let a = &mut self.apps[app];
-        let (identity, device) = (SigningKey::generate(), SigningKey::generate());
-        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-        let (statement, document) = moose_core::identity::rotate_identity(
-            &a.person.recovery,
-            &a.document,
-            &identity,
-            &certificate,
-            now / 1000,
-        )
-        .unwrap();
-        (a.person.identity, a.person.device) = (identity, device);
-        (a.document, a.statement) = (document, Some(statement));
-        let held = a.engine.epoch_keys();
+        // The server and the log may know of steps that this one doesn't.
+        a.person.state = AccountState::clone(a.engine.account());
+        a.person.come_back();
+        let (_, ready) = Client::try_login(&self.server, &a.person).await;
+        ready.unwrap();
+        a.returning = true;
+        a.held = a.engine.epoch_keys();
         a.engine = a.anew();
-        a.engine.inherit_keys(held);
-        // Only the old keys could change those.
-        for m in a.seen.values_mut() {
-            m.mine = false;
-        }
         self.comes_anew(app);
     }
 
@@ -1158,7 +1148,7 @@ impl World {
                     let ms = [30, 400, 3_000, 15_000][self.dice.below(4) as usize];
                     self.pass(ms).await;
                 }
-                67..=80 => self.act(app),
+                67..=80 => self.act(app).await,
                 81..=86 => {
                     if self.apps[app].unsaved {
                         self.apps[app].save();

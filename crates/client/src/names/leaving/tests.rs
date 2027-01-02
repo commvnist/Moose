@@ -11,7 +11,7 @@ use crate::names::place::Place;
 fn a_new_key_is_named_after_a_wait_by_a_member_who_does_not_appear_offline() {
     let mut place = Place::new();
     let (bob, carol) = (place.admit(), place.admit());
-    place.channel(&[&bob, &carol], &[bob.public(), carol.public()]);
+    place.channel(&[&bob, &carol], &[bob.id(), carol.id()]);
     let mut names = Names::default();
     names.set_names_keys(NamesKeys::of(place.community(), [place.first]));
     let now = Place::clock().now_ms;

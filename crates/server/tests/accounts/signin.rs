@@ -1,460 +1,439 @@
-//! What a sign-in alone can't have done: linking, renewing and a move.
+//! Signing in: a device by its key, and what the password or the recovery key
+//! gives to one that isn't on the account yet.
 
 use super::*;
-use moose_core::account::DeviceOrder;
-use moose_core::address::Host;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-fn here() -> Host {
-    Host::parse(DOMAIN).unwrap()
-}
-
-/// `order` signed by `device` over a fresh challenge, as a request carries it.
-pub async fn ordered(http: &Http, device: &SigningKey, order: DeviceOrder<'_>) -> Value {
-    let given = http.post("/v1/account/challenge", json!({})).await;
-    assert_eq!(given.status, 200, "{:?}", given.body);
-    let challenge = B64
-        .decode(given.body["challenge"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let signature = order.sign(device, &here(), &challenge);
-    json!({ "ceremony": given.body["ceremony"], "signature": B64.encode(signature) })
-}
-
-fn with(mut body: Value, more: Value) -> Value {
-    body.as_object_mut()
-        .unwrap()
-        .extend(more.as_object().unwrap().clone());
-    body
-}
-
-fn key(device: &SigningKey) -> String {
-    B64.encode(device.public().to_vec())
-}
-
-/// `device`, signed in as `token`, links the one with the key `new`.
-pub async fn links(http: &Http, token: &str, device: &SigningKey, new: &PublicKey) -> HttpReply {
-    let order = ordered(http, device, DeviceOrder::Link(new)).await;
-    let body = with(json!({ "device_key": B64.encode(new.to_vec()) }), order);
-    http.post_json_as("/v1/account/sessions", token, body).await
-}
-
-pub async fn renew(http: &Http, device: &SigningKey) -> HttpReply {
-    let order = ordered(http, device, DeviceOrder::Renew).await;
-    let body = with(json!({ "device_key": key(device) }), order);
-    http.post("/v1/account/session/renew", body).await
-}
-
-/// The current password, as a request shows it.
-pub async fn password_shown(http: &Http, name: &str, password: &str) -> Value {
-    let (started, state) = password_login_begun(http, name, password).await;
-    let response = B64
-        .decode(started.body["response"].as_str().unwrap())
-        .unwrap();
-    let finished = state.finish(
-        &mut rand_core::OsRng,
-        password.as_bytes(),
-        CredentialResponse::<Suite>::deserialize(&response).unwrap(),
-        ClientLoginFinishParameters::default(),
-    );
-    let finalization = match finished {
-        Ok(finished) => finished.message.serialize().to_vec(),
-        Err(_) => other_finalization(),
-    };
-    let ceremony = &started.body["ceremony"];
-    json!({ "password": { "ceremony": ceremony, "finalization": B64.encode(finalization) } })
-}
-
-/// A server with the account "owner", whose password is "pw", on a laptop
-/// and a phone, both on it for 40 days.
-struct Settled {
-    server: TestServer,
-    http: Http,
-    owner: Person,
-    phone_key: SigningKey,
-    laptop: String,
-    phone: String,
-}
-
-impl Settled {
-    async fn new() -> Self {
-        let server = server().await;
-        let http = Http::new(&server);
-        let owner = Person::new();
-        let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
-        let laptop = token_of(&made);
-        assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
-        let phone_key = SigningKey::generate();
-        let phone = sign_in(&http, &phone_key).await;
-        let own = Self {
-            server,
-            http,
-            owner,
-            phone_key,
-            laptop,
-            phone,
-        };
-        own.put(&own.phone, &own.listing(2, &[&own.phone_key]))
-            .await;
-        own.sql("UPDATE home_accounts SET created_at = now() - interval '40 days'")
-            .await;
-        own.sql(
-            "UPDATE listed_devices SET listed_at = GREATEST(listed_at, now() - interval '40 days')",
-        )
-        .await;
-        own.sql("UPDATE listed_devices SET listed_at = now() - interval '40 days' WHERE isfinite(listed_at)")
-            .await;
-        own
-    }
-
-    fn listing(&self, version: u64, more: &[&SigningKey]) -> pb::Signed {
-        let more: Vec<_> = more.iter().map(|d| d.public()).collect();
-        let address = format!("owner@{DOMAIN}");
-        document_listing(&self.owner, &address, version, &more, &self.owner.recovery)
-    }
-
-    async fn put(&self, token: &str, document: &pb::Signed) {
-        let reply = put_identity(&self.http, token, document).await;
-        assert_eq!(reply.status, 204, "{:?}", reply.body);
-    }
-
-    async fn sql(&self, query: &'static str) {
-        sqlx::query(query).execute(&self.server.pool).await.unwrap();
-    }
-
-    async fn read<T>(&self, query: &'static str) -> T
-    where
-        T: Send + Unpin + sqlx::Type<sqlx::Postgres> + for<'r> sqlx::Decode<'r, sqlx::Postgres>,
-    {
-        sqlx::query_scalar(query)
-            .fetch_one(&self.server.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn me(&self, token: &str) -> u16 {
-        self.http.get_as("/v1/account/me", token).await.status
-    }
-}
-
-async fn sign_in(http: &Http, device: &SigningKey) -> String {
-    let made = password_login_naming(http, "owner", "pw", Some(key(device))).await;
-    let token = token_of(&made);
-    assert_eq!(prove(http, &token, device).await, 204);
-    token
-}
-
-/// The deciding test of "sign-ins end when they should": whatever a sign-in
-/// asks for by itself, it gets none that lasts longer.
 #[tokio::test]
-async fn a_sign_in_alone_makes_no_other_and_lasts_no_longer() {
-    let a = Settled::new().await;
-    let http = &a.http;
-    let theirs = SigningKey::generate();
-    let ends = "SELECT string_agg(expires_at::text, ' ' ORDER BY id) FROM account_sessions";
-    a.sql("UPDATE account_sessions SET expires_at = now() + interval '1 day', used_at = now() - interval '3 days'")
-        .await;
-    let before: String = a.read(ends).await;
-    assert_eq!(a.me(&a.phone).await, 200);
+async fn a_password_gives_a_ticket_and_a_wrong_one_or_unknown_name_fails_alike() {
+    let (server, _, _) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let (bob, _) = register(&http, "bob", "correct horse", invited(b"welcome")).await;
 
-    let bare = json!({ "device_key": key(&theirs) });
-    let refused = http
-        .post_json_as("/v1/account/sessions", &a.phone, bare)
-        .await;
-    assert_eq!(refused.status, 403, "{:?}", refused.body);
-    // Signed by whoever asks to be linked, or for another device.
-    let refused = links(http, &a.phone, &theirs, &theirs.public()).await;
-    assert_eq!(refused.status, 403, "{:?}", refused.body);
-    let other = SigningKey::generate();
-    let order = ordered(http, &a.phone_key, DeviceOrder::Link(&other.public())).await;
-    let body = with(json!({ "device_key": key(&theirs) }), order);
-    let refused = http
-        .post_json_as("/v1/account/sessions", &a.phone, body)
-        .await;
-    assert_eq!(refused.status, 403, "{:?}", refused.body);
-    // Named another device, listed as the identity key can have it.
-    a.put(&a.phone, &a.listing(3, &[&a.phone_key, &theirs]))
-        .await;
-    let named = json!({ "device_key": key(&theirs) });
-    let refused = http
-        .put_as("/v1/account/session", &a.phone, named.clone())
-        .await;
-    assert_eq!(refused.status, 400, "{:?}", refused.body);
-    assert_eq!(renew(http, &theirs).await.status, 401);
-    let order = ordered(http, &theirs, DeviceOrder::Renew).await;
-    let body = with(json!({ "device_key": key(&a.phone_key) }), order);
-    let refused = http.post("/v1/account/session/renew", body).await;
-    assert_eq!(refused.status, 401, "{:?}", refused.body);
-    assert_eq!(a.read::<String>(ends).await, before);
-    assert_eq!(
-        a.read::<i64>("SELECT count(*) FROM account_sessions").await,
-        2
-    );
+    let ok = password_login(&http, "Bob", "correct horse").await;
+    assert_eq!(ok.status, 200, "{ok:?}");
+    assert_eq!(ok.body["name"], "bob");
+    assert_eq!(ok.body["account"], b64(bob.id().to_vec()));
+    let vault = http.get_as("/v1/account/vault", &ok.token()).await;
+    assert_eq!(vault.status, 200, "{vault:?}");
+
+    let wrong = password_login(&http, "bob", "battery staple").await;
+    let unknown = password_login(&http, "nobody", "correct horse").await;
+    assert_eq!(refusal(&wrong), (401, "BAD_SIGNATURE"));
+    assert_eq!(refusal(&unknown), (401, "BAD_SIGNATURE"));
+    assert_eq!(wrong.body["message"], unknown.body["message"]);
+}
+
+/// Each of these would sign in somebody who doesn't hold the device's key.
+#[tokio::test]
+async fn a_device_signs_in_only_with_its_own_key_over_a_fresh_challenge() {
+    let two = Two::new().await;
+    let http = &two.http;
+    let sign = async |body: &Value| http.post("/v1/account/session", body.clone()).await;
+    let revoked = (403, "DEVICE_REVOKED");
+
+    let stranger = two.owner.on(&SigningKey::generate());
+    let refused = sign_in(http, &stranger).await;
+    assert_eq!(refusal(&refused), revoked);
+    // The laptop's key named, and not held.
+    let mut claimed = shown(http, &stranger).await;
+    claimed["device_key"] = json!(key_of(&two.owner.device));
+    assert_eq!(refusal(&sign(&claimed).await), revoked);
+    // Signed by the phone for itself.
+    let mut phones = shown(http, &two.at_phone).await;
+    phones["device_key"] = json!(key_of(&two.owner.device));
+    assert_eq!(refusal(&sign(&phones).await), revoked);
+    // For another account, which isn't here.
+    let other = sign_in(http, &Person::new()).await;
+    assert_eq!(refusal(&other), (404, "NOT_FOUND"));
+    // For another server.
+    let mut elsewhere = shown(http, &two.owner).await;
+    let (ceremony, challenge) = challenge(http).await;
+    let there = moose_core::address::Host::parse("other.example").unwrap();
+    let (device, id) = (&two.owner.device, two.owner.id());
+    let signed = moose_core::account::sign_in(device, &there, &id, &challenge);
+    elsewhere["ceremony"] = ceremony;
+    elsewhere["signature"] = json!(b64(signed));
+    assert_eq!(refusal(&sign(&elsewhere).await), revoked);
+    // The sessions that are there are left alone.
+    assert_eq!(home::me(http, &two.laptop).await, 200);
+    assert_eq!(home::me(http, &two.phone).await, 200);
 
     // An answer is spent, whatever came of it.
-    let order = ordered(http, &a.phone_key, DeviceOrder::Renew).await;
-    let body = with(json!({ "device_key": key(&a.phone_key) }), order);
-    let renewed = http.post("/v1/account/session/renew", body.clone()).await;
-    assert_eq!(renewed.status, 200, "{:?}", renewed.body);
-    let again = http.post("/v1/account/session/renew", body).await;
-    assert_eq!(again.status, 400, "{:?}", again.body);
-
-    // The phone itself links one.
-    let phone = token_of(&renewed);
-    let new = SigningKey::generate();
-    let linked = links(http, &phone, &a.phone_key, &new.public()).await;
-    assert_eq!(linked.status, 200, "{:?}", linked.body);
-    let by: Vec<u8> = a
-        .read("SELECT linked_by FROM account_sessions WHERE linked_by IS NOT NULL")
-        .await;
-    assert_eq!(by, a.phone_key.public().to_vec());
+    let right = shown(http, &two.owner).await;
+    assert_eq!(sign(&right).await.status, 200);
+    assert_eq!(refusal(&sign(&right).await), (400, "NOT_FOUND"));
 }
 
 #[tokio::test]
+async fn a_session_names_the_device_that_signed_in() {
+    let two = Two::new().await;
+    for (token, device) in [(&two.laptop, &two.owner), (&two.phone, &two.at_phone)] {
+        let named: Vec<u8> =
+            sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
+                .bind(hash_of(token))
+                .fetch_one(&two.server.pool)
+                .await
+                .unwrap();
+        assert_eq!(named, device.device.public().to_vec());
+    }
+    let listed = two.http.get_as("/v1/account/sessions", &two.phone).await;
+    let listed = listed.body["sessions"].as_array().unwrap().clone();
+    let current = |s: &Value| (s["device_key"].clone(), s["current"] == true);
+    let mut listed: Vec<_> = listed.iter().map(current).collect();
+    listed.sort_by_key(|(_, current)| *current);
+    let (laptop, phone) = (key_of(&two.owner.device), key_of(&two.at_phone.device));
+    assert_eq!(listed, [(json!(laptop), false), (json!(phone), true)]);
+}
+
+/// A device has one session: each sign-in takes the place of the one before,
+/// so a copied token ends as the device signs in again.
+#[tokio::test]
 async fn a_device_in_use_stays_signed_in_and_a_copied_sign_in_ends() {
-    let a = Settled::new().await;
-    let http = &a.http;
+    let two = Two::new().await;
+    let http = &two.http;
     let row =
         "SELECT id FROM account_sessions WHERE token_hash = (SELECT session FROM push_tokens)";
     sqlx::query(
         "INSERT INTO push_tokens (id, hash, session, created_at)
          VALUES ('\\x0000000000000001', $1, $1, now())",
     )
-    .bind(session_of(&a.phone))
-    .execute(&a.server.pool)
+    .bind(hash_of(&two.phone))
+    .execute(&two.server.pool)
     .await
     .unwrap();
-    let id: i64 = a.read(row).await;
-    let told = async |token: &str| notices(http, token, "sign-in").await.len();
-    let laptops = told(&a.laptop).await;
-    // Two hundred days, a renewal every twenty.
-    let mut phone = a.phone.clone();
+    let id: i64 = two.read(row).await;
+    let told = async |token: &str| notices::told(http, token, "sign-in").await.len();
+    let laptops = told(&two.laptop).await;
+    // Two hundred days, a sign-in every twenty.
+    let mut phone = two.phone.clone();
     for _ in 0..10 {
-        a.sql(
+        two.sql(
             "UPDATE account_sessions SET created_at = created_at - interval '20 days',
                  expires_at = expires_at - interval '20 days', used_at = used_at - interval '20 days'
-             WHERE proved_device <> (SELECT device_key FROM account_sessions ORDER BY id LIMIT 1)",
+             WHERE id = (SELECT max(id) FROM account_sessions)",
         )
         .await;
-        assert_eq!(a.me(&phone).await, 200);
-        let next = renew(http, &a.phone_key).await;
-        assert_eq!(next.status, 200, "{:?}", next.body);
-        assert_eq!(
-            a.me(&phone).await,
-            401,
-            "the copy ends as the device renews"
-        );
-        phone = token_of(&next);
+        assert_eq!(home::me(http, &phone).await, 200);
+        let next = session(http, &two.at_phone).await;
+        assert_eq!(home::me(http, &phone).await, 401, "the copy ends");
+        phone = next;
     }
-    assert_eq!(a.me(&phone).await, 200);
-    assert_eq!(a.read::<i64>(row).await, id, "its pushes go on");
+    assert_eq!(home::me(http, &phone).await, 200);
+    assert_eq!(two.read::<i64>(row).await, id, "its pushes go on");
     assert_eq!(told(&phone).await, 0, "nor is it told of itself");
-    assert_eq!(told(&a.laptop).await, laptops);
+    assert_eq!(told(&two.laptop).await, laptops);
 
     // A copy of one whose device stays away ends after 30 days, in daily use.
-    a.sql("UPDATE account_sessions SET expires_at = expires_at - interval '30 days'")
+    two.sql("UPDATE account_sessions SET expires_at = expires_at - interval '30 days'")
         .await;
-    assert_eq!(a.me(&phone).await, 401);
-    moose_server::account::expire(&a.server.pool).await.unwrap();
-    // The device comes back within 180 days.
-    a.sql("UPDATE account_sessions SET used_at = now() - interval '179 days'")
-        .await;
-    assert_eq!(renew(http, &a.phone_key).await.status, 200);
-    a.sql("UPDATE account_sessions SET used_at = now() - interval '181 days', expires_at = now() - interval '1 day'")
-        .await;
-    assert_eq!(renew(http, &a.phone_key).await.status, 401);
-    moose_server::account::expire(&a.server.pool).await.unwrap();
-    assert_eq!(
-        a.read::<i64>("SELECT count(*) FROM account_sessions").await,
-        0
-    );
-}
-
-fn session_of(token: &str) -> Vec<u8> {
-    use sha2::Digest;
-    sha2::Sha256::digest(B64.decode(token).unwrap()).to_vec()
-}
-
-/// A copied token ends itself, and nothing else of its device.
-#[tokio::test]
-async fn a_token_alone_signs_only_itself_out() {
-    let a = Settled::new().await;
-    let http = &a.http;
-    let path = "/v1/account/sign-out";
-    let theirs = SigningKey::generate();
-    let forged = ordered(http, &theirs, DeviceOrder::SignOut).await;
-    let refused = http.post_json_as(path, &a.phone, forged).await;
-    assert_eq!(refused.status, 403, "{:?}", refused.body);
-    assert_eq!(a.me(&a.phone).await, 200);
-
-    assert_eq!(http.post_as(path, &a.phone).await.status, 204);
-    assert_eq!(a.me(&a.phone).await, 401);
-    let back = renew(http, &a.phone_key).await;
-    assert_eq!(back.status, 200, "{:?}", back.body);
-    assert_eq!(a.me(&token_of(&back)).await, 200);
-}
-
-/// The identity key alone, which a removed device still holds, signs nobody
-/// out here.
-#[tokio::test]
-async fn a_document_from_a_device_not_signed_in_ends_no_sign_in() {
-    let a = Settled::new().await;
-    a.sql("DELETE FROM account_sessions WHERE id = (SELECT min(id) FROM account_sessions)")
-        .await;
-    let (_, ready) = Client::login_with(&a.server, &a.owner, a.listing(3, &[])).await;
-    ready.unwrap();
-    assert_eq!(a.me(&a.phone).await, 200);
-    assert_eq!(renew(&a.http, &a.phone_key).await.status, 401);
-    // Listed again, it goes on.
-    a.put(&a.phone, &a.listing(4, &[&a.phone_key])).await;
-    assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
-}
-
-/// Each way a device goes ends all its sign-ins.
-#[tokio::test]
-async fn a_device_taken_off_by_any_route_does_not_come_back() {
-    for route in ["renewal", "gateway", "sign out", "suspended"] {
-        let a = Settled::new().await;
-        let http = &a.http;
-        // Two of the phone's.
-        sqlx::query(
-            "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
-             VALUES ('\\x01', 'owner', now() + interval '9 days', $1, $1)",
-        )
-        .bind(a.phone_key.public().to_vec())
-        .execute(&a.server.pool)
+    assert_eq!(home::me(http, &phone).await, 401);
+    // The device itself comes back whenever it likes.
+    for days in ["'179 days'", "'181 days'"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE account_sessions SET used_at = now() - interval {days},
+                 expires_at = now() - interval '1 day'"
+        )))
+        .execute(&two.server.pool)
         .await
         .unwrap();
+        moose_server::account::sessions::expire(&two.server.pool)
+            .await
+            .unwrap();
+        session(http, &two.at_phone).await;
+    }
+}
+
+/// What a session asks for by itself gives it none that lasts longer, nor one
+/// for another device.
+#[tokio::test]
+async fn a_session_alone_makes_no_other_and_lasts_no_longer() {
+    let two = Two::new().await;
+    let http = &two.http;
+    let ends = "SELECT string_agg(expires_at::text, ' ' ORDER BY id) FROM account_sessions";
+    two.sql(
+        "UPDATE account_sessions SET expires_at = now() + interval '1 day',
+             used_at = now() - interval '3 days'",
+    )
+    .await;
+    let before: String = two.read(ends).await;
+    assert_eq!(home::me(http, &two.phone).await, 200);
+    // A device let in by it signs in with its own key, and that is told.
+    let mut at_phone = two.at_phone.clone();
+    let theirs = at_phone.another_device();
+    let bare =
+        json!({ "device_key": key_of(&theirs.device), "account": b64(theirs.id().to_vec()) });
+    let refused = http
+        .post_json_as("/v1/account/session", &two.phone, bare)
+        .await;
+    assert_eq!(refused.status, 422, "{refused:?}");
+    assert_eq!(sign_in(http, &theirs).await.status, 403);
+    assert_eq!(two.read::<String>(ends).await, before);
+    let sent = send_newest(http, &two.phone, &at_phone, &[theirs.device.public()]).await;
+    assert_eq!(sent.status, 204, "{sent:?}");
+    assert_eq!(two.read::<String>(ends).await, before);
+    let newest = notices::told(http, &two.laptop, "sign-in").await;
+    assert_eq!(newest[0]["device_key"], key_of(&theirs.device));
+    assert_eq!(newest[0]["by"], key_of(&two.at_phone.device));
+}
+
+/// A step that the device signs itself is how it leaves. A copied token alone
+/// does nothing to the account.
+#[tokio::test]
+async fn a_device_leaves_by_its_own_step_and_its_session_with_it() {
+    let two = Two::new().await;
+    let http = &two.http;
+    let phone = two.phone_key();
+    let leaves = |by: &SigningKey| two.at_phone.draft(by, None, |draft| draft.remove(&phone));
+    let id = two.at_phone.id();
+    let forged = leaves(&SigningKey::generate());
+    let forged = send_step(http, &two.phone, id, &forged, Default::default()).await;
+    assert_eq!(refusal(&forged), (403, "NOT_PERMITTED"));
+    assert_eq!(home::me(http, &two.phone).await, 200);
+    let left = leaves(&two.at_phone.device);
+    let (mut open, _) = Client::login(&two.server, &two.at_phone).await;
+    let sent = send_step(http, &two.phone, id, &left, Default::default()).await;
+    assert_eq!(sent.status, 204, "{sent:?}");
+    assert!(open.closes().await, "its connection");
+    assert_eq!(home::me(http, &two.phone).await, 401);
+    assert_eq!(sign_in(http, &two.at_phone).await.status, 403);
+    assert_eq!(home::me(http, &two.laptop).await, 200);
+}
+
+/// Each way a device goes ends its session, and its key gives no other.
+#[tokio::test]
+async fn a_device_taken_off_by_any_route_does_not_come_back() {
+    for route in ["renewal", "a gateway sign-in", "given", "suspended"] {
+        let mut two = Two::new().await;
+        let http = &two.http;
+        let off = [two.phone_key()];
         match route {
-            "renewal" => {
-                let off = [a.phone_key.public()];
-                let by = By::Password("owner", "pw");
-                let reply = taking_off(http, &a.laptop, &a.owner, &off, by).await;
-                assert_eq!(reply.status, 204, "{:?}", reply.body);
+            "renewal" => take_off(http, &two.laptop, &mut two.owner, &off, "pw").await,
+            "a gateway sign-in" => {
+                two.owner.renew(&off);
+                Client::login(&two.server, &two.owner).await;
             }
-            "gateway" => {
-                let (_, ready) = Client::login_with(&a.server, &a.owner, a.listing(3, &[])).await;
-                ready.unwrap();
-            }
-            "sign out" => {
-                let order = ordered(http, &a.phone_key, DeviceOrder::SignOut).await;
-                let path = "/v1/account/sign-out";
-                let reply = http.post_json_as(path, &a.phone, order).await;
-                assert_eq!(reply.status, 204);
+            "given" => {
+                let (mut client, _) = Client::login(&two.server, &two.owner).await;
+                two.owner.renew(&off);
+                client.give_steps(two.owner.account()).await.unwrap();
             }
             _ => {
                 use moose_server::operator;
-                operator::suspend(&a.server.pool, "owner").await.unwrap();
-                operator::resume(&a.server.pool, "owner").await.unwrap();
+                operator::suspend(&two.server.pool, "owner").await.unwrap();
+                assert_eq!(sign_in(http, &two.at_phone).await.status, 403);
+                operator::resume(&two.server.pool, "owner").await.unwrap();
             }
         }
-        assert_eq!(renew(http, &a.phone_key).await.status, 401, "{route}");
-        assert_eq!(a.me(&a.phone).await, 401, "{route}");
-        let left: i64 = a
-            .read("SELECT count(*) FROM account_sessions WHERE token_hash = '\\x01'")
-            .await;
-        assert_eq!(left, 0, "{route}");
+        assert_eq!(home::me(http, &two.phone).await, 401, "{route}");
+        let again = sign_in(http, &two.at_phone).await;
+        // A suspension takes nothing off.
+        let expected = if route == "suspended" { 200 } else { 403 };
+        assert_eq!(again.status, expected, "{route}: {again:?}");
     }
 }
 
-/// A sign-in of a listed device that showed its key ends only as the device
-/// is taken off, and any other at once.
 #[tokio::test]
-async fn only_a_sign_in_that_showed_no_key_ends_by_itself() {
-    let a = Settled::new().await;
-    let id: i64 = a.read("SELECT min(id) FROM account_sessions").await;
-    let path = format!("/v1/account/sessions/{id}");
-    assert_eq!(a.http.delete_as(&path, &a.phone).await.status, 403);
-    a.sql("UPDATE account_sessions SET proved_device = NULL WHERE id = (SELECT min(id) FROM account_sessions)")
-        .await;
-    assert_eq!(a.http.delete_as(&path, &a.phone).await.status, 204);
+async fn a_removed_device_s_open_connection_is_closed() {
+    let two = Two::new().await;
+    // The laptop has the gateway open. The phone removes it.
+    let (mut laptop, _) = Client::login(&two.server, &two.owner).await;
+    let (mut stays, _) = Client::login(&two.server, &two.at_phone).await;
+    let off = [two.owner.device.public()];
+    let mut at_phone = two.at_phone.clone();
+    take_off(&two.http, &two.phone, &mut at_phone, &off, "pw").await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match laptop.socket.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the removed device's socket is closed within 5 s");
+    assert!(
+        matches!(&closed, Some(Ok(WsMessage::Close(Some(f)))) if f.code == CloseCode::Policy),
+        "expected the removed device's socket closed, got {closed:?}"
+    );
+    stays.head().await;
+}
+
+/// A device that was away while it was taken off learns by which steps, and
+/// can check them itself.
+#[tokio::test]
+async fn a_refused_device_is_shown_the_steps_that_leave_it_out() {
+    let mut two = Two::new().await;
+    let off = [two.phone_key()];
+    take_off(&two.http, &two.laptop, &mut two.owner, &off, "pw").await;
+    let (_, refused) = Client::try_login(&two.server, &two.at_phone).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::DeviceRevoked);
+    let shown = refused.account.unwrap();
+    let chain = AccountState::replay(&shown.steps).unwrap();
+    assert_eq!(chain.head(), two.owner.state.head());
+    assert!(chain.device(&off[0]).is_none());
+    // Anybody reads the same.
+    assert_eq!(chain_of(&two.http, "owner").await.head(), chain.head());
+}
+
+#[tokio::test]
+async fn an_account_s_steps_are_public_for_home_accounts_only() {
+    let server = server().await;
+    let (http, owner, _) = owner_at(&server).await;
+    // By its name in any letter case.
+    for name in ["owner", "Owner"] {
+        assert_eq!(chain_of(&http, name).await.head(), owner.state.head());
+    }
+    let id = b64(owner.id().to_vec());
+    let get = |path: String| http.client.get(http.url(&path)).send();
+    let by_id = get(format!("/.well-known/moose/account/{id}"))
+        .await
+        .unwrap();
+    assert_eq!(by_id.status(), 200);
+    let shown = pb::Account::decode(by_id.bytes().await.unwrap()).unwrap();
+    assert_eq!(shown, owner.account());
+
+    let other = b64(Person::new().id().to_vec());
+    for missing in [
+        "/.well-known/moose/id/nobody".into(),
+        format!("/.well-known/moose/account/{other}"),
+        "/.well-known/moose/account/AAAA".into(),
+    ] {
+        let missing = get(missing).await.unwrap();
+        assert_eq!(missing.status(), 404);
+        // In words: with none it would look like a private server's wall.
+        assert!(!missing.bytes().await.unwrap().is_empty());
+    }
 }
 
 /// The hourly upkeep, which runs at start too.
 #[tokio::test]
-async fn the_server_ends_sign_ins_by_itself() {
-    let a = Settled::new().await;
-    a.sql("UPDATE account_sessions SET expires_at = now() - interval '1 day', used_at = now() - interval '181 days'
-           WHERE id = (SELECT min(id) FROM account_sessions)")
-        .await;
-    a.sql("UPDATE account_sessions SET expires_at = now() - interval '1 day', used_at = now() - interval '179 days'
-           WHERE id = (SELECT max(id) FROM account_sessions)")
-        .await;
-    let server = a.server.restart().await;
-    let http = Http::new(&server);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM account_sessions")
-        .fetch_one(&server.pool)
+async fn the_server_ends_sessions_by_itself() {
+    let two = Two::new().await;
+    for (which, days) in [("min", "'181 days'"), ("max", "'179 days'")] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE account_sessions SET expires_at = now() - interval '1 day',
+                 used_at = now() - interval {days}
+             WHERE id = (SELECT {which}(id) FROM account_sessions)"
+        )))
+        .execute(&two.server.pool)
         .await
         .unwrap();
-    assert_eq!(left, 1);
-    assert_eq!(renew(&http, &a.phone_key).await.status, 200);
-}
-
-#[tokio::test]
-async fn showing_a_key_ends_that_device_s_earlier_sign_ins() {
-    let a = Settled::new().await;
-    let again = sign_in(&a.http, &a.phone_key).await;
-    assert_eq!(a.me(&a.phone).await, 401);
-    assert_eq!(a.me(&again).await, 200);
-}
-
-/// Gone back to, 0.15.2 ends no sign-in renewed here before its time, and
-/// it is renewed again once the server is on this version again.
-#[tokio::test]
-async fn a_renewed_sign_in_holds_on_the_version_before() {
-    let a = Settled::new().await;
-    a.sql(
-        "UPDATE account_sessions SET signed_in_at = signed_in_at - interval '100 days',
-             created_at = created_at - interval '100 days'",
-    )
-    .await;
-    assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
-    // As its `signed_in` looks a token up and moves its end on.
-    let (holds, kept, since): (bool, bool, bool) = sqlx::query_as(
-        "SELECT created_at > now() - interval '90 days' AND expires_at > now(),
-                LEAST(date_trunc('day', now(), 'UTC') + interval '30 days',
-                      created_at + interval '90 days') >= expires_at,
-                signed_in_at < now() - interval '99 days'
-         FROM account_sessions WHERE device_key = $1",
-    )
-    .bind(a.phone_key.public().to_vec())
-    .fetch_one(&a.server.pool)
-    .await
-    .unwrap();
-    assert_eq!((holds, kept, since), (true, true, true));
-    a.sql(
-        "UPDATE account_sessions SET expires_at = LEAST(date_trunc('day', now(), 'UTC')
-             + interval '30 days', created_at + interval '90 days')",
-    )
-    .await;
-    assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
-}
-
-/// A device that comes back after months hears what was done meanwhile.
-#[tokio::test]
-async fn what_was_done_is_told_as_long_as_a_device_may_come_back() {
-    let a = Settled::new().await;
-    let changed = password_change(&a.http, &a.laptop, "owner", "pw", "new").await;
-    assert_eq!(changed.status, 204, "{:?}", changed.body);
-    a.sql("UPDATE account_notices SET at = now() - interval '170 days'")
-        .await;
-    let changed = password_change(&a.http, &a.laptop, "owner", "new", "newer").await;
-    assert_eq!(changed.status, 204, "{:?}", changed.body);
-    assert_eq!(notices(&a.http, &a.phone, "password").await.len(), 2);
-}
-
-/// Each may push out the oldest of too many, which it writes to the account.
-#[tokio::test]
-async fn sign_ins_at_once_do_not_hold_each_other_up() {
-    let a = Settled::new().await;
-    a.sql(
-        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
-         SELECT token_hash || int4send(n), name, now() + interval '1 day', device_key, proved_device
-         FROM account_sessions, generate_series(1, 30) n",
-    )
-    .await;
-    let sign_ins = (0..8).map(|_| password_login(&a.http, "owner", "pw"));
-    for made in futures_util::future::join_all(sign_ins).await {
-        assert_eq!(made.status, 200, "{:?}", made.body);
     }
+    sql(
+        &two.server,
+        "INSERT INTO tickets (token_hash, name, expires_at)
+         VALUES (sha256('gone'), 'owner', now() - interval '1 second'),
+                (sha256('good'), 'owner', now() + interval '1 minute')",
+    )
+    .await;
+    let server = two.server.restart().await;
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device_key FROM account_sessions")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [two.at_phone.device.public().to_vec()]);
+    let tickets: Vec<bool> = sqlx::query_scalar("SELECT token_hash = sha256('good') FROM tickets")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(tickets, [true]);
+    session(&Http::spread(&server), &two.at_phone).await;
+}
+
+#[tokio::test]
+async fn expiry_removes_only_what_expired() {
+    let two = Two::new().await;
+    two.sql(
+        "UPDATE account_sessions SET expires_at = now() - interval '1 second',
+             used_at = now() - interval '181 days'
+         WHERE id = (SELECT max(id) FROM account_sessions)",
+    )
+    .await;
+    moose_server::account::sessions::expire(&two.server.pool)
+        .await
+        .unwrap();
+    let left: Vec<u8> = two.read("SELECT token_hash FROM account_sessions").await;
+    assert_eq!(left, hash_of(&two.laptop));
+    assert_eq!(home::me(&two.http, &two.laptop).await, 200);
+    assert_eq!(home::me(&two.http, &two.phone).await, 401);
+}
+
+#[tokio::test]
+async fn a_session_s_use_is_kept_by_the_day() {
+    let two = Two::new().await;
+    let http = &two.http;
+    // Last used yesterday, a day ahead by a clock since set right, and
+    // earlier today.
+    for (days, written) in [(1, true), (-1, true), (0, false)] {
+        sqlx::query(
+            "UPDATE account_sessions SET signed_in_at = now() - interval '9 days',
+                 used_at = date_trunc('day', now(), 'UTC') - make_interval(days => $1)",
+        )
+        .bind(days)
+        .execute(&two.server.pool)
+        .await
+        .unwrap();
+        let version = "SELECT string_agg(xmin::text, ' ' ORDER BY id) FROM account_sessions";
+        let before: String = two.read(version).await;
+        assert_eq!(home::me(http, &two.laptop).await, 200);
+        let after: String = two.read(version).await;
+        assert_eq!(after != before, written, "{days} days ago");
+        let days_alone: bool = two
+            .read(
+                "SELECT used_at = date_trunc('day', now(), 'UTC')
+                 FROM account_sessions ORDER BY id LIMIT 1",
+            )
+            .await;
+        assert!(days_alone, "{days} days ago");
+    }
+
+    // The list gives a time within the day, never one to come.
+    let day = 86_400;
+    let today = now() as i64 / day * day;
+    sqlx::query("UPDATE account_sessions SET used_at = to_timestamp($1)")
+        .bind((today - 3 * day) as f64)
+        .execute(&two.server.pool)
+        .await
+        .unwrap();
+    let list = async |token: &str| {
+        let reply = http.get_as("/v1/account/sessions", token).await;
+        let listed = reply.body["sessions"].as_array().unwrap().clone();
+        let used = |s: &Value| (s["current"] == true, s["used"].as_i64().unwrap());
+        listed.iter().map(used).collect::<Vec<_>>()
+    };
+    let listed = list(&two.laptop).await;
+    assert!(listed[0].0 && listed[0].1 >= today, "{listed:?}");
+    assert_eq!(listed[1], (false, today - 3 * day + day / 2));
+    // Midday, or midnight until then: it doesn't move along with the clock,
+    // as if someone were there.
+    let listed = list(&two.phone).await;
+    let expected = [today, today + day / 2];
+    assert!(expected.contains(&listed[1].1), "{listed:?}");
+    assert!(listed[1].1 <= now() as i64, "{listed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_ins_at_once_do_not_hold_each_other_up() {
+    let two = Two::new().await;
+    let http = &two.http;
+    let tickets = (0..8).map(|_| password_login(http, "owner", "pw"));
+    let sessions = (0..8).map(|n| {
+        let who = if n % 2 == 0 {
+            &two.owner
+        } else {
+            &two.at_phone
+        };
+        sign_in(http, who)
+    });
+    let (tickets, sessions) = tokio::join!(
+        futures_util::future::join_all(tickets),
+        futures_util::future::join_all(sessions)
+    );
+    for made in tickets.iter().chain(&sessions) {
+        assert_eq!(made.status, 200, "{made:?}");
+    }
+    // One of each device's is left.
+    assert_eq!(sessions_of(&two.server, "owner").await, 2);
 }

@@ -2,6 +2,9 @@
 //! they work together. Each file below holds one part of that.
 
 mod account;
+mod accounts;
+#[cfg(test)]
+mod accounts_tests;
 mod arriving;
 mod calls;
 mod changes;
@@ -42,6 +45,8 @@ use crate::*;
 /// it is given, and [`Engine::take`] gives what to send and show.
 pub struct Engine {
     pub(crate) keys: Keys,
+    /// Whose chain is known to go further than the log has it.
+    accounts: Accounts,
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
@@ -73,14 +78,13 @@ pub struct Engine {
 impl Engine {
     /// An engine for this device on `server_name` (the domain it connects
     /// to), set to `intent`.
-    pub fn new(mut keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
-        keys.renew_certificate();
-        let device = Device::new(
-            SigningKey::from_seed(&keys.device.to_seed()),
-            keys.certificate.clone(),
-        )?;
-        let (identity, device_key) = (keys.identity.public(), keys.device.public());
+    pub fn new(keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
+        let (identity, device_key) = (keys.id(), keys.device.public());
+        let device = Device::new(SigningKey::from_seed(&keys.device.to_seed()), identity)?;
+        let mut accounts = Accounts::default();
+        accounts.goes_to(keys.account.clone());
         Ok(Self {
+            accounts,
             keys,
             device,
             calls: call::Calls::default(),
@@ -155,7 +159,7 @@ impl Engine {
     }
 
     pub fn identity(&self) -> PublicKey {
-        self.keys.identity.public()
+        self.keys.id()
     }
 
     /// This device's key, as LiveKit's participant identity names it.

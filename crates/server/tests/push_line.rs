@@ -35,19 +35,11 @@ impl Phone {
 
     /// Another device of the account `name`.
     async fn again(server: &TestServer, name: &str) -> Self {
-        let token = random();
-        sqlx::query(
-            "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
-        )
-        .bind(Sha256::digest(token).as_slice())
-        .bind(name)
-        .execute(&server.pool)
-        .await
-        .unwrap();
+        let token = session_of_some_device(server, name).await;
         let phone = Self {
             base: format!("http://{}", server.addr),
             http: reqwest::Client::new(),
-            token: B64.encode(token),
+            token,
             line: random().iter().map(|b| format!("{b:02x}")).collect(),
             app: server.app.clone(),
         };

@@ -86,7 +86,7 @@ fn faces(
         rows.filter(move |(_, row)| !is_lost(row.id))
     };
     let mut out = BTreeMap::new();
-    // Nobody takes the word of a device its person removed.
+    // A device its person removed counts up to then.
     let counts =
         |row: &super::device::Row| community.sender_known(&row.sender, &row.device, row.time);
     for ((_, reference), row) in here().filter(|(_, row)| row.kind == Shown::Text && counts(row)) {
@@ -238,7 +238,7 @@ impl World {
                         d.name
                     ));
                 }
-                let me = self.people[d.person].identity.public();
+                let me = self.people[d.person].who.id();
                 if unnamed(s)
                     && self.sight(place).is_none_or(|sight| {
                         let seats = self.seats(place, &sight.now);
@@ -319,7 +319,7 @@ impl World {
     fn seats(&self, place: usize, community: &Community) -> Vec<(usize, PublicKey, &Seat)> {
         let mut out = Vec::new();
         for (i, d) in self.devices.iter().enumerate() {
-            let me = self.people[d.person].identity.public();
+            let me = self.people[d.person].who.id();
             if let Some(seat) = d.seat_of(place)
                 && community.is_member(&me)
             {
@@ -535,9 +535,8 @@ impl World {
                 }
                 let from = (sent.head as usize).min(sight.log.len() - 1);
                 let could = sight.log[from..].iter().any(|at| {
-                    at.get(channel).is_some_and(|who| {
-                        self.people[d.person].keys.iter().any(|k| who.contains(k))
-                    })
+                    at.get(channel)
+                        .is_some_and(|who| who.contains(&self.people[d.person].who.id()))
                 });
                 if !could {
                     wrong.push(format!(

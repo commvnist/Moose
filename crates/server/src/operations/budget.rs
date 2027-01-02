@@ -120,11 +120,4 @@ impl<K: Eq + Hash> Budget<K> {
         spent.truncate(count);
         spent.into_iter().map(|(key, _)| key).collect()
     }
-
-    /// `old` goes on as `new`, with what it spent.
-    pub fn rename(&mut self, old: &K, new: K) {
-        if let Some(spent) = self.each.remove(old) {
-            self.each.insert(new, spent);
-        }
-    }
 }

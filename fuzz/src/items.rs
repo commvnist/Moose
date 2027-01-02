@@ -8,19 +8,22 @@ use moose_crypto::keys::Purpose;
 use moose_crypto::tokens::{Blinded, Class, Token, TokenKey, info};
 use moose_e2ee::bot_commands::{self, CommandSecret};
 use moose_e2ee::report::{self, Listed};
-use moose_identity::account::{self, RecoveryOrder};
+use moose_identity::account;
 use moose_identity::address::Host;
+use moose_identity::chain::consent;
 use moose_identity::inbox::open_item;
+use moose_identity::ways::WayOrder;
 use moose_log::automod;
 use moose_log::community::open_card;
 use moose_proto::Message;
-use moose_proto::v1::{self as pb, Signed};
+use moose_proto::v1::{self as pb, AccountStep, DeviceKind, Signed};
 use sha2::{Digest, Sha256};
 
 use crate::group::CHANNEL;
+use crate::log::{COMMUNITY, start};
 use crate::messages;
 use crate::patch::patched;
-use crate::people::{self, PEOPLE, Person, people};
+use crate::people::{self, PEOPLE, Person, SPARE, people};
 use crate::reach::{reached, read};
 use crate::records::Records;
 use crate::sealing::boxed;
@@ -50,7 +53,13 @@ pub fn items(data: &[u8]) {
         let who = &people()[usize::from(tag / KINDS) % PEOPLE];
         match tag % KINDS {
             INBOX => {
-                let _ = read("inbox item", open_item(&signed_item(bytes)));
+                if let Ok(item) = read("inbox item", open_item(&people::item(bytes))) {
+                    for who in people().iter().filter(|who| item.is_by(who.chain())) {
+                        assert_eq!(item.sender, who.public());
+                        assert_eq!(item.device, who.device.public());
+                        reached("inbox item of theirs");
+                    }
+                }
             }
             REPORT => report(bytes),
             REPORT_KEY => {
@@ -67,7 +76,9 @@ pub fn items(data: &[u8]) {
                     second: Vec::new(),
                 };
                 people::card(&mut card);
-                let _ = read("card", open_card(&card));
+                if let Ok(card) = read("card", open_card(&card)) {
+                    assert!(card.account.is_bot(), "a person's card");
+                }
             }
             COMMAND => {
                 let secret = CommandSecret::from_bytes([31; 32]);
@@ -75,7 +86,7 @@ pub fn items(data: &[u8]) {
                     bot: vec![],
                     sealed: boxed(b"moose.v1 bot command", &secret.public(), bytes),
                 };
-                let sender = who.key.public();
+                let sender = who.public();
                 if bot_commands::open(&secret, &command, CHANNEL, &sender).is_some() {
                     let elsewhere = bot_commands::open(&secret, &command, CHANNEL + 1, &sender);
                     assert_eq!(elsewhere, None, "a command opened in two channels");
@@ -147,28 +158,6 @@ pub fn items(data: &[u8]) {
     }
 }
 
-/// An inbox item, signed by the first device of whom its document names,
-/// which it names where it names none.
-pub fn signed_item(bytes: &[u8]) -> Signed {
-    let mut signed = Signed {
-        body: bytes.to_vec(),
-        signature: vec![],
-        second: Vec::new(),
-    };
-    if let Ok(mut item) = pb::InboxItem::decode(bytes)
-        && let Some(document) = &mut item.sender_document
-        && let Ok(named) = pb::IdentityDocument::decode(document.body.as_slice())
-        && let Some(sender) = people::person(&named.identity_key)
-    {
-        people::document(document);
-        if item.device.is_empty() {
-            item.device = sender.device.public().to_vec();
-        }
-        signed = sender.device.sign(Purpose::InboxItem, item.encode_to_vec());
-    }
-    signed
-}
-
 /// A report's body about `author`'s message, sealed to a moderator's key:
 /// `place` is the channel, the message and its epoch.
 pub fn reported(author: &Person, place: (u64, u64, u64), to: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
@@ -202,15 +191,17 @@ fn report(bytes: &[u8]) {
             sender_device: device.as_bytes(),
             epoch: 1,
         };
-        if let Ok(checked) = report::verify(&body, &listed) {
+        let log = &start(COMMUNITY).state;
+        if let Ok(checked) = report::verify(log, &body, &listed) {
             assert_eq!((checked.channel, checked.device), (body.channel, device));
+            assert_eq!(checked.identity, author.public(), "framed");
             reached("report verified");
         }
     }
 }
 
 /// What a proof is signed over and what it is checked against, both from the
-/// input: it holds for the same server, name, time or subject and no other.
+/// input: it holds for the same server, account and challenge and no other.
 fn proof(choice: u8, bytes: &[u8]) {
     let mut parts = bytes.split(|b| *b == 0xff);
     let mut part = || parts.next().unwrap_or_default();
@@ -218,47 +209,78 @@ fn proof(choice: u8, bytes: &[u8]) {
         let host = Host::parse(&String::from_utf8_lossy(part()));
         (host, part(), part())
     };
-    let ((Ok(host), name, rest), (Ok(other), others, last)) = (side(), side()) else {
+    let ((Ok(host), whose, rest), (Ok(other), others, last)) = (side(), side()) else {
         return;
     };
-    let me = &people()[0];
-    let hash = |token: &[u8]| Sha256::digest(token).to_vec();
-    let (good, same) = match choice % 3 {
+    let person = |n: &[u8]| &people()[usize::from(n.first().copied().unwrap_or(0)) % PEOPLE];
+    let (whose, others) = (person(whose), person(others));
+    let (account, theirs) = (whose.public(), others.public());
+    let (asked, answered) = (Sha256::digest(rest).into(), Sha256::digest(last).into());
+    let same = (&host, account, rest) == (&other, theirs, last);
+    let (device, way) = (&whose.device, &whose.password);
+    let (good, same) = match choice % 5 {
         0 => {
-            let time = |b: &[u8]| b.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
-            let [(name, at), (others, then)] =
-                [(name, rest), (others, last)].map(|(n, t)| (String::from_utf8_lossy(n), time(t)));
-            // Neither a name nor a host holds a NUL (account.rs).
-            if name.contains('\0') || others.contains('\0') {
-                return;
-            }
-            let made = account::sign_member_proof(&me.key, &host, &name, at);
-            let key = me.key.public();
-            let good = account::verify_member_proof(&key, &made, &other, &others, then);
-            (good, (&host, name, at) == (&other, others, then))
+            let made = account::sign_in(device, &host, &account, &asked);
+            let key = device.public();
+            let good = account::verify_sign_in(&key, &made, &other, &theirs, &answered);
+            let by = people()[SPARE].device.public();
+            let good_by = account::verify_sign_in(&by, &made, &other, &theirs, &answered);
+            assert!(good_by.is_err() || by == key, "another device's sign-in");
+            (good.is_ok(), same)
         }
-        1 => {
-            let made = account::sign_session_proof(&me.device, &host, name);
-            let key = me.device.public();
-            let good = account::verify_session_proof(&key, &made, &other, &hash(others));
-            (good, (&host, name) == (&other, others))
+        1 | 2 => {
+            let (order, another) = match choice % 5 {
+                1 => (WayOrder::SignIn, WayOrder::Delete),
+                _ => (WayOrder::Delete, WayOrder::SignIn),
+            };
+            let made = order.sign(way, &host, &account, &asked);
+            let key = way.public();
+            let good = order.verify(&key, &made, &other, &theirs, &answered);
+            let orders = another.verify(&key, &made, &other, &theirs, &answered);
+            assert!(orders.is_err(), "an order serves for another");
+            (good.is_ok(), same)
+        }
+        3 => {
+            let ids = |bytes: &[u8]| -> Vec<i64> {
+                let each = bytes.as_chunks::<8>().0.iter();
+                each.map(|id| i64::from_be_bytes(*id)).collect()
+            };
+            let (ids, seen) = (ids(rest), ids(last));
+            let made = account::sign_notice_answer(device, &host, &ids);
+            let key = others.device.public();
+            let good = account::verify_notice_answer(&key, &made, &other, &seen);
+            (
+                good.is_ok(),
+                (&host, account, ids) == (&other, theirs, seen),
+            )
         }
         _ => {
-            let (device, key) = (me.device.public(), me.key.public());
-            let challenge = [6; 32];
-            let orders = |subject| match rest.len() % 4 {
-                0 => RecoveryOrder::Erase(&device),
-                1 => RecoveryOrder::SignIn(&challenge),
-                2 => RecoveryOrder::Wrap(subject),
-                _ => RecoveryOrder::Delete(&key),
+            // A device that agreed to one account, in a step of another's. The
+            // bot's has its one device.
+            let lent = |n: &[u8]| &people()[SPARE + n.len() % 2].device;
+            let (agreed, added) = (lent(rest), lent(last));
+            let listed = others.chain().device(&added.public()).is_some();
+            if others.chain().is_bot() || listed {
+                return;
+            }
+            let add = pb::AddDevice {
+                consent: consent(&account, agreed),
+                ..people::adding(&added.public(), DeviceKind::App)
             };
-            let recovery = me.recovery.signing_key();
-            let made = orders(rest).sign(&recovery, &host, name);
-            let good = orders(last).verify(&recovery.public(), &made, &other, &hash(others));
-            let same = rest.len() % 4 != 2 || rest == last;
-            (good, same && (&host, name) == (&other, others))
+            let step = AccountStep {
+                add: vec![add],
+                ..others.next_step(&others.device)
+            };
+            let step = people::step(&step.encode_to_vec(), Some(others.chain()));
+            let after = others.chain().apply(&step.expect("its keys are known"));
+            (
+                after.is_ok(),
+                (account, agreed.public()) == (theirs, added.public()),
+            )
         }
     };
-    assert_eq!(good.is_ok(), same, "a proof serves for something else");
-    let _ = read("proof", good);
+    assert_eq!(good, same, "a proof serves for something else");
+    if good {
+        reached("proof");
+    }
 }

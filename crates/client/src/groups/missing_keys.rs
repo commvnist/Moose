@@ -700,7 +700,7 @@ impl Groups {
         mut late: LateAnswer,
     ) -> Option<pb::Content> {
         let now = around.clock.now_ms;
-        let mine = around.keys.identity.public();
+        let mine = around.keys.id();
         let slot = around.seen.slot_of(channel)?;
         let newest = around.seen.slot_newest(slot);
         let request = &late.request;

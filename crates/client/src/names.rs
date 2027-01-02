@@ -24,6 +24,7 @@ mod telling_order;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use moose_core::chain::AccountState;
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_core::names::{KeyId, NamesKey, NamesKeys};
@@ -41,8 +42,8 @@ use telling::Telling;
 pub(crate) struct Around<'a> {
     /// The account's secrets: names keys are made and opened with them.
     pub(crate) secrets: &'a Secrets,
-    /// The identity document, as this device holds it.
-    pub(crate) document: &'a Signed,
+    /// The account, as this device holds it.
+    pub(crate) account: &'a AccountState,
     pub(crate) session: &'a Session,
     /// Which group each channel is in, the log and what follows from it.
     pub(crate) seen: Seen<'a>,

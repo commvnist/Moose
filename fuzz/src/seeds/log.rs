@@ -1,12 +1,12 @@
+use moose_crypto::keys::SigningKey;
 use moose_log::permissions::Permissions;
-use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
-use moose_proto::v1::{self as pb, Signed};
+use moose_proto::v1::{self as pb, AccountStep, DeviceKind, Signed};
 
 use super::Seeds;
 use crate::log::{self, COMMUNITY, GROUP, PROVEN_CODE, SHOWN_CODE, bot_card, ids, input, join};
-use crate::people::{BOT, JOINER, SPARE, people, unsigned};
+use crate::people::{BOT, JOINER, SPARE, adding, people, traces, unsigned, way};
 
 fn id(n: usize) -> Vec<u8> {
     people()[n].id()
@@ -33,8 +33,143 @@ fn roles(member: usize, roles: &[u64]) -> Change {
     })
 }
 
-fn message<M: Message>(message: M) -> Signed {
-    unsigned(&message)
+/// The steps of a person's account that an entry brings.
+fn steps(who: usize, steps: &[AccountStep]) -> Change {
+    Change::Account(pb::Account {
+        account: id(who),
+        steps: steps.iter().map(unsigned).collect(),
+    })
+}
+
+/// How the accounts of members go on.
+fn accounts() -> Seeds {
+    let (me, spare) = (&people()[3], &people()[SPARE].device);
+    let named = |by, name: &str| AccountStep {
+        display_name: name.into(),
+        ..me.next_step(by)
+    };
+    let adds = AccountStep {
+        add: vec![adding(&spare.public(), DeviceKind::Browser)],
+        ..me.next_step(&me.device)
+    };
+    let renewal = |who: usize, way_: &SigningKey| AccountStep {
+        approver: way_.public().to_vec(),
+        password: Some(way(&people()[who].next_password.public())),
+        secrets: Some(traces(&people()[who + 1].secrets, 9)),
+        ..people()[who].next_step(&people()[who].device)
+    };
+    let removal = AccountStep {
+        remove: vec![spare.public().to_vec()],
+        ..renewal(3, &me.password)
+    };
+    let leaves = AccountStep {
+        remove: vec![spare.public().to_vec()],
+        ..me.next_step(spare)
+    };
+    let first = pb::Account {
+        account: me.id(),
+        steps: me.steps(),
+    };
+    // From the first step on, where the log's chain goes another way.
+    let parts = Change::Account(pb::Account {
+        steps: [
+            first.steps,
+            vec![unsigned(&AccountStep {
+                remove: vec![],
+                ..removal.clone()
+            })],
+        ]
+        .concat(),
+        ..first
+    });
+    let recovery = AccountStep {
+        recovery: Some(way(&people()[0].next_recovery.signing_key().public())),
+        ..renewal(0, &people()[0].recovery.signing_key())
+    };
+    let offers = Change::SetCommunity(pb::SetCommunity {
+        offer_to: Some(id(2)),
+        offer_order: Some(Signed::default()),
+        ..Default::default()
+    });
+    let by = |who: usize, device: &SigningKey, change: Change| {
+        let entry = pb::CommunityEntry {
+            device: device.public().to_vec(),
+            change: Some(change),
+            ..Default::default()
+        };
+        (who, 1, entry)
+    };
+    let own = |change| by(3, &me.device, change);
+    let invites = Change::CreateInvite(pb::CreateInvite {
+        code_hash: vec![8; 32],
+        ..Default::default()
+    });
+    let owner = &people()[0].device;
+    vec![
+        (
+            "a device added",
+            log::saying(
+                COMMUNITY,
+                &[
+                    // The new device signs the entry that lists it.
+                    by(
+                        3,
+                        spare,
+                        steps(3, &[named(&me.device, "Else"), adds.clone()]),
+                    ),
+                    by(3, spare, invites),
+                    // Anybody may bring a member's steps.
+                    by(0, owner, steps(3, &[named(spare, "More")])),
+                    own(steps(3, &[leaves])),
+                ],
+            ),
+        ),
+        (
+            "a device taken off",
+            log::saying(
+                COMMUNITY,
+                &[
+                    own(steps(3, &[adds])),
+                    own(steps(3, &[removal])),
+                    own(Change::Leave(pb::Leave {})),
+                ],
+            ),
+        ),
+        (
+            "a renewal wins",
+            log::saying(
+                COMMUNITY,
+                &[
+                    own(steps(3, &[named(&me.device, "Else")])),
+                    by(0, owner, parts),
+                ],
+            ),
+        ),
+        (
+            "a new recovery key",
+            log::saying(
+                COMMUNITY,
+                &[
+                    by(0, owner, steps(0, &[recovery])),
+                    by(0, owner, offers.clone()),
+                ],
+            ),
+        ),
+        (
+            "hand-over",
+            log::saying(
+                COMMUNITY,
+                &[
+                    by(0, owner, offers),
+                    by(
+                        2,
+                        &people()[2].device,
+                        Change::TakeOver(pb::TakeOver { from: id(0) }),
+                    ),
+                ],
+            ),
+        ),
+    ]
 }
 
 /// A name, the log it starts from, and who changes what how much later.
@@ -322,107 +457,6 @@ pub fn entries() -> Seeds {
             ],
         ),
     ];
-    let rotated = pb::IdentityDocument {
-        identity_key: id(SPARE),
-        devices: vec![people()[SPARE].certificate()],
-        ..people()[3].document(2)
-    };
-    out.push((
-        "rotation",
-        COMMUNITY,
-        vec![
-            (
-                3,
-                1,
-                Change::UpdateIdentity(pb::UpdateIdentity {
-                    document: Some(message(pb::IdentityDocument {
-                        devices: vec![],
-                        revoked_devices: vec![people()[3].device.public().to_vec()],
-                        ..people()[3].document(2)
-                    })),
-                }),
-            ),
-            (
-                SPARE,
-                1,
-                Change::RotateIdentity(pb::RotateIdentity {
-                    statement: Some(message(pb::RotationStatement {
-                        old_identity_key: id(3),
-                        new_identity_key: id(SPARE),
-                        issued_at: 5,
-                    })),
-                    new_document: Some(message(rotated)),
-                }),
-            ),
-        ],
-    ));
-    out.push((
-        "dispute",
-        COMMUNITY,
-        [SPARE, SPARE + 1]
-            .into_iter()
-            .map(|new| {
-                let document = pb::IdentityDocument {
-                    identity_key: id(new),
-                    devices: vec![people()[new].certificate()],
-                    ..people()[3].document(2)
-                };
-                (
-                    new,
-                    1,
-                    Change::RotateIdentity(pb::RotateIdentity {
-                        statement: Some(message(pb::RotationStatement {
-                            old_identity_key: id(3),
-                            new_identity_key: id(new),
-                            issued_at: 5,
-                        })),
-                        new_document: Some(message(document)),
-                    }),
-                )
-            })
-            .collect(),
-    ));
-    let recovery_change = message(pb::RecoveryChange {
-        identity_key: id(2),
-        new_recovery: Some(people()[2].next_recovery.public()),
-        issued_at: 9,
-    });
-    out.push((
-        "recovery",
-        COMMUNITY,
-        vec![
-            (
-                2,
-                1,
-                Change::ChangeRecovery(pb::ChangeRecovery {
-                    statement: Some(recovery_change.clone()),
-                }),
-            ),
-            (
-                2,
-                1,
-                Change::UpdateIdentity(pb::UpdateIdentity {
-                    document: Some(message(pb::IdentityDocument {
-                        recovery: Some(people()[2].next_recovery.public()),
-                        recovery_changes: vec![recovery_change],
-                        ..people()[2].document(2)
-                    })),
-                }),
-            ),
-        ],
-    ));
-    out.push((
-        "hand-over",
-        COMMUNITY,
-        vec![
-            owner(Change::SetCommunity(pb::SetCommunity {
-                offer_to: Some(id(2)),
-                offer_order: Some(Signed::default()),
-                ..Default::default()
-            })),
-            (2, 1, Change::TakeOver(pb::TakeOver { from: id(0) })),
-        ],
-    ));
     out.push((
         "starting over",
         COMMUNITY,
@@ -483,19 +517,26 @@ pub fn entries() -> Seeds {
         member: id(3),
         ..Default::default()
     });
-    let naming = log::naming(
-        COMMUNITY,
-        &[
-            (0, 1, named("Moose"), None),
-            (0, 1, kicked, step(1, &[0])),
-            (1, 1, named("Elk"), step(2, &[1])),
-            (1, 1, named("Deer"), step(3, &[2, 0])),
-        ],
-    );
+    let naming = [
+        (0, named("Moose"), None),
+        (0, kicked, step(1, &[0])),
+        (1, named("Elk"), step(2, &[1])),
+        (1, named("Deer"), step(3, &[2, 0])),
+    ];
+    let naming = naming.map(|(who, change, names_key)| {
+        let entry = pb::CommunityEntry {
+            change: Some(change),
+            names_key,
+            ..Default::default()
+        };
+        (who, 1, entry)
+    });
+    let naming = log::saying(COMMUNITY, &naming);
     let inputs = out.into_iter();
     inputs
         .map(|(name, which, changes)| (name, input(which, &changes)))
         .chain([("names-keys", naming)])
+        .chain(accounts())
         .map(|(name, bytes)| {
             for (n, result) in log::entry(&bytes).into_iter().enumerate() {
                 if let Err(e) = result {

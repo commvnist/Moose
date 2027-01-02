@@ -46,8 +46,6 @@ pub(crate) struct Restoring {
     /// How often it was looked for.
     join_looks: usize,
     differs: bool,
-    /// Other keys took the place of this member's there.
-    pub(crate) replaced: bool,
     /// The server's log, being read back to where it parts from this one,
     /// and whether it was on this connection.
     pub(crate) split: Option<split::Split>,
@@ -62,6 +60,9 @@ pub(crate) struct Restoring {
     /// The person starts over from there.
     pub(crate) starting: Option<starting::Starting>,
     lost_known: starting::Lost,
+    /// The entry after which this account's steps were last handed in to a
+    /// log that went on, on this connection.
+    steps_given_at: Option<moose_core::community::Hash>,
     /// The slots whose group the server lost, until a group holds this
     /// device there again.
     lost: BTreeSet<Id>,
@@ -77,6 +78,7 @@ impl Restoring {
         self.split_looked = false;
         self.split_at = None;
         self.unreadable = false;
+        self.steps_given_at = None;
         self.starting_disconnected();
     }
 }
@@ -100,10 +102,6 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn seem_giving_back(&mut self) {
         self.restoring.seem_giving();
-    }
-
-    pub(crate) fn set_restoring_replaced(&mut self, replaced: bool) {
-        self.restoring.replaced = replaced;
     }
 }
 
@@ -150,16 +148,8 @@ impl Engine {
         self.restoring.restores_no_more();
     }
 
-    pub(crate) fn look_for_join(&mut self) {
-        self.with_restoring(|restoring, host| restoring.look_for_join(host));
-    }
-
     pub(crate) fn join_still_lost(&mut self) {
         self.with_restoring(|restoring, host| restoring.join_still_lost(host));
-    }
-
-    pub(crate) fn give_own_keys(&mut self, head: &pb::Head) {
-        self.with_restoring(|restoring, host| restoring.give_own_keys(host, head));
     }
 
     pub(crate) fn join_found(&mut self, e: pb::Entries) {

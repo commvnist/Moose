@@ -3,75 +3,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::spoiling::Spoiling;
 use super::*;
-use moose_crypto::keys::Signer;
-use moose_identity::address::Address;
-use moose_identity::identity::verify_device_certificate;
-use moose_identity::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-};
+use moose_identity::testing::Person;
 use moose_log::community::{Applied, sign_entry};
+use moose_log::testing::steps;
 use moose_mls_wire::encryption::leaf_key;
 use moose_proto::v1::community_entry::Change;
 use openmls_traits::OpenMlsProvider;
 
-/// A person with one device.
-struct Person {
-    identity: SigningKey,
-    device: SigningKey,
-    certificate: Signed,
-    recovery: RecoveryKey,
+/// A person's device as the groups know it.
+trait InGroups {
+    fn device_key(&self) -> PublicKey;
+    fn device(&self) -> Device;
 }
 
-impl Person {
-    fn new() -> Self {
-        let identity = SigningKey::generate();
-        let device = SigningKey::generate();
-        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-        Self {
-            identity,
-            device,
-            certificate,
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    fn id(&self) -> PublicKey {
-        self.identity.public()
-    }
-
-    /// Signs as this person's device.
-    fn signer(&self) -> Signer<'_> {
-        Signer {
-            account: self.id(),
-            device: &self.device,
-        }
-    }
-
+impl InGroups for Person {
     fn device_key(&self) -> PublicKey {
         self.device.public()
     }
 
     fn device(&self) -> Device {
-        Device::new(
-            SigningKey::from_seed(&self.device.to_seed()),
-            self.certificate.clone(),
-        )
-        .unwrap()
+        device_of(&self.device, self.id())
     }
+}
 
-    fn document(&self) -> Signed {
-        sign_document(
-            &self.identity,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![self.certificate.clone()],
-                revoked: vec![],
-                version: 1,
-            },
-        )
-    }
+/// The device whose key is `key`, which names `account` as its own.
+fn device_of(key: &SigningKey, account: PublicKey) -> Device {
+    Device::new(SigningKey::from_seed(&key.to_seed()), account).unwrap()
 }
 
 struct Log {
@@ -83,7 +40,7 @@ impl Log {
     fn found(owner: &Person) -> Self {
         let change = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(owner.document()),
+            steps: owner.state.signed(),
             ..Default::default()
         });
         let first = sign_entry(owner.signer(), 0, None, 1000, change);
@@ -130,7 +87,7 @@ impl Log {
             person,
             Change::Join(pb::Join {
                 invite_code: code,
-                identity_document: Some(person.document()),
+                steps: person.state.signed(),
                 ..Default::default()
             }),
         );
@@ -232,18 +189,6 @@ fn group_of(
 // -- Readers ------------------------------------------------------------------
 
 #[test]
-fn a_groups_members_are_verified_once() {
-    let owner = Person::new();
-    let mut log = Log::found(&owner);
-    let channel = log.channel(&owner);
-    let head = log.readers(channel).head;
-    let group = owner.device().create_group(channel, 0, head).unwrap();
-    assert!(group.verified.cached_certificates() == 0);
-    assert_eq!(group.members(), [(owner.id(), owner.device_key())]);
-    assert_eq!(group.verified.cached_certificates(), 1);
-}
-
-#[test]
 fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permission() {
     let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
     let mut log = Log::found(&owner);
@@ -274,7 +219,7 @@ fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permiss
     let readers = log.readers(channel);
     assert!(!readers.devices.contains_key(&carol.device_key()));
 
-    // A newer document's devices replace the joined one's.
+    // The devices of a newer chain replace the joined one's.
     let replacement = SigningKey::generate().public();
     let readers = Readers::of_channel(&log.state, channel, &|id| {
         (*id == bob.id()).then(|| vec![replacement])
@@ -284,31 +229,16 @@ fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permiss
 }
 
 #[test]
-fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certified() {
-    let (owner, bob) = (Person::new(), Person::new());
+fn a_device_the_log_took_off_is_no_reader() {
+    let (owner, mut bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     let channel = log.channel(&owner);
-    let phone = SigningKey::generate().public();
-    let certificate = issue_device_certificate(&bob.identity, phone, "Phone", 2);
-    let listing = moose_identity::identity::next_document(&bob.identity, &bob.document(), |c| {
-        moose_identity::identity::add_device(c, &certificate)
-    })
-    .unwrap();
-    let update = |document: &Signed| {
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document.clone()),
-        })
-    };
-    log.by(&bob, update(&listing));
+    let phone = bob.add_device().public();
+    log.by(&bob, steps(&bob, 1));
     assert_eq!(log.readers(channel).devices.get(&phone), Some(&bob.id()));
-
-    // The revoked list alone rules: this document keeps the phone's
-    // certificate, which revoking a device drops as well.
-    let revoking =
-        moose_identity::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone))
-            .unwrap();
-    log.by(&bob, update(&revoking));
+    bob.remove(&phone);
+    log.by(&bob, steps(&bob, 2));
     let readers = log.readers(channel);
     assert!(
         !readers.devices.contains_key(&phone),
@@ -708,8 +638,8 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
         EncryptionError::BadMessage
     );
 
-    // A member who signs with their own device but presents another
-    // device's certificate is caught by the signature.
+    // A member who signs with their own device but names another one is
+    // caught by the signature.
     let epoch = owner_group.epoch();
     let key = confirmed(owner_group.epoch_keys())[&epoch];
     let envelope = envelope_by(
@@ -717,7 +647,7 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
         &1u64.to_be_bytes(),
         epoch,
         &bob.device,
-        &owner.certificate,
+        (owner.id(), owner.device_key()),
         text("I am the owner"),
     );
     assert_eq!(
@@ -727,15 +657,8 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
 }
 
 #[test]
-fn a_device_refuses_a_certificate_for_another_key_and_a_ciphertext_over_64_kib() {
-    let person = Person::new();
-    let other = SigningKey::generate();
-    assert_eq!(
-        Device::new(other, person.certificate.clone()).err(),
-        Some(EncryptionError::BadCredential)
-    );
-
-    let device = person.device();
+fn a_device_refuses_a_ciphertext_over_64_kib() {
+    let device = Person::new().device();
     let group = device
         .create_group(
             1,
@@ -790,43 +713,25 @@ fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
         assert_eq!(body(&opened).len(), n);
     }
     // The least there is, with the room for who wrote it.
-    assert_eq!(sizes.first(), Some(&1024));
+    assert_eq!(sizes.first(), Some(&MIN_CIPHERTEXT_BYTES));
     assert!(sizes.contains(&MAX_CIPHERTEXT_BYTES), "{sizes:?}");
 }
 
 /// The server sees how long a message is. Someone with a picture, one without
-/// and a bot, whose certificate says less, write the same text at the same
+/// and one whose account has had many secrets write the same text at the same
 /// length, whatever it says and whatever log entry goes with it.
 #[test]
 fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
-    use moose_identity::identity::issue_own_certificate;
     let head = Head {
         sequence: 0,
         hash: [0; 32],
     };
-    let identity = SigningKey::generate();
-    let own = SigningKey::generate();
-    let lists = Some(vec![1; 48]);
     let at = 1_750_000_000;
-    let secrets = moose_identity::secrets::Secrets::generate();
-    let certificate = issue_own_certificate(
-        &identity,
-        &secrets,
-        own.public(),
-        "Firefox on Linux",
-        at,
-        lists,
-    );
-    let home = || Device::new(SigningKey::from_seed(&own.to_seed()), certificate.clone()).unwrap();
+    let someone = Person::new();
     // Each with whether their texts bring a key to a picture and description.
-    let mut writers = vec![(home(), false), (home(), true)];
-    let plain = || {
-        let certificate = issue_device_certificate(&identity, own.public(), "", 0);
-        Device::new(SigningKey::from_seed(&own.to_seed()), certificate).unwrap()
-    };
-    writers.extend([(plain(), false), (plain(), true)]);
-    // And one whose account has had many secrets.
-    let mut late = home();
+    let mut writers = vec![(someone.device(), false), (someone.device(), true)];
+    writers.push((Person::new().device(), false));
+    let mut late = someone.device();
     late.carry_secret(u64::MAX);
     writers.push((late, true));
     let groups: Vec<_> = writers
@@ -1211,7 +1116,8 @@ fn sealed_under(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &
     };
     let sealed = pb::Sealed {
         body: Some(device.key.sign(Purpose::Message, signed.encode_to_vec())),
-        device_certificate: Some(device.certificate.clone()),
+        account: device.identity.to_vec(),
+        device: device.key.public().to_vec(),
         padding: Vec::new(),
     };
     enveloped(&sealed.encode_to_vec(), channel, epoch, key)
@@ -1230,7 +1136,8 @@ fn sealed_with(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &s
     };
     let sealed = pb::Sealed {
         body: Some(device.key.sign(Purpose::Message, signed.encode_to_vec())),
-        device_certificate: Some(device.certificate.clone()),
+        account: device.identity.to_vec(),
+        device: device.key.public().to_vec(),
         padding: Vec::new(),
     };
     enveloped(&sealed.encode_to_vec(), channel, epoch, key)
@@ -1293,7 +1200,11 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
     // The owner's honest answer still counts, and the old text opens.
     assert!(n.owner_answers(&secret, &request) >= 1);
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     // Proven by the text it opened, the owner's key is the one held and
@@ -1304,7 +1215,11 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
     );
     assert_eq!(n.dave_asks_bob(20), Some(old_epoch));
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -1325,7 +1240,11 @@ fn however_many_keys_one_member_makes_up_the_right_one_is_tried_and_held() {
             assert!(n.owner_answers(&secret, &request) >= 1);
         }
         assert_eq!(
-            body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+            body(
+                &n.bob_group
+                    .open_history(&n.before, old_epoch, |_| true)
+                    .unwrap()
+            ),
             "before bob"
         );
         assert_eq!(
@@ -1348,7 +1267,11 @@ fn another_members_text_sealed_again_under_a_wrong_key_confirms_nothing_and_does
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, wrong);
     // The owner's signature commits to the owner's key, not Carol's.
-    assert!(n.bob_group.open_history(&resealed, old_epoch).is_err());
+    assert!(
+        n.bob_group
+            .open_history(&resealed, old_epoch, |_| true)
+            .is_err()
+    );
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     assert!(held_keys(&n.bob_group, old_epoch).is_empty());
 }
@@ -1368,9 +1291,14 @@ fn a_told_key_opens_what_is_marked_with_it_and_says_nothing_of_who_wrote_that() 
     let right = confirmed(n.owner_group.epoch_keys())[&old];
     let carol = n.carol.identity();
     let bob = &mut n.bob_group;
-    assert!(bob.open_told(&n.before, old, &wrong, carol).is_err());
+    assert!(
+        bob.open_told(&n.before, old, (&wrong, carol), |_| true)
+            .is_err()
+    );
     assert!(held_keys(bob, old).is_empty());
-    let opened = bob.open_told(&n.before, old, &right, carol).unwrap();
+    let opened = bob
+        .open_told(&n.before, old, (&right, carol), |_| true)
+        .unwrap();
     assert_eq!(
         (body(&opened), opened.identity),
         ("before bob", n.owner.identity())
@@ -1379,13 +1307,15 @@ fn a_told_key_opens_what_is_marked_with_it_and_says_nothing_of_who_wrote_that() 
     assert_eq!(bob.own_keys(channel, old), [right]);
     // One she made up opens what she sealed with it, as hers.
     let made_up = marked(&sealed_with(&n.carol, channel, old, wrong, "apart"), wrong);
-    assert!(bob.open_history(&made_up, old).is_err());
-    let opened = bob.open_told(&made_up, old, &wrong, carol).unwrap();
+    assert!(bob.open_history(&made_up, old, |_| true).is_err());
+    let opened = bob
+        .open_told(&made_up, old, (&wrong, carol), |_| true)
+        .unwrap();
     assert_eq!((body(&opened), opened.identity), ("apart", carol));
     assert_eq!(bob.own_keys(channel, old), [right]);
     assert!(bob.holds_key(channel, old, &wrong));
     assert_eq!(
-        body(&bob.open_history(&n.before, old).unwrap()),
+        body(&bob.open_history(&n.before, old, |_| true).unwrap()),
         "before bob"
     );
 }
@@ -1401,7 +1331,7 @@ fn a_text_marked_with_another_key_than_it_is_sealed_with_opens_nowhere() {
     let bob = &mut n.bob_group;
     for key in [one, other] {
         assert!(
-            bob.open_told(&marked(&text, other), old, &key, carol)
+            bob.open_told(&marked(&text, other), old, (&key, carol), |_| true)
                 .is_err()
         );
     }
@@ -1409,15 +1339,21 @@ fn a_text_marked_with_another_key_than_it_is_sealed_with_opens_nowhere() {
     let plaintext = pb::Envelope::decode(text.as_slice()).unwrap();
     let plaintext = opened_by(&plaintext, &one).unwrap().0;
     let again = marked(&enveloped(&plaintext, channel, old, other), other);
-    assert!(bob.open_told(&again, old, &other, carol).is_err());
+    assert!(
+        bob.open_told(&again, old, (&other, carol), |_| true)
+            .is_err()
+    );
     // What says nothing of its key, as before marks were made, is told none.
-    assert!(bob.open_told(&text, old, &one, carol).is_err());
+    assert!(bob.open_told(&text, old, (&one, carol), |_| true).is_err());
     assert!(held_keys(bob, old).is_empty());
     // Whoever holds the key by other ways is no less strict.
     bob.adopt_channel_keys(channel, vec![HeldKey::confirmed(old, one)]);
-    assert!(bob.open_history(&marked(&text, other), old).is_err());
-    assert!(bob.open_history(&text, old).is_ok());
-    assert!(bob.open_history(&marked(&text, one), old).is_ok());
+    assert!(
+        bob.open_history(&marked(&text, other), old, |_| true)
+            .is_err()
+    );
+    assert!(bob.open_history(&text, old, |_| true).is_ok());
+    assert!(bob.open_history(&marked(&text, one), old, |_| true).is_ok());
 }
 
 #[test]
@@ -1441,7 +1377,9 @@ fn a_told_key_takes_the_place_of_none_that_opened_a_text() {
     let keys = held.iter().map(|k| HeldKey::confirmed(old, *k));
     bob.adopt_channel_keys(channel, keys.collect());
     let right = confirmed(n.owner_group.epoch_keys())[&old];
-    let opened = bob.open_told(&n.before, old, &right, carol).unwrap();
+    let opened = bob
+        .open_told(&n.before, old, (&right, carol), |_| true)
+        .unwrap();
     assert_eq!(body(&opened), "before bob");
     assert_eq!(held_keys(bob, old), held);
 }
@@ -1475,17 +1413,48 @@ fn a_text_from_a_version_without_key_commitments_opens_but_confirms_no_key() {
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, right);
     assert_eq!(
-        body(&n.bob_group.open_history(&legacy, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&legacy, old_epoch, |_| true)
+                .unwrap()
+        ),
         "from 0.4.0"
     );
     assert_eq!(held_keys(&n.bob_group, old_epoch), vec![right]);
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     // A text whose body commits to the key confirms it.
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(n.bob_group.holds_confirmed_key(channel, old_epoch));
+}
+
+/// Whoever names an account it isn't of, or was taken off, shows nothing by
+/// what it signed. The text itself opens, for the caller to drop.
+#[test]
+fn a_text_by_a_device_its_account_does_not_list_confirms_no_key() {
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let (old, channel) = (n.old_epoch, n.bob_group.name());
+    let right = confirmed(n.owner_group.epoch_keys())[&old];
+    let (secret, ask, _) = n.bob_asks();
+    n.carol_answers(&secret, &ask, right);
+    let carol = n.carol.identity();
+    let bob = &mut n.bob_group;
+    let opened = bob.open_history(&n.before, old, |_| false).unwrap();
+    assert_eq!(body(&opened), "before bob");
+    assert!(held_keys(bob, old).is_empty());
+    let told = bob.open_told(&n.before, old, (&right, carol), |_| false);
+    assert_eq!(body(&told.unwrap()), "before bob");
+    assert!(held_keys(bob, old).is_empty());
+    bob.open_history(&n.before, old, |o| o.identity == n.owner.identity())
+        .unwrap();
+    assert_eq!(held_keys(bob, old), vec![right]);
+    assert!(bob.holds_confirmed_key(channel, old));
 }
 
 #[test]
@@ -1501,11 +1470,15 @@ fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowh
     let channel = n.bob_group.name();
     let planted = sealed_under(&n.carol, channel, old_epoch, wrong, "planted");
     assert_eq!(
-        body(&n.bob_group.open_history(&planted, now).unwrap()),
+        body(&n.bob_group.open_history(&planted, now, |_| true).unwrap()),
         "planted"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert_eq!(
@@ -1515,7 +1488,11 @@ fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowh
     // What Bob passes on opens the old text, and holds no key of Carol's.
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(!held_keys(&n.dave_group, old_epoch).contains(&wrong));
@@ -1540,11 +1517,19 @@ fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_co
     // Carol's key, which she alone vouches for; so does the owner's text
     // with the owner's key.
     assert_eq!(
-        body(&n.bob_group.open_history(&planted, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&planted, old_epoch, |_| true)
+                .unwrap()
+        ),
         "planted"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert!(
@@ -1554,14 +1539,22 @@ fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_co
     // Bob passes on both, so Dave opens the owner's text.
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 
     // Carol's honest text of the time opens with the owner's key, which
     // she did not vouch for: it is confirmed, and only it is passed on.
     assert_eq!(
-        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&carol_then, old_epoch, |_| true)
+                .unwrap()
+        ),
         "carol then"
     );
     assert!(
@@ -2102,18 +2095,14 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
 }
 
 #[test]
-fn a_key_package_whose_certificate_names_another_identity_is_not_added() {
+fn a_key_package_that_names_another_account_is_not_added() {
     let (owner, bob, mallory) = (Person::new(), Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     let channel = log.channel(&owner);
     let readers = log.readers(channel);
-    // Mallory certifies bob's device key under her own identity (she
-    // learnt the seed here only to build the package; the point is the
-    // certificate's identity).
-    let bob_key = SigningKey::from_seed(&bob.device.to_seed());
-    let certificate = issue_device_certificate(&mallory.identity, bob_key.public(), "Stolen", 1);
-    let impostor = Device::new(bob_key, certificate).unwrap();
+    // Bob's device, which bob's account lists, names mallory's.
+    let impostor = device_of(&bob.device, mallory.id());
     let package = impostor.key_package().unwrap();
     let owner_device = owner.device();
     let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
@@ -2189,17 +2178,17 @@ fn a_keyring_cannot_replace_an_epoch_key_the_device_already_holds() {
 }
 
 #[test]
-fn a_leaf_presenting_another_devices_certificate_with_its_own_key_is_not_added() {
+fn a_leaf_that_names_another_device_than_its_own_key_is_not_added() {
     let (owner, bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     let channel = log.channel(&owner);
     let readers = log.readers(channel);
-    // Mallory's key signs a key package that carries bob's certificate.
+    // Mallory's key signs a key package that names bob and his device.
     let mallory = SigningKey::generate();
     let provider = Provider::new().unwrap();
     let credential = CredentialWithKey {
-        credential: BasicCredential::new(bob.certificate.encode_to_vec()).into(),
+        credential: BasicCredential::new(credential(&bob.id(), &bob.device_key())).into(),
         signature_key: mallory.public().to_vec().into(),
     };
     let bundle = KeyPackage::builder()
@@ -2278,12 +2267,10 @@ fn a_commit_whose_update_path_moves_a_leaf_to_a_device_the_log_does_not_entitle_
     let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
     let (bob_device, mut bob_group) = joined.pop().unwrap();
 
-    // Bob's identity certifies a new device that his document never lists,
-    // and his leaf moves to it.
+    // Bob's leaf moves to a device that his account doesn't list.
     let unlisted = SigningKey::generate();
-    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
     let credential = CredentialWithKey {
-        credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+        credential: BasicCredential::new(credential(&bob.id(), &unlisted.public())).into(),
         signature_key: unlisted.public().to_vec().into(),
     };
     let bundle = bob_group
@@ -2309,14 +2296,14 @@ fn a_commit_whose_update_path_moves_a_leaf_to_a_device_the_log_does_not_entitle_
 }
 
 /// An envelope at `epoch` of `group`, sealed with `key` and signed by
-/// `signer` presenting `certificate`, built by hand as a device holding a
-/// leaked or stale key could.
+/// `signer`, which says it is of the account and the device `named`: built by
+/// hand as a device holding a leaked or stale key could.
 fn envelope_by(
     key: &[u8; 32],
     group_id: &[u8],
     epoch: u64,
     signer: &SigningKey,
-    certificate: &Signed,
+    named: (PublicKey, PublicKey),
     content: pb::Content,
 ) -> Vec<u8> {
     let body = pb::SealedBody {
@@ -2330,7 +2317,8 @@ fn envelope_by(
     };
     let sealed = pb::Sealed {
         body: Some(signer.sign(Purpose::Message, body.encode_to_vec())),
-        device_certificate: Some(certificate.clone()),
+        account: named.0.to_vec(),
+        device: named.1.to_vec(),
         padding: Vec::new(),
     };
     let nonce = [7u8; 24];
@@ -2464,7 +2452,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
         &1u64.to_be_bytes(),
         epoch,
         &bob.device,
-        &bob.certificate,
+        (bob.id(), bob.device_key()),
         text("let me in"),
     );
     assert_eq!(
@@ -2551,7 +2539,6 @@ fn a_commit_carrying_an_update_proposal_to_a_device_the_log_does_not_entitle_is_
     let (bob_device, mut bob_group) = joined.pop().unwrap();
 
     let unlisted = SigningKey::generate();
-    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
     let (proposal, _) = bob_group
         .mls
         .propose_self_update_with_new_signer(
@@ -2560,7 +2547,8 @@ fn a_commit_carrying_an_update_proposal_to_a_device_the_log_does_not_entitle_is_
             NewSignerBundle {
                 signer: &DeviceSigner(&unlisted),
                 credential_with_key: CredentialWithKey {
-                    credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+                    credential: BasicCredential::new(credential(&bob.id(), &unlisted.public()))
+                        .into(),
                     signature_key: unlisted.public().to_vec().into(),
                 },
             },
@@ -2613,33 +2601,139 @@ fn a_commit_carrying_an_update_proposal_to_a_device_the_log_does_not_entitle_is_
     assert_eq!(carol_group.epoch(), epoch);
 }
 
+/// Devices that each name an account they aren't of, and how: `bob`, a member,
+/// lets in a phone and takes it off again.
+fn made_up_accounts(
+    log: &mut Log,
+    owner: &Person,
+    bob: &mut Person,
+) -> [(&'static str, Device); 4] {
+    let phone = bob.add_device();
+    log.by(bob, steps(bob, 1));
+    bob.remove(&phone.public());
+    log.by(bob, steps(bob, 2));
+    let (stranger, new) = (Person::new(), SigningKey::generate());
+    [
+        ("an account that isn't there", stranger.device()),
+        ("a member who doesn't list it", device_of(&new, bob.id())),
+        ("whom it was taken off", device_of(&phone, bob.id())),
+        ("another than its own", device_of(&bob.device, owner.id())),
+    ]
+}
+
+/// Anybody can make a leaf that names any account. It is held against the log
+/// wherever one comes in.
 #[test]
-fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_is_refused() {
-    let (owner, bob) = (Person::new(), Person::new());
+fn leaf_with_made_up_account_is_refused() {
+    let (owner, mut bob) = (Person::new(), Person::new());
+    let (carol, dave, erin) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&bob, &carol, &dave, &erin] {
+        log.admit(&owner, person);
+    }
+    let channel = log.channel(&owner);
+    let devices = made_up_accounts(&mut log, &owner, &mut bob);
+    let truth = log.readers(channel);
+    for (what, device) in devices {
+        let leaf = (device.identity(), device.device_key());
+        let package = device.key_package().unwrap();
+        // A key package to add.
+        let owner_device = owner.device();
+        let mut alone = owner_device.create_group(1, 0, truth.head).unwrap();
+        let commit = owner_device.reconcile(&mut alone, &truth, &|_| Some(package.clone()), false);
+        assert!(commit.unwrap().is_none(), "{what}: a package");
+
+        // A commit that adds it, by an app that does so all the same.
+        let mut lies = truth.clone();
+        lies.devices.insert(leaf.1, leaf.0);
+        let lied = |_| Ok(lies.clone());
+        let told = |_| Ok(truth.clone());
+        let refused = Err(EncryptionError::NotEntitled);
+        let (owner_device, mut owner_group, mut joined) =
+            group_of(&owner, &[&carol, &erin], &truth);
+        let (erin_device, mut erin_group) = joined.pop().unwrap();
+        let (carol_device, mut carol_group) = joined.pop().unwrap();
+        let its = |d: &PublicKey| (*d == leaf.1).then(|| package.clone());
+        let adds = owner_device.reconcile(&mut owner_group, &lies, &its, false);
+        let adds = adds.unwrap().unwrap();
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        assert!(owner_group.members().contains(&leaf), "{what}");
+        let (epoch, members) = (carol_group.epoch(), carol_group.members());
+        let taken = carol_device.process_commit(&mut carol_group, &adds.commit, told);
+        assert_eq!(taken, refused, "{what}: a commit that adds it");
+        assert_eq!(
+            (carol_group.epoch(), carol_group.members()),
+            (epoch, members)
+        );
+
+        // What a later commit leaves in the group, where a member's app took
+        // the first, and a welcome to it.
+        let taken = erin_device.process_commit(&mut erin_group, &adds.commit, lied);
+        assert_eq!(taken, Ok(owner.id()), "{what}");
+        let dave_device = dave.device();
+        let daves = dave_device.last_resort_key_package().unwrap();
+        let his = |d: &PublicKey| (*d == dave.device_key()).then(|| daves.clone());
+        let next = owner_device.reconcile(&mut owner_group, &lies, &his, false);
+        let next = next.unwrap().unwrap();
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        let taken = erin_device.process_commit(&mut erin_group, &next.commit, told);
+        assert_eq!(taken, refused, "{what}: a commit that leaves it");
+        let (welcome, tree) = (next.welcome.unwrap(), next.tree.unwrap());
+        let hint = commit_head_hint(&next.commit);
+        let joins = dave_device.join_at(&welcome, &tree, hint, told);
+        assert_eq!(
+            joins.map(|_| ()),
+            Err(EncryptionError::NotEntitled),
+            "{what}: a welcome"
+        );
+        // It is this leaf alone that they are refused for.
+        assert!(
+            dave_device.join_at(&welcome, &tree, hint, lied).is_ok(),
+            "{what}"
+        );
+        // Whoever commits by the log takes it out.
+        let out = owner_device.reconcile(&mut owner_group, &truth, &|_| None, false);
+        assert!(out.unwrap().is_some(), "{what}");
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        assert!(!owner_group.members().contains(&leaf), "{what}");
+    }
+}
+
+/// As a live message it is refused. As history it opens, and the log says that
+/// the device isn't the account's.
+#[test]
+fn message_with_made_up_account_is_refused() {
+    let (owner, mut bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     let channel = log.channel(&owner);
+    let devices = made_up_accounts(&mut log, &owner, &mut bob);
     let readers = log.readers(channel);
     let (_, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
     let (_, bob_group) = joined.pop().unwrap();
-    // A second identity certifies bob's device key; bob's device signs.
-    let other = SigningKey::generate();
-    let certificate = issue_device_certificate(&other, bob.device_key(), "Laptop", 1);
     let epoch = owner_group.epoch();
-    let message = envelope_by(
-        &confirmed(owner_group.epoch_keys())[&epoch],
-        &1u64.to_be_bytes(),
-        epoch,
-        &bob.device,
-        &certificate,
-        text("from another identity"),
-    );
-    assert_eq!(
-        bob_group
-            .open_live(&message, readers.head.sequence)
-            .unwrap_err(),
-        EncryptionError::NotEntitled
-    );
+    let key = confirmed(owner_group.epoch_keys())[&epoch];
+    let newest = readers.head.sequence;
+    let message = |signer: &SigningKey, named| {
+        let content = text("who am I?");
+        envelope_by(&key, &1u64.to_be_bytes(), epoch, signer, named, content)
+    };
+    let known = |opened: &Opened| {
+        let (account, device) = (&opened.identity, &opened.device);
+        log.state.sender_known(account, device, log.time)
+    };
+    for (what, device) in devices {
+        let named = (device.identity(), device.device_key());
+        let message = message(&device.key, named);
+        let live = bob_group.open_live(&message, newest);
+        assert_eq!(live, Err(EncryptionError::NotEntitled), "{what}");
+        let opened = bob_group.open(&message).unwrap();
+        assert_eq!((opened.identity, opened.device), named, "{what}");
+        assert!(!known(&opened), "{what}");
+    }
+    let good = message(&bob.device, (bob.id(), bob.device_key()));
+    let opened = bob_group.open_live(&good, newest).unwrap();
+    assert!(known(&opened));
 }
 
 #[test]
@@ -3129,7 +3223,7 @@ thread_local! {
 
 #[test]
 fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
-    let (owner, bob, mut carol, dave, erin) = (
+    let (owner, bob, mut carol, dave, mut erin) = (
         Person::new(),
         Person::new(),
         Person::new(),
@@ -3144,7 +3238,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     start_assigned(&log, &tracker, &changed);
     // A joining device, a device added later, and a restored device whose
     // groups all stand at sequence 12 or later.
-    let phone = SigningKey::generate().public();
+    let erins_phone = SigningKey::generate();
+    let phone = erins_phone.public();
     WAITERS.with(|w| {
         *w.borrow_mut() = vec![
             Waiter::new(erin.id(), erin.device_key(), 0),
@@ -3171,7 +3266,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             p,
             Change::Join(pb::Join {
                 invite_code: code(p),
-                identity_document: Some(p.document()),
+                steps: p.state.signed(),
                 ..Default::default()
             }),
         );
@@ -3223,68 +3318,26 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             ..Default::default()
         }),
     );
-    // Carol rotates to a new identity key; her devices move with it.
-    let new_identity = SigningKey::generate();
-    let new_device = SigningKey::generate();
-    let mut rotated = Person {
-        certificate: issue_device_certificate(&new_identity, new_device.public(), "Phone", 2),
-        identity: new_identity,
-        device: new_device,
-        recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
+    // Carol lets in a tablet. Then comes a chain of hers that parted before
+    // that and was renewed, as she came back by her recovery key: it takes the
+    // place of the first, and the tablet reads no channel.
+    let mut back = carol.clone();
+    let tablet = carol.add_device().public();
+    track(&mut log, &mut tracker, &carol, steps(&carol, 1));
+    let owner_of = |tracker: &ReaderTracker, device: &PublicKey| {
+        let readers = &tracker.readers[&general];
+        readers.devices.get(device).copied()
     };
-    let statement = moose_identity::identity::sign_rotation(
-        &rotated.recovery,
-        carol.id(),
-        rotated.id(),
-        log.time + 10,
-    );
-    track(
-        &mut log,
-        &mut tracker,
-        &rotated,
-        Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(statement),
-            new_document: Some(rotated.document()),
-        }),
-    );
-    assert_eq!(
-        tracker.readers[&general].devices.get(&rotated.device_key()),
-        Some(&rotated.id())
-    );
-    // Someone else holding Carol's recovery key rotates her old key too:
-    // the identity is disputed, and its devices read no channel.
-    let thief_identity = SigningKey::generate();
-    let thief_device = SigningKey::generate();
-    let statement = moose_identity::identity::sign_rotation(
-        &rotated.recovery,
-        carol.id(),
-        thief_identity.public(),
-        log.time + 20,
-    );
-    let thief = Person {
-        certificate: issue_device_certificate(&thief_identity, thief_device.public(), "Phone", 3),
-        identity: thief_identity,
-        device: thief_device,
-        recovery: std::mem::replace(&mut rotated.recovery, RecoveryKey::generate()),
-    };
-    track(
-        &mut log,
-        &mut tracker,
-        &thief,
-        Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(statement),
-            new_document: Some(thief.document()),
-        }),
-    );
-    assert!(
-        !tracker.readers[&general]
-            .devices
-            .contains_key(&rotated.device_key())
-    );
+    assert_eq!(owner_of(&tracker, &tablet), Some(carol.id()));
+    back.come_back();
+    track(&mut log, &mut tracker, &back, steps(&back, 1));
+    assert_eq!(owner_of(&tracker, &back.device_key()), Some(carol.id()));
+    assert_eq!(owner_of(&tracker, &tablet), None);
+    assert_eq!(owner_of(&tracker, &carol.device_key()), None);
     track(&mut log, &mut tracker, &dave, Change::Leave(pb::Leave {}));
 
     // A role that lets its holders into the staff channel, given to Erin,
-    // then a device added to her identity, then the role taken away.
+    // then a device added to her account, then the role taken away.
     track(
         &mut log,
         &mut tracker,
@@ -3304,9 +3357,10 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             deny: 0,
         })
     };
+    let erins = erin.id().to_vec();
     let set_roles = |roles: Vec<Id>| {
         Change::SetMemberRoles(pb::SetMemberRoles {
-            member: erin.id().to_vec(),
+            member: erins.clone(),
             roles,
         })
     };
@@ -3320,19 +3374,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         ),
     );
     track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
-    let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
-    let listing = moose_identity::identity::next_document(&erin.identity, &erin.document(), |c| {
-        moose_identity::identity::add_device(c, &certificate)
-    })
-    .unwrap();
-    track(
-        &mut log,
-        &mut tracker,
-        &erin,
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(listing),
-        }),
-    );
+    erin.let_in(&erins_phone);
+    track(&mut log, &mut tracker, &erin, steps(&erin, 1));
     assert_eq!(
         tracker.readers[&staff].devices.get(&phone),
         Some(&erin.id())
@@ -3468,7 +3511,7 @@ fn the_reader_tracker_matches_a_full_recomputation_among_channels_that_are_alike
                     track(&mut log, &mut tracker, &owner, invite);
                     let join = Change::Join(pb::Join {
                         invite_code: code,
-                        identity_document: Some(person.document()),
+                        steps: person.state.signed(),
                         ..Default::default()
                     });
                     track(&mut log, &mut tracker, &person, join);
@@ -4177,6 +4220,8 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
     let mut done: BTreeMap<u64, u32> = BTreeMap::new();
     // States with two or more channels no rule touches: no bot, and with one.
     let mut shared = [0, 0];
+    // Tries to list a device of somebody else's: refused, and taken.
+    let mut others = [0, 0];
     for seed in 1..=20u64 {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = move |n: u64| {
@@ -4186,17 +4231,11 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
             (rng >> 16) % n
         };
         let owner = Person::new();
-        let mut people: Vec<(Person, Signed)> = (0..4)
-            .map(|_| Person::new())
-            .map(|p| {
-                let document = p.document();
-                (p, document)
-            })
-            .collect();
+        let mut people: Vec<Person> = (0..4).map(|_| Person::new()).collect();
         // A bot removed never comes back, so each one added is new.
-        let mut bots = vec![Person::new()];
+        let mut bots = vec![Person::bot(1)];
         let mut log = Log::found(&owner);
-        for (p, _) in &people {
+        for p in &people {
             log.admit(&owner, p);
         }
         for name in ["one", "two"] {
@@ -4218,7 +4257,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
             let category = one_of(state.categories.keys().copied().collect()).unwrap_or(0);
             let role = one_of(state.roles.keys().copied().collect()).unwrap_or(EVERYONE);
             let who = next(people.len() as u64) as usize;
-            let member = people[who].0.id().to_vec();
+            let member = people[who].id().to_vec();
             let bot = &bots[next(bots.len() as u64) as usize];
             // Nothing, seeing, history, or both.
             let mut some = || {
@@ -4237,7 +4276,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
             }];
             let kind = next(20);
             let mut author = &owner;
-            let mut document = None;
+            let mut moved = None;
             let change = match kind {
                 0..=2 => Change::CreateChannel(pb::CreateChannel {
                     kind: pb::ChannelKind::Text as i32,
@@ -4285,7 +4324,13 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 13 => {
                     let bot = &bots[bots.len() - 1];
                     Change::AddBot(pb::AddBot {
-                        card: Some(sign_card(&bot.device, bot.document(), "Bot", [7; 32], &[])),
+                        card: Some(sign_card(
+                            &bot.device,
+                            bot.state.signed(),
+                            "Bot",
+                            [7; 32],
+                            &[],
+                        )),
                         grants,
                     })
                 }
@@ -4318,43 +4363,66 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                     ..Default::default()
                 }),
                 17 => {
-                    let person = &people[who];
-                    author = &person.0;
-                    let code = person.0.id().to_vec();
+                    author = &people[who];
+                    let code = author.id().to_vec();
                     Change::Join(pb::Join {
                         invite_code: code,
-                        identity_document: Some(person.1.clone()),
+                        steps: author.state.signed(),
                         ..Default::default()
                     })
                 }
-                // A device more, or the newest of them revoked. That device
-                // may be one another member lists: the log takes it.
+                // A device more, which may be somebody else's, or one fewer. Or
+                // all of them change, as somebody comes back by the recovery
+                // key, or the one that signs is signed out, which the owner
+                // brings.
                 _ => {
-                    let (person, was) = &people[who];
-                    author = person;
-                    let another = &people[next(people.len() as u64) as usize].0;
-                    let device = match kind {
-                        19 => another.device_key(),
-                        _ => SigningKey::generate().public(),
-                    };
-                    let certificate =
-                        issue_device_certificate(&person.identity, device, "Phone", step + 2);
-                    let revoke = next(2) == 0;
-                    let listing =
-                        moose_identity::identity::next_document(&person.identity, was, |c| {
-                            if revoke && c.devices.len() > 1 {
-                                let newest = c.devices.last().unwrap();
-                                let newest = verify_device_certificate(&person.id(), newest);
-                                c.revoked.push(newest.unwrap().device_key);
-                            } else {
-                                moose_identity::identity::add_device(c, &certificate);
+                    let (person, another) = (&people[who], next(people.len() as u64));
+                    let another = &people[another as usize];
+                    let mut then = person.clone();
+                    let (own, skip) = (person.device_key(), person.state.steps().len());
+                    let signs = person.state.device(&own).is_some();
+                    let fewer = { person.state.devices().keys() }.find(|d| **d != own);
+                    let mut by_owner = false;
+                    let mut takes = false;
+                    match (kind, next(2) == 0, fewer) {
+                        _ if !signs => _ = then.come_back(),
+                        (19, true, _) => _ = then.come_back(),
+                        (19, false, _) => {
+                            let out = then.draft(&then.device, None, |d| d.remove(&own));
+                            then.take(out);
+                            by_owner = true;
+                        }
+                        (_, true, Some(device)) => _ = then.remove(device),
+                        _ => {
+                            let theirs = another.device_key();
+                            takes = next(2) == 0
+                                && another.id() != person.id()
+                                && person.state.device(&theirs).is_none()
+                                && !person.state.was_device(&theirs);
+                            match takes {
+                                true => _ = then.let_in(&another.device),
+                                false => _ = then.add_device(),
                             }
-                        })
-                        .unwrap();
-                    document = Some(listing.clone());
-                    Change::UpdateIdentity(pb::UpdateIdentity {
-                        document: Some(listing),
-                    })
+                        }
+                    }
+                    // The account of somebody who is out goes on too, and the
+                    // log hears of it when they are back.
+                    if !state.is_member(&person.id()) {
+                        people[who] = then;
+                        continue;
+                    }
+                    if takes {
+                        let listed = state.lists_device(&another.id(), &another.device_key());
+                        let accepted = log.accepts(&then, &steps(&then, skip));
+                        assert!(!(listed && accepted), "two members list one device");
+                        others[usize::from(accepted)] += 1;
+                    }
+                    let change = steps(&then, skip);
+                    author = match (by_owner, moved.insert(then)) {
+                        (true, _) => &owner,
+                        (false, then) => then,
+                    };
+                    change
                 }
             };
             // Those the log refuses are skipped.
@@ -4362,11 +4430,11 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 continue;
             }
             let applied = log.by(author, change);
-            if let Some(document) = document {
-                people[who].1 = document;
+            if let Some(person) = moved {
+                people[who] = person;
             }
             if kind == 13 {
-                bots.push(Person::new());
+                bots.push(Person::bot(1));
             }
             *done.entry(kind).or_default() += 1;
             all.take_in(&log, &applied.effect);
@@ -4385,58 +4453,48 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
     }
     assert!(done.len() == 20, "kinds never taken: {done:?}");
     assert!(shared.iter().all(|&n| n > 50), "{shared:?}");
+    assert!(others.iter().all(|&n| n > 0), "{others:?}");
 }
 
-/// The document after `was` of `person`, listing `device` too.
-fn also_listing(person: &Person, was: &Signed, device: PublicKey) -> Signed {
-    let certificate = issue_device_certificate(&person.identity, device, "Mine", 2);
-    let next = moose_identity::identity::next_document(&person.identity, was, |c| {
-        moose_identity::identity::add_device(c, &certificate);
-    });
-    next.unwrap()
-}
-
-fn lists(document: &Signed) -> Change {
-    Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document.clone()),
-    })
-}
-
-/// Someone whose document no longer lists any device reads nowhere, also
-/// for a tracker that never saw them change before.
+/// Someone whose account no longer lists any device reads nowhere, also for a
+/// tracker that never saw them change before.
 #[test]
 fn a_member_without_a_device_is_no_reader() {
-    let (founder, bob) = (Person::new(), Person::new());
+    let (founder, mut bob) = (Person::new(), Person::new());
     let mut log = Log::found(&founder);
     let general = log.channel(&founder);
     log.admit(&founder, &bob);
     let mut followed = Followed::begun(&log);
-    let none = moose_identity::identity::next_document(&bob.identity, &bob.document(), |c| {
-        c.devices.clear();
-        c.revoked.push(bob.device_key());
-    });
-    let applied = log.by(&bob, lists(&none.unwrap()));
+    let own = bob.device_key();
+    bob.take(bob.draft(&bob.device, None, |draft| draft.remove(&own)));
+    let applied = log.by(&founder, steps(&bob, 1));
     followed.take_in(&log, &applied.effect);
     let readers = &followed.tracker.readers[&general];
-    assert_eq!(readers.devices.len(), 1);
+    let founders = (founder.device_key(), founder.id());
+    assert_eq!(readers.devices, BTreeMap::from([founders]));
+}
+
+/// Two people, of whom the second has the higher id or the lower one.
+fn two_people(higher: bool) -> (Person, Person) {
+    loop {
+        let (one, other) = (Person::new(), Person::new());
+        if (other.id() > one.id()) == higher {
+            return (one, other);
+        }
+    }
 }
 
 /// Someone lists another member's device as their own, as only a changed app
-/// does, with a key of theirs that is higher or lower than the owner's.
-/// Every app holds the same readers, wherever it began, and the owner reads
-/// on through all that follows: any change of access, a leave and a return,
-/// and a new key.
+/// does that has the device's key, with an id that is higher or lower than the
+/// owner's. The log takes it only while the owner is out, and then the owner
+/// comes back on another device. Every app holds the same readers, wherever it
+/// began, and the owner reads on through any change of access.
 #[test]
-fn a_device_stays_with_whoever_listed_it_first() {
+fn a_device_is_never_taken_from_the_member_who_lists_it() {
     for higher in [true, false] {
         for early in [true, false] {
             let founder = Person::new();
-            let (alice, mallory) = loop {
-                let (alice, mallory) = (Person::new(), Person::new());
-                if (mallory.id() > alice.id()) == higher {
-                    break (alice, mallory);
-                }
-            };
+            let (mut alice, mut mallory) = two_people(higher);
             let device = alice.device_key();
             let mut log = Log::found(&founder);
             let general = log.channel(&founder);
@@ -4449,19 +4507,20 @@ fn a_device_stays_with_whoever_listed_it_first() {
                 log.admit(&founder, person);
             }
             let mut all = vec![Followed::begun(&log)];
+            let holds = |log: &Log, device| log.readers(general).devices.get(&device).copied();
             let mut then = |log: &mut Log, author: &Person, change: Change, device, owner| {
                 let applied = log.by(author, change);
                 for followed in &mut all {
                     followed.take_in(log, &applied.effect);
                 }
                 all.push(Followed::begun(log));
-                let holds = log.readers(general).devices.get(&device).copied();
                 let at = log.state.head_sequence;
-                assert_eq!(holds, owner, "at {at}, higher {higher}, early {early}");
+                let held = holds(log, device);
+                assert_eq!(held, owner, "at {at}, higher {higher}, early {early}");
             };
-            let listing = also_listing(&mallory, &mallory.document(), device);
-            let takes = lists(&listing);
-            then(&mut log, &mallory, takes, device, Some(alice.id()));
+            let mut takes = mallory.clone();
+            takes.let_in(&alice.device);
+            assert!(!log.accepts(&takes, &steps(&takes, 1)));
             let role = Change::CreateRole(pb::CreateRole {
                 name: "staff".into(),
                 ..Default::default()
@@ -4473,66 +4532,50 @@ fn a_device_stays_with_whoever_listed_it_first() {
             then(&mut log, &founder, shown, device, Some(alice.id()));
 
             let leaves = Change::Leave(pb::Leave {});
-            then(&mut log, &alice, leaves, device, Some(mallory.id()));
-            let returns = Change::Join(pb::Join {
-                invite_code: alice.id().to_vec(),
-                identity_document: Some(alice.document()),
-                ..Default::default()
-            });
-            then(&mut log, &alice, returns, device, Some(alice.id()));
-
-            // A new key comes with a new device, and revokes the one before.
-            let new = SigningKey::generate();
-            let laptop = SigningKey::generate();
-            let next_device = laptop.public();
-            let certificate = issue_device_certificate(&new, next_device, "Laptop", 3);
-            let (statement, document) = moose_identity::identity::rotate_identity(
-                &alice.recovery,
-                &alice.document(),
-                &new,
-                &certificate,
-                3,
-            )
-            .unwrap();
-            let changes = Change::RotateIdentity(pb::RotateIdentity {
-                statement: Some(statement),
-                new_document: Some(document),
-            });
-            let alice = Person {
-                identity: new,
-                device: laptop,
-                ..alice
+            then(&mut log, &alice, leaves, device, None);
+            mallory = takes;
+            let lists = steps(&mallory, 1);
+            then(&mut log, &mallory, lists, device, Some(mallory.id()));
+            let returns = |alice: &Person| {
+                Change::Join(pb::Join {
+                    invite_code: alice.id().to_vec(),
+                    steps: alice.state.signed(),
+                    ..Default::default()
+                })
             };
-            then(&mut log, &alice, changes, next_device, Some(alice.id()));
-            let takes = lists(&also_listing(&mallory, &listing, next_device));
-            then(&mut log, &mallory, takes, next_device, Some(alice.id()));
+            assert!(!log.accepts(&alice, &returns(&alice)));
+            alice.come_back();
+            let next_device = alice.device_key();
+            let back = returns(&alice);
+            then(&mut log, &alice, back, next_device, Some(alice.id()));
+            assert_eq!(holds(&log, device), Some(mallory.id()));
+
+            let mut takes = mallory.clone();
+            takes.let_in(&alice.device);
+            assert!(!log.accepts(&takes, &steps(&takes, 2)));
             let kick = Change::Kick(pb::Kick {
                 member: mallory.id().to_vec(),
                 ..Default::default()
             });
-            then(&mut log, &founder, kick, next_device, Some(alice.id()));
+            then(&mut log, &founder, kick, device, None);
+            assert_eq!(holds(&log, next_device), Some(alice.id()));
         }
     }
 }
 
-/// The log doesn't show whose a device is, so one listed before its owner
-/// joins stays with whoever did, for every app alike, until they are out.
+/// The log takes a device listed before its owner joins, and then not the
+/// owner with it until the other is out.
 #[test]
 fn a_device_listed_before_its_owner_joins_is_theirs_once_the_other_is_out() {
     for higher in [true, false] {
         let founder = Person::new();
-        let (alice, mallory) = loop {
-            let (alice, mallory) = (Person::new(), Person::new());
-            if (mallory.id() > alice.id()) == higher {
-                break (alice, mallory);
-            }
-        };
+        let (alice, mut mallory) = two_people(higher);
         let device = alice.device_key();
         let mut log = Log::found(&founder);
         let general = log.channel(&founder);
         log.admit(&founder, &mallory);
-        let listing = also_listing(&mallory, &mallory.document(), device);
-        log.by(&mallory, lists(&listing));
+        mallory.let_in(&alice.device);
+        log.by(&mallory, steps(&mallory, 1));
         let code = alice.id().to_vec();
         let invite = Change::CreateInvite(pb::CreateInvite {
             code_hash: moose_log::community::invite_code_hash(&code).to_vec(),
@@ -4542,18 +4585,20 @@ fn a_device_listed_before_its_owner_joins_is_theirs_once_the_other_is_out() {
         let mut all = Followed::begun(&log);
         let joins = Change::Join(pb::Join {
             invite_code: code,
-            identity_document: Some(alice.document()),
+            steps: alice.state.signed(),
             ..Default::default()
         });
-        let applied = log.by(&alice, joins);
-        all.take_in(&log, &applied.effect);
         let holds = |log: &Log| log.readers(general).devices.get(&device).copied();
+        assert!(!log.accepts(&alice, &joins));
         assert_eq!(holds(&log), Some(mallory.id()));
         let kick = Change::Kick(pb::Kick {
             member: mallory.id().to_vec(),
             ..Default::default()
         });
         let applied = log.by(&founder, kick);
+        all.take_in(&log, &applied.effect);
+        assert_eq!(holds(&log), None);
+        let applied = log.by(&alice, joins);
         all.take_in(&log, &applied.effect);
         assert_eq!(holds(&log), Some(alice.id()));
     }
@@ -6014,8 +6059,7 @@ fn a_device_that_never_committed_keeps_nobody_from_joining_once_its_package_ran_
     assert_eq!(joined.unwrap().members().len(), 3);
 }
 
-/// Times opening 1,000 texts from one sender, a round at a time: what
-/// checking each device certificate once per group saves.
+/// Times opening 1,000 texts from one sender, a round at a time.
 #[test]
 #[ignore = "timing, run by hand with --release"]
 fn time_opening_1000_texts_from_one_sender() {
@@ -6083,14 +6127,22 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
     n.owner_answers(&secret, &request);
     // Bob reads newest first: Carol's four planted texts, then the rest.
     for p in &sealed[..4] {
-        n.bob_group.open_history(p, old_epoch).unwrap();
+        n.bob_group.open_history(p, old_epoch, |_| true).unwrap();
     }
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
     assert_eq!(
-        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&carol_then, old_epoch, |_| true)
+                .unwrap()
+        ),
         "carol then"
     );
     let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
@@ -6108,7 +6160,11 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
     assert_eq!(n.keys_bob_serves(old_epoch), vec![right]);
     n.dave_asks_bob(10);
     assert_eq!(
-        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.dave_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -6160,8 +6216,12 @@ fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
     let (secret, ask, request) = n.bob_asks();
     n.carol_answers(&secret, &ask, wrong);
     n.owner_answers(&secret, &request);
-    n.bob_group.open_history(&sealed[0], old_epoch).unwrap();
-    n.bob_group.open_history(&n.before, old_epoch).unwrap();
+    n.bob_group
+        .open_history(&sealed[0], old_epoch, |_| true)
+        .unwrap();
+    n.bob_group
+        .open_history(&n.before, old_epoch, |_| true)
+        .unwrap();
     let channel = n.bob_group.name();
     assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
     // The channel moves: the group that carries it next takes its keys.
@@ -6177,7 +6237,11 @@ fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
     both.sort();
     assert_eq!(served, both);
     assert_eq!(
-        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        body(
+            &n.bob_group
+                .open_history(&n.before, old_epoch, |_| true)
+                .unwrap()
+        ),
         "before bob"
     );
 }
@@ -6189,7 +6253,7 @@ fn a_request_asked_again_after_keys_fail_is_answered_by_another_reader_only() {
     let (secret, ask, _) = n.bob_asks();
     n.carol_answers(&secret, &ask, [7; 32]);
     assert!(matches!(
-        n.bob_group.open_history(&n.before, old_epoch),
+        n.bob_group.open_history(&n.before, old_epoch, |_| true),
         Err(EncryptionError::BadMessage)
     ));
     let failed = n.bob_group.vouchers(n.bob_group.name(), old_epoch);

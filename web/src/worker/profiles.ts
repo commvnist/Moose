@@ -1,5 +1,5 @@
 // Profiles: sealing, reading and keeping them, and the keys that open them.
-// Saving this account's own changes its identity document, and is worker.ts's.
+// A name changed with this account's own is a step of the account, and is worker.ts's.
 
 import { b64, b64OfHex, unb64 } from "../shared/bytes";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX, PROFILE_PICTURE_TYPES, PROFILE_STATUS_MAX, type Profile, type Push, type View } from "../shared/protocol";
@@ -9,7 +9,7 @@ import { olderIn, type VaultSync } from "../shared/vault";
 import { fetch } from "../shared/ways";
 import { Problem } from "../problem";
 import { vault_key, vault_open, vault_seal } from "../wasm/moose_wasm.js";
-import { info, keysOf, homeName, addressOf } from "./document";
+import { addressOf, homeName } from "./account";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
 import { allSpaces, conn, findSpace, saved } from "./state";
@@ -123,7 +123,7 @@ function profileKeyOf(address: string): string | null {
 /// another's. Their profile is read again when the key is new, though not
 /// for each of many keys in a row.
 export async function learnProfileKey(address: string, identity: string, key: string) {
-  const news = () => saved && address !== info(keysOf(saved).document).address && saved.profileKeys?.[address] !== key;
+  const news = () => saved && address !== addressOf(saved) && saved.profileKeys?.[address] !== key;
   const who = b64OfHex(identity);
   if (!who || !news() || !(await doors.verified(address, who)) || !saved || !news()) return;
   const keys = (saved.profileKeys ??= {});
@@ -146,7 +146,7 @@ export async function learnProfileKey(address: string, identity: string, key: st
 /// members of `view` and of the open conversation) that aren't fresh.
 export function wantProfiles(view: View | null, selected: string | null) {
   if (!saved) return;
-  const wanted = new Set<string>([info(keysOf(saved).document).address]);
+  const wanted = new Set<string>([addressOf(saved)]);
   for (const f of present(saved.friends)) wanted.add(f.address);
   for (const m of view?.community?.members ?? []) wanted.add(m.address);
   const open = selected ? findSpace(selected) : null;
@@ -273,7 +273,7 @@ export async function storeKeptProfile() {
 export async function storeProfile(profile: Profile) {
   const key = await ownProfileKey(true);
   if (!key || !saved?.token) throw new Problem("Sign in again on this device to change your profile.");
-  const address = info(keysOf(saved).document).address;
+  const address = addressOf(saved);
   const response = await doors.authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, address, profile));
   if (!response.ok) throw new Problem(await refusalOf(response, "Your server"));
   profiles.set(address, { at: Date.now(), profile });

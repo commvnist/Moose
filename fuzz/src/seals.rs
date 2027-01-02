@@ -4,10 +4,14 @@
 use std::sync::OnceLock;
 
 use moose_crypto::keys::Purpose;
+use moose_crypto::sealed_box::agreement_key;
 use moose_e2ee::names::{self, Field, KeyId, NamesKey, NamesKeys};
 use moose_e2ee::status::Status;
 use moose_e2ee::{attachment, status};
 use moose_identity::account::VaultKey;
+use moose_identity::details::Details;
+use moose_identity::secrets::{self, Secrets};
+use moose_identity::ways::vault_id;
 use moose_identity::{device_lock, link, pieces};
 use moose_log::community::Community;
 use moose_proto::Message;
@@ -17,7 +21,7 @@ use crate::log::{COMMUNITY, complete_step, start};
 use crate::people::{PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
-use crate::sealing::{boxed, public, with_nonce};
+use crate::sealing::{boxed, derived, public, with_nonce};
 
 const KEY: [u8; 32] = [21; 32];
 const FIELDS: [Field; 11] = [
@@ -53,7 +57,12 @@ pub const STATUS: u8 = 8;
 pub const STEPS: u8 = 9;
 /// What a piece of a vault holds before it is sealed.
 pub const PIECE: u8 = 10;
-pub const KINDS: u8 = 11;
+/// A vault's key and the number of the secret that came with it, which the
+/// first person's device seals to that of whom the tag names.
+pub const RENEWED: u8 = 11;
+/// What an account's devices know of the device of whom the tag names.
+pub const DETAILS: u8 = 12;
+pub const KINDS: u8 = 13;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -74,11 +83,7 @@ pub fn sealed(data: &[u8]) {
     };
     let keys = names_keys();
     let recovery = &people()[0].recovery;
-    let recovery_key: [u8; 32] = recovery
-        .public()
-        .seal_key
-        .try_into()
-        .expect("a seal key is 32 bytes");
+    let recovery_key = agreement_key(&recovery.signing_key().public()).expect("a good key");
     for (tag, bytes) in Records(rest).take(4) {
         let choice = usize::from(tag / KINDS);
         match tag % KINDS {
@@ -166,6 +171,18 @@ pub fn sealed(data: &[u8]) {
                 try_both("status", said(who, bytes), &|s| status_of(who, s).is_some());
             }
             STEPS => steps(choice as u8, bytes),
+            RENEWED => {
+                let to = &people()[choice % PEOPLE];
+                try_both("vault renewed", renewed(to, bytes), &|s| {
+                    secrets::open_as_device(&to.device, s).is_some()
+                });
+            }
+            DETAILS => {
+                let of = &people()[choice % PEOPLE];
+                try_both("details", details(of, bytes), &|s| {
+                    Details::open(&of.secrets, &of.device.public(), s).is_some()
+                });
+            }
             _ => {
                 for field in FIELDS {
                     let _ = names::open(&KEY, field, bytes);
@@ -175,6 +192,13 @@ pub fn sealed(data: &[u8]) {
                 assert!(VaultKey::unwrap_with_password(&KEY, bytes).is_err());
                 assert!(VaultKey::open_with_recovery(recovery, bytes).is_err());
                 assert!(link::open_as_new_device(&KEY, bytes).is_err());
+                let who = &people()[0];
+                assert!(secrets::open_as_device(&who.device, bytes).is_none());
+                assert!(Details::open(&who.secrets, &who.device.public(), bytes).is_none());
+                if let Some(read) = Secrets::from_bytes(bytes) {
+                    assert_eq!(read.to_bytes()[..], *bytes, "secrets read as others");
+                    reached("secrets");
+                }
                 let _ = attachment::open(&KEY, bytes);
             }
         }
@@ -229,7 +253,7 @@ pub fn member_status(log: &Community, key: &NamesKey, who: &Person, bytes: &[u8]
 /// What the community that names [`KEY`] shows `who` to say.
 fn status_of(who: &Person, sealed: &[u8]) -> Option<Status> {
     let log = &start(COMMUNITY).state;
-    status::open(log, names_keys(), &who.key.public(), sealed)
+    status::open(log, names_keys(), &who.public(), sealed)
 }
 
 /// What `who` says there, sealed.
@@ -246,6 +270,54 @@ fn said(who: &Person, bytes: &[u8]) -> Vec<u8> {
         for now in [0, status.state_until, status.text_until, u64::MAX] {
             let _ = (status.state_at(now), status.words_at(now));
         }
+    }
+    sealed
+}
+
+/// What a renewal by the first person's device tells `to`.
+fn renewed(to: &Person, bytes: &[u8]) -> Vec<u8> {
+    let by = &people()[0].device;
+    let mut plain = bytes.to_vec();
+    if let Some((key, number)) = bytes.split_first_chunk::<32>() {
+        let id = vault_id(&VaultKey::from_bytes(*key));
+        let body = [&to.device.public().as_bytes()[..], &id, number].concat();
+        let signature = by.sign(Purpose::VaultRenewed, body).signature;
+        plain.extend_from_slice(by.public().as_bytes());
+        plain.extend(signature);
+    }
+    let key = agreement_key(&to.device.public()).expect("a good key");
+    let sealed = boxed(b"moose.v1 vault-wrap device", &key, &plain);
+    if let Some(told) = secrets::open_as_device(&to.device, &sealed) {
+        assert_eq!(told.by, by.public());
+        assert_eq!(told.key[..], bytes[..32]);
+        // Sealed on by whom it was told, it is no word of the first one's.
+        for other in people().iter().filter(|p| p.id() != to.id()) {
+            let key = agreement_key(&other.device.public()).expect("a good key");
+            let on = boxed(b"moose.v1 vault-wrap device", &key, &plain);
+            assert!(secrets::open_as_device(&other.device, &on).is_none());
+        }
+    }
+    sealed
+}
+
+/// `plain` sealed as the details of the device of `of`.
+fn details(of: &Person, plain: &[u8]) -> Vec<u8> {
+    let (label, device) = (b"moose.v1 device-details", of.device.public());
+    let key = derived(of.secrets.newest().as_bytes(), label);
+    let bound = [&label[..], device.as_bytes()].concat();
+    let sealed = with_nonce(&key, &bound, plain);
+    if let Some(read) = Details::open(&of.secrets, &device, &sealed) {
+        let other = &people()[usize::from(of.id() == people()[0].id())];
+        let others = Details::open(&of.secrets, &other.device.public(), &sealed);
+        assert!(others.is_none(), "taken as another device's");
+        assert!(Details::open(&other.secrets, &device, &sealed).is_none());
+        let again = read.seal(&of.secrets, &device);
+        let again = Details::open(&of.secrets, &device, &again).expect("it was sealed here");
+        // Of a long name only the beginning is kept.
+        assert!(read.label.starts_with(&again.label));
+        assert!(again.label == read.label || again.label.len() > 20);
+        let times = |d: &Details| (d.added_at, d.started_from);
+        assert_eq!(times(&again), times(&read));
     }
     sealed
 }

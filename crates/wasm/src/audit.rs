@@ -6,21 +6,21 @@
 //! called and allowed at the time. It was verified as it was applied, so
 //! entries are only decoded here.
 
-use crate::manage::{bot_of_card, key_change};
+use crate::manage::bot_of_card;
 use moose_core::community::{EVERYONE, MESSAGE_TIMER, decode_entry, invite_named};
-use moose_core::keys::PublicKey;
 use moose_core::names::{Field, NamesKeys, show};
 use moose_core::permissions::Permissions;
+use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed, set_overwrite};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// What is asked for: the newest `limit` entries that match.
 pub struct Query {
-    /// The keys a member has had, hex: what they did and what was done to
-    /// them. Without any, what concerns anyone.
-    pub person: Vec<String>,
+    /// A member, hex: what they did and what was done to them. Without one,
+    /// what concerns anyone.
+    pub person: Option<String>,
     /// One of the kinds of [`read`]; none is all but "devices".
     pub kind: Option<String>,
     pub limit: usize,
@@ -143,18 +143,12 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The log's entries that match `query`, newest first, and whether more
 /// do: `{entries: [{sequence, author, time, kind, parts, removed?,
-/// reason?}], more}`. `removed` is whom it took out, without a ban, by
-/// the key they have now (hex).
+/// reason?}], more}`. `removed` is whom it took out, without a ban
+/// (hex).
 /// `kind` is "people", "channels", "roles", "messages",
 /// "community" or "devices"; a part is a string, or `{name}`, `{member}`
 /// (hex), `{permissions}`, `{until}` or `{seconds}`.
-/// `disputed` is the community's (see [`key_change`]).
-pub fn read(
-    log: &[Signed],
-    disputed: &BTreeMap<PublicKey, u64>,
-    keys: &NamesKeys,
-    query: &Query,
-) -> Value {
+pub fn read(log: &[Signed], keys: &NamesKeys, query: &Query) -> Value {
     let mut then = Then::default();
     let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
@@ -167,21 +161,6 @@ pub fn read(
         then.made.insert(entry.sequence, entry.created_at);
         let removed = match &change {
             Change::Kick(c) => Some(hex(&c.member)),
-            // Someone removed may have come back and changed keys.
-            Change::RotateIdentity(c) => {
-                if let Some((old, new)) = key_change(c, disputed) {
-                    if let Some(roles) = then.roles_of.remove(old.as_bytes().as_slice()) {
-                        then.roles_of.insert(new.to_vec(), roles);
-                    }
-                    let (old, new) = (hex(old.as_bytes()), hex(new.as_bytes()));
-                    for entry in &mut found {
-                        if entry["removed"] == old {
-                            entry["removed"] = json!(new);
-                        }
-                    }
-                }
-                None
-            }
             _ => None,
         };
         // One written again only for the key it names.
@@ -214,19 +193,16 @@ pub fn read(
             Some(kind) => kind == line.kind,
             None => line.kind != "devices",
         };
-        let by = hex(&entry.author);
-        let about = line.target.as_deref().map(hex);
-        let theirs = query.person.is_empty()
-            || query
-                .person
-                .iter()
-                .any(|key| *key == by || Some(key) == about.as_ref());
+        let theirs = query.person.as_ref().is_none_or(|person| {
+            let is = |key: &[u8]| hex(key) == *person;
+            is(&entry.author) || line.target.as_deref().is_some_and(is)
+        });
         if !asked || !theirs {
             continue;
         }
         found.push_front(json!({
             "sequence": entry.sequence,
-            "author": by,
+            "author": hex(&entry.author),
             "time": entry.created_at,
             "kind": line.kind,
             "parts": line.parts.into_iter().map(|p| match p {
@@ -259,6 +235,32 @@ fn lasting(seconds: u32) -> String {
 }
 
 #[allow(clippy::too_many_lines)] // one arm for each kind of entry
+/// What the steps of an account that `author` put into the log change.
+fn account_changed(author: &[u8], account: &pb::Account) -> Vec<Part> {
+    let steps = account.steps.iter();
+    let steps: Vec<_> = steps
+        .filter_map(|step| pb::AccountStep::decode(step.body.as_slice()).ok())
+        .collect();
+    let any = |is: fn(&pb::AccountStep) -> bool| steps.iter().any(is);
+    let changes = [
+        (any(|s| !s.add.is_empty()), "a device added"),
+        (any(|s| !s.remove.is_empty()), "a device taken off"),
+        (any(|s| s.password.is_some()), "a new password"),
+        (any(|s| s.recovery.is_some()), "a new recovery key"),
+        (any(|s| !s.display_name.is_empty()), "another name"),
+    ];
+    let changes = changes.iter().filter(|(is, _)| *is).map(|(_, what)| *what);
+    let changes = changes.collect::<Vec<_>>().join(", ");
+    match account.account == author {
+        true => vec![say(&format!("changed their account: {changes}"))],
+        false => vec![
+            say("passed on how the account of "),
+            Member(account.account.clone()),
+            say(&format!(" changed: {changes}")),
+        ],
+    }
+}
+
 fn describe(
     then: &mut Then,
     keys: &NamesKeys,
@@ -795,11 +797,7 @@ fn describe(
                 then.name(c.webhook, "a webhook"),
             ],
         ),
-        // Its roles move with it in `read`, where the community's
-        // disputed keys are known.
-        Change::RotateIdentity(_) => line("devices", vec![say("got a new identity key")]),
-        Change::ChangeRecovery(_) => line("devices", vec![say("changed their recovery key")]),
-        Change::UpdateIdentity(_) => line("devices", vec![say("changed their devices or profile")]),
+        Change::Account(c) => line("devices", account_changed(author, &c)).about(&c.account),
         // No log takes one.
         Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
             line("community", vec![say("changed the community's server")])
@@ -810,7 +808,6 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_proto::Message as _;
     use moose_proto::v1::CommunityEntry;
 
     const ANA: [u8; 32] = [1; 32];
@@ -832,7 +829,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let read = read(&log, &BTreeMap::new(), &NamesKeys::default(), query);
+        let read = read(&log, &NamesKeys::default(), query);
         let entries = read["entries"].as_array().unwrap().iter();
         entries
             .map(|e| {
@@ -908,11 +905,17 @@ mod tests {
             (ANA, Change::Timeout(timeout(1, true))),
             // Marked as an approval, but it silences.
             (ANA, Change::Timeout(timeout(9000, true))),
-            (BEN, Change::UpdateIdentity(pb::UpdateIdentity::default())),
+            (
+                BEN,
+                Change::Account(pb::Account {
+                    account: BEN.to_vec(),
+                    ..Default::default()
+                }),
+            ),
             (BEN, Change::Leave(pb::Leave {})),
         ];
         let all = Query {
-            person: vec![],
+            person: None,
             kind: None,
             limit: 50,
         };
@@ -933,7 +936,7 @@ mod tests {
             ]
         );
         let bens = Query {
-            person: vec![hex(&[3; 32]), hex(&BEN)],
+            person: Some(hex(&BEN)),
             kind: Some("people".into()),
             limit: 1,
         };
@@ -956,7 +959,7 @@ mod tests {
             (BEN, says(0, Some(pb::OwnerSince::default()))),
         ];
         let all = Query {
-            person: vec![],
+            person: None,
             kind: None,
             limit: 10,
         };
@@ -995,7 +998,7 @@ mod tests {
             (ANA, Change::EditChannel(tags(1, Some("plans")))),
         ];
         let all = Query {
-            person: vec![],
+            person: None,
             kind: None,
             limit: 10,
         };
@@ -1027,11 +1030,11 @@ mod tests {
                 ..Default::default()
             }];
             let query = Query {
-                person: vec![],
+                person: None,
                 kind: None,
                 limit: 9,
             };
-            read(&log, &BTreeMap::new(), &NamesKeys::default(), &query)["entries"][0].take()
+            read(&log, &NamesKeys::default(), &query)["entries"][0].take()
         };
         assert_eq!(said(None)["parts"].as_array().unwrap().len(), 2);
         let line = said(Some(pb::NamesKeyStep::default()));
@@ -1063,11 +1066,11 @@ mod tests {
             entry(&BEN, "Al", true),
         ];
         let query = Query {
-            person: vec![],
+            person: None,
             kind: None,
             limit: 9,
         };
-        let told = read(&log, &BTreeMap::new(), &NamesKeys::default(), &query);
+        let told = read(&log, &NamesKeys::default(), &query);
         let lines = told["entries"].as_array().unwrap();
         let first = |line: &Value| line["parts"][0].as_str().unwrap().to_owned();
         let said: Vec<String> = lines.iter().map(first).collect();
@@ -1088,7 +1091,7 @@ mod tests {
             (ANA, Change::SetCommunity(settings))
         };
         let all = Query {
-            person: vec![],
+            person: None,
             kind: None,
             limit: 10,
         };

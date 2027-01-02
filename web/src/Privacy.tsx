@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
 import { ShieldCheckIcon } from "./icons/index";
 import { atRisk, forgetsUnvisited } from "./keep";
-import { YourFriendLink } from "./KeyDoubts";
+import { YourFriendLink } from "./friendLinks";
 import { Setting } from "./ui/Setting";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
@@ -14,7 +14,7 @@ import { NotifyWay } from "./notify";
 import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
-import type { HomeScreen, Screen, SignedIn, SystemState } from "./shared/protocol";
+import type { HomeScreen, LastUse, Screen, SystemState } from "./shared/protocol";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { Renew } from "./renew";
@@ -36,12 +36,12 @@ const LOOK_AGAIN_MS = 10_000;
 
 /// What the first line depends on that this page has to ask for.
 function useAsked(home: HomeScreen | null) {
-  const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
+  const [uses, setUses] = useState<LastUse[] | null>(null);
   const [system, setSystem] = useState<SystemState | null | undefined>(platform.inApp ? undefined : null);
   const listed = home?.devices.map((d) => d.device).join();
   useEffect(() => {
     // An answer from before the server went out of reach says nothing now.
-    const look = () => void client.request<SignedIn[] | null>({ op: "signIns" }).then(setSignIns, () => setSignIns(null));
+    const look = () => void client.request<LastUse[] | null>({ op: "lastUses" }).then(setUses, () => setUses(null));
     look();
     const timer = setInterval(look, LOOK_AGAIN_MS);
     return () => clearInterval(timer);
@@ -53,7 +53,7 @@ function useAsked(home: HomeScreen | null) {
     addEventListener(LOCK_CHANGED, look);
     return () => removeEventListener(LOCK_CHANGED, look);
   }, []);
-  return { signIns, system, asks: useLockState()?.asks };
+  return { uses, system, asks: useLockState()?.asks };
 }
 
 const FIXES: Record<Fix, string> = {
@@ -143,7 +143,6 @@ function GettingBackIn({ screen, covered, onOpen }: { screen: Screen; covered: b
       {/* Hidden again after a dialog over it, which may change it. */}
       <AccountCodeSetting key={String(covered)} />
       <RecoverySetting
-        client={client}
         screen={screen}
         onSave={() => onOpen("save")}
         onCheck={() => onOpen("check")}

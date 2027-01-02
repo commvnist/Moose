@@ -19,7 +19,7 @@ fn around<'a>(
     keys: &'a Keys,
     session: &'a Session,
     layout: &'a Layout,
-    replay: &'a Replay,
+    (replay, accounts): (&'a Replay, &'a Accounts),
     device: PublicKey,
     clock: Clock,
 ) -> Around<'a> {
@@ -28,10 +28,11 @@ fn around<'a>(
         seen: Seen {
             layout,
             replay,
-            me: keys.identity.public(),
+            me: keys.id(),
             device,
             now: clock.now,
         },
+        accounts,
     }
 }
 
@@ -42,7 +43,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            &self.replay,
+            (&self.replay, &self.accounts),
             self.device.device_key(),
             self.out.clock,
         )
@@ -57,7 +58,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            &self.replay,
+            (&self.replay, &self.accounts),
             self.device.device_key(),
             self.out.clock,
         );
@@ -139,7 +140,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            &self.replay,
+            (&self.replay, &self.accounts),
             self.device.device_key(),
             self.out.clock,
         );
@@ -164,7 +165,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            &self.replay,
+            (&self.replay, &self.accounts),
             self.device.device_key(),
             self.out.clock,
         );

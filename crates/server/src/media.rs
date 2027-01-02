@@ -42,11 +42,11 @@ use sqlx::{PgPool, Row};
 use tokio::io::AsyncWriteExt;
 
 use crate::App;
+use crate::account::steps::Session;
 use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
-use crate::identity::Session;
 use crate::shares::{Holder, NoRoom, Shares};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
 use library::Libraries;
@@ -683,14 +683,13 @@ impl Media {
 
     /// The refusal of an upload whose account may have been suspended or
     /// deleted since it started. A sealed upload names nobody.
-    async fn shut_out(&self, app: &App, uploader: &[u8], token: &str) -> Option<Response> {
+    async fn shut_out(&self, uploader: &[u8], token: &str) -> Option<Response> {
         let uploader = if uploader.len() == MARK_BYTES {
             uploader_in(token)
         } else {
             PublicKey::from_bytes(uploader).ok()
         };
-        let keys = crate::operator::keys_anywhere(app, &uploader?).await;
-        match crate::operator::shut_out(&self.pool, &keys).await {
+        match crate::operator::shut_out(&self.pool, &uploader?).await {
             Ok(None) => None,
             Ok(Some(why)) => Some(status(StatusCode::FORBIDDEN, &why.message)),
             Err(e) => Some(internal(e)),
@@ -700,13 +699,13 @@ impl Media {
     /// Takes an upload's body, if its token is good, into a part file, and
     /// makes it the blob's file only if the blob still counts. One that says
     /// which bytes it carries is a piece ([`pieces`]).
-    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
+    async fn put(&self, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
         let Some(token) = bearer(headers) else {
             return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
         };
         if let Some(range) = headers.get(header::CONTENT_RANGE) {
             return match PieceRange::parse(range) {
-                Some(range) => self.put_piece(app, id, range, token, body).await,
+                Some(range) => self.put_piece(id, range, token, body).await,
                 None => status(
                     StatusCode::BAD_REQUEST,
                     "That piece doesn't fit this upload.",
@@ -717,7 +716,7 @@ impl Media {
             // One begun in pieces goes on that way.
             Ok(Some(upload)) if !upload.complete && upload.received == 0 => {
                 let size = upload.size;
-                if let Some(refused) = self.shut_out(app, &upload.uploader, token).await {
+                if let Some(refused) = self.shut_out(&upload.uploader, token).await {
                     read_out(&mut body.into_data_stream(), size).await;
                     return refused;
                 }
@@ -1061,7 +1060,7 @@ pub async fn put(
     body: Body,
 ) -> Response {
     match blob_id(&blob) {
-        Some(id) => app.media.put(&app, id, &headers, body).await,
+        Some(id) => app.media.put(id, &headers, body).await,
         None => status(StatusCode::NOT_FOUND, "That file isn't available."),
     }
 }

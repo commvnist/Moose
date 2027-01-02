@@ -3,6 +3,7 @@
 
 use moose_core::keys::{Purpose, SigningKey};
 use moose_core::report;
+use moose_core::testing::Person;
 use moose_proto::Message as _;
 
 use crate::messages::moderation::Filing;
@@ -184,111 +185,70 @@ fn closing_a_report_asks_again_and_else_each_connection_asks_once() {
     assert_eq!(went(&mut r).0, [key, open]);
 }
 
-/// A member with one device, and what that device signs.
-struct Author {
-    identity: SigningKey,
-    device: SigningKey,
+/// Somebody who comes in.
+fn author(r: &mut Read) -> Person {
+    let author = Person::new();
+    r.admit(&author);
+    author
 }
 
-impl Author {
-    fn joins(r: &mut Read) -> Self {
-        use moose_core::address::Address;
-        use moose_core::identity::{
-            DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-        };
-        let identity = SigningKey::generate();
-        let author = Self {
-            device: moose_core::community::first_device(&identity),
-            identity,
-        };
-        let certificate = issue_device_certificate(&author.identity, author.device.public(), "", 1);
-        let content = DocumentContent {
-            recovery: RecoveryKey::generate().public(),
-            address: Address::parse("author@home.example").unwrap(),
-            display_name: "Author".into(),
-            devices: vec![certificate],
-            revoked: vec![],
-            version: 1,
-        };
-        let by = r.owner_key();
-        let code = author.identity.public().to_vec();
-        let invite = pb::CreateInvite {
-            code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
-            ..Default::default()
-        };
-        r.write(&by, Change::CreateInvite(invite), None);
-        let join = pb::Join {
-            invite_code: code,
-            identity_document: Some(sign_document(&author.identity, &content)),
-            ..Default::default()
-        };
-        r.write(&author.identity, Change::Join(join), None);
-        author
-    }
-
-    /// A report `by` filed of `said`, which this member signed.
-    fn reported(&self, r: &Read, by: &SigningKey, said: &str) -> pb::Report {
-        use moose_core::identity::issue_device_certificate;
-        let channel = r.channel;
-        let body = pb::SealedBody {
-            group_id: channel.to_be_bytes().to_vec(),
-            epoch: 3,
-            sent_at: 1000,
-            content: Some(pb::Content {
-                kind: Some(pb::content::Kind::Text(pb::Text {
-                    body: said.into(),
-                    ..Default::default()
-                })),
-            }),
-            ..Default::default()
-        };
-        let certificate = issue_device_certificate(&self.identity, self.device.public(), "", 1);
-        let sealed = pb::Sealed {
-            body: Some(self.device.sign(Purpose::Message, body.encode_to_vec())),
-            device_certificate: Some(certificate),
-            padding: Vec::new(),
-        };
-        let (_, seal_key) = report::verify_report_key(&report::report_key(by)).unwrap();
-        pb::Report {
-            id: 1,
-            channel,
-            message: 42,
-            created_at: 5,
-            sealed: report::seal(
-                &seal_key,
-                &pb::ReportBody {
-                    channel,
-                    message: 42,
-                    sealed_message: sealed.encode_to_vec(),
-                    reason: pb::ReportReason::Spam.into(),
-                    comment: "look".into(),
-                },
-            ),
-            sender_device: self.device.public().to_vec(),
-            epoch: 3,
-            ..Default::default()
-        }
+/// A report `by` filed of `said`, which `author` signed.
+fn reported(author: &Person, r: &Read, by: &SigningKey, said: &str) -> pb::Report {
+    let channel = r.channel;
+    let body = pb::SealedBody {
+        group_id: channel.to_be_bytes().to_vec(),
+        epoch: 3,
+        sent_at: 1000,
+        content: Some(pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: said.into(),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let sealed = pb::Sealed {
+        body: Some(author.device.sign(Purpose::Message, body.encode_to_vec())),
+        account: author.id().to_vec(),
+        device: author.device.public().to_vec(),
+        padding: Vec::new(),
+    };
+    let (_, seal_key) = report::verify_report_key(&report::report_key(by)).unwrap();
+    pb::Report {
+        id: 1,
+        channel,
+        message: 42,
+        created_at: 5,
+        sealed: report::seal(
+            &seal_key,
+            &pb::ReportBody {
+                channel,
+                message: 42,
+                sealed_message: sealed.encode_to_vec(),
+                reason: pb::ReportReason::Spam.into(),
+                comment: "look".into(),
+            },
+        ),
+        sender_device: author.device.public().to_vec(),
+        epoch: 3,
+        ..Default::default()
     }
 }
 
 #[test]
 fn what_a_moderator_is_shown_of_the_open_reports() {
     let mut r = Read::owned();
-    let author = Author::joins(&mut r);
-    let mine = Author {
-        identity: r.owner_key(),
-        device: SigningKey::from_seed(&r.e.keys().device.to_seed()),
-    };
+    let author = author(&mut r);
     let me = SigningKey::from_seed(&r.e.keys().device.to_seed());
     let by = r.owner_key();
     let kick = pb::Kick {
-        member: author.identity.public().to_vec(),
+        member: author.id().to_vec(),
         ..Default::default()
     };
     r.write(&by, Change::Kick(kick), None);
     went(&mut r);
 
-    let plain = author.reported(&r, &me, "buy now");
+    let plain = reported(&author, &r, &me, "buy now");
     // Stored sealed: no sending device is on record.
     let unsent = pb::Report {
         id: 2,
@@ -304,12 +264,12 @@ fn what_a_moderator_is_shown_of_the_open_reports() {
         id: 4,
         sealed: vec![9],
         closed_at: 8,
-        closed_by: by.public().to_vec(),
+        closed_by: by.id().to_vec(),
         ..plain.clone()
     };
     let own = pb::Report {
         id: 5,
-        ..mine.reported(&r, &me, "mine")
+        ..reported(&by, &r, &me, "mine")
     };
     r.e.reports(vec![plain, unsent, unopened, closed, own]);
     let events = went(&mut r).1;
@@ -319,7 +279,7 @@ fn what_a_moderator_is_shown_of_the_open_reports() {
     let ids: Vec<u64> = reports.iter().map(|x| x.id).collect();
     assert_eq!(ids, [1, 2, 3, 4], "one's own message is left out");
     let shown = reports[0].reported.as_ref().unwrap();
-    assert_eq!(shown.sender, author.identity.public());
+    assert_eq!(shown.sender, author.id());
     assert_eq!(shown.text, "buy now");
     assert_eq!(
         (reports[0].comment.as_str(), reports[0].created_at),
@@ -336,7 +296,7 @@ fn what_a_moderator_is_shown_of_the_open_reports() {
         Some("This device can't read the reported message, so who sent it can't be confirmed.")
     );
     assert!(reports[3].problem.is_some() && reports[3].reported.is_none());
-    assert_eq!(reports[3].closed, Some((8, Some(by.public()))));
+    assert_eq!(reports[3].closed, Some((8, Some(by.id()))));
 }
 
 // -- Pages, deletions and pins -------------------------------------------

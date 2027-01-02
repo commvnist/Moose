@@ -31,7 +31,7 @@ such as your network address and who sends each message signed in.
 
 ## How to read the tables
 
-- **A person's key** is the public key of their identity, under which they take
+- **A person's key** is the id of their account, a public key under which they take
   part in the community and in every conversation.
 - **A space** is a community or a conversation, by number. Space 0 is the
   server's own community.
@@ -56,39 +56,37 @@ such as your network address and who sends each message signed in.
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
 | `vault_pieces` | `name`, `piece`, `sealed`, `version` | What an account's devices keep here for each other, such as its keys and saved lists: sealed pieces of one size under random names, and with which change of the whole each came. How many there are can be seen, and which were changed together, but not what is in one. | It is replaced or removed, or with the account. |
 | `vault_versions` | `name`, `version` | How often that changed. | With the account. |
-| `account_wraps` | `name`, `way`, `sealed`, `recovery_key` | The key to those pieces, sealed once for the password with the account code and once for the recovery key, and the recovery key's word on which account it is for, each with the public half of the recovery key the account had then. | It is replaced, or with the account. |
+| `account_wraps` | `name`, `way`, `sealed` | The key to those pieces, sealed once for the password with the account code and once for the recovery key, and for 7 days for a new recovery key that waits. | It is replaced, or with the account. |
 | `device_wraps` | `name`, `device_key`, `sealed` | The key to those pieces, sealed to each device the account had when it was last renewed. | The account is renewed again, the device leaves it, or with the account. |
 | `profiles` | `name`, `sealed`, `updated_at` | The person's picture, status line and description, sealed and padded to one size, and when they last changed them. | It is replaced, or with the account. |
 | `account_settings` | `name`, `friend_requests` | Whether the person takes friend requests. | It is changed, or with the account. |
 | `account_admissions` | `code_hash`, `name` | By which invite the account was made, as a hash of its code. With the log, this tells who made that invite. | With the account. |
-| `account_sessions` | `id`, `name`, `token_hash`, `created_at`, `expires_at`, `signed_in_at`, `used_at` | Each place where the account is signed in: a hash of the secret it shows, when that was last renewed, when it ends, when the person signed in, and the day it was last used. | Sign-out, removal of the device, a suspension, or with the account. Else 180 days after the last use for a device that showed its key, and 30 days after the last renewal for others. |
-| `account_sessions` | `device_key`, `proved_device`, `made_under`, `linked_by`, `door_known` | Which device it is, whether it showed that it holds its key, the key it first named, which device linked it, and a hash of the private link it last came in by. | As above. |
+| `account_sessions` | `id`, `name`, `token_hash`, `created_at`, `expires_at`, `signed_in_at`, `used_at` | Each place where the account is signed in: a hash of the secret it shows, when that was last renewed, when it ends, when the person signed in, and the day it was last used. | The device signs out or is removed, a suspension, or with the account. Else 180 days after it was last used. |
+| `account_sessions` | `device_key`, `door_known` | Which device it is, and a hash of the private link it last came in by. | As above. |
+| `tickets` | `token_hash`, `name`, `expires_at` | That somebody showed the password or the recovery key of an account to sign a new device in: a hash of the secret they show for the rest. | The device is in, or 10 minutes. |
 | `sign_in_places` | `name`, `place`, `last_at`, `sealed` | The networks the account signed in from, each as a hash, with the day of the last sign-in. Part of the key to the hash is in a file outside the database and its backups. Whoever has both can find IPv4 addresses by trying them all. | 100 days after the last sign-in from there. Only the last 10 are kept. |
 | `ceremonies` | `id`, `kind`, `name`, `state`, `expires_at` | Sign-ups and sign-ins that are under way, and for which name. | It is finished, or 5 minutes. |
-| `account_notices` | `id`, `name`, `kind`, `session`, `device_key`, `at`, `answered_by` | What the account's devices are told of: a changed password, a sign-in. It tells what was done, when, by which device, and which device answered for all. | 180 days. Only the last 20 sign-ins are kept. |
-| `account_notices_seen` | `notice`, `session`, `device_key` | Which devices have answered a notice. | With the notice. |
+| `account_notices` | `id`, `name`, `kind`, `step`, `by_device`, `device_key`, `at`, `answered_by` | What the account's devices are told of: a changed password, a device that came in. It tells what was done, by which step, when, by which device and about which, and which device answered for all. | 180 days. Only the last 20 sign-ins are kept. |
+| `account_notices_seen` | `notice`, `device_key` | Which devices have answered a notice. | With the notice. |
 | `link_relays` | `id`, `created_at` | That a device is being linked, and since when, but not to which account. | 5 minutes. |
 | `link_messages` | `id`, `slot`, `message` | What the two devices tell each other for that, sealed. | The other device has fetched it, or 5 minutes. |
 | `closed_names` | `name`, `closed_at` | The names of deleted accounts and when each was deleted, so that nobody else can have one. | For ever. |
-| `closed_identities` | `key_hash`, `closed_at` | A hash of the public key of each deleted account, and when it was deleted, so that it can't make an account here again. | For ever. |
+| `closed_identities` | `key_hash`, `closed_at`, `ordered` | A hash of the key of each deleted account, when it was deleted, and whether its person did that, so that it can't make an account here again and its devices hear of it. | For ever. |
 
-## Identities and devices
+## Accounts' devices
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `identities` | `identity_key`, `document`, `version`, `recovery_key`, `address`, `updated_at`, `door_known` | The signed document of each person who has an account here or signed in: public keys, address, display name, devices with the day each was added, and devices that were removed. The names of devices are sealed in it. Also when it was stored, and a hash of the private link the person last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after it was last stored. |
-| `identity_rotations` | `old_identity_key`, `statement`, `created_at` | That a person changed their keys: the old one, the new one and when. | With the account. |
-| `listed_devices` | `identity_key`, `device_key`, `turn`, `listed_at` | Every device the account has ever had, in which order and since when. | With the account. |
-| `signed_out_devices` | `identity_key`, `device_key`, `at` | Devices that are no longer on the account, and since when. | With the account. |
-| `removed_devices` | `identity_key`, `device_key`, `at`, `lapses_at` | Devices that the person removed and wants erased, and since when. | With the account, and then 180 days more, so that the device still hears it. |
-| `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account's keys changed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
+| `account_chains` | `account`, `seen_at`, `door_known` | Each account whose steps are here, and each bot's: its key, the day it last changed or signed in, and a hash of the private link its app last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after that day. |
+| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, when the password or recovery key was changed, and the name people see. The names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
+| `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account renewed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
 
 ## Friends and invitations
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `inbox_contacts` | `name`, `identity`, `until` | Who the account's friends are and whom it asked to be one, by public key. | Friends: they are removed, or with the account. People asked: 44 days. |
-| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, and what it says. The server can read them, with the sender's address and name. An invitation can hold the name of the conversation. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
+| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, and what it says. The server can read them, with the sender's name. An invitation can hold the name of the conversation. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
 
 ## Members and the log
 
@@ -108,7 +106,7 @@ name of the server's own community. Other names, topics and reasons are sealed.
 |---|---|---|---|
 | `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
 | `lost_entries` | `space`, `hash`, `sequence`, `entry`, `giver`, `given_at` | After the server was put back to an older backup: changes of the log that it lost and that members' apps handed in, with who handed each in and when. | 30 days, or with the space or the account that handed it in. |
-| `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves or changes their keys, or with the space. |
+| `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, when, and on which device. | A newer one takes its place, the member leaves, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |
 | `ban_prefixes` | `space`, `id`, `prefix`, `ban_sequence`, `expires_at` | Only where that setting is on: the network of a banned person, and which entry banned them. | 30 days. |

@@ -14,7 +14,6 @@ use moose_core::account::Suite;
 use moose_server::gateway::now_seconds;
 use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 fn url(server: &TestServer, path: &str) -> String {
     format!("http://{}{path}", server.addr)
@@ -961,22 +960,6 @@ async fn push_service(delay: Duration) -> (String, tokio::sync::mpsc::UnboundedR
     (format!("http://{addr}/push"), rx)
 }
 
-/// A session of `name`'s on the server, for `device` if given.
-async fn session(server: &TestServer, name: &str, device: Option<&Person>) -> String {
-    let token: [u8; 32] = moose_server::random_bytes();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
-         VALUES ($1, $2, now() + interval '30 days', $3, $3)",
-    )
-    .bind(Sha256::digest(token).as_slice())
-    .bind(name)
-    .bind(device.map(|p| p.device.public().to_vec()))
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    B64.encode(token)
-}
-
 /// Has `session`'s device pushed at `endpoint`.
 async fn subscribe(server: &TestServer, session: &str, endpoint: &str) {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -1001,30 +984,22 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.push_any_endpoint = true).await;
     let http = reqwest::Client::new();
-    let (many, one) = (Person::new(), Person::new());
+    let (mut many, one) = (Person::new(), Person::new());
+    // An account with as many devices as it can have, each pushed through a
+    // service that never answers in time.
+    let mut devices = vec![many.device.public()];
+    while devices.len() < moose_core::chain::MAX_DEVICES {
+        devices.push(many.another_device().device.public());
+    }
     for (person, name) in [(&many, "many"), (&one, "one")] {
         Client::login(&server, person).await;
         make_home_account(&server, person, name).await;
     }
-    // An account links 64 devices, each pushed through a service that
-    // never answers in time.
-    let first = session(&server, "many", Some(&many)).await;
     let (slow, mut slow_asked) = push_service(Duration::from_secs(60)).await;
     let mut wakes = Vec::new();
-    for _ in 0..64 {
-        let ordered = link_ordered(&server, &many.device, &Person::new().device.public()).await;
-        let made: Value = http
-            .post(url(&server, "/v1/account/sessions"))
-            .bearer_auth(&first)
-            .json(&ordered)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let made = made["token"].as_str().unwrap();
-        subscribe(&server, made, &slow).await;
+    for device in &devices {
+        let made = session_of_device(&server, "many", device).await;
+        subscribe(&server, &made, &slow).await;
         let wake: Value = http
             .post(url(&server, "/v1/push/tokens"))
             .bearer_auth(made)
@@ -1037,17 +1012,14 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
         let token = B64.decode(wake["token"].as_str().unwrap()).unwrap();
         wakes.push((token, moose_server::push::Kind::Message));
     }
-    let (kept, asks_still): (i64, bool) = sqlx::query_as(
-        "SELECT count(*), bool_or(token_hash = $1) FROM account_sessions WHERE name = 'many'",
-    )
-    .bind(Sha256::digest(B64.decode(&first).unwrap()).as_slice())
-    .fetch_one(&server.pool)
-    .await
-    .unwrap();
-    assert_eq!((kept, asks_still), (50, true), "the one in use is kept");
 
     let (fast, mut asked) = push_service(Duration::ZERO).await;
-    subscribe(&server, &session(&server, "one", None).await, &fast).await;
+    subscribe(
+        &server,
+        &session_of_some_device(&server, "one").await,
+        &fast,
+    )
+    .await;
     moose_server::push::wake_tokens(&server.app, &wakes)
         .await
         .unwrap();
@@ -1070,60 +1042,36 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
 
 // -- Sessions ---------------------------------------------------------------
 
+/// A device has one session, and signing in ends that one alone.
 #[tokio::test]
-async fn sign_ins_never_end_the_sessions_of_the_account_s_own_devices() {
+async fn sign_ins_never_end_the_sessions_of_the_account_s_other_devices() {
     let server = TestServer::start_on(fresh_database().await).await;
-    let alice = Person::new();
+    let mut alice = Person::new();
+    let mut devices = vec![alice.on(&alice.device)];
+    while devices.len() < moose_core::chain::MAX_DEVICES {
+        devices.push(alice.another_device());
+    }
     Client::login(&server, &alice).await;
     make_home_account(&server, &alice, "alice").await;
-    let own = session(&server, "alice", Some(&alice)).await;
-    let idle = session(&server, "alice", Some(&alice)).await;
-    for _ in 0..50 {
-        session(&server, "alice", None).await;
+    let mut tokens = vec![];
+    for at in &devices {
+        tokens.push(session_of_device(&server, "alice", &at.device.public()).await);
     }
-    sqlx::query("UPDATE account_sessions SET expires_at = now() + interval '1 day' WHERE device_key IS NOT NULL")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    let http = reqwest::Client::new();
-    let sign_in = async || -> String {
-        let ordered = link_ordered(&server, &alice.device, &Person::new().device.public()).await;
-        let made: Value = http
-            .post(url(&server, "/v1/account/sessions"))
-            .bearer_auth(&own)
-            .json(&ordered)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        made["token"].as_str().unwrap().to_owned()
-    };
-    let kept = async |token: &str| -> bool {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash = $1)")
-            .bind(Sha256::digest(B64.decode(token).unwrap()).as_slice())
-            .fetch_one(&server.pool)
-            .await
-            .unwrap()
-    };
-    sign_in().await;
-    assert!(kept(&idle).await);
-    // A device is listed only after it signed in: however many of the
-    // account's own devices there are, its session isn't the one to end.
-    sqlx::query("UPDATE account_sessions SET device_key = $1")
-        .bind(alice.device.public().to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    let new = sign_in().await;
-    assert!(kept(&new).await);
+    let http = home::Http::new(&server);
+    for _ in 0..3 {
+        let new = home::session(&http, &devices[0]).await;
+        let old = std::mem::replace(&mut tokens[0], new);
+        assert_eq!(home::me(&http, &old).await, 401);
+    }
+    for token in &tokens {
+        assert_eq!(home::me(&http, token).await, 200);
+    }
 }
 
 // -- People and devices nobody lists ------------------------------------------
 
 async fn held(server: &TestServer, person: &Person) -> bool {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE identity_key = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_chains WHERE account = $1)")
         .bind(person.id().as_bytes().as_slice())
         .fetch_one(&server.pool)
         .await
@@ -1131,7 +1079,7 @@ async fn held(server: &TestServer, person: &Person) -> bool {
 }
 
 #[tokio::test]
-async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
+async fn chains_and_report_keys_go_only_of_those_nobody_lists() {
     // Another process on the same database sweeps, which hasn't served the
     // conversation below.
     let (server, owner, _community) = founded().await;
@@ -1148,7 +1096,7 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     }
     // Bob is in a conversation of Alice's.
     let (mut alices, _) = own_conversation(&server, &alice, "alice").await;
-    join_by_invite(&server, &mut alices, &alice, &bob, &format!("bob@{DOMAIN}")).await;
+    join_by_invite(&server, &mut alices, &alice, &bob).await;
     for person in people.into_iter().chain([&owner]) {
         sqlx::query(
             "INSERT INTO report_keys (device, signed, updated_at)
@@ -1161,8 +1109,8 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     }
     let age = async |person: &Person, days: i32| {
         sqlx::query(
-            "UPDATE identities SET updated_at = now() - make_interval(days => $2)
-             WHERE identity_key = $1",
+            "UPDATE account_chains SET seen_at = now() - make_interval(days => $2)
+             WHERE account = $1",
         )
         .bind(person.id().as_bytes().as_slice())
         .bind(days)
@@ -1205,8 +1153,7 @@ async fn nothing_is_kept_of_people_without_an_account() {
     let server = TestServer::start_on(fresh_database().await).await;
     for _ in 0..3 {
         let person = Person::new();
-        let document = person.document(1, vec![]);
-        let (_, refused) = Client::login_without_account(&server, &person, document).await;
+        let (_, refused) = Client::login_without_account(&server, &person).await;
         refused.unwrap_err();
         assert!(!held(&server, &person).await);
     }

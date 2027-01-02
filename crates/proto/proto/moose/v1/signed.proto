@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+// What somebody signed travels as the exact bytes that were signed (`body`)
+// plus the signature, so verification never depends on re-encoding.
+package moose.v1;
+
+// Bytes signed by one key. `body` is an encoded message of the kind its
+// container names; `signature` is Ed25519 over `context || body`, where the
+// context string is fixed per kind (see moose-core).
+message Signed {
+  bytes body = 1;
+  bytes signature = 2;
+  // A second signature over the same body, by another key and with a context
+  // string of its own. Only an `AccountStep` may have one, and a
+  // `CommunityEntry`; whoever reads anything else refuses it.
+  bytes second = 3;
+}

@@ -235,12 +235,12 @@ async fn a_new_member_has_200_and_a_role_lifts_it() {
 #[tokio::test]
 async fn a_backdated_join_is_still_new() {
     let pool = fresh_database().await;
-    let (owner, alice) = (Person::new(), Person::new());
     let then = now() - 2 * 24 * 3600;
+    let (owner, alice) = (Person::at(then), Person::at(then));
     let changes = [
         Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(owner.document(1, vec![])),
+            steps: owner.state.signed(),
             ..Default::default()
         }),
         Change::CreateChannel(pb::CreateChannel {
@@ -342,9 +342,9 @@ async fn a_new_member_gets_five_mention_tokens() {
 async fn bots_deletions_and_conversations_cost_nothing() {
     let (server, owner, mut client) = founded_with(|c| c.bots = true).await;
     let channel = text_channel(&mut client, &owner).await;
-    let bot = Person::new();
-    let document = || bot.document_at("weather@bot.invalid", 1);
-    let card = moose_core::community::sign_card(&bot.device, document(), "Weather", [7; 32], &[]);
+    let bot = Person::bot();
+    let steps = bot.state.signed();
+    let card = moose_core::community::sign_card(&bot.device, steps, "Weather", [7; 32], &[]);
     let grant = Permissions::VIEW_CHANNEL
         .union(Permissions::SEND_MESSAGES)
         .union(Permissions::READ_MESSAGE_HISTORY);
@@ -359,7 +359,7 @@ async fn bots_deletions_and_conversations_cost_nothing() {
     let epoch = start_group(&mut client, &owner, channel).await;
 
     // A bot with nothing left of either allowance still writes.
-    let (mut at_bot, ready) = Client::login_with(&server, &bot, document()).await;
+    let (mut at_bot, ready) = Client::try_login(&server, &bot).await;
     ready.unwrap();
     drain(&server, 0, &bot.id()).await;
     send(&mut at_bot, of(channel, epoch, 32)).await.unwrap();

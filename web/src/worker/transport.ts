@@ -43,7 +43,6 @@ async function isThere(host: string): Promise<boolean> {
 /// keeps make of a connection.
 export interface TransportHost {
   storageOffline(): boolean;
-  keysUnsettled(): boolean;
   apart(place: string, session: Session, act: (session: Session) => void): boolean;
   beginStatus(session: Session): void;
   afterKept(act: () => void): void;
@@ -102,8 +101,6 @@ export class TransportService {
     // Connected by `stored`.
     if (this.host.storageOffline()) return this.setConnection(c, "offline");
     this.setConnection(c, "connecting");
-    // Connected by `settleKeys`.
-    if (this.host.keysUnsettled()) return;
     if (way.asksFirst()) {
       if (this.entering.has(c)) return;
       this.entering.add(c);

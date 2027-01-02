@@ -1,7 +1,7 @@
-// Checking that a contact's identity key is really theirs: a safety number
-// both people see the same, and a QR code either can scan from the other's
-// screen. A server that answered a lookup with a key of its own would show
-// a different number on each side.
+// Checking that a contact's account is really theirs: a safety number both
+// people see the same, and a QR code either can scan from the other's screen. A
+// server that answered a lookup with another account would show a different
+// number on each side.
 
 import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
@@ -9,9 +9,9 @@ import { Client } from "./client";
 import { Setting } from "./ui/Setting";
 import { Dialog } from "./ui/Dialog";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons/index";
-import type { Contacts, KeyChange } from "./shared/protocol";
+import type { Contacts } from "./shared/protocol";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, orSay } from "./ui/Notice";
+import { Notice } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 
 /// A small mark beside the name of someone this account verified.
@@ -25,27 +25,6 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
   );
 }
 
-/// The notice that `change.name`'s key changed, with the one click that
-/// acknowledges it.
-export function KeyChangeNotice({ client, change }: { client: Client; change: KeyChange }) {
-  return (
-    <Notice
-      kind="warning"
-      action={
-        <button type="button" onClick={() => orSay(client.request({ op: "keyChangeSeen", identity: change.identity }))}>
-          {change.hold ? "Continue" : "Done"}
-        </button>
-      }
-    >
-      {change.name}'s safety number changed. This happens when they change their keys, or when someone else is trying to
-      pose as them.{" "}
-      {change.hold
-        ? `${change.verified ? `You verified ${change.name} before, so sending` : "Sending"} is paused. Check the new number with them, or continue.`
-        : `Check it with them if it matters.`}
-    </Notice>
-  );
-}
-
 const RESULTS = {
   matches: (name: string) => `The codes match. ${name} is verified.`,
   differs: (name: string) =>
@@ -54,14 +33,9 @@ const RESULTS = {
 };
 
 /// Shows the safety number and this side's QR code for the person with
-/// hex identity key `identity`, scans theirs where the browser can, and
-/// marks them verified or not. Begun anew where their key changes meanwhile:
-/// what was compared or scanned says nothing of the new one.
-export function VerifyDialog(props: Parameters<typeof Verifying>[0]) {
-  return <Verifying key={props.identity} {...props} />;
-}
-
-function Verifying({
+/// account id `identity` (hex), scans theirs where the browser can, and
+/// marks them verified or not.
+export function VerifyDialog({
   client,
   identity,
   name,

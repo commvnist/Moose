@@ -289,11 +289,45 @@ impl Restoring {
         if let Some(starting) = &mut self.starting {
             starting.at = None;
         }
+        self.give_steps_there(host);
         self.start_on(host);
         self.tell_restored(host);
         if changed {
             host.event(Event::CommunityChanged);
         }
+    }
+
+    /// Hands in what the log that went on lacks of this account, which needs
+    /// nobody's word: until then it takes nothing that this device signs, and
+    /// counts for lacking a device that left. Once for each entry it ends at.
+    fn give_steps_there(&mut self, host: &mut RestoringHost<'_>) {
+        let Some(parted) = self.parted.as_ref().filter(|p| !p.given) else {
+            return;
+        };
+        let theirs = parted.onward.there();
+        let ready = self.starting.is_none() && host.signed_in() && host.member();
+        if !ready || self.steps_given_at == Some(theirs.head_hash) {
+            return;
+        }
+        let Some(change) = host.keys().steps_for(theirs) else {
+            return;
+        };
+        let entry = sign_entry(
+            host.keys().signer(),
+            theirs.head_sequence + 1,
+            Some(theirs.head_hash),
+            host.view().next_time(theirs),
+            change,
+        );
+        self.steps_given_at = Some(theirs.head_hash);
+        host.request(
+            self,
+            Pending::StepsThere,
+            Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(entry),
+                ..Default::default()
+            }),
+        );
     }
 
     /// By which word the log counts for this device, if it does.
@@ -418,8 +452,7 @@ impl Restoring {
         let keys = host.keys();
         let change = if !theirs.lists_device(&me, &keys.device.public()) {
             // Else the log takes nothing that this device signs.
-            let document = Some(keys.document.clone());
-            Some(Change::UpdateIdentity(pb::UpdateIdentity { document }))
+            keys.steps_for(theirs)
         } else if theirs.may_begin_anew(&me) {
             let mut next = None;
             while let Some(change) = parted.lacking.again.pop_front() {

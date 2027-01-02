@@ -406,7 +406,7 @@ async fn what_waited_goes_once_the_upkeep_under_way_is_done() {
         .await
         .unwrap();
     let mut held = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE doors IN SHARE MODE")
+    sqlx::query("LOCK TABLE spaces IN SHARE MODE")
         .execute(&mut *held)
         .await
         .unwrap();
@@ -800,8 +800,8 @@ async fn an_app_from_before_timers_writes_only_where_messages_stay() {
         set_timer(&mut a, &alice, 0).await;
         let space = server.app.spaces.get(a.space).await.unwrap();
         let community = space.as_deref().unwrap_or(&server.app.community);
-        let session = moose_server::identity::Session {
-            identity: alice.identity.public(),
+        let session = moose_server::account::steps::Session {
+            identity: alice.id(),
             device: alice.device.public(),
             way: None,
         };

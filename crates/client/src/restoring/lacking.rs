@@ -18,6 +18,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher};
 
+use moose_core::chain::Offer;
 use moose_core::community::{
     By, Hash, JoinPolicy, Lack, Lacked, Member, Onward, Stands, Subject, Undue, Word, entry_hash,
     open_entry,
@@ -176,7 +177,7 @@ fn weight_of(lacked: &Lacked) -> u8 {
         Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_) | Lacked::BannedOut(_) => 0,
         Lacked::Owner => 1,
         Lacked::Offer(_) => 2,
-        Lacked::Keys(..) | Lacked::Recovery(_) | Lacked::Devices(_) => 3,
+        Lacked::Devices(_) => 3,
         Lacked::TimedOut(_) | Lacked::Invite(_) | Lacked::Joining | Lacked::Verification => 4,
         Lacked::Roles(_)
         | Lacked::Grants(_)
@@ -193,7 +194,7 @@ fn weight_of_undue(undue: &Undue) -> u8 {
     match undue {
         Undue::Owner => 1,
         Undue::Offered(_) => 2,
-        Undue::Keys(_) | Undue::Recovery(_) => 3,
+        Undue::Devices(_) => 3,
         Undue::Member(_)
         | Undue::Gone(_)
         | Undue::Banned(_)
@@ -450,13 +451,12 @@ impl Restoring {
         let me = view.identity();
         // Whether `who` may say so there as well.
         let can = |who: &PublicKey| {
-            let there = theirs.key_here(who, ours);
-            there.is_some_and(|there| {
-                theirs.may_begin_anew(&there) || theirs.offered_to == Some(there)
-            }) || ours.owner_since(who, &parted.lost).is_some_and(|since| {
-                let time = view.now().max(theirs.head_time);
-                theirs.handed_to(who, &since, None, time)
-            })
+            let there = theirs.is_member(who);
+            (there && (theirs.may_begin_anew(who) || theirs.offered_to == Some(*who)))
+                || ours.owner_since(who, &parted.lost).is_some_and(|since| {
+                    let time = view.now().max(theirs.head_time);
+                    theirs.handed_to(who, &since, None, time)
+                })
         };
         if ours.may_begin_anew(&me) {
             return match theirs.is_member(&me) && can(&me) {
@@ -524,7 +524,7 @@ impl Restoring {
             let said = self.text_of(view, &both, lack, by);
             let missing = Missing::State(lack.what.clone());
             let again = match both.wants(&missing, false) {
-                true => self.again(view, &both, lack, &lost, &mut next, &mut found.again),
+                true => self.again(view, &both, lack, &mut next, &mut found.again),
                 false => Again::Nobody,
             };
             found.weighs = true;
@@ -537,12 +537,8 @@ impl Restoring {
                 at: made.map_or(0, |entry| entry.made),
                 is_in: matches!(
                     lack.what,
-                    Lacked::Banned(_)
-                        | Lacked::Removed(_)
-                        | Lacked::Left(_)
-                        | Lacked::Keys(_, false)
-                        | Lacked::Devices(_)
-                ),
+                    Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_)
+                ) || matches!(&lack.what, Lacked::Devices(who) if both.more_devices(who)),
                 undue: false,
                 by_right: false,
                 again,
@@ -593,11 +589,11 @@ impl Restoring {
         key: &PublicKey,
     ) -> String {
         let (ours, theirs) = (&*parted.ours, parted.onward.there());
-        let (c, key) = match ours.key_here(key, theirs) {
-            Some(here) => (ours, here),
-            None => (theirs, *key),
+        let c = match ours.is_member(key) {
+            true => ours,
+            false => theirs,
         };
-        self.who_in(view, &names::shown(c, view.names_keys()), &key)
+        self.who_in(view, &names::shown(c, view.names_keys()), key)
     }
 
     /// The invites this person made that the log lacks.
@@ -692,16 +688,9 @@ impl Restoring {
     }
 
     pub(super) fn name(&self, view: &RestoringView<'_>, both: &Both, key: &PublicKey) -> String {
-        if let Some(key) = both.ours.key_here(key, both.theirs) {
-            return self.who_in(view, both.here, &key);
-        }
-        match both.theirs.key_here(key, both.ours) {
-            Some(key) => self.who_in(view, both.there, &key),
-            None => match both.then.key_here(key, both.theirs) {
-                Some(key) => self.who_in(view, both.then, &key),
-                None => self.who_in(view, both.here, key),
-            },
-        }
+        let in_any = [both.here, both.there, both.then];
+        let c = { in_any.into_iter() }.find(|c| c.is_member(key));
+        self.who_in(view, c.unwrap_or(both.here), key)
     }
 
     /// Who does it again; into `again` what this device does, each on `next`,
@@ -711,49 +700,25 @@ impl Restoring {
         view: &RestoringView<'_>,
         both: &Both,
         lack: &Lack,
-        lost: &[Entry],
         next: &mut Community,
         again: &mut VecDeque<Change>,
     ) -> Again {
-        let me = view.identity();
-        let person = |key: &PublicKey| match both.ours.key_here(key, both.theirs) {
-            Some(key) if key == me => None,
-            _ => Some(self.name(view, both, key)),
-        };
         // Which change it takes, made by this device or by hand.
         let (change, here) = match (&lack.what, &lack.again) {
             (_, Some(change)) => (change.clone(), true),
-            // Signed by whom it is about, so that their own app hands it in
-            // again.
-            (Lacked::Keys(who, true) | Lacked::Devices(who), _) => {
-                return person(who).map_or(Again::Here, Again::Theirs);
-            }
-            // The key it replaced counts there no more, so that nobody can
-            // hand it in: whoever has the new one has to go.
-            (Lacked::Keys(..), _) => (removes(lack.there), false),
-            (Lacked::Recovery(_), _) if !both.recovery_as_before(lack.there) => {
-                (removes(lack.there), false)
-            }
-            (Lacked::Recovery(who), _) => {
-                if let Some(name) = person(who) {
-                    return Again::Theirs(name);
-                }
-                let own = lost.iter().rev().filter(|entry| entry.author == me);
-                let changes = own.filter_map(|entry| entry.change.clone());
-                let kept = { changes }.find(|c| matches!(c, Change::ChangeRecovery(_)));
-                let Some(kept) = kept else {
-                    return Again::You;
-                };
-                (kept, true)
-            }
+            // Their account went another way there, which no step of theirs
+            // here goes on from: whoever has that one has to go.
+            (Lacked::Devices(_), _) => (removes(lack.there), false),
             (Lacked::Owner, _) => return Again::Itself,
             (Lacked::Channel(channel), _) => {
                 let channel = *channel;
                 (Change::DeleteChannel(pb::DeleteChannel { channel }), false)
             }
             _ => {
-                let manages =
-                    |c: &Community| c.base_permissions(&me).contains(Permissions::MANAGE_ROLES);
+                let manages = |c: &Community| {
+                    c.base_permissions(&view.identity())
+                        .contains(Permissions::MANAGE_ROLES)
+                };
                 return match manages(both.theirs) {
                     true => Again::You,
                     false => Again::Nobody,
@@ -806,10 +771,7 @@ impl Restoring {
             "You" => "you".to_owned(),
             name => name.to_owned(),
         };
-        let bot = |key: &PublicKey| {
-            let there = both.theirs.key_here(key, both.ours);
-            there.is_some_and(|key| both.theirs.is_bot(&key))
-        };
+        let bot = |key: &PublicKey| both.theirs.is_bot(key);
         let role = |id: &Id| match both.there.roles.get(id) {
             Some(role) if *id != 0 => format!("the role {}", role.name),
             _ => "everyone's role".to_owned(),
@@ -830,21 +792,15 @@ impl Restoring {
             Lacked::Removed(who) => said("removed ", person(who)),
             Lacked::Left(who) => own(whose(who).0, " left"),
             Lacked::TimedOut(who) => said("timed out ", person(who)),
-            Lacked::Keys(who, before) => {
-                let (who, their) = whose(who);
-                let then = match before {
-                    true => "the old ones count again there".to_owned(),
-                    false => format!("whoever has others is there in {their} place"),
-                };
-                own(who, &format!(" changed {their} keys, and {then}"))
-            }
-            Lacked::Recovery(who) => {
-                let (who, their) = whose(who);
-                let did = format!(" replaced {their} recovery key, and another one counts there");
-                own(who, &did)
-            }
             Lacked::Devices(who) => {
-                own(whose(who).0, " removed a device, which counts again there")
+                let (who_is, their) = whose(who);
+                let did = match both.more_devices(who) {
+                    true => format!(" took a device off {their} account, which counts again there"),
+                    false => format!(
+                        " replaced {their} password or recovery key, and the old one counts again there"
+                    ),
+                };
+                own(who_is, &did)
             }
             Lacked::Roles(who) => said("took roles from ", person(who)),
             Lacked::Grants(who) => said("took permissions from the bot ", person(who)),
@@ -919,10 +875,10 @@ impl Restoring {
                 missing,
                 by: stands.by.map(|by| by.author),
                 weight,
-                known: about.is_some_and(|who| both.ours.knew_person(who, both.theirs)),
+                known: about.is_some_and(|who| both.ours.knew_person(who)),
                 said: self.done(view, both, stands, by.map_or("somebody", String::as_str)),
                 at: stands.by.map_or(0, |by| by.at),
-                is_in: !by_right && matches!(what, Undue::Member(_) | Undue::Keys(_)),
+                is_in: !by_right && matches!(what, Undue::Member(_) | Undue::Devices(_)),
                 undue: true,
                 by_right,
                 again,
@@ -940,7 +896,7 @@ impl Restoring {
         found: &mut Lacking,
     ) -> Again {
         // Whether somebody else has their place is theirs to say.
-        let by_hand = matches!(what, Undue::Keys(_) | Undue::Recovery(_));
+        let by_hand = matches!(what, Undue::Devices(_));
         match both.onward.undo(what, next) {
             Some(change) => self.who_does(view, both, change, !by_hand, next, &mut found.again),
             None if matches!(what, Undue::Owner) => Again::Nobody,
@@ -961,16 +917,16 @@ impl Restoring {
         if by.by_right {
             return name;
         }
-        if let Some(here) = both.ours.key_here(&key, both.theirs) {
-            if here != key {
+        if both.ours.is_member(&key) {
+            if both.another_account(&key) {
                 return match name == "You" {
-                    true => "whoever has keys that aren't yours here any more".to_owned(),
-                    false => format!("whoever has keys of {name} that aren't theirs here"),
+                    true => "whoever has your account there".to_owned(),
+                    false => format!("whoever has the account of {name} there"),
                 };
             }
-            let may = |c: &Community, key: &PublicKey| c.base_permissions(key);
-            let less = may(both.base, &key).minus(may(both.ours, &here));
-            let had = both.base.acts_as_owner(&key) && !both.ours.acts_as_owner(&here);
+            let may = |c: &Community| c.base_permissions(&key);
+            let less = may(both.base).minus(may(both.ours));
+            let had = both.base.acts_as_owner(&key) && !both.ours.acts_as_owner(&key);
             return match had || !less.is_empty() {
                 true if name == "You" => "You, who may not do that any more,".to_owned(),
                 true => format!("{name}, who may not do that any more,"),
@@ -986,7 +942,7 @@ impl Restoring {
             format!("{name}, whom {} banned,", by_whom(entry))
         } else if let Some(entry) = out(Lacked::Removed(key)) {
             format!("{name}, whom {} removed,", by_whom(entry))
-        } else if both.ours.knew_person(&key, both.theirs) {
+        } else if both.ours.knew_person(&key) {
             format!("{name}, who is no longer in here,")
         } else {
             format!("{name}, whom this device knows nothing of,")
@@ -1037,11 +993,7 @@ impl Restoring {
                 };
                 own(self.name(view, both, who), did)
             }
-            Undue::Gone(who)
-                if stands
-                    .by
-                    .is_some_and(|by| both.same_person(&by.author, who)) =>
-            {
+            Undue::Gone(who) if stands.by.is_some_and(|by| by.author == *who) => {
                 let place = match self.name(view, both, who) == "You" {
                     true => "your",
                     false => "their",
@@ -1053,21 +1005,10 @@ impl Restoring {
             Undue::Unbanned(who) => said("unbanned ", person(who)),
             Undue::TimedOut(who) => said("timed out ", person(who)),
             Undue::Approved(who) => said("approved ", person(who)),
-            Undue::Keys(who) => {
-                let place = match self.name(view, both, who) == "You" {
-                    true => "your",
-                    false => "their",
-                };
-                Said::new(
-                    "Somebody made new keys for ".to_owned(),
-                    person(who),
-                    &format!(" by a recovery key that was replaced, and is there in {place} place"),
-                )
-            }
-            Undue::Recovery(who) => Said::new(
-                "Another recovery key than ".to_owned(),
+            Undue::Devices(who) => Said::new(
+                String::new(),
                 its(who),
-                " own counts for them there",
+                " account is another one there: its devices, password, recovery key or name aren't the ones known here",
             ),
             Undue::Owner => own(
                 self.name(view, both, &both.theirs.owner),
@@ -1184,26 +1125,26 @@ fn removes(member: Option<PublicKey>) -> Change {
 }
 
 impl Both<'_> {
-    /// Whether the member `there` has the recovery key they had where the two
-    /// part, so that the one they changed it to can follow it.
-    fn recovery_as_before(&self, there: Option<PublicKey>) -> bool {
-        let of = |c: &Community, key: &PublicKey| {
-            let member = c.members.get(key)?;
-            Some(member.identity.recovery())
+    /// Whether the account `who` has devices there that it hasn't here.
+    fn more_devices(&self, who: &PublicKey) -> bool {
+        let of = |c: &'_ Community| c.members.get(who).map(|m| m.account.clone());
+        let (Some(here), Some(there)) = (of(self.ours), of(self.theirs)) else {
+            return false;
         };
-        there.is_some_and(|there| {
-            let before = self.base.key_here(&there, self.theirs);
-            let before = before.and_then(|key| of(self.base, &key));
-            before.is_some() && before == of(self.theirs, &there)
-        })
+        let mut there = there.devices().keys();
+        there.any(|device| here.device(device).is_none())
     }
 
-    fn same_person(&self, a: &PublicKey, b: &PublicKey) -> bool {
-        a == b
-            || (self.ours.key_here(a, self.theirs).is_some()
-                && self.ours.key_here(a, self.theirs) == self.ours.key_here(b, self.theirs))
-            || (self.theirs.key_here(a, self.ours).is_some()
-                && self.theirs.key_here(a, self.ours) == self.theirs.key_here(b, self.ours))
+    /// Whether the account `who` there is neither the one here nor what that
+    /// may become.
+    fn another_account(&self, who: &PublicKey) -> bool {
+        let (here, there) = (self.ours.account(who), self.theirs.account(who));
+        here.zip(there).is_some_and(|(here, there)| {
+            !matches!(
+                here.offer_all(there),
+                Ok(Offer::Known | Offer::Newer(_) | Offer::Replaces(_))
+            )
+        })
     }
 
     /// Whether `entry` did `what`, so that it is told by whom: the newest
@@ -1213,10 +1154,8 @@ impl Both<'_> {
         let Some(change) = &entry.change else {
             return false;
         };
-        let about = |bytes: &[u8], who: &PublicKey| {
-            key(bytes).is_some_and(|key| self.same_person(&key, who))
-        };
-        let own = |who: &PublicKey| self.same_person(&entry.author, who);
+        let about = |bytes: &[u8], who: &PublicKey| key(bytes).is_some_and(|key| key == *who);
+        let own = |who: &PublicKey| entry.author == *who;
         let set = |is: &dyn Fn(&pb::SetCommunity) -> bool| match change {
             Change::SetCommunity(s) => is(s),
             _ => false,
@@ -1231,10 +1170,8 @@ impl Both<'_> {
             (Lacked::Removed(who), Change::Kick(k)) => about(&k.member, who),
             (Lacked::Removed(who), Change::RemoveBot(b)) => about(&b.bot, who),
             (Lacked::TimedOut(who), Change::Timeout(t)) => about(&t.member, who) && !t.approve,
-            (Lacked::Left(who), Change::Leave(_))
-            | (Lacked::Keys(who, _), Change::RotateIdentity(_))
-            | (Lacked::Recovery(who), Change::ChangeRecovery(_))
-            | (Lacked::Devices(who), Change::UpdateIdentity(_)) => own(who),
+            (Lacked::Left(who), Change::Leave(_)) => own(who),
+            (Lacked::Devices(who), Change::Account(a)) => about(&a.account, who),
             (Lacked::Owner, Change::TakeOver(_)) => true,
             (Lacked::Roles(who), Change::SetMemberRoles(s)) => about(&s.member, who),
             (Lacked::Grants(who), Change::EditBot(b)) => about(&b.bot, who),
@@ -1273,9 +1210,7 @@ impl Both<'_> {
             let Some(key) = key(bytes) else {
                 return false;
             };
-            let here = ours.key_here(&key, theirs).map(|key| &ours.members[&key]);
-            let there = theirs.key_here(&key, ours).map(|key| &theirs.members[&key]);
-            match (here, there) {
+            match (ours.members.get(&key), theirs.members.get(&key)) {
                 (Some(here), Some(there)) => same(here, there),
                 _ => true,
             }
@@ -1311,10 +1246,8 @@ impl Both<'_> {
             | Change::Kick(_)
             | Change::Ban(_)
             | Change::RemoveBot(_)
-            | Change::RotateIdentity(_)
-            | Change::ChangeRecovery(_)
-            // A device added is listed again by its own app.
-            | Change::UpdateIdentity(_)
+            // What an account gained is handed in again by its own app.
+            | Change::Account(_)
             // By the ways in.
             | Change::RevokeInvite(_)
             // Only in older logs, and taking nothing.
@@ -1368,7 +1301,7 @@ impl Both<'_> {
                     (here.approved, over(here)) == (there.approved, over(there))
                 }) || listed(&|l| {
                     matches!(l, Lacked::TimedOut(who)
-                        if key(&t.member).is_some_and(|key| self.same_person(&key, who)))
+                        if key(&t.member).as_ref() == Some(who))
                 })
             }
             Change::CreateChannel(_) => ours.channels.get(&entry.at).is_none_or(|_| {
@@ -1389,7 +1322,7 @@ impl Both<'_> {
             // Whoever made it is told, and makes another.
             Change::CreateInvite(_) => true,
             Change::Join(_) => {
-                !ours.has_person(&entry.author, theirs) || theirs.knew_person(&entry.author, ours)
+                !ours.is_member(&entry.author) || theirs.knew_person(&entry.author)
             }
             Change::Unban(u) => key(&u.member).is_some_and(|key| {
                 ours.bans.contains_key(&key) || !theirs.bans.contains_key(&key)
@@ -1449,16 +1382,15 @@ impl Both<'_> {
 #[cfg(test)]
 mod tests {
     use moose_core::community::{beginning, invite_code_hash};
-    use moose_core::identity::{RecoveryKey, sign_recovery_change, sign_rotation};
-    use moose_core::keys::SigningKey;
+    use moose_core::recovery::RecoveryKey;
+    use moose_core::testing::Person;
     use moose_proto::v1::ErrorCode;
     use moose_proto::v1::client_frame::Request;
     use moose_proto::v1::response::Result as Reply;
 
     use super::*;
-    use crate::names::names_keys::document_for;
     use crate::names::names_keys::{Read, channel};
-    use crate::signing::{first_certificate, listing, sign_entry, updates};
+    use crate::signing::{me_of, sign_entry, steps_for};
     use crate::{Event, Pending};
 
     const A: Permissions = Permissions::SEND_MESSAGES;
@@ -1481,7 +1413,7 @@ mod tests {
             }
         }
 
-        fn write(&mut self, by: &SigningKey, change: Change) -> Signed {
+        fn write(&mut self, by: &Person, change: Change) -> Signed {
             let c = &self.state;
             let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
             let entry = sign_entry(by, next, head, c.head_time, change);
@@ -1498,6 +1430,14 @@ mod tests {
             r.e.reads_on(self.after, self.entries.clone());
             r.log().head_hash == self.state.head_hash
         }
+    }
+
+    fn person(name: &str) -> Person {
+        Person::named(&name.to_lowercase(), name, 1)
+    }
+
+    fn people<const N: usize>(names: [&str; N]) -> [Person; N] {
+        names.map(person)
     }
 
     fn lacks(r: &Read) -> WentOn {
@@ -1573,9 +1513,9 @@ mod tests {
         removes(Some(who))
     }
 
-    fn of(who: &SigningKey, roles: &[Id]) -> Change {
+    fn of(who: &Person, roles: &[Id]) -> Change {
         Change::SetMemberRoles(pb::SetMemberRoles {
-            member: who.public().to_vec(),
+            member: who.id().to_vec(),
             roles: roles.to_vec(),
         })
     }
@@ -1629,7 +1569,7 @@ mod tests {
         ] {
             let mut r = Read::owned();
             let by = r.owner_key();
-            let (eve, dave) = (SigningKey::generate(), SigningKey::generate());
+            let (eve, dave) = (Person::new(), Person::new());
             r.admit(&eve);
             r.admit(&dave);
             let mut makes = |change| {
@@ -1731,7 +1671,7 @@ mod tests {
         ] {
             let mut r = Read::owned();
             let by = r.owner_key();
-            let [eve, dave, bea] = [(); 3].map(|()| SigningKey::generate());
+            let [eve, dave, bea] = people(["Eve", "Dave", "Bea"]);
             r.admit(&eve);
             r.write(&by, makes_role("admins", Permissions::ALL), None);
             let admins = r.log().head_sequence;
@@ -1739,7 +1679,7 @@ mod tests {
             r.write(&by, makes_role("free", Permissions::NONE), None);
             let free = r.log().head_sequence;
             let ban = Change::Ban(pb::Ban {
-                member: dave.public().to_vec(),
+                member: dave.id().to_vec(),
                 ..Default::default()
             });
             r.write(&by, ban, None);
@@ -1755,7 +1695,7 @@ mod tests {
                 "a name" => (
                     &eve,
                     Change::SetNickname(pb::SetNickname {
-                        member: eve.public().to_vec(),
+                        member: eve.id().to_vec(),
                         nickname: "Eve".into(),
                         ..Default::default()
                     }),
@@ -1784,17 +1724,17 @@ mod tests {
                     &bea,
                     Change::Join(pb::Join {
                         invite_code: b"open".to_vec(),
-                        identity_document: Some(document_for(&r.e, &bea)),
+                        steps: bea.state.signed(),
                         ..Default::default()
                     }),
                 ),
                 "somebody unbanned" => (
                     &eve,
                     Change::Unban(pb::Unban {
-                        member: dave.public().to_vec(),
+                        member: dave.id().to_vec(),
                     }),
                 ),
-                "a removal" => (&by, kick(eve.public())),
+                "a removal" => (&by, kick(eve.id())),
                 _ => (
                     if what == "a deletion" { &eve } else { &by },
                     Change::DeleteMessage(pb::DeleteMessage {
@@ -1804,7 +1744,7 @@ mod tests {
                 ),
             };
             if what == "a copy" {
-                for code in [&b"open"[..], eve.public().as_bytes()] {
+                for code in [&b"open"[..], eve.id().as_bytes()] {
                     let open = Change::RevokeInvite(pb::RevokeInvite {
                         code_hash: invite_code_hash(code).to_vec(),
                     });
@@ -1830,7 +1770,7 @@ mod tests {
         for more in [false, true] {
             let mut r = Read::owned();
             let by = r.owner_key();
-            let (eve, dave) = (SigningKey::generate(), SigningKey::generate());
+            let (eve, dave) = (Person::new(), Person::new());
             r.admit(&eve);
             r.admit(&dave);
             r.write(&by, makes_role("helpers", A.union(B)), None);
@@ -1838,7 +1778,7 @@ mod tests {
             r.write(&by, makes_role("others", B), None);
             let others = r.log().head_sequence;
             let mut there = There::at(&r);
-            r.write(&by, kick(eve.public()), None);
+            r.write(&by, kick(eve.id()), None);
             r.write(&by, edits(role, B), None);
             r.write(&by, edits(others, Permissions::NONE), None);
             // It has the last of these already.
@@ -1856,7 +1796,7 @@ mod tests {
             assert_eq!(steps.count(), 1);
             match more {
                 true => there.write(&by, edits(others, B)),
-                false => there.write(&by, kick(eve.public())),
+                false => there.write(&by, kick(eve.id())),
             };
             let stale = pb::Error {
                 code: ErrorCode::StaleHead as i32,
@@ -1868,7 +1808,7 @@ mod tests {
             assert!(matches!(made.pop(), Some(Change::NewBeginning(_))));
             let expected = match more {
                 true => vec![
-                    kick(eve.public()),
+                    kick(eve.id()),
                     edits(role, B),
                     edits(others, Permissions::NONE),
                 ],
@@ -1886,15 +1826,15 @@ mod tests {
     fn only_what_the_person_ticks_is_done() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [eve, dave, bea] = [(); 3].map(|()| SigningKey::generate());
+        let [eve, dave, bea] = people(["Eve", "Dave", "Bea"]);
         r.admit(&eve);
         r.admit(&dave);
         let mut there = There::at(&r);
-        r.write(&by, kick(eve.public()), None);
+        r.write(&by, kick(eve.id()), None);
         r.write(
             &by,
             Change::Ban(pb::Ban {
-                member: dave.public().to_vec(),
+                member: dave.id().to_vec(),
                 ..Default::default()
             }),
             None,
@@ -1916,8 +1856,8 @@ mod tests {
         assert!(follows(&mut r, &there));
         assert_eq!(made.len(), 2, "{made:?}");
         let c = r.log();
-        assert!(c.bans.contains_key(&dave.public()));
-        assert!(c.is_member(&eve.public()) && !c.is_member(&bea.public()));
+        assert!(c.bans.contains_key(&dave.id()));
+        assert!(c.is_member(&eve.id()) && !c.is_member(&bea.id()));
     }
 
     /// An app that was closed half way goes on where it was, with what the
@@ -1926,7 +1866,7 @@ mod tests {
     fn an_app_closed_half_way_goes_on() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [eve, dave, ada] = [(); 3].map(|()| SigningKey::generate());
+        let [eve, dave, ada] = people(["Eve", "Dave", "Ada"]);
         for (one, name) in [(&eve, "Eve"), (&dave, "Dave"), (&ada, "Ada")] {
             comes_as(&mut r, one, name);
         }
@@ -1934,10 +1874,10 @@ mod tests {
         r.write(&by, of(&dave, &[r.log().head_sequence]), None);
         let mut there = There::at(&r);
         let ban = pb::Ban {
-            member: ada.public().to_vec(),
+            member: ada.id().to_vec(),
             ..Default::default()
         };
-        r.write(&by, kick(eve.public()), None);
+        r.write(&by, kick(eve.id()), None);
         r.write(&by, Change::Ban(ban), None);
         r.write(&by, of(&dave, &[]), None);
         there.write(&by, channel("meanwhile"));
@@ -1958,34 +1898,32 @@ mod tests {
         assert!(matches!(next, Some(Change::NewBeginning(_))), "{next:?}");
         assert!(follows(&mut r, &there));
         assert!(r.e.restoring.starting.is_none());
-        assert!(r.log().is_member(&eve.public()), "they left that as it is");
+        assert!(r.log().is_member(&eve.id()), "they left that as it is");
     }
 
     /// The server went back to before this device was added to the owner's
-    /// account: its document goes first, as the log takes nothing else of it.
+    /// account: its steps go first, as the log takes nothing else of it.
     #[test]
-    fn a_device_the_log_no_longer_lists_puts_its_document_there_first() {
-        let mut r = Read::owned();
-        let (by, mine) = (r.owner_key(), r.e.keys().device.public());
-        let eve = SigningKey::generate();
+    fn a_device_the_log_no_longer_lists_puts_its_steps_there_first() {
+        let owner = person("Owner");
+        let mut by = owner.clone();
+        by.device = by.add_device();
+        let mut r = Read::of(crate::engine::tests::engine_of(&by), owner);
+        let eve = person("Eve");
         r.admit(&eve);
-        let phone = SigningKey::generate().public();
-        let without = listing(&r.e, 2, &[phone], &[]);
-        r.write(&by, updates(without), None);
         let mut there = There::at(&r);
-        let with = listing(&r.e, 3, &[phone, mine], &[]);
-        r.e.keys_mut().document = with.clone();
-        r.write(&by, updates(with.clone()), None);
-        r.write(&by, kick(eve.public()), None);
+        let steps = steps_for(r.log(), &by);
+        r.write(&by, steps.clone(), None);
+        r.write(&by, kick(eve.id()), None);
         let other = Change::SetNickname(pb::SetNickname {
-            member: eve.public().to_vec(),
+            member: eve.id().to_vec(),
             nickname: "still here".into(),
             ..Default::default()
         });
         there.write(&eve, other);
         assert!(!there.is_read(&mut r));
         let made = starts_over(&mut r, &mut there);
-        assert_eq!(made, [updates(with), kick(eve.public())]);
+        assert_eq!(made, [steps, kick(eve.id())]);
     }
 
     /// Only whoever owns the community is shown what is missing and can start
@@ -1994,11 +1932,11 @@ mod tests {
     fn a_member_waits_for_the_owner_and_then_follows() {
         let mut r = Read::joined();
         let by = r.owner_key();
-        let [eve, mallory] = [(); 2].map(|()| SigningKey::generate());
+        let [eve, mallory] = people(["Eve", "Mallory"]);
         comes_as(&mut r, &eve, "Eve");
         with_mallory(&mut r, &mallory);
         let mut there = There::at(&r);
-        r.write(&by, kick(eve.public()), None);
+        r.write(&by, kick(eve.id()), None);
         there.write(&by, channel("meanwhile"));
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
@@ -2006,7 +1944,7 @@ mod tests {
         assert!(is.missing.is_empty() && is.readable);
         assert!(!r.e.start_over(&is.id, &[]), "it isn't theirs to say");
         let all = r.e.log()[usize::try_from(there.after).unwrap() + 1..].to_vec();
-        let says = |there: &mut There, who: &SigningKey, known: &[Signed]| {
+        let says = |there: &mut There, who: &Person, known: &[Signed]| {
             for said in beginning::beginnings(there.after, known) {
                 let (next, head) = (there.state.head_sequence + 1, Some(there.state.head_hash));
                 let at = there.state.head_time;
@@ -2028,7 +1966,7 @@ mod tests {
         says(&mut there, &by, &all).unwrap();
         r.e.events_mut().clear();
         assert!(there.is_read(&mut r));
-        assert!(r.log().is_member(&eve.public()));
+        assert!(r.log().is_member(&eve.id()));
         let told = r.e.events().iter().any(|e| {
             matches!(e, Event::ChangeLost { message }
                 if message.contains("removed Eve") && message.contains("no longer counts"))
@@ -2042,16 +1980,15 @@ mod tests {
     #[test]
     fn whoever_became_the_owner_in_what_was_lost_starts_over() {
         for offered_before in [false, true] {
-            let recovery = RecoveryKey::generate();
-            let mut ada = Read::owned_with(&recovery);
+            let mut ada = Read::owned();
             let by = ada.owner_key();
-            let mut r = ada.beside(crate::engine::tests::engine_of(&RecoveryKey::generate()));
+            let mut r = ada.beside(crate::engine::tests::engine());
             for entry in ada.e.log() {
                 r.e.take_entry(entry);
             }
-            let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-            let eve = SigningKey::generate();
-            let both = |ada: &mut Read, r: &mut Read, who: &SigningKey, change: Change| {
+            let me = me_of(&r.e);
+            let eve = person("Eve");
+            let both = |ada: &mut Read, r: &mut Read, who: &Person, change: Change| {
                 ada.write(who, change, None);
                 let entry = ada.e.log().last().unwrap().clone();
                 r.e.take_entry(&entry);
@@ -2059,7 +1996,7 @@ mod tests {
             both(&mut ada, &mut r, &by, invites(b"me"));
             let join = Change::Join(pb::Join {
                 invite_code: b"me".to_vec(),
-                identity_document: Some(document_for(&r.e, &me)),
+                steps: me.state.signed(),
                 ..Default::default()
             });
             both(&mut ada, &mut r, &me, join);
@@ -2068,24 +2005,27 @@ mod tests {
             r.e.set_member(true);
             r.e.set_signed_in(true);
             let mut there = There::at(&r);
-            let offer = ada.log().offer(&recovery, &me.public()).unwrap();
+            let offer = {
+                let c = ada.log();
+                c.offer(&by.recovery, &me.id(), c.head_time).unwrap()
+            };
             both(&mut ada, &mut r, &by, Change::SetCommunity(offer));
             if offered_before {
                 there = There::at(&r);
             }
-            let from = by.public().to_vec();
+            let from = by.id().to_vec();
             both(
                 &mut ada,
                 &mut r,
                 &me,
                 Change::TakeOver(pb::TakeOver { from }),
             );
-            assert_eq!(r.log().owner, me.public());
-            both(&mut ada, &mut r, &me, kick(eve.public()));
+            assert_eq!(r.log().owner, me.id());
+            both(&mut ada, &mut r, &me, kick(eve.id()));
             there.write(
                 &eve,
                 Change::SetNickname(pb::SetNickname {
-                    member: eve.public().to_vec(),
+                    member: eve.id().to_vec(),
                     nickname: "still here".into(),
                     ..Default::default()
                 }),
@@ -2105,12 +2045,12 @@ mod tests {
                     "{first:?}"
                 ),
             }
-            assert_eq!(there.state.owner, me.public());
+            assert_eq!(there.state.owner, me.id());
             // That alone says nothing of what the log lacks.
             assert!(!there.is_read(&mut ada));
             assert!(!follows(&mut r, &there));
             let rest: Vec<Change> = std::iter::from_fn(|| a_step(&mut r, &mut there)).collect();
-            assert_eq!(rest[0], kick(eve.public()), "{rest:?}");
+            assert_eq!(rest[0], kick(eve.id()), "{rest:?}");
             assert!(follows(&mut r, &there));
             // And whoever owned it before follows them.
             assert!(there.is_read(&mut ada));
@@ -2123,9 +2063,9 @@ mod tests {
     fn a_log_that_could_not_be_had_is_asked_for_again() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let eve = SigningKey::generate();
+        let eve = person("Eve");
         r.admit(&eve);
-        r.write(&by, kick(eve.public()), None);
+        r.write(&by, kick(eve.id()), None);
         r.e.found_to_differ();
         assert!(r.e.restoring.split.is_some());
         let looks = |r: &Read| {
@@ -2153,33 +2093,15 @@ mod tests {
 
     /// Whom it is about is named, whichever record has them.
     #[test]
-    fn who_counts_there_by_other_keys_is_named_and_removed_by_those() {
+    fn who_is_there_on_another_device_is_named_and_removed() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let (cara, recovery) = (SigningKey::generate(), RecoveryKey::generate());
-        let document = |key: &SigningKey, version| known_by(key, &recovery, version);
-        let code = Change::CreateInvite(pb::CreateInvite {
-            code_hash: invite_code_hash(b"cara").to_vec(),
-            ..Default::default()
-        });
-        r.write(&by, code, None);
-        let join = Change::Join(pb::Join {
-            invite_code: b"cara".to_vec(),
-            identity_document: Some(document(&cara, 1)),
-            ..Default::default()
-        });
-        r.write(&cara, join, None);
+        let mut cara = person("Cara");
+        comes_as(&mut r, &cara, "Cara");
         let mut there = There::at(&r);
-        r.write(&by, kick(cara.public()), None);
-        let new = SigningKey::generate();
-        let now = r.log().head_time;
-        there.write(
-            &new,
-            Change::RotateIdentity(pb::RotateIdentity {
-                statement: Some(sign_rotation(&recovery, cara.public(), new.public(), now)),
-                new_document: Some(document(&new, 2)),
-            }),
-        );
+        r.write(&by, kick(cara.id()), None);
+        cara.come_back();
+        there.write(&cara, steps_for(&there.state, &cara));
         assert!(!there.is_read(&mut r), "never in silence");
         let is = lacks(&r);
         let [missing] = &is.missing[..] else {
@@ -2187,7 +2109,7 @@ mod tests {
         };
         assert_eq!(missing.text, "You removed Cara");
         assert!(missing.is_in && missing.again == Again::Here);
-        assert_eq!(starts_over(&mut r, &mut there), [kick(new.public())]);
+        assert_eq!(starts_over(&mut r, &mut there), [kick(cara.id())]);
     }
 
     /// What `r` is told was done by nobody who may, and what it does once its
@@ -2207,10 +2129,10 @@ mod tests {
         })
     }
 
-    fn joins(who: &SigningKey, code: &[u8]) -> Change {
+    fn joins(who: &Person, code: &[u8]) -> Change {
         Change::Join(pb::Join {
             invite_code: code.to_vec(),
-            identity_document: Some(crate::names::names_keys::document_of(who, 1)),
+            steps: who.state.signed(),
             ..Default::default()
         })
     }
@@ -2220,7 +2142,7 @@ mod tests {
     fn a_used_up_invite_is_not_said_to_be_ended() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let eve = SigningKey::generate();
+        let eve = person("Eve");
         let once = Change::CreateInvite(pb::CreateInvite {
             code_hash: invite_code_hash(b"once").to_vec(),
             max_uses: 1,
@@ -2229,7 +2151,7 @@ mod tests {
         r.write(&by, once, None);
         let mut there = There::at(&r);
         r.write(&eve, joins(&eve, b"once"), None);
-        r.write(&by, kick(eve.public()), None);
+        r.write(&by, kick(eve.id()), None);
         there.write(&by, channel("meanwhile"));
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
@@ -2244,14 +2166,16 @@ mod tests {
     /// that it counts.
     #[test]
     fn an_offer_taken_back_and_taken_up_there_hands_nothing_over() {
-        let recovery = RecoveryKey::generate();
-        let mut r = Read::owned_with(&recovery);
+        let mut r = Read::owned();
         let by = r.owner_key();
-        let mallory = SigningKey::generate();
+        let mallory = person("Mallory");
         r.admit(&mallory);
-        let offer = r.log().offer(&recovery, &mallory.public()).unwrap();
+        let offer = {
+            let c = r.log();
+            c.offer(&by.recovery, &mallory.id(), c.head_time).unwrap()
+        };
         r.write(&by, Change::SetCommunity(offer), None);
-        assert_eq!(r.log().offered_to, Some(mallory.public()));
+        assert_eq!(r.log().offered_to, Some(mallory.id()));
         let mut there = There::at(&r);
         let ends = pb::SetCommunity {
             offer_to: Some(Vec::new()),
@@ -2260,7 +2184,7 @@ mod tests {
         r.write(&by, Change::SetCommunity(ends), None);
         assert_eq!(r.log().offered_to, None);
         let takes = pb::TakeOver {
-            from: by.public().to_vec(),
+            from: by.id().to_vec(),
         };
         there.write(&mallory, Change::TakeOver(takes));
         assert!(!there.is_read(&mut r));
@@ -2289,7 +2213,7 @@ mod tests {
         ] {
             let mut r = Read::owned();
             let by = r.owner_key();
-            let [mallory, eve] = [(); 2].map(|()| SigningKey::generate());
+            let [mallory, eve] = people(["Mallory", "Eve"]);
             r.admit(&mallory);
             r.admit(&eve);
             let mut makes = |change| {
@@ -2301,11 +2225,11 @@ mod tests {
             makes(of(&mallory, &[admins]));
             let mut there = There::at(&r);
             match case.split(',').next().unwrap() {
-                "removed" => r.write(&by, kick(mallory.public()), None),
+                "removed" => r.write(&by, kick(mallory.id()), None),
                 "demoted" => r.write(&by, of(&mallory, &[]), None),
                 "banned" => {
                     let ban = pb::Ban {
-                        member: mallory.public().to_vec(),
+                        member: mallory.id().to_vec(),
                         ..Default::default()
                     };
                     r.write(&by, Change::Ban(ban), None);
@@ -2334,23 +2258,6 @@ mod tests {
         }
     }
 
-    fn known_by(key: &SigningKey, recovery: &RecoveryKey, version: u64) -> Signed {
-        known_as("Cara", key, recovery, version)
-    }
-
-    fn known_as(name: &str, key: &SigningKey, recovery: &RecoveryKey, version: u64) -> Signed {
-        let address = format!("{}@home.example", name.to_lowercase());
-        let content = moose_core::identity::DocumentContent {
-            recovery: recovery.public(),
-            address: moose_core::address::Address::parse(&address).unwrap(),
-            display_name: name.into(),
-            devices: vec![first_certificate(key)],
-            revoked: vec![],
-            version,
-        };
-        moose_core::identity::sign_document(key, &content)
-    }
-
     fn edits_name(role: u64) -> Change {
         Change::EditRole(pb::EditRole {
             role,
@@ -2359,38 +2266,30 @@ mod tests {
         })
     }
 
-    /// Whoever holds a recovery key that was replaced takes the account by it,
-    /// and then says themself that it is another now.
+    /// Somebody takes the account by a recovery key that was replaced here, and
+    /// gives it ways of their own.
     #[test]
     fn an_account_taken_by_a_replaced_recovery_key_is_named() {
         let mut r = Read::owned();
-        let (cara, new) = (SigningKey::generate(), SigningKey::generate());
-        let [old, own] = [(); 2].map(|()| RecoveryKey::generate());
-        r.write(&r.owner_key(), invites(b"cara"), None);
-        let join = Change::Join(pb::Join {
-            invite_code: b"cara".to_vec(),
-            identity_document: Some(known_by(&cara, &old, 1)),
-            ..Default::default()
-        });
-        r.write(&cara, join, None);
+        let mut cara = person("Cara");
+        comes_as(&mut r, &cara, "Cara");
+        let mut taken = cara.clone();
         let mut there = There::at(&r);
-        let now = r.log().head_time;
-        let changes = |of: &SigningKey| {
-            Change::ChangeRecovery(pb::ChangeRecovery {
-                statement: Some(sign_recovery_change(&old, of.public(), own.public(), now)),
-            })
+        let renews = |who: &mut Person| {
+            let (way, own) = (who.recovery.signing_key(), RecoveryKey::generate());
+            who.renew_by(&way, |draft| draft.recovery(&own.signing_key()));
+            who.recovery = own;
         };
-        r.write(&cara, changes(&cara), None);
-        let takes = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(sign_rotation(&old, cara.public(), new.public(), now)),
-            new_document: Some(known_by(&new, &old, 2)),
-        });
-        there.write(&new, takes);
-        there.write(&new, changes(&new));
+        renews(&mut cara);
+        r.write(&cara, steps_for(r.log(), &cara), None);
+        taken.come_back();
+        there.write(&taken, steps_for(&there.state, &taken));
+        renews(&mut taken);
+        there.write(&taken, steps_for(&there.state, &taken));
         let (told, _) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
-            told[0].0.contains("by a recovery key that was replaced"),
+            told[0].0.starts_with("Cara's account is another one there"),
             "{told:?}"
         );
         assert!(matches!(told[0].1, Again::You), "{told:?}");
@@ -2402,7 +2301,7 @@ mod tests {
         for case in ["an invite", "anybody", "by an invite of somebody removed"] {
             let mut r = Read::owned();
             let by = r.owner_key();
-            let [mallory, eve] = [(); 2].map(|()| SigningKey::generate());
+            let [mallory, eve] = people(["Mallory", "Eve"]);
             r.admit(&mallory);
             let policy = |to: pb::JoinPolicy| {
                 Change::SetCommunity(pb::SetCommunity {
@@ -2422,7 +2321,7 @@ mod tests {
             match case {
                 "an invite" => r.write(&by, revokes, None),
                 "anybody" => r.write(&by, policy(pb::JoinPolicy::InviteOnly), None),
-                _ => r.write(&by, kick(mallory.public()), None),
+                _ => r.write(&by, kick(mallory.id()), None),
             }
             if case.ends_with("removed") {
                 there.write(&mallory, invites(b"way"));
@@ -2432,7 +2331,7 @@ mod tests {
             let (told, asks) = undue(&mut there, &mut r);
             let is = |text: &str| told.iter().any(|(told, _)| told.contains(text));
             assert!(is("got in by a way that was closed"), "{case} {told:?}");
-            assert!(asks.contains(&kick(eve.public())), "{case} {asks:?}");
+            assert!(asks.contains(&kick(eve.id())), "{case} {asks:?}");
         }
     }
 
@@ -2442,7 +2341,7 @@ mod tests {
     fn what_everybody_may_is_not_named_though_both_gave_out_the_same_numbers() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [eve, dave, new] = [(); 3].map(|()| SigningKey::generate());
+        let [eve, dave, new] = people(["Eve", "Dave", "New"]);
         r.admit(&eve);
         r.admit(&dave);
         r.write(&by, makes_role("admins", Permissions::ALL), None);
@@ -2474,7 +2373,7 @@ mod tests {
     fn a_deleted_role_given_more_by_somebody_removed_loses_that() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let mallory = SigningKey::generate();
+        let mallory = person("Mallory");
         r.admit(&mallory);
         r.write(&by, makes_role("admins", Permissions::ALL), None);
         let admins = r.log().head_sequence;
@@ -2483,7 +2382,7 @@ mod tests {
         r.write(&by, of(&mallory, &[admins]), None);
         let mut there = There::at(&r);
         r.write(&by, Change::DeleteRole(pb::DeleteRole { role }), None);
-        r.write(&by, kick(mallory.public()), None);
+        r.write(&by, kick(mallory.id()), None);
         there.write(&mallory, edits(role, A.union(B)));
         let (told, asks) = undue(&mut there, &mut r);
         assert_eq!(told.len(), 1, "{told:?}");
@@ -2491,18 +2390,18 @@ mod tests {
         assert_eq!(last, Some(&edits(role, Permissions::NONE)));
     }
 
-    fn comes_as(r: &mut Read, key: &SigningKey, name: &str) {
+    fn comes_as(r: &mut Read, key: &Person, name: &str) {
         r.write(&r.owner_key(), invites(name.as_bytes()), None);
         let join = Change::Join(pb::Join {
             invite_code: name.as_bytes().to_vec(),
-            identity_document: Some(known_as(name, key, &RecoveryKey::generate(), 1)),
+            steps: key.state.signed(),
             ..Default::default()
         });
         r.write(key, join, None);
     }
 
     /// `mallory` is an administrator. By which role, and one below it.
-    fn with_mallory(r: &mut Read, mallory: &SigningKey) -> (Id, Id) {
+    fn with_mallory(r: &mut Read, mallory: &Person) -> (Id, Id) {
         let by = r.owner_key();
         comes_as(r, mallory, "Mallory");
         r.write(&by, makes_role("admins", Permissions::ALL), None);
@@ -2519,10 +2418,10 @@ mod tests {
     fn what_weighs_is_named_before_the_many_that_do_not() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [mallory, eve] = [(); 2].map(|()| SigningKey::generate());
+        let [mallory, eve] = people(["Mallory", "Eve"]);
         let (admins, helpers) = with_mallory(&mut r, &mallory);
         r.admit(&eve);
-        let many: Vec<SigningKey> = (0..22).map(|_| SigningKey::generate()).collect();
+        let many: Vec<Person> = (0..22).map(|_| Person::new()).collect();
         for one in &many {
             r.admit(one);
             r.write(&by, of(one, &[admins]), None);
@@ -2531,7 +2430,7 @@ mod tests {
         for one in &many {
             r.write(&by, of(one, &[]), None);
         }
-        r.write(&by, kick(mallory.public()), None);
+        r.write(&by, kick(mallory.id()), None);
         there.write(&mallory, of(&eve, &[helpers]));
         for n in 0..25 {
             there.write(&mallory, channel(&format!("c{n}")));
@@ -2593,13 +2492,13 @@ mod tests {
     fn whoever_goes_on_without_a_right_keeps_nobody_from_starting_over() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [mallory, dave, eve] = [(); 3].map(|()| SigningKey::generate());
+        let [mallory, dave, eve] = people(["Mallory", "Dave", "Eve"]);
         let (admins, helpers) = with_mallory(&mut r, &mallory);
         r.admit(&dave);
         r.admit(&eve);
         r.write(&by, of(&dave, &[admins]), None);
         let mut there = There::at(&r);
-        r.write(&by, kick(mallory.public()), None);
+        r.write(&by, kick(mallory.id()), None);
         r.write(&by, of(&dave, &[]), None);
         there.write(&mallory, invites(b"0"));
         assert!(!there.is_read(&mut r));
@@ -2611,8 +2510,8 @@ mod tests {
         }
         assert_eq!(lacks(&r).missing.iter().map(|m| m.count).sum::<usize>(), 12);
         assert_eq!(lacks(&r).id, shown, "what they saw still holds");
-        let one = SigningKey::generate();
-        let others: [(&SigningKey, Change, &str); 3] = [
+        let one = Person::new();
+        let others: [(&Person, Change, &str); 3] = [
             (
                 &mallory,
                 of(&eve, &[helpers]),
@@ -2633,7 +2532,7 @@ mod tests {
         let is = lacks(&r);
         // More of the same, also by others who came by that way.
         for n in 20..30_u8 {
-            let one = SigningKey::generate();
+            let one = Person::new();
             for (who, change) in [(&mallory, invites(&[n])), (&one, joins(&one, &[n]))] {
                 let entry = there.write(who, change);
                 r.e.parted_goes_on(&entry);
@@ -2643,7 +2542,7 @@ mod tests {
         r.e.events_mut().clear();
         let made = starts(&mut r, &mut there, &ticked(&is));
         assert!(follows(&mut r, &there), "{:?}", lacks(&r));
-        assert_eq!(made[0], kick(mallory.public()));
+        assert_eq!(made[0], kick(mallory.id()));
         let kicks = made.iter().filter(|c| matches!(c, Change::Kick(_)));
         assert_eq!(kicks.count(), 12);
         let ends = made.iter().filter(|c| matches!(c, Change::RevokeInvite(_)));
@@ -2660,13 +2559,13 @@ mod tests {
     fn a_server_that_took_more_than_twenty_thousand_entries_since_can_be_started_over_from() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let mallory = SigningKey::generate();
+        let mallory = person("Mallory");
         let (_, helpers) = with_mallory(&mut r, &mallory);
-        let eve = SigningKey::generate();
+        let eve = person("Eve");
         r.admit(&eve);
         let mut there = There::at(&r);
         let mut log = r.e.log().to_vec();
-        r.write(&by, kick(mallory.public()), None);
+        r.write(&by, kick(mallory.id()), None);
         for n in 0..20_500_u32 {
             there.write(&mallory, invites(&n.to_be_bytes()));
         }
@@ -2706,41 +2605,27 @@ mod tests {
         let most: Vec<String> = most.map(|m| m.id.clone()).collect();
         let before = there.entries.len();
         let made = starts(&mut r, &mut there, &most);
-        assert_eq!(made[0], kick(mallory.public()));
+        assert_eq!(made[0], kick(mallory.id()));
         log.extend(there.entries[before..].iter().cloned());
         reads(&mut r, &log, &head_of(&there));
         assert_eq!(r.log().head_hash, there.state.head_hash);
     }
 
-    /// Cara replaced their keys, and somebody leaves there by the old ones:
-    /// it is told, as is anything refused that has no words of its own.
+    /// Cara took a device off, and somebody leaves there by it: it is told, as
+    /// is anything refused that has no words of its own.
     #[test]
-    fn whoever_is_out_by_keys_they_replaced_is_named() {
+    fn whoever_is_out_by_a_device_they_took_off_is_named() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let (cara, new, recovery) = (
-            SigningKey::generate(),
-            SigningKey::generate(),
-            RecoveryKey::generate(),
-        );
-        let mallory = SigningKey::generate();
+        let [mut cara, mallory] = people(["Cara", "Mallory"]);
         with_mallory(&mut r, &mallory);
-        r.write(&by, invites(b"cara"), None);
-        let join = Change::Join(pb::Join {
-            invite_code: b"cara".to_vec(),
-            identity_document: Some(known_by(&cara, &recovery, 1)),
-            ..Default::default()
-        });
-        r.write(&cara, join, None);
+        comes_as(&mut r, &cara, "Cara");
+        let before = cara.clone();
         let mut there = There::at(&r);
-        let now = r.log().head_time;
-        let rotates = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(sign_rotation(&recovery, cara.public(), new.public(), now)),
-            new_document: Some(known_by(&new, &recovery, 2)),
-        });
-        r.write(&new, rotates, None);
+        cara.come_back();
+        r.write(&cara, steps_for(r.log(), &cara), None);
         r.write(&by, of(&mallory, &[]), None);
-        there.write(&cara, Change::Leave(pb::Leave::default()));
+        there.write(&before, Change::Leave(pb::Leave::default()));
         let (told, _) = undue(&mut there, &mut r);
         let [(text, again)] = &told[..] else {
             panic!("{told:?}");
@@ -2772,7 +2657,7 @@ mod tests {
     fn many_entries_are_judged_and_what_nobody_may_among_them_is_found() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let [mallory, eve] = [(); 2].map(|()| SigningKey::generate());
+        let [mallory, eve] = people(["Mallory", "Eve"]);
         r.admit(&mallory);
         r.admit(&eve);
         r.write(&by, makes_role("admins", Permissions::ALL), None);
@@ -2781,7 +2666,7 @@ mod tests {
         let helpers = r.log().head_sequence;
         r.write(&by, of(&mallory, &[admins]), None);
         let mut there = There::at(&r);
-        r.write(&by, kick(mallory.public()), None);
+        r.write(&by, kick(mallory.id()), None);
         for n in 0..3_000_u32 {
             there.write(&by, invites(&n.to_be_bytes()));
         }
@@ -2813,7 +2698,7 @@ mod tests {
     #[test]
     fn no_text_goes_before_whoever_was_removed_is_out() {
         let mut r = Read::owned();
-        let eve = SigningKey::generate();
+        let eve = person("Eve");
         r.admit(&eve);
         let sends = |r: &mut Read| {
             let head = r.log().head_sequence;
@@ -2827,7 +2712,7 @@ mod tests {
         r.e.compare_heads(None);
         assert!(sends(&mut r));
         for waits in [false, true] {
-            let gone = kick(eve.public());
+            let gone = kick(eve.id());
             match waits {
                 false => {
                     let asked = r.e.made_now(gone);

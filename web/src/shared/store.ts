@@ -66,7 +66,6 @@ export type {
   FriendEntry,
   VerifiedEntry,
   BlockedEntry,
-  KeyNotice,
   ConversationEntry,
   SavedSpace,
   OutboxItem,

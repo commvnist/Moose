@@ -1,23 +1,22 @@
 //! Items for a person's inbox: friend requests, their answers and
 //! invitations to conversations.
 //!
-//! An item is signed by a device of its sender and carries the sender's
-//! identity document, which lists that device, so the server can check who
-//! sent it before storing it, and the recipient's app can check, by fetching
-//! the document that the server serves for the sender's name, that the address
-//! it shows belongs to that key. [`open_item`] does the first check; it does
-//! not judge the clock, which the server and app each hold.
+//! An item names its sender's account and the device that signed it. Nothing in
+//! it shows that the device is that account's: the server asks the newest chain
+//! it holds before it stores the item, and the recipient's app the newest it
+//! knows or is given ([`Item::is_by`]). [`open_item`] checks the signature and
+//! the form alone, and not the clock, which the server and app each hold.
 
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed, inbox_item};
 
-use crate::identity::{Document, IdentityError, MAX_DOCUMENT_BYTES, verify_document};
+use crate::chain::AccountState;
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer};
 
 /// Bytes in an item's id.
 pub const ID_BYTES: usize = 16;
-/// The largest signed item body: the sender's document plus the rest.
-pub const MAX_ITEM_BYTES: usize = MAX_DOCUMENT_BYTES + 2048;
+/// The largest signed item body.
+pub const MAX_ITEM_BYTES: usize = 2048;
 /// The longest conversation name an invite may carry, as for any name in
 /// a log.
 const MAX_NAME: usize = 100;
@@ -30,8 +29,6 @@ pub enum InboxError {
     TooLarge,
     #[error("the item is not a well-formed inbox item")]
     Malformed,
-    #[error("the sender's document does not verify or doesn't list the device: {0}")]
-    Document(#[from] IdentityError),
     #[error("the item's signature is not its device's: {0}")]
     Signature(#[from] KeyError),
 }
@@ -55,10 +52,9 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: [u8; ID_BYTES],
-    /// The sender's document, verified on its own: its address is only a
-    /// claim until the server serves the same for it.
-    pub sender: Document,
-    /// The sender's device that signed the item, as that document lists it.
+    /// The sender's account, by what the item says.
+    pub sender: PublicKey,
+    /// The device that signed the item.
     pub device: PublicKey,
     pub recipient: PublicKey,
     /// Unix seconds, as the sender's clock read.
@@ -67,16 +63,16 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn sender_key(&self) -> PublicKey {
-        self.sender.identity_key
+    /// Whether the account in `sender` sent it: it is the one the item names,
+    /// and its chain lists the device that signed.
+    pub fn is_by(&self, sender: &AccountState) -> bool {
+        *sender.account() == self.sender && sender.device(&self.device).is_some()
     }
 }
 
-/// Signs an item from `signer`'s account, whose current document is
-/// `document` and lists the device that signs.
+/// Signs an item from `signer`'s account.
 pub fn sign_item(
     signer: Signer<'_>,
-    document: Signed,
     id: [u8; ID_BYTES],
     recipient: PublicKey,
     sent_at: u64,
@@ -101,27 +97,25 @@ pub fn sign_item(
     };
     let item = pb::InboxItem {
         id: id.to_vec(),
-        sender_document: Some(document),
         recipient: recipient.to_vec(),
         sent_at,
         kind: Some(kind),
         device: signer.device.public().to_vec(),
+        sender: signer.account.to_vec(),
     };
     signer.device.sign(Purpose::InboxItem, item.encode_to_vec())
 }
 
-/// Checks an item: its size, its sender's document, that this lists the
-/// device the item names, that device's signature, and each field's form. Anything else (the clock,
+/// Checks an item: its size, the signature of the device it names, and each
+/// field's form. Anything else (whether that device is the sender's, the clock,
 /// whether the recipient is who it should be) is the caller's to judge.
 pub fn open_item(signed: &Signed) -> Result<Item, InboxError> {
     if signed.body.len() > MAX_ITEM_BYTES {
         return Err(InboxError::TooLarge);
     }
     let item = pb::InboxItem::decode(signed.body.as_slice()).map_err(|_| InboxError::Malformed)?;
-    let document = item.sender_document.as_ref().ok_or(InboxError::Malformed)?;
-    let sender = verify_document(document)?;
+    let sender = PublicKey::from_bytes(&item.sender).map_err(|_| InboxError::Malformed)?;
     let device = PublicKey::from_bytes(&item.device).map_err(|_| InboxError::Malformed)?;
-    sender.device(&device)?;
     device.verify(Purpose::InboxItem, signed)?;
     let id = item
         .id

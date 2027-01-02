@@ -145,7 +145,7 @@ export function hexOf(identity: string): string {
   return [...unb64(identity)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/// A hex identity key as base64url, or null if it isn't one.
+/// The hex id of an account as base64url, or null if it isn't one.
 export function b64OfHex(hex: string): string | null {
   if (!/^[0-9a-f]{64}$/.test(hex)) return null;
   return b64(Uint8Array.from(hex.match(/../g)!.map((h) => parseInt(h, 16))));

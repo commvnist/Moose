@@ -12,7 +12,7 @@ impl Engine {
         Around::new(
             &self.keys,
             &self.session,
-            &self.replay,
+            (&self.replay, &self.accounts),
             &self.groups,
             &self.outbox,
             self.out.clock,
@@ -27,7 +27,7 @@ impl Engine {
         let around = Around::new(
             &self.keys,
             &self.session,
-            &self.replay,
+            (&self.replay, &self.accounts),
             &self.groups,
             &self.outbox,
             self.out.clock,
@@ -417,26 +417,19 @@ impl Engine {
                 self.out.requests.set_submitting(false);
                 if matches!(
                     open_change(&entry),
-                    Some(
-                        Change::Found(_)
-                            | Change::Join(_)
-                            | Change::UpdateIdentity(_)
-                            | Change::RotateIdentity(_)
-                    )
+                    Some(Change::Found(_) | Change::Join(_) | Change::Account(_))
                 ) {
                     // The key packages it carried were never stored.
                     self.session.clear_published();
                 }
-                // An identity update meeting another entry is caught up
+                // This account's steps meeting another entry are caught up
                 // and tried again for as long as entries keep landing first
-                // (devices of one identity race to list each other); once
-                // the log holds its document, it is dropped (submit_next).
+                // (each of an account's devices brings them); once the log
+                // holds them, they are dropped (submit_next).
                 // A join is signed again on the new head in the same way.
                 let tries = match open_change(&entry) {
-                    Some(Change::UpdateIdentity(_)) if self.member() => IDENTITY_RACES,
-                    Some(Change::Join(_) | Change::RotateIdentity(_)) if !self.member() => {
-                        ADMISSION_RACES
-                    }
+                    Some(Change::Account(_)) if self.member() => STEPS_RACES,
+                    Some(Change::Join(_)) if !self.member() => ADMISSION_RACES,
                     _ => 0,
                 };
                 // The log may end at a change dated later than this device's
@@ -544,15 +537,10 @@ impl Engine {
                     self.out.requests.clear_changes();
                     let admission = matches!(
                         open_change(&entry),
-                        Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
+                        Some(Change::Join(_) | Change::Found(_))
                     );
                     if admission {
-                        let rotating =
-                            matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
-                        let message = if code == ErrorCode::StaleHead && rotating {
-                            "Many changes reached this server at once. Try changing keys again."
-                                .into()
-                        } else if code == ErrorCode::StaleHead {
+                        let message = if code == ErrorCode::StaleHead {
                             // The server's own text promises a retry.
                             "Many changes reached this server at once. Try joining again.".into()
                         } else {

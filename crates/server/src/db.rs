@@ -526,12 +526,16 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Whether this database was put back to an earlier state within the last
-/// week, as the owner said (`moose restore`).
-pub async fn went_back_lately(pool: &PgPool) -> Result<bool, sqlx::Error> {
+/// `days`, as the owner said (`moose restore`).
+pub(crate) async fn went_back_within(
+    db: impl sqlx::PgExecutor<'_>,
+    days: i32,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT coalesce(to_timestamp(({WENT_BACK})) > now() - interval '7 days', false)"
+        "SELECT coalesce(to_timestamp(({WENT_BACK})) > now() - make_interval(days => $1), false)"
     )))
-    .fetch_one(pool)
+    .bind(days)
+    .fetch_one(db)
     .await
 }
 

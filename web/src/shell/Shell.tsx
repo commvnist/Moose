@@ -21,7 +21,7 @@ import { useRestartable } from "../restart";
 import { OwnSettings } from "../Settings";
 import { LinkDevice } from "../devices";
 import { LOCK_CHANGED } from "../settingsState";
-import { KeyDoubtNotices, openedLink } from "../KeyDoubts";
+import { openedLink } from "../friendLinks";
 import { NotificationOffer } from "../notify";
 import type { LockState, Screen } from "../shared/protocol";
 import { forgetLink } from "../entry/route";
@@ -31,7 +31,6 @@ import { useUnreadSound } from "../conversation/arrivals";
 import { Home } from "../home/Home";
 import { ServerRail } from "./ServerRail";
 import { AddServer, JoinDialog } from "./AddServer";
-import { HeardNotices } from "./HeardNotices";
 import { useRenamed, AccountWarning } from "./AccountWarning";
 
 /// Locks a locked device again after its chosen time without input, by
@@ -125,8 +124,6 @@ export function Shell({
       <ErrorBoundary what="the notices" fallback={noticesFailed}>
         <NoticeBar />
         <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
-        <KeyDoubtNotices home={screen.home} />
-        <HeardNotices home={screen.home} />
         <AccountWarning screen={screen} />
         <MachineNotices host={screen.home?.hostState} />
         <EditsWithout screen={screen} />

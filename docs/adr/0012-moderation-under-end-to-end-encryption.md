@@ -8,6 +8,8 @@ decision-makers: Nick (project owner; delegated open choices to the recommended 
 
 *Before 1.0 no version older than the last is supported. What this record says of older apps and servers is its history.*
 
+> **Accounts are chains of steps since 0.19.0.** A report is checked by the device that signed the message and the account that lists it in the log, in place of a certificate.
+
 > **An account belongs to one server since 0.19.0** ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on other servers is how it was.
 
 ## Context and Problem Statement

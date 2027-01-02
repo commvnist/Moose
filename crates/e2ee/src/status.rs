@@ -64,8 +64,7 @@ pub fn open_signed(
     let signed = Signed::decode(signed.as_slice()).ok()?;
     let said = pb::MemberStatus::decode(signed.body.as_slice()).ok()?;
     let device = PublicKey::from_bytes(&said.device).ok()?;
-    let document = log.members.get(member)?.identity.document();
-    document.device(&device).ok()?;
+    log.lists_device(member, &device).then_some(())?;
     device.verify(Purpose::MemberStatus, &signed).ok()?;
     if said.place != place(log) {
         return None;

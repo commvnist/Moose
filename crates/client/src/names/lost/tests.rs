@@ -1,12 +1,8 @@
 //! When names may be written anew, by what names are lent and no engine.
 
-use moose_core::address::Address;
-use moose_core::community::first_device;
-use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::SigningKey;
-use moose_core::secrets::Secrets;
+use moose_core::testing::Person;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
-use moose_proto::v1::Signed;
 
 use super::*;
 use crate::history::Replay;
@@ -15,32 +11,14 @@ use crate::out::Clock;
 use crate::session::Session;
 use crate::signing::sign_entry;
 
-/// `owner`'s document, listing `devices`.
-fn document(owner: &SigningKey, devices: &[PublicKey]) -> Signed {
-    let listed = devices.iter();
-    let certificates = listed.map(|&d| issue_device_certificate(owner, d, "Laptop", 1));
-    sign_document(
-        owner,
-        &DocumentContent {
-            recovery: RecoveryKey::generate().public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: certificates.collect(),
-            revoked: vec![],
-            version: 1,
-        },
-    )
-}
-
 #[test]
 fn an_only_member_gives_names_up_by_what_the_engine_found() {
-    let owner = SigningKey::generate();
-    let (me, device) = (owner.public(), first_device(&owner).public());
-    let listed = document(&owner, &[device]);
-    let (_, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
+    let owner = Person::new();
+    let (me, device) = (owner.id(), owner.device.public());
+    let (_, id) = names::new_key(owner.secrets.newest());
     let found = Change::Found(pb::Found {
         name: "Friends".into(),
-        owner_document: Some(listed.clone()),
+        steps: owner.state.signed(),
         names_key_id: id.to_vec(),
         ..Default::default()
     });
@@ -53,10 +31,9 @@ fn an_only_member_gives_names_up_by_what_the_engine_found() {
         log_moved: false,
     };
     let (layout, session) = (Layout::new(GroupMode::PerChannel), Session::default());
-    let secrets = Secrets::first(owner.to_seed());
-    let around = |document| Around {
-        secrets: &secrets,
-        document,
+    let around = |account| Around {
+        secrets: &owner.secrets,
+        account,
         session: &session,
         seen: Seen {
             layout: &layout,
@@ -67,7 +44,7 @@ fn an_only_member_gives_names_up_by_what_the_engine_found() {
         },
         clock: Clock::default(),
     };
-    let here = around(&listed);
+    let here = around(&owner.state);
     let standing = |read_all, alone| Standing { read_all, alone };
     // It holds none of the keys.
     let mut names = Names::default();
@@ -99,7 +76,8 @@ fn an_only_member_gives_names_up_by_what_the_engine_found() {
     assert!(names.may_start_over(&here, read, &change));
     assert!(!names.may_start_over(&here, behind, &change));
 
-    // Another device that only this one's document lists yet counts.
-    let two = document(&owner, &[device, SigningKey::generate().public()]);
-    assert!(!names.names_lost(&around(&two), alone));
+    // Another device that no log lists yet counts.
+    let mut two = owner.clone();
+    two.add_device();
+    assert!(!names.names_lost(&around(&two.state), alone));
 }

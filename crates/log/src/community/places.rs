@@ -80,7 +80,6 @@ impl Rights {
         let members = std::mem::take(&mut self.members).into_iter();
         self.members = members
             .filter_map(|(who, mut roles)| {
-                let who = here.renamed.newest(who);
                 let now = &here.members.get(&who)?.roles;
                 roles.retain(|role| now.contains(role));
                 (!roles.is_empty()).then_some((who, roles))
@@ -89,7 +88,6 @@ impl Rights {
         let overwrites = std::mem::take(&mut self.overwrites).into_iter();
         self.overwrites = overwrites
             .filter_map(|((place, subject), mut less)| {
-                let subject = newest_subject(here, subject);
                 let now = here.in_force_at(place)?.get(&subject).copied();
                 let now = now.unwrap_or_default();
                 // Of what was to be denied, what was allowed since.
@@ -99,13 +97,6 @@ impl Rights {
                 (less != Overwrite::default()).then_some(((place, subject), less))
             })
             .collect();
-    }
-}
-
-pub(super) fn newest_subject(here: &Community, subject: Subject) -> Subject {
-    match subject {
-        Subject::Member(who) => Subject::Member(here.renamed.newest(who)),
-        role => role,
     }
 }
 

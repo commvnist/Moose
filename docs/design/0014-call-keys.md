@@ -47,8 +47,8 @@ All of it goes from one device to one other, in both directions independently. T
 |---|---|
 | `community` | hash of the log's first entry, 32 bytes |
 | `channel` | |
-| `listener`, `listener_device`, `stay` | L's identity key and device key; 16 random bytes made as L joined the call |
-| `giver`, `giver_device` | G's identity key and device key |
+| `listener`, `listener_device`, `stay` | L's account and device key; 16 random bytes made as L joined the call |
+| `giver`, `giver_device` | G's account and device key |
 | `number` | higher than in every ask of this device to that one before, across stays: L's clock in milliseconds, or one more than the last |
 | `public_key` | a new X-Wing public key, for this ask alone (1,216 bytes) |
 | `head`, `head_hash` | the newest entry of the log that L holds |

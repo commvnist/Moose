@@ -22,9 +22,9 @@ export interface VaultIndex {
   n: number;
   /// Each item's.
   items: Counts;
-  /// The newest version of the account's document that a device saving the
-  /// index knew.
-  document: number;
+  /// How many steps the account had, as far as a device saving the index
+  /// knew.
+  steps: number;
   /// When a counter in `items` last rose (Unix ms).
   at: number;
   /// The copies of each list that what the vault has of it may not hold, as
@@ -54,10 +54,11 @@ export interface VaultSeen {
   rises?: Rises;
 }
 
-/// The device asking: its key, and the account's document as it knows it.
+/// The device asking: its key, and the account as it knows it: how many steps
+/// it has, and its devices.
 export interface VaultDevice {
   device: string;
-  version: number;
+  steps: number;
   devices: string[];
 }
 
@@ -156,13 +157,13 @@ export function withCounter(text: string, n: number): string {
 export function indexOf(text: string): VaultIndex | null {
   try {
     // 0.17.2 has `apps` and `times` there too, which nothing reads any more.
-    const { n, items, document, at, short, shut, apps: _apps, times: _times, ...later } = JSON.parse(text) as Partial<VaultIndex>;
+    const { n, items, steps, at, short, shut, apps: _apps, times: _times, ...later } = JSON.parse(text) as Partial<VaultIndex>;
     if (!isCount(n)) return null;
     return {
       ...later,
       n,
       items: Object.fromEntries(Object.entries(items ?? {}).filter(([, count]) => isCount(count))),
-      document: isCount(document) ? document : 0,
+      steps: isCount(steps) ? steps : 0,
       at: isCount(at) ? at : 0,
       short: gapsOf(short),
       shut: shutOf(shut),
@@ -201,7 +202,7 @@ export function listingOf({ items, unopened }: OpenedVault, since: VaultSeen, me
 /// it as they are, and `later` is what a later app keeps in the index.
 export function wholeVault(
   texts: Record<string, string>,
-  me: { version: number },
+  me: { steps: number },
   seen: Pick<VaultSeen, "n" | "items"> = { n: 0, items: {} },
   carried: Counts = {},
   later: Partial<VaultIndex> = {},
@@ -212,13 +213,13 @@ export function wholeVault(
     items[item] = after(seen.items[item] ?? 0, counterOf(text));
     made[item] = withCounter(text, items[item]);
   }
-  const own = { n: after(seen.n), items, document: me.version, at: Date.now(), short: {}, shut: {} };
+  const own = { n: after(seen.n), items, steps: me.steps, at: Date.now(), short: {}, shut: {} };
   const index: VaultIndex = { ...later, ...own };
   return { ...made, [INDEX]: JSON.stringify(index) };
 }
 
-/// The account's document, among the names of what the home didn't give.
-const DOCUMENT = "document";
+/// The account's steps, among the names of what the home didn't give.
+const STEPS = "steps";
 
 /// The items `listing` lacks or has an older copy of, by the index and by
 /// what this device, or the one that linked it, saw. `index` stands for them
@@ -233,8 +234,8 @@ export function olderIn(listing: Listing): string[] {
     if (listing.lists.has(item) && shortOf(listing, item).length > 0) return true;
     return n < knownOf(listing, item);
   });
-  // An older document, or none: devices may have come and gone since.
-  if (index && index.document > 0 && (me?.version ?? 0) < index.document) older.push(DOCUMENT);
+  // Fewer steps than there were: devices may have come and gone since.
+  if (index && index.steps > 0 && (me?.steps ?? 0) < index.steps) older.push(STEPS);
   return older;
 }
 
@@ -488,7 +489,7 @@ export class VaultSync<Item extends string> {
     const missing = lostFrom(listing, (item) => this.holds(item), (item) => this.isList(item)).filter((item) => item !== INDEX);
     this.lists.missing(missing);
     const { index, me } = listing;
-    if (!me || me.version < (index?.document ?? 0) || me.devices.length !== 1 || me.devices[0] !== me.device) return;
+    if (!me || me.steps < (index?.steps ?? 0) || me.devices.length !== 1 || me.devices[0] !== me.device) return;
     for (const item of missing) {
       if (this.settled.has(item)) continue;
       this.settled.add(item);
@@ -613,7 +614,7 @@ export class VaultSync<Item extends string> {
   private async makeIndex(listing: Listing): Promise<boolean | null> {
     const seen = await this.lists.seen();
     this.noteLacking(listing, seen);
-    const index: VaultIndex = { n: after(seen.n, listing.since.n), items: {}, document: 0, at: 0, short: { ...seen.lacks } };
+    const index: VaultIndex = { n: after(seen.n, listing.since.n), items: {}, steps: 0, at: 0, short: { ...seen.lacks } };
     try {
       if (!(await this.saveIndex(listing, index))) return null;
     } catch (error) {
@@ -756,7 +757,7 @@ export class VaultSync<Item extends string> {
       for (const [item, n] of counts) if (n > (items[item] ?? 0)) items[item] = n;
       const risen = Object.keys(items).some((item) => items[item] !== index?.items[item]);
       const noted = isSame(short, index?.short ?? {});
-      const document = Math.max(me?.version ?? 0, index?.document ?? 0);
+      const steps = Math.max(me?.steps ?? 0, index?.steps ?? 0);
       const saw = () => {
         for (const [item, n] of counts) {
           // A list is seen as it is merged.
@@ -770,10 +771,10 @@ export class VaultSync<Item extends string> {
         Object.keys(seen.lacks ?? {}).length === 0 &&
         [...Object.entries(items), ...Object.entries(seen.items)].every(([item, n]) => (counts.get(item) ?? 0) >= n);
       const before = index?.olderStarts ?? [];
-      const olderStarts = (this.lists.olderStarts?.(before) ?? before).filter((d) => !me || me.version < document || me.devices.includes(d));
+      const olderStarts = (this.lists.olderStarts?.(before) ?? before).filter((d) => !me || me.steps < steps || me.devices.includes(d));
       // With all there is, what doesn't open is of no use.
       const clear = index && whole && now.unopened.length > 0 && (await this.isCurrent(now)) ? now.unopened : [];
-      if (!older && !risen && noted && isSame(before, olderStarts) && document === (index?.document ?? 0) && clear.length === 0) {
+      if (!older && !risen && noted && isSame(before, olderStarts) && steps === (index?.steps ?? 0) && clear.length === 0) {
         if (index) this.lists.changed(index.at);
         seen.n = Math.max(seen.n, index?.n ?? 0);
         saw();
@@ -783,7 +784,7 @@ export class VaultSync<Item extends string> {
       }
       const next: VaultIndex = {
         ...index,
-        ...{ n: after(index?.n ?? 0, since.n, seen.n), items, document, short, shut },
+        ...{ n: after(index?.n ?? 0, since.n, seen.n), items, steps, short, shut },
         ...(before.length + olderStarts.length > 0 ? { olderStarts } : {}),
         at: risen || !index?.at ? Date.now() : index.at,
       };

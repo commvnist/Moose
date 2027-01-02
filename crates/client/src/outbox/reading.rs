@@ -75,16 +75,7 @@ impl Outbox {
     /// Whether this device may ask for the pass of its conversation now. One
     /// that the log doesn't list yet would be refused.
     fn may_share_pass(&self, around: &Around<'_>) -> bool {
-        let listed = around
-            .community()
-            .and_then(|c| c.members.get(&around.seen.me))
-            .is_some_and(|m| {
-                let document = m.identity.document();
-                let device = around.seen.device;
-                document.devices.iter().any(|d| d.device_key == device)
-                    && !document.revoked.contains(&device)
-            });
-        listed && around.session.signed_in() && around.session.member()
+        around.seen.lists_this_device() && around.session.signed_in() && around.session.member()
     }
 
     /// Whether the pass held is the newest there is, as far as this device
@@ -168,7 +159,8 @@ mod tests {
 
     use super::*;
     use crate::names::names_keys::Read;
-    use crate::{Pending, Reply, SigningKey};
+    use crate::{Pending, Reply};
+    use moose_core::testing::Person;
 
     const HOUR_MS: u64 = tokens::PERIOD_SECONDS * 1000;
     const SPACE: u64 = 7;
@@ -214,9 +206,9 @@ mod tests {
         r.answer(|p| matches!(p, Pending::Tokens), Reply::SendTokens(tokens));
     }
 
-    fn removes(r: &mut Read, whom: &SigningKey) {
+    fn removes(r: &mut Read, whom: &Person) {
         let kick = pb::Kick {
-            member: whom.public().to_vec(),
+            member: whom.id().to_vec(),
             ..Default::default()
         };
         let by = r.owner_key();
@@ -284,7 +276,7 @@ mod tests {
     fn a_pass_that_ended_is_fetched_anew() {
         let key = TokenKey::generate();
         let mut r = opened();
-        let [one, two] = [SigningKey::generate(), SigningKey::generate()];
+        let [one, two] = [Person::new(), Person::new()];
         r.admit(&one);
         r.admit(&two);
         let now_ms = r.e.now_ms();

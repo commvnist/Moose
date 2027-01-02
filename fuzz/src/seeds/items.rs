@@ -14,7 +14,7 @@ pub fn items() -> Seeds {
     let item = |kind| {
         pb::InboxItem {
             id: vec![1; 16],
-            sender_document: Some(unsigned(&people()[0].document(1))),
+            sender: people()[0].id(),
             recipient: people()[1].id(),
             sent_at: 100_000,
             kind: Some(kind),
@@ -105,17 +105,31 @@ pub fn items() -> Seeds {
     };
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
     let friend = Kind::FriendRequest(pb::FriendRequest {});
+    // Of the first person's account, over `subject`.
     let proof = |choice: u8, subject: &[u8]| {
-        let side = [&b"home.example"[..], b"ada", subject].join(&0xff);
+        let side = [&b"home.example"[..], &[0], subject].join(&0xff);
         one(PROOF + choice * KINDS, [&side[..], &side].join(&0xff))
     };
     vec![
-        ("member proof", proof(0, &[0, 0, 5])),
-        ("session proof", proof(1, b"")),
-        ("order to erase", proof(2, b"")),
-        ("order to sign in", proof(2, b"a")),
-        ("order of a password", proof(2, b"ab")),
-        ("order to delete", proof(2, b"abc")),
+        ("device sign-in", proof(0, b"a")),
+        ("order to sign in", proof(1, b"a")),
+        ("order to delete", proof(2, b"a")),
+        ("notices answered", proof(3, &[0, 0, 0, 0, 0, 0, 0, 5])),
+        ("consent", proof(4, b"a")),
+        (
+            "consent for another",
+            one(PROOF + 4 * KINDS, {
+                let sides = [
+                    &b"home.example"[..],
+                    &[0],
+                    b"a",
+                    b"home.example",
+                    &[1],
+                    b"a",
+                ];
+                sides.join(&0xff)
+            }),
+        ),
         ("friend", one(INBOX, item(friend))),
         ("invite", one(INBOX, item(invite))),
         ("report", one(REPORT, report.encode_to_vec())),

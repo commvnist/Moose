@@ -16,7 +16,7 @@ use moose_crypto::keys::{KeyError, PublicKey, Purpose, SigningKey};
 /// The password's key, from the export key of an OPAQUE registration or
 /// login. It is stored nowhere: made where the password was typed, used once
 /// and wiped when dropped. The recovery key's is
-/// [`crate::identity::RecoveryKey::signing_key`].
+/// [`crate::recovery::RecoveryKey::signing_key`].
 pub fn password_way(export_key: &[u8]) -> SigningKey {
     let mut seed = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, export_key)

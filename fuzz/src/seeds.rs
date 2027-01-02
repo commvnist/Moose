@@ -2,7 +2,6 @@
 
 mod chain;
 mod engine;
-mod identities;
 mod items;
 mod lies;
 mod log;
@@ -14,6 +13,7 @@ mod requests;
 mod saved;
 mod seals;
 mod server;
+mod texts;
 
 use std::path::Path;
 
@@ -30,13 +30,8 @@ pub fn all() -> Vec<Target> {
             drop(crate::log::entry(data))
         }),
         ("log_raw", raw::log(), crate::raw::log),
-        (
-            "identity",
-            identities::identity(),
-            crate::identities::identity,
-        ),
         ("chain", chain::chain(), crate::chain::chain),
-        ("text_forms", identities::texts(), crate::texts::text),
+        ("text_forms", texts::texts(), crate::texts::text),
         ("mls_in", messages::handed(), crate::group::handed),
         (
             "message_open",

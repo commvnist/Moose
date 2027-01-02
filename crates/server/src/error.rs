@@ -2,14 +2,15 @@
 //! do next, and a reference that matches the server's log line, so a person
 //! reporting a problem can quote it.
 
-use moose_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_proto::v1::{self as pb, ErrorCode};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
-    /// With `DeviceRevoked` at sign-in: the document that leaves it out.
-    pub newest_document: Option<Box<Signed>>,
+    /// With `DeviceRevoked` at sign-in: the account's chain as this server
+    /// holds it, for the device to look for itself.
+    pub account: Option<Box<pb::Account>>,
     /// With `RateLimited` to a change of a group: when to come back.
     pub wait_ms: u32,
     /// With `RateLimited` to a text slow mode holds back: when it may go.
@@ -23,7 +24,7 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
-            newest_document: None,
+            account: None,
             wait_ms: 0,
             slow_mode_seconds: 0,
             files_missing: false,
@@ -99,7 +100,7 @@ impl ApiError {
             code: self.code as i32,
             message: self.message.clone(),
             reference,
-            newest_document: self.newest_document.as_deref().cloned(),
+            account: self.account.as_deref().cloned(),
             wait_ms: self.wait_ms,
             slow_mode_seconds: self.slow_mode_seconds,
             files_missing: self.files_missing,

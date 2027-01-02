@@ -9,6 +9,7 @@
 use std::sync::atomic::Ordering;
 
 use moose_crypto::keys::PublicKey;
+use moose_identity::chain::{AccountState, CLOCK_SLACK};
 use moose_log::community::{self, Community, Effect, EntryError, Invite};
 use moose_log::permissions::Permissions;
 use moose_log::wait;
@@ -16,10 +17,12 @@ use moose_proto::v1::{ErrorCode, community_entry::Change};
 use moose_proto::{Message as _, v1 as pb};
 use sqlx::{PgConnection, Postgres, Transaction};
 
+use crate::account::steps::{self, Changed, LoginError, Taken};
 use crate::allowances::{Allowance, Wait, What};
+use crate::db;
 
 use super::{
-    ApiError, CommunityService, Failure, PendingAppend, ServerError, Stamp, gone_from, own_devices,
+    ApiError, CommunityService, Failure, PendingAppend, ServerError, Stamp, backs, gone_from,
     record_presence, refused, store_key_packages,
 };
 
@@ -28,13 +31,21 @@ const BAN_PREFIX_DAYS: i32 = 30;
 /// day. Whoever manages the community lets in as many as come.
 const JOINS: f64 = 10.0;
 
+/// What an append did that is to be told once it is stored.
+pub(super) struct Appended {
+    /// The other devices whose packages it dropped on rejoin.
+    pub(super) dropped: Vec<PublicKey>,
+    /// The steps it brought that this server lacked.
+    pub(super) steps: Option<Changed>,
+}
+
 /// What an entry means for accounts here and for who asked somebody in,
 /// beside what it changes in the community.
 enum Beyond {
-    /// Suspends the account of whoever has one of these keys.
-    Suspends(Vec<Vec<u8>>),
+    /// Suspends their account.
+    Suspends(PublicKey),
     /// Ends that, where a ban did it.
-    Resumes(Vec<Vec<u8>>),
+    Resumes(PublicKey),
     /// Counts for the member who made the invite.
     AskedInBy(Maker),
 }
@@ -44,9 +55,90 @@ struct Maker {
     member: PublicKey,
     /// The invite, as `account_admissions` names it.
     code_hash: Vec<u8>,
-    /// The keys of whoever joins.
-    joins: Vec<Vec<u8>>,
+    joins: PublicKey,
     given_back: bool,
+}
+
+/// What an entry brings for the accounts here.
+pub(super) struct Brought<'a> {
+    pub(super) steps: Option<pb::Account>,
+    /// What the log held of that account.
+    pub(super) known: Option<&'a AccountState>,
+    /// Whether somebody else's word is behind it ([`backs`]).
+    pub(super) backed: bool,
+    /// Who hands the entry in.
+    pub(super) author: &'a PublicKey,
+    /// The device that signed it just now; none where it is given back.
+    pub(super) device: Option<&'a PublicKey>,
+}
+
+/// Takes the steps that an entry brings into what this server holds, by the
+/// rules for every step ([`steps::take`]), and refuses an entry of a device
+/// that its account doesn't list by then, even where the log here is behind.
+///
+/// An entry given back after a restore may bring steps that don't go with the
+/// chain held here, as its person renewed the account another way since. The
+/// log takes them, or whoever did that would keep all that comes after from
+/// being given back. What this server holds stays, and nobody signs in by the
+/// log's.
+pub(super) async fn take_brought(
+    tx: &mut PgConnection,
+    brought: Brought<'_>,
+) -> Result<Option<Changed>, Failure> {
+    let mut new = None;
+    if let Some(given) = &brought.steps {
+        let now = crate::gateway::now_seconds();
+        let taken = steps::take(&mut *tx, given, brought.known, brought.backed, now).await;
+        match taken {
+            Ok(Taken::Known(_)) => {}
+            Ok(Taken::New(changed)) => new = Some(changed),
+            Ok(Taken::Parted(_)) if brought.device.is_none() => {}
+            Ok(Taken::Parted(_)) => {
+                return Err(ApiError::new(
+                    ErrorCode::EntryRefused,
+                    "This account was changed in another way on this server. Sign in again on the device that lacks it.",
+                )
+                .into());
+            }
+            Err(LoginError::Api(e)) => return Err(e.into()),
+            Err(LoginError::Server(e)) => return Err(e.into()),
+        }
+    }
+    if let Some(device) = brought.device {
+        let held = steps::of(tx, brought.author).await?;
+        if held.is_some_and(|chain| chain.device(device).is_none()) {
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This device isn't on your account any more. Sign in again on it.",
+            )
+            .into());
+        }
+    }
+    Ok(new)
+}
+
+/// Refuses an entry brought by somebody else that a device of `signer` signed
+/// which their account here has no more, even where the log is behind. After a
+/// restore such entries may be from before it left, as they say.
+async fn check_given_device(
+    tx: &mut PgConnection,
+    signer: &PublicKey,
+    entry: &pb::CommunityEntry,
+) -> Result<(), Failure> {
+    let device = PublicKey::from_bytes(&entry.device).map_err(|_| ApiError::malformed())?;
+    let held = steps::of(&mut *tx, signer).await?;
+    let Some(left) = held.and_then(|chain| chain.removed_at(&device)) else {
+        return Ok(());
+    };
+    let from_before = entry.created_at <= left.saturating_add(CLOCK_SLACK);
+    if from_before && db::went_back_within(&mut *tx, steps::COLLECTS_DAYS).await? {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::NotPermitted,
+        "The device that made this change isn't on its account any more.",
+    )
+    .into())
 }
 
 impl CommunityService {
@@ -100,22 +192,21 @@ impl CommunityService {
         }
     }
 
-    /// Returns the other devices whose packages the append dropped on rejoin.
     /// The caller publishes the tentative state only after a confirmed commit.
     pub(super) async fn commit_append(
         &self,
         append: PendingAppend<'_>,
-    ) -> Result<Vec<PublicKey>, Failure> {
+    ) -> Result<Appended, Failure> {
         let applied = append.applied;
         let beyond = self.beyond(&append).await?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
         match &beyond {
-            Some(Beyond::Suspends(keys)) => {
-                crate::operator::suspend_banned(&mut tx, keys).await?;
+            Some(Beyond::Suspends(who)) => {
+                crate::operator::suspend_banned(&mut tx, who).await?;
             }
-            Some(Beyond::Resumes(keys)) => {
-                crate::operator::resume_unbanned(&mut tx, keys).await?;
+            Some(Beyond::Resumes(who)) => {
+                crate::operator::resume_unbanned(&mut tx, who).await?;
             }
             Some(Beyond::AskedInBy(maker)) => {
                 let counted = self.space == 0
@@ -139,6 +230,7 @@ impl CommunityService {
             }
             None => {}
         }
+        let steps = self.take_steps(&mut tx, &append).await?;
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
              RETURNING pg_current_xact_id()::text",
@@ -151,11 +243,6 @@ impl CommunityService {
         .await?;
         self.store_append_effects(&mut tx, &append).await?;
         let dropped = self.store_append_membership(&mut tx, &append).await?;
-        // A device removed of very many, which the log's rights don't show.
-        if append.next.removed_unsaid == applied.sequence && applied.sequence > 0 {
-            let by = crate::delivery::ended::By::Member(append.author);
-            crate::delivery::ended::raise(&mut tx, by).await?;
-        }
         self.append_may_have_landed.store(true, Ordering::Relaxed);
         if let Err(lost) = tx.commit().await {
             let joined = match &applied.effect {
@@ -166,7 +253,45 @@ impl CommunityService {
             return Err(lost.into());
         }
         self.append_may_have_landed.store(false, Ordering::Relaxed);
-        Ok(dropped)
+        Ok(Appended { dropped, steps })
+    }
+
+    /// What `append` brings of an account's steps, through [`take_brought`].
+    async fn take_steps(
+        &self,
+        tx: &mut PgConnection,
+        append: &PendingAppend<'_>,
+    ) -> Result<Option<Changed>, Failure> {
+        let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
+            .map_err(|_| ApiError::malformed())?;
+        if append.submitted.is_none() {
+            check_given_device(tx, append.signer, &entry).await?;
+        }
+        let steps = match entry.change {
+            Some(Change::Account(account)) => Some(account),
+            Some(Change::Join(join)) => Some(pb::Account {
+                account: append.signer.to_vec(),
+                steps: join.steps,
+            }),
+            // Its chain came with its card, which the log checked.
+            Some(Change::AddBot(_)) => match &append.applied.effect {
+                Effect::MemberJoined(bot) => append.next.account(bot).map(|c| c.to_proto(0)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let whose = steps.as_ref().map(|s| PublicKey::from_bytes(&s.account));
+        let whose = whose.transpose().map_err(|_| ApiError::malformed())?;
+        let known = whose.as_ref().and_then(|who| append.before.account(who));
+        let backed = whose.is_some_and(|who| backs(append.before, append.author, &who));
+        let brought = Brought {
+            steps,
+            known: known.map(|known| &**known),
+            backed,
+            author: append.author,
+            device: append.submitted.map(|(device, _)| device),
+        };
+        take_brought(tx, brought).await
     }
 
     /// What `append` means beside the community. Only the moderators of this
@@ -174,9 +299,8 @@ impl CommunityService {
     async fn beyond(&self, append: &PendingAppend<'_>) -> Result<Option<Beyond>, Failure> {
         let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
             .map_err(|_| ApiError::malformed())?;
-        let keys = async |member: &[u8]| {
-            let keys = crate::operator::all_keys_of(&self.pool, vec![member.to_vec()]).await?;
-            Ok::<_, ServerError>(keys.into_iter().collect())
+        let key = |member: &[u8]| {
+            PublicKey::from_bytes(member).map_err(|_| Failure::from(ApiError::malformed()))
         };
         Ok(match entry.change {
             Some(Change::Ban(ban)) if ban.suspend => {
@@ -187,22 +311,19 @@ impl CommunityService {
                     )
                     .into());
                 }
-                let keys: Vec<Vec<u8>> = keys(&ban.member).await?;
-                // The log knows them by the key named alone. By another key
-                // they may be somebody its signer may not ban.
+                // The log lets someone be banned who isn't here; then nobody
+                // below the owner says so of the owner's account.
+                let who = key(&ban.member)?;
                 let before = append.before;
-                let above = |key: &PublicKey| {
-                    (before.is_member(key) || before.owner == *key)
-                        && !before.stands_above(append.signer, key)
-                };
-                let mut theirs = keys.iter().filter_map(|k| PublicKey::from_bytes(k).ok());
-                if theirs.any(|key| above(&key)) {
+                if (before.is_member(&who) || before.owner == who)
+                    && !before.stands_above(append.signer, &who)
+                {
                     return Err(refused(&EntryError::Hierarchy).into());
                 }
-                Some(Beyond::Suspends(keys))
+                Some(Beyond::Suspends(who))
             }
             Some(Change::Unban(unban)) if self.space == 0 => {
-                Some(Beyond::Resumes(keys(&unban.member).await?))
+                Some(Beyond::Resumes(key(&unban.member)?))
             }
             // One given back counts too, or a member would give back what an
             // account of theirs only just signed. After a restore it waits
@@ -218,7 +339,7 @@ impl CommunityService {
                     (Some(member), Some(hash)) => Some(Beyond::AskedInBy(Maker {
                         member,
                         code_hash: hash.to_vec(),
-                        joins: keys(append.signer.as_bytes()).await?,
+                        joins: *append.signer,
                         given_back: append.submitted.is_none(),
                     })),
                     _ => None,
@@ -306,67 +427,6 @@ impl CommunityService {
                     record_presence(tx, self.space, member, ip).await?;
                 }
             }
-            Effect::IdentityRotated { old, new } => {
-                // The member's network and attestations go with the key:
-                // the network to the new key (taken afresh when the new
-                // key submitted the change), the old key's attestations
-                // dropped, since it attests nothing now.
-                let (old, new) = (old.as_bytes().as_slice(), new.as_bytes().as_slice());
-                sqlx::query("DELETE FROM member_presence WHERE space = $2 AND identity_key = $1")
-                    .bind(new)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "UPDATE member_presence SET identity_key = $2 WHERE space = $3 AND identity_key = $1",
-                )
-                .bind(old)
-                .bind(new)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
-                    .bind(old)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                // Who appeared offline still does. What they said of
-                // themselves was signed by a device of the old key.
-                sqlx::query("DELETE FROM member_statuses WHERE space = $2 AND member = $1")
-                    .bind(new)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "UPDATE member_statuses SET member = $2, sealed = NULL, tag = NULL
-                     WHERE space = $3 AND member = $1",
-                )
-                .bind(old)
-                .bind(new)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-                // Nor does a new key bring anybody a new allowance.
-                crate::allowances::pass_on(tx, old, new).await?;
-                crate::sealed::pass_on_free(tx, self.space, old, new).await?;
-                crate::delivery::slow::pass_on(tx, self.space, old, new).await?;
-                for change in [
-                    "DELETE FROM commit_pace WHERE space = $3 AND identity = $2 AND $1 <> $2",
-                    "UPDATE commit_pace SET identity = $2 WHERE space = $3 AND identity = $1",
-                    "UPDATE commit_senders SET identity = $2 WHERE space = $3 AND identity = $1",
-                    "UPDATE commit_senders SET start_by = $2 WHERE space = $3 AND start_by = $1",
-                ] {
-                    sqlx::query(change)
-                        .bind(old)
-                        .bind(new)
-                        .bind(self.sql_space())
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
-                    record_presence(tx, self.space, author, ip).await?;
-                }
-            }
             Effect::MessageDeleted {
                 channel,
                 message_id,
@@ -423,8 +483,8 @@ impl CommunityService {
                  RETURNING device_key",
             )
             .bind(
-                own_devices(next, member)
-                    .iter()
+                (next.members.get(member).into_iter())
+                    .flat_map(|m| m.account.devices().keys())
                     .map(|d| d.to_vec())
                     .collect::<Vec<_>>(),
             )

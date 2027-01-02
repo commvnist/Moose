@@ -6,8 +6,8 @@
 //! JSON over HTTPS. Binary fields are unpadded base64url. The server
 //! checks who sent an item, that they have an account here which lists the
 //! device that signed it, and that it is for the named account and recent;
-//! the recipient's app checks the sender's address against their document
-//! here before showing it.
+//! the recipient's app checks the sender against their account's chain before
+//! showing it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::{Deserialize, Serialize};
 
+use crate::account::steps;
 use crate::account::{Failure, decode_b64, signed_in};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
@@ -138,8 +139,7 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
         moose_identity::inbox::InboxError::TooLarge => {
             refused(ErrorCode::TooLarge, "That item is too large.")
         }
-        moose_identity::inbox::InboxError::Signature(_)
-        | moose_identity::inbox::InboxError::Document(_) => refused(
+        moose_identity::inbox::InboxError::Signature(_) => refused(
             ErrorCode::BadSignature,
             "That item isn't signed by a device of the account it names.",
         ),
@@ -178,22 +178,19 @@ pub async fn post(
         )
     };
     let name = address::parse_name(&name).map_err(|_| not_here())?;
-    let sender = item.sender_key();
+    let sender = item.sender;
     app.inbox
         .by_sender
         .take(&(sender, name.clone()), Instant::now())
         .map_err(Failure::limited)?;
-    let known = app.community.member_identity(&sender).await;
-    crate::account::not_shut_out(&app, &sender, known.as_ref()).await?;
-    if !crate::identity::holds_account(&app.pool, &sender).await? {
+    crate::account::not_shut_out(&app, &sender).await?;
+    if !steps::holds_account(&app.pool, &sender).await? {
         return Err(refused(
             ErrorCode::NotPermitted,
             "You need an account on this server to write to someone here.",
         ));
     }
-    // The item brings a document that lists its device, maybe an old one.
-    let documents = (known.iter().map(|k| k.document())).chain([&item.sender]);
-    if !crate::identity::lists_device(&app.pool, &sender, &item.device, documents).await? {
+    if !steps::lists_device(&app.pool, &sender, &item.device).await? {
         return Err(refused(
             ErrorCode::NotPermitted,
             "The device that sent this is no longer one of its account's.",
@@ -407,7 +404,7 @@ pub async fn delete(
 
 fn contact_key(identity: &str) -> Result<Vec<u8>, Failure> {
     let key = decode_b64(identity)?;
-    PublicKey::from_bytes(&key).map_err(|_| Failure::bad_request("That isn't an identity key."))?;
+    PublicKey::from_bytes(&key).map_err(|_| Failure::bad_request("That isn't an account."))?;
     Ok(key)
 }
 

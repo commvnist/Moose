@@ -263,7 +263,6 @@ const screen: Screen = {
   recovery: null,
     recoveryState: "held",
     wrote: true,
-  vaultLocked: "unknown",
   renamed: null,
   warning: null,
   warningEnds: false,
@@ -279,7 +278,7 @@ const screen: Screen = {
   reports: null,
   closedReports: [],
   atHome: false,
-  contacts: { verified: [], changed: [] },
+  contacts: { verified: [] },
   home: null,
   notify: null,
 };

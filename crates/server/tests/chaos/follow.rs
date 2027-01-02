@@ -30,7 +30,6 @@ pub enum Gain {
     IsIn,
     May,
     Owns,
-    HasKeys,
 }
 
 impl World {
@@ -66,7 +65,7 @@ impl World {
             let name = &self.devices[device].name;
             let mut wrong = Vec::new();
             for (gain, who) in &gained {
-                let whose = self.people.iter().find(|p| p.keys.contains(who));
+                let whose = self.people.iter().find(|p| p.who.id() == *who);
                 let named = match whose {
                     Some(p) => told.iter().any(|text| text.contains(&p.name)),
                     None => !told.is_empty(),
@@ -110,12 +109,10 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
     }
     let ours = &knew.community;
     let mut c = Community::replay(&log[..both]).unwrap();
-    let less = |c: &Community, who: &PublicKey| match ours.key_here(who, c) {
-        None => true,
-        Some(key) => {
-            !may(c, who).minus(may(ours, &key)).is_empty()
-                || c.acts_as_owner(who) && !ours.acts_as_owner(&key)
-        }
+    let less = |c: &Community, who: &PublicKey| {
+        !ours.is_member(who)
+            || !may(c, who).minus(may(ours, who)).is_empty()
+            || c.acts_as_owner(who) && !ours.acts_as_owner(who)
     };
     let mut foul: BTreeSet<PublicKey> = c.members.keys().filter(|m| less(&c, m)).copied().collect();
     let mut foul_ways: BTreeSet<Hash> = BTreeSet::new();
@@ -130,9 +127,7 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
         // that too.
         if let Some(Change::NewBeginning(said)) = &entry.change
             && { said.known.chunks(32) }.any(|hash| *hash == ours.head_hash)
-            && ours
-                .key_here(&author, &before)
-                .is_some_and(|key| ours.may_begin_anew(&key))
+            && ours.may_begin_anew(&author)
         {
             return BTreeSet::new();
         }
@@ -145,14 +140,6 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
                 }
             },
             Some(Change::TakeOver(_)) => foul_offer,
-            Some(Change::RotateIdentity(change)) => {
-                let old = moose_core::community::key_replaced(change);
-                let recovery = |c: &Community, who| Some(c.members.get(&who)?.identity.recovery());
-                old.is_some_and(|old| {
-                    let here = ours.key_here(&old, &before);
-                    here.is_some_and(|here| recovery(ours, here) != recovery(&before, old))
-                })
-            }
             _ => foul.contains(&author),
         };
         if c.offer_changed != before.offer_changed {
@@ -182,24 +169,17 @@ fn gained(knew: &Knew, log: &[Signed], now: &Community) -> BTreeSet<(Gain, Publi
                 continue;
             }
             foul.insert(*who);
-            let rotated = matches!(entry.change, Some(Change::RotateIdentity(_)));
-            gains.extend((new && !rotated).then_some((Gain::IsIn, *who)));
-            gains.extend((new && rotated).then_some((Gain::HasKeys, *who)));
+            gains.extend(new.then_some((Gain::IsIn, *who)));
             gains.extend((more && !new).then_some((Gain::May, *who)));
             gains.extend(owns.then_some((Gain::Owns, *who)));
         }
     }
     gains.retain(|(gain, who)| {
-        let here = ours.key_here(who, now);
         now.is_member(who)
             && match gain {
-                Gain::IsIn => here.is_none(),
-                Gain::HasKeys => here != Some(*who),
-                Gain::Owns => now.owner == *who && here != Some(ours.owner),
-                Gain::May => {
-                    let had = here.map_or(Permissions::NONE, |here| may(ours, &here));
-                    !may(now, who).minus(had).is_empty()
-                }
+                Gain::IsIn => !ours.is_member(who),
+                Gain::Owns => now.owner == *who && *who != ours.owner,
+                Gain::May => !may(now, who).minus(may(ours, who)).is_empty(),
             }
     });
     gains

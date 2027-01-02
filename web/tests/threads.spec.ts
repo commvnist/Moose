@@ -37,13 +37,6 @@ test("a reply shows under its root only while the root's hash is the one the rep
   expect(channel(after)).toEqual([1, 3]);
 });
 
-test("a thread stays under its message where another took its number", () => {
-  const [other, root] = [message(3, { hash: "k3" }), message(3.5, { hash: "h3" })];
-  const list = [other, root, message(4, { thread: { id: 3, hash: "h3" } })];
-  expect(repliesOf(root, list).map((m) => m.id)).toEqual([4]);
-  expect(replyCounts(list).has(3)).toBe(false);
-});
-
 test("a thread's replies are counted by what is here, never by reactions and edits its server counts too", () => {
   const thread = { id: 1, hash: "h1" };
   const counted = (replies: number, lastReply: number) => message(1, { replies, lastReply, lastReplyAt: 50 });

@@ -2,14 +2,14 @@
 //! build no engine.
 
 use moose_core::community::{Community, invite_code_hash};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::PublicKey;
 use moose_core::names::{self, NamesKey};
-use moose_core::secrets::Secrets;
+use moose_core::testing::Person;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
-use moose_proto::v1::{self as pb, Signed, community_entry::Change};
+use moose_proto::v1::{self as pb, community_entry::Change};
 
 use super::Around;
-use super::names_keys::{channel, document_of};
+use super::names_keys::channel;
 use crate::Id;
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
@@ -22,10 +22,8 @@ const NOW: u64 = 2_000;
 
 /// A community of `owner`, whose names are sealed under `first`.
 pub(crate) struct Place {
-    pub(crate) owner: SigningKey,
-    secrets: Secrets,
+    pub(crate) owner: Person,
     pub(crate) first: NamesKey,
-    document: Signed,
     replay: Replay,
     layout: Layout,
     /// This device's session, signed in as a member.
@@ -34,13 +32,11 @@ pub(crate) struct Place {
 
 impl Place {
     pub(crate) fn new() -> Self {
-        let owner = SigningKey::generate();
-        let document = document_of(&owner, 1);
-        let secrets = Secrets::first(owner.to_seed());
-        let (first, id) = names::new_key(secrets.newest());
+        let owner = Person::new();
+        let (first, id) = names::new_key(owner.secrets.newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(document.clone()),
+            steps: owner.state.signed(),
             names_key_id: id.to_vec(),
             ..Default::default()
         });
@@ -51,9 +47,7 @@ impl Place {
         session.set_member(true);
         Self {
             owner,
-            secrets,
             first,
-            document,
             replay: Replay {
                 log,
                 community: Some(community),
@@ -70,7 +64,7 @@ impl Place {
     }
 
     /// `change` by `author`, taken into the log.
-    pub(crate) fn write(&mut self, author: &SigningKey, change: Change) {
+    pub(crate) fn write(&mut self, author: &Person, change: Change) {
         let c = self.replay.community.as_mut().unwrap();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
         let entry = sign_entry_with(author, next, head, 1_000, change, None);
@@ -79,20 +73,20 @@ impl Place {
     }
 
     fn by_owner(&mut self, change: Change) {
-        let owner = SigningKey::from_seed(&self.owner.to_seed());
+        let owner = self.owner.clone();
         self.write(&owner, change);
     }
 
-    pub(crate) fn admit(&mut self) -> SigningKey {
-        let who = SigningKey::generate();
-        let code = who.public().to_vec();
+    pub(crate) fn admit(&mut self) -> Person {
+        let who = Person::new();
+        let code = who.id().to_vec();
         self.by_owner(Change::CreateInvite(pb::CreateInvite {
             code_hash: invite_code_hash(&code).to_vec(),
             ..Default::default()
         }));
         let join = pb::Join {
             invite_code: code,
-            identity_document: Some(document_of(&who, 1)),
+            steps: who.state.signed(),
             ..Default::default()
         };
         self.write(&who, Change::Join(join));
@@ -100,14 +94,14 @@ impl Place {
     }
 
     /// A new text channel that the owner and `readers` of `members` see.
-    pub(crate) fn channel(&mut self, members: &[&SigningKey], readers: &[PublicKey]) -> Id {
+    pub(crate) fn channel(&mut self, members: &[&Person], readers: &[PublicKey]) -> Id {
         self.by_owner(channel("room"));
         let id = self.community().head_sequence;
         for member in members {
-            if readers.contains(&member.public()) {
+            if readers.contains(&member.id()) {
                 continue;
             }
-            let member = member.public().to_vec();
+            let member = member.id().to_vec();
             self.by_owner(Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(id)),
                 subject: Some(pb::set_overwrite::Subject::Member(member)),
@@ -129,14 +123,14 @@ impl Place {
     /// What names are lent, the clock at `now_ms`.
     pub(crate) fn around(&self, now_ms: u64) -> Around<'_> {
         Around {
-            secrets: &self.secrets,
-            document: &self.document,
+            secrets: &self.owner.secrets,
+            account: &self.owner.state,
             session: &self.session,
             seen: Seen {
                 layout: &self.layout,
                 replay: &self.replay,
-                me: self.owner.public(),
-                device: self.owner.public(),
+                me: self.owner.id(),
+                device: self.owner.device.public(),
                 now: now_ms / 1000,
             },
             clock: Clock {

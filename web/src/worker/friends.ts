@@ -3,13 +3,14 @@
 // and what is kept of a friend.
 
 import { Problem } from "../problem";
-import { identity_of, mark_entry } from "../wasm/moose_wasm.js";
+import { inbox_item_is_by, mark_entry } from "../wasm/moose_wasm.js";
 import { personName } from "../shared/clean";
 import { domainOf, serverName } from "../shared/links";
-import type { HeldKey } from "../shared/keyChecks";
 import type { FriendEntry } from "../shared/store";
-import { here, saved } from "./state";
-import { keyChecks } from "./keyDoubts";
+import { b64 } from "../shared/bytes";
+import { present } from "../shared/standing";
+import { atHome, infoOf } from "./account";
+import { allSpaces, conn, here, saved } from "./state";
 import { ASK_AGAIN_MS, type Found } from "./people";
 import { refusalOf } from "../shared/refusal";
 import { hub } from "./hub";
@@ -24,12 +25,17 @@ export async function account(method: string, path: string, body?: unknown): Pro
 /// A home's answer to a lookup that names nobody, as against none.
 export class Unknown extends Problem {}
 
-/// The identity an address of this server's names.
+/// Who the steps of `account` are of.
+export function personOf(account: string): Found {
+  const { id, hex, loginName, displayName, ahead } = infoOf(account);
+  if (ahead) throw new Problem("Your server gave an account dated ahead of this device's clock. Check the clock, then try again.");
+  return { identity: id, hex, address: `${loginName}@${location.hostname}`, name: personName(displayName) };
+}
+
+/// Who an address of this server's names.
 export async function lookUp(address: string): Promise<Found> {
   const text = address.trim().toLowerCase();
   const found = await answerOf(text);
-  // Every answer is held against what this account knows already.
-  void keyChecks.look(text, found.held, { kind: "home" });
   if (found.address !== text) throw new Unknown(`${domainOf(text)} gave a different person for ${text}.`);
   return found;
 }
@@ -52,27 +58,48 @@ export async function answerOf(address: string, fresh = false): Promise<Found> {
     const said = await refusalOf(response, domain);
     throw response.status === 429 || response.status >= 500 ? new Problem(said, undefined, response.status) : new Unknown(said);
   }
-  const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as Found;
-  heldBy.set(found.identity, found.held);
-  return { ...found, name: personName(found.name) };
+  return personOf(b64(new Uint8Array(await response.arrayBuffer())));
 }
 
-/// What the answers read since the app started named with each key.
-const heldBy = new Map<string, HeldKey>();
-export const knownHeld = (identity: string): Pick<FriendEntry, "held"> => (heldBy.has(identity) ? { held: heldBy.get(identity) } : {});
-
-/// Senders whose homes confirmed them, as `identity address`, and those
-/// whose homes didn't, with when to ask again.
-export const confirmed = new Set<string>();
-export const unconfirmed = new Map<string, number>();
-
-export function confirmedNow(address: string, identity: string): boolean {
-  return confirmed.has(`${identity} ${address}`);
+/// Stops an adding of an account that isn't the one this device knows by that
+/// address, a friend's or that of a member somewhere, unless the person goes on
+/// `anyway`. Nothing is sent before.
+export function nobodyElse(who: Found, anyway: boolean) {
+  const friend = present(saved!.friends).find((f) => f.address === who.address && f.identity !== who.identity);
+  const views = conn ? [conn, ...allSpaces()].map((k) => k.screen.view) : [];
+  const other = friend ?? views.flatMap((view) => view?.community?.members ?? []).find((m) => m.address === who.address && m.id !== who.hex);
+  if (!other || anyway) return;
+  const problem = new Problem(
+    `Your server gives another account for ${who.address} than the one you know as ${personName(other.name)}. Someone may be posing as them. Ask them another way before you go on.`,
+    "OTHER_ACCOUNT",
+  );
+  problem.identity = who.hex;
+  throw problem;
 }
 
-/// Whether `address`'s home names `identity` for it: an item's sender is
-/// only trusted once it does. One that names another is asked again only
-/// after a while, and one that gives no answer as the next look comes.
+/// Who sent the inbox item `item`, which says to be by the account `sender`:
+/// by the steps of that account as a place shared with them has them, or as
+/// its home does. Null where the device that signed it isn't one of its, and
+/// "away" where nobody says.
+export async function sentBy(item: string, sender: string, hex: string): Promise<Found | null | "away"> {
+  const isBy = (account: string) => inbox_item_is_by(item, account, Date.now());
+  for (const k of conn ? [conn, ...allSpaces()] : []) {
+    const account = k.session?.account_of(hex);
+    if (account && isBy(account)) return personOf(account);
+  }
+  const there = await atHome(sender);
+  if (there.is === "away") return "away";
+  return there.is === "here" && isBy(there.account) ? personOf(there.account) : null;
+}
+
+/// People whose home confirmed them, as `identity address`, and those whose
+/// home didn't, with when to ask again.
+const confirmed = new Set<string>();
+const unconfirmed = new Map<string, number>();
+
+/// Whether `address`'s home names `identity` for it. One that names another is
+/// asked again only after a while, and one that gives no answer as the next
+/// look comes.
 export function verified(address: string, identity: string): Promise<boolean> {
   const key = `${identity} ${address}`;
   // One question at a time, however many wait for its answer.

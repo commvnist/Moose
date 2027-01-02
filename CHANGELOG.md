@@ -153,9 +153,20 @@ or before isn't carried over by it: install anew.
 - **Your devices are listed each time you choose a new password or recovery key
   or sign in with the recovery key.** Tick what isn't yours, and it is off your
   account with that one step.
-- **What you do is signed by the device you do it on.** Changes to a community,
-  friend requests and invites count only from a device that is on your account
-  at that moment, for the server and for everybody's app alike.
+- **Each of your devices has a key of its own, and none that they share.** What
+  you do counts only from a device that is on your account at that moment, for
+  the server and for everybody's app alike. A device that was taken off can't
+  come back, sign anything or let another one in, whatever it kept. What you
+  wrote with it before stays yours, and everybody can still read it.
+- **You stay the same person for good.** A new password, a new recovery key or a
+  removed device changes nothing for your friends: nobody has to check you
+  again, and your safety numbers stay.
+- **Signing in by a link hands over nothing secret.** The new device says whose
+  account it joins, you press **Sign in** there, and the other device lets it in.
+  Neither a code that somebody photographs nor the server can be used to get in.
+- **"That wasn't me"** on a new sign-in asks for your password or recovery key at
+  once and takes off that device with every one it let in.
+- Signing out takes the device off your account at once.
 - Your account code changes with each of these, also where the password stays.
   The app shows the new one; the one you wrote down before is void.
 - A new recovery key is shown, and you say that you saved it, before the old one

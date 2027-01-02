@@ -3,8 +3,8 @@
 // account shares holds it. Each choice stands alone. What each costs is said
 // beside it on the page (Stricter.tsx).
 //
-// In the worker, ask `strict("anyKeyChange")` (worker.ts); on the page,
-// `screen.strict.anyKeyChange`, or `useStrict("anyKeyChange")` (Stricter.tsx)
+// In the worker, ask `strict("ownerAway")` (worker.ts); on the page,
+// `screen.strict.ownerAway`, or `useStrict("ownerAway")` (Stricter.tsx)
 // where no screen is at hand.
 
 /// Every choice there is, in the order the page lists them.
@@ -12,8 +12,6 @@ export const STRICT_CHOICES = [
   /// Nothing is sent while nobody in charge was seen for a week, and a
   /// warning comes after a day.
   "ownerAway",
-  /// Messages wait after any friend's key change, not only a verified one's.
-  "anyKeyChange",
   /// The password is asked for again every 90 days.
   "password90",
   /// Every device locks when it isn't used.

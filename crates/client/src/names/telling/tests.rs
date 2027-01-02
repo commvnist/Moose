@@ -23,9 +23,9 @@ fn taker(slot: Id, may_move: bool, inside: bool) -> Taker {
 fn told_in(place: &mut Place) -> (Names, KeyId, [Id; 3]) {
     let (bob, carol) = (place.admit(), place.admit());
     let members = [&bob, &carol];
-    let first = place.channel(&members, &[bob.public()]);
-    let second = place.channel(&members, &[carol.public()]);
-    let third = place.channel(&members, &[bob.public()]);
+    let first = place.channel(&members, &[bob.id()]);
+    let second = place.channel(&members, &[carol.id()]);
+    let third = place.channel(&members, &[bob.id()]);
     let id = place.community().names_key_id.unwrap();
     (told_in_again(place).0, id, [first, second, third])
 }

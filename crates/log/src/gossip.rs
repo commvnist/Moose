@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 
 use moose_proto::v1::{Signed, SpaceKind};
 
-use crate::community::{Attested, Community, EntryError, Hash, Id, entry_hash, equivocation};
+use crate::community::{
+    Attested, Community, EntryError, Hash, Id, MAX_ENTRY_BYTES, entry_hash, equivocation,
+};
 use crate::permissions::Permissions;
 use moose_crypto::keys::PublicKey;
 
@@ -237,15 +239,23 @@ impl MemberChain {
     }
 }
 
+/// The entry a message gossips: the newest in `log` that leaves a message its
+/// room. One that brings an account's steps may be too long, and whoever
+/// hears of the entry before it learns of it with the next, or by an
+/// attestation.
+pub fn to_gossip(log: &[Signed]) -> Option<&Signed> {
+    log.iter().rev().find(|e| e.body.len() <= MAX_ENTRY_BYTES)
+}
+
 /// The most encoded bytes of entries one answer carries: with the largest
-/// gossiped head entry and the sealing around it, an answer always fits a
-/// sealed message.
+/// gossiped entry and the sealing around it, an answer always fits a sealed
+/// message.
 pub const MAX_ANSWER_BYTES: usize = 40 * 1024;
 
 /// The entries of `log` after `after` through `through`, as many as fit
-/// [`MAX_ANSWER_BYTES`] (always at least one when any is asked for and
-/// held), to answer a member's request; a receiver that needs more asks
-/// again from where this ends.
+/// [`MAX_ANSWER_BYTES`], to answer a member's request; a receiver that needs more asks
+/// again from where this ends. One that fits no message ends it: that one is
+/// the server's to give.
 pub fn answer(log: &[Signed], after: u64, through: u64) -> Vec<Signed> {
     let start = usize::try_from(after.saturating_add(1)).unwrap_or(usize::MAX);
     let end = usize::try_from(through.saturating_add(1))
@@ -255,7 +265,7 @@ pub fn answer(log: &[Signed], after: u64, through: u64) -> Vec<Signed> {
     let mut size = 0;
     for entry in log.get(start..end).unwrap_or_default() {
         size += prost_len(entry);
-        if size > MAX_ANSWER_BYTES && !out.is_empty() {
+        if size > MAX_ANSWER_BYTES {
             break;
         }
         out.push(entry.clone());

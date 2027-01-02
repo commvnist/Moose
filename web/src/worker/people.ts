@@ -7,16 +7,16 @@ import { personName, visible } from "../shared/clean";
 import { unnamedGroup } from "../shared/names";
 import type { ConversationScreen, Former } from "../shared/protocol";
 import { present } from "../shared/standing";
-import type { HeldKey } from "../shared/keyChecks";
 import { isStrict, type StrictChoice } from "../shared/strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry } from "../shared/store";
+import type { Session } from "../wasm/moose_wasm.js";
 import type { Keeper, Space } from "./conn";
-import { info, keysOf } from "./document";
+import { addressOf, ownInfo } from "./account";
 import { findSpace, me, saved } from "./state";
 
-/// Who an address or a friend link names.
-/// A person as their home's document has them, with their devices' keys.
-export type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
+/// A person as their account's steps have them: its id, base64url and hex,
+/// which never changes, their address, and the name they go by.
+export type Found = { identity: string; hex: string; address: string; name: string };
 
 let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
 
@@ -54,21 +54,20 @@ export function conversationTitle(where: string): string | null {
   return entry ? title(entry, findSpace(where)) : null;
 }
 
-/// How long a key change heard of is checked with the friend's home.
-export const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
-
 /// Whether the person chose this under "Make this stricter" (strict.ts).
 export const strict = (choice: StrictChoice) => isStrict(saved?.strict, choice);
 
 /// How long until a home that didn't confirm a sender is asked about them again.
 export const ASK_AGAIN_MS = 5 * 60 * 1000;
 
-/// Who `id` was in `k`, as last known, where they aren't a member now.
-export function formerOf(k: Keeper, id: string): Former | undefined {
-  const { session } = k;
-  if (!session) return undefined;
-  return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
+/// Who `ids` were in the log of `session`, as last known, by their id.
+export function formersOf(session: Session, ids: string[]): Record<string, Former> {
+  const known = JSON.parse(session.former(JSON.stringify(ids))) as Record<string, Omit<Former, "address"> & { loginName: string }>;
+  return Object.fromEntries(Object.entries(known).map(([id, { loginName, name, nickname }]) => [id, { address: `${loginName}@${location.hostname}`, name, nickname }]));
 }
+
+/// Who `id` was in `k`, as last known, where they aren't a member now.
+export const formerOf = (k: Keeper, id: string): Former | undefined => (k.session ? formersOf(k.session, [id])[id] : undefined);
 
 /// Someone who left, or is here, with their name as it may be shown.
 export const formerly = <T extends Former>(who: T): T => ({ ...who, name: personName(who.name), nickname: visible(who.nickname) });
@@ -77,10 +76,9 @@ export const formerly = <T extends Former>(who: T): T => ({ ...who, name: person
 /// now: those it keeps, every friend of this account by their name, in it
 /// or not, and this account. So it doesn't tell who was in it.
 export function peopleOf(key: string): ConversationScreen["people"] {
-  const own = info(keysOf(saved!).document);
   return {
     ...saved!.spaces[key]?.people,
     ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name, address: f.address }])),
-    ...(me ? { [me.hex]: { name: own.displayName, address: own.address } } : {}),
+    ...(me ? { [me.hex]: { name: ownInfo(saved!).displayName, address: addressOf(saved!) } } : {}),
   };
 }

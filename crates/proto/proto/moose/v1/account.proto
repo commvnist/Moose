@@ -5,6 +5,8 @@ syntax = "proto3";
 // signed (crates/identity/src/chain.rs holds the rules).
 package moose.v1;
 
+import "moose/v1/signed.proto";
+
 // The body of one step. The device that takes it signs it. What a stolen
 // device alone may not do carries a second signature over the same body
 // (`Signed.second`), by one of the account's ways: the password's key or the
@@ -31,8 +33,17 @@ message AddDevice {
   // The new device's signature over the account's id and its key: nobody can
   // list a device that isn't theirs.
   bytes consent = 2;
-  bytes sealed = 3; // what the account's own devices know of it
+  // Its name, when it was added and which saved lists it started from, for the
+  // account's own devices (crates/identity/src/details.rs); empty for a bot's.
+  bytes sealed = 3;
   DeviceKind kind = 4;
+}
+
+// An account and steps of its chain that follow on each other. They prove
+// themselves, so anybody may pass them on.
+message Account {
+  bytes account = 1;
+  repeated Signed steps = 2;
 }
 
 // What made the device's key, by its own word.

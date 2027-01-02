@@ -107,6 +107,35 @@ impl Secrets {
     }
 }
 
+impl Secret {
+    /// What is sent to the person is sealed to the public half of this X25519
+    /// key, which stands in the account's chain.
+    fn seal_secret(&self) -> Zeroizing<[u8; 32]> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(None, self.as_bytes())
+            .expand(b"moose.v1 account seal", key.as_mut())
+            .expect("32 bytes is a valid HKDF length");
+        key
+    }
+
+    /// [`crate::chain::Secrets::seal_key`].
+    pub fn seal_key(&self) -> [u8; 32] {
+        let secret = x25519_dalek::StaticSecret::from(*self.seal_secret());
+        x25519_dalek::PublicKey::from(&secret).to_bytes()
+    }
+}
+
+impl Secrets {
+    /// Opens what was sealed to the person with `label`, also before the
+    /// newest renewal.
+    pub fn open_sealed(&self, label: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.all().find_map(|secret| {
+            let key = x25519_dalek::StaticSecret::from(*secret.seal_secret());
+            sealed_box::open(label, &key, sealed).ok()
+        })
+    }
+}
+
 const DEVICE_LABEL: &[u8] = b"moose.v1 vault-wrap device";
 
 /// What a renewal tells each device that stays.
@@ -194,6 +223,21 @@ mod tests {
         ] {
             assert!(Secrets::from_bytes(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn what_was_sealed_to_the_person_opens_after_a_renewal_and_for_nobody_else() {
+        let mine = Secrets::generate();
+        let sealed = sealed_box::seal(b"label", &mine.newest().seal_key(), b"hello");
+        for secrets in [&mine, &mine.renewed()] {
+            let opened = secrets.open_sealed(b"label", &sealed).unwrap();
+            assert_eq!(opened.as_slice(), b"hello");
+            assert!(secrets.open_sealed(b"other", &sealed).is_none());
+        }
+        assert!(Secrets::generate().open_sealed(b"label", &sealed).is_none());
+        // Nobody who left reads what is sent after the renewal.
+        let after = sealed_box::seal(b"label", &mine.renewed().newest().seal_key(), b"hello");
+        assert!(mine.open_sealed(b"label", &after).is_none());
     }
 
     #[test]

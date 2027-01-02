@@ -19,6 +19,10 @@ test("a call through the hub names what was called too early, and reaches the wo
       throw new Error("not called");
     },
     authed: async () => new Response(),
+    unsigned: async () => new Response(),
+    syncList: async () => void called.push("syncList"),
+    removed: async () => void called.push("removed"),
+    accountMoved: () => void called.push("accountMoved"),
     keepChoice: async () => void called.push("keepChoice"),
     syncVault: async () => true,
     settleStatuses: () => void called.push("settleStatuses"),

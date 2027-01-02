@@ -6,15 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use moose_client::{Engine, Event, Intent, Keys, Signing, ThreadRef, rich};
-use moose_core::address::Address;
 use moose_core::encryption::GroupMode;
-use moose_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, rotate_identity, sign_document,
-    verify_document,
-};
 use moose_core::keys::{PublicKey, SigningKey};
-use moose_core::secrets::Secrets;
-use moose_proto::Message as _;
+use moose_core::testing::Person;
 use moose_proto::v1::{self as pb, community_entry::Change, content::Kind};
 use tokio::sync::{Notify, mpsc};
 
@@ -35,15 +29,21 @@ pub fn copy(key: &SigningKey) -> SigningKey {
     SigningKey::from_seed(&key.to_seed())
 }
 
+/// Hands `who`'s account and secrets to what runs on this device.
+impl Device {
+    fn takes(&mut self, who: &Person) {
+        let (account, now) = (who.state.to_proto(0), clock::now_ms());
+        for seat in &mut self.seats {
+            seat.engine.take_account(&account, now);
+            seat.engine.set_secrets(who.secrets.clone(), now);
+        }
+    }
+}
+
 pub struct Human {
     pub name: String,
-    pub identity: SigningKey,
-    pub recovery: RecoveryKey,
-    /// Every key they had, the newest last.
-    pub keys: Vec<PublicKey>,
-    pub document: pb::Signed,
-    pub version: u64,
-    pub revoked: Vec<PublicKey>,
+    /// Their account, at a device they have.
+    pub who: Person,
     pub devices_made: usize,
 }
 
@@ -97,8 +97,8 @@ pub struct World {
     pub told: Vec<String>,
     /// Faults of the product found as things happen.
     pub wrong: Vec<String>,
-    /// People whose account has still to get their new keys.
-    pub new_keys: BTreeSet<usize>,
+    /// People whose account has still to be made.
+    pub new_here: BTreeSet<usize>,
     began: u64,
     /// How much time may be skipped at once (ms).
     pub leap: u64,
@@ -126,8 +126,6 @@ pub struct World {
     pub floods: Option<usize>,
     /// What anybody was told was missing or done at a server put back.
     pub shown: Vec<String>,
-    /// What somebody's recovery key became since the backup.
-    pub recovery_new: Option<moose_proto::v1::RecoveryPublic>,
 }
 
 impl World {
@@ -167,7 +165,7 @@ impl World {
             seen: BTreeSet::new(),
             told: Vec::new(),
             wrong: Vec::new(),
-            new_keys: BTreeSet::new(),
+            new_here: BTreeSet::new(),
             began: clock::now_ms(),
             leap: 2_000,
             copies: BTreeMap::new(),
@@ -181,7 +179,6 @@ impl World {
             all_may: false,
             floods: None,
             shown: Vec::new(),
-            recovery_new: None,
         };
         for _ in 0..people {
             world.meet();
@@ -202,21 +199,14 @@ impl World {
     fn meet(&mut self) {
         const NAMES: [&str; 6] = ["ann", "bob", "cat", "dan", "eve", "fay"];
         let i = self.people.len();
-        let (identity, recovery) = (SigningKey::generate(), RecoveryKey::generate());
-        let mut human = Human {
+        let who = Person::named(NAMES[i], NAMES[i], clock::now_ms() / 1000);
+        self.written.insert(who.id(), i);
+        self.people.push(Human {
             name: NAMES[i].into(),
-            keys: vec![identity.public()],
-            identity,
-            recovery,
-            document: pb::Signed::default(),
-            version: 0,
-            revoked: Vec::new(),
+            who,
             devices_made: 0,
-        };
-        human.version = 1;
-        self.written.insert(human.identity.public(), i);
-        self.people.push(human);
-        self.new_keys.insert(i);
+        });
+        self.new_here.insert(i);
         self.add_device(i);
     }
 
@@ -230,40 +220,13 @@ impl World {
             .collect()
     }
 
-    /// The person's document with the devices they have now, as the newest.
-    fn list_devices(&mut self, person: usize) {
-        let devices: Vec<pb::Signed> = self
-            .devices
-            .iter()
-            .filter(|d| d.person == person)
-            .map(|d| d.certificate.clone())
-            .collect();
-        let domain = self.host.domain.clone();
-        let human = &mut self.people[person];
-        human.document = sign_document(
-            &human.identity,
-            &DocumentContent {
-                recovery: human.recovery.public(),
-                address: Address::parse(&format!("{}@{domain}", human.name)).unwrap(),
-                display_name: human.name.clone(),
-                devices,
-                revoked: human.revoked.clone(),
-                version: human.version,
-            },
-        );
-    }
-
     fn keys(&self, device: usize) -> Keys {
-        let (d, human) = (
-            &self.devices[device],
-            &self.people[self.devices[device].person],
-        );
+        let d = &self.devices[device];
+        let who = &self.people[d.person].who;
         Keys {
-            secrets: Secrets::first(copy(&human.identity).to_seed()),
-            identity: copy(&human.identity),
+            secrets: who.secrets.clone(),
             device: copy(&d.key),
-            document: human.document.clone(),
-            certificate: d.certificate.clone(),
+            account: Arc::new(who.state.clone()),
         }
     }
 
@@ -282,44 +245,19 @@ impl World {
         d.seats.push(seat);
     }
 
-    /// One more device of `person`, which the others list.
+    /// One more device of `person`, which one of the others lets in.
     pub fn add_device(&mut self, person: usize) -> usize {
-        let human = &mut self.people[person];
-        human.devices_made += 1;
-        let key = SigningKey::generate();
-        let certificate = issue_device_certificate(
-            &human.identity,
-            key.public(),
-            "Laptop",
-            clock::now_ms() / 1000,
-        );
         let first = self.devices_of(person).is_empty();
-        let human = &mut self.people[person];
-        if !first {
-            human.version += 1;
-        }
-        let device = Device {
-            number: self.devices_made,
-            person,
-            name: format!("{}{}", human.name, human.devices_made),
-            key,
-            certificate,
-            document: pb::Signed::default(),
-            seats: Vec::new(),
-            line: Line::new(),
-            away: false,
-            run: 0,
-            posts: 0,
-            requests: BTreeMap::new(),
-            refused: BTreeMap::new(),
-            largest: 0,
-            lately: Default::default(),
+        let who = &mut self.people[person].who;
+        let key = match first {
+            true => copy(&who.device),
+            false => {
+                who.at = clock::now_ms() / 1000;
+                who.add_device()
+            }
         };
-        self.devices_made += 1;
-        self.devices.push(device);
-        self.list_devices(person);
-        let at = self.devices.len() - 1;
-        self.hand_documents(person);
+        let at = self.push_device(person, key);
+        self.hand_account(person);
         let others: BTreeSet<usize> = self
             .devices_of(person)
             .iter()
@@ -333,36 +271,56 @@ impl World {
         at
     }
 
-    /// The person's newest document goes to their devices that are there,
-    /// as their app hands it to its engines.
-    fn hand_documents(&mut self, person: usize) {
-        let document = self.people[person].document.clone();
+    /// The person's account goes to their devices that are there, as their app
+    /// hands it to its engines.
+    fn hand_account(&mut self, person: usize) {
+        let who = &self.people[person].who;
         for d in self
             .devices
             .iter_mut()
             .filter(|d| d.person == person && !d.away)
         {
-            d.document = document.clone();
-            for seat in &mut d.seats {
-                seat.engine.set_document(document.clone(), clock::now_ms());
-            }
+            d.takes(who);
         }
+    }
+
+    fn push_device(&mut self, person: usize, key: SigningKey) -> usize {
+        let human = &mut self.people[person];
+        human.devices_made += 1;
+        self.devices.push(Device {
+            number: self.devices_made,
+            person,
+            name: format!("{}{}", human.name, human.devices_made),
+            key,
+            seats: Vec::new(),
+            line: Line::new(),
+            away: false,
+            run: 0,
+            posts: 0,
+            requests: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            largest: 0,
+            lately: Default::default(),
+        });
+        self.devices_made += 1;
+        self.devices.len() - 1
     }
 
     pub fn remove_device(&mut self, device: usize) {
         let mut gone = self.devices.remove(device);
         gone.line.close();
-        let human = &mut self.people[gone.person];
-        human.version += 1;
-        human.revoked.push(gone.key.public());
-        self.list_devices(gone.person);
-        self.hand_documents(gone.person);
+        let left = self.devices_of(gone.person)[0];
+        let at = copy(&self.devices[left].key);
+        let who = &mut self.people[gone.person].who;
+        who.device = at;
+        who.at = clock::now_ms() / 1000;
+        who.remove(&gone.key.public());
+        self.hand_account(gone.person);
     }
 
-    /// The person changes their keys on `device`, or after losing every
-    /// device on a new one (`None`): what the others are ends.
+    /// The person renews their account on `device` and takes off the others,
+    /// or after losing every device comes back on a new one (`None`).
     pub fn change_keys(&mut self, person: usize, device: Option<usize>) {
-        let now = clock::now_ms();
         let places: BTreeSet<usize> = self
             .devices_of(person)
             .iter()
@@ -381,70 +339,33 @@ impl World {
             let lost: Vec<usize> = places.iter().filter(|p| !has(p)).copied().collect();
             self.names_lost.extend(lost);
         }
-        let mut held = BTreeMap::new();
-        for seat in device.map(|d| &self.devices[d].seats).into_iter().flatten() {
-            held.insert(seat.place, seat.engine.snapshot());
-        }
-        for mut d in self.devices.extract_if(.., |d| d.person == person) {
+        let who = &mut self.people[person].who;
+        who.at = clock::now_ms() / 1000;
+        let Some(device) = device else {
+            who.come_back();
+            let key = copy(&who.device);
+            for mut d in self.devices.extract_if(.., |d| d.person == person) {
+                d.line.close();
+            }
+            let at = self.push_device(person, key);
+            self.sit(at, 0, Intent::SignIn);
+            for &place in places.iter().filter(|&&p| p != 0) {
+                self.sit(at, place, Intent::SignIn);
+            }
+            return;
+        };
+        let key = self.devices[device].key.public();
+        who.device = copy(&self.devices[device].key);
+        let others: Vec<PublicKey> = { who.state.devices().keys() }
+            .filter(|k| **k != key)
+            .copied()
+            .collect();
+        who.renew(&others);
+        let gone = |d: &mut Device| d.person == person && d.key.public() != key;
+        for mut d in self.devices.extract_if(.., gone) {
             d.line.close();
         }
-        let human = &mut self.people[person];
-        human.devices_made += 1;
-        let (identity, key) = (SigningKey::generate(), SigningKey::generate());
-        let certificate = issue_device_certificate(&identity, key.public(), "Laptop", now / 1000);
-        let (statement, document) = rotate_identity(
-            &human.recovery,
-            &human.document,
-            &identity,
-            &certificate,
-            now / 1000,
-        )
-        .unwrap();
-        human.keys.push(identity.public());
-        human.identity = identity;
-        human.document = document;
-        human.version += 1;
-        human.revoked.clear();
-        let name = format!("{}{}", human.name, human.devices_made);
-        self.written
-            .insert(self.people[person].identity.public(), person);
-        self.new_keys.insert(person);
-        self.devices.push(Device {
-            number: self.devices_made,
-            person,
-            name,
-            key,
-            certificate,
-            document: self.people[person].document.clone(),
-            seats: Vec::new(),
-            line: Line::new(),
-            away: false,
-            run: 0,
-            posts: 0,
-            requests: BTreeMap::new(),
-            refused: BTreeMap::new(),
-            largest: 0,
-            lately: Default::default(),
-        });
-        self.devices_made += 1;
-        let at = self.devices.len() - 1;
-        let intent = |place| match places.contains(&place) {
-            true => Intent::Rotate {
-                statement: statement.clone(),
-            },
-            false => Intent::SignIn,
-        };
-        self.sit(at, 0, intent(0));
-        for &place in places.iter().filter(|&&p| p != 0) {
-            self.sit(at, place, intent(place));
-        }
-        for seat in &mut self.devices[at].seats {
-            if let Some(kept) = held.remove(&seat.place) {
-                let before = Engine::restore(&kept, &self.host.domain).unwrap();
-                seat.engine.takes_keys_along(&before);
-                seat.save();
-            }
-        }
+        self.hand_account(person);
     }
 
     // -- What people do -----------------------------------------------------
@@ -652,7 +573,7 @@ impl World {
         });
         let invitees = codes
             .iter()
-            .map(|(&p, code)| (self.people[p].identity.public(), code.clone()))
+            .map(|(&p, code)| (self.people[p].who.id(), code.clone()))
             .collect();
         self.sit(
             device,
@@ -680,7 +601,7 @@ impl World {
 
     /// The app of `device` ends, and starts from what it saved.
     pub fn crash(&mut self, device: usize, from: Option<BTreeMap<usize, Disk>>) {
-        let newest = self.people[self.devices[device].person].document.clone();
+        let who = &self.people[self.devices[device].person].who;
         let fresh: Vec<Keys> = self.devices[device]
             .seats
             .iter()
@@ -710,13 +631,13 @@ impl World {
                 engine.queue_again(text).unwrap();
             }
             engine.set_sealed_sending(true);
-            engine.set_document(newest.clone(), clock::now_ms());
             let mut again = Seat::new(seat.place, disk.space, engine, seat.intent.take());
             again.disk = Some(disk);
             again.taken_from_older = older || seat.taken_from_older;
             again.joined_after = seat.joined_after;
             *seat = again;
         }
+        d.takes(who);
     }
 
     pub fn go_away(&mut self, device: usize) {
@@ -726,13 +647,11 @@ impl World {
     }
 
     pub fn come_back(&mut self, device: usize) {
-        let document = self.people[self.devices[device].person].document.clone();
+        let who = &self.people[self.devices[device].person].who;
         let d = &mut self.devices[device];
         d.away = false;
         d.line.retry_at = 0;
-        for seat in &mut d.seats {
-            seat.engine.set_document(document.clone(), clock::now_ms());
-        }
+        d.takes(who);
     }
 
     pub fn cut(&mut self, device: usize, how: Cut) {
@@ -889,32 +808,19 @@ impl World {
         }
     }
 
-    /// Whoever is new here, or has another key, has an account under it
-    /// before their devices sign in.
+    /// Whoever is new here has an account before their devices sign in.
     async fn make_accounts(&mut self) {
-        for person in std::mem::take(&mut self.new_keys) {
+        for person in std::mem::take(&mut self.new_here) {
             let human = &self.people[person];
-            sqlx::query(
-                "WITH person AS (
-                     INSERT INTO identities (identity_key, document, version, recovery_key, address)
-                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING)
-                 INSERT INTO home_accounts (name, identity_key) VALUES ($6, $1)
-                 ON CONFLICT (name) DO UPDATE SET identity_key = $1",
-            )
-            .bind(human.identity.public().as_bytes().as_slice())
-            .bind(human.document.encode_to_vec())
-            .bind(human.version as i64)
-            .bind(human.recovery.public().sign_key.to_vec())
-            .bind(
-                verify_document(&human.document)
-                    .unwrap()
-                    .address
-                    .to_string(),
-            )
-            .bind(&human.name)
-            .execute(&self.host.pool)
-            .await
-            .unwrap();
+            let mut tx = self.host.pool.begin().await.unwrap();
+            crate::common::store_chain(&mut tx, &human.who.state).await;
+            sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
+                .bind(&human.name)
+                .bind(human.who.id().to_vec())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
         }
     }
 
@@ -1060,12 +966,18 @@ impl World {
                     s.again_at = Some(now + 500 + (number * 379) % 1_500);
                 }
             }
-            Event::OwnDocument { document } => {
-                // Theirs is the newest already: only this device made it.
-                let _ = document;
+            // Theirs is the newest already: only the story goes on with it.
+            Event::OwnAccount { .. } | Event::AccountMoved { .. } => {}
+            Event::ConnectAgain => {
+                self.tell(format!("{name} hands in its account's steps"));
+                self.devices[i].hang_up();
             }
-            Event::KeysChanged { .. } | Event::DeviceRevoked => {
+            Event::TakenOff { .. } => {
                 self.tell(format!("{name} is told it no longer counts"));
+            }
+            Event::AccountParted { who } => {
+                self.wrong
+                    .push(format!("{name} holds another account of {who:?}"));
             }
             Event::SpaceCreated { space } => {
                 self.started(i, space);

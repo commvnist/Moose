@@ -57,12 +57,10 @@ impl Engine {
             Vec::new()
         };
         let mut state = pb::ClientState {
-            identity_seed: self.keys.identity.to_seed().to_vec(),
+            account: Some(self.keys.account.to_proto(0)),
             secrets: self.keys.secrets.to_bytes().to_vec(),
             starting_over: self.restoring.starting.as_ref().map(|s| s.saved()),
             device_seed: self.keys.device.to_seed().to_vec(),
-            document: Some(self.keys.document.clone()),
-            certificate: Some(self.keys.certificate.clone()),
             log: self.replay.log.clone(),
             store: self
                 .device
@@ -143,16 +141,14 @@ impl Engine {
         let outbox = outbox::Outbox::restored(&state);
         let groups = groups::Groups::restored(&state);
         let history = history::History::restored(&state);
-        let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
-            let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
-            Ok(SigningKey::from_seed(&seed))
-        };
+        let seed: [u8; 32] =
+            (state.device_seed.as_slice().try_into()).map_err(|_| ClientError::Malformed)?;
+        let chain = state.account.as_ref().ok_or(ClientError::Malformed)?;
+        let chain = AccountState::replay(&chain.steps).map_err(|_| ClientError::Malformed)?;
         let keys = Keys {
-            identity: seed(&state.identity_seed)?,
             secrets: Secrets::from_bytes(&state.secrets).ok_or(ClientError::Malformed)?,
-            device: seed(&state.device_seed)?,
-            document: state.document.clone().ok_or(ClientError::Malformed)?,
-            certificate: state.certificate.clone().ok_or(ClientError::Malformed)?,
+            device: SigningKey::from_seed(&seed),
+            account: Arc::new(chain),
         };
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
         // Older snapshots saved the group heads as the replay limit, even
@@ -188,7 +184,7 @@ impl Engine {
         engine.history = history;
         engine.groups.replay_openings();
         for entry in &state.log {
-            let _ = engine.take_entry(entry);
+            let _ = engine.replay_entry(entry);
         }
         let me = engine.identity();
         engine
@@ -252,6 +248,11 @@ impl Engine {
             engine.groups.know(channel);
         }
         engine.out.drop_events();
+        // The app may have ended before it did what follows from that.
+        if engine.keys.account.was_device(&engine.device_key()) {
+            let account = engine.keys.account.to_proto(0);
+            engine.out.tell(Event::TakenOff { account });
+        }
         engine.outbox.give_way_to(outbox);
         Ok(engine)
     }

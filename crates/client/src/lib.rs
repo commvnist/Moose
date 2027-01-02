@@ -10,6 +10,9 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
+mod accounts;
+use accounts::{Accounts, Whose};
+pub use accounts::{Took, take as offered};
 #[cfg(test)]
 mod breaks;
 mod call;
@@ -46,6 +49,7 @@ pub use presence::{Source, Wish};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub use groups::opened::{HOLDS_OPENED, Opening};
 #[cfg(test)]
@@ -61,11 +65,11 @@ use requests::unanswered::Asked;
 pub use restoring::giving::Restored;
 pub use restoring::lacking::{Again, Decides, MissingChange, WentOn};
 
+use moose_core::chain::AccountState;
 use moose_core::community::{
     Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
-use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 use moose_core::names as core_names;
 use moose_core::names::{KeyId, NamesKey};
@@ -98,7 +102,7 @@ use moose_proto::v1::{
 /// How long what was written waits for the log to list this device before the
 /// person is told, and what they are told.
 const UNLISTED_MS: u64 = 3_600_000;
-const UNLISTED: &str = "What you wrote is waiting: another of your devices changed your account's list of devices, and this one isn't on it here yet. It is sent by itself once it is. If this lasts, look at your devices in the settings.";
+const UNLISTED: &str = "What you wrote is waiting: another of your devices changed your account, and this one isn't on it here yet. It is sent by itself once it is. If this lasts, look at your devices in the settings.";
 /// Key packages published at a time; a device keeps up to 100 on the
 /// server, and each add to a channel group takes one.
 const KEY_PACKAGES: usize = 10;
@@ -169,16 +173,16 @@ const PARTS_REFUSED_MAX_WAIT_MS: u64 = 60_000;
 /// larger commit (a new group of thousands of devices) goes in parts.
 const MAX_WHOLE_FRAME_BYTES: usize = 15 * 1024 * 1024;
 /// The size of each part of a commit sent in parts.
-/// An identity update is caught up and sent again this many times in a
-/// row when other entries land first; a server that keeps saying so while
-/// supplying none is past that.
-const IDENTITY_RACES: u32 = 10;
-/// How many times a join, or an account moving to new keys, is signed
-/// again for the same reason: when a link is shared, many people sign on
-/// the same head at once, and one of them gets in each time.
+/// The steps of this device's own account are caught up and sent again this
+/// many times in a row when other entries land first; a server that keeps
+/// saying so while supplying none is past that.
+const STEPS_RACES: u32 = 10;
+/// How many times a join is signed again for the same reason: when a link is
+/// shared, many people sign on the same head at once, and one of them gets in
+/// each time.
 const ADMISSION_RACES: u32 = 40;
 /// How long a device whose key package request found none (one listed in
-/// a document but never connected to this server), or none that can be
+/// an account but never connected to this server), or none that can be
 /// used, is left out of the devices to add, by how often that was so: the
 /// server says when one that had none, or only ones that ran out, publishes
 /// some. No longer than this where that isn't heard.
@@ -340,65 +344,54 @@ const DISAPPEARED: &str = "That message has disappeared.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be keeping something from you, so what you write isn't sent.";
 
-/// This device's keys and the identity document that lists it.
+/// What this device holds of its account.
 pub struct Keys {
     /// The account's secrets, which every device of it has.
     pub secrets: Secrets,
-    pub identity: SigningKey,
+    /// This device's own key, which no other has.
     pub device: SigningKey,
-    /// The identity document, signed by `identity`, listing `device`.
-    pub document: Signed,
-    /// `device`'s certificate, signed by `identity`.
-    pub certificate: Signed,
+    /// The account's chain, as far as this device knows it.
+    pub account: Arc<AccountState>,
 }
 
 impl Keys {
+    /// The account's id.
+    pub(crate) fn id(&self) -> PublicKey {
+        *self.account.account()
+    }
+
     /// This device, signing for its account.
     pub(crate) fn signer(&self) -> Signer<'_> {
         Signer {
-            account: self.identity.public(),
+            account: self.id(),
             device: &self.device,
         }
     }
 
-    /// Brings this device's own document into `c`, a copy of the log to judge a
-    /// change on, where `c` doesn't list the device: in the log too it goes
-    /// before whatever else the device signs. Where `c` doesn't take it, it
-    /// takes nothing else of this device either.
-    pub(crate) fn list_in(&self, c: &mut Community, at: u64) {
-        if c.lists_device(&self.identity.public(), &self.device.public()) {
-            return;
-        }
-        let document = Some(self.document.clone());
-        let listing = sign_entry(
-            self.signer(),
-            c.head_sequence + 1,
-            Some(c.head_hash),
-            at,
-            Change::UpdateIdentity(pb::UpdateIdentity { document }),
-        );
-        let _ = c.apply(&listing);
+    /// The entry that takes the account in `c` to where this device knows it.
+    /// None where `c` is there, or holds steps that don't give way to these, or
+    /// where the account doesn't list this device, which then signs nothing.
+    pub(crate) fn steps_for(&self, c: &Community) -> Option<Change> {
+        self.account.device(&self.device.public())?;
+        let there = &c.members.get(&self.id())?.account;
+        accounts::goes_on(there, &self.account).then(|| {
+            Change::Account(
+                self.account
+                    .to_proto(accounts::common(there, &self.account)),
+            )
+        })
     }
 
-    /// Takes the certificate the document lists this device under, where it
-    /// was issued anew: one from before 0.14 names the device to whoever sees
-    /// a key package or a message of it. Returns whether it is another.
-    fn renew_certificate(&mut self) -> bool {
-        let Ok(document) = pb::IdentityDocument::decode(self.document.body.as_slice()) else {
-            return false;
+    /// Brings the account's own steps into `c`, a copy of the log to judge a
+    /// change on, where `c` lacks some: in the log too they go before whatever
+    /// else the device signs. Where `c` doesn't take them and doesn't list the
+    /// device, it takes nothing else of it either.
+    pub(crate) fn list_in(&self, c: &mut Community, at: u64) {
+        let Some(change) = self.steps_for(c) else {
+            return;
         };
-        let (identity, device) = (self.identity.public(), self.device.public());
-        let listed = document.devices.into_iter().find(|certificate| {
-            moose_core::identity::verify_device_certificate(&identity, certificate)
-                .is_ok_and(|d| d.device_key == device)
-        });
-        match listed {
-            Some(certificate) if certificate != self.certificate => {
-                self.certificate = certificate;
-                true
-            }
-            _ => false,
-        }
+        let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+        let _ = c.apply(&sign_entry(self.signer(), next, head, at, change));
     }
 }
 
@@ -416,11 +409,6 @@ pub enum Intent {
     },
     /// Join with an invite's secret code.
     Join { invite_code: Vec<u8> },
-    /// Take over the membership of the identity this one replaces:
-    /// `statement` is the `RotationStatement` its recovery key signed,
-    /// moving that identity's key to this one, whose document lists this
-    /// device. Submitted as a `RotateIdentity` entry, signed by the new key.
-    Rotate { statement: Signed },
     /// Found a conversation in a space this identity made (see
     /// [`Engine::create_space`]): one text channel named `name`, and an
     /// invite for each `(identity, code)` that only that identity may use.
@@ -472,21 +460,23 @@ pub enum Event {
     ChangeLost { message: String },
     /// How the server's machine is doing ([`Engine::fetch_host_state`]).
     HostState(Box<pb::HostState>),
-    /// A server pushed a document of this device's own identity, or the
-    /// log holds a newer one than this device's, which another device
-    /// changed (a device added, say): the app keeps the highest version
-    /// and gives it to every engine with [`Engine::set_document`].
-    OwnDocument { document: Signed },
-    /// A log moved this identity's key to another, by a statement its
-    /// recovery key signed: the account's keys were changed on another
-    /// device, and this device holds keys nothing accepts any more.
-    /// `statement` is that statement, for the app to check against the
-    /// recovery key its own document pins before deleting anything.
-    KeysChanged { statement: Signed },
-    /// The server refused this device's sign-in as revoked. Only a
-    /// signed document can show that (the app reads its home's), so it is
-    /// a reason to look, not proof.
-    DeviceRevoked,
+    /// This account's chain went on by what came from a server or a log: the
+    /// whole of it, for the app to keep and to give to every engine with
+    /// [`Engine::take_account`].
+    OwnAccount { account: pb::Account },
+    /// Steps came that take `who`'s chain on further than the log has it
+    /// ([`Engine::account_of`]).
+    AccountMoved { who: PublicKey },
+    /// Two chains of `who`'s account go on from one place, and neither gives
+    /// way: the one held here stays. Told once for each.
+    AccountParted { who: PublicKey },
+    /// A step of this account, checked here, took this device off. `account`
+    /// is the chain that says so. Nothing the app holds for this account is
+    /// of use any more.
+    TakenOff { account: pb::Account },
+    /// The server holds less of this account than this device, which so
+    /// couldn't sign in. Connected again, it hands in what is lacking.
+    ConnectAgain,
     /// The server knows no account of this identity, nor a bot its community
     /// added, and let nobody in.
     NoAccount { message: String },
@@ -995,15 +985,13 @@ enum Pending {
     GiveBack,
     /// Whether a restored server knows this member again.
     LostJoin,
-    /// Where the server's log ends, to hand in this member's change of keys
-    /// there, and that change ([`restored`]).
-    OwnKeysHead,
-    OwnKeys,
     /// The server's log, back to where it parts from this one ([`split`]).
     Split,
     /// A change by which the owner starts over ([`starting`]), and what
     /// members hand in of what the log lacks.
     StartOver,
+    /// This account's steps, for a log that went on without them.
+    StepsThere,
     GiveLost,
     GetLost,
     Attestations,
@@ -1026,8 +1014,14 @@ enum Pending {
     Idle,
     Voice,
     Publish,
-    /// This identity's newest document, sent for the server to push.
-    PublishIdentity,
+    /// The steps of this account after the first `skip`.
+    OwnSteps {
+        skip: usize,
+    },
+    /// Those after the first `skip`, which the server may lack.
+    GiveSteps {
+        skip: usize,
+    },
     Commits {
         slot: Id,
         searching: bool,
@@ -1533,6 +1527,8 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetHead(_)
         | Request::GetEntries(_)
         | Request::GetAttestations(_)
+        | Request::GetSteps(_)
+        | Request::GiveSteps(_)
         | Request::GetCommits(_)
         | Request::GetWelcome(_)
         | Request::GetSegments(_)
@@ -1613,14 +1609,6 @@ fn refuses_for_good(code: ErrorCode) -> bool {
     )
 }
 
-/// Whether the log shows who sent `opened`, which the server dates `at`, as
-/// a member then: what a stored message opened without the group's member
-/// list must show, since whoever holds the group's keys can seal one in any
-/// name.
-fn sent_by_member(community: Option<&Community>, opened: &Opened, at: u64) -> bool {
-    community.is_some_and(|c| c.sender_known(&opened.identity, &opened.device, at))
-}
-
 /// Whether a right key may yet open `m`, which failed to open with those
 /// held. Only a text stored at the epoch its envelope names can be one a
 /// member sealed then, and only a key no other member's text has confirmed
@@ -1679,11 +1667,9 @@ pub fn benchmark_engine(
         .expect("the benchmark's log follows the community's rules");
     let state = |replay_from: u64| {
         pb::ClientState {
-            identity_seed: built.newcomer.to_seed().to_vec(),
-            secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
-            device_seed: built.newcomer_device.to_seed().to_vec(),
-            document: Some(built.newcomer_document.clone()),
-            certificate: Some(built.newcomer_certificate.clone()),
+            secrets: built.newcomer.secrets.to_bytes().to_vec(),
+            device_seed: built.newcomer.device.to_seed().to_vec(),
+            account: Some(built.newcomer.state.to_proto(0)),
             log: built.log.clone(),
             replay_from,
             ..Default::default()
@@ -1793,7 +1779,7 @@ fn server_frame(bytes: &[u8]) -> Result<pb::ServerFrame, ClientError> {
 fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
     #[cfg(test)]
     DECODED.with(|n| n.set(n.get() + 1));
-    if entry.body.len() > moose_core::community::MAX_ENTRY_BYTES {
+    if entry.body.len() > moose_core::community::MAX_STEPS_ENTRY_BYTES {
         return None;
     }
     moose_core::community::decode_entry(&entry.body)

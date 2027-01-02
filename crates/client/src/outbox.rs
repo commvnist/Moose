@@ -303,7 +303,6 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use moose_core::community::{ChannelKind, benchmark_log};
-    use moose_core::keys::SigningKey;
     use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
     use super::sealed::{DeletionPlan, Pay, Signing, TextPlan};
@@ -336,8 +335,8 @@ mod tests {
         };
         let layout = Layout::new(GroupMode::PerChannel);
         let session = Session::new("chat.example", Intent::SignIn);
-        let me = SigningKey::from_seed(&built.newcomer.to_seed()).public();
-        let device = SigningKey::from_seed(&built.newcomer_device.to_seed()).public();
+        let me = built.newcomer.id();
+        let device = built.newcomer.device.public();
         let mut out = Out::default();
         let now = 1_800_000_000;
         (out.clock.now, out.clock.now_ms) = (now, now * 1000);

@@ -236,10 +236,12 @@ impl Engine {
             }
             .encode_to_vec(),
         );
+        let steps = self.session.steps_to_hand_in(&self.keys.account);
         self.request(
             Pending::Auth,
             Request::Auth(pb::Auth {
-                identity_document: Some(self.keys.document.clone()),
+                account: self.identity().to_vec(),
+                steps,
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
                 hidden: self.presence.statuses.hidden_said().into(),
@@ -260,16 +262,16 @@ impl Engine {
             | Pending::CreateSpace
             | Pending::Head
             | Pending::Publish
-            | Pending::PublishIdentity
+            | Pending::OwnSteps { .. }
+            | Pending::GiveSteps { .. }
             | Pending::HostState
             | Pending::AskHost
             | Pending::SetWake => self.session_answered(pending, reply),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin
-            | Pending::OwnKeysHead
-            | Pending::OwnKeys
             | Pending::StartOver
+            | Pending::StepsThere
             | Pending::GiveLost
             | Pending::GetLost => self.restoring_answered(pending, reply),
             Pending::TokensOverdue(..)
@@ -345,14 +347,14 @@ impl Engine {
             | Pending::Publish
             | Pending::HostState
             | Pending::AskHost
-            | Pending::PublishIdentity => self.session_refused(pending, e),
+            | Pending::OwnSteps { .. }
+            | Pending::GiveSteps { .. } => self.session_refused(pending, e),
             Pending::LogAhead | Pending::LeftSegments { .. } => self.sign_in_refused(pending, e),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin
-            | Pending::OwnKeysHead
-            | Pending::OwnKeys
             | Pending::StartOver
+            | Pending::StepsThere
             | Pending::GiveLost
             | Pending::GetLost => self.restoring_refused(pending, e),
             Pending::TokensOverdue(..)

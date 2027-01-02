@@ -6,12 +6,12 @@ import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
 import { NewPassword } from "./NewPassword";
 import { passwordProblem } from "./password";
-import { Compared, KEY_HERE } from "./recovery";
+import { KEY_HERE } from "./recovery";
 import { client } from "./session";
 import { KeyToSave } from "./Setup";
 import { date } from "./shared/dates";
 import { claimedName } from "./shared/names";
-import type { HomeScreen, NewAccess, SignedIn } from "./shared/protocol";
+import type { HomeScreen, NewAccess } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -20,14 +20,13 @@ import { useWayIn } from "./WayIn";
 export const deviceName = (label: string) => claimedName(label) || "Unnamed device";
 
 /// The account's devices, each to be ticked but the one in use. `title`: what
-/// a tick means. `linkedBy`: which device let another in, where that is known.
+/// a tick means.
 export function DeviceTicks({
   title,
   about,
   devices,
   ticked,
   onTick,
-  linkedBy = {},
   disabled,
 }: {
   title: string;
@@ -35,7 +34,6 @@ export function DeviceTicks({
   devices: HomeScreen["devices"];
   ticked: string[];
   onTick: (ticked: string[]) => void;
-  linkedBy?: Record<string, string>;
   disabled: boolean;
 }) {
   const names = new Map(devices.map((d) => [d.device, deviceName(d.label)]));
@@ -44,12 +42,12 @@ export function DeviceTicks({
       <legend>{title}</legend>
       <p className="fine">{about}</p>
       {devices.map((d) => {
-        const from = names.get(linkedBy[d.device] ?? "");
+        const from = names.get(d.letInBy ?? "");
         const what = (
           <span>
             <strong>{names.get(d.device)}</strong>
             <small className="muted">
-              Added {date(d.issuedAt)}
+              Added {date(d.addedAt)}
               {from && ` · Signed in by ${from}`}
               {d.current && " · This device"}
             </small>
@@ -73,9 +71,8 @@ export function DeviceTicks({
 }
 
 /// Why the account is renewed: a device is to go, or may have been somebody
-/// else's; a new password or recovery key; or a device left by itself, or the
-/// server was put back to a backup.
-export type Why = "device" | "stranger" | "password" | "recovery" | "left" | "back";
+/// else's; a new password or recovery key; or a device left by itself.
+export type Why = "device" | "stranger" | "password" | "recovery" | "left";
 
 const WORDS: Record<Why, { title: string; about: string; action: string; done: string }> = {
   device: {
@@ -105,13 +102,6 @@ const WORDS: Record<Why, { title: string; about: string; action: string; done: s
   left: {
     title: "Make new keys",
     about: "A device left your account and may still know its keys. Type your password to make new ones.",
-    action: "Make new keys",
-    done: "Your account has new keys.",
-  },
-  back: {
-    title: "Make new keys",
-    about:
-      "Your server was put back to a backup from before your account's newest keys. Type the password your account had then, which is your password again after this, or use your recovery key.",
     action: "Make new keys",
     done: "Your account has new keys.",
   },
@@ -150,10 +140,7 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
   const [off, setOff] = useState(first);
   const [next, setNext] = useState("");
   const [current, setCurrent] = useState("");
-  const [compared, setCompared] = useState(false);
   const [names, setNames] = useState<string[]>([]);
-  const [erasable, setErasable] = useState<string[] | null>(null);
-  const [linkedBy, setLinkedBy] = useState<Record<string, string>>({});
   /// The server left out some of the account's lists: asked again, it goes on
   /// without them.
   const [lost, setLost] = useState(false);
@@ -169,19 +156,13 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
   // What the person ticked was of the list they saw.
   if (!busy && listed.join() !== seen.join()) changed("Your devices changed while this was open. Look at them again.");
   useEffect(() => {
-    const unknown = (e: unknown) => console.warn("moose: not known of the account's devices:", e);
-    client.request<string[]>({ op: "ownNames" }).then(setNames, unknown);
-    client.request<string[]>({ op: "erasable" }).then(setErasable, unknown);
-    client
-      .request<SignedIn[] | null>({ op: "signIns" })
-      .then((all) => setLinkedBy(Object.fromEntries((all ?? []).flatMap((s) => (s.device && s.linkedBy ? [[s.device, s.linkedBy]] : [])))), unknown);
+    client.request<string[]>({ op: "ownNames" }).then(setNames, (e: unknown) => console.warn("moose: the account's names aren't known:", e));
   }, []);
 
   const holdsKey = screen?.recoveryState === "plain" ? screen.recovery : null;
   const needsCurrent = why === "recovery" && !holdsKey && !way.byRecovery;
   const newPassword = way.byRecovery || why === "password" || why === "stranger";
   const going = off.filter((device) => listed.includes(device));
-  const keeps = way.byRecovery || !erasable ? [] : home.devices.filter((d) => going.includes(d.device) && !erasable.includes(d.device));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -193,7 +174,7 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
         const problem = "password" in typed && typed.password === next ? "That's the password you have now." : await passwordProblem(next, names);
         if (problem) throw new Error(problem);
       }
-      const ask: NewAccess = { way: typed, off: going, seen, compared, anyway: lost };
+      const ask: NewAccess = { way: typed, off: going, seen, anyway: lost };
       if (newPassword) ask.next = next;
       if (fresh) ask.recovery = { current: ("recovery" in typed ? typed.recovery : (holdsKey ?? current)).trim(), fresh };
       await client.request({ op: "renew", ask });
@@ -227,9 +208,6 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
             </small>
           </label>
         )}
-        {(way.byRecovery || needsCurrent) && (
-          <Compared client={client} recovery={way.byRecovery ? way.typed : current} value={compared} disabled={busy} onChange={setCompared} />
-        )}
         {newPassword && <NewPassword hint="next-password-hint" value={next} onChange={setNext} names={names} disabled={busy} />}
         <DeviceTicks
           title="Your devices"
@@ -237,15 +215,8 @@ function RenewForm({ why, home, first, fresh, onDone, onClose }: { why: Why; hom
           devices={home.devices}
           ticked={going}
           onTick={setOff}
-          linkedBy={linkedBy}
           disabled={busy}
         />
-        {keeps.length > 0 && (
-          <p className="fine">
-            {new Intl.ListFormat("en").format(keeps.map((d) => deviceName(d.label)))} {keeps.length > 1 ? "were" : "was"} on your account before this device,
-            and keeps the messages it has. With your recovery key in place of your password, it deletes them the next time it's online.
-          </p>
-        )}
         <p className="fine">Your account code changes too. This device shows you the new one.</p>
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd

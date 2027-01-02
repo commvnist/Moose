@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use moose_core::community::{Community, Subject, decode_entry, invite_named};
-use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
 use moose_core::permissions::{Overwrite, Permissions};
+use moose_core::recovery::RecoveryKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use serde_json::{Value, json};
@@ -168,11 +168,12 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 
 /// The owner's offer of the community to `member`, by the recovery key
 /// typed (`recovery`).
-pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
+pub fn offer(c: &Community, action: &Value, now_ms: f64) -> Result<Change, JsError> {
     let wrong = || JsError::new("That isn't your recovery key.");
     let recovery = RecoveryKey::parse(&text(action, "recovery")?).map_err(|_| wrong())?;
     let to = PublicKey::from_bytes(&member(action)?).map_err(crate::err)?;
-    let offer = c.offer(&recovery, &to).ok_or_else(wrong)?;
+    let now = (now_ms / 1000.0) as u64;
+    let offer = c.offer(&recovery, &to, now).ok_or_else(wrong)?;
     Ok(Change::SetCommunity(offer))
 }
 
@@ -418,7 +419,7 @@ pub fn card_preview(code: &str) -> Result<Value, JsError> {
         _ => bad("card"),
     })?;
     Ok(json!({
-        "id": hex(&opened.identity.current_key()),
+        "id": hex(opened.account.account()),
         "name": opened.name,
         "commands": opened.commands.iter().map(|(name, description)| json!({"name": name, "description": description})).collect::<Vec<_>>(),
     }))
@@ -442,7 +443,7 @@ pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
 /// `state` is "open", or why nobody can join with it: "cancelled",
 /// "banned" (its maker is), "used" up or "expired". `joined` are those who
-/// came by it, oldest first, under the keys they have now.
+/// came by it, oldest first.
 pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
@@ -462,15 +463,6 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                         "member": hex(&member),
                         "at": entry.created_at,
                     }));
-                }
-            }
-            Some(Change::RotateIdentity(change)) => {
-                if let Some((old, new)) = key_change(change, &c.disputed) {
-                    for who in joined.values_mut().flatten() {
-                        if who["member"] == hex(&old) {
-                            who["member"] = json!(hex(&new));
-                        }
-                    }
                 }
             }
             _ => {}
@@ -542,57 +534,11 @@ pub fn overwrites(of: &BTreeMap<Subject, Overwrite>) -> Vec<Value> {
         .collect()
 }
 
-/// The identity key a bot card's document names.
+/// The id of the bot whose card this is.
 pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
-    let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
-    Some(document.identity_key)
-}
-
-/// The old key and the new one of a logged change of identity key that
-/// changed someone's key, given the community's `disputed` keys.
-///
-/// One whose new key is disputed changed nobody's: the log keeps a
-/// rotation that only disputed an identity, and its new key may be anyone's,
-/// a member's too. One applied before its identity was found disputed is
-/// left out as well, since that identity lost its place then.
-pub(crate) fn key_change(
-    change: &pb::RotateIdentity,
-    disputed: &BTreeMap<PublicKey, u64>,
-) -> Option<(PublicKey, PublicKey)> {
-    let statement = change.statement.as_ref()?;
-    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
-    let key = |bytes| PublicKey::from_bytes(bytes).ok();
-    let (old, new) = (key(&named.old_identity_key)?, key(&named.new_identity_key)?);
-    (!disputed.contains_key(&new)).then_some((old, new))
-}
-
-/// Every key the holder of `identity` has had by `log`, the one they have
-/// now first. The log knows them also once they left or were banned.
-/// `disputed` is the community's (see [`key_change`]).
-pub fn keys_of(
-    log: &[Signed],
-    disputed: &BTreeMap<PublicKey, u64>,
-    identity: PublicKey,
-) -> Vec<PublicKey> {
-    let changes: Vec<_> = log
-        .iter()
-        .filter_map(|signed| match decode_entry(&signed.body)?.change? {
-            Change::RotateIdentity(change) => key_change(&change, disputed),
-            _ => None,
-        })
-        .collect();
-    let now = changes.iter().fold(
-        identity,
-        |now, (old, new)| if *old == now { *new } else { now },
-    );
-    let mut keys = vec![now];
-    for (old, new) in changes.iter().rev() {
-        if keys.last() == Some(new) {
-            keys.push(*old);
-        }
-    }
-    keys
+    let first = pb::AccountStep::decode(card.steps.first()?.body.as_slice()).ok()?;
+    Some(first.account)
 }
 
 /// The newest log entries, newest first: `[{sequence, author, time, kind,
@@ -636,9 +582,7 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::Timeout(c) => ("timed out", Some(c.member.clone())),
                 Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
-                Change::RotateIdentity(_) => ("moved to a new identity key", None),
-                Change::ChangeRecovery(_) => ("changed their recovery key", None),
-                Change::UpdateIdentity(_) => ("updated their devices", None),
+                Change::Account(c) => ("changed the account of", Some(c.account.clone())),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)
@@ -663,37 +607,6 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_proto::v1::CommunityEntry;
-
-    fn key() -> PublicKey {
-        moose_core::keys::SigningKey::generate().public()
-    }
-
-    fn entry(change: Change) -> Signed {
-        let body = CommunityEntry {
-            change: Some(change),
-            ..Default::default()
-        };
-        Signed {
-            body: body.encode_to_vec(),
-            ..Default::default()
-        }
-    }
-
-    fn change(old: PublicKey, new: PublicKey) -> Signed {
-        let statement = pb::RotationStatement {
-            old_identity_key: old.to_vec(),
-            new_identity_key: new.to_vec(),
-            ..Default::default()
-        };
-        entry(Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(Signed {
-                body: statement.encode_to_vec(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-    }
 
     #[test]
     fn an_action_makes_a_library_or_gives_a_forum_tags() {
@@ -718,74 +631,5 @@ mod tests {
             panic!("not an edit")
         };
         assert_eq!(other.tags, None);
-    }
-
-    #[test]
-    fn a_removal_names_whom_it_took_out_by_the_key_they_have_now() {
-        let [first, second, third] = [key(), key(), key()];
-        let kick = entry(Change::Kick(pb::Kick {
-            member: first.to_vec(),
-            ..Default::default()
-        }));
-        let log = [kick, change(first, second), change(second, third)];
-        let query = crate::audit::Query {
-            person: Vec::new(),
-            kind: None,
-            limit: 10,
-        };
-        let page = crate::audit::read(&log, &BTreeMap::new(), &Default::default(), &query);
-        let entries = page["entries"].as_array().unwrap();
-        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
-    }
-
-    #[test]
-    fn someones_keys_are_found_from_any_of_them() {
-        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
-        let log = [
-            change(first, second),
-            change(other, others),
-            change(second, third),
-        ];
-        for one in [first, second, third] {
-            assert_eq!(keys_of(&log, &BTreeMap::new(), one), [third, second, first]);
-        }
-        assert_eq!(keys_of(&[], &BTreeMap::new(), first), [first]);
-    }
-
-    #[test]
-    fn a_rotation_that_only_disputed_an_identity_joins_nobodys_keys() {
-        let [attacker, member] = [key(), key()];
-        let kick = entry(Change::Kick(pb::Kick {
-            member: attacker.to_vec(),
-            ..Default::default()
-        }));
-        let roles = |member: PublicKey, roles: Vec<u64>| {
-            entry(Change::SetMemberRoles(pb::SetMemberRoles {
-                member: member.to_vec(),
-                roles,
-            }))
-        };
-        // The log keeps a rotation by a replaced recovery key, naming a
-        // member's key, and holds both keys disputed by it.
-        let log = [
-            kick,
-            roles(attacker, vec![5]),
-            change(attacker, member),
-            roles(member, Vec::new()),
-        ];
-        let disputed = BTreeMap::from([(attacker, 2), (member, 2)]);
-        assert_eq!(keys_of(&log, &disputed, attacker), [attacker]);
-        assert_eq!(keys_of(&log, &disputed, member), [member]);
-        let query = crate::audit::Query {
-            person: Vec::new(),
-            kind: None,
-            limit: 10,
-        };
-        let page = crate::audit::read(&log, &disputed, &Default::default(), &query);
-        let entries = page["entries"].as_array().unwrap();
-        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&attacker)));
-        // The member had no roles, so emptying them takes none away.
-        let newest = entries.first().unwrap()["parts"].to_string();
-        assert!(!newest.contains("took from"), "{newest}");
     }
 }

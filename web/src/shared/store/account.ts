@@ -1,8 +1,8 @@
 // This browser's saved account (store.ts).
 
 import type { KeptCopies } from "../recoveryCopy";
-import type { HeldKey, KeyDoubt } from "../keyChecks";
 import type { PlaceEntry } from "../levels";
+import type { LastRenewal } from "../pieces";
 import type { Draft, PendingMessage, Remembered, Request, UploadChip } from "../protocol";
 import { forgetCopies } from "../copies";
 import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, saysFull, tore } from "../disk";
@@ -134,7 +134,7 @@ export interface ListEntry {
 /// A friend, as the vault item `friends` every device of the account
 /// shares holds it: listed while `addedAt` is later than `removedAt`.
 export interface FriendEntry {
-  /// The friend's identity key, base64url.
+  /// The friend's account, base64url.
   identity: string;
   address: string;
   name: string;
@@ -145,54 +145,28 @@ export interface FriendEntry {
   /// When the friend sent the invite to a direct conversation taken last,
   /// by their clock: an older one that waited longer changes nothing.
   invitedAt?: number;
-  /// Their key with the recovery key their document named, by which their
-  /// honest key changes are told from another's key (decision record 0016).
-  held?: HeldKey;
 }
 
 /// A person whose safety number this account checked, as the vault item
 /// `verified` every device of the account shares holds it: verified while
-/// `addedAt` (when they were marked) is later than `removedAt`. An entry
-/// removed or not, once there, shows the person was verified at some time.
+/// `addedAt` (when they were marked) is later than `removedAt`.
 export interface VerifiedEntry {
-  /// Their identity key, base64url.
+  /// Their account, base64url.
   identity: string;
   addedAt: number;
   removedAt?: number;
-  /// Set when a log moved this key to another: the key it moved to. The
-  /// mark no longer counts, but every device of the account learns from it
-  /// that the change was a verified person's, whichever device saw it first.
-  changedTo?: string | null;
 }
 
 /// Someone this account blocked, as the vault item `blocked` every device
 /// of the account shares holds it: blocked while `addedAt` is later than
 /// `removedAt`.
 export interface BlockedEntry {
-  /// The key they were blocked under, hex: their identity, or the key of a
-  /// community they are in where only that was known.
+  /// Their account, hex.
   identity: string;
   name: string;
   address?: string;
-  /// The other keys they are known by, hex, as learnt since.
-  also?: string[];
   addedAt: number;
   removedAt?: number;
-}
-
-/// A friend's or a verified person's identity key that a log moved to
-/// another key, shown until the person acknowledges it. Keys base64url.
-export interface KeyNotice {
-  old: string;
-  next: string;
-  name: string;
-  at: number;
-  /// They had been verified: sending in their direct conversation waits
-  /// until the notice is acknowledged.
-  hold: boolean;
-  /// Acknowledged: kept a while, hidden, so the same change reported by
-  /// another log isn't shown again.
-  seen?: boolean;
 }
 
 /// A conversation this account belongs to, as the vault item
@@ -241,7 +215,7 @@ export interface SavedSpace {
 export interface OutboxItem {
   id: string;
   address: string;
-  /// The recipient's identity key, base64url.
+  /// The recipient's account, base64url.
   recipient: string;
   kind: Record<string, unknown>;
   firstAt: number;
@@ -254,7 +228,8 @@ export interface OutboxItem {
 export interface Saved {
   /// The server this account lives on, which serves this app.
   home: string;
-  /// The identity's keys as the WebAssembly module made them (JSON).
+  /// The account's steps as far as this device knows them, its secrets, and
+  /// this device's own key: what the engine starts from (JSON, `Keys`).
   identity: string;
   /// Its community, where this device is in it or joining.
   server?: SavedServer;
@@ -273,15 +248,14 @@ export interface Saved {
   /// set up anew. Absent until read.
   homeKey?: string;
   /// The vault keys from before the account's renewals, by the number of the
-  /// secret that went with each, and the devices that were off it as it was
-  /// last renewed (the vault's item `secrets`).
+  /// secret that went with each (the vault's item `secrets`).
   pastKeys?: Record<string, string>;
-  renewedOff?: string[];
+  /// What the last renewal left at the home, which gets it again from here
+  /// where it was put back to before it.
+  lastRenewal?: LastRenewal;
   /// The number of the account's secret that was newest as this device made
   /// its own way into the account (`device-key/`): 1 where absent.
   ownKeyOf?: number;
-  /// The home's vault is one from before this device's keys.
-  putBack?: true;
   /// A renewal made here gave the account another code, and the person hasn't
   /// said that they wrote it down.
   newCode?: true;
@@ -298,34 +272,15 @@ export interface Saved {
   strict?: StrictEntry[];
   /// When the account last showed that it has its recovery key (keyAsk.ts).
   keyasks?: KeyAskEntry[];
-  /// This device was signed in to the account, and nothing has shown it yet
-  /// that this is the one the recovery key was made for: until the key's own
-  /// word does, or the person says that they compared safety numbers, the
-  /// key doesn't say so from here. A device that made the account has no
-  /// such mark. It is kept here alone, as a home could take it out of the vault.
-  accountUnsure?: true;
   /// The threads this account wrote in, and the library items it made, as `threadPlace`, newest last.
   inThreads?: string[];
-  /// Key changes of friends and verified people, shown until
-  /// acknowledged and kept a while after, so each is noted once.
-  keyNotices: KeyNotice[];
-  /// Two sources that named different keys for one address, as far as this
-  /// device found out.
-  keyDoubts?: KeyDoubt[];
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
-  /// People this account sent a friend request to, by identity key.
+  /// People this account sent a friend request to, by their account.
   asked: Record<string, { address: string; name: string; at: number }>;
   outbox: OutboxItem[];
   /// Friends whose direct conversation this side is to start and hasn't.
   dmsToStart: string[];
-  /// A document of this identity that leaves this device out, while the home
-  /// has no word of a signed-in device doing so: followed only once it has, or
-  /// the person says it was them.
-  heardRemoval?: string;
-  /// A log says the account's keys were changed, and no home does: the
-  /// person is asked.
-  heardKeys?: boolean;
   /// On the device a new account was made on: the user name it was to have,
   /// which was taken, until the person has read which it got.
   nameTaken?: string;
@@ -342,10 +297,6 @@ export interface Saved {
   profileToStore?: { status: string; about: string; picture: string | null; pictureType: string | null };
   /// The emoji last used on this device, the newest first.
   emoji?: string[];
-  /// Key changes of others that logs reported, base64url identity keys,
-  /// kept until the person's home confirms the new key (or 30 days).
-  /// `followed` marks one taken whose old key's contact is still to go.
-  follows?: { old: string; next: string; at: number; followed?: boolean }[];
   /// This account's profile key (base64url), which its texts carry and
   /// the vault item `profile` holds, once one was made.
   profileKey?: string;
@@ -421,7 +372,6 @@ export function socialDefaults() {
     verified: [] as VerifiedEntry[],
     blocked: [] as BlockedEntry[],
     places: [] as PlaceEntry[],
-    keyNotices: [] as KeyNotice[],
     conversations: [] as ConversationEntry[],
     spaces: {} as Record<string, SavedSpace>,
     asked: {} as Saved["asked"],

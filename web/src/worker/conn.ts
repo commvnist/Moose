@@ -141,7 +141,6 @@ export interface Space extends Wakeful {
     | "gone"
     | "replaced"
     | "host"
-    | "keyChange"
     | "joining"
     | "invited"
     | "people"
@@ -262,7 +261,7 @@ export interface UnsentEdit {
 
 export type EngineEvent =
   | { type: "signedIn"; member: boolean }
-  /// The server has no account for this identity.
+  /// The server has no such account.
   | { type: "noAccount"; message: string }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
@@ -297,10 +296,9 @@ export type EngineEvent =
   | { type: "place"; channel: number; place: "contested"; by: string[] }
   /// The server was restored from an older backup: "settingUp" while changes
   /// are given back and groups started again, "joinLost" while it doesn't know
-  /// this member joined, "keysLost" that they changed their keys, "keysReplaced"
-  /// where others have the place of theirs there, "differs" where it has taken
-  /// other changes since, "over" once none of that holds.
-  | { type: "restored"; state: "over" | "settingUp" | "joinLost" | "keysLost" | "keysReplaced" | "differs" }
+  /// this member joined, "differs" where it has taken other changes since,
+  /// "over" once none of that holds.
+  | { type: "restored"; state: "over" | "settingUp" | "joinLost" | "differs" }
   /// This device is in the group of `channels` again, which the app of `by`
   /// changed `times` times within a day as nobody may. The page is told no
   /// name.
@@ -341,11 +339,20 @@ export type EngineEvent =
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
-  | { type: "ownDocument"; document: string }
+  /// This account has more steps than this device knew, and goes on with
+  /// `account`.
+  | { type: "ownAccount"; account: string }
+  /// A step of the account, `account` with it, took this device off.
+  | { type: "takenOff"; account: string }
+  /// The server was given steps of the account's it didn't have: this device
+  /// connects anew.
+  | { type: "connectAgain" }
+  /// Someone here has more steps than were known: other devices, or a name.
+  | { type: "accountMoved"; who: string }
+  /// What is known of someone here and what was heard now don't go together.
+  | { type: "accountParted"; who: string }
   | { type: "statusesChanged" }
   | { type: "accountActivity"; active: boolean }
-  | { type: "deviceRevoked" }
-  | { type: "keysChanged"; statement: string }
   | CallEvent;
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what

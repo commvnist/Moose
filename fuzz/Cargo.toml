@@ -49,13 +49,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "identity"
-path = "fuzz_targets/identity.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "chain"
 path = "fuzz_targets/chain.rs"
 test = false

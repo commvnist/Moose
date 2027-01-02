@@ -47,7 +47,8 @@ class Home {
   /// The pieces of each item, which a home can't tell apart; those that don't
   /// open and that no save dropped stay by their own names.
   items = new Map<string, Piece[]>();
-  version = 1;
+  /// Of the account.
+  steps = 1;
   /// Of the vault.
   changes = 1;
   devices: string[] = [];
@@ -89,11 +90,11 @@ class Home {
   }
   join(device: string) {
     this.devices = [...this.devices, device];
-    this.version += 1;
+    this.steps += 1;
   }
   leave(device: string) {
     this.devices = this.devices.filter((d) => d !== device);
-    this.version += 1;
+    this.steps += 1;
   }
   text = (item: string) => open(this.items.get(item)!).items[0].text!;
   ids = (item: string) => (JSON.parse(this.text(item)) as { id?: string }[]).flatMap((e) => e.id ?? []).sort();
@@ -103,7 +104,7 @@ class Home {
   names = () => [...this.items.values()].flat().map((p) => p.name);
 }
 
-const SEED = "the account's seed";
+const SEED = "the account's secrets";
 /// What a device keeps when it is closed.
 interface Kept {
   lists: Record<List, string>;
@@ -158,10 +159,10 @@ class Device {
       own: (item) => this.kept.lists[item],
       take: async (item, merged) => void (this.kept.lists[item] = merged),
       kept: {
-        identity: (held) => (held && held.identitySeed !== SEED ? null : { document: "", ...held, identitySeed: SEED }),
+        secrets: (held) => (held && held.secrets !== SEED ? null : { keys: 1, ...held, secrets: SEED }),
         profile: (held) => held ?? (this.kept.profileKey ? { key: this.kept.profileKey } : null),
       },
-      me: () => ({ device: this.name, version: this.home.version, devices: this.home.devices }),
+      me: () => ({ device: this.name, steps: this.home.steps, devices: this.home.devices }),
       seen: async () => this.kept.seen,
       keepSeen: async () => undefined,
       older: async (back) => void this.told.push(back),
@@ -212,7 +213,7 @@ class Device {
 /// linked by one that saw that.
 async function missing(home: Home, seen?: VaultSeen): Promise<string[]> {
   const since = seen ?? { of: "", n: 0, items: {} };
-  return olderIn(listingOf(await home.list(), since, { device: "new", version: home.version, devices: home.devices }));
+  return olderIn(listingOf(await home.list(), since, { device: "new", steps: home.steps, devices: home.devices }));
 }
 
 /// An account whose vault has no counters and no index, as where its home
@@ -221,7 +222,7 @@ function uncounted(...devices: string[]): Home {
   const home = new Home();
   home.devices = devices;
   const put = (item: string, value: unknown) => home.items.set(item, seal(item, JSON.stringify(value)));
-  put("identity", { identitySeed: SEED, document: "the first", later: { kept: true } });
+  put("secrets", { secrets: SEED, keys: 7, later: { kept: true } });
   put("profile", { key: "the profile's" });
   put("friends", [{ id: "fay", addedAt: 1 }]);
   put("blocked", [{ id: "mallory", addedAt: 1 }]);
@@ -239,12 +240,12 @@ async function settled(): Promise<{ home: Home; one: Device }> {
 
 test("a vault without counters gets one in each item and an index, says nothing, and a new device signs in", async () => {
   const { home, one } = await settled();
-  for (const item of ["identity", "profile", ...LISTS]) {
+  for (const item of ["secrets", "profile", ...LISTS]) {
     expect(counterOf(home.text(item)), item).toBeGreaterThan(0);
     expect(home.index().items[item], item).toBe(counterOf(home.text(item)));
   }
-  expect(home.index().document).toBe(home.version);
-  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
+  expect(home.index().steps).toBe(home.steps);
+  expect(JSON.parse(home.text("secrets"))).toMatchObject({ secrets: SEED, keys: 7, later: { kept: true } });
   expect(one.told).toEqual([]);
   expect(await missing(home)).toEqual([]);
   // Nothing is left to do: the next reading saves nothing.
@@ -265,12 +266,12 @@ for (const arrives of [false, true]) {
       await one.quiet();
       if (one.stops.after === 0) stopped += 1;
       // As it is left, the seed opens and a new device can sign in.
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
+      expect(JSON.parse(home.text("secrets"))).toMatchObject({ secrets: SEED, keys: 7, later: { kept: true } });
       expect(await missing(home), `after ${after}`).toEqual([]);
       one.restart();
       await one.read();
       await one.quiet();
-      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
+      expect(JSON.parse(home.text("secrets"))).toMatchObject({ secrets: SEED, keys: 7, later: { kept: true } });
       expect(await missing(home)).toEqual([]);
       expect(one.told).toEqual([]);
       expect([one.ids("friends"), one.ids("blocked"), one.ids("verified")]).toEqual([["fay"], ["mallory"], ["zoe"]]);
@@ -280,12 +281,12 @@ for (const arrives of [false, true]) {
   });
 }
 
-test("an identity of another seed is never written over", async () => {
+test("secrets of another account are never written over", async () => {
   const home = uncounted("one");
-  home.items.set("identity", seal("identity", JSON.stringify({ identitySeed: "another" })));
+  home.items.set("secrets", seal("secrets", JSON.stringify({ secrets: "another" })));
   const one = new Device(home, "one");
   await one.read();
-  expect(JSON.parse(home.text("identity"))).toEqual({ identitySeed: "another" });
+  expect(JSON.parse(home.text("secrets"))).toEqual({ secrets: "another" });
 });
 
 for (const restarted of [false, true]) {
@@ -306,8 +307,8 @@ for (const restarted of [false, true]) {
   });
 }
 
-test("a list, the profile or the identity left out is put back by a device that has it", async () => {
-  for (const item of ["verified", "identity", "profile"]) {
+test("a list, the profile or the secrets left out is put back by a device that has it", async () => {
+  for (const item of ["verified", "secrets", "profile"]) {
     const { home, one } = await settled();
     one.kept.profileKey = "the profile's";
     const had = home.text(item);
@@ -317,7 +318,7 @@ test("a list, the profile or the identity left out is put back by a device that 
     await one.read();
     expect(one.told, item).toEqual([true]);
     expect(await missing(home)).toEqual([]);
-    if (item === "identity") expect(JSON.parse(home.text(item)).identitySeed).toBe(SEED);
+    if (item === "secrets") expect(JSON.parse(home.text(item)).secrets).toBe(SEED);
     else expect(home.text(item).replace(/"n":\d+/, "")).toBe(had.replace(/"n":\d+/, ""));
   }
 });
@@ -531,7 +532,7 @@ test("a list left out that this device never got counts as lost, whatever it sav
 });
 
 test("an item that doesn't open is as one left out, and a device that has it saves over it", async () => {
-  for (const item of ["blocked", "profile", "identity", "index"]) {
+  for (const item of ["blocked", "profile", "secrets", "index"]) {
     for (const what of ["not sealed", "another piece's"]) {
       const { home, one } = await settled();
       one.kept.profileKey = "the profile's";
@@ -547,7 +548,7 @@ test("an item that doesn't open is as one left out, and a device that has it sav
       await one.quiet();
       expect((await home.list()).unopened).toEqual([]);
       if (item === "blocked") expect(home.ids("blocked")).toEqual(["mallory"]);
-      if (item === "identity") expect(JSON.parse(home.text("identity")).identitySeed).toBe(SEED);
+      if (item === "secrets") expect(JSON.parse(home.text("secrets")).secrets).toBe(SEED);
     }
   }
 });
@@ -610,7 +611,7 @@ test("what a later app adds to the index stays through every save", async () => 
   expect(home.index()).toMatchObject({ later: { kept: [1] } });
   expect(JSON.parse(home.text("index"))).not.toHaveProperty("apps");
   expect(JSON.parse(home.text("index"))).not.toHaveProperty("times");
-  const made = wholeVault({ blocked: "[]" }, { version: 7 }, undefined, {}, home.index());
+  const made = wholeVault({ blocked: "[]" }, { steps: 7 }, undefined, {}, home.index());
   expect(indexOf(made.index)).toMatchObject({ later: { kept: [1] }, items: { blocked: 1 } });
 });
 
@@ -628,14 +629,14 @@ test("a counter at the end of the numbers stays there, and saving ends", async (
   expect(home.items).toEqual(before);
 });
 
-test("without the account's document as it was when the lists were counted, a new device goes on with nothing", async () => {
+test("with fewer of the account's steps than there were when the lists were counted, a new device goes on with nothing", async () => {
   const { home } = await settled();
-  const [items, { version, devices }] = [await home.list(), home];
+  const [items, { steps, devices }] = [await home.list(), home];
   const seen = { of: "", n: 0, items: {} };
-  const given = (me: { device: string; version: number; devices: string[] } | null) => olderIn(listingOf(items, seen, me));
-  expect(given({ device: "new", version, devices })).toEqual([]);
-  expect(given({ device: "new", version: version - 1, devices: [...devices, "removed since"] })).toEqual(["document"]);
-  expect(given(null)).toEqual(["document"]);
+  const given = (me: { device: string; steps: number; devices: string[] } | null) => olderIn(listingOf(items, seen, me));
+  expect(given({ device: "new", steps, devices })).toEqual([]);
+  expect(given({ device: "new", steps: steps - 1, devices: [...devices, "removed since"] })).toEqual(["steps"]);
+  expect(given(null)).toEqual(["steps"]);
   // A vault without an index has no such count.
   expect(olderIn(listingOf(await uncounted("one").list(), seen, null))).toEqual([]);
 });
@@ -791,10 +792,10 @@ test("devices that each hold a part of a list that doesn't open put it back betw
 });
 
 test("a vault made anew goes on from the counters seen", async () => {
-  const made = wholeVault({ blocked: "[]", identity: "{}" }, { version: 7 }, { n: 9, items: { blocked: 5 } }, { "device-key/a": 3 });
+  const made = wholeVault({ blocked: "[]", secrets: "{}" }, { steps: 7 }, { n: 9, items: { blocked: 5 } }, { "device-key/a": 3 });
   expect(counterOf(made.blocked)).toBe(6);
-  expect(counterOf(made.identity)).toBe(1);
-  expect(indexOf(made.index)).toMatchObject({ n: 10, items: { blocked: 6, identity: 1, "device-key/a": 3 }, document: 7 });
+  expect(counterOf(made.secrets)).toBe(1);
+  expect(indexOf(made.index)).toMatchObject({ n: 10, items: { blocked: 6, secrets: 1, "device-key/a": 3 }, steps: 7 });
 });
 
 /// Has devices save `each` times at once in a slow home, each reading again

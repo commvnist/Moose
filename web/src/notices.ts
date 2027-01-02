@@ -59,9 +59,10 @@ export const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
   "password-reset",
-  "keys-heard",
   "moved",
   "signed-out",
+  // Someone else may have a device that still knows the account's keys.
+  "renewal",
   "warning",
   "change-lost",
   "edit-left",
@@ -71,12 +72,12 @@ export const ORDER = [
   "forgets-unseen",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
-  "key-doubt",
   "lists-from",
   "battery",
   "recovery-key",
   "recovery-key-gone",
   "recovery-key-ask",
+  "new-code",
   "lock-left",
   "strict-lock",
   "low-room",

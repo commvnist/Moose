@@ -6,14 +6,13 @@ import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
 import { full, sentence, when } from "./shared/dates";
 import { useNotice } from "./notices";
-import type { HomeScreen, NotMine } from "./shared/protocol";
+import type { HomeScreen } from "./shared/protocol";
 import { client } from "./session";
 import { ShowAccountCode } from "./AccountCode";
 import { Renew } from "./renew";
-import { useRun } from "./settingsState";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, say } from "./ui/Notice";
+import { say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
   client.request({ op: "noticesSeen", ids }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -49,27 +48,19 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
   return null;
 }
 
-/// The account is to get new keys: a device left it by itself, or its server
-/// was put back to a backup.
+/// A device left the account by itself, and may still know its keys.
 export function RenewalDue({ home }: { home: HomeScreen }) {
-  const due = home.renewalDue;
   useNotice(
-    due && {
-      id: `renewal:${due}`,
+    home.renewalDue && {
+      id: "renewal",
       level: "act",
-      name: due === "left" ? "A device signed out" : "Your server was put back",
-      text:
-        due === "left" ? (
-          <>
-            <strong>A device signed out.</strong> Type your password to make new keys.
-          </>
-        ) : (
-          <>
-            <strong>Your server was put back to a backup.</strong> Type your password to make new keys: until then, what you change in your lists isn't saved
-            there.
-          </>
-        ),
-      actions: [{ label: "Make new keys…", dialog: (close) => <Renew why={due} home={home} onClose={close} /> }],
+      name: "A device signed out",
+      text: (
+        <>
+          <strong>A device signed out.</strong> Type your password to make new keys.
+        </>
+      ),
+      actions: [{ label: "Make new keys…", dialog: (close) => <Renew why="left" home={home} onClose={close} /> }],
       later: () => DAY_MS,
     },
   );
@@ -157,24 +148,16 @@ export function NewSignIns({ home }: { home: HomeScreen }) {
   return null;
 }
 
-/// Ends the sign-ins that the notices `ids` tell of, then has the account
-/// renewed without the devices they are of.
+/// Has the account renewed without the devices that the notices `ids` tell of
+/// and those they let in, which are ticked as it opens.
 /// Closed before that, the question stands as before.
 function NotMe({ ids, home, onClose }: { ids: number[]; home: HomeScreen; onClose: () => void }) {
   const [out, setOut] = useState<string[] | null>(null);
-  const { busy, error, run } = useRun();
-  const signOut = () =>
-    run(async () => {
-      setOut((await client.request<NotMine>({ op: "notMine", ids })).devices);
+  useEffect(() => {
+    client.request<string[]>({ op: "notMine", ids }).then(setOut, (e: unknown) => {
+      say(e instanceof Error ? e.message : String(e));
+      onClose();
     });
-  useEffect(() => void signOut(), []);
-  if (out) return <Renew why="stranger" home={home} off={out} onDone={() => void seen(ids)} onClose={onClose} />;
-  return (
-    <Dialog title="Signing it out" onClose={onClose}>
-      <div className="stack">
-        {error ? <Notice kind="error">{error}</Notice> : <p>One moment…</p>}
-        <FormEnd action="Try again" busy={busy && "Signing it out…"} onAction={() => void signOut()} />
-      </div>
-    </Dialog>
-  );
+  }, []);
+  return out && <Renew why="stranger" home={home} off={out} onDone={() => void seen(ids)} onClose={onClose} />;
 }

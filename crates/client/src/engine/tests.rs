@@ -1,15 +1,14 @@
 //! Tests of the engine as a whole, and what other modules' tests share.
 
-use crate::signing::{first_certificate, sign_entry};
+use crate::signing::{keys_of, me_of, saved, sign_entry};
 use crate::*;
+use moose_core::testing::Person;
 
 #[test]
 fn a_names_key_has_reopened_the_statuses_by_the_time_it_is_taken() {
     let (mut e, log) = member();
     assert!(!e.presence.statuses.is_reopened());
-    e.offer_names_key(
-        moose_core::names::new_key(Secrets::first(log.newcomer.to_seed()).newest()).0,
-    );
+    e.offer_names_key(moose_core::names::new_key(log.newcomer.secrets.newest()).0);
     assert!(e.presence.statuses.is_reopened());
 }
 
@@ -158,17 +157,8 @@ fn engine_benchmark_a_year_of_a_1000_member_community() {
 /// with what it was built from.
 pub(crate) fn member() -> (Engine, moose_core::community::BenchmarkLog) {
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
-    let state = pb::ClientState {
-        identity_seed: built.newcomer.to_seed().to_vec(),
-        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
-        device_seed: built.newcomer_device.to_seed().to_vec(),
-        document: Some(built.newcomer_document.clone()),
-        certificate: Some(built.newcomer_certificate.clone()),
-        log: built.log.clone(),
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let mut e = Engine::restore(&state, "chat.example").unwrap();
+    let state = saved(&built.newcomer, built.log.clone());
+    let mut e = restored(&state);
     e.set_member(true);
     e.set_signed_in(true);
     e.set_now_ms(T0);
@@ -481,17 +471,8 @@ fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
     let built = moose_core::community::benchmark_log(3, 400).unwrap();
     let mut log = built.log.clone();
     let last = log.pop().unwrap();
-    let state = pb::ClientState {
-        identity_seed: built.newcomer.to_seed().to_vec(),
-        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
-        device_seed: built.newcomer_device.to_seed().to_vec(),
-        document: Some(built.newcomer_document.clone()),
-        certificate: Some(built.newcomer_certificate.clone()),
-        log,
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let mut engine = Engine::restore(&state, "chat.example").unwrap();
+    let state = saved(&built.newcomer, log);
+    let mut engine = restored(&state);
     engine.events_mut().clear();
     // A signature that fails, and an author that is no key.
     let mut forged = last.clone();
@@ -520,20 +501,16 @@ fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
 
 #[test]
 fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
-    use moose_core::address::Address;
-    use moose_core::community::{first_device, invite_code_hash};
-    use moose_core::identity::{
-        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-    };
-    use moose_core::keys::{Purpose, SigningKey};
+    use moose_core::community::invite_code_hash;
+    use moose_core::keys::Purpose;
     use moose_core::report;
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     // The author joins last, with a device whose key is known here.
-    let author = SigningKey::generate();
-    let device = &first_device(&author);
+    let author = Person::new();
+    let device = &author.device;
     let (mut log, mut state) = (built.log.clone(), built.state.clone());
-    let mut add = |by: &SigningKey, change| {
-        let at = built.state.members[&built.newcomer.public()].joined_at + 1;
+    let mut add = |by: &Person, change| {
+        let at = built.state.members[&built.newcomer.id()].joined_at + 1;
         let head = Some(state.head_hash);
         let entry = sign_entry(by, state.head_sequence + 1, head, at, change);
         state.apply(&entry).unwrap();
@@ -547,33 +524,16 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
             ..Default::default()
         }),
     );
-    let document = DocumentContent {
-        recovery: RecoveryKey::generate().public(),
-        address: Address::parse("author@home.example").unwrap(),
-        display_name: "Author".into(),
-        devices: vec![first_certificate(&author)],
-        revoked: vec![],
-        version: 1,
-    };
     add(
         &author,
         pb::community_entry::Change::Join(pb::Join {
             invite_code: code,
-            identity_document: Some(sign_document(&author, &document)),
+            steps: author.state.signed(),
             ..Default::default()
         }),
     );
-    let state = pb::ClientState {
-        identity_seed: built.newcomer.to_seed().to_vec(),
-        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
-        device_seed: built.newcomer_device.to_seed().to_vec(),
-        document: Some(built.newcomer_document.clone()),
-        certificate: Some(built.newcomer_certificate.clone()),
-        log,
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let mut engine = Engine::restore(&state, "chat.example").unwrap();
+    let state = saved(&built.newcomer, log);
+    let mut engine = restored(&state);
     let channel = *built.state.channels.keys().next().unwrap();
     let body = pb::SealedBody {
         group_id: channel.to_be_bytes().to_vec(),
@@ -588,18 +548,18 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
         ..Default::default()
     };
     let signed = device.sign(Purpose::Message, body.encode_to_vec());
-    // The same body the author's device signed, under its own
-    // certificate, under one a stranger issued for that device, and
-    // under one another member issued for it.
-    let stranger = SigningKey::generate();
-    let report_of = |id: u64, by: &SigningKey| {
+    // The same body the author's device signed, said to be theirs, a
+    // stranger's and another member's.
+    let stranger = Person::new();
+    let report_of = |id: u64, by: &Person| {
         let sealed = pb::Sealed {
             body: Some(signed.clone()),
-            device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
+            account: by.id().to_vec(),
+            device: device.public().to_vec(),
             padding: Vec::new(),
         };
         let (_, seal_key) =
-            report::verify_report_key(&report::report_key(&built.newcomer_device)).unwrap();
+            report::verify_report_key(&report::report_key(&built.newcomer.device)).unwrap();
         pb::Report {
             id,
             channel,
@@ -637,7 +597,7 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
         .collect();
     assert_eq!(
         shown,
-        [(Some(author.public()), false), (None, true), (None, true)]
+        [(Some(author.id()), false), (None, true), (None, true)]
     );
 }
 
@@ -645,7 +605,7 @@ fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
 fn the_view_is_shown_again_when_the_verification_wait_ends() {
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     let mut log = built.log.clone();
-    let joined = built.state.members[&built.newcomer.public()].joined_at;
+    let joined = built.state.members[&built.newcomer.id()].joined_at;
     log.push(sign_entry(
         &built.owner,
         built.state.head_sequence + 1,
@@ -656,17 +616,8 @@ fn the_view_is_shown_again_when_the_verification_wait_ends() {
             ..Default::default()
         }),
     ));
-    let state = pb::ClientState {
-        identity_seed: built.newcomer.to_seed().to_vec(),
-        secrets: Secrets::first(built.newcomer.to_seed()).to_bytes().to_vec(),
-        device_seed: built.newcomer_device.to_seed().to_vec(),
-        document: Some(built.newcomer_document.clone()),
-        certificate: Some(built.newcomer_certificate.clone()),
-        log,
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let mut engine = Engine::restore(&state, "chat.example").unwrap();
+    let state = saved(&built.newcomer, log);
+    let mut engine = restored(&state);
     engine.tick((joined + 60) * 1000);
     assert_eq!(engine.verification_wait(), 540);
     let ends = (joined + 600) * 1000;
@@ -739,100 +690,24 @@ fn the_join_benchmark_runs_on_a_small_community() {
 }
 
 #[test]
-fn a_document_that_hides_the_device_s_name_hides_it_in_key_packages_and_messages_too() {
-    let mut e = engine();
-    let names = |bytes: &[u8]| bytes.windows(6).any(|w| w == b"Laptop");
-    let shown = |e: &Engine| {
-        let d = &e.device();
-        names(&d.key_package().unwrap()) || names(&d.last_resort_key_package().unwrap())
-    };
-    assert!(shown(&e));
-    e.set_published(true);
-    let hidden = moose_core::identity::hide_details(
-        &e.keys().identity,
-        &e.keys().secrets,
-        &e.keys().document,
-    )
-    .unwrap()
-    .unwrap();
-    e.set_document(hidden, 5_000);
-    assert_eq!(e.document_version(), 2);
-    assert!(!shown(&e));
-    assert!(!names(&e.keys().certificate.body));
-    assert!(!e.published(), "the packages the server holds name it");
-
-    // One saved with the certificate from before takes the document's.
-    let keys = Keys {
-        secrets: Secrets::first(e.keys().identity.to_seed()),
-        identity: SigningKey::from_seed(&e.keys().identity.to_seed()),
-        device: SigningKey::from_seed(&e.keys().device.to_seed()),
-        document: e.keys().document.clone(),
-        certificate: issue_device_certificate(
-            &e.keys().identity,
-            e.keys().device.public(),
-            "Laptop",
-            1,
-        ),
-    };
-    let again = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
-    assert!(!shown(&again));
-}
-
-#[test]
 fn the_engine_benchmark_runs_on_a_small_log() {
     let start = std::time::Instant::now();
     let result = benchmark_engine(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     assert_eq!(result.entries, 402);
 }
-use moose_core::address::Address;
-use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 
 pub(crate) fn engine() -> Engine {
-    engine_of(&RecoveryKey::generate())
+    engine_of(&Person::new())
 }
 
-/// One whose person has this `recovery` key.
-pub(crate) fn engine_of(recovery: &RecoveryKey) -> Engine {
-    let identity = SigningKey::generate();
-    let device = moose_core::community::first_device(&identity);
-    let certificate = first_certificate(&identity);
-    let document = sign_document(
-        &identity,
-        &DocumentContent {
-            recovery: recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: vec![certificate.clone()],
-            revoked: vec![],
-            version: 1,
-        },
-    );
-    let keys = Keys {
-        secrets: Secrets::first(identity.to_seed()),
-        identity,
-        device,
-        document,
-        certificate,
-    };
-    Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
+/// One of `who`.
+pub(crate) fn engine_of(who: &Person) -> Engine {
+    Engine::new(keys_of(who), "chat.example", Intent::SignIn).unwrap()
 }
 
-#[test]
-fn a_document_above_what_changes_lead_to_is_not_taken() {
-    let mut e = engine();
-    let now = 1_750_000_000;
-    // The highest a version may be: 10 minutes ahead, in milliseconds.
-    let most = (now + 600) * 1_000;
-    for (version, taken) in [(most + 1, false), (most, true)] {
-        let mut body = pb::IdentityDocument::decode(e.keys().document.body.as_slice()).unwrap();
-        body.version = version;
-        let document = e
-            .keys()
-            .identity
-            .sign(Purpose::IdentityDocument, body.encode_to_vec());
-        e.set_document(document, now * 1_000);
-        assert_eq!(e.document_version() == version, taken);
-    }
+/// One that goes on from `state`.
+pub(crate) fn restored(state: &pb::ClientState) -> Engine {
+    Engine::restore(&state.encode_to_vec(), "chat.example").unwrap()
 }
 
 #[test]
@@ -898,7 +773,7 @@ fn a_join_proves_a_keyed_invites_code_and_shows_any_other() {
             assert_eq!(join.code_hash, invite_code_hash(&code));
             assert_eq!(
                 join.code_proof,
-                invite_proof(&code, &[1; 32], &e.keys().identity.public(), &[2; 32])
+                invite_proof(&code, &[1; 32], &e.keys().id(), &[2; 32])
             );
         } else {
             // A code of the keyed form, for an invite without a key, is
@@ -1201,14 +1076,14 @@ fn voice_frame(
     .encode_to_vec()
 }
 
-fn in_call(channel: Id, who: &[&SigningKey]) -> pb::VoiceChanged {
+fn in_call(channel: Id, who: &[&Person]) -> pb::VoiceChanged {
     pb::VoiceChanged {
         channel,
         participants: who
             .iter()
             .map(|k| pb::VoiceParticipant {
-                identity: k.public().as_bytes().to_vec(),
-                device: k.public().as_bytes().to_vec(),
+                identity: k.id().as_bytes().to_vec(),
+                device: k.device.public().as_bytes().to_vec(),
             })
             .collect(),
     }
@@ -1225,8 +1100,8 @@ fn ask_voice(e: &mut Engine, request_id: u64) {
 #[test]
 fn only_a_call_seen_starting_after_the_calls_were_listed_is_dated() {
     let mut e = engine();
-    let bea = SigningKey::generate();
-    let gil = SigningKey::generate();
+    let bea = Person::new();
+    let gil = Person::new();
     // Before the listing, an event can't tell a new call from one
     // under way.
     e.receive(&voice_frame(Some(in_call(1, &[&bea])), None), T0)
@@ -1261,7 +1136,7 @@ fn only_a_call_seen_starting_after_the_calls_were_listed_is_dated() {
 #[test]
 fn a_reconnect_keeps_the_start_of_a_call_still_going_and_dates_none_found() {
     let mut e = engine();
-    let bea = SigningKey::generate();
+    let bea = Person::new();
     ask_voice(&mut e, 7);
     e.receive(&voice_frame(None, Some((7, vec![]))), T0)
         .unwrap();
@@ -1472,6 +1347,28 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
         assert_eq!(restored.assignment().names_at(late), late_names);
         assert!(restored.readers_at(r.channel, early).is_some());
         assert!(restored.slots()[&slot].group().is_some());
+    }
+}
+
+/// The entry that removed them was set aside until the groups had names.
+#[test]
+fn who_is_removed_while_the_groups_names_are_asked_for_hears_of_it() {
+    for (code, out) in [
+        (ErrorCode::Unavailable, false),
+        (ErrorCode::NotAMember, true),
+    ] {
+        let mut r = crate::names::names_keys::Read::joined();
+        assert!(r.e.is_member());
+        let refused = pb::Error {
+            code: code.into(),
+            ..Default::default()
+        };
+        r.e.failed(Pending::Groups, refused).unwrap();
+        assert_eq!((r.e.is_removed(), r.e.is_member()), (out, !out));
+        // The server tells of an entry that doesn't bring the log on.
+        let entry = r.e.replay.log.last().unwrap().clone();
+        r.e.event(Some(pb::event::Event::EntryAppended(entry)));
+        assert_eq!((r.e.is_removed(), r.e.is_member()), (out, !out));
     }
 }
 
@@ -1804,7 +1701,7 @@ fn a_queued_reaction_stays_one_across_a_restore_and_an_older_saved_text_keeps_it
 #[test]
 fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
     let mut e = engine();
-    let me = &SigningKey::from_seed(&e.keys().identity.to_seed());
+    let me = &me_of(&e);
     let at = 1_700_000_000;
     let found = sign_entry(
         me,
@@ -1816,7 +1713,7 @@ fn a_log_that_does_not_go_on_from_this_one_is_not_gone_on_with() {
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
-            owner_document: Some(e.keys().document.clone()),
+            steps: e.keys().account.signed(),
             kind: pb::SpaceKind::Group.into(),
         }),
     );
@@ -2209,10 +2106,10 @@ fn group_names_refused_are_asked_again_after_a_doubling_pause_and_told_on_the_th
 #[test]
 fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
     let mut e = engine();
-    let me = SigningKey::from_seed(&e.keys().identity.to_seed());
+    let me = me_of(&e);
     let found = Change::Found(pb::Found {
         name: "Chat".into(),
-        owner_document: Some(e.keys().document.clone()),
+        steps: e.keys().account.signed(),
         kind: pb::SpaceKind::Group.into(),
         ..Default::default()
     });

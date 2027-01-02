@@ -138,7 +138,6 @@ async fn opening_a_channel_unseen_is_refused_and_passed_on_stops_no_one() {
     let community = bob_app.engine.community().unwrap();
     let hash = entry_hash(&opening);
     let relay = pb::Relay {
-        replaced: vec![],
         attester: bob.id().to_vec(),
         attestation: Some(sign_vouch(bob.signer(), community, head + 1, hash, now())),
     };

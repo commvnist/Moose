@@ -27,7 +27,7 @@ use crate::names::Names;
 use crate::out::{Clock, Out};
 use crate::random_below;
 use crate::session::Session;
-use crate::{Event, Keep, Pending};
+use crate::{Accounts, Event, Keep, Pending, Whose};
 
 /// How many held statuses one request names.
 const PAGE: usize = 500;
@@ -104,6 +104,7 @@ pub(crate) struct Around<'a> {
     pub(crate) device: &'a SigningKey,
     pub(crate) session: &'a Session,
     pub(crate) community: Option<&'a Community>,
+    pub(crate) accounts: &'a Accounts,
     pub(crate) names: &'a Names,
     /// The time as last given.
     pub(crate) clock: Clock,
@@ -737,7 +738,12 @@ impl Statuses {
         let Some(c) = around.community else {
             return;
         };
+        let whose = Whose {
+            log: Some(c),
+            accounts: around.accounts,
+        };
         let opened = status::open_signed(c, around.names.names_keys(), member, &row.sealed);
+        let opened = opened.filter(|(_, device)| whose.lists(member, device));
         let mut newer = false;
         if let Some((status, device)) = &opened {
             let newest = self.newest.get(member);
@@ -775,9 +781,8 @@ impl Statuses {
         let seen = saved.iter().filter_map(|s| {
             let member = PublicKey::from_bytes(&s.member).ok()?;
             let device = PublicKey::from_bytes(&s.device).ok()?;
-            let document = c.members.get(&member)?.identity.document();
-            document.device(&device).ok()?;
-            Some((member, (s.changed_at, device)))
+            let listed = c.lists_device(&member, &device);
+            listed.then_some((member, (s.changed_at, device)))
         });
         self.newest = seen.collect();
     }
@@ -843,33 +848,30 @@ impl Statuses {
         let opened = {
             let Some(c) = around.community else { return };
             match &entry.change {
-                Some(
-                    Change::Kick(_) | Change::Ban(_) | Change::Leave(_) | Change::RotateIdentity(_),
-                ) => {
+                Some(Change::Kick(_) | Change::Ban(_) | Change::Leave(_)) => {
                     let members: BTreeSet<_> = c.members.keys().collect();
                     self.rows.retain(|k, _| members.contains(k));
                     self.newest.retain(|k, _| members.contains(k));
                     None
                 }
-                Some(Change::UpdateIdentity(_)) => {
-                    let Ok(author) = PublicKey::from_bytes(&entry.author) else {
+                Some(Change::Account(account)) => {
+                    let Ok(who) = PublicKey::from_bytes(&account.account) else {
                         return;
                     };
                     // Nor does one a device set that is gone outrank theirs.
-                    let document = c.members.get(&author).map(|m| m.identity.document());
                     let newest = &mut self.newest;
-                    if let (Some(document), Some((_, device))) = (document, newest.get(&author))
-                        && document.device(device).is_err()
+                    if let Some((_, device)) = newest.get(&who)
+                        && !c.lists_device(&who, device)
                     {
-                        newest.remove(&author);
+                        newest.remove(&who);
                     }
-                    Some(author)
+                    Some(who)
                 }
                 _ => None,
             }
         };
-        if let Some(author) = opened {
-            self.open_status(around, out, &author);
+        if let Some(who) = opened {
+            self.open_status(around, out, &who);
         }
     }
 
@@ -1100,11 +1102,9 @@ mod tests {
     use std::collections::VecDeque;
 
     use crate::names::lost::KEY_WAIT_MS;
-    use moose_core::identity::{
-        add_device, issue_device_certificate, next_document, revoke_device,
-    };
+    use crate::signing::steps_for;
     use moose_core::keys::SigningKey;
-    use moose_core::secrets::Secrets;
+    use moose_core::testing::Person;
     use moose_proto::Message as _;
     use moose_proto::v1::event::Event as E;
     use moose_proto::v1::response::Result as Reply;
@@ -1315,13 +1315,14 @@ mod tests {
     fn until_the_app_says_nobody_is_shown_and_what_was_kept_only_hides() {
         let device = SigningKey::generate();
         let session = Session::new("chat.example", Intent::SignIn);
-        let names = Names::default();
+        let (names, accounts) = (Names::default(), Accounts::default());
         // Before signing in.
         let around = Around {
             me: device.public(),
             device: &device,
             session: &session,
             community: None,
+            accounts: &accounts,
             names: &names,
             clock: Clock::default(),
         };
@@ -1389,11 +1390,11 @@ mod tests {
     #[test]
     fn what_others_say_is_read_in_pages_kept_and_let_go() {
         let (mut r, mut server) = (Read::owned(), Server::default());
-        let others: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate()).collect();
+        let others: Vec<Person> = (0..5).map(|_| Person::new()).collect();
         for other in &others {
             r.admit(other);
         }
-        // Statuses count by the devices of each member's document, and
+        // Statuses count by the devices of each member's account, and
         // these have none: only this member's own opens.
         let me = r.e.identity();
         let key = r.e.newest_names_key_held().unwrap();
@@ -1408,24 +1409,24 @@ mod tests {
         };
         let (newer, older) = (own("newer", 9), own("older", 8));
         for other in &others {
-            server.put(other.public().as_bytes(), newer.clone());
+            server.put(other.id().as_bytes(), newer.clone());
         }
         server.put(me.as_bytes(), newer.clone());
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
         assert_eq!(r.e.presence().statuses.rows.len(), 6);
         assert_eq!(r.e.status_of(&me).unwrap().text, "newer");
-        assert_eq!(r.e.status_of(&others[0].public()), None);
+        assert_eq!(r.e.status_of(&others[0].id()), None);
 
         // One of them gone and one changed while away.
-        server.rows.remove(others[1].public().as_bytes().as_slice());
-        let tag = server.put(others[2].public().as_bytes(), newer).tag;
+        server.rows.remove(others[1].id().as_bytes().as_slice());
+        let tag = server.put(others[2].id().as_bytes(), newer).tag;
         r.e.disconnected();
         connect(&mut r, false);
         server.seen.clear();
         server.serve(&mut [&mut r]);
         assert_eq!(r.e.presence().statuses.rows.len(), 5);
-        assert_eq!(r.e.presence().statuses.rows[&others[2].public()].tag, tag);
+        assert_eq!(r.e.presence().statuses.rows[&others[2].id()].tag, tag);
         let have = server.seen.iter().map(|q| match q {
             Request::GetStatuses(g) => g.have.len(),
             _ => 0,
@@ -1442,32 +1443,19 @@ mod tests {
         // Whoever is put out is forgotten.
         let by = r.owner_key();
         let kick = pb::Kick {
-            member: others[0].public().to_vec(),
+            member: others[0].id().to_vec(),
             ..Default::default()
         };
         r.write(&by, Change::Kick(kick), None);
-        assert!(
-            !r.e.presence()
-                .statuses
-                .rows
-                .contains_key(&others[0].public())
-        );
+        assert!(!r.e.presence().statuses.rows.contains_key(&others[0].id()));
     }
 
     #[test]
     fn a_status_goes_with_the_device_or_the_member_it_was_of() {
         let (mut r, mut server) = (Read::owned(), Server::default());
-        let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
-        let write = |r: &mut Read, document: &pb::Signed| {
-            let update = pb::UpdateIdentity {
-                document: Some(document.clone()),
-            };
-            r.write(&r.owner_key(), Change::UpdateIdentity(update), None);
-        };
-        let document = r.e.keys().document.clone();
-        let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
-        let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
-        write(&mut r, &with);
+        let (me, mut by) = (r.e.identity(), r.owner_key());
+        let phone = by.add_device();
+        r.write(&by, steps_for(r.log(), &by), None);
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
         let key = r.e.newest_names_key_held().unwrap();
@@ -1481,8 +1469,8 @@ mod tests {
         };
         told(&mut r, &me);
         assert_eq!(r.e.status_of(&me).unwrap().text, "lunch");
-        let without = next_document(&by, &with, |c| revoke_device(c, &phone.public()));
-        write(&mut r, &without.unwrap());
+        by.remove(&phone.public());
+        r.write(&by, steps_for(r.log(), &by), None);
         assert_eq!(r.e.status_of(&me), None);
 
         // One of somebody who isn't in the community isn't kept.
@@ -1625,14 +1613,13 @@ mod tests {
         for later in [false, true] {
             let (mut r, mut server) = (Read::owned(), Server::default());
             let old = r.e.newest_names_key_held().unwrap();
-            let bob = SigningKey::generate();
+            let bob = Person::new();
             r.admit(&bob);
             // Bob names a key and tells nobody.
             let held = moose_core::names::NamesKeys::of(r.log(), [old]);
-            let (key, step) =
-                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
+            let (key, step) = names::next_step(bob.secrets.newest(), r.log(), &held);
             let mut nickname = Change::SetNickname(pb::SetNickname {
-                member: bob.public().to_vec(),
+                member: bob.id().to_vec(),
                 nickname: "Bobby".into(),
                 ..Default::default()
             });
@@ -1685,7 +1672,7 @@ mod tests {
     #[test]
     fn a_member_who_goes_on_naming_keys_nobody_is_told_keeps_no_status_back() {
         let (mut r, mut server) = (Read::owned(), Server::default());
-        let bob = SigningKey::generate();
+        let bob = Person::new();
         r.admit(&bob);
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
@@ -1694,10 +1681,9 @@ mod tests {
         let mut posted = None;
         for n in 0..12 {
             let held = moose_core::names::NamesKeys::of(r.log(), [old]);
-            let (_, step) =
-                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
+            let (_, step) = names::next_step(bob.secrets.newest(), r.log(), &held);
             let nickname = Change::SetNickname(pb::SetNickname {
-                member: bob.public().to_vec(),
+                member: bob.id().to_vec(),
                 nickname: format!("Bob {n}"),
                 ..Default::default()
             });
@@ -1718,14 +1704,13 @@ mod tests {
     #[test]
     fn a_status_waits_anew_for_each_names_key_that_is_missing() {
         let (mut r, mut server) = (Read::owned(), Server::default());
-        let bob = SigningKey::generate();
+        let bob = Person::new();
         r.admit(&bob);
         let name = |r: &mut Read, held: &[names::NamesKey], nickname: &str| {
             let held = moose_core::names::NamesKeys::of(r.log(), held.iter().copied());
-            let (key, step) =
-                names::next_step(Secrets::first(bob.to_seed()).newest(), r.log(), &held);
+            let (key, step) = names::next_step(bob.secrets.newest(), r.log(), &held);
             let mut change = Change::SetNickname(pb::SetNickname {
-                member: bob.public().to_vec(),
+                member: bob.id().to_vec(),
                 nickname: nickname.into(),
                 ..Default::default()
             });
@@ -1809,18 +1794,13 @@ mod tests {
     #[test]
     fn a_status_of_a_device_since_removed_hides_none_set_after() {
         let mut r = Read::owned();
-        let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
+        let (me, mut by) = (r.e.identity(), r.owner_key());
+        let phone = by.add_device();
         let mut server = Server::default();
-        let document = r.e.keys().document.clone();
-        let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
-        let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
-        let without = next_document(&by, &with, |c| revoke_device(c, &phone.public())).unwrap();
-        let update = |document: &pb::Signed| {
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(document.clone()),
-            })
-        };
-        r.write(&by, update(&with), None);
+        let with = steps_for(r.log(), &by);
+        r.write(&by, with, None);
+        by.remove(&phone.public());
+        let without = steps_for(r.log(), &by);
         connect(&mut r, false);
         let key = r.e.newest_names_key_held().unwrap();
         let far = Status {
@@ -1839,7 +1819,7 @@ mod tests {
         assert_eq!(r.e.status_of(&me), None);
         // Nor where the app was closed when the device was removed.
         let mut closed = twin(&r);
-        r.write(&by, update(&without), None);
+        r.write(&by, without.clone(), None);
         assert_eq!(r.e.status_of(&me).unwrap().text, "found");
         connect(&mut closed, false);
         let mut told = |closed: &mut Read| {
@@ -1851,7 +1831,7 @@ mod tests {
         told(&mut closed);
         assert_eq!(closed.e.status_of(&me), None);
         let mut closed = twin(&closed);
-        closed.write(&by, update(&without), None);
+        closed.write(&by, without.clone(), None);
         connect(&mut closed, false);
         told(&mut closed);
         assert_eq!(closed.e.status_of(&me).unwrap().text, "found");

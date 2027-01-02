@@ -17,7 +17,7 @@ impl Log {
     fn found(owner: &Person) -> Self {
         let change = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(owner.document()),
+            steps: owner.state.signed(),
             ..Default::default()
         });
         let first = sign_entry(owner.signer(), 0, None, 1000, change);
@@ -67,7 +67,7 @@ impl Log {
             person,
             Change::Join(pb::Join {
                 invite_code: code,
-                identity_document: Some(person.document()),
+                steps: person.state.signed(),
                 ..Default::default()
             }),
         );
@@ -553,7 +553,7 @@ fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
     assert!(answer(&log.entries, head, head + 1).is_empty());
     assert!(answer(&log.entries, u64::MAX - 1, u64::MAX).is_empty());
     assert!(answer(&log.entries, 3, 1).is_empty());
-    // Entries stop at the byte budget, but one entry always goes.
+    // Entries stop at the byte budget.
     let big = Signed {
         body: vec![7; crate::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
@@ -578,10 +578,29 @@ fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
         signature: vec![],
         second: Vec::new(),
     };
-    assert_eq!(
-        answer(&[huge.clone(), huge.clone(), huge.clone()], 0, 2),
-        vec![huge]
-    );
+    // One that fits no message ends it: the server gives that one.
+    assert!(answer(&[big.clone(), huge.clone(), big.clone()], 0, 2).is_empty());
+    let before = answer(&[big.clone(), big.clone(), huge, big.clone()], 0, 3);
+    assert_eq!(before, [big]);
+}
+
+#[test]
+fn a_message_gossips_the_newest_entry_that_leaves_it_room() {
+    let (owner, _, mut log) = community();
+    let small = log.rename(&owner, "A");
+    assert_eq!(to_gossip(&log.entries), Some(&small));
+    let mut carol = Person::new();
+    while carol.state.steps().len() < 100 {
+        carol.rename("Carol");
+    }
+    log.admit(&owner, &carol);
+    let [.., invites, joins] = &log.entries[..] else {
+        unreachable!()
+    };
+    assert!(joins.body.len() > crate::community::MAX_ENTRY_BYTES);
+    assert_eq!(to_gossip(&log.entries), Some(invites));
+    assert_eq!(to_gossip(std::slice::from_ref(joins)), None);
+    assert_eq!(to_gossip(&[]), None);
 }
 
 #[test]
@@ -690,7 +709,11 @@ fn a_new_owner_counts_from_taking_over_and_the_owner_before_no_more() {
     let before = attested(&log, &owner, 5000);
     log.by(
         &owner,
-        Change::SetCommunity(log.state.offer(&owner.recovery, &bob.id()).unwrap()),
+        Change::SetCommunity(
+            log.state
+                .offer(&owner.recovery, &bob.id(), log.time)
+                .unwrap(),
+        ),
     );
     let from = owner.id().to_vec();
     log.by(&bob, Change::TakeOver(pb::TakeOver { from }));

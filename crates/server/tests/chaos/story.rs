@@ -179,7 +179,7 @@ impl World {
     }
 
     fn me(&self, device: usize) -> PublicKey {
-        self.people[self.devices[device].person].identity.public()
+        self.people[self.devices[device].person].who.id()
     }
 
     /// A place `device` is in, the community most often.
@@ -637,7 +637,7 @@ impl World {
                 let place = pick(&groups, b)?;
                 let view = self.view(device, place)?;
                 let out: Vec<usize> = (0..self.people.len())
-                    .filter(|&p| !view.is_member(&self.people[p].identity.public()))
+                    .filter(|&p| !view.is_member(&self.people[p].who.id()))
                     .collect();
                 let who = pick(&out, c)?;
                 let code = format!("place{place}-for-{who}-{}", self.told.len()).into_bytes();
@@ -647,7 +647,7 @@ impl World {
                 ));
                 let invite = pb::CreateInvite {
                     code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
-                    invitee: self.people[who].identity.public().to_vec(),
+                    invitee: self.people[who].who.id().to_vec(),
                     max_uses: 1,
                     ..Default::default()
                 };
@@ -860,7 +860,7 @@ impl World {
                 let (mut ordered, mut round) = (0, a as usize);
                 while super::clock::now_ms() < until {
                     for one in &mut gang {
-                        one.open(self.host.door().unwrap(), &self.host.domain).await;
+                        one.open(self.host.door().unwrap()).await;
                         let did = match step.act {
                             "break" => one.breaks(channel, c / 3 % 2 == 1).await,
                             _ => one.takes_out(channel, &victims).await,
@@ -899,9 +899,7 @@ impl World {
                 if tries % 90 == 4 {
                     gang[i] = Breaker::new(format!("mal{}", self.told.len() + i));
                 }
-                gang[i]
-                    .open(self.host.door().unwrap(), &self.host.domain)
-                    .await;
+                gang[i].open(self.host.door().unwrap()).await;
                 if gang[i].channels().await.is_some() {
                     break;
                 }

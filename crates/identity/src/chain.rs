@@ -111,6 +111,8 @@ pub struct Device {
     pub sealed: Vec<u8>,
     /// Unix seconds.
     pub added_at: u64,
+    /// The number of the step that added it.
+    pub added_in: u32,
 }
 
 /// A recovery key that waits for its day.
@@ -154,6 +156,14 @@ pub enum Offer {
     Parted,
 }
 
+/// A device that left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    let_in_by: Option<PublicKey>,
+    /// When the step is dated that took it off.
+    at: u64,
+}
+
 /// An account after the steps taken so far, which it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountState {
@@ -163,8 +173,7 @@ pub struct AccountState {
     made_at: u64,
     bot: bool,
     devices: BTreeMap<PublicKey, Device>,
-    /// Devices that left, and who had let them in.
-    gone: BTreeMap<PublicKey, Option<PublicKey>>,
+    gone: BTreeMap<PublicKey, Left>,
     /// Every key this chain ever named as the account, a device or a way: none
     /// comes a second time, in whatever place.
     used: BTreeSet<PublicKey>,
@@ -284,6 +293,7 @@ impl Brought {
                     kind,
                     sealed: add.sealed.clone(),
                     added_at: step.made_at,
+                    added_in: step.number,
                 };
                 Some((key(&add.key)?, device))
             }
@@ -540,7 +550,11 @@ impl AccountState {
         // Nothing fails from here on.
         for device in &removed {
             if let Some(was) = self.devices.remove(device) {
-                self.gone.insert(*device, was.let_in_by);
+                let left = Left {
+                    let_in_by: was.let_in_by,
+                    at: step.made_at,
+                };
+                self.gone.insert(*device, left);
             }
         }
         if removed.contains(&signer) {
@@ -629,6 +643,33 @@ impl AccountState {
         })
     }
 
+    /// What all of `other`'s chain is to who holds this one ([`Self::offer`]).
+    pub fn offer_all(&self, other: &Self) -> Result<Offer, StepError> {
+        if self.account == other.account && self.reaches(other.number(), other.head()) {
+            return Ok(Offer::Known);
+        }
+        self.offer(&other.signed())
+    }
+
+    /// The whole chain, as it is sent.
+    pub fn signed(&self) -> Vec<Signed> {
+        self.signed_after(0)
+    }
+
+    /// As it is sent to who holds the first `skip` steps.
+    pub fn to_proto(&self, skip: usize) -> pb::Account {
+        pb::Account {
+            account: self.account.to_vec(),
+            steps: self.signed_after(skip),
+        }
+    }
+
+    /// The chain without its first `skip` steps.
+    pub fn signed_after(&self, skip: usize) -> Vec<Signed> {
+        let steps = self.steps.iter().skip(skip);
+        steps.map(|step| Signed::clone(step)).collect()
+    }
+
     /// This account as it was before step `number`, which isn't 0.
     fn before(&self, number: usize) -> Result<Self, StepError> {
         let (first, rest) = self.steps[..number].split_first().ok_or(StepError::Order)?;
@@ -681,6 +722,30 @@ impl AccountState {
         self.devices.get(key)
     }
 
+    /// Whether `key` is a device that left.
+    pub fn was_device(&self, key: &PublicKey) -> bool {
+        self.gone.contains_key(key)
+    }
+
+    /// When the step is dated that took `key` off.
+    pub fn removed_at(&self, key: &PublicKey) -> Option<u64> {
+        self.gone.get(key).map(|left| left.at)
+    }
+
+    /// Whether `key` is a device listed now, or was taken off no earlier than
+    /// `at`, give or take what clocks may differ by.
+    pub fn had_device(&self, key: &PublicKey, at: u64) -> bool {
+        self.devices.contains_key(key)
+            || self
+                .removed_at(key)
+                .is_some_and(|left| at <= left.saturating_add(CLOCK_SLACK))
+    }
+
+    /// Every device that is listed now or was.
+    pub fn devices_ever(&self) -> impl Iterator<Item = &PublicKey> {
+        self.devices.keys().chain(self.gone.keys())
+    }
+
     /// The devices listed now.
     pub fn devices(&self) -> &BTreeMap<PublicKey, Device> {
         &self.devices
@@ -690,7 +755,8 @@ impl AccountState {
     /// those are still listed or not.
     pub fn let_in_by(&self, device: &PublicKey) -> BTreeSet<PublicKey> {
         let listed = self.devices.iter().map(|(key, d)| (key, &d.let_in_by));
-        let all: Vec<_> = listed.chain(&self.gone).collect();
+        let left = self.gone.iter().map(|(key, left)| (key, &left.let_in_by));
+        let all: Vec<_> = listed.chain(left).collect();
         let mut found = BTreeSet::from([*device]);
         // Each round finds one at least, and there are at most MAX_STEPS.
         loop {

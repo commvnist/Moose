@@ -146,7 +146,8 @@ impl Engine {
             }
             (Pending::Head, Reply::Head(head)) => self.admit_at(head),
             (Pending::Publish, Reply::Ok(_)) => self.newest_set_held(),
-            (Pending::PublishIdentity, Reply::Ok(_)) => {}
+            (Pending::OwnSteps { skip }, Reply::Account(a)) => self.own_steps_came(skip, &a),
+            (Pending::GiveSteps { .. }, Reply::Account(a)) => self.own_steps_given(&a),
             (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
                 self.out.tell(Event::HostState(h));
             }
@@ -171,12 +172,12 @@ impl Engine {
             Pending::SetWake => self.out.tell(Event::WakeRefused { message: e.message }),
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.set_fetching_entries(false);
-                // What leaves it out, for the app to look into.
-                if let Some(document) = e.newest_document {
-                    self.offer_document(document);
+                // The server's word takes no device off: a step may, and is
+                // looked at here.
+                let settled = (e.account).is_some_and(|account| self.sign_in_by_steps(&account));
+                if !settled {
+                    self.fail(None, e.message);
                 }
-                self.out.tell(Event::DeviceRevoked);
-                self.fail(None, e.message);
             }
             Pending::Auth if code == ErrorCode::NotAuthenticated => {
                 self.set_fetching_entries(false);
@@ -195,9 +196,9 @@ impl Engine {
             // Not this server's owner, or a server that doesn't tell.
             Pending::HostState => {}
             Pending::AskHost => self.fail(None, e.message),
-            // Each server also takes the document at sign-in and from the
-            // log's entries; a refused push loses nothing.
-            Pending::PublishIdentity => {}
+            Pending::GiveSteps { skip } => self.own_steps_refused(skip, code),
+            // Asked again on the next connection.
+            Pending::OwnSteps { .. } => {}
             _ => return Err(ClientError::Malformed),
         }
         Ok(())

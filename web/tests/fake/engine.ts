@@ -59,7 +59,7 @@ const b64 = (from: Uint8Array) =>
 
 /// A text as the engine has the app keep it (client.proto, `QueuedSince`);
 /// all but its send id is JSON, in the place of its body.
-function kept(text: Text, done = false): Uint8Array {
+function keeps(text: Text, done = false): Uint8Array {
   const number = (n: number): number[] => (n < 128 ? [n] : [(n % 128) + 128, ...number(Math.floor(n / 128))]);
   const field = (at: number, of: Uint8Array) => [at * 8 + 2, ...number(of.length), ...of];
   const id = Uint8Array.from(atob(text.sendId.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
@@ -121,14 +121,14 @@ class Engine {
     const its = textIn(text).text;
     if (this.texts.some((t) => t.sendId === its.sendId)) return true;
     this.texts.push(its);
-    this.fresh.push(kept(its));
+    this.fresh.push(keeps(its));
     this.keep = "queued";
     return true;
   }
   forget_queued(id: Uint8Array) {
     const held = this.texts.find((t) => t.sendId === b64(id));
     this.texts = this.texts.filter((t) => t !== held);
-    return held && kept(held, true);
+    return held && keeps(held, true);
   }
   take_back(id: Uint8Array) {
     return this.forget_queued(id);
@@ -176,7 +176,10 @@ class Engine {
   act(action: string) {
     this.out.push(bytes({ acts: JSON.parse(action) }));
   }
-  set_document() {}
+  take_account() {}
+  account_of(): string | undefined {
+    return undefined;
+  }
   set_sealed_sending() {}
   set_profile_key() {}
   set_secrets() {}
@@ -328,7 +331,7 @@ class Engine {
     const { kind, target, targetRef, disappearsAfter, targetTime, attachments, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
     const made = { ref: sendId, sendId, text, ...(attachments?.length ? { attachments } : {}), channel, disappearsAfter, targetTime, queuedAt: (globalThis as { queuedAt?: number }).queuedAt, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
-    this.fresh.push(kept(made));
+    this.fresh.push(keeps(made));
     this.keep = "queued";
     return made.ref;
   }
@@ -351,7 +354,7 @@ class Engine {
     if (part.wentOn) this.wentOn = part.wentOn;
     if (part.maxFile || part.community || part.wentOn) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
-    const done = (was: Text[]) => this.fresh.push(...was.map((t) => kept(t, true)));
+    const done = (was: Text[]) => this.fresh.push(...was.map((t) => keeps(t, true)));
     done(this.texts.filter((t) => t.text === part.takes));
     this.texts = this.texts.filter((t) => t.text !== part.takes);
     const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === part.refuse);
@@ -429,22 +432,40 @@ export default async () => {
     throw new TypeError("Failed to fetch");
   }
 };
-/// The document after a key change, which isn't empty, is another identity's:
-/// the one a test names (`published`), with what else it says; or it is of
-/// whom a test says (`people`, by its text).
-export const identity_of = (document?: Uint8Array) => {
-  const person = (globalThis as { people?: Record<string, object> }).people?.[new TextDecoder().decode(document)];
-  if (person) return JSON.stringify(person);
-  const identity = document?.length ? "me, new keys" : "me";
-  return JSON.stringify({ identity, hex: identity, ...(document?.length ? (globalThis as { published?: object }).published : {}) });
+/// What a test has an account's steps say (`accounts`, by their text), and
+/// else that they are this account's, with this device alone.
+const accountOf = (account: string) => ({
+  ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, loginName: "ada", displayName: "Ada", bot: false },
+  devices: [{ device: "device", label: "", addedAt: 1, letInBy: null, gone: null }],
+  ways: { password: "public of an export key", recovery: "public of my key" },
+  ...{ waiting: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
+  ...(globalThis as { accounts?: Record<string, object> }).accounts?.[account],
+});
+/// Counts itself (`accountsRead`), where the worker's code can reach.
+export const read_account = (account: string) => {
+  const g = globalThis as { accountsRead?: number };
+  g.accountsRead = (g.accountsRead ?? 0) + 1;
+  return JSON.stringify(accountOf(account));
 };
-/// Says what a test has the document say (`documents`, by its text), and
-/// counts itself (`documentsRead`), both where the worker's code can reach.
-export const document_info = (document = "") => {
-  const g = globalThis as { documentsRead?: number; documents?: Record<string, object> };
-  g.documentsRead = (g.documentsRead ?? 0) + 1;
-  return JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], revoked: [], recovery: "", ...g.documents?.[document] });
+/// What a test has steps be to those held (`offers`, by their text), else
+/// another account's.
+export const offer_account = (held: string, other: string) =>
+  JSON.stringify((globalThis as { offers?: Record<string, object> }).offers?.[other] ?? { is: held === other ? "known" : "wrong" });
+export const account_reaches = (account: string, number: number, head: string) => {
+  const of = accountOf(account);
+  return of.number > number || (of.number === number && of.head === head);
 };
+/// The account goes on in steps of which a test may say more (`out`).
+export const sign_out_step = () => JSON.stringify({ step: "a step", account: "out" });
+export const sign_in = () => "a signature";
+export const way_order = () => "an order";
+/// One with a "?" in it is mistyped.
+export const way_public = (exportKey?: string, recovery?: string) => {
+  if (recovery?.includes("?")) throw new Error("not a recovery key");
+  return `public of ${recovery ?? exportKey}`;
+};
+export const vault_id = (vaultKey: string) => `id of ${vaultKey}`;
+export const inbox_item_is_by = (item: string, account: string) => (readAgain(item) as { sender: string }).sender === accountOf(account).id;
 /// A file is sealed by 16 bytes more in each chunk, which say its place.
 const CHUNK = 65_536;
 export const attachment_chunk = () => [CHUNK, CHUNK + 16];
@@ -462,23 +483,12 @@ export const attachment_padme = (size: number) => size;
 export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const public_key_of = () => "device";
-export const without_device = () => "AA";
 /// A PIN's secret says the PIN, and is as quickly had.
 export const lock_pin_cost = () => [8, 1, 1];
 export const lock_pin_secret = (pin: string, salt: Uint8Array) => {
   const secret = new Uint8Array(32).fill(7);
   [...new TextEncoder().encode(pin), ...salt].forEach((byte, n) => (secret[n % 32] = (31 * secret[n % 32] + byte) % 256));
   return secret;
-};
-/// Where a test has this device show its key (`proves`).
-export const session_proof = () => {
-  if (!(globalThis as { proves?: boolean }).proves) throw new Error("this test shows no key");
-  return "proof";
-};
-/// One with a "?" in it is mistyped.
-export const recovery_public = (key: string) => {
-  if (key.includes("?")) throw new Error("not a recovery key");
-  return `public of ${key}`;
 };
 /// What is sealed can be read by a test, and by the worker again.
 const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
@@ -519,38 +529,32 @@ export const new_device = () => JSON.stringify({ deviceSeed: "seed", deviceKey: 
 export class PasswordRegistration {
   request = "a request";
   finish() {
-    return JSON.stringify({ upload: "an upload", exportKey: "an export key" });
+    return JSON.stringify({ upload: "an upload", exportKey: "an export key", wrapped: "AAAA" });
   }
   free() {}
 }
-export const recovery_order = () => "an order";
+export const new_account = () =>
+  JSON.stringify({ id: "account", account: "AQ", secrets: "1", deviceSeed: crypto.randomUUID(), recovery: "key fresh", wraps: { password: "AAAA", recovery: "AAAA" } });
 export const wrap_for_password = () => "AAAA";
 export const account_code = () => "0000-0000-0000-0000";
 export const user_name = (typed: string) => typed.toLowerCase();
 export const vault_key = () => "a vault key";
-export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c", secrets: "1" });
 /// An account's secrets are only the number of the newest here.
 export const secrets_number = (secrets = "1") => Number(secrets);
-export const renewed_secrets = (secrets: string) => String(Number(secrets) + 1);
 export const secrets_go_on = (was: string, is: string) => Number(is) >= Number(was);
-export const open_as_device = () => undefined;
+/// What a signed-in device gives a new one goes as it is, and the code is always the same.
+export const open_as_device = (_seed: string, sealed: string) => JSON.stringify(readAgain(sealed));
+export const link_key = () => JSON.stringify({ secret: "s", public: "p".repeat(43) });
+export const link_shown = () => "s".repeat(43);
+export const link_code = () => "123456";
+export const link_seal_to_signed_in = (_to: string, key: string, text: string) => readable({ key, text });
+export const link_open_as_new_device = (_secret: string, sealed: string) => JSON.stringify(readAgain(sealed));
+/// The same for what the signed-in device seals and opens.
+export const link_open_as_signed_in = (_secret: string, _shown: string, sealed: string) => JSON.stringify(readAgain(sealed));
+export const link_seal_to_new_device = (_to: string, text: string) => readable(JSON.parse(text));
+export const consent = () => "a consent";
+export const let_in_step = () => JSON.stringify({ step: "a step", account: "let in" });
+export const seal_to_device = () => "the vault key, sealed";
+export const qr_svg = () => "<svg></svg>";
 export const new_recovery_key = () => "key fresh";
-/// The document "BQ" is the one with a new recovery key.
-export const with_recovery = () => "BQ";
-export const wrap_for_recovery = () => "AAAA";
 export const unwrap_for_recovery = () => "a vault key";
-export const recovery_account = (key: string, home: string, name: string, identity: string, number: number) =>
-  readable({ by: key, home, name, identity, number });
-export const recovery_account_read = (key: string, said: string) => {
-  const { by, forged, ...account } = readAgain(said);
-  if (forged) throw new Error("nobody said so");
-  return JSON.stringify(by === key ? account : null);
-};
-
-/// Whether `statement` proves a change of keys: those a test says of do.
-export const rotated_away = (_document: string, statement: string) => ((globalThis as { proven?: string[] }).proven ?? []).includes(statement);
-/// What a test has two keys be to each other (`compares`), else two people's.
-export const compare_keys = (held: string, seen: string, statements: string, none: string) => {
-  const { compares } = globalThis as { compares?: (...said: unknown[]) => unknown };
-  return JSON.stringify(compares?.(...[held, seen, statements, none].map((said) => JSON.parse(said))) ?? { is: "differs" });
-};

@@ -53,10 +53,7 @@ pub enum Tell {
 /// What may be told to `person`, someone let in here, or for them: the
 /// door, unless they are banned from this server's community.
 pub(crate) async fn tell_for(app: &App, person: &PublicKey) -> Tell {
-    let may = async || {
-        let barred = barred(&app.pool, &app.community).await?;
-        Ok(!barred.contains(person.as_bytes().as_slice()))
-    };
+    let may = async || Ok(!app.community.is_banned(person).await);
     told_if(app, may).await
 }
 
@@ -96,15 +93,6 @@ pub(crate) fn address_for(
         Some(way) => Some(config.through(way, address)),
         None => unchanged.then(|| address.to_owned()),
     }
-}
-
-/// The keys of everyone banned from `community`, this server's own, those
-/// of their accounts here among them.
-async fn barred(
-    pool: &PgPool,
-    community: &CommunityService,
-) -> Result<HashSet<Vec<u8>>, ServerError> {
-    crate::operator::all_keys_of(pool, community.banned().await).await
 }
 
 /// This server's door, for someone signed in here.
@@ -178,7 +166,7 @@ pub async fn entered(
 /// `member`'s app connected through this server's door.
 pub(crate) async fn let_in(app: &App, member: &PublicKey) -> Result<(), sqlx::Error> {
     let door = app.config.door.as_ref().map(Door::hash);
-    crate::identity::set_door_known(&app.pool, member.as_bytes().as_slice(), door).await?;
+    crate::account::steps::set_door_known(&app.pool, member.as_bytes().as_slice(), door).await?;
     Ok(())
 }
 
@@ -251,15 +239,14 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         .hash();
     let (events, here) = (crate::events::Events::new(1), Some(config.domain.clone()));
     let community = CommunityService::load_space(pool.clone(), events, 0, None, here).await?;
-    let barred = barred(&pool, &community).await?;
-    let barred: Vec<Vec<u8>> = barred.into_iter().collect();
+    let barred = community.banned().await;
     // A device is one, however many sessions it left behind.
     let devices: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (
              SELECT FROM account_sessions s JOIN home_accounts a USING (name)
              WHERE s.expires_at > now() AND a.suspended_at IS NULL
                AND a.identity_key <> ALL($2)
-             GROUP BY s.name, coalesce(s.device_key, s.token_hash)
+             GROUP BY s.name, s.device_key
              HAVING NOT bool_or(s.door_known IS NOT DISTINCT FROM $1)) AS outside",
     )
     .bind(&door)
@@ -286,7 +273,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     // yet.
     let waiting: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM unnest($2::bytea[]) AS bot (key)
-         LEFT JOIN identities i ON i.identity_key = bot.key
+         LEFT JOIN account_chains i ON i.account = bot.key
          WHERE i.door_known IS DISTINCT FROM $1",
     )
     .bind(&door)

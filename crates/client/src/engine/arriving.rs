@@ -20,8 +20,13 @@ impl Engine {
                 }
             }
             Some(E::EntryAppended(entry)) => {
+                let held = self.replay.log.len();
                 let changed = self.take_entry(&entry);
-                self.after_entry(changed);
+                // The log of who was removed by the server's word lacks the
+                // entry that did it, and lists them until it goes on.
+                if !self.removed() || self.replay.log.len() > held {
+                    self.after_entry(changed);
+                }
             }
             Some(E::GroupBehind(b)) => {
                 // Readers changed, or a device that had no key packages of use
@@ -94,13 +99,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
-            Some(E::IdentityUpdated(document)) => {
-                let own = moose_core::identity::verify_document(&document)
-                    .is_ok_and(|d| d.identity_key == self.keys.identity.public());
-                if own {
-                    self.out.tell(Event::OwnDocument { document });
-                }
-            }
+            Some(E::AccountSteps(account)) => self.account_steps_came(&account),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
                     (PublicKey::from_bytes(&a.signer), a.attestation)
@@ -153,6 +152,10 @@ impl Engine {
         // at its epoch others still seal in the group it is to replace.
         let (again, standing) = slot.map_or((false, None), |s| self.groups.standing(s));
         let group = standing.and_then(|g| Some((g, g.channel_epoch(channel)?)));
+        let whose = Whose {
+            log: self.replay.community.as_ref(),
+            accounts: &self.accounts,
+        };
         let mut ch = self.messages.reading(channel);
         if ch.seen(m.id) {
             return;
@@ -207,43 +210,35 @@ impl Engine {
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
             }
             // The server accepted it at the group's epoch then; a commit
-            // ordered after it has since moved this device on. Whoever is
-            // gone sends nothing new.
-            Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
-                Ok(o)
-                    if self.replay.community.as_ref().is_some_and(|c| {
-                        c.is_member(&o.identity)
-                            && c.sender_known(&o.identity, &o.device, m.server_time)
-                    }) =>
-                {
-                    Ok(o)
-                }
-                // Unless they wrote it before they went, and this device
-                // was behind as it came: the server's history shows that.
-                Ok(o)
-                    if !m.control
-                        && o.channel == channel
-                        && sent_by_member(self.replay.community.as_ref(), &o, m.server_time) =>
-                {
-                    ch.read_late(m.id);
-                    return;
-                }
-                _ => Err(false),
-            },
+            // ordered after it has since moved this device on.
+            Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
             Err(EncryptionError::NoEpochKey(_)) => {
                 of_no_key = true;
                 Err(false)
             }
             Err(_) => Err(false),
-        }
-        // Sealed in another channel of the same group: the server moved it.
-        .and_then(|opened| {
-            if opened.channel == channel {
-                Ok(opened)
-            } else {
-                Err(false)
+        };
+        let opened = match opened {
+            Ok(o) if o.channel == channel && whose.lists(&o.identity, &o.device) => Ok(o),
+            // Somebody who is gone, or a device that was taken off, sends
+            // nothing new, though the group has it until somebody takes it
+            // out. What it wrote before that, and this device hears of only
+            // now, the server's history shows.
+            Ok(o) if !m.control && o.channel == channel && whose.wrote(&o, m.server_time) => {
+                ch.read_late(m.id);
+                return;
             }
-        });
+            // The log is read again only up to some entry until the server has
+            // named the groups there, and the group stands at a later one: who
+            // is in it may be among what follows. It waits for that.
+            Ok(o) if o.channel == channel && group.head().map(|h| h.sequence) > whose.head() => {
+                return ch.wait_early(m);
+            }
+            // By a device that isn't the account's it names, or sealed in
+            // another channel of the same group: the server moved it.
+            Ok(_) => Err(false),
+            Err(waits) => Err(waits),
+        };
         match opened {
             Ok(opened) => {
                 ch.see(m.id);

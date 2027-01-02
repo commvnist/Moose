@@ -3,14 +3,14 @@
 
 use moose_core::community::decode_entry;
 use moose_core::encryption::Head;
-use moose_core::keys::{Purpose, SigningKey};
+use moose_core::testing::Person;
 
 use super::*;
 use crate::engine::tests::engine;
 use crate::groups::place::tests::hand_out;
 use crate::names::names_keys::{Read, channel};
 use crate::requests::failed::tests::{failure, told};
-use crate::signing::sign_entry;
+use crate::signing::{sign_entry, steps_for};
 
 /// A slot goes on to its next step only by the answer to the one before:
 /// else a text goes out twice, and the second answer takes the text
@@ -153,78 +153,45 @@ fn texts_waiting_in_a_channel_that_went_away_are_given_back() {
     }
 }
 
-/// The account's document at `version`, with this device in it or another
-/// alone.
-fn document(e: &Engine, version: u64, listed: bool) -> Change {
-    let mut body = pb::IdentityDocument::decode(e.keys().document.body.as_slice()).unwrap();
-    if !listed {
-        let other = moose_core::identity::issue_device_certificate;
-        body.devices = vec![other(
-            &e.keys().identity,
-            SigningKey::generate().public(),
-            "Phone",
-            1,
-        )];
-    }
-    body.version = version;
-    let purpose = Purpose::IdentityDocument;
-    let document = e.keys().identity.sign(purpose, body.encode_to_vec());
-    Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document),
-    })
-}
-
-/// Another device of the account changed its document, which doesn't list
-/// this one: until this one is back in the log, if ever, what waits neither
-/// goes nor is said to be refused, as the channel is open to its writer.
+/// Another device let this one in, and the log hasn't heard of it: until it
+/// has, what waits neither goes nor is said to be refused, as the channel is
+/// open to its writer.
 #[test]
 fn a_text_waits_while_the_log_doesnt_list_its_device() {
-    for refused in [false, true] {
-        let mut r = Read::joined();
-        let (general, now) = (r.channel, r.e.now_ms());
-        let head = r.log().head_sequence;
-        r.e.send_text(general, "still at home", now);
-        if refused {
-            // It was with the server as that heard of the other document.
-            r.send_queued(head).expect("it goes");
-        }
-        r.e.events_mut().clear();
-        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-        let others = document(&r.e, 2, false);
-        r.write(&me, others, None);
-        assert!(!r.e.log_lists_this_device());
-        if refused {
-            let no = failure(ErrorCode::NotPermitted);
-            r.answer(|p| matches!(p, Pending::Send { .. }), no);
-        }
-        r.e.caught_up();
-        r.e.pump();
-        for hour in 1..30 {
-            // Its own document is on its way for that long.
-            r.e.tick(now + hour * 3_600_000);
-        }
-        let sends = |(_, q): &(u64, Request)| matches!(q, Request::SendMessage(_));
-        assert!(!r.requests().iter().any(sends), "{refused}");
-        assert_eq!(told(&mut r), [], "{refused}");
-        let waits = r.e.queued().into_iter().map(|u| u.text.body);
-        assert_eq!(waits.collect::<Vec<_>>(), ["still at home"], "{refused}");
-        // Back in the log, it goes.
-        let own = document(&r.e, 3, true);
-        r.write(&me, own, None);
-        r.e.caught_up();
-        assert!(told(&mut r).is_empty());
-        let head = r.log().head_sequence;
-        let (_, opened) = r.send_queued(head).expect("it goes");
-        assert_eq!(crate::said(&opened.content), "still at home");
+    let (mut r, me) = Read::unlisted();
+    let (general, now) = (r.channel, r.e.now_ms());
+    r.e.events_mut().clear();
+    r.e.send_text(general, "still at home", now);
+    assert!(!r.e.log_lists_this_device());
+    r.e.caught_up();
+    r.e.pump();
+    for hour in 1..30 {
+        // Its own steps are on their way for that long.
+        r.e.tick(now + hour * 3_600_000);
     }
+    let sends = |(_, q): &(u64, Request)| matches!(q, Request::SendMessage(_));
+    assert!(!r.requests().iter().any(sends));
+    assert_eq!(told(&mut r), []);
+    let waits = r.e.queued().into_iter().map(|u| u.text.body);
+    assert_eq!(waits.collect::<Vec<_>>(), ["still at home"]);
+    // In the log, it goes.
+    let own = steps_for(r.log(), &me);
+    r.write(&me, own, None);
+    r.e.caught_up();
+    assert!(told(&mut r).is_empty());
+    let head = r.log().head_sequence;
+    let (_, opened) = r.send_queued(head).expect("it goes");
+    assert_eq!(crate::said(&opened.content), "still at home");
 }
 
-/// The server heard of the other document first: its refusal comes before the
-/// entry that says why.
+/// The server heard first that the device was taken off: its refusal comes
+/// before the entry that says why.
 #[test]
 fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
     for unlisted in [true, false] {
-        let mut r = Read::joined();
+        let mut me = Person::new();
+        let here = me.device.public();
+        let mut r = Read::member(crate::engine::tests::engine_of(&me));
         let (general, now) = (r.channel, r.e.now_ms());
         let head = r.log().head_sequence;
         r.e.send_text(general, "still at home", now);
@@ -240,8 +207,10 @@ fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
         assert_eq!(told(&mut r), [], "{unlisted}");
         assert!(r.e.fetching_entries());
         if unlisted {
-            let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-            r.write(&me, document(&r.e, 2, false), None);
+            me.device = me.add_device();
+            me.remove(&here);
+            let change = steps_for(r.log(), &me);
+            r.write(&me, change, None);
         }
         r.answer(
             |p| matches!(p, Pending::Entries),
@@ -261,14 +230,11 @@ fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
     }
 }
 
-/// Once, after an hour, and no more once the device is listed again.
+/// Once, after an hour, and no more once the device is listed.
 #[test]
 fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
-    let mut r = Read::joined();
+    let (mut r, me) = Read::unlisted();
     let (general, now) = (r.channel, r.e.now_ms());
-    let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-    let others = document(&r.e, 2, false);
-    r.write(&me, others, None);
     r.e.set_signed_in(true);
     let said = |r: &mut Read| {
         let events = std::mem::take(r.e.events_mut());
@@ -282,7 +248,7 @@ fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
         told.push(said(&mut r));
     }
     assert_eq!(told, [0, 0, 1, 0, 0, 0]);
-    let own = document(&r.e, 3, true);
+    let own = steps_for(r.log(), &me);
     r.write(&me, own, None);
     r.e.caught_up();
     r.e.tick(now + 4_000 * 60_000);

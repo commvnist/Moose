@@ -18,7 +18,7 @@ const LINK = "https://here.example/link#0123456789abcdef.0123456789abcdefghijklm
 const home = {
   friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
   address: "ada@here.example", displayName: "Ada", notice: null,
-  passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+  passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
 };
 const screen = {
   ...baseScreen(),

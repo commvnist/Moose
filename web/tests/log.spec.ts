@@ -22,7 +22,7 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/conversation/MemberList.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={whoseRow(m)} className={here", "m.name"],
+  ["/conversation/MemberList.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={m.id} className={here", "m.name"],
   ["/conversation/ChannelList.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
@@ -310,13 +310,11 @@ test("what can't be shown is tried again by every button that says so, and shows
   const home = {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
     ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
 
-  // The notices over the chat, then those that stand by themselves.
-  await set({ home: { ...home, keyDoubts: [null] } });
-  await tried(page.getByText("A notice can't be shown."), () => set({ home }));
+  // The notices over the chat.
   await set({ home: { ...home, passwordChanged: { at: 1, device: null, ids: null } } });
   await tried(page.getByText("A notice can't be shown."), () => set({ home }));
 
@@ -356,11 +354,11 @@ const showWentOn = (page: Page, missing: number) =>
 const NOT_MINE = { id: "1", decides: "owner", owner: "Ada", missing: [], others: 0, also: [], looking: false, readable: true, starting: false, given: false, knewLess: false, notTheOwner: null };
 
 /// Has the view say what is so of a server that went back.
-const wentOnShown = (page: Page) => (wentOn: Record<string, unknown> | null, lost: { joinLost?: boolean; keysLost?: boolean; keysReplaced?: boolean } = {}) =>
+const wentOnShown = (page: Page) => (wentOn: Record<string, unknown> | null, lost: { joinLost?: boolean } = {}) =>
   page.evaluate(
     ([wentOn, lost]) => {
       const { fake } = window as unknown as { fake: Fake };
-      fake.set({ view: { ...fake.screen.view!, joinLost: false, keysLost: false, keysReplaced: false, wentOn: wentOn as never, ...(lost as object) } });
+      fake.set({ view: { ...fake.screen.view!, joinLost: false, wentOn: wentOn as never, ...(lost as object) } });
     },
     [wentOn, lost] as const,
   );
@@ -481,10 +479,6 @@ test("whoever doesn't own the community reads who decides how it goes on, and ha
   await show(null, { joinLost: true });
   await expect(notice).toContainText("from before you joined");
   await look(page, "join-lost");
-  await show(null, { keysLost: true });
-  await expect(notice).toContainText("from before you changed your keys");
-  await show(null, { keysReplaced: true });
-  await expect(page.getByRole("region", { name: "Your keys were changed on this server" })).toContainText("and is there in your place");
   await show(null);
   await expect(region).toHaveCount(0);
 });
@@ -1163,7 +1157,7 @@ test("on a phone a new sign-in is asked about beside what stands open", async ({
       home: {
         ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
         ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null },
-        ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+        ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
         newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null },
       },
     } as never);
@@ -1876,7 +1870,7 @@ test("a member who can't be shown takes only their own row, which says who they 
   await expect(list.locator(".member")).toHaveCount(30);
 });
 
-test("a press on a member counts though their keys changed just now, and their row keeps the focus", async ({ page }) => {
+test("a press on a member counts though their name changed just now, and their row keeps the focus", async ({ page }) => {
   await page.clock.install();
   await open(page, "n=30&members=30");
   await allListed(page, 30);
@@ -1884,28 +1878,28 @@ test("a press on a member counts though their keys changed just now, and their r
   const row = page.locator('aside.members [title="member13@example.com"]');
   const card = page.getByRole("dialog", { name: /^Member 13/ });
   // As their log tells it, with a name or without.
-  const becomes = (id: string, name: string) =>
+  const becomes = (name: string) =>
     page.evaluate(
-      ([id, name]) => {
+      (name) => {
         const { fake } = window as unknown as { fake: Fake };
         const { view } = fake.screen;
         const { community } = view!;
-        const members = community!.members.map((m) => (m.address === "member13@example.com" ? { ...m, id, name, earlier: m.id === id ? m.earlier : [...(m.earlier ?? []), m.id] } : m));
+        const members = community!.members.map((m) => (m.address === "member13@example.com" ? { ...m, name } : m));
         fake.set({ view: { ...view!, community: { ...community!, members } } });
       },
-      [id, name] as const,
+      name,
     );
   const { x, y, width, height } = (await row.boundingBox())!;
   const press = () => page.mouse.click(x + width / 2, y + height / 2);
   await press();
   await comes(pass, () => card.isVisible());
-  for (const id of ["d1".repeat(32), "d2".repeat(32)]) {
+  for (const unnamed of ["someone unnamed", "someone else unnamed"]) {
     await page.keyboard.press("Escape");
     await comes(pass, async () => (await page.getByRole("dialog").count()) === 0);
     await row.focus();
-    await becomes(id, "someone unnamed");
-    await comes(pass, async () => (await row.textContent())!.includes("someone unnamed"));
-    await becomes(id, "Member 13");
+    await becomes(unnamed);
+    await comes(pass, async () => (await row.textContent())!.includes(unnamed));
+    await becomes("Member 13");
     await comes(pass, async () => (await row.textContent())!.includes("Member 13"));
     await expect(row).toBeFocused();
     await press();
@@ -2369,7 +2363,7 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   const home = {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
     ...{ address: "alex@example.com", displayName: "Alex Reyes", notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   };
   const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
   const warned = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.warned);
@@ -2382,8 +2376,8 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   const line = page.locator(".banner", { hasText: text });
 
   const status = { choice: "online", until: null, away: false, line: null, ownText: false, old: [], withheld: [] };
-  await set({ atHome: true, home: { ...home, heardKeys: true }, warning: text, status });
-  await expect(page.getByRole("region", { name: "Did you change your keys?" })).toBeInViewport();
+  await set({ atHome: true, home: { ...home, renewalDue: true }, warning: text, status });
+  await expect(page.getByRole("region", { name: "A device signed out" })).toBeInViewport();
   await expect(line).toHaveCount(0);
   await unseen();
 
@@ -2767,38 +2761,6 @@ test("a reaction by thousands names some of them and says how many more there ar
   const reaction = page.locator(".message", { hasText: "loved" }).locator(".reaction");
   await expect(reaction).toHaveAccessibleName(/^👍, 2000 reactions from .* and 1950 others$/);
   expect((await reaction.getAttribute("title"))!.length).toBeLessThan(5000);
-});
-
-test("a number compared for someone isn't there to mark their new key by, once that changed", async ({ page }) => {
-  await open(page, "n=30");
-  await tell(page, (fake) => {
-    fake.answer({ contactCheck: { number: "11111 22222", qr: "<svg xmlns='http://www.w3.org/2000/svg'/>" } });
-    const { view, messages } = fake.screen;
-    const [me, bea] = view!.community!.members;
-    const conversation = (id: string) => ({
-      key: "with", name: "Bea", kind: "direct", blocked: null, connection: "online", messages: { 1: messages[1] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {},
-      lacking: [], earlier: [], spans: {}, notice: null, replaced: false, joining: null, invited: [], people: {}, host: "a.example",
-      keyChange: null,
-      view: { ...view!, me: me.id, community: { ...view!.community!, members: [me, { ...bea, id }] } },
-    });
-    const home = (id: string) => ({
-      friends: [], requests: [], asked: [], conversations: [], conversation: conversation(id), devices: [], address: "ada@a.example", displayName: "Ada", notice: null,
-      passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
-    });
-    (window as unknown as { keyed: (id: string) => void }).keyed = (id) => fake.set({ atHome: true, home: home(id) as never });
-    (window as unknown as { keyed: (id: string) => void }).keyed("aa".repeat(32));
-  });
-  await page.getByRole("button", { name: /^Verify/ }).first().click();
-  const dialog = page.getByRole("dialog", { name: "Verify Bea" });
-  await expect(dialog.getByText("11111 22222")).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Mark as verified" })).toBeEnabled();
-  await tell(page, (fake) => {
-    fake.lose({ contactCheck: "Not now." });
-    (window as unknown as { keyed: (id: string) => void }).keyed("bb".repeat(32));
-  });
-  await expect(dialog.getByText("Not now.")).toBeVisible();
-  await expect(dialog.getByText("11111 22222")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: "Mark as verified" })).toBeDisabled();
 });
 
 test("Try again in a dialog that failed leaves the focus in the dialog", async ({ page }) => {

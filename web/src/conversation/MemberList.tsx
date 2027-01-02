@@ -96,7 +96,7 @@ export const MemberList = memo(function MemberList({
             {g.runs.map(({ key, from, items }) => {
               const first = before < AT_FIRST;
               before += items.length;
-              return <Run key={key} name={`${g.key} ${key}`} held={!!held && items.some((m) => whoseRow(m) === held)} {...{ from, of: g.count, items, first, together, row }} height={2.5} />;
+              return <Run key={key} name={`${g.key} ${key}`} held={!!held && items.some((m) => m.id === held)} {...{ from, of: g.count, items, first, together, row }} height={2.5} />;
             })}
           </div>
         </section>
@@ -105,11 +105,7 @@ export const MemberList = memo(function MemberList({
   );
 });
 
-/// What the row of `m` is known by, for the focus and for a second press
-/// (ui/presses.ts): it stays theirs as they change their keys.
-const whoseRow = (m: Member) => m.earlier?.[0] ?? m.id;
-
-/// The member in `list` who has the focus, by `whoseRow`.
+/// The member in `list` who has the focus.
 function heldIn(list: HTMLElement | null): string | undefined {
   const at = document.activeElement;
   return at instanceof HTMLElement && list?.contains(at) ? at.dataset.member : undefined;
@@ -135,7 +131,7 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <button data-member={whoseRow(m)} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+    <button data-member={m.id} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
       {far ? (
         inWords(m, contacts.verified.includes(m.id), blocked)
       ) : (

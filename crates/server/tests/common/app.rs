@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use moose_client::{Engine, Event, Intent, Keep, Keys, Notice};
-use moose_core::secrets::Secrets;
 
 use crate::common::*;
 
@@ -47,13 +46,12 @@ pub struct App {
     held: Vec<tokio_tungstenite::tungstenite::Bytes>,
 }
 
-pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
+/// What the person's app holds at their device.
+pub fn keys_of(person: &Person) -> Keys {
     Keys {
-        secrets: Secrets::first(person.identity.to_seed()),
-        identity: SigningKey::from_seed(&person.identity.to_seed()),
-        device: SigningKey::from_seed(&device.to_seed()),
-        document,
-        certificate: issue_device_certificate(&person.identity, device.public(), "Laptop", 1),
+        secrets: person.secrets.clone(),
+        device: same_key(&person.device),
+        account: std::sync::Arc::new(person.state.clone()),
     }
 }
 
@@ -69,8 +67,7 @@ impl App {
         intent: Intent,
         ahead_ms: i64,
     ) -> Self {
-        let keys = keys_of(person, &person.device, person.document(1, vec![]));
-        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
+        let engine = Engine::new(keys_of(person), DOMAIN, intent).unwrap();
         Self::connect(server, engine, ahead_ms).await
     }
 

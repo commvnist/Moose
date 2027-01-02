@@ -88,11 +88,11 @@ impl Engine {
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }
         let listed = self.log_lists_this_device();
-        if self.log_needs_document() && !self.out.requests.queued_identity_update() {
-            // Only devices the log lists can read channels, and a change
-            // another device made (a new or removed device) reaches this
-            // log from whichever of the identity's devices connects.
-            self.queue_document();
+        if self.log_needs_steps() {
+            // Only devices the log lists can read channels, and a step
+            // another device made reaches this log from whichever of the
+            // account's devices connects.
+            self.queue_steps();
         } else {
             self.publish_once_listed();
         }
@@ -111,10 +111,23 @@ impl Engine {
         }
     }
 
-    /// Applies one entry from the server: the next in sequence is replayed,
+    /// As [`Engine::replay_entry`], of an entry that comes from outside. One
+    /// that brings an account dated ahead of this device's clock waits outside
+    /// the log until it no longer is.
+    pub(crate) fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
+        let ahead = decode_entry(entry)
+            .and_then(|e| e.change)
+            .is_some_and(|c| accounts::brings_ahead(&c, self.out.clock.now));
+        match ahead {
+            true => Vec::new(),
+            false => self.replay_entry(entry),
+        }
+    }
+
+    /// Applies one entry of the log: the next in sequence is replayed,
     /// a repeat is ignored, and a gap is filled by fetching.
     /// Returns the channels whose readers it changed.
-    pub(crate) fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
+    pub(crate) fn replay_entry(&mut self, entry: &Signed) -> Vec<Id> {
         // Set aside until the groups' names come, then fetched again.
         if self.layout.pending().is_some() {
             return Vec::new();
@@ -185,18 +198,11 @@ impl Engine {
         self.groups.all_moved_on(self.out.clock.now_ms);
         self.learn_names_keys();
         self.replay.log_moved = true;
-        self.offer_logged_document(&decoded);
-        if let LogEffect::IdentityRotated { old, new } = &effect {
-            self.renamed(*old, *new);
-        }
-        if let LogEffect::IdentityRotated { old, .. } = &effect
-            && *old == self.identity()
-            && let Some(Change::RotateIdentity(pb::RotateIdentity {
-                statement: Some(statement),
-                ..
-            })) = decoded.change.clone()
-        {
-            self.out.tell(Event::KeysChanged { statement });
+        match &decoded.change {
+            Some(Change::Account(a)) => self.logged_account_moved(&a.account),
+            // Who was here before may come back by further steps.
+            Some(Change::Join(_)) => self.logged_account_moved(&decoded.author),
+            _ => {}
         }
         if let LogEffect::MessageDeleted {
             channel,
@@ -260,7 +266,6 @@ impl Engine {
             self.sync_slot(slot);
         }
         self.appended_for_catch_up();
-        self.tell_contested();
         self.tell_restored();
         // Who may be in a call may have changed.
         self.sync_calls();
@@ -288,7 +293,7 @@ impl Engine {
         let first = self.outbox.oldest_text_at(|id| self.reads_texts(id));
         match first.filter(|_| self.member() && !self.log_lists_this_device()) {
             None => self.session.forget_unlisted(),
-            // Its own document may be on its way.
+            // The account's steps may be on their way.
             Some(first) => {
                 let at = first.saturating_add(UNLISTED_MS);
                 let soonest = self.out.clock.now_ms + NAMES_RETRY_MAX_MS;
@@ -300,7 +305,7 @@ impl Engine {
     /// Gives up what waits to be sent in a channel that was deleted, or closed
     /// to this member: nothing would send it any more, or say so. One with the
     /// server now is for its answer to settle. A device the log doesn't list
-    /// for now, as after another one changed the account's document, keeps
+    /// for now, as one the account just let in, keeps
     /// what waits: it goes once the log has this device again. Nor while the
     /// log is still being fetched, which may open the channel again.
     pub(crate) fn give_up_unreadable(&mut self) {
@@ -428,7 +433,7 @@ impl Engine {
         self.layout.reset(mode);
         self.groups.replay_openings();
         for entry in &log {
-            let _ = self.take_entry(entry);
+            let _ = self.replay_entry(entry);
         }
         let me = self.identity();
         self.groups

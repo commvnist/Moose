@@ -1,10 +1,11 @@
-use moose_identity::chain::WAIT;
+use moose_crypto::keys::PublicKey;
+use moose_identity::chain::{AccountState, WAIT};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, AccountStep, AddDevice, DeviceKind};
 
 use super::{Seeds, input};
 use crate::chain::{OTHER, SIGNED, STEP};
-use crate::people::people;
+use crate::people::{self, people, traces};
 
 const T0: u64 = 1_000_000;
 
@@ -14,33 +15,26 @@ fn device(n: usize) -> Vec<u8> {
     people()[n].device.public().to_vec()
 }
 
-fn way(key: Vec<u8>) -> Option<pb::Way> {
-    Some(pb::Way { key, proof: vec![] })
+fn way(key: PublicKey) -> Option<pb::Way> {
+    Some(people::way(&key))
 }
 
-/// Passwords are the recovery keys of others.
-fn password(n: usize) -> Vec<u8> {
-    people()[n + 1].recovery.public().sign_key
+fn password(n: usize) -> PublicKey {
+    people()[n].password.public()
 }
 
-fn recovery(n: usize) -> Vec<u8> {
-    people()[n].next_recovery.public().sign_key
+fn recovery(n: usize) -> PublicKey {
+    people()[n].recovery.signing_key().public()
 }
 
 fn secrets(n: u8) -> Option<pb::Secrets> {
-    Some(pb::Secrets {
-        seal_key: people()[usize::from(n)].recovery.public().seal_key,
-        vault_id: vec![n; 16],
-        kept: vec![n; 32],
-    })
+    Some(traces(&people()[usize::from(n)].secrets, n))
 }
 
 fn add(n: usize, kind: DeviceKind) -> Vec<AddDevice> {
     vec![AddDevice {
-        key: device(n),
-        consent: vec![],
         sealed: vec![7; 73],
-        kind: kind.into(),
+        ..people::adding(&people()[n].device.public(), kind)
     }]
 }
 
@@ -76,9 +70,9 @@ fn letting_in(by: usize, n: usize) -> AccountStep {
     }
 }
 
-fn renewal(signer: usize, approver: Vec<u8>, n: u8) -> AccountStep {
+fn renewal(signer: usize, approver: PublicKey, n: u8) -> AccountStep {
     AccountStep {
-        approver,
+        approver: approver.to_vec(),
         password: way(password(n.into())),
         secrets: secrets(n),
         ..next(signer)
@@ -114,6 +108,13 @@ pub fn chain() -> Seeds {
         secrets: None,
         ..first()
     };
+    let begun = people::step(&first().encode_to_vec(), None).expect("its keys are known");
+    let state = AccountState::begin(&begun).expect("it begins");
+    let renamed = AccountStep {
+        display_name: "Else".into(),
+        ..next(0)
+    };
+    let renamed = people::step(&renamed.encode_to_vec(), Some(&state)).expect("so are its");
     let both = |step: &AccountStep| [(STEP, step.clone()), (OTHER, step.clone())];
     let base = [both(&first()), both(&letting_in(0, 1))].concat();
     vec![
@@ -172,6 +173,33 @@ pub fn chain() -> Seeds {
         (
             "newer",
             steps(&[base, vec![(OTHER, letting_in(0, 2))]].concat()),
+        ),
+        (
+            "ended",
+            steps(&[
+                (STEP, first()),
+                (STEP, letting_in(0, 1)),
+                (
+                    STEP,
+                    AccountStep {
+                        remove: vec![device(1)],
+                        ..next(1)
+                    },
+                ),
+                // It isn't let in again.
+                (STEP, letting_in(0, 1)),
+                (STEP, letting_in(0, 2)),
+            ]),
+        ),
+        (
+            "as it is",
+            input(
+                &[],
+                &[
+                    (SIGNED, begun.encode_to_vec()),
+                    (SIGNED, renamed.encode_to_vec()),
+                ],
+            ),
         ),
         (
             "signed",

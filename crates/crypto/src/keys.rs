@@ -13,30 +13,22 @@ use crate::chance::OsRng;
 /// signed before the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    DeviceCertificate,
-    IdentityDocument,
-    RotationStatement,
-    RecoveryChange,
     LoginChallenge,
     CommunityEntry,
     Attestation,
     Vouch,
     Message,
     InboxItem,
-    MemberProof,
     ServerCard,
     CallAsk,
     CallSetup,
     InviteProof,
     ReportKey,
     BotCard,
-    SessionProof,
     NoticeAnswer,
     HandOver,
-    RecoveryOrder,
     MemberStatus,
-    DeviceOrder,
-    RecoveryAccount,
+    DeviceSignIn,
     AccountStep,
     AccountStepSecond,
     EntrySecond,
@@ -51,30 +43,22 @@ impl Purpose {
     /// never follow the product's name (web/scripts/kept.mjs pins them).
     fn context(self) -> &'static [u8] {
         match self {
-            Purpose::DeviceCertificate => b"moose.v1 device-certificate",
-            Purpose::IdentityDocument => b"moose.v1 identity-document",
-            Purpose::RotationStatement => b"moose.v1 rotation-statement",
-            Purpose::RecoveryChange => b"moose.v1 recovery-change",
             Purpose::LoginChallenge => b"moose.v1 login-challenge",
             Purpose::CommunityEntry => b"moose.v1 community-entry",
             Purpose::Attestation => b"moose.v1 attestation",
             Purpose::Vouch => b"moose.v1 vouch",
             Purpose::Message => b"moose.v1 message",
             Purpose::InboxItem => b"moose.v1 inbox-item",
-            Purpose::MemberProof => b"moose.v1 member-proof",
             Purpose::ServerCard => b"moose.v1 server-card",
             Purpose::CallAsk => b"moose.v1 call-ask",
             Purpose::CallSetup => b"moose.v1 call-setup",
             Purpose::InviteProof => b"moose.v1 invite-proof",
             Purpose::ReportKey => b"moose.v1 report-key",
             Purpose::BotCard => b"moose.v1 bot-card",
-            Purpose::SessionProof => b"moose.v1 session-proof",
             Purpose::NoticeAnswer => b"moose.v1 notice-answer",
             Purpose::HandOver => b"moose.v1 hand-over",
-            Purpose::RecoveryOrder => b"moose.v1 recovery-order",
             Purpose::MemberStatus => b"moose.v1 member-status",
-            Purpose::DeviceOrder => b"moose.v1 device-order",
-            Purpose::RecoveryAccount => b"moose.v1 recovery-account",
+            Purpose::DeviceSignIn => b"moose.v1 device-sign-in",
             Purpose::AccountStep => b"moose.v1 account-step",
             Purpose::AccountStepSecond => b"moose.v1 account-step second",
             Purpose::EntrySecond => b"moose.v1 entry second",
@@ -226,8 +210,8 @@ fn sorted<'a>(a: &'a PublicKey, b: &'a PublicKey) -> [&'a PublicKey; 2] {
 }
 
 /// The safety number two people compare to check that each holds the
-/// other's real identity key: the same for (a, b) and (b, a), and
-/// different once either key changes. 60 decimal digits in 12 groups of
+/// other's real account: the same for (a, b) and (b, a), and
+/// different for any other two. 60 decimal digits in 12 groups of
 /// five; each group is a 5-byte chunk of SHA-512 over a context string
 /// and both keys in byte order, taken modulo 100000, so every digit is
 /// close to uniform.
@@ -343,7 +327,7 @@ impl SigningKey {
 
 /// Who signs what an account says to others: the device whose key signs, and
 /// the account it signs for. Whether the device is the account's, those who
-/// read it look up in the account's identity document.
+/// read it look up in the account's chain.
 #[derive(Clone, Copy, Debug)]
 pub struct Signer<'a> {
     pub account: PublicKey,
@@ -370,13 +354,13 @@ mod tests {
     #[test]
     fn signature_verifies_for_its_own_purpose_only() {
         let key = SigningKey::generate();
-        let signed = key.sign(Purpose::DeviceCertificate, b"body".to_vec());
+        let signed = key.sign(Purpose::AccountStep, b"body".to_vec());
         assert_eq!(
-            key.public().verify(Purpose::DeviceCertificate, &signed),
+            key.public().verify(Purpose::AccountStep, &signed),
             Ok(&b"body"[..])
         );
         assert_eq!(
-            key.public().verify(Purpose::IdentityDocument, &signed),
+            key.public().verify(Purpose::CommunityEntry, &signed),
             Err(KeyError::BadSignature)
         );
     }

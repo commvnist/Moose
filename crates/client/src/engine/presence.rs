@@ -13,15 +13,16 @@ use crate::*;
 fn around<'a>(
     keys: &'a Keys,
     session: &'a Session,
-    community: Option<&'a Community>,
+    (community, accounts): (Option<&'a Community>, &'a Accounts),
     names: &'a Names,
     clock: Clock,
 ) -> Around<'a> {
     Around {
-        me: keys.identity.public(),
+        me: keys.id(),
         device: &keys.device,
         session,
         community,
+        accounts,
         names,
         clock,
     }
@@ -34,7 +35,7 @@ impl Engine {
         let around = around(
             &self.keys,
             &self.session,
-            self.replay.community.as_ref(),
+            (self.replay.community.as_ref(), &self.accounts),
             &self.names,
             self.out.clock,
         );
@@ -169,7 +170,7 @@ impl Engine {
         let around = around(
             &self.keys,
             &self.session,
-            self.replay.community.as_ref(),
+            (self.replay.community.as_ref(), &self.accounts),
             &self.names,
             self.out.clock,
         );

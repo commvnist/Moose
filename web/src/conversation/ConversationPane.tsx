@@ -109,7 +109,7 @@ export function ConversationPane({
       unread={unread}
       peer={
         other
-          ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange, member: other, known: conversation.connection === "online" }
+          ? { identity: other.id, name: conversation.name, contacts, member: other, known: conversation.connection === "online" }
           : null
       }
     />

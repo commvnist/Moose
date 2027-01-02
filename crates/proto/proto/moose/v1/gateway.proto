@@ -13,15 +13,16 @@ syntax = "proto3";
 // GetHead, every 60 seconds.
 package moose.v1;
 
-import "moose/v1/identity.proto";
+import "moose/v1/signed.proto";
+import "moose/v1/account.proto";
 import "moose/v1/community.proto";
 
 // Every frame names the space it is about: 0 is the server's community,
 // any other a conversation hosted beside it. A connection signs in once
 // (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
-  reserved 37, 38, 39, 40, 90, 91;
-  reserved "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports";
+  reserved 15, 37, 38, 39, 40, 90, 91;
+  reserved "publish_identity", "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports";
   uint64 request_id = 1;
   uint64 space = 2;
   oneof request {
@@ -30,7 +31,6 @@ message ClientFrame {
     GetEntries get_entries = 12;
     SubmitEntry submit_entry = 13;
     Attest attest = 14;
-    PublishIdentity publish_identity = 15;
     PreviewInvite preview_invite = 16;
     PublishKeyPackages publish_key_packages = 17;
     ClaimKeyPackage claim_key_package = 18;
@@ -72,6 +72,8 @@ message ClientFrame {
     DropSet drop_set = 132;
     GiveLost give_lost = 140;
     GetLost get_lost = 141;
+    GetSteps get_steps = 150;
+    GiveSteps give_steps = 151;
   }
   reserved 80;
 }
@@ -93,9 +95,15 @@ message Challenge {
 }
 
 // The device signs LoginChallenge { nonce, server_name } with its device
-// key. The identity document must list the device and not revoke it.
+// key. The newest chain of the account that the server holds must list it.
 message Auth {
-  Signed identity_document = 1;
+  reserved 1;
+  reserved "identity_document";
+  bytes account = 6;
+  // Steps of the account's chain that the server lacks: after it was put back
+  // to a backup it may not know this device yet. Left out until the server
+  // says that it holds less (Ready.account_number, Error.account).
+  repeated Signed steps = 7;
   bytes device_key = 2;
   Signed challenge_signature = 3;
   // Whether this person appears offline, for a server that holds nothing
@@ -121,8 +129,8 @@ message LoginChallenge {
 }
 
 message Ready {
-  reserved 6, 7, 26;
-  reserved "superseded", "lost_branch", "takeovers";
+  reserved 6, 7, 26, 27;
+  reserved "superseded", "lost_branch", "takeovers", "keys_replaced";
   bytes session = 1;      // opaque id, for support logs
   bool member = 2;        // false: send a Join entry to become one
   Head head = 3;          // empty before the community is founded
@@ -149,9 +157,6 @@ message Ready {
   // The largest file it takes, in bytes before padding, so that an app needn't
   // work on a larger one first. 0: a server before this field.
   uint64 max_file = 25;
-  // For somebody who is no member by the key they signed in with: that key was
-  // changed for another, which is a member's now.
-  bool keys_replaced = 27;
   // The largest file a library channel takes, in bytes before padding; 0:
   // the server takes no library files.
   uint64 max_library_file = 28;
@@ -164,6 +169,11 @@ message Ready {
   repeated NumbersLost numbers_lost = 31;
   // For members: GetLost has something to give.
   bool lost_given = 32;
+  // The newest step of the account's chain that this server holds: its number,
+  // and the SHA-256 of its body. Who holds another asks for the newer ones
+  // (GetSteps), or gives those the server lacks (GiveSteps).
+  uint32 account_number = 33;
+  bytes account_head = 34;
 }
 
 // A message numbered after `after`, up to and with `through`, is no longer on
@@ -235,8 +245,8 @@ message SubmitEntry {
   // of no member: it counts as if its author had.
   Relay relay = 3;
   // The submitting device's key packages, stored with the entry when it
-  // makes or keeps the submitter a member (a Join, an UpdateIdentity that
-  // lists a new device), so members told of the entry can already add the
+  // makes or keeps the submitter a member (a Join, or steps of
+  // theirs that add a device), so members told of the entry can already add the
   // device to channel groups. Ignored for a relayed entry.
   PublishKeyPackages key_packages = 4;
 }
@@ -244,10 +254,8 @@ message SubmitEntry {
 message Relay {
   bytes attester = 1;
   Signed attestation = 2;
-  // Where the server's record knows the attester by an older key: each
-  // change of keys since, oldest first. Whoever changed their keys after a
-  // backup may be the only one who holds what followed it.
-  repeated RotateIdentity replaced = 3;
+  reserved 3;
+  reserved "replaced";
 }
 
 message EntryAccepted {
@@ -267,8 +275,19 @@ message Attest {
   Signed attestation = 1;
 }
 
-message PublishIdentity {
-  Signed identity_document = 1;
+// Anybody signed in: the steps of `account` after the first `skip`. Answered
+// with Account, without any where the server knows no such account or no more.
+message GetSteps {
+  bytes account = 1;
+  uint32 skip = 2;
+}
+
+// Anybody signed in: steps of an account's chain that the server may lack, as
+// they prove themselves. Answered with Account: what the server holds after the
+// last step that both have, where its chain goes on otherwise or further.
+// STALE_HEAD where the steps begin after what it holds.
+message GiveSteps {
+  Account account = 1;
 }
 
 // Shows what an invite leads to, without joining.
@@ -544,7 +563,7 @@ message SendMessage {
   reserved 40;
   // What lets this message's sender, and nobody else, have the server
   // delete it later: SHA-256("moose.v1 delete-tag" || secret), where
-  // `secret` is made from the sender's identity key and the message's ref
+  // `secret` is made from the sender's account secret and the message's ref
   // (moose-core `deletion`), so any device of theirs can make it again.
   // It names no one and differs for every message. 32 bytes, or empty.
   // Servers give it to no reader.
@@ -876,6 +895,7 @@ message Response {
     CallKeysSent call_keys_sent = 122;
     SetOpened set_opened = 130;
     Sets sets = 131;
+    Account account = 150;
   }
   reserved 80;
 }
@@ -1054,9 +1074,8 @@ message Error {
   string reference = 3; // matches the server's log line
   reserved 90, 91;
   reserved "moved_domain", "moved_space";
-  // With DEVICE_REVOKED at sign-in: the newest document this server knows
-  // of the identity, which leaves the device out. Absent up to 0.6.2.
-  Signed newest_document = 92;
+  reserved 92;
+  reserved "newest_document";
   // With RATE_LIMITED to a change of a group (SubmitCommit) past what one
   // member may make or store: when to come back with one, in milliseconds from now.
   // The change itself is dropped, since the group may move on meanwhile.
@@ -1067,6 +1086,10 @@ message Error {
   // With NOT_FOUND to a message: a file it names isn't an upload it can attach,
   // or not any longer. Uploaded anew, it can go.
   bool files_missing = 95;
+  // With DEVICE_REVOKED at sign-in: the account's whole chain as this server
+  // holds it, which doesn't list the device. The device looks for itself
+  // whether that is so, and hands in what the server lacks.
+  Account account = 96;
 }
 
 enum ErrorCode {
@@ -1097,12 +1120,11 @@ enum ErrorCode {
 }
 
 message Event {
-  reserved 10, 11, 121;
-  reserved "superseded", "lost_branch";
+  reserved 3, 10, 11, 121;
+  reserved "identity_updated", "superseded", "lost_branch";
   oneof event {
     Signed entry_appended = 1;
     AttestationEvent attestation = 2;
-    Signed identity_updated = 3;
     GroupBehind group_behind = 4;
     CommitOrdered commit = 5;
     StoredMessage message = 6;
@@ -1116,13 +1138,15 @@ message Event {
     TokensEnded tokens_ended = 123;
     CallKeysFrom call_keys = 122;
     LostGiven lost_given = 140;
+    // To everybody who shares a space with the account: its newest steps.
+    Account account_steps = 150;
   }
   reserved 80;
 }
 
 // Space 0, to the account's signed-in devices: their home inbox, vault or
-// identity document changed; fetch them (GET /v1/inbox,
-// GET /v1/account/vault, GET /.well-known/moose/id/{name}).
+// chain changed; fetch them (GET /v1/inbox, GET /v1/account/vault,
+// GetSteps).
 message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the

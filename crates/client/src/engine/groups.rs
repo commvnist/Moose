@@ -63,7 +63,7 @@ impl Engine {
         let seen = Seen {
             layout: &self.layout,
             replay: &self.replay,
-            me: self.keys.identity.public(),
+            me: self.keys.id(),
             device: self.device.device_key(),
             now: self.out.clock.now,
         };
@@ -216,10 +216,6 @@ impl Engine {
         self.groups.holds_me(&self.groups_around(), readers)
     }
 
-    pub(crate) fn contested(&self) -> bool {
-        self.groups.contested(&self.groups_around())
-    }
-
     pub(crate) fn outside_paused(&mut self) {
         let (groups, around, out) = self.groups_parts();
         groups.outside_paused(&around, out);
@@ -268,10 +264,6 @@ impl Engine {
         self.groups.restore_noted(groups);
     }
 
-    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
-        self.groups.renamed(old, new);
-    }
-
     pub(crate) fn server_ahead(&self) -> Option<i64> {
         self.groups.server_ahead(&self.groups_around())
     }
@@ -295,16 +287,6 @@ impl Engine {
     pub(crate) fn look_outside(&mut self) {
         let (groups, around, out) = self.groups_parts();
         groups.look_outside(&around, out);
-    }
-
-    pub(crate) fn tell_contested(&mut self) {
-        let (groups, around, out) = self.groups_parts();
-        groups.tell_contested(&around, out);
-    }
-
-    pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
-        let (groups, around, out) = self.groups_parts();
-        groups.tell_unlisted(&around, out, channels);
     }
 
     pub(crate) fn online_changed(&mut self) {
@@ -577,7 +559,7 @@ impl Engine {
         let seen = Seen {
             layout: &self.layout,
             replay: &self.replay,
-            me: self.keys.identity.public(),
+            me: self.keys.id(),
             device: self.device.device_key(),
             now: self.out.clock.now,
         };
@@ -960,6 +942,16 @@ impl Engine {
             // one start of it whoever claims.
             Pending::RestartLease { slot } => {
                 self.restart_claimed(slot, &pb::CommitLease::default())
+            }
+            // Removed since it signed in, by an entry that was set aside until
+            // this was answered: no server gives it that one any more.
+            Pending::Groups
+                if code == ErrorCode::NotAMember
+                    && self.member()
+                    && self.replay.community.is_some()
+                    && !self.join_lost() =>
+            {
+                self.no_longer_member();
             }
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
