@@ -120,7 +120,7 @@ fn of(all: Option<&BTreeMap<Subject, Overwrite>>, subject: &Subject) -> Overwrit
 
 pub(super) fn is_open(invite: &Invite, now: u64) -> bool {
     !invite.revoked
-        && (invite.expires_at == 0 || invite.expires_at > now)
+        && (invite.expires_at == 0 || invite.expires_at >= now)
         && (invite.max_uses == 0 || invite.uses < invite.max_uses)
 }
 
@@ -575,7 +575,11 @@ impl Onward {
             }
             Undue::Grants(bot) => !self.grants_more(bot).is_empty(),
             Undue::Invite(hash) => {
-                let is = |c: &Community| c.invites.get(hash).is_some_and(|i| is_open(i, now));
+                let is = |c: &Community| {
+                    c.invites
+                        .get(hash)
+                        .is_some_and(|i| is_open(i, c.by_day(now)))
+                };
                 is(there) && !is(here)
             }
             Undue::Joining => there.join_policy != here.join_policy,
@@ -662,6 +666,7 @@ impl Onward {
             }
         }
         for (hash, invite) in &there.invites {
+            let now = here.by_day(now);
             if is_open(invite, now) && here.invite_ended(hash, there, &self.base, now) {
                 all.push(Undue::Invite(*hash));
             }

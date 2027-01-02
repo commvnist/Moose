@@ -33,18 +33,40 @@
 //! after the founding changes it.
 //!
 //! What somebody is called here is in the proof alone.
+//!
+//! An entry is dated to the day it was made on, or to that of the one before if
+//! that is later ([`Community::dated`]): to the second, one look at the stored
+//! logs would show which masks changed together, and with which account. So of
+//! two things on one day only their order in one log is known.
+//!
+//! Everybody may invite here, and an invite can't say whom it is for. So each
+//! lets one in and has an end, and none outlasts its maker: it ends when they
+//! go, and when their mask gets another root, as a lost device may have made it.
+
+use moose_identity::proof::{DAY, day_of};
 
 use super::*;
 
 /// The most keys a mask lists at a time: one for each device an account has.
 pub const MAX_MASK_KEYS: usize = moose_identity::chain::MAX_DEVICES;
 
+/// How long an invite among masks works at most, from the day it is made on.
+pub const INVITE_LASTS: u64 = 31 * DAY;
+
+/// Whether an entry dated `at` was made now, by a clock that is off by `slack`
+/// at most. `masks`: in a conversation whose members go by masks.
+pub fn is_of_now(masks: bool, at: u64, now: u64, slack: u64) -> bool {
+    let earliest = now.saturating_sub(slack);
+    let earliest = if masks { day_of(earliest) } else { earliest };
+    (earliest..=now.saturating_add(slack)).contains(&at)
+}
+
 /// A key that a mask lists or did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskKey {
     /// The root that approved it: the proof names it.
     pub root: PublicKey,
-    /// The entry's own time.
+    /// The day the entry is dated to.
     pub added_at: u64,
     /// A [`pb::MaskProof`], sealed for the members.
     pub sealed_proof: Vec<u8>,
@@ -316,10 +338,20 @@ impl Behind {
             Behind::Account(account) => account.had_device(device, at),
             Behind::Mask(mask) => {
                 let left = mask.gone.get(device);
-                mask.keys.contains_key(device)
-                    || left.is_some_and(|left| at <= left.saturating_add(CLOCKS_DIFFER_SECONDS))
+                mask.keys.contains_key(device) || left.is_some_and(|left| at <= self.until(*left))
             }
         }
+    }
+
+    /// The last moment that may be before what the log dates `left`, by clocks
+    /// that differ. Among masks it says the day alone, and what was sent before
+    /// on that day stays theirs.
+    pub(super) fn until(&self, left: u64) -> u64 {
+        let day = match self {
+            Behind::Account(_) => 0,
+            Behind::Mask(_) => DAY - 1,
+        };
+        left.saturating_add(day + CLOCKS_DIFFER_SECONDS)
     }
 
     /// Whether `way` approves for them what is signed at `at`: the password or
@@ -418,6 +450,30 @@ impl Community {
         self.masks.as_ref().map(|masks| &masks.space)
     }
 
+    /// What an entry made `now` and next is dated to. Whoever made the last one
+    /// may have a clock some minutes ahead, and none may be dated before it.
+    pub fn dated(&self, now: u64) -> u64 {
+        self.by_day(now).max(self.head_time)
+    }
+
+    /// `now` as this log's dates are to be compared with it.
+    pub(super) fn by_day(&self, now: u64) -> u64 {
+        match self.masks {
+            Some(_) => day_of(now),
+            None => now,
+        }
+    }
+
+    /// Refuses an entry among masks that says more of its time than the day.
+    pub(super) fn check_day(at: u64) -> Result<(), EntryError> {
+        match at == day_of(at) {
+            true => Ok(()),
+            false => Err(EntryError::Invalid(
+                "an entry among masks is dated to the day",
+            )),
+        }
+    }
+
     /// Who founds a conversation of masks by `found`, made at `at`; and what it
     /// holds of them.
     pub(super) fn founding_mask(
@@ -434,6 +490,7 @@ impl Community {
         if !found.sealed_own_name.is_empty() {
             return Err(EntryError::Invalid(NO_NAMES));
         }
+        Self::check_day(at)?;
         // Without one nobody could read whose mask it is.
         if found.names_key_id.len() != size_of::<KeyId>() {
             return Err(EntryError::Invalid("a conversation names its names key"));
@@ -448,7 +505,7 @@ impl Community {
     }
 
     /// Refuses what has no place where the members go by accounts, or by masks.
-    pub(super) fn check_masks(&self, change: &PbChange) -> Result<(), EntryError> {
+    pub(super) fn check_masks(&self, change: &PbChange, at: u64) -> Result<(), EntryError> {
         if self.masks.is_none() {
             let masked = match change {
                 PbChange::MaskDevices(_) => true,
@@ -467,6 +524,8 @@ impl Community {
             | PbChange::RemoveBot(_)
             | PbChange::TakeOver(_)
             | PbChange::Deputy(_) => Err(EntryError::Invalid(NO_ACCOUNTS)),
+            // Its end would say when it was made.
+            PbChange::Timeout(_) => Err(EntryError::Invalid(ONLY_COMMUNITY)),
             PbChange::SetNickname(_) => Err(EntryError::Invalid(NO_NAMES)),
             PbChange::Join(c) if !c.sealed_name.is_empty() => Err(EntryError::Invalid(NO_NAMES)),
             PbChange::Join(c) if !c.steps.is_empty() => Err(EntryError::Invalid(NO_ACCOUNTS)),
@@ -474,6 +533,15 @@ impl Community {
             PbChange::CreateInvite(c) if c.code_key.is_empty() || !c.invitee.is_empty() => Err(
                 EntryError::Invalid("an invite to a conversation has a code key and names nobody"),
             ),
+            PbChange::CreateInvite(c)
+                if c.max_uses != 1
+                    || c.expires_at != day_of(c.expires_at)
+                    || !(day_of(at)..=day_of(at) + INVITE_LASTS).contains(&c.expires_at) =>
+            {
+                Err(EntryError::Invalid(
+                    "an invite to a conversation lets one in, and ends with a day of the next 31",
+                ))
+            }
             // So it stays one that is joined by invite alone.
             PbChange::SetCommunity(c) if !only_names(c) => Err(EntryError::Invalid(ONLY_NAMES)),
             _ => Ok(()),
@@ -555,6 +623,12 @@ impl Community {
             self.rights = cx.sequence;
             self.names_key_due = true;
         }
+        if !c.new_root.is_empty() {
+            // Whoever knew the last one may have made them, or hold their links,
+            // which carry the names key.
+            self.end_invites_of(&cx.author);
+            self.names_key_due = true;
+        }
         Ok(Effect::MemberChanged(cx.author))
     }
 }
@@ -567,4 +641,5 @@ impl Masks {
 
 const NO_NAMES: &str = "what somebody is called here is in their mask's proof";
 const ACCOUNTS: &str = "the members go by their accounts here";
+const ONLY_COMMUNITY: &str = "only a community has members who are timed out";
 const NO_ACCOUNTS: &str = "the members go by masks here, and nothing names an account";

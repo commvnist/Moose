@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use moose_crypto::keys::PublicKey;
-use moose_identity::chain::AccountState;
-use moose_identity::proof::{ProofError, Told, Whose, whose};
+use moose_identity::proof::{
+    Found, Known, Met, ProofError, Proven, Seat, Told, Whose, check_proof,
+};
 use moose_log::community::{Community, Mask, MaskKey};
 use moose_log::names::PROOF_PLAIN;
 use moose_proto::Message;
@@ -31,38 +32,92 @@ pub fn open_proof(keys: &NamesKeys, sealed: &[u8]) -> Option<MaskProof> {
     MaskProof::decode(plain.as_slice()).ok()
 }
 
+/// The proofs of one conversation, as its app holds them: those that came since
+/// the ones in its log, and whose each mask was found to be.
+#[derive(Debug, Default)]
+pub struct Proofs {
+    /// By the key each is for, the newest alone.
+    later: BTreeMap<PublicKey, MaskProof>,
+    found: Found,
+}
+
+impl Proofs {
+    /// With those that were saved ([`Self::later`]).
+    pub fn holding(later: BTreeMap<PublicKey, MaskProof>) -> Self {
+        Self {
+            later,
+            found: Found::default(),
+        }
+    }
+
+    /// Those that came since, to be saved.
+    pub fn later(&self) -> &BTreeMap<PublicKey, MaskProof> {
+        &self.later
+    }
+
+    /// Takes a newer proof for `key`, listed by the mask `who`, if it is good. One
+    /// that is held stays where it counts still and is the newer.
+    pub fn take(
+        &mut self,
+        log: &Community,
+        who: &PublicKey,
+        key: &PublicKey,
+        proof: MaskProof,
+        known: &Known<'_>,
+        now: u64,
+    ) -> Result<Proven, ProofError> {
+        let space = log.mask_space().ok_or(ProofError::Elsewhere)?;
+        let listed = log.behind(who).and_then(|behind| behind.mask());
+        let listed = listed.and_then(|mask| mask.keys().get(key));
+        let seat = Seat {
+            space: *space,
+            mask: *who,
+            key: *key,
+            root: listed.ok_or(ProofError::Elsewhere)?.root,
+        };
+        let proven = check_proof(&proof, &seat, known, now)?;
+        let held = self.later.get(key);
+        let held = held.and_then(|held| check_proof(held, &seat, known, now).ok());
+        let order = |p: &Proven| (p.number, p.made_at);
+        if held.is_none_or(|held| order(&held) < order(&proven)) {
+            self.later.retain(|key, _| log.lists_any(key));
+            self.later.insert(*key, proof);
+        }
+        Ok(proven)
+    }
+
+    /// Whose the mask `who` is, a member of `log` or one who was. None where
+    /// nobody there goes by that mask.
+    pub fn whose(
+        &mut self,
+        log: &Community,
+        keys: &NamesKeys,
+        who: &PublicKey,
+        known: &Known<'_>,
+        met: Met,
+        now: u64,
+    ) -> Option<Arc<Result<Whose, ProofError>>> {
+        let (space, mask) = (log.mask_space()?, log.behind(who)?.mask()?);
+        let told = told(mask, keys, &self.later);
+        Some(self.found.whose(space, who, &told, known, met, now))
+    }
+}
+
 /// What `mask`'s log tells of its keys, the one it came in with first, and
-/// `later` by the proofs that came since for each key.
-pub fn told(
-    mask: &Mask,
-    keys: &NamesKeys,
-    later: &BTreeMap<PublicKey, Vec<MaskProof>>,
-) -> Vec<Told> {
+/// `later` by the proof that came since for each key.
+fn told(mask: &Mask, keys: &NamesKeys, later: &BTreeMap<PublicKey, MaskProof>) -> Vec<Told> {
     let (first, seat) = mask.first();
     let others = mask.keys().iter().filter(|(key, _)| *key != first);
     let all = [(first, seat)].into_iter().chain(others);
     let told = |(key, seat): (&PublicKey, &MaskKey)| Told {
         key: *key,
         root: seat.root,
+        added_at: seat.added_at,
         listed: mask.keys().contains_key(key),
         in_log: open_proof(keys, &seat.sealed_proof),
-        later: later.get(key).cloned().unwrap_or_default(),
+        later: later.get(key).cloned(),
     };
     all.map(told).collect()
-}
-
-/// Whose the mask `who` is, a member of `log` or one who was. None where
-/// nobody there goes by that mask.
-pub fn whose_mask(
-    log: &Community,
-    keys: &NamesKeys,
-    who: &PublicKey,
-    later: &BTreeMap<PublicKey, Vec<MaskProof>>,
-    known: &dyn Fn(&PublicKey) -> Option<Arc<AccountState>>,
-    now: u64,
-) -> Option<Result<Whose, ProofError>> {
-    let (space, mask) = (log.mask_space()?, log.behind(who)?.mask()?);
-    Some(whose(space, who, &told(mask, keys, later), known, now))
 }
 
 #[cfg(test)]

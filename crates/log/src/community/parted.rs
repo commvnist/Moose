@@ -68,6 +68,7 @@ impl Community {
     /// What was taken away or decided here since `base`, the last state both
     /// records hold, and isn't so in `theirs` at `now`.
     pub fn lacked_by(&self, theirs: &Self, base: &Self, now: u64) -> Vec<Lack> {
+        let now = self.by_day(now);
         let mut lacks = Vec::new();
         self.people_lacked_by(theirs, base, now, &mut lacks);
         self.rights_lacked_by(theirs, base, &mut lacks);

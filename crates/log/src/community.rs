@@ -264,6 +264,7 @@ pub struct Invite {
     pub revoked: bool,
     /// Somebody removed or banned its maker since: it lets nobody in any
     /// more, also once they are unbanned or back ([`Community::maker_out`]).
+    /// Where members go by masks, also where the maker left or got another root.
     pub maker_removed: bool,
     /// The sequence of the entry that created it.
     pub created: u64,
@@ -620,6 +621,9 @@ impl Community {
         }
         if entry.created_at < self.head_time {
             return Err(EntryError::TimeWentBackwards);
+        }
+        if self.masks.is_some() {
+            Self::check_day(entry.created_at)?;
         }
         let brings = self.check_signer(&entry, &author)?;
         let change = entry.change.ok_or(EntryError::Malformed)?;

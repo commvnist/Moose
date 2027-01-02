@@ -43,7 +43,7 @@ pub const MIN_PLAIN: usize = 32;
 /// of steps as long as they get, in an entry of the largest size.
 pub const PROOF_PLAIN: [usize; 5] = [1024, 4 * 1024, 16 * 1024, 64 * 1024, 120 * 1024];
 /// The longest name of a person, in characters.
-pub const MAX_OWN_NAME: usize = 32;
+pub const MAX_OWN_NAME: usize = moose_identity::proof::MAX_NAME;
 /// What a person's name is padded to, whatever its length: room for the
 /// longest, of four bytes a character, and its length.
 const OWN_NAME_PLAIN: usize = 4 + 4 * MAX_OWN_NAME;

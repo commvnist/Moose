@@ -3,8 +3,9 @@
 use super::super::beginning::beginnings;
 use super::*;
 use crate::community::Word;
-use crate::community::masks::MAX_MASK_KEYS;
+use crate::community::masks::{INVITE_LASTS, MAX_MASK_KEYS, is_of_now};
 use crate::community::parted::Lacked;
+use moose_identity::proof::DAY;
 
 const NAMED: [u8; 16] = [7; 16];
 
@@ -22,6 +23,14 @@ fn two() -> (Log, Masked, Masked) {
     let alice = Masked::new();
     log.admit_masked(&owner, &alice);
     (log, owner, alice)
+}
+
+fn time_out_of(mask: &PublicKey) -> PbChange {
+    PbChange::Timeout(pb::Timeout {
+        member: mask.to_vec(),
+        until: 7 * DAY,
+        ..Default::default()
+    })
 }
 
 fn devices(c: pb::MaskDevices) -> PbChange {
@@ -186,7 +195,10 @@ fn a_mask_brings_a_new_root_when_it_takes_another_key_off() {
     let member = &log.state.members[&alice.mask].account;
     assert!(member.was_device(&phone.public()));
     assert!(member.had_device(&phone.public(), log.time));
-    assert!(!member.had_device(&phone.public(), log.time + CLOCKS_DIFFER_SECONDS + 1));
+    // What it sent that day before is theirs, as the log says the day alone.
+    let over = DAY + CLOCKS_DIFFER_SECONDS;
+    assert!(member.had_device(&phone.public(), over - 1));
+    assert!(!member.had_device(&phone.public(), over));
     // The old root counts for nothing, and the new one does.
     let tablet = SigningKey::generate();
     let more = adds(&log, &alice, &[&tablet]);
@@ -385,6 +397,8 @@ fn account_entry_in_a_conversation_is_refused() {
         let mut invite = pb::CreateInvite {
             code_hash: invite_code_hash(b"other").to_vec(),
             code_key: invite_code_key(b"other").public().to_vec(),
+            expires_at: 2 * DAY,
+            max_uses: 1,
             ..Default::default()
         };
         change(&mut invite);
@@ -406,6 +420,13 @@ fn account_entry_in_a_conversation_is_refused() {
         // It would name whom it is for, or let the server use the code.
         invites(|c| c.invitee = SigningKey::generate().public().to_vec()),
         invites(|c| c.code_key.clear()),
+        // It would let in more than one, for ever, or say when it was made.
+        invites(|c| c.max_uses = 0),
+        invites(|c| c.max_uses = 2),
+        invites(|c| c.expires_at = 0),
+        invites(|c| c.expires_at += 1),
+        invites(|c| c.expires_at = INVITE_LASTS + 2 * DAY),
+        time_out_of(&alice.mask),
         PbChange::SetCommunity(pb::SetCommunity {
             join_policy: Some(pb::JoinPolicy::Open as i32),
             ..Default::default()
@@ -583,4 +604,116 @@ fn a_mask_key_taken_off_stays_off_where_records_part() {
     // What was only added goes on from either.
     let before = base.state.behind(&alice.mask).unwrap();
     assert!(before.follows(other) && other.follows(before));
+}
+
+/// Nobody comes back by an invite of their own, nor does a lost device bring
+/// somebody in by one it made.
+#[test]
+fn an_invite_of_a_mask_ends_with_it_and_with_its_root() {
+    let kick = |who: &Masked| {
+        PbChange::Kick(pb::Kick {
+            member: who.mask.to_vec(),
+            ..Default::default()
+        })
+    };
+    let (mut log, owner, alice) = two();
+    log.time = 5 * DAY;
+    let again = Masked::new();
+    let join = log.joining(&alice, &again);
+    let root = Some(&again.root);
+    judged(&log, &again, &again.key, root, join.clone()).unwrap();
+    let ban = PbChange::Ban(pb::Ban {
+        member: alice.mask.to_vec(),
+        ..Default::default()
+    });
+    let leave = PbChange::Leave(pb::Leave {});
+    let next = SigningKey::generate();
+    let ends = [
+        (&owner, None, kick(&alice)),
+        (&owner, None, ban),
+        (&alice, None, leave),
+        (&alice, Some(&alice.root), removes(&[], Some(&next))),
+    ];
+    for (who, by, change) in ends {
+        let mut log = log.clone();
+        log.try_masked(&who.mask, &who.key, by, change).unwrap();
+        assert!(log.state.names_key_due);
+        // The proof of the code names the newest entry.
+        let PbChange::Join(mut join) = join.clone() else {
+            unreachable!()
+        };
+        join.code_proof = log.code_proof(&again.mask);
+        let refused = judged(&log, &again, &again.key, root, PbChange::Join(join));
+        assert_eq!(
+            refused,
+            Err(EntryError::Invalid("the invite is no longer valid"))
+        );
+    }
+    // Another key beside it changes nothing.
+    let phone = SigningKey::generate();
+    let change = adds(&log, &alice, &[&phone]);
+    log.try_masked(&alice.mask, &alice.key, Some(&alice.root), change)
+        .unwrap();
+    let PbChange::Join(mut join) = join else {
+        unreachable!()
+    };
+    join.code_proof = log.code_proof(&again.mask);
+    let join = PbChange::Join(join);
+    // It works through the day it names, and not after.
+    log.time = 12 * DAY + DAY / 2;
+    judged(&log, &again, &again.key, root, join.clone()).unwrap();
+    log.time = 13 * DAY;
+    assert!(is_invalid(judged(&log, &again, &again.key, root, join)));
+}
+
+#[test]
+fn an_entry_among_masks_says_the_day_alone() {
+    let (mut log, _, alice) = two();
+    log.time = 3 * DAY + 5_000;
+    assert_eq!(log.state.dated(log.time), 3 * DAY);
+    let signed = |log: &Log, at| {
+        sign_approved(
+            Signer {
+                account: alice.mask,
+                device: &alice.key,
+            },
+            None,
+            log.state.head_sequence + 1,
+            Some(log.state.head_hash),
+            at,
+            PbChange::Leave(pb::Leave {}),
+            None,
+        )
+    };
+    for at in [3 * DAY + 5_000, 3 * DAY - 1, 1] {
+        let refused = log.state.clone().apply(&signed(&log, at)).map(|_| ());
+        assert!(is_invalid(refused), "{at}");
+    }
+    log.state.clone().apply(&signed(&log, 3 * DAY)).unwrap();
+    // Nor is it dated before the last one.
+    log.state.head_time = 4 * DAY;
+    assert_eq!(log.state.dated(log.time), 4 * DAY);
+    // The founding entry neither.
+    let founder = Masked::new();
+    let first = Log::found_masked(&founder, pb::SpaceKind::Group, NAMED);
+    let (mut entry, _) = open_entry(&first.entries[0]).unwrap();
+    entry.created_at = 1_000;
+    let signed = founder
+        .key
+        .sign(Purpose::CommunityEntry, entry.encode_to_vec());
+    let signed = founder
+        .root
+        .sign_second(Purpose::CommunityEntry, signed)
+        .unwrap();
+    assert!(is_invalid(Community::found(&signed).map(|_| ())));
+    // Where members go by accounts the second stays.
+    let plain = Log::found(&Person::new()).state;
+    assert_eq!(plain.dated(5_000), 5_000);
+
+    // Made now is what says today, or yesterday just after midnight.
+    let of_now = |at, now| is_of_now(true, at, now, 300);
+    assert!(of_now(3 * DAY, 3 * DAY + 80_000));
+    assert!(of_now(2 * DAY, 3 * DAY + 300) && !of_now(2 * DAY, 3 * DAY + 301));
+    assert!(of_now(4 * DAY, 4 * DAY - 300) && !of_now(4 * DAY, 4 * DAY - 301));
+    assert!(is_of_now(false, 700, 1_000, 300) && !is_of_now(false, 699, 1_000, 300));
 }

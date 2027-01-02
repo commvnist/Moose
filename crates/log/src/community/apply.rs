@@ -749,6 +749,7 @@ impl Community {
                     if invite.revoked
                         || (invite.expires_at != 0 && cx.time > invite.expires_at)
                         || (invite.max_uses != 0 && invite.uses >= invite.max_uses)
+                        || (self.masks.is_some() && self.maker_out(invite))
                     {
                         return Err(EntryError::Invalid("the invite is no longer valid"));
                     }
@@ -791,6 +792,9 @@ impl Community {
                     return Err(EntryError::Invalid("the owner cannot leave"));
                 }
                 let effect = self.drop_member(author, false, cx.time);
+                if self.masks.is_some() {
+                    self.end_invites_of(&author);
+                }
                 if author == self.owner {
                     self.pass_ownership();
                 }

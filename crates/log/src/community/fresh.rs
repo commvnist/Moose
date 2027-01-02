@@ -398,8 +398,10 @@ impl Community {
 
     /// Whether whoever made `invite` was removed or banned from this
     /// community since: it lets nobody in then. A group's invites name who
-    /// they are for, whom its owner keeps out apart from who asked them in.
+    /// they are for, whom its owner keeps out apart from who asked them in; but
+    /// not where the members go by masks, and there the replay refuses it too.
     pub fn maker_out(&self, invite: &Invite) -> bool {
-        !self.is_conversation() && (invite.maker_removed || self.bans.contains_key(&invite.creator))
+        (self.masks.is_some() || !self.is_conversation())
+            && (invite.maker_removed || self.bans.contains_key(&invite.creator))
     }
 }

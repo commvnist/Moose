@@ -16,7 +16,9 @@ message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
   bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
   bytes author = 3;          // account of the member who made this entry
-  uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
+  // Unix seconds, as the author's clock saw it. Where members go by masks the
+  // beginning of that day.
+  uint64 created_at = 4;
   bytes device = 5;          // key of the author's device that signed this entry
   // The key that made `Signed.second` over this body; empty where nothing did:
   // the author's password's or recovery key's. An entry that gives power or
@@ -345,6 +347,8 @@ message SetOverwrite {
 
 message CreateInvite {
   bytes code_hash = 1; // SHA-256 of the secret code
+  // Where members go by masks: the beginning of the last day it works, at most
+  // 31 days on, and one use.
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
   bytes invitee = 4;     // an account: only it may join with this invite; empty: anyone
