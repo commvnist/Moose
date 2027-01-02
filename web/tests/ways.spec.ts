@@ -43,7 +43,6 @@ test.beforeAll(async () => {
       return asked;
     },
   };
-  // As from another site: what the wall answers can't be read.
   global.fetch = async (url: string, init: RequestInit = {}) => {
     const { host, pathname } = new URL(url);
     const there = servers.get(host);
@@ -53,8 +52,7 @@ test.beforeAll(async () => {
     if (first) return first;
     const door = pathname.match(/^\/([0-9a-f]{32})\//)?.[1];
     if (door && there.doors.includes(door)) return new Response(pathname.endsWith("/enter") ? null : "ok", { status: pathname.endsWith("/enter") ? 204 : 200 });
-    if (init.mode === "no-cors") return new Response("");
-    throw new TypeError("closed");
+    return new Response("", { status: 404 });
   };
   ways = await import("../src/shared/ways");
 });

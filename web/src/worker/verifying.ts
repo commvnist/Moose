@@ -21,14 +21,6 @@ import { checkKeysSoon, keyChecks } from "./keyDoubts";
 import { blocked, FOLLOW_FOR_MS, strict } from "./people";
 import { conn, findSpace, me, saved } from "./state";
 
-/// The name a community view shows for whichever of `identities`
-/// (base64url) is a member of it.
-export function memberName(view: View | null, ...identities: string[]): string | null {
-  const hexes = identities.map(hexOf);
-  const m = view?.community?.members.find((m) => hexes.includes(m.id));
-  return m ? m.nickname || m.name : null;
-}
-
 export function isVerified(identity: string): boolean {
   return present(saved?.verified ?? []).some((v) => v.identity === identity && !v.changedTo);
 }

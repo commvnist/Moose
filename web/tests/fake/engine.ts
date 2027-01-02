@@ -204,7 +204,7 @@ class Engine {
   set_document() {}
   set_sealed_sending() {}
   set_profile_key() {}
-  set_member_profile() {}
+  set_secrets() {}
   settle_doubt(member: string, held: string, other: string, newer: boolean) {
     const members = (this.community.members ?? []) as { id: string; identity: string; keysChanged?: string | null; doubt?: { held: { key: string }; seen: { key: string }[] } | null; was?: string[] }[];
     const them = members.find((m) => m.id === member);
@@ -363,10 +363,6 @@ class Engine {
   call_room_unseen() {}
   /// It wakes for nothing.
   next_wakeup(): number | undefined {
-    return undefined;
-  }
-  /// Its server isn't private.
-  door(): string | undefined {
     return undefined;
   }
   /// Counted, by space, where the worker can read it (`keptOpen`).
@@ -541,7 +537,6 @@ export const attachment_keys = () => JSON.stringify({ key: "its key", secret: "s
 export const attachment_padme = (size: number) => size;
 export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
-export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
 export const without_device = () => "AA";
 /// A PIN's secret says the PIN, and is as quickly had.
@@ -573,14 +568,11 @@ export const vault_join = (_key: string, pieces: string) => {
   const given = JSON.parse(pieces) as { name: string; sealed: string }[];
   return JSON.stringify({ items: given.map(({ name, sealed }) => ({ ...(readAgain(sealed) as object), pieces: [name] })), unopened: [] });
 };
-export const open_inbox_item = (_identity: string, item: string) => JSON.stringify(readAgain(item));
-export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string, door?: string) =>
-  readable({ id, recipient, kind: JSON.parse(kind), door: door ?? null });
+export const open_inbox_item = (item: string) => JSON.stringify(readAgain(item));
+export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string) =>
+  readable({ id, recipient, kind: JSON.parse(kind) });
 /// A card is its own JSON.
 export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
-export const merge_servers = (list: string) => list;
-export const mark_server = (list: string, server: string, present: boolean, now: number) =>
-  JSON.stringify([...JSON.parse(list).filter((e: { server: string }) => e.server !== server), { server, addedAt: now, ...(present ? {} : { left: true }) }]);
 export const invite_id = (code: string) => `id of ${code}`;
 /// Only where a test has it (`marks`): one needs it to fail.
 export const mark_entry = (list: string, key: string, id: string, present: boolean, now: number, extra: string) => {

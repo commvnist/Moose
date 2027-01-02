@@ -4452,14 +4452,9 @@ function close(c: Conn) {
 /// A server's refusals that pass by themselves, and those of a banned
 /// account. The texts are matched, as a refusal carries nothing else.
 const PASSING = /^Slow down|^Too many connections are open from your network/;
-/// In the reason a server closed a connection for, that its own network
-/// filled the places, not everyone (crates/server/src/gateway.rs holds its
-/// reasons to this).
 /// How long a join is tried that gets no connection: 40 people who open one
 /// link behind one address get in some at a time.
 const JOIN_TRIED_MS = 3 * 60_000;
-/// How long someone out of a community waits to connect there again, once
-/// its server had no place.
 /// Of a device whose clock is off, which passes once it is set right.
 const CLOCK_OFF = /^Your device's clock is /;
 /// How long after such a refusal a device joins again by itself.

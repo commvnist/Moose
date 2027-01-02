@@ -24,7 +24,7 @@ const urlOf = (db: string) => `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\
 /// A notice shown to somebody: over the app, or in the chat called `at`.
 type Told = { who: string; day: number; text: string; at: string; beside: string };
 
-/// Servers that reach each other, on one clock, and what their people were told.
+/// Servers on one clock, and what their people were told.
 class World {
   day = 0;
   watching = false;
@@ -321,17 +321,6 @@ const opens = async (page: Page, conversation: RegExp) => {
   await chats(page).getByRole("button", { name: conversation }).click({ timeout: 60_000 });
 };
 
-/// Has `page`, at home elsewhere, join by `invite`.
-async function comes(page: Page, invite: string, community: string) {
-  await page.getByRole("button", { name: "Add a server" }).click();
-  await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByRole("button", { name: "Join with the account you have" }).click();
-  await page.getByRole("dialog", { name: `Join ${community}` }).getByRole("button", { name: `Join ${community}` }).click();
-  await rail(page, new RegExp(`^${community}`)).click({ timeout: 60_000 });
-  await expect(box(page)).toBeVisible({ timeout: 60_000 });
-}
-
 async function befriend(asks: Page, address: string, accepts: Page, asker: string, name: string) {
   await opens(asks, /^Friends/);
   await asks.getByLabel("Add a friend by their address").fill(address);
@@ -419,21 +408,17 @@ const ARRIVES_MS = 5_000;
 /// What a new account is reminded of until it is done or put off.
 const REMINDERS = /^(Finish setting up|Recovery key) /;
 
-test("a quiet month in a group across two servers brings no security notice but the questions meant for it", async ({ browser }) => {
+test("a quiet month in a group brings no security notice but the questions meant for it", async ({ browser }) => {
   test.setTimeout(900_000);
   const late: string[] = [];
   const world = new World(browser);
   try {
-    const [a, b] = [await world.server("qa", 342), await world.server("qb", 343)];
-    await Promise.all([a.start(), b.start()]);
-    const [ada, ben] = await Promise.all([a.founded("Book club", "Ada"), b.founded("Bens place", "Ben")]);
+    const a = await world.server("qa", 342);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
     const invite = await inviteOf(ada);
-    await comes(ben, invite, "Book club");
-    // From another server, he has a name here once he wrote.
-    await says(ben, "hello, Ben here");
-    await expect(said(ada, "hello, Ben here")).toBeVisible({ timeout: 30_000 });
-    const cleo = await a.joined(invite, "Book club", "Cleo");
-    await befriend(ada, `ben@${b.host}`, ben, "Ada", "Ben");
+    const [ben, cleo] = [await a.joined(invite, "Book club", "Ben"), await a.joined(invite, "Book club", "Cleo")];
+    await befriend(ada, `ben@${a.host}`, ben, "Ada", "Ben");
     await befriend(ada, `cleo@${a.host}`, cleo, "Ada", "Cleo");
     await ada.getByRole("button", { name: "Start a group" }).click();
     const dialog = ada.getByRole("dialog", { name: "Start a group" });
@@ -495,7 +480,7 @@ test("a quiet month in a group across two servers brings no security notice but 
           there.map(async (who) => {
             const from = Date.now();
             // Where only two write, the third opens it at the next place.
-            if (world.day !== opened[who]) await people[who].goto(who === "Ben" ? b.origin : a.origin);
+            if (world.day !== opened[who]) await people[who].goto(a.origin);
             opened[who] = world.day;
             await place.open(people[who], who);
             await expect(box(people[who], place.box(who))).toBeVisible({ timeout: 30_000 });
@@ -710,14 +695,14 @@ test("whoever is banned is still called by their name among the bans, the links 
 test("a server that gives another key for a friend is found out", async ({ browser }) => {
   test.setTimeout(240_000);
   const world = new World(browser);
-  // It says it is Ada's home, and has an Ada of its own.
+  // One that says it is that server, and has an Ada of its own.
   const posing = await world.server("kposing", 349, "ka");
   try {
-    const [a, b] = [await world.server("ka", 347), await world.server("kb", 348)];
-    await Promise.all([a.start(), b.start(), posing.start()]);
-    const [ada, ben] = await Promise.all([a.founded("Book club", "Ada"), b.founded("Bens place", "Ben")]);
+    const a = await world.server("ka", 347);
+    await Promise.all([a.start(), posing.start()]);
+    const ada = await a.founded("Book club", "Ada");
+    const ben = await a.joined(await inviteOf(ada), "Book club", "Ben");
     await posing.founded("Book club", "Ada");
-    await comes(ben, await inviteOf(ada), "Book club");
     await befriend(ben, `ada@${a.host}`, ada, "Ben", "Ada");
     world.watching = true;
     const other = Buffer.from(await (await fetch(`http://127.0.0.1:${posing.port}/.well-known/moose/id/ada`)).arrayBuffer());

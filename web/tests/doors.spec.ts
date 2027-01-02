@@ -131,9 +131,6 @@ test.afterAll(async () => {
   await Promise.all([hidden?.stop(), open?.stop()]);
 });
 
-/// The browsers that tried the private server's door.
-const heard = new Set<BrowserContext>();
-
 /// What a browser asked of anyone but the door's own server, and logged.
 const told: string[] = [];
 
@@ -141,7 +138,6 @@ async function browserOf(browser: Browser): Promise<BrowserContext> {
   const context = await browser.newContext({ serviceWorkers: "allow", ignoreHTTPSErrors: true });
   const holds = (text: string) => text.includes(FIRST) || text.includes(SECOND);
   context.on("request", (request) => {
-    if (request.url() === `https://hidden.localhost/${FIRST}/enter`) heard.add(context);
     const elsewhere = new URL(request.url()).host !== "hidden.localhost" && holds(request.url());
     if (elsewhere || holds(request.headers().referer ?? "")) told.push(`asked ${request.url()}`);
   });
@@ -339,7 +335,6 @@ test("people of a private server sign up, link a device, share files and calls, 
   expect(told).toEqual([]);
 });
 
-const THIRD = "33333333333333333333333333333333";
 const toHome = (page: Page) =>
   page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
 const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
@@ -366,89 +361,6 @@ async function direct([page, from]: [Page, string], [reader, whom]: [Page, strin
   await expect(reader.getByRole("log", { name: `Messages in ${from}` }).getByText(text)).toBeVisible({ timeout: 60_000 });
 }
 
-test("a friend elsewhere answers someone on a private server, hears of its new link, and two private servers' people talk", async ({ browser }) => {
-  test.skip(!CHROMIUM, ONE_ADDRESS);
-  test.setTimeout(300_000);
-  await Promise.all([hidden.stop(), open.stop()]);
-  hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
-  open = new Site("open.localhost", "127.0.0.2", PORT + 21);
-  const [adas, eves, beas] = [await browserOf(browser), await browserOf(browser), await browserOf(browser)];
-  const [ada, eve, bea] = [await adas.newPage(), await eves.newPage(), await beas.newPage()];
-  const tried = new Set<string>();
-  eves.on("request", (r) => r.url().startsWith("https://hidden.localhost/") && tried.add(r.url()));
-  // What Eve's app has read of its inbox, it deletes there.
-  let read = 0;
-  eves.on("request", (r) => void (r.method() === "DELETE" && /\/v1\/inbox\/\d+$/.test(r.url()) && read++));
-  // What goes through the other server names no door.
-  adas.on("request", (r) => {
-    if (r.url().startsWith("https://open.localhost/") && /1{32}|2{32}/.test(r.postData() ?? "")) told.push(`sent ${r.url()}`);
-  });
-  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
-  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
-  const invite = await inviteFrom(ada);
-
-  // The one who accepts hosts the conversation: on Eve's server, so that
-  // she has only Ada's word for the way to Ada's.
-  await befriend(ada, eve, "eve@open.localhost", "Ada");
-  await direct([ada, "Ada"], [eve, "Eve"], "from behind the wall");
-  await direct([eve, "Eve"], [ada, "Ada"], "and back");
-  expect(tried).toContain(`https://hidden.localhost/${FIRST}/enter`);
-
-  const before = read;
-  await hidden.run({ door: SECOND, before: FIRST, private: true });
-  await expect.poll(() => read, { timeout: 90_000 }).toBeGreaterThan(before);
-  // The door she has does until it ends; then she gets in by the new one.
-  expect([...tried].filter((url) => url.includes(SECOND))).toEqual([]);
-  await hidden.run({ door: SECOND, private: true });
-  await eve.reload();
-  // Her app asks Ada's server only once it needs it: here, for an address.
-  await toHome(eve);
-  await chats(eve).getByRole("button", { name: /^Friends/ }).click();
-  await eve.getByLabel("Add a friend by their address").fill("ada@hidden.localhost");
-  await eve.getByRole("button", { name: "Send request" }).click();
-  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 30_000 }).toBe(true);
-  await chats(eve).getByRole("button", { name: /^Ada/ }).first().click();
-
-  // A new device of Eve's has it from her account.
-  const code = await accountCode(eve);
-  const another = await browserOf(browser);
-  const asked = new Set<string>();
-  another.on("request", (r) => asked.add(r.url()));
-  const tablet = await another.newPage();
-  await tablet.goto(`${open.origin}/`);
-  await tablet.getByLabel("Your name here").fill("eve");
-  await tablet.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
-  await signInCode(tablet, code);
-  await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
-  await toHome(tablet);
-  await chats(tablet).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
-  await direct([tablet, "Eve"], [ada, "Ada"], "from a new device");
-  await expect.poll(() => asked.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 60_000 }).toBe(true);
-  expect(asked).not.toContain(`https://hidden.localhost/${FIRST}/enter`);
-
-  // Eve's server turns private too, and Ada hears its door from her.
-  await open.run({ door: THIRD, private: true });
-  await direct([eve, "Eve"], [ada, "Ada"], "now behind one as well");
-  await direct([ada, "Ada"], [eve, "Eve"], "still here");
-
-  // Someone else of Ada's server has the link of Eve's, and asks her.
-  await bea.goto(invite.replace(FIRST, SECOND));
-  await bea.getByLabel("What should people call you?").fill("Bea");
-  await bea.getByLabel("Choose a password").fill("correct horse battery");
-  await bea.getByRole("button", { name: /^Join/ }).last().click();
-  await expect(box(bea)).toBeVisible({ timeout: 60_000 });
-  await bea.getByRole("button", { name: "Add a server" }).click();
-  const add = bea.getByRole("dialog", { name: "Add a server" });
-  await add.getByLabel("Invite link").fill(`https://open.localhost/${THIRD}/`);
-  await add.getByRole("button", { name: "Continue" }).click();
-  await expect(add).toContainText("You can now add friends there by their address.", { timeout: 15_000 });
-  await add.getByRole("button", { name: /Close|Cancel/ }).first().click();
-  await befriend(bea, eve, "eve@open.localhost", "Bea");
-  await direct([bea, "Bea"], [eve, "Eve"], "between two walls");
-  await direct([eve, "Eve"], [bea, "Bea"], "heard");
-  expect(told).toEqual([]);
-});
-
 /// The door the app keeps for its own server.
 const ownDoor = (page: Page) =>
   page.evaluate(
@@ -465,12 +377,11 @@ const ownDoor = (page: Page) =>
       }),
   );
 
-test("a server that isn't private shows no door, and someone from another server still gets in once it is", async ({ browser }) => {
+test("a server that isn't private shows no door, and its members and friends still get in once it is", async ({ browser }) => {
   test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(240_000);
-  await Promise.all([hidden.stop(), open.stop()]);
+  await hidden.stop();
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
-  open = new Site("open.localhost", "127.0.0.2", PORT + 21);
   const setup = await hidden.run({ door: FIRST, private: false });
   const owner = await (await browserOf(browser)).newPage();
   await found(owner, setup, "Night owls", "Ada");
@@ -483,178 +394,38 @@ test("a server that isn't private shows no door, and someone from another server
 
   const eves = await browserOf(browser);
   const eve = await eves.newPage();
-  await found(eve, await open.run({ door: "33333333333333333333333333333333", private: false }), "Day birds", "Eve");
-  await eve.getByRole("button", { name: "Add a server" }).click();
-  await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
-  await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-  await eve.getByRole("button", { name: "Join with the account you have" }).click();
-  await eve.getByRole("dialog", { name: "Join Night owls" }).getByRole("button", { name: "Join Night owls" }).click();
-  await expect(eve.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible({ timeout: 60_000 });
-  await send(eve, "from elsewhere");
-  await expect(log(owner).getByText("from elsewhere")).toBeVisible({ timeout: 30_000 });
-  // As a member she is told the door, before it is needed.
-  await expect.poll(() => heard.has(eves), { timeout: 30_000 }).toBe(true);
+  await eve.goto(invite);
+  await eve.getByLabel("What should people call you?").fill("Eve");
+  await eve.getByLabel("Choose a password").fill("correct horse battery");
+  await eve.getByRole("button", { name: /^Join/ }).last().click();
+  await send(eve, "from the open");
+  await expect(log(owner).getByText("from the open")).toBeVisible({ timeout: 30_000 });
+  await befriend(eve, owner, "ada@hidden.localhost", "Eve");
+  await direct([eve, "Eve"], [owner, "Ada"], "between us");
+  // As a member Eve is told the door, before it is needed.
+  await expect.poll(() => ownDoor(eve), { timeout: 30_000 }).toBe(FIRST);
   await controlled(eve);
-
-  // The window of a move opens at the click, however slow that server is to
-  // answer: a browser blocks one that comes later.
-  await eve.evaluate(() => {
-    const post = Worker.prototype.postMessage;
-    Worker.prototype.postMessage = function (this: Worker, ...sent: any[]) {
-      const now = () => post.apply(this, sent as [any]);
-      if (JSON.stringify(sent[0]).includes('"linkTo"')) setTimeout(now, 6_000);
-      else now();
-    };
-    let clicked = 0;
-    addEventListener("click", () => (clicked = performance.now()), true);
-    window.open = () => {
-      document.title = performance.now() - clicked < 1_000 ? "opened at the click" : "opened late";
-      return null;
-    };
-  });
-  await eve.getByRole("button", { name: "Settings", exact: true }).click();
-  const moving = eve.getByRole("dialog", { name: "Settings", exact: true });
-  await moving.getByRole("button", { name: "Account", exact: true }).click();
-  await moving.getByRole("button", { name: "Move home…" }).click();
-  await eve.getByRole("button", { name: "Make this my home" }).click();
-  const agreeing = eve.getByRole("dialog", { name: /^Make .* your home\?$/ });
-  await agreeing.getByLabel("Your password").fill("correct horse battery", { timeout: 15_000 });
-  await agreeing.getByRole("button", { name: "Next" }).click();
-  await agreeing.getByRole("button", { name: "Hand over my account" }).click({ timeout: 15_000 });
-  await expect(eve).toHaveTitle(/^opened/, { timeout: 15_000 });
-  expect(await eve.title()).toBe("opened at the click");
-
   await eve.close();
+
   await hidden.run({ door: FIRST, private: true });
   const again = await eves.newPage();
-  await again.goto(open.origin);
+  await again.goto(hidden.origin);
   await again.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Night owls/ }).click({ timeout: 30_000 });
-  await expect(again.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible();
   await send(again, "through the door");
+  await toHome(again);
+  await chats(again).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 30_000 });
+  await direct([again, "Eve"], [owner, "Ada"], "and here too");
+  await owner.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Night owls/ }).click();
   await expect(log(owner).getByText("through the door")).toBeVisible({ timeout: 60_000 });
-  // The invite she can make there now has it; one from before is of no use.
-  expect(told).toEqual([]);
-
-  // Someone else joins there from the address the apps make of an invite.
-  const code = new URL(invite).hash.slice(1);
-  const finns = await browserOf(browser);
-  const finn = await finns.newPage();
-  await again.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Day birds/ }).click();
-  await finn.goto(await inviteFrom(again));
-  await finn.getByLabel("What should people call you?").fill("Finn");
-  await finn.getByLabel("Choose a password").fill("correct horse battery");
-  await finn.getByRole("button", { name: /^Join/ }).last().click();
-  // An invite's page has the community's name too; only the app has this.
-  await expect(box(finn)).toBeVisible({ timeout: 60_000 });
-  await finn.goto(`${open.origin}/join?server=hidden.localhost#${code}!${FIRST}`);
-  await finn.getByRole("dialog", { name: "Join Night owls" }).getByRole("button", { name: "Join Night owls" }).click({ timeout: 30_000 });
-  await expect(finn.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible({ timeout: 60_000 });
-  plain(finn);
+  plain(again);
   expect(told).toEqual([]);
 });
 
-const rail = (page: Page, name: RegExp) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name });
-async function goesTo(page: Page, name: string) {
-  await rail(page, new RegExp(`^${name}`)).click({ timeout: 60_000 });
-  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 30_000 });
-}
-async function adds(page: Page, invite: string, name: string) {
-  await page.getByRole("button", { name: "Add a server" }).click();
-  await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
-  await page.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-  await page.getByRole("button", { name: "Join with the account you have" }).click();
-  await page.getByRole("dialog", { name: `Join ${name}` }).getByRole("button", { name: `Join ${name}` }).click();
-  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 60_000 });
-}
 /// A new server in place of the one tests before this used.
 async function anew(site: Site): Promise<Site> {
   await site.stop();
   return site === hidden ? new Site("hidden.localhost", "127.0.0.1", PORT + 20) : new Site("open.localhost", "127.0.0.2", PORT + 21);
 }
-test("an account moves its home from a private server to another one, signs in at the old one to have it back, and gets into both communities each time", async ({ browser }) => {
-  test.skip(!CHROMIUM, ONE_ADDRESS);
-  test.setTimeout(300_000);
-  hidden = await anew(hidden);
-  open = await anew(open);
-  told.length = 0;
-  const owners = await browserOf(browser);
-  const ada = await owners.newPage();
-  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
-  const invite = await inviteFrom(ada);
-  const eve = await (await browserOf(browser)).newPage();
-  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
-  await adds(ada, await inviteFrom(eve), "Day birds");
-  await send(ada, "from the private server");
-  await expect(log(eve).getByText("from the private server")).toBeVisible({ timeout: 60_000 });
-  const bea = await (await browserOf(browser)).newPage();
-  await bea.goto(invite);
-  await bea.getByLabel("What should people call you?").fill("Bea");
-  await bea.getByLabel("Choose a password").fill("correct horse battery");
-  await bea.getByRole("button", { name: /^Join/ }).last().click();
-  await expect(box(bea)).toBeVisible({ timeout: 60_000 });
-
-  /// Moves the account of `page` to the only server offered.
-  const moves = async (page: Page, to: Site) => {
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Account", exact: true }).click();
-    await page.getByRole("button", { name: "Move home…" }).click();
-    const dialog = page.getByRole("dialog", { name: "Move home" });
-    await dialog.getByRole("button", { name: "Make this my home" }).click();
-    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
-    await agreeing.getByLabel("Your password").fill("correct horse battery");
-    await agreeing.getByRole("button", { name: "Next" }).click();
-    const [moving] = await Promise.all([
-      page.context().waitForEvent("page"),
-      agreeing.getByRole("button", { name: "Hand over my account" }).click(),
-    ]);
-    await moving.getByRole("button", { name: "Move it here" }).click({ timeout: 30_000 });
-    await moving.getByLabel("Choose a password").fill("correct horse battery staple", { timeout: 30_000 });
-    await moving.getByRole("button", { name: "Move here" }).click();
-    await expect(rail(moving, /^Night owls/)).toBeVisible({ timeout: 60_000 });
-    plain(moving);
-    await expect(dialog.getByRole("status")).toContainText(`It's ada@${to.name} now.`, { timeout: 60_000 });
-    await dialog.getByRole("button", { name: "Done" }).click();
-    await closeSettings(page);
-    return moving;
-  };
-  /// `page` writes in the communities, and somebody in each reads it.
-  const writes = async (page: Page, text: string, places = ["Night owls", "Day birds"]) => {
-    for (const name of places) {
-      const reader = name === "Night owls" ? bea : eve;
-      await goesTo(page, name);
-      await send(page, `${text}, ${name}`);
-      await expect(log(reader).getByText(`${text}, ${name}`)).toBeVisible({ timeout: 60_000 });
-    }
-  };
-  const signsIn = async (link: string, code: string, password = "correct horse battery staple") => {
-    const page = await (await browserOf(browser)).newPage();
-    await page.goto(link);
-    await page.getByLabel("Your name here").fill("ada");
-    await page.getByRole("textbox", { name: "Password" }).fill(password);
-    await signInCode(page, code);
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(rail(page, /^Day birds/)).toBeVisible({ timeout: 60_000 });
-    return page;
-  };
-
-  // The password at the home she leaves keeps its code.
-  const first = await accountCode(ada);
-  const away = await moves(ada, open);
-  await writes(away, "moved out");
-  // The page left behind sends nothing to the home it had.
-  await writes(ada, "on the page left behind", ["Day birds"]);
-  // A device that was never at the private server.
-  await writes(await signsIn(`${open.origin}/`, await accountCode(away)), "from a new device");
-
-  // Back at the server she left she has an account: signing in to it, with
-  // the password it has, makes it her home again.
-  const back = await signsIn(`${hidden.origin}/${FIRST}/`, first, "correct horse battery");
-  await expect(back.locator(".me-open")).toContainText("ada@hidden.localhost", { timeout: 60_000 });
-  await writes(back, "moved back");
-  // The page at the home in between goes on in both.
-  await writes(away, "from the home in between");
-  expect(told).toEqual([]);
-});
 
 test("a file chosen while the server is away waits in the message, and goes with it once the server is back", async ({ browser }) => {
   test.skip(!CHROMIUM, ONE_ADDRESS);
@@ -686,7 +457,6 @@ test("with the app closed, a push from a private server shows, and a click on it
   test.skip(!CHROMIUM, "a push is handed over by Chromium's own tools");
   test.setTimeout(240_000);
   hidden = await anew(hidden);
-  open = await anew(open);
   told.length = 0;
   const context = await browserOf(browser);
   await context.grantPermissions(["notifications"], { origin: hidden.origin });
@@ -707,19 +477,21 @@ test("with the app closed, a push from a private server shows, and a click on it
       return made as PushSubscription;
     };
   });
-  const ada = await context.newPage();
-  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
-  await controlled(ada);
   const eve = await (await browserOf(browser)).newPage();
-  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
-  await adds(ada, await inviteFrom(eve), "Day birds");
+  await found(eve, await hidden.run({ door: FIRST, private: true }), "Night owls", "Eve");
+  const ada = await context.newPage();
+  await ada.goto(await inviteFrom(eve));
+  await ada.getByLabel("What should people call you?").fill("Ada");
+  await ada.getByLabel("Choose a password").fill("correct horse battery");
+  await ada.getByRole("button", { name: /^Join/ }).last().click();
+  await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+  await controlled(ada);
   await ada.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = ada.getByRole("dialog", { name: "Settings", exact: true });
   await settings.getByRole("button", { name: "Notifications", exact: true }).click();
   await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
   await expect(settings.getByText("They reach this device with", { exact: false })).toBeVisible({ timeout: 30_000 });
   await closeSettings(ada);
-  await goesTo(ada, "Night owls");
   const named = (at = ada) =>
     at.evaluate(
       () =>
@@ -734,8 +506,8 @@ test("with the app closed, a push from a private server shows, and a click on it
           };
         }),
     );
-  await expect.poll(async () => (await named()).map((n) => n.name), { timeout: 30_000 }).toContain("Day birds");
-  const { id } = (await named()).find((n) => n.name === "Day birds")!;
+  await expect.poll(async () => (await named()).map((n) => n.name), { timeout: 30_000 }).toContain("Night owls");
+  const { id } = (await named()).find((n) => n.name === "Night owls")!;
 
   const blank = await context.newPage();
   await ada.close();
@@ -760,7 +532,7 @@ test("with the app closed, a push from a private server shows, and a click on it
   await cdp.send("ServiceWorker.enable");
   const push = async () => cdp.send("ServiceWorker.deliverPushMessage", { origin: hidden.origin, registrationId: await registered, data: JSON.stringify({ t: id, k: "message" }) });
   const shown = () => worker.evaluate(() => (globalThis as any).shown as { title: string; body: string; silent: boolean }[]);
-  const heard = ["New message", "In Day birds", false];
+  const heard = ["New message", "In Night owls", false];
   await push();
   await expect.poll(async () => (await shown()).map((n) => [n.title, n.body, n.silent]), { timeout: 30_000 }).toEqual([heard]);
   // Its click, which only a person can make.
@@ -776,13 +548,10 @@ test("with the app closed, a push from a private server shows, and a click on it
   expect(address).not.toContain(FIRST);
   const page = await context.newPage();
   await page.goto(new URL(address, hidden.origin).href);
-  await expect(page.getByRole("heading", { name: "Day birds", exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible({ timeout: 60_000 });
   plain(page);
   await send(page, "opened by a push");
   await expect(log(eve).getByText("opened by a push")).toBeVisible({ timeout: 60_000 });
-  await goesTo(page, "Night owls");
-  await send(page, "and here too");
-  await expect(log(page).locator(".message:not(.pending)", { hasText: "and here too" })).toBeVisible({ timeout: 60_000 });
 
   // At do not disturb the next one makes no sound, with the app closed again.
   await page.locator(".me-open").click();
@@ -793,18 +562,17 @@ test("with the app closed, a push from a private server shows, and a click on it
     .not.toBe(null);
   await page.close();
   await push();
-  await expect.poll(async () => (await shown()).map((n) => [n.title, n.body, n.silent]), { timeout: 30_000 }).toEqual([heard, ["New message", "In Day birds", true]]);
+  await expect.poll(async () => (await shown()).map((n) => [n.title, n.body, n.silent]), { timeout: 30_000 }).toEqual([heard, ["New message", "In Night owls", true]]);
 
   // Once left, the place isn't named for a push any more.
   const last = await context.newPage();
   await last.goto(hidden.origin);
-  await goesTo(last, "Day birds");
-  expect((await named(last)).map((n) => n.name)).toContain("Day birds");
-  await last.getByRole("button", { name: "Community settings" }).click();
-  await last.getByRole("button", { name: "Leave Day birds" }).click();
-  await last.getByRole("alertdialog").locator(".actions > button").last().click();
-  await expect.poll(async () => (await named(last)).map((n) => n.name), { timeout: 30_000 }).not.toContain("Day birds");
+  await last.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Night owls/ }).click({ timeout: 60_000 });
   expect((await named(last)).map((n) => n.name)).toContain("Night owls");
+  await last.getByRole("button", { name: "Community settings" }).click();
+  await last.getByRole("button", { name: "Leave Night owls" }).click();
+  await last.getByRole("alertdialog").locator(".actions > button").last().click();
+  await expect.poll(async () => (await named(last)).map((n) => n.name), { timeout: 30_000 }).not.toContain("Night owls");
   expect(told).toEqual([]);
 });
 

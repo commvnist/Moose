@@ -1117,8 +1117,6 @@ export interface View {
     nameAnewAt?: number | null;
     /// Who last did, or named everything anew, and when (Unix seconds).
     namedAnew?: { by: string; at: number } | null;
-    /// Somebody else may be using this account's own member key here.
-    keyTaken?: boolean;
     /// Whether the owner or two others in charge were seen lately ("warn":
     /// not for a day, "paused": for a week), and when that was (Unix
     /// seconds). `moderators`: how many could stand in for the owner, two of
