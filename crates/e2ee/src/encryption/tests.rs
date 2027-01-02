@@ -1136,7 +1136,10 @@ fn false_link_is_mended_by_whoever_was_there() {
     let (channel, now) = (n.owner_group.name(), n.owner_group.epoch());
     let judged = |links: &[pb::KeyLink]| n.owner_group.judge_links(0, channel, now, links);
     let right = n.link_to(n.right());
-    assert!(matches!(judged(&[right.clone()]), LinkFound::Good { .. }));
+    assert!(matches!(
+        judged(std::slice::from_ref(&right)),
+        LinkFound::Good { .. }
+    ));
     let mut swapped = right.clone();
     swapped.from_epoch = 0;
     let other = pb::KeyLink {

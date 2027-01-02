@@ -321,15 +321,12 @@ impl Engine {
                         && fresh
                         && matches!(o.content.kind, Some(pb::content::Kind::NamesKeyWanted(_)));
                     carried_keys.push((m.id, CarriedNamesKeys::of(&o), wanted));
-                    match &o.content.kind {
-                        Some(
-                            kind @ (pb::content::Kind::KeysTold(_)
-                            | pb::content::Kind::KeysWanted(_)),
-                        ) => {
-                            let by = (o.device, o.identity, o.epoch);
-                            keys_said.push(((m.id, m.server_time), by, kind.clone()));
-                        }
-                        _ => {}
+                    if let Some(
+                        kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_)),
+                    ) = &o.content.kind
+                    {
+                        let by = (o.device, o.identity, o.epoch);
+                        keys_said.push(((m.id, m.server_time), by, kind.clone()));
                     }
                 }
                 continue;

@@ -220,10 +220,7 @@ impl Engine {
     }
 
     fn say(&mut self, channel: Id, kind: Option<pb::content::Kind>) {
-        let content = pb::Content {
-            kind,
-            ..Default::default()
-        };
+        let content = pb::Content { kind };
         self.outbox.push(channel, Outgoing::Control(content));
         self.sync_channel(channel);
     }

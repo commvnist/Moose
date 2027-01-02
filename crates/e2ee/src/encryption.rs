@@ -1734,8 +1734,8 @@ impl Carried {
                 sure: true,
             });
         }
-        let held = self.keys.get(&last).into_iter().flatten();
-        if let Some(h) = held.filter(|h| h.vouched_by.is_empty()).next() {
+        let mut held = self.keys.get(&last).into_iter().flatten();
+        if let Some(h) = held.find(|h| h.vouched_by.is_empty()) {
             return Some(Before {
                 epoch: last,
                 key: &h.key,

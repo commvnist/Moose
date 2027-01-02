@@ -238,7 +238,8 @@ fn walks(small: &mut Small, link: &pb::KeyLink) {
             reached("good");
         }
         LinkFound::Lacking(good) => {
-            let judged = (small.seconds).judge_links(0, OLDER, good.to_epoch, &[good.clone()]);
+            let judged =
+                (small.seconds).judge_links(0, OLDER, good.to_epoch, std::slice::from_ref(&good));
             assert!(!matches!(judged, LinkFound::Lacking(_)), "a bad one is put");
             reached("lacking");
         }
