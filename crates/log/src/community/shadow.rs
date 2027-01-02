@@ -628,18 +628,16 @@ impl Shadow {
             let role = state.roles.get_mut(&id).expect("listed above");
             role.permissions = role.permissions.minus(SEES);
             let subject = Subject::Role(id);
-            let channels = state.channels.values_mut().map(|c| &mut c.overwrites);
-            let sets = channels.chain(state.categories.values_mut().map(|c| &mut c.overwrites));
             let mut denies = false;
-            for set in sets {
-                if let Some(mut o) = set.remove(&subject) {
+            state.change_sets_of(&subject, |set, subject| {
+                if let Some(mut o) = set.remove(subject) {
                     o.allow = o.allow.minus(VIEW);
                     denies |= o.deny.contains(VIEW);
                     if o.deny.contains(VIEW) {
-                        set.insert(subject, o);
+                        set.insert(*subject, o);
                     }
                 }
-            }
+            });
             if !denies || !state.members.values().any(|m| m.roles.contains(&id)) {
                 state.drop_role(id);
             }

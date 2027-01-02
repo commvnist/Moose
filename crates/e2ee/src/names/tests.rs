@@ -314,7 +314,7 @@ impl Named {
     /// The channel names, as whoever was given `key` reads them.
     fn read(&self, key: NamesKey) -> Vec<String> {
         let shown = shown(&self.log.state, &self.keys(key));
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 }
 
