@@ -7,6 +7,9 @@ export const PORT = Number(process.env.E2E_PORT ?? 8093);
 export const PORT_B = PORT + 1;
 export const DOMAIN_B = "b.localhost";
 
+/// Every server of these tests is started with it: tests start some by themselves.
+process.env.MOOSE_MARKS_KEY ??= "ab".repeat(32);
+
 export default defineConfig({
   testDir: "tests",
   testMatch: "*.spec.ts",

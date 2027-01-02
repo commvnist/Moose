@@ -207,7 +207,7 @@ as_listed() { # as_listed [<option of curl>]
 }
 # No secret is where somebody else could read it, or was said.
 keeps_secrets() {
-    for name in POSTGRES_PASSWORD LIVEKIT_API_SECRET; do
+    for name in POSTGRES_PASSWORD LIVEKIT_API_SECRET MOOSE_MARKS_KEY; do
         secret="$(sed -n "s/^$name=//p" /opt/moose/.env)"
         [ "${#secret}" = 64 ] || fail ".env has no $name"
         ! grep -qF "$secret" "$WORK/all-said" || fail "$name was said"

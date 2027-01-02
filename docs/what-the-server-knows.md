@@ -429,7 +429,7 @@ nobody more.
 |---|---|---|---|
 | `server_key` | `id`, `seed`, `created_at` | The server's own secret key. Whoever has it can pass for the server. | For ever. |
 | `token_key` | `id`, `secret`, `created_at` | The secret that it makes sending tokens with. | For ever. |
-| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its clock, when a backup was last put back, and which message numbers went with what each restore lost. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
+| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, a hash of [the key to the marks](#the-key-to-the-marks), its clock, when a backup was last put back, and which message numbers went with what each restore lost. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
 | `host_troubles` | `kind`, `since`, `told_at` | What is wrong with the machine, since when, and when the owner was told. | It is mended. |
 | `host_asks` | `wish`, `asked_at` | When someone who may last asked for a backup or an update from the app. Not who. | The next time. |
 | `senders_forgotten` | `only_row`, `vacuum_due` | Whether the database still has to clear away old rows that named senders. | For ever. It names nobody. |
@@ -463,6 +463,21 @@ gone when it restarts:
 - the key to the marks that stand for a device or a person in
   `key_links` and in `blobs`.
 
+### The key to the marks
+
+Where the server has to find again what somebody wrote or sent, a mark can stand
+in the database in place of their account: a hash under a key, and another one
+for each use and each channel. The key, `MOOSE_MARKS_KEY`, is in the server's
+settings on its disk and not in the database, which holds only a hash of it. No
+table has such marks yet: those named above are made with other keys.
+
+The database alone doesn't say whose a mark is. Often it can be worked out all the
+same, from times, from who may write where and who was there, and in a
+conversation of two nearly always. Whoever has the key too knows it for sure, as
+they can try every account, and so does whoever controls the server. The key is
+in every backup, as without it the server couldn't find what is somebody's after
+a restore: whoever can open a backup has both.
+
 ### Backups
 
 A backup is made each hour and is always encrypted, for a key that only whoever
@@ -470,7 +485,8 @@ runs the server has, and not the server itself. Inside it is all that is listed
 above, as it was when the backup was made,
 other than the contents of `allowances`, `sent_sums`, `free_tokens`, `places_given`,
 `slow_turns`, `spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
-and the server's settings. It leaves out the key file for the places people
+and the server's settings, [the key to the marks](#the-key-to-the-marks) among
+them. It leaves out the key file for the places people
 signed in from. Without the key one can see how big the database is, how many
 files there are, their sizes and dates, and which version ran.
 

@@ -41,6 +41,7 @@ const OLD: Version = Version(1, 0, 0);
 const NEW: Version = Version(1, 1, 0);
 const DOOR: &str = "00112233445566778899aabbccddeeff";
 const PASSWORD: &str = "0123456789abcdef-password";
+const MARKS_KEY: &str = "0123456789abcdef-marks-key";
 const MESSAGES: &str = "what ann wrote to ben";
 /// For what would be another program than the version that the database is of.
 const SPOILED: &str = "spoiled";
@@ -57,6 +58,7 @@ const COMPOSE: &str = "services:
   moosed:
     image: ${MOOSE_IMAGE:?it}
     bots: ${MOOSE_BOTS:-false}
+    marks: ${MOOSE_MARKS_KEY:-}
     private: ${MOOSE_PRIVATE:-false} ${MOOSE_DOOR:?it} ${MOOSE_DOOR_BEFORE:-}
   closed:
     image: ${MOOSE_IMAGE:?it}
@@ -78,8 +80,29 @@ volumes:
 fn env() -> String {
     format!(
         "# My server\nMOOSE_DOMAIN=chat.example.org\nPOSTGRES_PASSWORD={PASSWORD}\nLIVEKIT_API_SECRET=calls\n\
-         MOOSE_PUBLIC_IP=203.0.113.5\nMOOSE_DOOR={DOOR}\n"
+         MOOSE_PUBLIC_IP=203.0.113.5\nMOOSE_MARKS_KEY={MARKS_KEY}\nMOOSE_DOOR={DOOR}\n"
     )
+}
+
+/// Has the server run with another key for the marks, or with none.
+fn set_marks_key(world: &MadeUp, key: Option<&str>) {
+    let places = Places::default();
+    world.with(|w| {
+        let set = places.set(known(w).current.unwrap()).join(".env");
+        for path in [places.env(), set] {
+            let text = w.disk.text(&path).unwrap();
+            let line = key.map_or(String::new(), |key| format!("MOOSE_MARKS_KEY={key}\n"));
+            let text = text.replace(&format!("MOOSE_MARKS_KEY={MARKS_KEY}\n"), &line);
+            w.disk.set_with(&path, text.as_bytes(), Access::SECRET);
+        }
+    });
+    let env = world.with(|w| owner(w));
+    let up = |machine: &Machine| {
+        let project = sets::project(machine, &places.current()).unwrap();
+        run::up(machine, &project, &settings_of(&env)).unwrap();
+    };
+    world.run(up).ended();
+    world.with(|w| w.disk.keep_all());
 }
 
 fn release(version: Version) -> MadeUpRelease {
@@ -168,7 +191,7 @@ static SERVER: LazyLock<MadeUp> = LazyLock::new(|| {
     let places = Places::default();
     world.with(|w| {
         w.secrets
-            .extend([KEY, PASSWORD, MESSAGES, DOOR].map(String::from));
+            .extend([KEY, PASSWORD, MARKS_KEY, MESSAGES, DOOR].map(String::from));
         release(OLD).publish(w);
         release(NEW).publish_newest(w);
         image_says(w, NEW);
@@ -724,6 +747,31 @@ fn an_update_holds_wherever_it_breaks() {
         &|walk| walk.walk(),
     );
     assert!(walked.steps > 150, "{walked:?}");
+}
+
+/// A server from before there was one gets a key for its marks, and keeps it.
+#[test]
+fn an_update_makes_a_marks_key_where_there_is_none_wherever_it_breaks() {
+    let world = server(|_| ());
+    set_marks_key(&world, None);
+    let before = world.with(|w| owner(w));
+    made(
+        "update, no marks key",
+        &|| world.another(),
+        &update_it,
+        &|w, case| {
+            is_whole(w)?;
+            let new = w.docker.of_service(run::SERVER).is_some_and(is_new);
+            let now = owner(w);
+            let key = now.strip_prefix(&before).unwrap_or("another .env");
+            let key = key.strip_prefix("MOOSE_MARKS_KEY=").unwrap_or(key);
+            if new != (key.trim_end().len() == 64) || !new && !key.is_empty() {
+                return Err("the key isn't that of the version that runs".into());
+            }
+            says(case, new)
+        },
+        &|walk| walk.walk(),
+    );
 }
 
 #[test]

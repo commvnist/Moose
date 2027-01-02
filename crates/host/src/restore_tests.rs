@@ -61,10 +61,18 @@ fn holds_text(w: &mut World, version: Version, text: &str) {
         .insert(DATABASE.into(), data.into_bytes());
 }
 
+/// The key of the marks in the database of NOW: another than that of the
+/// backup, as after an import.
+pub const KEY_NOW: &str = "fedcba9876543210-marks-key";
+
+fn env_now() -> String {
+    env().replace(MARKS_KEY, KEY_NOW)
+}
+
 /// A server with a backup of THEN, that went on to NOW.
 pub static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
     let world = server(|w| {
-        w.secrets.extend([THEN, NOW].map(String::from));
+        w.secrets.extend([THEN, NOW, KEY_NOW].map(String::from));
         w.docker.works.push(Arc::new(after_restore));
         w.disk.set_with(&key_file(), KEY.as_bytes(), Access::SECRET);
         for name in ["bb22", "cc33"] {
@@ -81,8 +89,8 @@ pub static WITH_BACKUP: LazyLock<MadeUp> = LazyLock::new(|| {
         w.disk.set(&volume("ee55"), b"sealed ee55");
         holds_text(w, OLD, NOW);
         w.pass(Duration::from_secs(3_600));
-        w.disk.keep_all();
     });
+    set_marks_key(&world, Some(KEY_NOW));
     world
 });
 
@@ -149,8 +157,8 @@ fn restore_holds(w: &World, case: &Case, ill: bool) -> Result<(), String> {
             return Err(format!("{name} isn't whole"));
         }
     }
-    if owner(w) != env() {
-        return Err(".env changed".into());
+    if owner(w) != if back { env() } else { env_now() } {
+        return Err(".env changed, or has the key of the other database".into());
     }
     if back && (ill || names_in(w).len() < 2) || names_in(w).is_empty() {
         return Err("there is no way back, or it never gets well".into());
@@ -300,6 +308,7 @@ fn a_restore_can_be_taken_back_and_an_empty_server_takes_one() {
     assert_eq!(world.run(|machine| back(machine)).ended(), Exit::Done);
     world.with(|w| {
         whole_with(w, &format!("{NOW}{READY}")).unwrap();
+        assert_eq!(owner(w), env_now());
         assert_eq!(in_volume(w), ["aa11", "ee55"]);
     });
 
@@ -586,7 +595,7 @@ pub static EXPORTED: LazyLock<Vec<u8>> = LazyLock::new(|| {
 
 fn other_machine(stream: &[u8]) -> MadeUp {
     server(|w| {
-        w.secrets.extend([NOW, HERE].map(String::from));
+        w.secrets.extend([NOW, HERE, KEY_NOW].map(String::from));
         w.docker.works.push(Arc::new(after_restore));
         w.disk.set_with(&key_file(), KEY.as_bytes(), Access::SECRET);
         w.disk.remove(&volume("aa11"), false).unwrap();
@@ -619,6 +628,9 @@ fn import_holds(w: &World, case: &Case) -> Result<(), String> {
     whole_with(w, &text)?;
     if in_volume(w) != files || w.disk.look(&Places::default().import()).is_some() {
         return Err(format!("members' files are {:?}", in_volume(w)));
+    }
+    if owner(w) != if new { env_now() } else { env() } {
+        return Err("the key isn't that of the database".into());
     }
     says(case, new)
 }
@@ -724,7 +736,7 @@ fn aside_holds(w: &World, case: &Case) -> Result<(), String> {
         {
             return Err(format!("members' files are {:?}", in_volume(w)));
         }
-    } else if owner(w) != env()
+    } else if owner(w) != env_now()
         // What came back already goes once the database says what it names.
         || !["aa11", "ee55"].iter().all(|name| in_volume(w).contains(&name.to_string()))
         || (in_volume(w).len() > 2 && !w.docker.damaged.contains(old))
