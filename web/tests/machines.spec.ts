@@ -197,7 +197,7 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   home: {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [] },
     ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null },
-    ...{ heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [], ...(hostState ? { hostState } : {}) },
+    ...{ heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false, ...(hostState ? { hostState } : {}) },
   },
   ...more,
 });
@@ -358,16 +358,16 @@ test("a sign-in that may not be the person's is asked about before a disk nearly
   const region = (name: string) => page.getByRole("region", { name });
   const only = async (name: string) => {
     await expect(region(name)).toBeVisible();
-    for (const other of ["This computer's disk", "New sign-in", "Your new password", "Your saved lists", "Your server"]) {
+    for (const other of ["This computer's disk", "New sign-in", "A device signed out", "Your saved lists", "Your server"]) {
       if (other !== name) await expect(region(other)).toHaveCount(0);
     }
   };
   await open(page, { ...first, home: { ...home, newSignIns: { ids: [1], at, device: "Chrome on Linux" } } });
   await only("New sign-in");
   await expect(region("New sign-in")).toContainText("Was this you?");
-  await show(page, { home: { ...home, passwordWaiting: { at, due: at + 3 * 86400, mine: true, device: null } } });
-  await only("Your new password");
-  await region("Your new password").getByRole("button", { name: "Later" }).click();
+  await show(page, { home: { ...home, renewalDue: "left" } });
+  await only("A device signed out");
+  await region("A device signed out").getByRole("button", { name: "Later" }).click();
   await only("Your saved lists");
   await show(page, { home: { ...home, listsFrom: null } });
   await only("This computer's disk");
@@ -442,7 +442,7 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
     await expect(page.getByRole("textbox", { name: "Message #general" })).toBeInViewport({ ratio: 1 });
   };
   await page.setViewportSize({ width: 360, height: 740 });
-  await open(page, screen({ ...well, backupFailed: failed }, { recoveryState: "plain", recoveryUntil: Date.now() + 5 * 86_400_000, changesLost: [lost] }), "main");
+  await open(page, screen({ ...well, backupFailed: failed }, { recoveryState: "plain", changesLost: [lost] }), "main");
   await expect(banner).toBeVisible();
   await expect(card).toHaveCount(0);
   await expect(server).toHaveCount(0);

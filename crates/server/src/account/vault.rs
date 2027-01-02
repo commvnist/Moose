@@ -53,6 +53,9 @@ pub struct Wraps {
     pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// For the asking device, by its key: read only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -197,8 +200,7 @@ fn parse_within(sealed: &str, most: usize) -> Result<Vec<u8>, Failure> {
     Ok(sealed)
 }
 
-/// A vault sent whole, with its wraps: a new account's, or that of a change
-/// of keys.
+/// A vault sent whole, with its wraps: a new account's, or a renewal's.
 pub(crate) struct Whole {
     pieces: Pieces,
     wraps: Vec<(&'static str, Vec<u8>)>,
@@ -225,21 +227,44 @@ const PASSWORD: &str = "password";
 const RECOVERY: &str = "recovery";
 const SAID: &str = "said";
 
-/// Puts `whole` in place of the vault of `name` and of its wraps. The
-/// account's recovery key is `recovery`.
+/// Puts `whole` in place of the vault of `name` and of its wraps, with the
+/// vault key sealed to each of `devices`. The account's recovery key is
+/// `recovery`. That key's word on whose it is stays where `whole` has none.
 pub(super) async fn replace(
     conn: &mut sqlx::PgConnection,
     name: &str,
     whole: Whole,
     recovery: &PublicKey,
+    devices: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<(), sqlx::Error> {
     let version = next_version(conn, name).await?;
     for delete in [
         "DELETE FROM vault_pieces WHERE name = $1",
-        "DELETE FROM account_wraps WHERE name = $1",
+        "DELETE FROM device_wraps WHERE name = $1",
     ] {
         sqlx::query(delete).bind(name).execute(&mut *conn).await?;
     }
+    sqlx::query(
+        "DELETE FROM account_wraps
+         WHERE name = $1 AND (way <> 'said' OR recovery_key IS DISTINCT FROM $2)",
+    )
+    .bind(name)
+    .bind(recovery.as_bytes().as_slice())
+    .execute(&mut *conn)
+    .await?;
+    let (keys, sealed): (Vec<&[u8]>, Vec<&[u8]>) = devices
+        .iter()
+        .map(|(key, sealed)| (key.as_slice(), sealed.as_slice()))
+        .unzip();
+    sqlx::query(
+        "INSERT INTO device_wraps (name, device_key, sealed)
+         SELECT $1, device, sealed FROM unnest($2::bytea[], $3::bytea[]) AS d (device, sealed)",
+    )
+    .bind(name)
+    .bind(keys)
+    .bind(sealed)
+    .execute(&mut *conn)
+    .await?;
     insert(conn, name, version, &whole.pieces).await?;
     for (way, sealed) in whole.wraps {
         let of = (way != PASSWORD).then_some(recovery);
@@ -304,16 +329,6 @@ async fn put_wrap(
     Ok(())
 }
 
-/// Stores the vault key `wrapped` under the account's new password, which
-/// whoever calls this stores beside it.
-pub(super) async fn put_password_wrap(
-    conn: &mut sqlx::PgConnection,
-    name: &str,
-    wrapped: &[u8],
-) -> Result<(), sqlx::Error> {
-    put_wrap(conn, name, PASSWORD, wrapped, None).await
-}
-
 /// `GET /v1/account/vault?after=<version>`: the names of all pieces, and the
 /// pieces that came after that version.
 pub async fn vault_list(
@@ -341,6 +356,14 @@ pub async fn vault_list(
             .bind(&name)
             .fetch_all(&mut *tx)
             .await?;
+    let device: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT sealed FROM device_wraps JOIN account_sessions USING (name, device_key)
+         WHERE name = $1 AND token_hash = $2",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     let pieces = held.into_iter().map(|(name, sealed)| HeldPiece {
         name: B64.encode(name),
@@ -358,13 +381,17 @@ pub async fn vault_list(
             password: wrap(PASSWORD).map(|(sealed, _)| sealed),
             recovery,
             said: wrap(SAID).map(|(sealed, _)| sealed),
+            device: device.map(|sealed| B64.encode(sealed)),
         },
         recovery_key: recovery_key.flatten(),
     }))
 }
 
 /// 0 where nothing was stored yet.
-async fn version_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<i64, sqlx::Error> {
+pub(super) async fn version_of(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<i64, sqlx::Error> {
     let version: Option<i64> =
         sqlx::query_scalar("SELECT version FROM vault_versions WHERE name = $1")
             .bind(name)
@@ -455,7 +482,7 @@ async fn identity_of(conn: &mut sqlx::PgConnection, name: &str) -> Result<Public
 /// `PUT /v1/account/vault/wraps/{way}`: stores the vault key sealed to the
 /// recovery key (`recovery`), or that key's word on whose it is (`said`), by
 /// its own order. A session alone changes neither. The password's wrap
-/// changes only with the password.
+/// changes only in a renewal.
 pub async fn wrap_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,

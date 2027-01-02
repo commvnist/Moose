@@ -9,6 +9,9 @@ export function useWayIn() {
   const [typed, setTyped] = useState("");
   return {
     ready: !!typed.trim(),
+    typed,
+    byRecovery: recovery,
+    clear: () => setTyped(""),
     way: (): WayIn => (recovery ? { recovery: typed } : { password: typed }),
     fields: (busy: boolean) => (
       <div className="stack">

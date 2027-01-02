@@ -4,6 +4,7 @@ use moose_core::address::Address;
 use moose_core::community::sign_entry;
 use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::SigningKey;
+use moose_core::secrets::Secrets;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 use moose_proto::v1::Signed;
 
@@ -35,7 +36,7 @@ fn an_only_member_gives_names_up_by_what_the_engine_found() {
     let owner = SigningKey::generate();
     let (me, device) = (owner.public(), SigningKey::generate().public());
     let listed = document(&owner, &[device]);
-    let (_, id) = names::new_key(&owner);
+    let (_, id) = names::new_key(Secrets::first(owner.to_seed()).newest());
     let found = Change::Found(pb::Found {
         name: "Friends".into(),
         owner_document: Some(listed.clone()),
@@ -51,8 +52,9 @@ fn an_only_member_gives_names_up_by_what_the_engine_found() {
         log_moved: false,
     };
     let (layout, session) = (Layout::new(GroupMode::PerChannel), Session::default());
+    let secrets = Secrets::first(owner.to_seed());
     let around = |document| Around {
-        identity: &owner,
+        secrets: &secrets,
         document,
         session: &session,
         seen: Seen {

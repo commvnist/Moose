@@ -87,8 +87,9 @@ Caddy (for HTTPS).
   message that clears by itself. Your display name can change too.
 - **Devices and recovery.** Sign in on another device with your
   password and account code, or link one by QR code from a signed-in device.
-  Remove a lost device, change your account's keys with your recovery key, replace the
-  recovery key itself, and move your account to another server you belong
+  Take a lost device off with your password or your recovery key: your account
+  gets new keys, and what that device holds opens nothing of what comes after.
+  Change the password, replace the recovery key, and move your account to another server you belong
   to. The app asks now and then whether you still have your recovery key.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
@@ -177,17 +178,16 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **Nobody can make you another recovery key,** whoever runs your server
   included. If you forgot your password or didn't keep its account code, have
-  no signed-in device and no recovery key, the account is lost. A
-  device that is still signed in, and has been on your account for 30 days,
-  can set a new password, which counts after three days. It can't for 30 days
-  after a device was removed, and a lost recovery key it can't bring back.
+  no signed-in device and no recovery key, the account is lost.
+  Keep the password, its account code and the recovery key outside your
+  devices. The account code changes with each new password or recovery key and
+  each removal of a device: keep the new one.
 - **A sign-in lasts while you use it.** A device you don't open for 180 days
   is signed out. One that was removed is signed out at once.
-- **Save the recovery key soon,** outside the device. In the first 30 days
-  after you signed up, someone who has your unlocked phone can read it there
-  and take the account.
-- **A removed device still knows your account's keys** until you use "Change
-  keys". Do that for a lost or stolen device.
+- **Removing a device needs your password or your recovery key.** Without
+  either, nobody can take a lost one off.
+- **A removed device keeps what it had,** if it never connects again: the
+  messages on it, and the lists your account had until then.
 - **If your account's server is gone for good,** only a device that is still
   signed in can move the account, to another server you belong to.
 
@@ -416,7 +416,7 @@ machines they can run at once.
   device in a call makes its own key and gives it to each other one directly.
 - **Accounts** sign in with an OPAQUE password, so the server never
   learns it. Keys live only on your devices and in a vault
-  encrypted under them; a recovery key lets you replace keys a thief holds.
+  encrypted under them; each removal of a device gives the account a new key to that vault.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own
   copy of the app and never load code from a server. They ask GitHub, not

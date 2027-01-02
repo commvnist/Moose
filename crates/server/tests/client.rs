@@ -18,6 +18,7 @@ use moose_client::{
     Place, Restored, Signing, ThreadRef, Trust, rich,
 };
 use moose_core::permissions::Permissions;
+use moose_core::secrets::Secrets;
 use tokio::sync::mpsc;
 
 fn now_ms() -> u64 {
@@ -341,6 +342,7 @@ impl Double {
 
 fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
     Keys {
+        secrets: Secrets::first(person.identity.to_seed()),
         identity: SigningKey::from_seed(&person.identity.to_seed()),
         device: SigningKey::from_seed(&device.to_seed()),
         document,
@@ -7790,6 +7792,7 @@ fn changed_keys(alice: &Person) -> (Keys, Signed) {
     .unwrap();
     (
         Keys {
+            secrets: Secrets::first(identity.to_seed()),
             identity,
             device,
             document,
@@ -11782,6 +11785,7 @@ fn member_keys_for(
     let current = moose_core::identity::verify_document(document).unwrap();
     let member_device = member::device_key(member, &device.public());
     Keys {
+        secrets: Secrets::first(member.to_seed()),
         identity: SigningKey::from_seed(&member.to_seed()),
         device: SigningKey::from_seed(&member_device.to_seed()),
         document: member::document(member, recovery, &current),

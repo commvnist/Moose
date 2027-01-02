@@ -9,7 +9,8 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use moose_proto::v1::{self as pb, community_entry::Change};
 
-use moose_crypto::keys::{PublicKey, SigningKey, random_bytes};
+use moose_crypto::keys::{PublicKey, random_bytes};
+use moose_identity::secrets::Secret;
 use moose_log::community::Community;
 
 pub use moose_log::names::*;
@@ -191,14 +192,14 @@ fn names_under(log: &Community) -> Vec<(Check, Option<PublicKey>)> {
         .collect()
 }
 
-/// A new key by `identity` for the names `log` is given from the next entry
+/// A new key from the account secret `secret` for the names `log` is given from the next entry
 /// on, and the step that names it, linking what `held` holds.
 pub fn next_step(
-    identity: &SigningKey,
+    secret: &Secret,
     log: &Community,
     held: &NamesKeys,
 ) -> (NamesKey, pb::NamesKeyStep) {
-    let (key, id) = new_key(identity);
+    let (key, id) = new_key(secret);
     let linked = held.to_link(log).into_iter();
     let older = linked
         .filter_map(|older| {

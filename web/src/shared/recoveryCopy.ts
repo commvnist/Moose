@@ -1,5 +1,5 @@
-// A copy of a recovery key nobody has saved, for after this device dropped
-// the key itself. Only the account's password opens it, by the key that the
+// A copy of a recovery key nobody has saved, for after the app was closed: the
+// key itself is never written down here. Only the account's password opens it, by the key that the
 // home's answer gives with it, never by anything made from the password
 // alone.
 
@@ -16,8 +16,6 @@ export interface RecoveryCopy {
   sealed: string;
   /// When it was made (Unix ms).
   at: number;
-  /// The password that opens it only counts in some days, if nobody objects.
-  asked?: true;
 }
 
 /// All copies kept, sealed under a key of this device's own, so that they
@@ -51,13 +49,10 @@ export async function passwordIn({ password }: Wraps): Promise<string | null> {
 const WAITS_MS = 60 * 60_000;
 
 /// Whether `copy`, which the account's password doesn't open now, may still be
-/// opened by one to come. `stands`: a password that was asked for waits, or
-/// the home didn't say.
-export function copyWaits(copy: Pick<RecoveryCopy, "at" | "asked">, stands: boolean): boolean {
-  return copy.asked ? stands : Date.now() - copy.at < WAITS_MS;
-}
+/// opened by one to come.
+export const copyWaits = (copy: Pick<RecoveryCopy, "at">): boolean => Date.now() - copy.at < WAITS_MS;
 
-export function sealCopy(key: string, recovery: string, by: string, given: SignInKey, asked = false): RecoveryCopy {
+export function sealCopy(key: string, recovery: string, by: string, given: SignInKey): RecoveryCopy {
   const own = vault_key();
   return {
     recovery,
@@ -65,7 +60,6 @@ export function sealCopy(key: string, recovery: string, by: string, given: SignI
     wrap: wrap_for_password(own, given.exportKey),
     sealed: vault_seal(own, PLACE, new TextEncoder().encode(key)),
     at: Date.now(),
-    ...(asked && { asked }),
   };
 }
 

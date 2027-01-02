@@ -612,7 +612,12 @@ export const wrap_for_password = () => "AAAA";
 export const account_code = () => "0000-0000-0000-0000";
 export const user_name = (typed: string) => typed.toLowerCase();
 export const vault_key = () => "a vault key";
-export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c" });
+export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c", secrets: "1" });
+/// An account's secrets are only the number of the newest here.
+export const secrets_number = (secrets = "1") => Number(secrets);
+export const renewed_secrets = (secrets: string) => String(Number(secrets) + 1);
+export const secrets_go_on = (was: string, is: string) => Number(is) >= Number(was);
+export const open_as_device = () => undefined;
 export const new_recovery_key = () => "key fresh";
 /// The document "BQ" is the one with a new recovery key.
 export const with_recovery = () => "BQ";

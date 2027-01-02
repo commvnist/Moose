@@ -1510,6 +1510,11 @@ legend {
   margin-bottom: var(--space-8);
 }
 
+/* A device and since when it is there, one under the other. */
+.device-ticks small {
+  display: block;
+}
+
 fieldset.choice {
   display: flex;
   flex-wrap: wrap;

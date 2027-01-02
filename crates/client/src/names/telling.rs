@@ -166,7 +166,7 @@ impl Names {
         let untold =
             ids.filter(|id| c.names_key_id != Some(*id) && !self.names_keys_told.contains(id));
         let (mine, others): (Vec<_>, Vec<_>) =
-            untold.partition(|id| names::recover(around.identity, id).is_some());
+            untold.partition(|id| names::recover(around.secrets, id).is_some());
         let order = |id: &KeyId| c.names_steps.get(&names::check_of(id)).map(|s| s.order);
         let heard = self.names_key_telling.as_ref().map(|t| t.id);
         let newest = |id: &KeyId| self.is_newest_to_tell(around, id) && heard == Some(*id);
@@ -313,7 +313,7 @@ impl Names {
                 telling.newcomers = true;
             }
             // This one tells its own first.
-            Some(telling) if names::recover(around.identity, &telling.id).is_some() => return,
+            Some(telling) if names::recover(around.secrets, &telling.id).is_some() => return,
             telling => {
                 let mut new = Telling::new(id);
                 new.told = others;
@@ -503,7 +503,7 @@ impl Names {
         let fresh =
             step.is_some_and(|s| around.clock.now < s.at.saturating_add(RELAY_DAYS * 86_400));
         let newest = self.is_newest_to_tell(around, &id);
-        let of_another = names::recover(around.identity, &id).is_none();
+        let of_another = names::recover(around.secrets, &id).is_none();
         if fresh
             && newest
             && of_another
@@ -533,7 +533,7 @@ impl Names {
     }
 
     fn is_others(&self, around: &Around<'_>, id: &KeyId) -> bool {
-        names::recover(around.identity, id).is_none()
+        names::recover(around.secrets, id).is_none()
     }
 }
 

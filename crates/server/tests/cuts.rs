@@ -20,6 +20,7 @@ use common::*;
 use moose_client::{Engine, Event, Intent, Keep, Keys, Signing, rich};
 use moose_core::community::ChannelKind;
 use moose_core::permissions::Permissions;
+use moose_core::secrets::Secrets;
 
 const CODE: &[u8] = b"welcome";
 const NAMES: [&str; 5] = ["ann", "bob", "cat", "dan", "eve"];
@@ -141,6 +142,7 @@ struct World {
 
 fn keys(person: &Person, document: &Signed) -> Keys {
     Keys {
+        secrets: Secrets::first(person.identity.to_seed()),
         identity: SigningKey::from_seed(&person.identity.to_seed()),
         device: SigningKey::from_seed(&person.device.to_seed()),
         document: document.clone(),

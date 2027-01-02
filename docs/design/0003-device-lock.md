@@ -127,7 +127,7 @@ A start that finds `rekeying` unlocks, writes the history database's `generation
 - `PUT /v1/account/device-lock` (signed in) `{id, share, auths: [1 to 3 × 32 bytes], keep?: id}` → 204. Stores a row for the session's device key (the same `id` again is the same row) and, in the same transaction, under a lock on the device's rows, deletes every other row of that device except `keep` (the device's current share, while a change is pending). So a device holds at most two rows, and any orphan goes at the next change. 403 `NOT_PERMITTED` where that would delete a row and the session hasn't shown that it holds the device's key. 400 `NOT_PERMITTED` when the session names no device (sessions made before devices were named; signing in again names one). 400 for fields of the wrong length.
 - `DELETE /v1/account/device-lock/{id}` (signed in) → 204, deleting that row if it is the account's; 204 too when there is none, so a repeat is harmless.
 - `POST /v1/device-lock/open` (no session) `{id, auth}` → 200 `{share, failures}` when `auth` matches any of the row's; 403 `WRONG {tries_left}` after counting a failure; the 10th failure deletes the row; 404 `NOT_FOUND` when no row has that id. Limited to 60 tries an hour per network and four times that per site (an IPv6 /56), past which 429; the per-row count is what bounds guessing. The row's `auth` is stored as SHA-256 and compared in constant time.
-- Rows are deleted by: a removal of the row's device, by name or by a stored identity document that revokes it, from a session that showed the key of a device that may erase it, or its own (the same transaction that ends that device's sessions); one signed out by a later device keeps its row, and unlocks with it as before; a key change, which deletes every row of the account except the asking session's device's, and moves those (its current and any pending) to the new device key (same transaction as the session update); the person's own deletion of their account, which tells every device to delete what it kept. Any other deletion, by the operator or of an account left behind for another home, leaves those devices what they keep, so their rows stay, with `name` null and `device_key` empty: they open as before, and go only after ten wrong proofs. Nothing tells the home when such a device is gone, so they are kept for good, about 200 bytes each.
+- Rows are deleted by: a renewal that takes the row's device off the account, where the asking device may erase it, or by that device signing itself out (the same transaction that ends the device's sessions); one signed out by a later device keeps its row, and unlocks with it as before; the person's own deletion of their account, which tells every device to delete what it kept. Any other deletion, by the operator or of an account left behind for another home, leaves those devices what they keep, so their rows stay, with `name` null and `device_key` empty: they open as before, and go only after ten wrong proofs. Nothing tells the home when such a device is gone, so they are kept for good, about 200 bytes each.
 
 Repeats: `PUT` of the same body is the same row, with its count at 0; `open` with the right `auth` changes nothing, so the count holds every wrong try since the lock was last set.
 
@@ -137,7 +137,7 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 
 ### Moving home
 
-The lock doesn't move along. The app says so at the end of a move, "This device isn't locked here yet.", and offers to set it again. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
+The lock doesn't move along. The app says so at the end of a move, "This device isn't locked here yet.", and offers to set it again. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal made at a new home reaches only shares the new home keeps: such a device's share stays at the old home. Turning remote wipe off, then on at the new home's site, moves it.
 
 ### The system's key store
 
@@ -217,7 +217,7 @@ What this doesn't do: malware running as the person can ask the store as the app
 
 ### Personal data
 
-The home keeps, per device with remote wipe on, a random share, a hash of the unlock proof and a failure count: no personal data beyond the device key it already keeps. Deleted with the device's removal, a key change or the person's deletion of the account; after another deletion of it, kept without the device key or the account's name.
+The home keeps, per device with remote wipe on, a random share, a hash of the unlock proof and a failure count: no personal data beyond the device key it already keeps. Deleted with the device's removal or the person's deletion of the account; after another deletion of it, kept without the device key or the account's name.
 
 ### Delivery risks
 
