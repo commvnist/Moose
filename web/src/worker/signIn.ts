@@ -14,7 +14,7 @@ import { socialDefaults, type ListEntry, type Saved } from "../shared/store";
 import { indexOf, lacksAll, listingOf, olderIn, type Listing, type VaultSeen } from "../shared/vault";
 import { ShutOut, fetch } from "../shared/ways";
 import { come_in_step, login_name, new_device, public_key_of, seal_to_device, secrets_number, unwrap_for_password, unwrap_for_recovery, way_order, way_public } from "../wasm/moose_wasm.js";
-import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, type Entered, type Made } from "./account";
+import { atHome, deviceLabel, enter, heard, infoOf, isListed, keysOf, lastRenewalIn, lookAtHome, NOT_REACHED, offered, ownDevice, ownInfo, put, shownDevices, type Entered, type Made } from "./account";
 import { begun, limitOf } from "./friends";
 import { hub } from "./hub";
 import { NO_MATCH, ticketByPassword, type Ticket } from "./password";
@@ -511,7 +511,7 @@ export async function signInRecovery(asTyped: string, typed: string, inviteCode?
   // The names of its devices open with the account's secrets alone.
   const { secrets } = await read();
   const own = saved && ownDevice(saved);
-  const listed = infoOf(account, secrets).devices.map(({ device, label, addedAt, letInBy }) => ({ device, label, addedAt, letInBy, current: device === own }));
+  const listed = shownDevices(infoOf(account, secrets), own);
   const device = saved ? null : await pendingFor(at.account);
   signInStop();
   arriving = { at, recovery, device, read, seen: listed.map((d) => d.device), inviteCode };
@@ -544,7 +544,7 @@ export async function signInRenew(password: string, keep: string[], anyway?: boo
 
 /// Shows the home that the person has the recovery key of the account `name`.
 async function ticketByRecovery(name: string, recovery: string): Promise<Ticket> {
-  const wrong = () => new Problem("That name and recovery key don't match an account here.", NO_MATCH);
+  const wrong = () => new Problem("That name and recovery key don't match an account here. A new key that you made with your password alone counts only after 7 days.", NO_MATCH);
   const { ceremony, challenge } = await hub.api<{ ceremony: string; challenge: string }>("/v1/account/challenge", {});
   const signature = way_order(undefined, recovery, location.hostname, "sign-in", way_public(undefined, recovery), challenge);
   return hub.api<Ticket>("/v1/account/recovery/login", { name, ceremony, signature }).catch((e: unknown) => {

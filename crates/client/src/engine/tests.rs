@@ -1398,6 +1398,28 @@ fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
     }
 }
 
+/// The entry that removed them was set aside until the groups had names.
+#[test]
+fn who_is_removed_while_the_groups_names_are_asked_for_hears_of_it() {
+    for (code, out) in [
+        (ErrorCode::Unavailable, false),
+        (ErrorCode::NotAMember, true),
+    ] {
+        let mut r = crate::names::names_keys::Read::joined();
+        assert!(r.e.is_member());
+        let refused = pb::Error {
+            code: code.into(),
+            ..Default::default()
+        };
+        r.e.failed(Pending::Groups, refused).unwrap();
+        assert_eq!((r.e.is_removed(), r.e.is_member()), (out, !out));
+        // The server tells of an entry that doesn't bring the log on.
+        let entry = r.e.replay.log.last().unwrap().clone();
+        r.e.event(pb::event::Event::EntryAppended(entry).into());
+        assert_eq!((r.e.is_removed(), r.e.is_member()), (out, !out));
+    }
+}
+
 #[test]
 fn a_zero_replay_limit_can_keep_names_from_when_the_device_was_first_listed() {
     let mut r = crate::names::names_keys::Read::joined();
@@ -1974,7 +1996,7 @@ fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
 #[test]
 fn requests_stay_within_the_servers_allowance() {
     // The server allows each connection 20 requests a second, in
-    // bursts of 60 (gateway.rs); every request must still go out.
+    // bursts of 60 (gateway/signed.rs); every request must still go out.
     let mut e = engine();
     head_requests(&mut e, 200);
     let mut sent = Vec::new();

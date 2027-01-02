@@ -457,7 +457,7 @@ fn is_stream(path: &str) -> bool {
 /// this server runs, and a device's connection, which has limits of its own
 /// and holds no place once open (`gateway::upgrade`).
 fn is_brief(path: &str) -> bool {
-    matches!(path, "/healthz" | "/v1/gateway")
+    matches!(path, "/healthz" | "/v1/gateway" | "/v1/line")
 }
 
 /// Runs a request within what may be under way.

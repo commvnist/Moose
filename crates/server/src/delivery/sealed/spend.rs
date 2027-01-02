@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::Tokens;
 use crate::community::{CommunityService, Failure, MayMention};
-use crate::delivery::ended;
+use crate::delivery::ended::{self, Ended, Of};
 use crate::error::{ApiError, ServerError};
 
 /// How far into an hour apps still spend tokens of the hour before, before
@@ -14,7 +14,7 @@ use crate::error::{ApiError, ServerError};
 /// clocks are slow, unless tokens are to end and can't yet ([`ended`]).
 const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
 
-pub(super) fn stale() -> ApiError {
+pub(crate) fn stale() -> ApiError {
     ApiError::new(
         ErrorCode::StaleToken,
         "Who may read or send here changed. The app will ask for new tokens and try again.",
@@ -81,12 +81,49 @@ pub(crate) async fn check(
         return Err(ApiError::malformed().into());
     };
     let shown = shown(payment, count).ok_or_else(ApiError::malformed)?;
-    let ended = ended::current(&tokens.pool).await?;
+    let ended = ended::current(&tokens.pool, Of::Community).await?;
     let newest = (community.rights().await, ended.number);
-    if (payment.rights, payment.ended) != newest || !token::period_open(payment.period, now) {
+    if (payment.rights, payment.ended) != newest {
         return Err(stale().into());
     }
     let info = token::info(community.space(), class, channel, newest, payment.period);
+    good(tokens, payment, shown, (class, info), ended, now).await
+}
+
+/// As [`check`], for tokens of a class that is an account's
+/// ([`Class::by_line`]): they end with the lines.
+pub(crate) async fn check_by_line(
+    tokens: &Tokens,
+    payment: Option<&pb::TokenPayment>,
+    class: Class,
+    count: usize,
+    now: u64,
+) -> Result<Paid, Failure> {
+    let Some(payment) = payment else {
+        return Err(ApiError::malformed().into());
+    };
+    let shown = shown(payment, count).ok_or_else(ApiError::malformed)?;
+    let ended = ended::current(&tokens.pool, Of::Lines).await?;
+    if (payment.rights, payment.ended) != (0, ended.number) {
+        return Err(stale().into());
+    }
+    let info = token::info_by_line(class, ended.number, payment.period);
+    good(tokens, payment, shown, (class, info), ended, now).await
+}
+
+/// Whether `shown`, those of `payment`, were issued for `info` in a period that
+/// is open, where tokens like them `ended` last as that says.
+async fn good(
+    tokens: &Tokens,
+    payment: &pb::TokenPayment,
+    shown: Vec<Token>,
+    (class, info): (Class, Vec<u8>),
+    ended: Ended,
+    now: u64,
+) -> Result<Paid, Failure> {
+    if !token::period_open(payment.period, now) {
+        return Err(stale().into());
+    }
     let key = tokens.key.clone();
     let valid = tokio::task::spawn_blocking(move || shown.iter().all(|t| key.check(&info, t)))
         .await

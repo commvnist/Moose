@@ -10,6 +10,7 @@ import type { CleanCall } from "./cleaning";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { NewChannel } from "./privateChannel";
 import type { Choice, MemberStatus, OwnStatus, Presence } from "./status";
+import type { NewKey } from "./newKey";
 import type { Strict, StrictChoice } from "./strict";
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
@@ -503,7 +504,8 @@ export type Request =
   /// Renews the account: new keys, for the devices that stay. One that was
   /// taken off, and whoever has the password from before with its code, gets
   /// nothing of what comes after. Fails with `DEVICES_CHANGED` where the
-  /// devices aren't those in `seen` any more.
+  /// devices aren't those in `seen` any more. Answers from when a new recovery
+  /// key counts (Unix seconds), or null: at once, or there is none.
   | { op: "renew"; ask: NewAccess }
   /// The person wrote down the account code that a renewal made.
   | { op: "newCodeSeen" }
@@ -523,6 +525,8 @@ export type Request =
   /// far as the account has them: string[], for a renewal to take off where
   /// that wasn't the person. The notices stay.
   | { op: "notMine"; ids: number[] }
+  /// `device` with all that it let in, in the same way.
+  | { op: "goesWith"; device: string }
   /// The person read that the last copy of the recovery key ended.
   | { op: "copyEndSeen" }
   /// Leaves what it can, then deletes the account by its password or recovery
@@ -1633,8 +1637,9 @@ export interface NewAccess {
   way: WayIn;
   /// The account's new password. Absent, the one in `way` stays.
   next?: string;
-  /// A new recovery key, which the person has saved, and the one it replaces.
-  recovery?: { current: string; fresh: string };
+  /// A new recovery key, which the person has saved. It counts at once with the
+  /// `current` one, or with that as the `way`; else after seven days.
+  recovery?: { current?: string; fresh: string };
   /// The devices it takes off, of those the person was shown.
   off: string[];
   seen: string[];
@@ -1665,8 +1670,8 @@ export interface HomeScreen {
   conversation: ConversationScreen | null;
   /// The account's devices, oldest first: when each came, in seconds, and the
   /// one that let it in, null where it came by the password or the recovery
-  /// key.
-  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean }[];
+  /// key. `newKeyDue`: it brought a new recovery key that waits until then.
+  devices: { device: string; label: string; addedAt: number; letInBy: string | null; current: boolean; newKeyDue?: number }[];
   /// This account: its id, hex, what its person signs in with, followed by its
   /// home (nobody else is told), and what they are called.
   hex: string;
@@ -1680,6 +1685,9 @@ export interface HomeScreen {
   /// A device left the account by itself since its last renewal: it is to be
   /// renewed.
   renewalDue: boolean;
+  /// A new recovery key that the password alone brought, while the account's
+  /// devices tell of it.
+  newKey?: NewKey;
   /// A renewal made here gave the account another code, which the person
   /// hasn't said they wrote down.
   newCode: boolean;
