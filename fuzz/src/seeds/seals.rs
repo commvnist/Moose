@@ -4,7 +4,6 @@ use moose_proto::v1::{self as pb};
 use sha2::{Digest, Sha256};
 
 use super::{Seeds, input};
-use crate::people::unsigned;
 use crate::seals::{
     FILE, ITEM, KINDS, LINK, LOCK, NAME, PIECE, SEALED, SIZES, STATUS, STEPS, VAULT_RECOVERY,
     padded,

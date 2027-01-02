@@ -1,4 +1,3 @@
-use moose_crypto::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::{self as pb, Signed};
