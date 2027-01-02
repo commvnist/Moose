@@ -28,7 +28,7 @@ pub(crate) fn signed_in_only() -> ApiError {
     )
 }
 
-fn not_paid() -> ApiError {
+pub(crate) fn not_paid() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
         "Those tokens don't pay for this, or were spent. The app will fetch new ones.",
@@ -124,11 +124,8 @@ async fn good(
     if !token::period_open(payment.period, now) {
         return Err(stale().into());
     }
-    let key = tokens.key.clone();
-    let valid = tokio::task::spawn_blocking(move || shown.iter().all(|t| key.check(&info, t)))
-        .await
-        .map_err(|e| ServerError::Corrupt(format!("checking tokens stopped: {e}")))?;
-    if !valid {
+    let shown = shown.into_iter().map(|t| (info.clone(), t)).collect();
+    if !tokens.issued(shown).await? {
         return Err(not_paid().into());
     }
     if payment.period < token::period(now)
@@ -148,6 +145,16 @@ async fn good(
         class,
         mentions: MayMention::NoOne,
     })
+}
+
+impl Tokens {
+    /// Whether each token was issued here for what stands beside it.
+    pub(crate) async fn issued(&self, shown: Vec<(Vec<u8>, Token)>) -> Result<bool, ServerError> {
+        let key = self.key.clone();
+        tokio::task::spawn_blocking(move || shown.iter().all(|(info, t)| key.check(info, t)))
+            .await
+            .map_err(|e| ServerError::Corrupt(format!("checking tokens stopped: {e}")))
+    }
 }
 
 /// Checks the mention token of the sealed message `m`, if it shows one, and

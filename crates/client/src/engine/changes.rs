@@ -131,9 +131,11 @@ impl Engine {
         };
         self.out.requests.set_submitting(true);
         self.out.requests.clear_submitted();
+        let names = self.names.beside_own(&entry);
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
+                names,
                 entry: Some(entry),
                 claim_token,
                 relay: None,
@@ -229,7 +231,8 @@ impl Engine {
             self.names_key_for(c, &change)
         };
         if let Some(key) = key {
-            core_names::seal_change(&mut change, &key, community);
+            let sealed = core_names::seal_change(&mut change, &key, community);
+            self.names.keep_not_landed(sealed);
         }
         let sign = |change: Change, step: Option<pb::NamesKeyStep>| {
             let (next, head) = (c.head_sequence + 1, Some(c.head_hash));

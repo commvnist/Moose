@@ -344,7 +344,7 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
     a.space = 0;
     let ban = Change::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: bob.id().to_vec(),
         reason: "spam".into(),
     });
@@ -765,9 +765,7 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
         channel,
         size: 4,
         read_hash: vec![1; 32],
-        payment: None,
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")
@@ -822,9 +820,7 @@ async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
         channel,
         size: 4,
         read_hash: vec![1; 32],
-        payment: None,
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")
@@ -925,7 +921,10 @@ async fn a_conversation_gives_no_tokens_but_its_pass() {
         vec![batch(7, 1, 1)],
         vec![batch(7, 0, 1), batch(7, 0, 1)],
     ] {
-        let ask = Request::GetSendTokens(pb::GetSendTokens { batches });
+        let ask = Request::GetSendTokens(pb::GetSendTokens {
+            batches,
+            places: vec![],
+        });
         let refused = a.request(ask).await.unwrap_err();
         assert_eq!(code(&refused), ErrorCode::Malformed);
     }
@@ -1229,7 +1228,7 @@ async fn an_unreadable_conversation_s_senders_are_forgotten_too() {
 
 /// Every table that holds something of a conversation, by the column naming
 /// which one.
-const STORED: [(&str, &str); 17] = [
+const STORED: [(&str, &str); 18] = [
     ("messages", "space"),
     ("slow_turns", "space"),
     ("deleted_sends", "space"),
@@ -1241,6 +1240,7 @@ const STORED: [(&str, &str); 17] = [
     ("key_packages", "space"),
     ("attestations", "space"),
     ("lost_entries", "space"),
+    ("log_names", "space"),
     ("member_presence", "space"),
     ("member_statuses", "space"),
     ("call_rooms", "space"),
@@ -1275,6 +1275,8 @@ async fn fill(pool: &PgPool, space: u64) {
              VALUES ($1, decode(repeat('07', 32), 'hex'), 0, 0, '\\x01')",
         "INSERT INTO lost_entries (space, hash, sequence, entry, giver)
              VALUES ($1, decode(repeat('07', 32), 'hex'), 1, '\\x01', '\\x01')",
+        "INSERT INTO log_names (space, hash, place, sealed)
+             VALUES ($1, decode(repeat('07', 32), 'hex'), 999, '\\x01')",
         "INSERT INTO member_presence (space, identity_key)
              VALUES ($1, decode(repeat('07', 32), 'hex'))",
         "INSERT INTO member_statuses (space, member, joined)

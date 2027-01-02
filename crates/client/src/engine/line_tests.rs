@@ -52,6 +52,7 @@ fn given(r: &Read, key: &TokenKey, ended: u64, period: u64) -> pb::SendTokens {
         ended,
         period,
         batches: issued.collect(),
+        places: Vec::new(),
     }
 }
 

@@ -222,6 +222,7 @@ impl Line {
         });
         let request = pb::GetSendTokens {
             batches: batches.collect(),
+            places: Vec::new(),
         };
         self.fetching = Some((asked, now));
         out.ask(Pending::LineTokens, Request::GetSendTokens(request));

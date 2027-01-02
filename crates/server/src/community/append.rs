@@ -214,10 +214,10 @@ impl CommunityService {
     /// The caller publishes the tentative state only after a confirmed commit.
     pub(super) async fn commit_append(
         &self,
-        append: PendingAppend<'_>,
+        append: &PendingAppend<'_>,
     ) -> Result<Appended, Failure> {
         let applied = append.applied;
-        let beyond = self.beyond(&append).await?;
+        let beyond = self.beyond(append).await?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
         match &beyond {
@@ -249,7 +249,7 @@ impl CommunityService {
             }
             None => {}
         }
-        let steps = self.take_steps(&mut tx, &append).await?;
+        let steps = self.take_steps(&mut tx, append).await?;
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
              RETURNING pg_current_xact_id()::text",
@@ -260,8 +260,9 @@ impl CommunityService {
         .bind(self.sql_space())
         .fetch_one(&mut *tx)
         .await?;
-        self.store_append_effects(&mut tx, &append).await?;
-        let dropped = self.store_append_membership(&mut tx, &append).await?;
+        self.store_append_effects(&mut tx, append).await?;
+        self.store_names(&mut tx, append).await?;
+        let dropped = self.store_append_membership(&mut tx, append).await?;
         self.append_may_have_landed.store(true, Ordering::Relaxed);
         if let Err(lost) = tx.commit().await {
             let joined = match &applied.effect {

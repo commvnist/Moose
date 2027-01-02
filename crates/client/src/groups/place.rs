@@ -2278,7 +2278,7 @@ pub(crate) mod tests {
         // Event { 999: "" } in a ServerFrame.
         let (event, now) = ([0x1a, 3, 0xba, 0x3e, 0], r.e.now_ms());
         let frame = pb::ServerFrame::decode(event.as_slice()).unwrap();
-        let unknown = moose_proto::v1::server_frame::Frame::Event(pb::Event { event: None });
+        let unknown = moose_proto::v1::server_frame::Frame::Event(pb::Event::default());
         assert_eq!(frame.frame, Some(unknown));
         r.e.receive(&event, now).unwrap();
         assert!(r.requests().is_empty());

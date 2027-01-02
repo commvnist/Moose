@@ -52,6 +52,7 @@ async fn fetch(
                 channel,
                 blinded: blinded.blinded.clone(),
             }],
+            places: vec![],
         }))
         .await
         .unwrap();
@@ -331,6 +332,8 @@ async fn a_new_member_gets_five_mention_tokens() {
     let (_alice, mut theirs) = newcomer(&server, &owner, &mut client).await;
     // Four free of each period, then five.
     assert_eq!(issued(&mut theirs, Class::Mention, 0, 4).await, 4);
+    // More than that at once is no way to more.
+    assert_eq!(issued(&mut theirs, Class::Mention, 0, 64).await, 0);
     assert_eq!(issued(&mut theirs, Class::Mention, 0, 5).await, 5);
     assert_eq!(issued(&mut theirs, Class::Mention, 0, 1).await, 0);
 

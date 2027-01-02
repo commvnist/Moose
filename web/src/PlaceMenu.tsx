@@ -182,13 +182,13 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
               <small className="muted">{item ? "You're told of new versions. On by itself for items you made or published in." : "On by itself in threads you start or write in."}</small>
             </span>
           </label>
-          {/* Followed by itself, the server isn't told: it would learn who wrote here. In a library it knows. */}
-          {!item && target.follows && level !== "none" && screen.notify?.on && screen.notify.push?.on && (
+          {/* Followed by itself, the server isn't told: it would learn who wrote here. */}
+          {target.follows && level !== "none" && screen.notify?.on && screen.notify.push?.on && (
             <label className="toggle">
               <input type="checkbox" checked={level !== null} onChange={(e) => pick(e.target.checked ? "all" : null)} />
               <span>
                 <strong>Also while the app is closed</strong>
-                <small className="muted">The server is then told that you follow this thread, and may guess that you wrote in it.</small>
+                <small className="muted">The server is then told that you follow this {item ? "item, and may guess that you published in it" : "thread, and may guess that you wrote in it"}.</small>
               </span>
             </label>
           )}

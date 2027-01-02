@@ -33,6 +33,7 @@ pub async fn asked_tokens(
                     blinded: b.blinded.clone(),
                 })
                 .collect(),
+            places: vec![],
         }))
         .await?;
     let Reply::SendTokens(answer) = reply else {

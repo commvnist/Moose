@@ -1,7 +1,7 @@
 //! What goes to the server next: the group brought in step, and the oldest
 //! item queued for it sealed and sent.
 
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, publishing};
 use crate::*;
 
 impl Engine {
@@ -176,7 +176,8 @@ impl Engine {
                 let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
                 let bytes = self.sealed_bytes(&t.content);
                 let count = moose_core::tokens::tokens_for_message(bytes, headline);
-                (sealed == files).then(|| (files > 0, mentions::wake_hints(t.body()), count))
+                let carries = files > 0 || !t.set.is_empty();
+                (sealed == files).then(|| (carries, mentions::wake_hints(t.body()), count))
             }
             _ => None,
         };
@@ -281,9 +282,10 @@ impl Engine {
         };
         // One deleted since says nothing, and publishes nothing.
         let set = match next {
-            Outgoing::Text(text) if !taken_back => text.set.clone(),
-            _ => Vec::new(),
+            Outgoing::Text(text) if !taken_back => publishing::of_key(&text.set),
+            _ => None,
         };
+        let (set, set_secret) = set.unwrap_or_default();
         let (content, send_id) = match next {
             Outgoing::Text(text) => {
                 let mut content = if taken_back {
@@ -450,6 +452,7 @@ impl Engine {
                 disappears_after,
                 headline,
                 set,
+                set_secret,
             }),
         );
         Ok(())

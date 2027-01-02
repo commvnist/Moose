@@ -299,6 +299,7 @@ impl Hours {
         match &mut frame.frame {
             Some(Frame::Event(pb::Event {
                 event: Some(pb::event::Event::Message(m)),
+                ..
             })) => m.server_time += ahead,
             Some(Frame::Response(pb::Response {
                 request_id,
@@ -378,7 +379,7 @@ impl Double {
             self.captured.borrow_mut().extend(texts);
         }
         match &mut frame.frame {
-            Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
+            Some(Frame::Event(pb::Event { event: Some(e), .. })) => match e {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
                 pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
                 pb::event::Event::GroupBehind(_) if self.drop_group_behind => return None,
@@ -2975,6 +2976,7 @@ fn announce(peer: &mut Peer, entry: &Signed) {
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::EntryAppended(entry.clone())),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -3640,7 +3642,7 @@ async fn attested_later(server: &TestServer, who: &Person, peer: &Peer, ahead_ms
         attestation: Some(signed),
     });
     pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space: 0,
     }
     .encode_to_vec()
@@ -7575,7 +7577,7 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
         ..Default::default()
     });
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(late) })),
+        frame: Some(Frame::Event(late.into())),
         space: 0,
     };
     let clock = bob_peer.clock();
@@ -7611,7 +7613,7 @@ async fn passed_on_in_a_group(change: impl Fn(&Community, u64) -> Change) {
     );
     let event = pb::event::Event::EntryAppended(odd);
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space,
     };
     let now = bob_peer.clock();
@@ -7673,7 +7675,7 @@ async fn a_move_signed_by_a_group_member_stops_no_one() {
     );
     let event = pb::event::Event::EntryAppended(entry);
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space,
     };
     for peer in [&mut owner_peer, &mut bob_peer] {
@@ -9514,6 +9516,7 @@ async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::Message(again.clone())),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -12221,6 +12224,7 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
     let frame = pb::ServerFrame {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::Message(again)),
+            names: Vec::new(),
         })),
         space: 0,
     };
@@ -12888,7 +12892,7 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
         let previous = Some(head.hash.try_into().unwrap());
         let entry = sign_entry(bob.signer(), head.sequence + 1, previous, now(), change);
         let (id, device) = (bob.id(), bob.device.public());
-        let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
+        let submitted = log.submit(&id, &device, &entry, &[], "", None, None, None, then);
         match submitted.await {
             Ok(_) => true,
             Err(moose_server::community::Failure::Refused(e))
@@ -13618,6 +13622,16 @@ async fn rights_taken_that_the_server_went_on_without_are_told_and_taken_again()
 #[tokio::test]
 async fn an_app_that_knows_less_than_the_owner_follows_their_word() {
     let (server, owner, mut a, mut b, _) = with_bob().await;
+    // The owner has a name, and Bob the key that his link brings to read it.
+    let names = a.engine.newest_names_key_held().unwrap();
+    b.engine.offer_names_key(names);
+    let named = Change::SetNickname(pb::SetNickname {
+        member: owner.id().to_vec(),
+        nickname: "Ada".into(),
+        ..Default::default()
+    });
+    let now = a.clock();
+    assert!(a.engine.change(named, now));
     let (cleo, dave) = (Person::new(), Person::new());
     let mut c = Peer::of(&server, &cleo, joining()).await;
     let mut d = Peer::of(&server, &dave, joining()).await;
@@ -13649,7 +13663,7 @@ async fn an_app_that_knows_less_than_the_owner_follows_their_word() {
     assert_eq!((lacks.len(), of_a.others), (1, 1), "{of_a:?}");
     assert_eq!((lacks[0].count, &lacks[0].again), (2, &Again::Here));
     assert!(of_b.missing.is_empty(), "{of_b:?}");
-    assert_eq!(of_b.decides, Decides::Owner("Someone".into()));
+    assert_eq!(of_b.decides, Decides::Owner("Ada".into()));
     assert!(!starts_over(&mut b, &owner));
     // The owner settles it for both, with Bob's app open.
     assert!(starts_over(&mut a, &owner));
@@ -15439,7 +15453,7 @@ async fn the_servers_log_holds_no_tag_name() {
                 tags: vec![pb::ForumTag {
                     id: 7,
                     name: name.into(),
-                    sealed_name: Default::default(),
+                    name_hash: Default::default(),
                 }],
             }),
             ..Default::default()
@@ -15523,6 +15537,7 @@ async fn an_edit_says_whether_it_changes_a_posts_tags() {
 async fn with_library(most: u32) -> (TestServer, Person, Peer, u64, u64) {
     let (server, owner, mut owner_peer, general) =
         set_up_configured(|c| c.max_release_files = most).await;
+    owner_peer.engine.set_sealed_sending(true);
     assert!(owner_peer.engine.change(
         Change::CreateChannel(pb::CreateChannel {
             name: "downloads".into(),
@@ -15581,7 +15596,8 @@ impl Peer {
     }
 
     async fn opened_set(&mut self, library: u64, item: u64) -> Vec<u8> {
-        let handle = self.engine.open_set(library, item, 0);
+        let now = self.clock();
+        let handle = self.engine.open_set(library, item, None, 1_000, now);
         let opened = self
             .until(|e| matches!(e, Event::SetOpened { handle: h, .. } if *h == handle))
             .await;
@@ -15937,7 +15953,57 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
     assert_eq!(left, 0);
 }
 
-/// Without being asked whether the server may know: it knows who publishes.
+/// The app shows what deletes a version to add to it, and finds a set again
+/// that another device of the person's could go on with.
+#[tokio::test]
+async fn files_are_added_to_ones_own_version_and_an_open_set_is_found_again() {
+    let (server, _owner, mut peer, _, library) = with_library(100).await;
+    let item = peer.library_item(library).await;
+    let (version, _) = peer
+        .release(&server, library, &item, "1.0", &["a.bin".to_owned()])
+        .await;
+    let now = peer.clock();
+    let adds_to = Some((version.id, version.reference));
+    let handle = (peer.engine).open_set(library, item.id, adds_to, 1_000, now);
+    let opened = peer
+        .until(|e| {
+            matches!(e, Event::SetOpened { handle: h, .. } | Event::SetRefused { handle: h, .. }
+                if *h == handle)
+        })
+        .await;
+    let Event::SetOpened { set, room, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    assert_eq!(room, 99, "the version has a file already");
+    peer.set_file(&server, library, &set, false, "b.bin", b"b")
+        .await;
+
+    peer.engine.load_sets(library, now);
+    let read = peer.until(|e| matches!(e, Event::SetsRead { .. })).await;
+    let Event::SetsRead { sets, .. } = read else {
+        unreachable!()
+    };
+    assert_eq!(sets.len(), 1);
+    assert_eq!((&sets[0].set, sets[0].adds_to), (&set, version.id));
+    assert_eq!(sets[0].files.len(), 1);
+    let named: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE uploader <> ''")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(named, 0);
+
+    let all = Vec::new();
+    peer.engine.drop_set(library, &set, all, now);
+    peer.until(|e| matches!(e, Event::SetDropped { .. })).await;
+    peer.engine.load_sets(library, now);
+    let none = Event::SetsRead {
+        channel: library,
+        sets: vec![],
+    };
+    peer.until(|e| *e == none).await;
+}
+
+/// Without being asked whether the server may know: it doesn't learn it.
 #[tokio::test]
 async fn a_publisher_deletes_their_own_version_and_its_file() {
     let (server, owner, owner_peer, general, library) = with_library(100).await;
@@ -15963,14 +16029,15 @@ async fn a_publisher_deletes_their_own_version_and_its_file() {
     assert_eq!(hangs, 0);
 }
 
-/// A version as large as one message takes: sent signed in, its report fits
-/// what the server takes, and the moderator is shown it without its keys.
+/// A version as large as one message takes: its report fits what the server
+/// takes, and the moderator is shown it without its keys.
 #[tokio::test]
 async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
     use moose_client::library::{MAX_INLINE_LIST, ReportedFile, ReportedNote, write_list};
     let (server, owner, owner_peer, general, library) = with_library(1_000).await;
     let (server, _owner, mut owner_peer, mut bob_peer, _) =
         bob_joins(server, owner, owner_peer, general).await;
+    bob_peer.engine.set_sealed_sending(true);
     alongside(&mut owner_peer, bob_peer.ready(library)).await;
     let item = alongside(&mut owner_peer, bob_peer.library_item(library)).await;
     let set = alongside(&mut owner_peer, bob_peer.opened_set(library, item.id)).await;
@@ -16012,7 +16079,7 @@ async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
             .fetch_one(&server.pool)
             .await
             .unwrap();
-    assert!(signed_in > 0);
+    assert_eq!(signed_in, 0, "whose it is stays with those who read it");
 
     let of = (library, version.id);
     let reported = owner_peer.report(&server, of, pb::ReportReason::Harmful, "look");

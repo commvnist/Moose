@@ -127,6 +127,38 @@ fn whoever_asks_for_a_conversations_pass_gets_the_same_one() {
     assert_ne!(shared_input(9), shared_input(8));
 }
 
+/// A person's devices, and one set up anew, ask for the same places in the same
+/// words: what a build makes here another has to make too.
+#[test]
+fn places_drawn_from_one_secret_are_the_same_each_time_and_work() {
+    let key = TokenKey::generate();
+    let info = place_info(0, 2950);
+    let got = |blinded: Blinded| {
+        let issued = key.issue(&info, &blinded.blinded).unwrap();
+        blinded
+            .finish(&key.public(), &info, &issued.evaluated, &issued.proof)
+            .unwrap()
+    };
+    let asked = Blinded::drawn([7; 32], PLACES);
+    assert_eq!(asked.blinded, Blinded::drawn([7; 32], PLACES).blinded);
+    assert_ne!(asked.blinded, Blinded::drawn([8; 32], PLACES).blinded);
+    let hex: String = (asked.blinded[0].iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "246d648103539df1d009dd21ceb6e4bcfe45c6c912c7469768b24b9ffedb5e7d"
+    );
+    let places = got(asked);
+    assert_eq!(places, got(Blinded::drawn([7; 32], PLACES)));
+    assert_ne!(places[0].input, places[1].input);
+    for place in &places {
+        assert!(key.check(&info, place));
+        assert!(!key.check(&place_info(0, 2951), place));
+        assert!(!key.check(&place_info(1, 2950), place));
+    }
+}
+
 #[test]
 fn what_an_account_gets_for_its_lines_is_no_spaces_and_ends_by_its_own_number() {
     let key = TokenKey::generate();

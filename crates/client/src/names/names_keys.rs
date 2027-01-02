@@ -129,6 +129,20 @@ impl Read {
         assert_eq!(self.e.log().len(), length + 1);
     }
 
+    /// As [`Read::write`], with the names it sets sealed under `key`, which
+    /// go beside it.
+    pub(crate) fn write_under(
+        &mut self,
+        key: &NamesKey,
+        author: &Person,
+        mut change: Change,
+        step: Option<pb::NamesKeyStep>,
+    ) {
+        let sealed = names::seal_change(&mut change, key, true);
+        self.e.names_mut().keep_not_landed(sealed);
+        self.write(author, change, step);
+    }
+
     pub(crate) fn admit(&mut self, who: &Person) {
         let by = self.owner_key();
         let code = who.id().to_vec();
@@ -161,21 +175,24 @@ impl Read {
         let by = self.owner_key();
         let held = NamesKeys::of(self.log(), [self.first]);
         let (key, step) = names::next_step(by.secrets.newest(), self.log(), &held);
-        let mut change = channel(name);
-        names::seal_change(&mut change, &key, true);
-        self.write(&by, change, Some(step));
+        self.write_under(&key, &by, channel(name), Some(step));
         key
     }
 
     /// The entries the engine asks the server to store since the last call.
     fn submitted(&mut self) -> Vec<Signed> {
-        self.requests()
-            .into_iter()
-            .filter_map(|(_, request)| match request {
-                Request::SubmitEntry(s) => s.entry,
-                _ => None,
-            })
-            .collect()
+        let submits = self.submits().into_iter();
+        submits.filter_map(|s| s.entry).collect()
+    }
+
+    /// The same, with what goes beside each.
+    fn submits(&mut self) -> Vec<pb::SubmitEntry> {
+        let asked = self.requests().into_iter();
+        let submits = asked.filter_map(|(_, request)| match request {
+            Request::SubmitEntry(s) => Some(s),
+            _ => None,
+        });
+        submits.collect()
     }
 
     pub(crate) fn requests(&mut self) -> Vec<(u64, Request)> {
@@ -285,12 +302,17 @@ fn kick(member: &Person) -> Change {
     })
 }
 
-/// The channel name `entry` writes, if `key` opens it.
-fn written(entry: &Signed, key: &NamesKey) -> Option<String> {
+/// The channel name that goes with the entry of `submit`, if `key` opens it.
+fn written(submit: &pb::SubmitEntry, key: &NamesKey) -> Option<String> {
+    let entry = submit.entry.as_ref().unwrap();
     let Some(Change::CreateChannel(c)) = open_entry(entry).unwrap().0.change else {
         panic!("a channel is made");
     };
-    names::open_text(key, names::Field::ChannelName, &c.sealed_name)
+    let [sealed] = &submit.names[..] else {
+        panic!("one name goes with it");
+    };
+    assert_eq!(c.name_hash, names::hash_of(sealed));
+    names::open_text(key, names::Field::ChannelName, sealed)
 }
 
 #[test]
@@ -723,7 +745,7 @@ fn a_community_with_only_voice_channels_goes_on_under_its_key() {
     r.write(&by, gone, None);
     let submits = |r: &mut Read, change: Change| {
         assert!(r.e.change(change, T0 * 1000));
-        let entry = r.submitted().pop().expect("it is submitted");
+        let entry = r.submits().pop().expect("it is submitted");
         r.answer(
             |p| matches!(p, Pending::Submit(_)),
             Reply::EntryAccepted(pb::EntryAccepted::default()),
@@ -731,7 +753,13 @@ fn a_community_with_only_voice_channels_goes_on_under_its_key() {
         entry
     };
     let kicked = submits(&mut r, kick(&bob));
-    assert!(open_entry(&kicked).unwrap().0.names_key.is_none());
+    assert!(
+        open_entry(kicked.entry.as_ref().unwrap())
+            .unwrap()
+            .0
+            .names_key
+            .is_none()
+    );
     let made = submits(&mut r, channel("plans"));
     assert_eq!(written(&made, &r.first).as_deref(), Some("plans"));
     // One is made as soon as it can be told.
@@ -775,7 +803,7 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     let bob = Person::new();
     r.admit(&bob);
     assert!(r.e.change(channel("plans"), T0 * 1000));
-    let entry = r.submitted().pop().expect("the channel is submitted");
+    let entry = r.submits().pop().expect("the channel is submitted");
     assert_eq!(written(&entry, &r.first).as_deref(), Some("plans"));
     // Bob left first.
     let left = r.signed(&bob, Change::Leave(pb::Leave {}), None);
@@ -795,9 +823,10 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
         Reply::Entries(pb::Entries {
             entries: vec![left],
             head: Some(head),
+            names: Vec::new(),
         }),
     );
-    let entry = r.submitted().pop().expect("it is submitted again");
+    let entry = r.submits().pop().expect("it is submitted again");
     assert_eq!(written(&entry, &r.first), None);
     r.answer(
         |p| matches!(p, Pending::Submit(_)),
@@ -904,6 +933,7 @@ fn once_someone_left_an_app_writes_its_own_name_again_with_a_new_names_key() {
     r.answer(
         |p| matches!(p, Pending::Entries),
         Reply::Entries(pb::Entries {
+            names: Vec::new(),
             entries: vec![],
             head: Some(pb::Head {
                 sequence: r.log().head_sequence,
@@ -2014,9 +2044,7 @@ fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
         let owner = r.owner_key();
         let (key, step) = names::next_step(owner.secrets.newest(), r.log(), &held);
         assert_eq!(step.older.len(), names::MAX_OLDER);
-        let mut change = channel("news");
-        names::seal_change(&mut change, &key, true);
-        r.write(&owner, change, Some(step));
+        r.write_under(&key, &owner, channel("news"), Some(step));
         assert!(NamesKeys::of(r.log(), [key]).holds(&real), "{over_others}");
     }
 }
@@ -2032,9 +2060,7 @@ fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys(
     }
     let (key, step) = names::next_step(r.owner_key().secrets.newest(), r.log(), r.e.names_keys());
     let owner = r.owner_key();
-    let mut change = channel("news");
-    names::seal_change(&mut change, &key, true);
-    r.write(&owner, change, Some(step));
+    r.write_under(&key, &owner, channel("news"), Some(step));
     let next = NamesKeys::of(r.log(), [key]);
     assert!(next.holds(&theirs) && next.holds(&r.first));
 }
@@ -2049,8 +2075,6 @@ fn many_keys_that_open_nothing_push_out_none_that_opens_names() {
     }
     let owner = r.owner_key();
     let (key, step) = names::next_step(owner.secrets.newest(), r.log(), r.e.names_keys());
-    let mut change = channel("news");
-    names::seal_change(&mut change, &key, true);
-    r.write(&owner, change, Some(step));
+    r.write_under(&key, &owner, channel("news"), Some(step));
     assert!(NamesKeys::of(r.log(), [key]).holds(&real));
 }

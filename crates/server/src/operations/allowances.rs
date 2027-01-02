@@ -49,6 +49,7 @@ pub(crate) enum What {
     TokensEnded = 9,
     Joins = 10,
     Downloads = 11,
+    Publications = 12,
     LinesEnded = 20,
     LinesEndedByRenewal = 21,
     Talks = 22,
@@ -108,6 +109,12 @@ impl Allowance {
         }
     }
 
+    /// Whether `amount` is no more than all of it. What is given out by number
+    /// has to ask, as [`Self::take`] gives more than that for the price of all.
+    fn holds(&self, amount: f64) -> bool {
+        amount <= self.most
+    }
+
     /// How long `amount` takes to come back. More than the allowance holds
     /// counts as all of it.
     fn seconds(&self, amount: f64) -> f64 {
@@ -161,6 +168,17 @@ impl Allowance {
         .await?;
         let wait = wait.unwrap_or(0.0).ceil().max(1.0);
         Ok(Err(Wait(wait as u64)))
+    }
+
+    /// As [`Self::take`], for what is given out by number, such as tokens:
+    /// never more at once than the allowance holds. Whether it was taken.
+    pub(crate) async fn take_within(
+        &self,
+        tx: &mut PgConnection,
+        member: &PublicKey,
+        amount: f64,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(self.holds(amount) && self.take(tx, member, amount).await?.is_ok())
     }
 
     /// Whether `member` could take `amount` now, without taking it.
@@ -222,4 +240,18 @@ pub(crate) async fn expire(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_than_an_allowance_holds_is_never_within_it() {
+        let five = Allowance::everywhere(What::Publications, 5.0);
+        assert!(five.holds(5.0) && !five.holds(6.0));
+        // One file may be larger than an hour's allowance, and takes all of it.
+        assert!((five.seconds(6.0) - five.seconds(5.0)).abs() < f64::EPSILON);
+        assert!(!Allowance::everywhere(What::Publications, 0.0).holds(1.0));
+    }
 }
