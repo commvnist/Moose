@@ -168,17 +168,10 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 }
 
 /// The owner's offer of the community to `member`, by the recovery key
-/// typed (`recovery`): it signs itself, or where the owner is a member key
-/// opens that one's own (`sealedRecovery`), which does.
+/// typed (`recovery`).
 pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
     let wrong = || JsError::new("That isn't your recovery key.");
-    let typed = RecoveryKey::parse(&text(action, "recovery")?).map_err(|_| wrong())?;
-    let recovery = match action["sealedRecovery"].as_str() {
-        Some(sealed) => {
-            moose_core::member::open_recovery(&typed, &crate::unb64(sealed)?).ok_or_else(wrong)?
-        }
-        None => typed,
-    };
+    let recovery = RecoveryKey::parse(&text(action, "recovery")?).map_err(|_| wrong())?;
     let to = PublicKey::from_bytes(&member(action)?).map_err(crate::err)?;
     let offer = c.offer(&recovery, &to).ok_or_else(wrong)?;
     Ok(Change::SetCommunity(offer))

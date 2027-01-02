@@ -51,20 +51,10 @@ fn times_of(list: &Value, key: &str, into: &mut BTreeMap<String, Times>) {
     }
 }
 
-/// `list` with `server` added (`present`) or removed at `now`, stamped
-/// past the server's last change so the newest choice wins even when this
-/// clock reads earlier than the device that made the last one. An adding
-/// may name the community's `root` (its founding entry's hash).
-pub fn mark(list: &Value, server: &str, present: bool, now: u64, root: Option<&str>) -> Value {
-    let mut extra = Map::new();
-    if let Some(root) = root {
-        extra.insert("root".into(), json!(root));
-    }
-    mark_by(list, "server", server, present, now, extra)
-}
-
 /// `list`, keyed on `key`, with entry `id` added (`present`, carrying the
-/// fields in `extra`) or removed at `now`, as [`mark`] does for servers.
+/// fields in `extra`) or removed at `now`, stamped past the entry's last
+/// change so the newest choice wins even when this clock reads earlier than
+/// the device that made the last one.
 pub fn mark_by(
     list: &Value,
     key: &str,
@@ -87,15 +77,10 @@ pub fn mark_by(
     merge_by(list, &json!([entry]), key)
 }
 
-/// Both lists in one: each server with the later adding and the later
-/// removal either list holds. Entries that aren't `{server: string, ...}`
-/// are dropped. The result is ordered by when each server was added, so
-/// it reads the same whichever list came first.
-pub fn merge(a: &Value, b: &Value) -> Value {
-    merge_by(a, b, "server")
-}
-
-/// Both lists, keyed on `key`, in one, as [`merge`] does for servers.
+/// Both lists, keyed on `key`, in one: each entry with the later adding and
+/// the later removal either list holds. Entries without a text at `key` are
+/// dropped. The result is ordered by when each was added, so it reads the same
+/// whichever list came first.
 pub fn merge_by(a: &Value, b: &Value, key: &str) -> Value {
     let mut all = BTreeMap::new();
     times_of(a, key, &mut all);
@@ -121,6 +106,17 @@ pub fn merge_by(a: &Value, b: &Value, key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `merge_by`, for the list of servers.
+    fn merge(a: &Value, b: &Value) -> Value {
+        merge_by(a, b, "server")
+    }
+
+    /// As `mark_by`, for the list of servers.
+    fn mark(list: &Value, server: &str, present: bool, now: u64, root: Option<&str>) -> Value {
+        let root = root.map(|root| ("root".to_owned(), json!(root)));
+        mark_by(list, "server", server, present, now, Map::from_iter(root))
+    }
 
     fn present(list: &Value) -> Vec<&str> {
         list.as_array()

@@ -255,7 +255,7 @@ pub async fn post(
         return Ok(StatusCode::NO_CONTENT);
     }
     match item.kind {
-        Kind::FriendRequest { .. } if !contact => {
+        Kind::FriendRequest if !contact => {
             let nobody: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM account_settings WHERE name = $1 AND friend_requests = 'nobody')",
             )

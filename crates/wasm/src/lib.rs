@@ -22,8 +22,8 @@ use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
 use moose_core::community::{Channel, Community, Id, Joined, Subject};
 use moose_core::identity::{
-    DocumentContent, RecoveryAccount, RecoveryKey, add_device, issue_device_certificate,
-    issue_own_certificate, next_document, revoke_device, sign_document, verify_document,
+    DocumentContent, RecoveryAccount, RecoveryKey, add_device, issue_own_certificate,
+    next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
@@ -775,50 +775,6 @@ pub fn add_this_device(
     .to_string())
 }
 
-/// The document that moves the identity's home: `document`'s next version
-/// naming `address` and listing this browser's device `device_seed`,
-/// certified with `label`; `vault_key` and `lists_counter` as for
-/// [`add_this_device`]. Returns JSON: `certificate` and `document`, encoded
-/// and signed.
-#[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
-pub fn moved_document(
-    identity_seed: &str,
-    secrets: &str,
-    device_seed: &str,
-    document: &str,
-    address: &str,
-    label: &str,
-    now_ms: f64,
-    vault_key: Option<String>,
-    lists_counter: Option<f64>,
-) -> Result<String, JsError> {
-    let identity = signing_key(identity_seed)?;
-    let device = signing_key(device_seed)?;
-    let address = Address::parse(address).map_err(err)?;
-    let current = signed(document)?;
-    let start = lists_start(&device.public(), vault_key, lists_counter)?;
-    let (certificate, next) = listing(
-        &identity,
-        &secrets_of(secrets)?,
-        &device.public(),
-        label,
-        now_ms,
-        start,
-        |certificate| {
-            next_document(&identity, &current, |c| {
-                c.address = address.clone();
-                add_device(c, certificate)
-            })
-        },
-    )?;
-    Ok(json!({
-        "certificate": b64(&certificate.encode_to_vec()),
-        "document": b64(&next.encode_to_vec()),
-    })
-    .to_string())
-}
-
 /// `document`'s next version naming `address`: the account takes this
 /// home again, at a sign-in where its home's document names another.
 #[wasm_bindgen]
@@ -1000,26 +956,6 @@ pub fn device_order(
     Ok(b64(&order.sign(&device, &host, &challenge)))
 }
 
-/// A member recovery key's seed, sealed to the identity's recovery key
-/// `recovery` (as shown or typed), sealed to the one `document` names
-/// instead: a change of recovery key does this for every member key, or
-/// none could be replaced afterwards. Fails when `recovery` doesn't open it.
-#[wasm_bindgen]
-pub fn reseal_member(
-    sealed_recovery: &str,
-    recovery: &str,
-    document: &str,
-) -> Result<String, JsError> {
-    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
-    let identity = verify_document(&signed(document)?).map_err(err)?;
-    let member_recovery = moose_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
-        .ok_or_else(|| JsError::new("That recovery key doesn't open this member key's."))?;
-    Ok(b64(&moose_core::member::seal_recovery(
-        &member_recovery,
-        &identity.recovery.seal_key,
-    )))
-}
-
 /// A new recovery key, in the form shown for saving.
 #[wasm_bindgen]
 pub fn new_recovery_key() -> String {
@@ -1180,13 +1116,6 @@ pub fn hide_details(
     Ok(next.map(|next| b64(&next.encode_to_vec())))
 }
 
-/// Whether a document heard of at `version` is higher than changes lead at
-/// `now_ms` (Unix milliseconds): it is ignored then.
-#[wasm_bindgen]
-pub fn version_leaps(version: f64, now_ms: f64) -> bool {
-    moose_core::identity::version_leaps(version as u64, now_ms as u64 / 1_000)
-}
-
 /// The public signing key (unpadded base64url) of the recovery key
 /// `recovery` as shown: what `document_info`'s `recovery` names when a
 /// document pins it.
@@ -1194,57 +1123,6 @@ pub fn version_leaps(version: f64, now_ms: f64) -> bool {
 pub fn recovery_public(recovery: &str) -> Result<String, JsError> {
     let recovery = RecoveryKey::parse(recovery).map_err(err)?;
     Ok(b64(recovery.signing_key().public().as_bytes()))
-}
-
-/// New member keys for one community (decision record 0006), for the
-/// identity whose document is `document` (encoded, signed). Returns JSON
-/// for the vault's `members` item: `seed` (the member key's), `recovery`
-/// (the member recovery key's public half, encoded) and `sealedRecovery`
-/// (its seed, sealed to the identity's recovery key), base64url.
-#[wasm_bindgen]
-pub fn new_member_keys(document: &str) -> Result<String, JsError> {
-    let identity = verify_document(&signed(document)?).map_err(err)?;
-    let keys = moose_core::member::MemberKeys::generate();
-    Ok(json!({
-        "seed": b64(&keys.key.to_seed()),
-        "recovery": b64(&keys.recovery.public().encode_to_vec()),
-        "sealedRecovery": b64(&keys.seal_recovery(&identity.recovery.seal_key)),
-    })
-    .to_string())
-}
-
-/// The keys a community's session runs on under the member key `seed` with
-/// member recovery key `recovery` (as [`new_member_keys`] gave them), for
-/// the identity `identity` (JSON, as [`new_identity`] made it): JSON in the
-/// same shape, its document the member document for the identity's current
-/// one, and `profile`, the identity's profile behind the member key for
-/// [`Session::set_member_profile`], base64url.
-#[wasm_bindgen]
-pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<String, JsError> {
-    use moose_core::member;
-    let member_key = signing_key(seed)?;
-    let recovery = pb::RecoveryPublic::decode(unb64(recovery)?.as_slice()).map_err(err)?;
-    let identity: Value = serde_json::from_str(identity).map_err(err)?;
-    let field = |name: &str| -> Result<&str, JsError> {
-        identity[name].as_str().ok_or_else(|| JsError::new(name))
-    };
-    let identity_key = signing_key(field("identitySeed")?)?;
-    let device = signing_key(field("deviceSeed")?)?;
-    let identity_document = signed(field("document")?)?;
-    let current = verify_document(&identity_document).map_err(err)?;
-    let member_device = member::device_key(&member_key, &device.public());
-    let document = member::document(&member_key, recovery, &current);
-    let certificate = issue_device_certificate(&member_key, member_device.public(), "", 0);
-    let profile = member::bound_profile(&identity_key, &current, &member_key);
-    Ok(json!({
-        "identitySeed": b64(&member_key.to_seed()),
-        "secrets": field("secrets")?,
-        "deviceSeed": b64(&member_device.to_seed()),
-        "document": b64(&document.encode_to_vec()),
-        "certificate": b64(&certificate.encode_to_vec()),
-        "profile": b64(&profile),
-    })
-    .to_string())
 }
 
 /// A fresh random vault key.
@@ -1385,28 +1263,6 @@ pub fn vault_join(vault_key: &str, given: &str) -> Result<String, JsError> {
         json!({ "item": i.item, "text": text, "pieces": names(&i.pieces) })
     });
     Ok(json!({ "items": items.collect::<Vec<_>>(), "unopened": unopened }).to_string())
-}
-
-/// A saved server list (JSON) with `server` added or removed at `now`
-/// (milliseconds), with its community's root when known, as JSON: see
-/// [`servers::mark`].
-#[wasm_bindgen]
-pub fn mark_server(
-    list: &str,
-    server: &str,
-    present: bool,
-    now: f64,
-    root: Option<String>,
-) -> Result<String, JsError> {
-    let list = serde_json::from_str::<Value>(list).map_err(err)?;
-    Ok(servers::mark(&list, server, present, now as u64, root.as_deref()).to_string())
-}
-
-/// Two saved server lists (JSON) merged, as JSON: see [`servers::merge`].
-#[wasm_bindgen]
-pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
-    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
-    Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
 }
 
 /// A new invite code, base64url, that a join proves rather than reveals.
@@ -2519,25 +2375,6 @@ impl Session {
         Ok(())
     }
 
-    /// This member's profile behind its member key ([`member_identity`]'s
-    /// `profile`), sent sealed in its next text in each channel; empty for
-    /// a session on the identity itself.
-    ///
-    /// `former`: the identity keys (base64url) this account had before while its
-    /// member key stayed.
-    pub fn set_member_profile(
-        &mut self,
-        profile: &str,
-        former: Vec<String>,
-    ) -> Result<(), JsError> {
-        let former = former.iter().map(|key| public_key(key));
-        let former = former.collect::<Result<Vec<_>, _>>()?;
-        let engine = self.changing();
-        engine.set_own_former(former);
-        engine.set_member_profile(unb64(profile)?);
-        Ok(())
-    }
-
     /// The profile key (unpadded base64url, 32 bytes) sent with each text
     /// from now on; empty to send none.
     pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
@@ -2607,7 +2444,7 @@ impl Session {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
             (Some("approve"), Some(c)) => manage::approval(c, &action)?,
-            // `{kind: "offerCommunity", member, recovery, sealedRecovery?}`.
+            // `{kind: "offerCommunity", member, recovery}`.
             (Some("offerCommunity"), Some(c)) => manage::offer(c, &action)?,
             _ => manage::change_of(&action)?,
         };
@@ -3184,8 +3021,6 @@ impl Session {
                     moose_proto::v1::SpaceKind::Community => "community",
                 },
                 "root": b64(&c.root_hash),
-                // Somebody else may be using this member's own key here.
-                "keyTaken": self.engine.own_key_taken(),
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
                 "namesKey": self.engine.names_key_for_links().map(|k| b64(&k)),
@@ -4173,11 +4008,6 @@ fn event_json(event: &Event) -> Value {
         Event::HostState(state) => host_state_json(state),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
         Event::NoAccount { message } => json!({"type": "noAccount", "message": message}),
-        Event::MemberKeysChanged { old, new } => json!({
-            "type": "memberKeysChanged",
-            "old": b64(old.as_bytes()),
-            "new": b64(new.as_bytes()),
-        }),
         Event::KeysChanged { statement } => {
             json!({"type": "keysChanged", "statement": b64(&statement.encode_to_vec())})
         }
