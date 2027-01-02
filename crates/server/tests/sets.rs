@@ -70,6 +70,7 @@ async fn read(server: &TestServer, blob: &[u8], file: &File) -> u16 {
     let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(file.secret);
     let request = reqwest::Client::new()
         .get(url(server, blob))
+        .header("moose-pass", read_pass(server).await)
         .bearer_auth(secret);
     request.send().await.unwrap().status().as_u16()
 }

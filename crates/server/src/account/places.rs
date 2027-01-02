@@ -55,6 +55,14 @@ impl Places {
         Ok(Self { key })
     }
 
+    /// A key of its own for `what`, which is as lost as this one is without
+    /// the file.
+    pub(crate) fn derived(&self, what: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("any key length");
+        mac.update(what);
+        mac.finalize().into_bytes().into()
+    }
+
     /// A place as it is stored.
     pub fn sealed(&self, place: &[u8]) -> Vec<u8> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("any key length");

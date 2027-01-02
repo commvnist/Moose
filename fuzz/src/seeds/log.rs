@@ -266,6 +266,7 @@ pub fn entries() -> Seeds {
                     2,
                     1,
                     Change::Ban(pb::Ban {
+                        suspend: false,
                         member: id(JOINER),
                         reason: "Spam".into(),
                         sealed_reason: vec![4; 50],

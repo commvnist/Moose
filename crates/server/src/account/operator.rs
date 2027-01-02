@@ -17,6 +17,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::App;
 use crate::community::CommunityService;
+use crate::delivery::ended::By;
 use crate::error::{ApiError, ServerError};
 
 /// Carries the identity key (unpadded base64url) of an account that may no
@@ -82,38 +83,113 @@ pub async fn list(pool: &PgPool, domain: &Host) -> Result<Vec<Account>, ServerEr
 /// [`resume`]. Its data stays, and people elsewhere still see it.
 pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
     let mut tx = crate::helpers::begin(pool).await?;
+    if !shut(&mut tx, name, false).await? {
+        return Err(Refusal::Unknown(name.into()));
+    }
+    crate::delivery::ended::raise(&mut tx, By::Operator).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Suspends `name` in `tx`, `by_ban` or for the operator, whose word lasts
+/// longer. Returns false for a name without an account.
+async fn shut(tx: &mut sqlx::PgConnection, name: &str, by_ban: bool) -> Result<bool, ServerError> {
     // The account's row is locked, so a sign-in under way ends first and
     // its session goes too, or comes after and is refused.
     sqlx::query(
-        "UPDATE home_accounts SET suspended_at = coalesce(suspended_at, now()) WHERE name = $1",
+        "UPDATE home_accounts SET suspended_at = coalesce(suspended_at, now()),
+             suspended_by_ban = $2 AND (suspended_by_ban OR suspended_at IS NULL)
+         WHERE name = $1",
     )
     .bind(name)
+    .bind(by_ban)
     .execute(&mut *tx)
     .await?;
-    let keys = keys_here(&mut tx, name).await?;
+    let keys = keys_here(&mut *tx, name).await?;
     if keys.is_empty() {
-        return Err(Refusal::Unknown(name.into()));
+        return Ok(false);
     }
-    let keys = with_earlier(&mut tx, &keys).await?;
+    let keys = with_earlier(&mut *tx, &keys).await?;
     sqlx::query("DELETE FROM account_sessions WHERE name = $1")
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    crate::account::signin::drop_password(&mut tx, name).await?;
-    crate::helpers::settle(&mut tx, name).await?;
-    ended(&mut tx, &keys).await?;
-    tx.commit().await?;
+    crate::account::signin::drop_password(&mut *tx, name).await?;
+    crate::helpers::settle(&mut *tx, name).await?;
+    ended(tx, &keys).await?;
+    Ok(true)
+}
+
+/// The accounts here of whoever has one of `keys`, by name.
+async fn named_by(
+    tx: &mut sqlx::PgConnection,
+    keys: &[Vec<u8>],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM home_accounts WHERE identity_key = ANY($1)
+         UNION SELECT name FROM account_member_keys WHERE member_key = ANY($1)
+         ORDER BY name",
+    )
+    .bind(keys)
+    .fetch_all(tx)
+    .await
+}
+
+/// Suspends the account here of whoever has one of `keys`, if there is one,
+/// in the transaction that bans them from this server's community.
+pub(crate) async fn suspend_banned(
+    tx: &mut sqlx::PgConnection,
+    keys: &[Vec<u8>],
+) -> Result<(), ServerError> {
+    let mut any = false;
+    for name in named_by(&mut *tx, keys).await? {
+        any |= shut(&mut *tx, &name, true).await?;
+    }
+    // Here the ban itself ends their tokens. A community that only lives
+    // here knows nothing of it.
+    let elsewhere: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spaces WHERE landed AND kind = $1)")
+            .bind(pb::SpaceKind::Community as i32 as i16)
+            .fetch_one(&mut *tx)
+            .await?;
+    if any && elsewhere {
+        crate::delivery::ended::raise(tx, By::Operator).await?;
+    }
+    Ok(())
+}
+
+/// Lets the accounts in again that the ban of whoever has one of `keys`
+/// suspended.
+pub(crate) async fn resume_unbanned(
+    tx: &mut sqlx::PgConnection,
+    keys: &[Vec<u8>],
+) -> Result<(), ServerError> {
+    for name in named_by(&mut *tx, keys).await? {
+        let changed = sqlx::query(
+            "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false
+             WHERE name = $1 AND suspended_by_ban",
+        )
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed > 0 {
+            crate::helpers::settle(&mut *tx, &name).await?;
+        }
+    }
     Ok(())
 }
 
 /// Lets a suspended account sign in again.
 pub async fn resume(pool: &PgPool, name: &str) -> Result<(), Refusal> {
     let mut tx = crate::helpers::begin(pool).await?;
-    let changed = sqlx::query("UPDATE home_accounts SET suspended_at = NULL WHERE name = $1")
-        .bind(name)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let changed = sqlx::query(
+        "UPDATE home_accounts SET suspended_at = NULL, suspended_by_ban = false WHERE name = $1",
+    )
+    .bind(name)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if changed == 0 {
         return Err(Refusal::Unknown(name.into()));
     }
@@ -328,6 +404,12 @@ pub(crate) async fn erase(
         .await?;
     if !moved {
         ended(tx, &keys).await?;
+        let own = keys.first().and_then(|k| PublicKey::from_bytes(k).ok());
+        let by = own
+            .as_ref()
+            .filter(|_| devices)
+            .map_or(By::Operator, By::Member);
+        crate::delivery::ended::raise(tx, by).await?;
     }
     Ok(true)
 }
@@ -512,25 +594,6 @@ pub(crate) async fn shut_out_since(
     Ok(Some((why, u64::try_from(since).unwrap_or(0))))
 }
 
-/// The accounts suspended or deleted here after `since`, in Unix seconds, by
-/// the hashes of their keys: a deleted one leaves no more.
-pub(crate) async fn ended_since(
-    db: impl sqlx::PgExecutor<'_>,
-    since: f64,
-) -> Result<std::collections::HashSet<Vec<u8>>, sqlx::Error> {
-    let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT key_hash FROM closed_identities WHERE closed_at > to_timestamp($1)
-         UNION SELECT sha256(identity_key) FROM home_accounts
-             WHERE suspended_at > to_timestamp($1)
-         UNION SELECT sha256(member_key) FROM account_member_keys JOIN home_accounts USING (name)
-             WHERE suspended_at > to_timestamp($1)",
-    )
-    .bind(since)
-    .fetch_all(db)
-    .await?;
-    Ok(hashes.into_iter().collect())
-}
-
 /// Every key that `identity` is known by in a space here: a log may hold a
 /// key change that this server, as the account's home, doesn't.
 pub(crate) async fn keys_anywhere(app: &App, identity: &PublicKey) -> Vec<PublicKey> {
@@ -612,9 +675,6 @@ pub(crate) async fn watch(app: &App) {
                 }
                 // Its connection to a call isn't to this server.
                 app.calls.recheck_all();
-                if let Err(e) = crate::renewal::ask(app).await {
-                    tracing::warn!(error = %e, "looking for tokens of an ended account failed");
-                }
             }
         }
     }

@@ -41,7 +41,7 @@ pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
-pub use outbox::renewing::RENEWED;
+pub use outbox::reading::ReadPass;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 pub use presence::{Source, Wish};
@@ -83,12 +83,6 @@ use moose_e2ee::encryption::{
 };
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;
-/// Whether `change` is the empty community setting that ends tokens
-/// (outbox renewal). A person's own changes always say something.
-pub(crate) fn only_renews(change: &Change) -> bool {
-    matches!(change, Change::SetCommunity(c) if *c == pb::SetCommunity::default())
-}
-
 /// A random number in `0..bound`, from this platform's randomness. A small
 /// helper the lower modules share so none has to reach up to `outbox`.
 pub(crate) fn random_below(bound: u64) -> u64 {

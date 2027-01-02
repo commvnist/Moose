@@ -29,6 +29,7 @@ use crate::Message;
 use crate::messages::mentions;
 use crate::{Event, Notice, Outgoing, Pending, Queued, random_below};
 
+use super::ended::{Ended, Judged};
 use super::{Around, Outbox};
 use crate::out::Out;
 
@@ -43,6 +44,8 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 2;
+/// READ tokens fetched then: one lasts for the hour.
+const FIXED_READ_BATCH: usize = 1;
 /// UPLOAD tokens fetched then: one pays for a MiB.
 const FIXED_UPLOAD_BATCH: usize = 8;
 /// Tokens a channel is topped up with at least when it runs out.
@@ -60,6 +63,14 @@ const HOUR_BEFORE_SECONDS: u64 = WINDOW_MS / 1000;
 /// something else: once it answers that, and not them, they aren't waited
 /// for any longer (ms).
 const TOKENS_WAIT_MS: u64 = 30_000;
+/// How long after a READ token was asked for another may be (ms).
+const READ_EVERY_MS: u64 = 3000;
+/// How long after the server gave none another is asked for (ms).
+const READ_REFUSED_MS: u64 = 60_000;
+/// How far this device's clock may be from the server's for files to be read
+/// also while the two are in different hours, seconds: as far as the server
+/// takes what is signed.
+const READ_CLOCK_OFF_SECONDS: u64 = 300;
 /// Waits between tries of a sealed request the app couldn't post (ms).
 const POST_RETRY_MS: u64 = 2000;
 const POST_RETRY_MAX_MS: u64 = 60_000;
@@ -215,6 +226,8 @@ pub(crate) struct Sealing {
     /// tokens held.
     key: Option<[u8; 32]>,
     rights: u64,
+    /// The number by which the server ended the tokens before those held.
+    ended: u64,
     period: u64,
     wallet: BTreeMap<(Id, Class), Vec<Token>>,
     /// A fetch in flight: each batch's channel, class and blinded inputs.
@@ -233,6 +246,10 @@ pub(crate) struct Sealing {
     /// something else since ([`TOKENS_WAIT_MS`]).
     asked_ms: u64,
     overdue: bool,
+    /// When a READ token was last asked for by itself, Unix ms.
+    read_asked_ms: u64,
+    /// When the server last gave none, Unix ms.
+    read_refused_ms: Option<u64>,
     /// The server left a fetch unanswered, and none brought tokens since on
     /// this connection: what the wallet can't pay for goes signed in without
     /// waiting, in every channel. That is no more than a server gets by
@@ -264,6 +281,10 @@ pub(crate) struct Sealing {
     /// Token keys other members' messages named that differ from this
     /// device's: told once each.
     told: BTreeSet<[u8; 32]>,
+    /// The newest such number this device was told, and what others were.
+    numbers: Ended,
+    /// The person was told of a number that isn't everybody's: once a run.
+    numbers_told: bool,
 }
 
 impl Sealing {
@@ -482,6 +503,7 @@ impl Outbox {
         around
             .community()
             .is_some_and(|c| c.rights <= self.sealing.rights)
+            && self.sealing.ended == self.sealing.numbers.number()
             && (self.sealing.period == tokens::period(around.clock.now)
                 || self.of_hour_before(around, self.sealing.period))
     }
@@ -619,6 +641,113 @@ impl Outbox {
         None
     }
 
+    /// Whether tokens given out after `rights` and `ended`, in `period`, are
+    /// good now as far as this device knows.
+    pub(crate) fn good_now(&self, around: &Around<'_>, of: &pb::TokenPayment) -> bool {
+        self.not_ended(around, of)
+            && (of.period == tokens::period(around.clock.now)
+                || self.of_hour_before(around, of.period))
+    }
+
+    /// The same, whatever their hour.
+    pub(crate) fn not_ended(&self, around: &Around<'_>, of: &pb::TokenPayment) -> bool {
+        around.community().is_some_and(|c| c.rights == of.rights)
+            && self.sealing.numbers.number() == of.ended
+    }
+
+    /// A READ token. `Err(true)` while one is on its way, or it isn't known
+    /// yet whether everybody else gets those of the same rights; `Err(false)`
+    /// where the server gives this member none.
+    pub(crate) fn read_token(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+    ) -> Result<pb::TokenPayment, bool> {
+        const READ: (Id, Class) = (0, Class::Read);
+        if !self.wallet_current(around) {
+            self.sealing.clear_wallet();
+        }
+        let ahead = around
+            .community()
+            .is_none_or(|c| c.rights < self.sealing.rights);
+        if ahead {
+            return Err(true);
+        }
+        if let Some(token) = self.pay(READ.0, READ.1, 1) {
+            return Ok(token);
+        }
+        let refused = self.sealing.read_refused_ms;
+        if refused.is_some_and(|at| around.clock.now_ms < at + READ_REFUSED_MS) {
+            return Err(false);
+        }
+        if self.sealing.fetching.is_none()
+            && around.session.signed_in()
+            && around.session.member()
+            && around.clock.now_ms >= self.sealing.read_asked_ms + READ_EVERY_MS
+        {
+            self.sealing.read_asked_ms = around.clock.now_ms;
+            self.fetch_tokens(around, out, vec![(READ.0, READ.1, FIXED_READ_BATCH)]);
+        }
+        Err(true)
+    }
+
+    /// The hour that files are read in: the server's, as they are read in no
+    /// other way where a clock is a little off. By it a server could tell
+    /// somebody's reading from everybody else's only as an hour turns, and it
+    /// sees what is read with one pass as it is. `None` where the clock is so
+    /// far off that the hours differ for longer.
+    pub(crate) fn read_hour(&self, around: &Around<'_>) -> Option<u64> {
+        let here = around.clock.now;
+        let servers = around.session.server_clock().at(here);
+        let hour = tokens::period(servers);
+        (servers.abs_diff(here) <= READ_CLOCK_OFF_SECONDS || hour == tokens::period(here))
+            .then_some(hour)
+    }
+
+    /// The pass asked for by itself came, where it is one that everybody else
+    /// gets too.
+    fn pass_came(
+        &mut self,
+        around: &Around<'_>,
+        key: &[u8; 32],
+        blinded: Blinded,
+        answer: pb::SendTokens,
+    ) {
+        let (rights, ended, period) = (answer.rights, answer.ended, answer.period);
+        if self.read_hour(around) != Some(period)
+            || around.community().is_none_or(|c| rights < c.rights)
+            || ended != self.sealing.numbers.number()
+        {
+            return;
+        }
+        let Some(issued) = answer.batches.into_iter().next() else {
+            return;
+        };
+        let info = tokens::info(
+            around.session.space(),
+            Class::Read,
+            0,
+            (rights, ended),
+            period,
+        );
+        let got = blinded.finish(key, &info, &issued.evaluated, &issued.proof);
+        let token = got.ok().and_then(|got| got.into_iter().next());
+        // None, or one that could mark who shows it.
+        let Some(token) = token else {
+            self.sealing.read_refused_ms = Some(around.clock.now_ms);
+            return;
+        };
+        self.pass = Some(pb::TokenPayment {
+            rights,
+            ended,
+            period,
+            tokens: vec![pb::SendToken {
+                input: token.input.to_vec(),
+                output: token.output,
+            }],
+        });
+    }
+
     /// Announces the files waiting, each sealed where the wallet pays for it.
     pub(crate) fn start_uploads(&mut self, around: &Around<'_>, out: &mut Out) {
         while let Some(upload) = self.sealing.uploads.front() {
@@ -751,6 +880,7 @@ impl Outbox {
         let spent: Vec<Token> = held.drain(..count).collect();
         Some(pb::TokenPayment {
             rights: self.sealing.rights,
+            ended: self.sealing.ended,
             period: self.sealing.period,
             tokens: spent
                 .into_iter()
@@ -803,6 +933,9 @@ impl Outbox {
     /// fetching says nothing.
     fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = vec![(0, Class::Mention, FIXED_MENTION_BATCH)];
+        if around.session.space() == 0 {
+            batches.push((0, Class::Read, FIXED_READ_BATCH));
+        }
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
         batches
@@ -895,11 +1028,12 @@ impl Outbox {
             self.sealing.left.clear();
             self.sealing.fetch_at = Some(at.max(around.clock.now_ms));
         } else if !self.sealing.wallet.is_empty()
-            && around
-                .community()
-                .is_some_and(|c| c.rights > self.sealing.rights)
+            && (self.sealing.ended != self.sealing.numbers.number()
+                || around
+                    .community()
+                    .is_some_and(|c| c.rights > self.sealing.rights))
         {
-            // Rights narrowed: the wallet is stale. The fixed batches are
+            // Rights narrowed, or the server ended tokens: the wallet is stale. The fixed batches are
             // fetched again once an hour at most, else at the next hour.
             self.sealing.clear_wallet();
             let recent = self
@@ -1035,6 +1169,13 @@ impl Outbox {
             carry: Some(key),
             waiting,
         };
+        let mut asked = asked;
+        if matches!(asked[..], [(_, Class::Read, _)])
+            && let Some((.., blinded)) = asked.pop()
+        {
+            self.pass_came(around, &key, blinded, answer);
+            return came(Waiting::GoOn);
+        }
         let this_hour = answer.period == tokens::period(around.clock.now)
             || answer.period == self.sealing.asked_in && self.of_hour_before(around, answer.period);
         if !this_hour && answer.period == self.sealing.asked_in {
@@ -1042,14 +1183,18 @@ impl Outbox {
             return came(Waiting::GoOn);
         }
         let rights = around.community().map_or(0, |c| c.rights);
-        if !this_hour || answer.rights < rights {
+        // The server was told of before this answer came ([`Ended`]).
+        let ended = answer.ended != self.sealing.numbers.number();
+        if !this_hour || answer.rights < rights || ended {
             self.sealing.clear_wallet();
             self.fetch_later(around.clock.now_ms);
             return came(self.not_paid(around, asked));
         }
-        if answer.rights != self.sealing.rights || answer.period != self.sealing.period {
+        let of = (answer.rights, answer.ended, answer.period);
+        if of != (self.sealing.rights, self.sealing.ended, self.sealing.period) {
             self.sealing.clear_wallet();
             self.sealing.rights = answer.rights;
+            self.sealing.ended = answer.ended;
             self.sealing.period = answer.period;
         }
         let mut unpaid = Vec::new();
@@ -1059,7 +1204,8 @@ impl Outbox {
                 continue;
             }
             let space = around.session.space();
-            let info = tokens::info(space, class, channel, answer.rights, answer.period);
+            let after = (answer.rights, answer.ended);
+            let info = tokens::info(space, class, channel, after, answer.period);
             match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
                 Ok(got) => {
                     self.sealing.withheld = false;
@@ -1096,13 +1242,21 @@ impl Outbox {
     fn not_paid(&mut self, around: &Around<'_>, asked: Vec<(Id, Class, Blinded)>) -> Waiting {
         let rights = around.community().map_or(0, |c| c.rights);
         let period = tokens::period(around.clock.now);
-        if self.sealing.period != period || self.sealing.rights < rights {
+        let ended = self.sealing.numbers.number();
+        if self.sealing.period != period
+            || self.sealing.rights < rights
+            || self.sealing.ended != ended
+        {
             self.sealing.clear_wallet();
+            self.sealing.ended = ended;
             self.sealing.period = period;
             self.sealing.rights = self.sealing.rights.max(rights);
         }
         for (channel, class, _) in asked {
-            self.sealing.unpaid.insert((channel, class));
+            // Files aren't read in another way, so a pass is asked for again.
+            if class != Class::Read {
+                self.sealing.unpaid.insert((channel, class));
+            }
         }
         Waiting::GoOn
     }
@@ -1187,6 +1341,40 @@ impl Outbox {
             && self.sealing.told.len() < MAX_OTHER_KEYS_TOLD
             && self.sealing.told.insert(theirs)
         {
+            out.tell(Event::Notice(Notice::TrackingSenders));
+        }
+    }
+
+    /// The server says by which `number` it ended the tokens of before. What
+    /// this device holds of them goes at the next tick.
+    /// Answers the number that holds now.
+    pub(crate) fn tokens_ended(&mut self, around: &Around<'_>, out: &mut Out, number: u64) -> u64 {
+        let judged = self.sealing.numbers.told(number, server_now(around));
+        self.judged(out, judged);
+        self.sealing.numbers.number()
+    }
+
+    /// Another member's message, stored at `stored`, names the number they
+    /// were told.
+    pub(crate) fn tokens_ended_heard(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        number: Option<u64>,
+        stored: u64,
+    ) {
+        let Some(number) = number else {
+            return;
+        };
+        let judged = self
+            .sealing
+            .numbers
+            .heard(number, stored, server_now(around));
+        self.judged(out, judged);
+    }
+
+    fn judged(&mut self, out: &mut Out, judged: Judged) {
+        if judged == Judged::Unfair && !std::mem::replace(&mut self.sealing.numbers_told, true) {
             out.tell(Event::Notice(Notice::TrackingSenders));
         }
     }
@@ -1614,7 +1802,7 @@ mod tests {
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
         let asked = r.e.outbox().sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|(channel, class, blinded)| {
-            let info = tokens::info(r.e.space(), *class, *channel, rights, period);
+            let info = tokens::info(r.e.space(), *class, *channel, (rights, 0), period);
             let issued = key.issue(&info, &blinded.blinded).unwrap();
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
@@ -1624,6 +1812,7 @@ mod tests {
         let answer = pb::SendTokens {
             key: key.public().to_vec(),
             rights,
+            ended: 0,
             period,
             batches: batches.collect(),
         };
@@ -1677,6 +1866,38 @@ mod tests {
         }
         let even = |n: &i32| (850..1150).contains(n);
         assert!(a_minute.iter().all(even), "{a_minute:?} {asks:?}");
+    }
+
+    /// What a file is asked for with by a device whose clock is `seconds` past
+    /// an hour and the server's `ahead` of it; the server answers with a pass
+    /// of its own hour, where it is asked.
+    fn pass_where_the_server_is(ahead: i64, seconds: u64) -> crate::ReadPass {
+        let key = TokenKey::generate();
+        let (mut r, _) = sender(seconds);
+        let (rights, now, now_ms) = (r.log().rights, r.e.now(), r.e.now_ms());
+        let servers = now.saturating_add_signed(ahead);
+        let hour = tokens::period(servers);
+        r.e.hear_server_clock(servers, now);
+        let first = r.e.read_pass(now_ms);
+        if first != crate::ReadPass::Coming {
+            return first;
+        }
+        answer(&mut r, &key, hour, rights);
+        r.e.read_pass(now_ms)
+    }
+
+    /// Files open though a device's clock is a few minutes off and the hour
+    /// turns; a clock further off is named as what is wrong.
+    #[test]
+    fn files_are_read_by_the_servers_hour() {
+        use crate::ReadPass;
+        let ready = |pass: ReadPass| matches!(pass, ReadPass::Ready(_));
+        assert!(ready(pass_where_the_server_is(0, 1800)));
+        assert!(ready(pass_where_the_server_is(-120, 60)), "fast");
+        assert!(ready(pass_where_the_server_is(120, 3540)), "slow");
+        assert!(ready(pass_where_the_server_is(1200, 60)), "the same hour");
+        let hours_off = pass_where_the_server_is(7200, 1800);
+        assert_eq!(hours_off, ReadPass::ClockOff);
     }
 
     #[test]
@@ -1904,6 +2125,7 @@ mod tests {
         r.e.tokens_came(pb::SendTokens {
             key: key.public().to_vec(),
             rights,
+            ended: 0,
             period,
             batches,
         });
@@ -2258,6 +2480,7 @@ mod tests {
         r.e.tokens_came(pb::SendTokens {
             key: key.public().to_vec(),
             rights,
+            ended: 0,
             period: hour,
             batches: Vec::new(),
         });

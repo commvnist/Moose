@@ -8,6 +8,45 @@ doesn't exist.
 
 ## [Unreleased]
 
+**If you run a server:** update the server and the apps together. An older app
+can't open the community's files with the new server.
+
+### Added
+
+- **A ban can suspend the account too,** on the server whose own community it
+  is. The box is ticked when you ban somebody. Unbanning lets them in again.
+- **Ban who they brought:** when you ban somebody, the app offers to ban
+  everybody who joined by their invites.
+- [What the server knows](docs/what-the-server-knows.md) lists everything the
+  server stores, what it tells of whom, and for how long.
+
+### Changed
+
+- In a new community, members no longer make invites unless you let them. In
+  one you have already, nothing changes: take **Create invites** from
+  everyone under **Roles** if you want the same.
+- By one member's invites at most ten people join in a day. There is no such
+  limit for whoever holds **Manage community**. An account made with an invite
+  counts too, whether or not it joins.
+- The invites of somebody you kick stop working, as those of somebody banned
+  did already.
+- To open files of the server's own community one now has to be a member still.
+  One person can open about 200 GB of them an hour, or more where the files are
+  very large.
+- Backups no longer hold who used how much of their hourly limits.
+
+### Fixed
+
+- Sending limits no longer start anew when the server restarts.
+- A suspended account's app can't send to the server's own community or open its
+  files from that moment, also while nobody who manages the community is
+  online. A changed app could go on for up to an hour before. Where more than
+  six accounts are suspended in an hour without a ban, the later ones can still
+  take that long.
+- An upload that arrives while a community moves to another server is refused
+  rather than lost.
+- Only a device that reads a voice channel gets into its call.
+
 ## [0.19.0] - 2027-01-02
 
 **If you run a server:** run `sudo moose update`, then update the apps.

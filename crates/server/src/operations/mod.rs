@@ -1,6 +1,7 @@
 //! Operations: server configuration, host notes, limits, health reporting,
 //! trouble notices and the background upkeep that keeps the server running.
 
+pub(crate) mod allowances;
 pub mod asks;
 pub mod budget;
 pub mod config;

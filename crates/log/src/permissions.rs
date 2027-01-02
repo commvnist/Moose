@@ -72,7 +72,8 @@ impl Permissions {
             | Self::PRIORITY_SPEAKER.0,
     );
 
-    /// What @everyone holds in a new community.
+    /// What @everyone holds in a community whose founding says nothing else
+    /// (`Found.everyone`).
     pub const EVERYONE_DEFAULT: Permissions = Permissions(
         Self::VIEW_CHANNEL.0
             | Self::SEND_MESSAGES.0
@@ -86,6 +87,11 @@ impl Permissions {
             | Self::VIDEO.0
             | Self::SHARE_SCREEN.0,
     );
+
+    /// What apps found a community with: making invites is for those whom the
+    /// owner lets, as whoever invites decides who comes.
+    pub const EVERYONE_FOUNDED: Permissions =
+        Permissions(Self::EVERYONE_DEFAULT.0 & !Self::CREATE_INVITE.0);
 
     /// What a member the verification level holds back loses: anything
     /// that puts their words or picture in front of others.

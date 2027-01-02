@@ -151,6 +151,7 @@ pub fn messages() -> Seeds {
             ),
         }),
         token_key: vec![6; 32],
+        tokens_ended: Some(3),
         ..Default::default()
     });
     let measured = Kind::Measurements(pb::Measurements {

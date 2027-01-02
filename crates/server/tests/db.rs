@@ -976,3 +976,76 @@ async fn who_changes_something_while_the_disk_is_full_is_told_so() {
     let entry = client.entry(&owner.identity, invite(b"room")).await;
     client.submit(entry).await.unwrap();
 }
+
+/// Every column the database has is in the list of what the server knows, and
+/// the list names nothing that is gone.
+#[tokio::test]
+async fn all_that_is_stored_is_in_the_list_of_what_the_server_knows() {
+    let server = TestServer::start().await;
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations'",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let list = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/what-the-server-knows.md"
+    );
+    let list = std::fs::read_to_string(list).unwrap();
+    let names = |cell: &str| -> Vec<String> {
+        let parts = cell.split('`').skip(1).step_by(2);
+        parts.map(String::from).collect()
+    };
+    let mut listed = Vec::new();
+    for line in list.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [table, columns, tells, until] = cells[..] else {
+            panic!("not four cells: {line}");
+        };
+        assert!(!tells.is_empty() && !until.is_empty(), "left empty: {line}");
+        for column in names(columns) {
+            listed.push((names(table).remove(0), column));
+        }
+    }
+    let all: std::collections::BTreeSet<_> = listed.iter().collect();
+    assert_eq!(all.len(), listed.len(), "a column is listed twice");
+    let missing: Vec<_> = stored.iter().filter(|c| !all.contains(c)).collect();
+    assert!(
+        missing.is_empty(),
+        "say in docs/what-the-server-knows.md what these tell: {missing:?}"
+    );
+    let gone: Vec<_> = listed.iter().filter(|c| !stored.contains(c)).collect();
+    assert!(gone.is_empty(), "no longer stored: {gone:?}");
+}
+
+/// A backup lacks which tokens were spent, so none from before it was put
+/// back counts any more; and no app meets a number it was told before.
+#[tokio::test]
+async fn a_restored_server_ends_the_tokens_of_before() {
+    let server = TestServer::start().await;
+    let number = || async {
+        let number: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        number
+    };
+    let before = number().await;
+    for (made_hours_ago, past) in [(0, 7), (10, 7 + 60)] {
+        let before = number().await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SELECT set_config('moose.backup_made',
+                 floor(extract(epoch FROM now()) - {made_hours_ago} * 3600)::text, false);
+             {}
+             RESET moose.backup_made;",
+            include_str!("../../../deploy/after-restore.sql")
+        )))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        assert!(number().await >= before + past, "{made_hours_ago} hours");
+    }
+    assert!(number().await > before);
+}

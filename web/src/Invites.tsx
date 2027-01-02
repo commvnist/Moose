@@ -38,6 +38,7 @@ function useInvites(client: Client, screen: Screen): Invite[] | null {
 const OVER: Record<Exclude<Invite["state"], "open">, string> = {
   cancelled: "Cancelled",
   banned: "Stopped: its maker is banned",
+  removed: "Stopped: its maker was removed",
   used: "Used up",
   expired: "Expired",
 };

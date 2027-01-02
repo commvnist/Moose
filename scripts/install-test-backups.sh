@@ -132,6 +132,8 @@ db_password="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
 in_the_clear() { grep -rlaF -e PGDMP -e findme -e "$DOMAIN" -e "$db_password" "$1"; }
 check "a copy of an encrypted backup tells nothing" "[ -n \"\$(in_the_clear '$WORK/readable')\" ] && [ -s '$sealed/files.list' ] && ! in_the_clear '$sealed'"
 opens() { printf '%s\n' "$key" | docker run --rm -i --network none -v "$WORK/stack/.age/age:/age:ro" -v "$sealed:/backup:ro" "$CADDY" /age -d -i - "/backup/$1"; }
+opens postgres.dump.age | docker exec -i moose-postgres-1 pg_restore -f - | grep '^COPY public' > "$WORK/tables"
+check "a backup holds messages, and not who used how much lately" "grep -q '^COPY public.messages ' '$WORK/tables' && ! grep -qE '^COPY public.(allowances|free_tokens|spent_tokens|read_passes) ' '$WORK/tables'"
 check "age alone opens it with the key" "opens postgres.dump.age | head -c 5 | grep -qx PGDMP && opens env.age | cmp -s - '$WORK/stack/.env'"
 
 # Encrypting cut off before the sums changed, and after.

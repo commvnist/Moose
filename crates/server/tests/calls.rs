@@ -358,7 +358,7 @@ async fn a_call_is_refused_without_connect_outside_voice_channels_and_without_li
     let stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
     let e = join_voice(&mut stranger_client, lounge).await.unwrap_err();
-    assert_eq!(code(&e), ErrorCode::NotPermitted);
+    assert_eq!(code(&e), ErrorCode::NotAMember);
 
     let (_plain, plain_owner, mut plain_client) = founded().await;
     let voice_channel = create_voice(&mut plain_client, &plain_owner, "Lounge").await;

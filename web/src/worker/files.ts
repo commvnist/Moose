@@ -6,7 +6,7 @@
 
 import { FileHash, attachment_fetch_len, attachment_keys, attachment_sealed_len } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
-import { Downloads, fetchFailure, type Source } from "./downloads";
+import { Downloads, askFor, fetchFailure, type Passes, type Source } from "./downloads";
 import { FileChanged, PIECE_MOST, sendInPieces } from "./pieces";
 import { FileSecrets, fetchSealed, type FileSecret } from "../fileRead";
 import { Cleanings, type CleanAnswer } from "../shared/cleaning";
@@ -135,6 +135,9 @@ const UPLOADED_FOR_MS = 22 * 3600_000;
 
 /// How long after the start what another version left here is looked through.
 export const TIDY_AFTER_MS = 30_000;
+/// How long a file waits for its pass, and how often it looks for it.
+const PASS_WAITS_MS = 20_000;
+const PASS_EVERY_MS = 100;
 /// Less room than this, and no pictures are kept.
 const PICTURES_SPARE = 1_000_000_000;
 
@@ -682,7 +685,27 @@ export class FilesService {
     // Its server may keep another conversation's file of the same id too.
     const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);
-    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}` };
+    const own = space === null && !where.includes("/");
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, ...(own ? { passes: this.passesOf(where) } : {}) };
+  }
+
+  /// The passes of the community at `where`, which its session gets.
+  private passesOf(where: string): Passes {
+    return {
+      get: async () => {
+        for (let waited = 0; waited < PASS_WAITS_MS; waited += PASS_EVERY_MS) {
+          const at = sessionOf(where);
+          const pass = at?.session.read_pass(Date.now());
+          if (pass === "clock") throw new Problem("This device's clock is wrong, so files can't be opened. Set it to update automatically, then try again.");
+          if (pass === "") throw new Problem("This server lets you open no more files for now. Try again in a few minutes.");
+          if (pass) return pass;
+          at?.flush();
+          await new Promise((done) => setTimeout(done, PASS_EVERY_MS));
+        }
+        throw new Problem("Can't reach the server. Check your connection and try again.");
+      },
+      over: (pass) => sessionOf(where)?.session.read_pass_over(pass),
+    };
   }
 
   /// Fetches and opens file `index` of message `message` shown at `where`.
@@ -691,7 +714,8 @@ export class FilesService {
   /// than its message says (an image shown unasked is at most 20 MB), and
   /// no more than that is read. Padding is cut off after opening.
   async fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
-    const { url, file: f } = this.sourceOf(where, channel, message, index);
+    const asked = this.sourceOf(where, channel, message, index);
+    const f = asked.file;
     let expected: number;
     try {
       expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
@@ -741,10 +765,7 @@ export class FilesService {
     let began = false;
     try {
       sealed = await fetchSealed(async (from) => {
-        const response = await fetch(url, {
-          headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
-          cache: "no-store",
-        });
+        const response = await askFor(asked, from);
         began = true;
         return response;
       }, expected);

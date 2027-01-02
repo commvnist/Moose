@@ -52,7 +52,7 @@ pub struct Engine {
     names: crate::names::Names,
     /// Who is online, their statuses, and the round trips they shared.
     presence: crate::presence::Presence,
-    /// The outbox: sealed sending, token renewal, and slow mode.
+    /// The outbox: sealed sending, and slow mode.
     outbox: crate::outbox::Outbox,
     /// Which group each channel is in.
     layout: Layout,

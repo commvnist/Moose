@@ -464,6 +464,8 @@ pub struct VerifiedSealed {
     pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
+    /// The number that ends tokens, as the sender's server told it.
+    pub tokens_ended: Option<u64>,
     /// How long the message stays, as its sender signed it, in seconds.
     pub disappears_after: u32,
 }
@@ -511,6 +513,7 @@ pub fn verify_sealed_by(
         profile: moose_identity::member::out_of_room(&body.profile).to_vec(),
         sealed_profile: body.sealed_profile,
         token_key: body.token_key.as_slice().try_into().ok(),
+        tokens_ended: body.tokens_ended,
         disappears_after: body.disappears_after,
     })
 }

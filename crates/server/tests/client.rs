@@ -2332,6 +2332,7 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
     assert_eq!(m.attachments, vec![sent]);
     let got = reqwest::Client::new()
         .get(&url)
+        .header("moose-pass", read_pass(&server).await)
         .bearer_auth({
             use base64::Engine as _;
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
@@ -6392,37 +6393,6 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_for_seconds_each_ti
     }
     let starts = owner_peer.double.commits + bob_peer.double.commits - before;
     assert!(starts >= 8, "{starts} starts");
-}
-
-#[tokio::test]
-async fn an_owners_app_ends_what_a_suspended_member_could_still_send() {
-    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    let bob = bob_peer.engine.identity();
-    sqlx::query(
-        "INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('bob', $1, 'bob')",
-    )
-    .bind(bob.to_vec())
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    let rights = |p: &Peer| p.engine.community().unwrap().rights;
-    let before = rights(&owner_peer);
-    moose_server::operator::suspend(&server.pool, "bob")
-        .await
-        .unwrap();
-    for _ in 0..20 {
-        owner_peer.run_for(Duration::from_secs(1)).await;
-        if rights(&owner_peer) > before {
-            break;
-        }
-    }
-    assert!(rights(&owner_peer) > before, "{:?}", owner_peer.events);
-    let head = owner_peer.engine.community().unwrap().head_sequence;
-    owner_peer.run_for(Duration::from_secs(3)).await;
-    let now = owner_peer.engine.community().unwrap().head_sequence;
-    assert_eq!(now, head, "one entry and no more");
-    owner_peer.send(general, "and on").await;
 }
 
 #[tokio::test]
@@ -17187,6 +17157,7 @@ async fn fetched(server: &TestServer, file: &pb::Attachment) -> Vec<u8> {
     let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&file.read_secret);
     let got = reqwest::Client::new()
         .get(media_url(server, &file.blob))
+        .header("moose-pass", read_pass(server).await)
         .bearer_auth(secret)
         .send()
         .await

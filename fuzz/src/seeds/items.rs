@@ -97,6 +97,7 @@ pub fn items() -> Seeds {
     };
     let paid = pb::TokenPayment {
         rights: 3,
+        ended: 2,
         period: 4,
         tokens: vec![pb::SendToken {
             input: vec![1; 32],

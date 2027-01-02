@@ -787,7 +787,7 @@ export type Action =
   /// Of a channel, or of a category for the channels that follow it.
   | ({ kind: "setOverwrite" } & ({ channel: number } | { category: number }) & { role?: number; member?: string; allow: number; deny: number })
   | { kind: "kick"; member: string; reason?: string }
-  | { kind: "ban"; member: string; reason?: string }
+  | { kind: "ban"; member: string; reason?: string; suspend?: boolean }
   | { kind: "unban"; member: string }
   | { kind: "timeout"; member: string; until: number; reason?: string }
   /// `invite`: its id.
@@ -845,8 +845,9 @@ export interface Invite {
   expiresAt: number;
   /// 0: any number.
   maxUses: number;
-  /// Whether someone can join by it, or why not: "banned" is its maker.
-  state: "open" | "cancelled" | "banned" | "used" | "expired";
+  /// Whether someone can join by it, or why not: "banned" and "removed" are
+  /// said of its maker.
+  state: "open" | "cancelled" | "banned" | "removed" | "used" | "expired";
   /// Made by an older version: who joined by it left its code in the log,
   /// for every member to read.
   revealing: boolean;
@@ -871,7 +872,12 @@ export interface Removal {
   /// Else they may come back by another invite.
   ban: boolean;
   reason?: string;
-  /// Cancels the invite links they made.
+  /// With a ban, suspends their account on this server too.
+  suspend: boolean;
+  /// With a ban, bans these too, who came by their links.
+  brought: string[];
+  /// Cancels the invite links of someone who left by themselves: a removal
+  /// and a ban end them.
   invites: boolean;
   /// Cancels the links they came in by.
   cameBy: boolean;
@@ -1248,6 +1254,9 @@ export interface View {
   removed: boolean;
   /// Read from a replica, read-only, while its hub can't be reached.
   reading: boolean;
+  /// Whether it is its server's own community: a ban from it can suspend the
+  /// account on that server.
+  ownServer?: boolean;
   /// Whether the server deletes messages that disappear.
   hubClears: boolean;
   /// The largest file it takes, in bytes; none where it hasn't said.

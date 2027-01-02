@@ -186,11 +186,6 @@ impl Engine {
             }),
             other => other,
         };
-        let ends_tokens = only_renews(&change);
-        if ends_tokens && !self.renewal_is_due() {
-            self.outbox.renewing_over();
-            return self.submit_next();
-        }
         let binds = only_binds(&change);
         if binds && !self.may_bind() {
             // Bound since, or no longer for all to see that its member is there.
@@ -237,7 +232,7 @@ impl Engine {
                     core_names::seal(&key, core_names::Field::Nickname, plain.as_bytes());
             }
             (Some(key), Some(step))
-        } else if ends_tokens || binds {
+        } else if binds {
             // What it is for and nothing else.
             (None, None)
         } else {

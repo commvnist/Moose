@@ -69,6 +69,7 @@ const counted = (n: number, one: string, many: string) => (n === 0 ? [] : [`${n}
 /// does what is left.
 export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   const { ban, reason } = removal;
+  const suspend = (ban && removal.suspend) || undefined;
   // What an earlier try left on its way lands first: sent twice, the second
   // would be refused, and what waits behind it dropped.
   if ((await hands.settled()).waiting) {
@@ -82,8 +83,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
     // Or while this was being sent, which then took out a key nobody has.
     return !!c && hands.keysOf(member)[0] === member && (ban ? c.bans.some((b) => b.id === member) : !c.members.some((m) => m.id === member));
   };
-  // A link of someone banned lets nobody in until they are unbanned.
-  const works = (i: Invite) => i.state === "open" || (i.state === "banned" && i.maker === member);
+  const works = (i: Invite) => i.state === "open";
   const links = hands
     .invites()
     .filter(works)
@@ -92,7 +92,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   const sent = removal.since === null ? [] : await sentBy(hands, member, removal.since);
 
   if (!out()) {
-    hands.act(ban ? { kind: "ban", member, reason } : { kind: "kick", member, reason });
+    hands.act(ban ? { kind: "ban", member, reason, suspend } : { kind: "kick", member, reason });
     const { refused, waiting } = await hands.settled();
     if (!out()) {
       throw new Error(
@@ -112,7 +112,13 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
       refusedHere ??= (e as Error).message;
     }
   };
-  attempt(links.map((i) => ({ kind: "revokeInvite", invite: i.id })));
+  const isBanned = (id: string) => !!community()?.bans.some((b) => b.id === id);
+  const brought = ban ? removal.brought.flatMap((id) => hands.keysOf(id).slice(0, 1)).filter((id) => !isBanned(id)) : [];
+  // First, as they could go on for the one who asked them in. Each by itself:
+  // one who may not be banned keeps nobody else in.
+  for (const id of brought) attempt([{ kind: "ban", member: id, reason, suspend }]);
+  // Those of someone removed or banned ended with that.
+  attempt(links.filter((i) => hands.invites().some((now) => now.id === i.id && works(now))).map((i) => ({ kind: "revokeInvite", invite: i.id })));
   attempt(webhooks.map((w) => ({ kind: "deleteWebhook", webhook: w.id })));
   // Messages before the edits and reactions that only show with one.
   const messages = sent.filter((m) => changes(m) === undefined);
@@ -126,6 +132,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   const working = new Set(hands.invites().filter(works).map((i) => i.id));
   const hooks = new Set((community()?.webhooks ?? []).map((w) => w.id));
   const undone = [
+    ...counted(brought.filter((id) => !isBanned(id)).length, "other person", "other people"),
     ...counted(links.filter((i) => working.has(i.id)).length, "invite link", "invite links"),
     ...counted(webhooks.filter((w) => hooks.has(w.id)).length, "webhook", "webhooks"),
     ...counted(left, "message", "messages"),

@@ -387,7 +387,7 @@ impl Shadow {
         let invite = super::invite_named(join).ok().flatten();
         let invite = invite.and_then(|invite| before.invites.get(&invite));
         match invite {
-            Some(invite) if before.maker_banned(invite) => (invite.creator, Joined::ByBanned),
+            Some(invite) if before.maker_out(invite) => (invite.creator, Joined::ByBanned),
             Some(invite) if self.asked_in_by_timed_out(join) => {
                 (invite.creator, Joined::ByTimedOut)
             }

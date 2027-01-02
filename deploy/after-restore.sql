@@ -81,6 +81,14 @@ BEGIN
         DELETE FROM key_packages WHERE NOT last_resort;
     END IF;
 
+    -- The number that ends the tokens messages are paid with: those spent
+    -- since the backup would pay again. Past every number given since, which
+    -- rises six times an hour at most, so that apps don't meet one again.
+    IF to_regclass('tokens_ended') IS NOT NULL THEN
+        EXECUTE 'UPDATE tokens_ended SET number = number + 7 + 6 * ceil($1 / 3600)::bigint,
+                     raised_at = ''{}'', raised_by_members_at = ''{}'', owed_since = NULL' USING since;
+    END IF;
+
     -- What was under way: changes someone had claimed, sign-ins and device
     -- links, and webhook posts that were delivered since. Where nothing is
     -- known to be missing, those posts are still to be delivered.

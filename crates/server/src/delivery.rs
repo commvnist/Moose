@@ -18,6 +18,9 @@
 //! a message sealed past its epoch, and opens one sealed before a commit
 //! it has already taken in.
 
+pub(crate) mod ended;
+#[doc(hidden)]
+pub use ended::raise_owed;
 pub mod expiry;
 pub mod fair_use;
 pub mod sealed;
@@ -38,6 +41,7 @@ use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
+use crate::allowances::{Allowance, Wait, What};
 use crate::bus::Events;
 use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
@@ -348,6 +352,40 @@ pub enum Sender<'a> {
     Sealed(&'a crate::sealed::Tokens),
 }
 
+/// Bytes of commits and messages a member may store.
+pub(crate) fn stored_bytes() -> Allowance {
+    Allowance::everywhere(What::StoredBytes, STORE_BUDGET_BYTES)
+}
+
+/// Charges what `units` of sending tokens for texts stand for to both of
+/// `member`'s allowances in `space`, the number and the bytes; neither where
+/// one of them lacks it.
+pub(crate) async fn charge_texts(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+    member: &PublicKey,
+    new: bool,
+    units: u32,
+) -> Result<bool, sqlx::Error> {
+    let texts = fair_use::texts(space, new);
+    if texts.take(tx, member, units.into()).await?.is_err() {
+        return Ok(false);
+    }
+    let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;
+    let stored = stored_bytes().take(tx, member, bytes as f64).await?.is_ok();
+    if !stored {
+        texts.give_back(tx, member, units.into()).await?;
+    }
+    Ok(stored)
+}
+
+/// Refuses what goes over an allowance, which has room in `wait` seconds.
+fn too_much(said: String, wait: u64) -> ApiError {
+    let mut refused = ApiError::new(ErrorCode::RateLimited, said);
+    refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
+    refused
+}
+
 pub struct Delivery {
     pool: PgPool,
     events: Arc<Events>,
@@ -355,10 +393,6 @@ pub struct Delivery {
     shares: Arc<crate::shares::Shares>,
     /// Places for spaces storing now ([`Delivery::turn`]).
     storing: Semaphore,
-    /// Bytes (commits and messages) each member may still store.
-    stored_bytes: Limiter<PublicKey>,
-    /// Texts and mentions each member may still send.
-    pub fair_use: fair_use::FairUse,
     /// What members' devices tell others about their keys in a call
     /// ([`Delivery::pass_call_keys`]): each to one device, all to one, and in all.
     call_keys_of: Limiter<(PublicKey, PublicKey)>,
@@ -379,8 +413,7 @@ pub struct Delivery {
     claims_of_many: Limiter<PublicKey>,
     /// Messages each bot may still send.
     bot_sends: Limiter<PublicKey>,
-    /// Bytes of control messages members stored while timed out.
-    timed_out_bytes: Limiter<PublicKey>,
+    /// Members told of in the log for storing too much while timed out.
     timed_out_refused: Episodes<PublicKey>,
     /// Told when a message its sender deleted may have left files to
     /// delete.
@@ -1266,8 +1299,6 @@ impl Delivery {
             events,
             shares,
             storing: Semaphore::new(STORED_AT_ONCE),
-            stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
-            fair_use: fair_use::FairUse::new(),
             call_keys_of: Limiter::new(CALL_KEYS_OF_ONE.1, CALL_KEYS_OF_ONE.0),
             call_keys_to: Limiter::new(CALL_KEYS_TO_ONE.1, CALL_KEYS_TO_ONE.0),
             call_keys: Limiter::new(CALL_KEYS_TO_ALL.1, CALL_KEYS_TO_ALL.0),
@@ -1287,7 +1318,6 @@ impl Delivery {
                 ADD_ANEW_ASKS_PER_MEMBER,
             ),
             bot_sends: crate::webhooks::bot_send_limits(),
-            timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
             deleted: Arc::default(),
             claimed: tokio::sync::Notify::new(),
@@ -2120,7 +2150,12 @@ impl Delivery {
         }
         // Charged only once the commit will be stored, so commits that lose
         // a race, or come too soon, cost nothing.
-        self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
+        self.charge(
+            &mut tx,
+            session,
+            c.commit.len() + c.welcome.len() + c.tree.len(),
+        )
+        .await?;
         let stamp: String = sqlx::query_scalar(
             "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
@@ -2735,117 +2770,77 @@ impl Delivery {
         Ok(pb::Welcome { welcome, tree })
     }
 
-    /// Charges `bytes` about to be stored to the member's budget: 64 MiB at
-    /// once, refilled at 64 MiB an hour, for commits and messages together.
-    /// Charges `bytes` to `member`'s store allowance, if it holds them.
-    pub(crate) fn charge_bytes(&self, member: &PublicKey, bytes: usize) -> bool {
-        self.stored_bytes
-            .take_amount(member, std::time::Instant::now(), bytes as f64)
-            .is_ok()
-    }
-
-    /// Charges what `units` of sending tokens for texts stand for to both of
-    /// `member`'s allowances in `space`, the bytes and the number; neither
-    /// where one of them lacks it.
-    pub(crate) fn charge_texts(
-        &self,
-        space: u64,
-        member: &PublicKey,
-        new: bool,
-        units: u32,
-    ) -> bool {
-        let bytes = units as usize * moose_crypto::tokens::TOKEN_BYTES;
-        let stored = self.charge_bytes(member, bytes);
-        let counted = self.fair_use.take_texts(space, member, new, units).is_ok();
-        if stored && !counted {
-            self.give_back_bytes(member, bytes);
-        }
-        if counted && !stored {
-            self.fair_use.give_back_texts(space, member, new, units);
-        }
-        stored && counted
-    }
-
-    fn give_back_bytes(&self, member: &PublicKey, bytes: usize) {
-        self.stored_bytes
-            .give_back_amount(member, std::time::Instant::now(), bytes as f64);
-    }
-
     /// Charges a text of `session`'s sent signed in, stored as `m`: its bytes,
-    /// and its number of units where `counted`. Neither where one of them is
-    /// refused.
+    /// and its number of units where `counted`. Neither stays taken where one
+    /// of them is refused, for `tx` is then given up.
     async fn charge_text(
         &self,
+        tx: &mut sqlx::PgConnection,
         community: &CommunityService,
         session: &Session,
         m: &pb::SendMessage,
         counted: bool,
         now: u64,
     ) -> Result<(), Failure> {
-        if !counted {
-            return self.charge(session, m.envelope.len());
+        if counted {
+            let new = community.is_new(&session.identity, now).await;
+            let units = moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline);
+            fair_use::texts(community.space(), new)
+                .take(tx, &session.identity, units as f64)
+                .await?
+                .map_err(|Wait(wait)| {
+                    too_much(
+                        format!(
+                            "You're sending a lot. Your message goes {}.",
+                            wait::after(wait)
+                        ),
+                        wait,
+                    )
+                })?;
         }
-        let (space, member) = (community.space(), &session.identity);
-        let new = community.is_new(member, now).await;
-        let units = moose_crypto::tokens::tokens_for_message(m.envelope.len(), m.headline);
-        let units = u32::try_from(units).unwrap_or(u32::MAX);
-        let numbered = self.fair_use.take_texts(space, member, new, units);
-        let stored = self.charge(session, m.envelope.len());
-        let Err(wait) = numbered else {
-            if stored.is_err() {
-                self.fair_use.give_back_texts(space, member, new, units);
-            }
-            return stored;
-        };
-        if stored.is_ok() {
-            self.give_back_bytes(member, m.envelope.len());
-        }
-        let mut refused = ApiError::new(
-            ErrorCode::RateLimited,
-            format!(
-                "You're sending a lot. Your message goes {}.",
-                wait::after(wait)
-            ),
-        );
-        refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
-        Err(refused.into())
+        self.charge(tx, session, m.envelope.len()).await
     }
 
     /// Charges a control message of `bytes` to what a member may store
     /// while timed out. Nobody sees one, so without this they could go on
     /// filling a channel.
-    fn charge_timed_out(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
-        let now = std::time::Instant::now();
+    async fn charge_timed_out(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        session: &Session,
+        bytes: usize,
+    ) -> Result<(), Failure> {
         let bytes = bytes.max(LEAST_COUNTED) as f64;
-        self.timed_out_bytes
-            .take_amount(&session.identity, now, bytes)
-            .map_err(|wait| {
-                if self.timed_out_refused.first(session.identity, now) {
-                    tracing::warn!(
-                        "a member who is timed out keeps storing messages nobody sees; more are refused for now"
-                    );
-                }
-                ApiError::new(
-                    ErrorCode::RateLimited,
-                    format!("Slow down. Try again {}.", wait::after(wait)),
-                )
-                .into()
-            })
+        let allowance = Allowance::everywhere(What::TimedOutBytes, TIMED_OUT_BYTES);
+        let taken = allowance.take(tx, &session.identity, bytes).await?;
+        taken.map_err(|Wait(wait)| {
+            let now = std::time::Instant::now();
+            if self.timed_out_refused.first(session.identity, now) {
+                tracing::warn!(
+                    "a member who is timed out keeps storing messages nobody sees; more are refused for now"
+                );
+            }
+            too_much(format!("Slow down. Try again {}.", wait::after(wait)), wait).into()
+        })
     }
 
-    fn charge(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
-        self.stored_bytes
-            .take_amount(&session.identity, std::time::Instant::now(), bytes as f64)
-            .map_err(|wait| {
-                let mut refused = ApiError::new(
-                    ErrorCode::RateLimited,
-                    format!(
-                        "That's a lot to store at once. Try again {}.",
-                        wait::after(wait)
-                    ),
+    /// Charges `bytes` about to be stored to the member's budget: 64 MiB at
+    /// once, refilled at 64 MiB an hour, for commits and messages together.
+    async fn charge(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        session: &Session,
+        bytes: usize,
+    ) -> Result<(), Failure> {
+        stored_bytes()
+            .take(tx, &session.identity, bytes as f64)
+            .await?
+            .map_err(|Wait(wait)| {
+                let said = format!(
+                    "That's a lot to store at once. Try again {}.",
+                    wait::after(wait)
                 );
-                refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
-                refused.into()
+                too_much(said, wait).into()
             })
     }
 
@@ -3524,13 +3519,14 @@ impl Delivery {
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
                 if (m.control || lost) && community.timed_out(&session.identity, now).await {
-                    self.charge_timed_out(session, m.envelope.len())?;
+                    self.charge_timed_out(&mut tx, session, m.envelope.len())
+                        .await?;
                 }
                 // A deletion that takes nothing back is stored as a text is.
                 let counted = !(m.control || m.pins || takes_back || m.webhook_post != 0)
                     && !community.is_conversation()
                     && !community.is_bot(&session.identity).await;
-                self.charge_text(community, session, m, counted, now)
+                self.charge_text(&mut tx, community, session, m, counted, now)
                     .await?;
             }
             (Sender::Sealed(_), Some(paid)) => paid.spend(&mut tx).await?,

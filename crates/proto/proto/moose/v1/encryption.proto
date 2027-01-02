@@ -80,6 +80,10 @@ message SealedBody {
   // whatever else is lost or deleted; where nothing is said the length is 0.
   // So a message's size doesn't tell which kind of member wrote it.
   bytes profile = 103;
+  // The number that ends send tokens (gateway TokensEnded) as the sender's
+  // server told it: readers told another one for long are told the server may
+  // be telling members apart.
+  optional uint64 tokens_ended = 104;
 }
 
 message Content {

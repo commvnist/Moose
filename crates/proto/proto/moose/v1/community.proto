@@ -107,6 +107,9 @@ message Found {
   string name = 1;
   Signed owner_document = 2; // the owner's identity document
   SpaceKind kind = 3;
+  // What @everyone starts with; absent: `Permissions::EVERYONE_DEFAULT`.
+  // Apps leave out the right to make invites.
+  optional uint64 everyone = 4;
   // An 8-byte random salt || the first 8 bytes of SHA-256("moose.v1
   // names-key" || names key): names the key that seals this log's names,
   // which the server never sees (moose-core `names`).
@@ -363,6 +366,9 @@ message Ban {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_reason = 30;
+  // The server that this community is the own one of also suspends the
+  // member's account there, if they have one, until they are unbanned.
+  bool suspend = 3;
 }
 
 message Unban {

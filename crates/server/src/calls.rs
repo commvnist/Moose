@@ -299,7 +299,8 @@ impl Calls {
             }
         };
         // Checked before a server is named, so one not entitled names none.
-        self.entitlement(community, identity, channel, now).await?;
+        self.entitlement(community, (identity, device), channel, now)
+            .await?;
         let named = self
             .name_server(app, community.space(), channel, device, wanted, !via.is_empty())
             .await
@@ -342,7 +343,7 @@ impl Calls {
     async fn entitlement(
         &self,
         community: &CommunityService,
-        identity: &PublicKey,
+        (identity, device): (&PublicKey, &PublicKey),
         channel: Id,
         now: u64,
     ) -> Result<Permissions, ApiError> {
@@ -353,7 +354,9 @@ impl Calls {
             ));
         }
         let permissions = community.channel_permissions(identity, channel, now).await;
-        if !entitled(permissions) {
+        // Also by the device, as for what is said there otherwise: one that
+        // doesn't read the channel has no place in its call.
+        if !entitled(permissions) || !community.is_reader(channel, device) {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
                 "You don't have permission to join this call. Ask a server admin.",
@@ -376,7 +379,9 @@ impl Calls {
         let Some(livekit) = &self.livekit else {
             return Err(Self::unavailable());
         };
-        let permissions = self.entitlement(community, identity, channel, now).await?;
+        let permissions = self
+            .entitlement(community, (identity, device), channel, now)
+            .await?;
         let tell = crate::doors::tell_in(app, community, &session.identity).await;
         let livekit_url = crate::doors::address_for(
             &app.config,
@@ -540,7 +545,8 @@ impl Calls {
             return Err(not_here());
         }
         if here {
-            self.entitlement(community, identity, channel, now).await?;
+            self.entitlement(community, (identity, device), channel, now)
+                .await?;
         }
         let space = community.space();
         let room = room_name(space, channel);

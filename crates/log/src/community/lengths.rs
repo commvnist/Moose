@@ -48,6 +48,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
     };
     match change {
         C::Found(pb::Found {
+            everyone: _,
             name: _,
             owner_document: _,
             kind: _,
@@ -157,6 +158,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             at_most(code_hash, 32, "invite code hash")
         }
         C::Ban(pb::Ban {
+            suspend: _,
             member: _,
             reason: _,
             sealed_reason,

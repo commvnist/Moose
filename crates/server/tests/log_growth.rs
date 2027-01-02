@@ -103,24 +103,6 @@ fn long_document(person: &Person, version: u64) -> Signed {
     )
 }
 
-/// `attester`'s vouch that `entry` is the log's entry at `sequence`.
-fn vouch(attester: &Person, root: &[u8], sequence: u64, entry: &Signed) -> pb::Relay {
-    let attestation = pb::Attestation {
-        root_hash: root.to_vec(),
-        head_sequence: sequence,
-        head_hash: entry_hash(entry).to_vec(),
-        created_at: now(),
-    };
-    let attestation = attester
-        .identity
-        .sign(Purpose::Vouch, attestation.encode_to_vec());
-    pb::Relay {
-        replaced: vec![],
-        attester: attester.id().to_vec(),
-        attestation: Some(attestation),
-    }
-}
-
 /// The entries of the community's log and their bytes.
 async fn size(server: &TestServer) -> (i64, i64) {
     let size = "SELECT count(*), sum(length(entry))::bigint FROM governance_log WHERE space = 0";
@@ -423,7 +405,7 @@ async fn setting_up_and_moderating_a_large_community_meets_no_limit() {
 }
 
 /// An event: a member invites a hundred people by name, then a thousand
-/// join, each taking a nickname and listing another device.
+/// join by the owner's link, each taking a nickname and listing another device.
 #[tokio::test]
 async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
     let (server, owner, _client) = founded().await;
@@ -432,10 +414,10 @@ async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
         now: now(),
     };
     let host = writer.joined(&owner).await;
-    for _ in 0..100 {
-        writer.joined(&host).await;
+    for n in 0..100_u8 {
+        writer.write(&host, invite(&[b'n', n])).await.unwrap();
     }
-    writer.write(&host, invite(b"event")).await.unwrap();
+    writer.write(&owner, invite(b"event")).await.unwrap();
     for n in 0..1_000 {
         let guest = Person::new();
         writer.write(&guest, join(&guest, b"event")).await.unwrap();

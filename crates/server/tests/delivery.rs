@@ -6,6 +6,7 @@
 mod common;
 
 use common::sets::{item, library, new_set, open_set, per_channel, publishing, send};
+use common::tokens::*;
 use common::unanswered::{founded_on, told, ways};
 use common::*;
 
@@ -372,11 +373,11 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     assert_eq!(code(&err), ErrorCode::StaleHead);
     // Outsiders can neither commit nor read the group's commits.
     let err = outsider_client.commit(first.clone()).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = outsider_client.commits(general, 0).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = outsider_client.welcome(general, 0).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 
     // Alice hears of the commit and joins from its welcome.
     let event = alice_client
@@ -429,9 +430,9 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         .send(general, 1, sealed.clone())
         .await
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = outsider_client.history(general).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let history = alice_client.history(general).await.unwrap();
     assert_eq!(history.iter().map(|m| m.id).collect::<Vec<_>>(), vec![id]);
 
@@ -512,7 +513,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         .send_as(general, 1, sealed.clone(), true)
         .await
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 
     // The owner kicks Alice: the channel's readers hear the group is
     // behind, and no message is accepted until a commit follows the kick.
@@ -541,12 +542,12 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     let err = owner_client.send(general, 1, later).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::GroupBehind);
     let err = alice_client.history(general).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
     let err = alice_client
         .send(general, 1, sealed.clone())
         .await
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 
     // A commit made under a head older than the group's is refused (the
     // server reads only its epoch and head, never the commit itself).
@@ -984,7 +985,7 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
         .await
         .expect("refused at once, not queued for a slot")
         .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 }
 
 #[tokio::test]
@@ -1928,6 +1929,7 @@ async fn fetch(
 ) -> (u16, Vec<u8>, reqwest::header::HeaderMap) {
     let mut request = reqwest::Client::new()
         .get(media_url(server, blob))
+        .header("moose-pass", read_pass(server).await)
         .bearer_auth(secret);
     if let Some(range) = range {
         request = request.header("range", range);
@@ -5261,7 +5263,7 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     };
     let (mut stranger, _) = Client::login(&server, &Person::new()).await;
     for (who, group, refused) in [
-        (&mut stranger, channel, ErrorCode::NotPermitted),
+        (&mut stranger, channel, ErrorCode::NotAMember),
         (&mut peers[0], channel + 1000, ErrorCode::NotFound),
     ] {
         let err = who.request(ask(group)).await.unwrap_err();
@@ -5340,109 +5342,7 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
 
 // -- Sealed sending (decision record 0006) -----------------------------------
 
-use moose_core::tokens::{Blinded, Class, Token};
-
-/// Tokens fetched for each `(class, channel, count)`, unblinded against
-/// the key the answer names; an empty list where none were issued.
-async fn fetch_tokens(
-    client: &mut Client,
-    batches: &[(Class, u64, usize)],
-) -> (pb::SendTokens, Vec<Vec<Token>>) {
-    let blinded: Vec<Blinded> = batches.iter().map(|&(_, _, n)| Blinded::new(n)).collect();
-    let reply = client
-        .request(Request::GetSendTokens(pb::GetSendTokens {
-            batches: batches
-                .iter()
-                .zip(&blinded)
-                .map(|(&(class, channel, _), b)| pb::TokenBatch {
-                    class: class.to_u32(),
-                    channel,
-                    blinded: b.blinded.clone(),
-                })
-                .collect(),
-        }))
-        .await
-        .unwrap();
-    let Reply::SendTokens(answer) = reply else {
-        panic!("unexpected reply {reply:?}");
-    };
-    let key: [u8; 32] = answer.key.as_slice().try_into().unwrap();
-    let tokens = batches
-        .iter()
-        .zip(blinded)
-        .zip(&answer.batches)
-        .map(|((&(class, channel, _), b), issued)| {
-            if issued.evaluated.is_empty() {
-                return vec![];
-            }
-            let (rights, period) = (answer.rights, answer.period);
-            let info = moose_core::tokens::info(client.space, class, channel, rights, period);
-            b.finish(&key, &info, &issued.evaluated, &issued.proof)
-                .unwrap()
-        })
-        .collect();
-    (answer, tokens)
-}
-
-fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
-    pb::TokenPayment {
-        rights: answer.rights,
-        period: answer.period,
-        tokens: tokens
-            .iter()
-            .map(|t| pb::SendToken {
-                input: t.input.to_vec(),
-                output: t.output.clone(),
-            })
-            .collect(),
-    }
-}
-
-/// Posts `request` to `/v1/sealed` with no session.
-async fn sealed(server: &TestServer, request: Request) -> Result<Reply, pb::Error> {
-    sealed_in(server, 0, request).await
-}
-
-async fn sealed_in(server: &TestServer, space: u64, request: Request) -> Result<Reply, pb::Error> {
-    let frame = pb::ClientFrame {
-        request_id: 5,
-        space,
-        request: Some(request),
-    };
-    let response = reqwest::Client::new()
-        .post(format!("http://{}/v1/sealed", server.addr))
-        .body(frame.encode_to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    assert_eq!(response.headers()["access-control-allow-origin"], "*");
-    let frame = pb::ServerFrame::decode(response.bytes().await.unwrap()).unwrap();
-    let Some(Frame::Response(r)) = frame.frame else {
-        panic!("unexpected frame {frame:?}");
-    };
-    match r.result.unwrap() {
-        Reply::Error(e) => Err(e),
-        other => Ok(other),
-    }
-}
-
-fn sealed_text(
-    channel: u64,
-    epoch: u64,
-    envelope: Vec<u8>,
-    send_id: Vec<u8>,
-    payment: pb::TokenPayment,
-) -> Request {
-    Request::SendMessage(pb::SendMessage {
-        channel,
-        epoch,
-        envelope,
-        send_id,
-        payment: Some(payment),
-        ..Default::default()
-    })
-}
+use moose_core::tokens::{Blinded, Token};
 
 /// A sealed message that names people shows a token for it, spent with the
 /// message's own: one alone is refused, as is another class's, and one spent.
@@ -5610,40 +5510,46 @@ async fn pays_next_hour(
     }
 }
 
-/// Whose they are can't be told, so the hour after is cut for all.
+/// Ends the tokens of before, as often as it may be done, and says how often.
+async fn suspended_until_it_waits(server: &TestServer) -> usize {
+    for n in 0..20 {
+        let name = format!("mallory{n}");
+        make_strangers_account(server, &Person::new(), &name).await;
+        moose_server::operator::suspend(&server.pool, &name)
+            .await
+            .unwrap();
+        let waits: bool = sqlx::query_scalar("SELECT owed_since IS NOT NULL FROM tokens_ended")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        if waits {
+            return n;
+        }
+    }
+    panic!("it never waits");
+}
+
+/// Whose they are can't be told, so all end: at once six times an hour, and
+/// past that with the hour they are for and five minutes.
 #[tokio::test]
-async fn tokens_end_five_minutes_into_the_next_hour_once_an_account_was_suspended() {
+async fn tokens_end_as_an_account_is_suspended_six_times_an_hour() {
     let (server, owner, mut client) = founded().await;
     let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
     let epoch = group.epoch();
-    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 5)]).await;
-    let pays = async |n: usize, seconds| {
-        pays_next_hour(&server, channel, epoch, (&answer, &tokens[0][n]), seconds).await
-    };
-    assert!(pays(0, 3_599).await);
-    // One suspended before they were issued had none of them.
-    make_strangers_account(&server, &Person::new(), "eve").await;
-    sqlx::query("UPDATE home_accounts SET suspended_at = now() - interval '3 hours'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    assert!(pays(1, 3_599).await);
-    moose_server::operator::resume(&server.pool, "eve")
-        .await
-        .unwrap();
-    moose_server::operator::suspend(&server.pool, "eve")
-        .await
-        .unwrap();
-    assert!(pays(2, 299).await);
-    assert!(!pays(3, 300).await);
-    moose_server::operator::resume(&server.pool, "eve")
-        .await
-        .unwrap();
-    assert!(pays(4, 3_599).await);
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
+    let of = |n: usize| (&answer, &tokens[0][n]);
+    assert!(pays_next_hour(&server, channel, epoch, of(0), 3_599).await);
+    assert_eq!(suspended_until_it_waits(&server).await, 6);
+    assert!(!pays_next_hour(&server, channel, epoch, of(1), 0).await);
+
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
+    let of = |n: usize| (&answer, &tokens[0][n]);
+    assert!(pays_next_hour(&server, channel, epoch, of(0), 299).await);
+    assert!(!pays_next_hour(&server, channel, epoch, of(1), 300).await);
 }
 
 #[tokio::test]
-async fn tokens_end_five_minutes_into_the_next_hour_once_one_of_many_devices_was_removed() {
+async fn tokens_end_once_one_of_many_devices_was_removed() {
     use moose_core::identity::{
         DocumentContent, MAX_REVOKED, REVOKED_KEPT, issue_device_certificate, revoke_device,
         sign_document,
@@ -5683,10 +5589,9 @@ async fn tokens_end_five_minutes_into_the_next_hour_once_one_of_many_devices_was
         let (after, _) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
         assert_eq!(after.rights, answer.rights, "nothing says that one is gone");
         let epoch = group.epoch();
-        for (n, seconds, pays) in [(0, 299, true), (1, 300, false)] {
+        for (n, seconds) in [(0, 0), (1, 300)] {
             let token = (&answer, &tokens[0][n]);
-            let paid = pays_next_hour(&server, channel, epoch, token, seconds).await;
-            assert_eq!(paid, pays, "{seconds}");
+            assert!(!pays_next_hour(&server, channel, epoch, token, seconds).await);
         }
     }
 }
@@ -6034,8 +5939,11 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
     );
     // Someone who isn't a member gets none.
     let (mut outsider_client, _) = Client::login(&server, &outsider).await;
-    let (_, tokens) = fetch_tokens(&mut outsider_client, &asked).await;
-    assert!(tokens.iter().all(Vec::is_empty));
+    let refused = outsider_client
+        .request(Request::GetSendTokens(pb::GetSendTokens::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotAMember);
     // The owner gets every batch.
     let (_, tokens) = fetch_tokens(&mut owner_client, &asked).await;
     assert_eq!(
@@ -7532,68 +7440,69 @@ async fn who_sent_a_change_is_told_to_everybody_in_the_channel() {
 
 // -- Tokens of an account that ended ----------------------------------------
 
+/// The number that ends tokens, as `client` is told it within a while.
+async fn told_tokens_ended(client: &mut Client) -> u64 {
+    let told = client.event_where(|e| match e {
+        pb::event::Event::TokensEnded(t) => Some(t.number),
+        _ => None,
+    });
+    let within = std::time::Duration::from_secs(20);
+    tokio::time::timeout(within, told)
+        .await
+        .expect("told of it")
+}
+
+/// Nobody has to be here for it, and one whose connection still stands gets
+/// no others.
 #[tokio::test]
-async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_member() {
-    let mut room = Room::of(1).await;
+async fn a_suspended_members_tokens_end_at_once() {
+    let mut room = Room::of(2).await;
     let (channel, epoch) = (room.channel, 1);
     make_home_account(&room.server, &room.others[0].0, "eve").await;
     let (answer, tokens) = fetch_tokens(&mut room.others[0].1, &[(Class::Send, channel, 2)]).await;
-    let asked = async |client: &mut Client, within| {
-        let ask =
-            client.event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
-        let within = std::time::Duration::from_millis(within);
-        tokio::time::timeout(within, ask).await.is_ok()
+    let (others, _) = fetch_tokens(&mut room.client, &[(Class::Send, channel, 1)]).await;
+    assert_eq!(others.ended, answer.ended);
+    let post = async |n: usize| {
+        let paid = payment(&answer, &tokens[0][n..=n]);
+        let text = sealed_text(channel, epoch, vec![1; 64], vec![n as u8; 16], paid);
+        sealed(&room.server, text).await
     };
-    // Somebody who isn't here has no tokens to end.
-    make_strangers_account(&room.server, &Person::new(), "mallory").await;
-    moose_server::operator::suspend(&room.server.pool, "mallory")
-        .await
-        .unwrap();
-    assert!(!asked(&mut room.client, 1_500).await);
+    // It pays, and waits only for the group to take the newest members in.
+    let paid = post(0).await.unwrap_err();
+    assert_eq!(code(&paid), ErrorCode::GroupBehind);
     moose_server::operator::suspend(&room.server.pool, "eve")
         .await
         .unwrap();
-    assert!(asked(&mut room.client, 20_000).await);
-    let pays = async |n: usize| {
-        let token = (&answer, &tokens[0][n]);
-        pays_next_hour(&room.server, channel, epoch, token, 10).await
-    };
-    assert!(pays(0).await, "theirs count until the entry");
-    room.client
-        .submit_change(
-            &room.owner.identity,
-            Change::SetCommunity(pb::SetCommunity::default()),
-        )
-        .await;
-    assert!(!pays(1).await);
-    // That ended them, so nobody is asked again.
-    make_strangers_account(&room.server, &Person::new(), "trent").await;
-    moose_server::operator::suspend(&room.server.pool, "trent")
-        .await
-        .unwrap();
-    assert!(!asked(&mut room.client, 1_500).await);
-    // Nor are members who manage nothing, ever.
-    let mut more = Room::of(2).await;
-    make_home_account(&more.server, &more.others[0].0, "eve").await;
-    moose_server::operator::suspend(&more.server.pool, "eve")
-        .await
-        .unwrap();
-    assert!(asked(&mut more.client, 20_000).await);
-    assert!(!asked(&mut more.others[1].1, 1_000).await);
+    let refused = post(1).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::StaleToken);
+    assert_eq!(told_tokens_ended(&mut room.client).await, answer.ended + 1);
+    assert_eq!(
+        told_tokens_ended(&mut room.others[1].1).await,
+        answer.ended + 1
+    );
+    let (anew, _) = fetch_tokens(&mut room.client, &[(Class::Send, channel, 1)]).await;
+    assert_eq!(anew.ended, answer.ended + 1);
 }
 
-/// Whether an app is asked to end tokens, which is looked into as an account
-/// is suspended, whosever it is.
-async fn asked_as_a_stranger_is_suspended(room: &mut Room, name: &str) -> bool {
-    make_strangers_account(&room.server, &Person::new(), name).await;
-    moose_server::operator::suspend(&room.server.pool, name)
+/// A connection that the word of a suspension hasn't reached yet.
+#[tokio::test]
+async fn who_is_suspended_is_given_no_tokens_on_a_connection_still_open() {
+    let mut room = Room::of(1).await;
+    make_home_account(&room.server, &room.others[0].0, "eve").await;
+    // As `suspend` does, and tells nobody.
+    sqlx::query("UPDATE home_accounts SET suspended_at = now() WHERE name = 'eve'")
+        .execute(&room.server.pool)
         .await
         .unwrap();
-    let ask = room
-        .client
-        .event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
-    let within = std::time::Duration::from_millis(1_500);
-    tokio::time::timeout(within, ask).await.is_ok()
+    let ask = Request::GetSendTokens(pb::GetSendTokens {
+        batches: vec![pb::TokenBatch {
+            class: Class::Send.to_u32(),
+            channel: room.channel,
+            blinded: Blinded::new(1).blinded,
+        }],
+    });
+    let refused = room.others[0].1.request(ask).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
 }
 
 #[tokio::test]
@@ -7603,7 +7512,6 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
     };
     let mut room = Room::of(2).await;
     make_home_account(&room.server, &room.others[1].0, "eve").await;
-    let end = || Change::SetCommunity(pb::SetCommunity::default());
     let lost: Vec<_> = (0..4).map(|_| SigningKey::generate().public()).collect();
     let (who, client) = &mut room.others[0];
     let listed = lost.iter().copied().chain([who.device.public()]);
@@ -7629,36 +7537,27 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
         document.version += 1;
         documents.push(sign(&document));
     }
-    let mut documents = documents
-        .into_iter()
-        .map(|d| Change::UpdateIdentity(pb::UpdateIdentity { document: Some(d) }));
-    client
-        .submit_change(&who.identity, documents.next().unwrap())
-        .await;
-    client
-        .submit_change(&who.identity, documents.next().unwrap())
-        .await;
-    assert!(!asked_as_a_stranger_is_suspended(&mut room, "a").await);
-    for (n, name) in ["b", "c", "d"].into_iter().enumerate() {
-        let (who, client) = &mut room.others[0];
-        client
-            .submit_change(&who.identity, documents.next().unwrap())
-            .await;
-        let asked = asked_as_a_stranger_is_suspended(&mut room, name).await;
-        assert_eq!(asked, n < 2, "{n}");
-        if asked {
-            room.client.submit_change(&room.owner.identity, end()).await;
-        }
+    let pool = room.server.pool.clone();
+    let number = async || {
+        sqlx::query_scalar::<_, i64>("SELECT number FROM tokens_ended")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = number().await;
+    let mut numbers = vec![];
+    for document in documents {
+        let change = Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        });
+        client.submit_change(&who.identity, change).await;
+        numbers.push(number().await - before);
     }
-    // However many devices went.
+    assert_eq!(numbers, [0, 0, 1, 2, 2, 2]);
     moose_server::operator::suspend(&room.server.pool, "eve")
         .await
         .unwrap();
-    let ask = room
-        .client
-        .event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
-    let within = std::time::Duration::from_secs(20);
-    tokio::time::timeout(within, ask).await.unwrap();
+    assert_eq!(number().await - before, 3);
 }
 
 /// Committing a message takes a second from now on.
@@ -8286,13 +8185,13 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         }
     }
 
-    // Whoever manages it is asked to end the tokens of an account that ended.
+    // Who is a member is told that the tokens of before ended.
     make_strangers_account(&server, &member, "eve").await;
     moose_server::operator::suspend(&server.pool, "eve")
         .await
         .unwrap();
-    let asked = |e| matches!(e, pb::event::Event::RenewRights(_)).then_some(());
-    told(&mut o, asked, "tokens to end").await;
+    let ended = |e| matches!(e, pb::event::Event::TokensEnded(_)).then_some(());
+    told(&mut o, ended, "tokens ended").await;
     out
 }
 

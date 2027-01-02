@@ -1867,6 +1867,7 @@ fn a_side_its_server_says_won_is_given_way_to_only_where_a_failover_wins_against
         None,
         at,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -1951,6 +1952,7 @@ fn a_split_won_by_a_failover_rebuilds_the_log_and_sends_again_only_texts_it_drop
         None,
         at,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -2049,6 +2051,7 @@ fn a_failover_the_old_hub_refused_is_undone_only_by_the_failovers_own_server() {
         None,
         at,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -2194,6 +2197,7 @@ fn the_lost_side_a_hub_offers_is_carried_from_where_the_log_carried_it_to() {
         None,
         at,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -2297,6 +2301,7 @@ fn a_failover_goes_to_the_replica_read_once_the_hub_was_out_of_reach_for_15_minu
         None,
         T0 / 1000,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -2336,6 +2341,7 @@ fn a_failover_goes_to_the_replica_read_once_the_hub_was_out_of_reach_for_15_minu
             None,
             T0 / 1000 + 1,
             Change::Found(pb::Found {
+                everyone: None,
                 name: "Another".into(),
                 owner_document: Some(e.keys().document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -2453,6 +2459,7 @@ fn a_failover_keeps_the_gathered_reports_it_can_carry_past_one_out_of_date() {
         None,
         t,
         Change::Found(pb::Found {
+            everyone: None,
             name: "Chat".into(),
             owner_document: Some(e.keys().document.clone()),
             names_key_id: Default::default(),
@@ -2895,6 +2902,7 @@ fn what_only_the_hub_takes_is_not_asked_of_a_replica_but_goes_through_the_home()
         None,
         T0 / 1000,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -2969,6 +2977,7 @@ fn a_copy_read_relayed_to_and_left_sends_and_tells_in_this_order() {
         None,
         T0 / 1000,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),
@@ -3303,6 +3312,7 @@ fn a_call_ticket_for_a_server_no_member_calls_home_is_not_presented() {
         None,
         1,
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),

@@ -262,6 +262,10 @@ struct PendingAppend<'a> {
     before: &'a Community,
     next: &'a Community,
     author: &'a PublicKey,
+    /// Who signed it: another than `author` where it is given back.
+    signer: &'a PublicKey,
+    /// Whose word it goes by where it is given back.
+    voucher: Option<PublicKey>,
     submitted: Option<(&'a PublicKey, Option<&'a pb::PublishKeyPackages>)>,
     ip: Option<IpAddr>,
 }
@@ -395,7 +399,7 @@ fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a 
         .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
     let expired = invite.expires_at != 0 && now > invite.expires_at;
     let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
-    if invite.revoked || used_up || c.maker_banned(invite) {
+    if invite.revoked || used_up || c.maker_out(invite) {
         return Err(ApiError::new(
             ErrorCode::EntryRefused,
             "This invite no longer works. Ask for a new one.",
@@ -1651,21 +1655,6 @@ impl CommunityService {
         joined_at > new_since || self.stored_at(sequence).await.unwrap_or(u64::MAX) > new_since
     }
 
-    /// When the entry that last moved [`Self::rights`] was stored, but no
-    /// earlier than `least`, in Unix seconds and parts of them.
-    pub(crate) async fn rights_moved_at(&self, least: u64) -> Result<f64, ServerError> {
-        let at: f64 = sqlx::query_scalar(
-            "SELECT greatest($3::float8, (SELECT extract(epoch FROM appended_at)::float8
-                 FROM governance_log WHERE space = $1 AND sequence = $2))",
-        )
-        .bind(self.sql_space())
-        .bind(i64::try_from(self.rights().await).unwrap_or(i64::MAX))
-        .bind(least as f64)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(at)
-    }
-
     /// When this server stored the log entry at `sequence`, in seconds
     /// since the epoch, or `None` where it can't be read.
     async fn stored_at(&self, sequence: u64) -> Option<u64> {
@@ -1701,69 +1690,6 @@ impl CommunityService {
     /// 0 before the community is founded.
     pub async fn rights(&self) -> u64 {
         self.state.read().await.as_ref().map_or(0, |c| c.rights)
-    }
-
-    /// Whether, since `since` (Unix seconds), somebody lost the right to send
-    /// here without [`Self::rights`] saying so: an account here was suspended
-    /// or deleted, or a member removed a device whose removal doesn't show in
-    /// the number of those their document names as removed.
-    pub(crate) async fn lost_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
-        let ended: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE suspended_at >= to_timestamp($1))
-                 OR EXISTS (SELECT 1 FROM closed_identities WHERE closed_at >= to_timestamp($1))",
-        )
-        .bind(i64::try_from(since).unwrap_or(i64::MAX))
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(ended || self.removed_unsaid_since(since).await?)
-    }
-
-    /// The part of [`Self::lost_unsaid_since`] about members' devices. One
-    /// removed before [`Self::rights`] last moved had its tokens ended then.
-    pub(crate) async fn removed_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
-        let removed = {
-            let state = self.state.read().await;
-            let newest = state.as_ref().map(|c| (c.removed_unsaid, c.rights));
-            newest.filter(|(removed, rights)| removed > rights)
-        };
-        let Some((removed, _)) = removed else {
-            return Ok(false);
-        };
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM governance_log
-                 WHERE space = $1 AND sequence = $2 AND appended_at >= to_timestamp($3))",
-        )
-        .bind(self.sql_space())
-        .bind(i64::try_from(removed).unwrap_or(i64::MAX))
-        .bind(i64::try_from(since).unwrap_or(i64::MAX))
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    /// How many entries since `since` (Unix seconds) did nothing but end
-    /// tokens ([`crate::renewal`]).
-    pub(crate) async fn renewals_since(&self, since: u64) -> Result<usize, ServerError> {
-        // None is longer: a head, two keys, two times and a signature. Read
-        // back from the newest to the first from before: no index goes by
-        // time.
-        let entries: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT entry FROM governance_log
-             WHERE space = $1 AND length(entry) < 400 AND appended_at >= to_timestamp($2)
-               AND sequence > coalesce((SELECT sequence FROM governance_log
-                 WHERE space = $1 AND appended_at < to_timestamp($2)
-                 ORDER BY sequence DESC LIMIT 1), -1)",
-        )
-        .bind(self.sql_space())
-        .bind(i64::try_from(since).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await?;
-        let renews = |entry: &Vec<u8>| {
-            let signed = Signed::decode(entry.as_slice()).ok()?;
-            let entry = pb::CommunityEntry::decode(signed.body.as_slice()).ok()?;
-            let change = entry.change?;
-            Some(matches!(change, Change::SetCommunity(c) if c == pb::SetCommunity::default()))
-        };
-        Ok(entries.iter().filter(|e| renews(e) == Some(true)).count())
     }
 
     /// Whether `channel` has slow mode on, for anyone: a sealed text there
@@ -2426,11 +2352,13 @@ impl CommunityService {
     }
 
     /// As [`Self::usable_invite`], but nobody joins while the record is
-    /// incomplete: the invite may be among what is missing, or its end.
+    /// incomplete: the invite may be among what is missing, or its end. Nor
+    /// where too many came by its maker's, unless whoever asks is `counted`.
     async fn invite_now<'a>(
         &self,
         c: &'a Community,
         code_hash: &[u8],
+        counted: bool,
         now: u64,
     ) -> Result<&'a Invite, ApiError> {
         let invite = self.usable_invite(c, code_hash, now);
@@ -2443,17 +2371,27 @@ impl CommunityService {
         {
             return Err(ApiError::new(ErrorCode::RateLimited, e.message));
         }
+        if let Ok(invite) = &invite
+            && !counted
+            && let Some(e) = self
+                .too_many_by(c, invite)
+                .await
+                .map_err(|e| ApiError::failed(&e.into()))?
+        {
+            return Err(e);
+        }
         invite
     }
 
     pub async fn preview_invite(
         &self,
         code_hash: &[u8],
+        counted: bool,
         now: u64,
     ) -> Result<pb::InvitePreview, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        self.invite_now(c, code_hash, now).await?;
+        self.invite_now(c, code_hash, counted, now).await?;
         Ok(pb::InvitePreview {
             name: c.name.clone(),
             icon: c.icon.clone(),
@@ -2470,7 +2408,7 @@ impl CommunityService {
     pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        let invite = self.invite_now(c, code_hash, now).await?;
+        let invite = self.invite_now(c, code_hash, false, now).await?;
         if invite.invitee.is_some() {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
@@ -2934,6 +2872,8 @@ impl CommunityService {
                 before: c,
                 next: &next,
                 author,
+                signer: &signer,
+                voucher,
                 submitted,
                 ip,
             })
@@ -3413,6 +3353,8 @@ impl CommunityService {
             before: c,
             next: &next,
             author: &applied.author,
+            signer: &applied.author,
+            voucher: None,
             submitted: None,
             ip: None,
         })

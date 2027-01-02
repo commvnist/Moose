@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { time } from "./shared/dates";
 import { Client } from "./client";
 import { act, can, memberWith, type Community } from "./community";
-import { P } from "./shared/permissions";
+import { P, rank } from "./shared/permissions";
 import { FormEnd } from "./ui/FormEnd";
 import { Dialog } from "./ui/Dialog";
 import { Notice, Told, say } from "./ui/Notice";
@@ -149,8 +149,14 @@ export function RemoveDialog({
   const [reason, setReason] = useState(about);
   // What was picked against what each starts at: ticked for a ban, as
   // what could bring them back or go on for them.
-  const [picked, setPicked] = useState<{ made?: boolean; cameBy?: boolean; webhooks?: boolean }>({});
-  const on = { made: picked.made ?? ban, cameBy: picked.cameBy ?? ban, webhooks: picked.webhooks ?? ban };
+  const [picked, setPicked] = useState<{ made?: boolean; cameBy?: boolean; webhooks?: boolean; suspend?: boolean; brought?: boolean }>({});
+  const on = {
+    made: picked.made ?? false,
+    cameBy: picked.cameBy ?? ban,
+    webhooks: picked.webhooks ?? ban,
+    suspend: !!screen.view?.ownServer && (picked.suspend ?? true),
+    brought: picked.brought ?? false,
+  };
   const [since, setSince] = useState(0);
   const [left, setLeft] = useState<{ invites: Invite[]; recent: RecentMessages } | null>(null);
   const [closing, setClosing] = useState(!!report);
@@ -174,13 +180,25 @@ export function RemoveDialog({
   if (!left) return null;
 
   const open = left.invites.filter((i) => i.state === "open" && !i.invitee);
-  const made = left.invites.filter((i) => i.maker === id && !i.invitee && (i.state === "open" || i.state === "banned"));
+  // Those of someone removed or banned end with that.
+  const made = out ? open.filter((i) => i.maker === id) : [];
+  const ends = out ? 0 : open.filter((i) => i.maker === id).length;
   const cameBy = open.filter((i) => i.maker !== id && i.joined.some((j) => j.member === id));
   const names = new Map(community.members.map((m) => [m.id, nameOf(m)]));
-  const brought = left.invites
-    .filter((i) => i.maker === id)
-    .flatMap((i) => i.joined)
-    .flatMap((j) => (j.member !== id && names.get(j.member)) || []);
+  const brought = [
+    ...new Set(
+      left.invites
+        .filter((i) => i.maker === id)
+        .flatMap((i) => i.joined)
+        .flatMap((j) => (j.member !== id && memberWith(community, j.member)?.id) || []),
+    ),
+  ];
+  const mine = screen.view?.me;
+  const height = rank(community, mine);
+  // Nobody bans who stands as high as they do, nor themselves.
+  const bannable = ban && !out ? brought.filter((m) => m !== mine && rank(community, m) < height) : [];
+  const stay = brought.filter((m) => !(bannable.includes(m) && on.brought));
+  const named = (ids: string[]) => listed(ids.flatMap((m) => names.get(m) ?? []));
   const others = cameBy.reduce((n, i) => n + i.joined.length - 1, 0);
   const webhooks = community.webhooks.filter((w) => w.maker === id);
   const leaves = made.length > 0 || cameBy.length > 0 || webhooks.length > 0 || left.recent.week > 0;
@@ -199,6 +217,8 @@ export function RemoveDialog({
       member: id,
       ban,
       reason: reason.trim() || undefined,
+      suspend: !out && ban && on.suspend,
+      brought: on.brought ? bannable : [],
       ...chosen,
       since: since ? opened - since : null,
     };
@@ -261,7 +281,31 @@ export function RemoveDialog({
         ) : (
           <p>{mayBan ? "No invite lets this account in until someone unbans it. With a new account they could try again." : "They can come back with an invite."}</p>
         )}
+        {!out && ban && (screen.view?.ownServer || bannable.length > 0) && (
+          <fieldset className="choice stack">
+            <legend className="visually-hidden">What the ban covers</legend>
+            {screen.view?.ownServer && (
+              <label>
+                <input type="checkbox" checked={on.suspend} onChange={(e) => setPicked({ ...picked, suspend: e.target.checked })} />
+                <span>
+                  <strong>Suspend their account too</strong>
+                  <small className="muted">If their account is on this server, they can't sign in or write to anyone here until someone unbans them.</small>
+                </span>
+              </label>
+            )}
+            {bannable.length > 0 && (
+              <label>
+                <input type="checkbox" checked={on.brought} onChange={(e) => setPicked({ ...picked, brought: e.target.checked })} />
+                <span>
+                  <strong>{bannable.length === 1 ? "Ban the person who joined by their links" : `Ban the ${bannable.length} people who joined by their links`}</strong>
+                  <small className="muted">{named(bannable)}.</small>
+                </span>
+              </label>
+            )}
+          </fieldset>
+        )}
         {!out && <ReasonField value={reason} onChange={setReason} />}
+        {ends > 0 && <Notice kind="info" still>{ends === 1 ? "The invite link they made stops working." : `The ${ends} invite links they made stop working.`}</Notice>}
         {leaves && (
           <section className="stack" aria-labelledby="leaves-title">
             <h3 id="leaves-title" className={out ? "visually-hidden" : "dialog-section"}>
@@ -281,9 +325,7 @@ export function RemoveDialog({
                     <span>
                       <strong>{made.length === 1 ? "Cancel the invite link they made" : `Cancel the ${made.length} invite links they made`}</strong>
                       <small className="muted">
-                        {ban
-                          ? `Nobody can join by ${made.length === 1 ? "it" : "them"} while they are banned. This keeps it so if they are unbanned.`
-                          : `Otherwise anyone who has ${made.length === 1 ? "it" : "them"} can still join, them included.`}
+                        {`Otherwise anyone who has ${made.length === 1 ? "it" : "them"} can still join, them included.`}
                         {!mayCancel && " Cancelling needs the “Manage community” permission."}
                       </small>
                     </span>
@@ -347,7 +389,7 @@ export function RemoveDialog({
             )}
           </section>
         )}
-        {brought.length > 0 && <Notice kind="info" still>{`${listed(brought)} joined by their links, and ${brought.length === 1 ? "stays" : "stay"}.`}</Notice>}
+        {stay.length > 0 && <Notice kind="info" still>{`${named(stay)} joined by their links, and ${stay.length === 1 ? "stays" : "stay"}.`}</Notice>}
         {report && (leaves || !out) && (
           <fieldset className="choice stack">
             <legend className="visually-hidden">The report</legend>

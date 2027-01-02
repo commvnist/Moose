@@ -35,6 +35,7 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
         None,
         now(),
         Change::Found(pb::Found {
+            everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
             name: "Chat".into(),

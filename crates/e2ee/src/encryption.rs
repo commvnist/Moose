@@ -329,6 +329,8 @@ pub struct Device {
     /// body once set, so readers can see a server giving out different
     /// keys (decision record 0006).
     token_key: Option<[u8; 32]>,
+    /// The number that ends tokens, as the server told it, carried likewise.
+    tokens_ended: Option<u64>,
 }
 
 impl Device {
@@ -359,6 +361,7 @@ impl Device {
             disappears_after: 0,
             profile: Vec::new(),
             token_key: None,
+            tokens_ended: None,
         })
     }
 
@@ -405,9 +408,15 @@ impl Device {
         self.token_key = Some(key);
     }
 
-    /// Carries none until the next is known.
+    /// Carries `number`, by which the server ended the tokens of before.
+    pub fn carry_tokens_ended(&mut self, number: u64) {
+        self.tokens_ended = Some(number);
+    }
+
+    /// Carries neither until the next is known.
     pub fn carry_no_token_key(&mut self) {
         self.token_key = None;
+        self.tokens_ended = None;
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -1205,6 +1214,7 @@ impl Device {
                 .map(|k| k.to_vec())
                 .unwrap_or_default(),
             disappears_after: self.disappears_after,
+            tokens_ended: self.tokens_ended,
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -2133,6 +2143,8 @@ pub struct Opened {
     pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
+    /// The number that ends tokens, as the sender's server told it.
+    pub tokens_ended: Option<u64>,
     /// How long the message stays, as its sender signed it, in seconds.
     pub disappears_after: u32,
 }
@@ -2744,6 +2756,7 @@ impl Group {
             profile: checked.profile,
             sealed_profile: checked.sealed_profile,
             token_key: checked.token_key,
+            tokens_ended: checked.tokens_ended,
             disappears_after: checked.disappears_after,
         })
     }
