@@ -17,7 +17,7 @@ use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, ReadPass,
     Restored, Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
 };
-use moose_core::account::{Suite, VaultKey};
+use moose_core::account::{AccountCode, Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
 use moose_core::community::{Channel, Community, Id, Joined, Subject};
@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -1464,23 +1465,48 @@ pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
 
 // -- Passwords (OPAQUE) ---------------------------------------------------------
 
-/// A password sign-in (OPAQUE): send [`PasswordLogin::request`] to
-/// `/v1/account/password/login/start`, then finish with the response.
+/// The account code as typed. Said where it can't be one.
+fn code_typed(text: &str) -> Result<AccountCode, JsError> {
+    AccountCode::parse(text).ok_or_else(|| JsError::new("not an account code"))
+}
+
+/// Whether `text` can be an account code: one mistyped is found here, before
+/// a server counts a wrong try.
+#[wasm_bindgen]
+pub fn is_account_code(text: &str) -> bool {
+    AccountCode::parse(text).is_some()
+}
+
+/// The account code that goes with the password whose wrap (`wrap/password`)
+/// this is.
+#[wasm_bindgen]
+pub fn account_code(wrapped: &str, vault_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let code = key.account_code(&unb64(wrapped)?).map_err(err)?;
+    Ok(code.to_display().to_string())
+}
+
+/// A password sign-in (OPAQUE), with the account code: send
+/// [`PasswordLogin::request`] to `/v1/account/password/login/start`, then
+/// finish with the response.
 #[wasm_bindgen]
 pub struct PasswordLogin {
     state: Option<ClientLogin<Suite>>,
+    /// The password with the code.
+    secret: Zeroizing<Vec<u8>>,
     request: String,
 }
 
 #[wasm_bindgen]
 impl PasswordLogin {
     #[wasm_bindgen(constructor)]
-    pub fn new(password: &str) -> Result<PasswordLogin, JsError> {
-        let started =
-            ClientLogin::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).map_err(err)?;
+    pub fn new(password: &str, code: &str) -> Result<PasswordLogin, JsError> {
+        let secret = code_typed(code)?.with_password(password);
+        let started = ClientLogin::<Suite>::start(&mut rand_core::OsRng, &secret).map_err(err)?;
         Ok(Self {
             request: b64(&started.message.serialize()),
             state: Some(started.state),
+            secret,
         })
     }
 
@@ -1490,8 +1516,8 @@ impl PasswordLogin {
     }
 
     /// Finishes with the server's response; returns JSON `{finalization,
-    /// exportKey}`, or fails for a wrong password. Usable once.
-    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+    /// exportKey}`, or fails for a wrong password or code. Usable once.
+    pub fn finish(&mut self, response: &str) -> Result<String, JsError> {
         let state = self
             .state
             .take()
@@ -1500,7 +1526,7 @@ impl PasswordLogin {
         let finished = state
             .finish(
                 &mut rand_core::OsRng,
-                password.as_bytes(),
+                &self.secret,
                 response,
                 ClientLoginFinishParameters::default(),
             )
@@ -1513,10 +1539,13 @@ impl PasswordLogin {
     }
 }
 
-/// One OPAQUE registration in progress.
+/// One OPAQUE registration in progress, with a new account code.
 #[wasm_bindgen]
 pub struct PasswordRegistration {
     state: Option<ClientRegistration<Suite>>,
+    code: AccountCode,
+    /// The password with the code.
+    secret: Zeroizing<Vec<u8>>,
     request: String,
 }
 
@@ -1524,12 +1553,15 @@ pub struct PasswordRegistration {
 impl PasswordRegistration {
     #[wasm_bindgen(constructor)]
     pub fn new(password: &str) -> Result<PasswordRegistration, JsError> {
+        let code = AccountCode::generate();
+        let secret = code.with_password(password);
         let started =
-            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password.as_bytes())
-                .map_err(err)?;
+            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, &secret).map_err(err)?;
         Ok(Self {
             request: b64(&started.message.serialize()),
             state: Some(started.state),
+            code,
+            secret,
         })
     }
 
@@ -1539,19 +1571,21 @@ impl PasswordRegistration {
         self.request.clone()
     }
 
-    /// Finishes with the server's response; returns JSON `{upload,
-    /// exportKey}`. Usable once.
-    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+    /// Finishes with the server's response; returns JSON `{upload, exportKey,
+    /// wrapped}`, the last of them `vault_key` under the password with the
+    /// code beside it, for the vault's `wrap/password`. Usable once.
+    pub fn finish(&mut self, response: &str, vault_key: &str) -> Result<String, JsError> {
         let state = self
             .state
             .take()
             .ok_or_else(|| JsError::new("already finished"))?;
+        let key = VaultKey::from_bytes(key32(vault_key)?);
         let response =
             RegistrationResponse::<Suite>::deserialize(&unb64(response)?).map_err(err)?;
         let finished = state
             .finish(
                 &mut rand_core::OsRng,
-                password.as_bytes(),
+                &self.secret,
                 response,
                 ClientRegistrationFinishParameters::default(),
             )
@@ -1559,6 +1593,7 @@ impl PasswordRegistration {
         Ok(json!({
             "upload": b64(&finished.message.serialize()),
             "exportKey": b64(&finished.export_key),
+            "wrapped": b64(&key.wrap_for_account(&finished.export_key, &self.code)),
         })
         .to_string())
     }

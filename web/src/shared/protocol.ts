@@ -113,7 +113,7 @@ export type Request =
   | { op: "unlockOther" }
   /// Opens it with its account's name and password, by the secret the
   /// account's vault keeps for it.
-  | { op: "unlockByAccount"; name: string; password: string }
+  | { op: "unlockByAccount"; name: string; password: string; code: string }
   /// The person sets no new PIN or password after that.
   | { op: "unlockedAsIs" }
   /// The system's key store's answer to the worker's call `id` (`Push`).
@@ -456,7 +456,9 @@ export type Request =
       credentialId: string;
       inviteCode?: string;
     }
-  | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  | { op: "signInPassword"; name: string; password: string; code: string; inviteCode?: string }
+  /// Answers the account code, for a sign-in elsewhere.
+  | { op: "accountCode" }
   /// Signs in with the recovery key, as typed, and sets `password`.
   /// `anyway`: the warning they go on from, that nothing shows it to be the
   /// key's account (`UNCONFIRMED`).

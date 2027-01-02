@@ -6,7 +6,8 @@
 //! is wrapped once per way in:
 //!
 //! * a passkey: under a key derived from the passkey's PRF output;
-//! * a password: under a key derived from OPAQUE's export key;
+//! * a password with the account code: under a key derived from OPAQUE's
+//!   export key;
 //! * the recovery key: sealed to its X25519 key.
 //!
 //! The server stores the wrapped keys and the encrypted items as it gets
@@ -21,7 +22,7 @@ use zeroize::Zeroizing;
 use moose_proto::v1::Signed;
 
 use crate::address::Host;
-use crate::identity::RecoveryKey;
+use crate::identity::{RECOVERY_ALPHABET, RecoveryKey};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use moose_crypto::sealed_box;
 
@@ -36,6 +37,84 @@ impl opaque_ke::CipherSuite for Suite {
     type OprfCs = opaque_ke::Ristretto255;
     type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = argon2::Argon2<'static>;
+}
+
+/// The account code: random, and part of what the password opens
+/// ([`AccountCode::with_password`]), so that whoever has the server can't
+/// find a weak password by trying, as each try would have to guess the code
+/// too. The account's devices have it from the vault
+/// ([`VaultKey::account_code`]); it is typed where a password signs in
+/// without one of them. Every new password brings a new one.
+#[derive(Clone)]
+pub struct AccountCode(Zeroizing<[u8; 10]>);
+
+impl AccountCode {
+    /// How it is written: groups of 4 of these, 75 random bits and 5 that
+    /// tell a mistyped one.
+    const LENGTH: usize = 16;
+
+    pub fn generate() -> Self {
+        let mut code = Zeroizing::new([0u8; 10]);
+        rand_core::RngCore::fill_bytes(&mut moose_crypto::chance::OsRng, code.as_mut());
+        code[9] = (code[9] & 0xe0) | Self::check(&code);
+        Self(code)
+    }
+
+    /// Its last 5 bits, by the others.
+    fn check(code: &[u8; 10]) -> u8 {
+        let mut rest = Zeroizing::new(*code);
+        rest[9] &= 0xe0;
+        Sha256::digest(rest.as_ref())[0] & 0x1f
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let code = Self(Zeroizing::new(bytes.try_into().ok()?));
+        (code.0[9] & 0x1f == Self::check(&code.0)).then_some(code)
+    }
+
+    pub fn to_display(&self) -> Zeroizing<String> {
+        let bits = self.0.iter().fold(0u128, |n, b| (n << 8) | u128::from(*b));
+        let mut text = Zeroizing::new(String::with_capacity(19));
+        for n in 0..Self::LENGTH {
+            if n > 0 && n % 4 == 0 {
+                text.push('-');
+            }
+            let at = 5 * (Self::LENGTH - 1 - n);
+            text.push(RECOVERY_ALPHABET[(bits >> at) as usize & 31] as char);
+        }
+        text
+    }
+
+    /// Reads what [`Self::to_display`] wrote, as a recovery key is read:
+    /// case, spaces and dashes don't matter, nor I, L and O for 1, 1 and 0.
+    /// None where it was mistyped.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (mut bits, mut read) = (0u128, 0);
+        for c in text.chars().filter(|c| !matches!(c, '-' | ' ')) {
+            let c = match c.to_ascii_uppercase() {
+                'I' | 'L' => '1',
+                'O' => '0',
+                other => other,
+            };
+            let value = RECOVERY_ALPHABET.iter().position(|&a| a as char == c)?;
+            bits = (bits << 5) | value as u128;
+            read += 1;
+            if read > Self::LENGTH {
+                return None;
+            }
+        }
+        if read < Self::LENGTH {
+            return None;
+        }
+        Self::from_bytes(&bits.to_be_bytes()[6..])
+    }
+
+    /// What goes into OPAQUE as the password: the code, of fixed length, and
+    /// `password` after it.
+    pub fn with_password(&self, password: &str) -> Zeroizing<Vec<u8>> {
+        let label: &[u8] = b"moose.v1 account-code";
+        Zeroizing::new([label, self.0.as_ref(), password.as_bytes()].concat())
+    }
 }
 
 /// What an identity signs to make a server whose community it belongs to
@@ -315,6 +394,8 @@ pub enum VaultError {
 }
 
 const NONCE: usize = 24;
+/// The vault key as one way in wraps it.
+const WRAPPED: usize = NONCE + 32 + 16;
 
 /// The 32-byte key that encrypts a vault's items.
 pub struct VaultKey(Zeroizing<[u8; 32]>);
@@ -378,8 +459,27 @@ impl VaultKey {
         seal(&kek, b"password", self.0.as_ref())
     }
 
+    /// As [`Self::wrap_for_password`], with the account code sealed under
+    /// this key after it: so the two change in one step, and every device of
+    /// the account has the code that goes with the password.
+    pub fn wrap_for_account(&self, export_key: &[u8], code: &AccountCode) -> Vec<u8> {
+        let mut wrapped = self.wrap_for_password(export_key);
+        wrapped.extend(self.seal("account-code", code.0.as_ref()));
+        wrapped
+    }
+
+    /// The account code in what [`Self::wrap_for_account`] made.
+    pub fn account_code(&self, wrapped: &[u8]) -> Result<AccountCode, VaultError> {
+        let (_, sealed) = wrapped
+            .split_at_checked(WRAPPED)
+            .ok_or(VaultError::Malformed)?;
+        AccountCode::from_bytes(&self.open("account-code", sealed)?).ok_or(VaultError::Malformed)
+    }
+
+    /// Opens what either made.
     pub fn unwrap_with_password(export_key: &[u8], wrapped: &[u8]) -> Result<Self, VaultError> {
         let kek = derive(export_key, b"moose.v1 vault-wrap password");
+        let wrapped = wrapped.get(..WRAPPED).ok_or(VaultError::Malformed)?;
         Self::from_opened(open(&kek, b"password", wrapped)?)
     }
 
@@ -599,6 +699,45 @@ mod tests {
             key.open("servers", &sealed[..10]).unwrap_err(),
             VaultError::Malformed
         );
+    }
+
+    #[test]
+    fn an_account_code_is_read_as_it_was_written_and_a_mistyped_one_is_not() {
+        for _ in 0..50 {
+            let code = AccountCode::generate();
+            let text = code.to_display();
+            assert_eq!(text.len(), 19);
+            let typed = text.to_lowercase().replace('-', " ").replace('1', "l");
+            let read = AccountCode::parse(&typed).unwrap();
+            assert_eq!(read.0, code.0);
+            assert!(AccountCode::parse(&text[..18]).is_none());
+            assert!(AccountCode::parse(&format!("{}0", *text)).is_none());
+        }
+        // One letter wrong is found 31 times in 32.
+        let text = AccountCode::generate().to_display();
+        let wrong = RECOVERY_ALPHABET.iter().filter(|&&c| {
+            let other = format!("{}{}", c as char, &text[1..]);
+            other != *text && AccountCode::parse(&other).is_none()
+        });
+        assert!(wrong.count() > 20);
+    }
+
+    #[test]
+    fn the_account_code_goes_with_the_password_and_only_the_account_reads_it() {
+        let (key, code) = (VaultKey::generate(), AccountCode::generate());
+        let wrapped = key.wrap_for_account(&[1; 64], &code);
+        let opened = VaultKey::unwrap_with_password(&[1; 64], &wrapped).unwrap();
+        assert_eq!(opened.as_bytes(), key.as_bytes());
+        assert_eq!(key.account_code(&wrapped).unwrap().0, code.0);
+        assert!(VaultKey::generate().account_code(&wrapped).is_err());
+        assert!(
+            key.account_code(&key.wrap_for_password(&[1; 64])).is_err(),
+            "a copy that holds no code says so"
+        );
+        // Neither part of what OPAQUE takes can pass for the other's.
+        let other = AccountCode::generate();
+        assert_ne!(code.with_password("pw"), other.with_password("pw"));
+        assert_ne!(code.with_password("pw"), code.with_password("pw2"));
     }
 
     #[test]

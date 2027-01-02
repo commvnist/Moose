@@ -646,6 +646,11 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   resize: none;
 }
 
+.account-code {
+  font-family: var(--mono);
+  user-select: all;
+}
+
 .recovery-key {
   display: block;
   font-family: var(--mono);

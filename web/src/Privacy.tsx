@@ -25,6 +25,7 @@ import { Devices, LinkDevice } from "./devices";
 import { DeviceLock, KeptByBrowser } from "./deviceLock";
 import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
+import { AccountCodeSetting } from "./AccountCode";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
@@ -151,6 +152,7 @@ function GettingBackIn({ home, screen, onOpen, onDistrust }: { home: HomeScreen;
           {home.noPassword ? "Set…" : "Change…"}
         </button>
       </Setting>
+      {!home.noPassword && <AccountCodeSetting />}
       <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
         <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
           Manage…

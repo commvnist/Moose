@@ -7,6 +7,7 @@ import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { useNoPasskeys } from "./noPasskeys";
 import { passwordProblem } from "./password";
+import { ShowAccountCode } from "./AccountCode";
 import { NewPassword } from "./NewPassword";
 import { full } from "./shared/dates";
 import { lockPasskeyPrf } from "./passkey";
@@ -82,8 +83,9 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
         )}
         <p>
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
-          password or passkey: no one can reset it for you.
+          password{home.noPassword ? " or passkey: no" : " and account code, or with your recovery key: no"} one can reset them for you.
         </p>
+        {!home.noPassword && <ShowAccountCode />}
         {noPasskeys && home.noPassword && (
           <Notice kind="warning" still>
             You have no password, and this app can't use your passkey. To come back here without another signed-in device, set a
@@ -168,7 +170,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
       onChanged?.();
       onClose();
       if (left) showLast({ key: left, after: "Your new password works" });
-      say(first ? "You can sign in with your password now." : "Your password was changed.");
+      say(first ? "You can sign in with your password now." : "Your password was changed, and your account code with it.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);

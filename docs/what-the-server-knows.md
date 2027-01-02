@@ -55,7 +55,7 @@ such as your network address and who sends each message signed in.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `home_accounts` | `name`, `identity_key`, `user_handle`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, a random handle for passkeys, when it was made, and whether by open sign-up. | The account is deleted, also if the person has moved to another server. |
-| `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password, but whoever has it and the server's secret can test guesses. | The password is changed, or with the account. |
+| `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The password is changed, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
 | `home_accounts` | `device_removed_at` | When a device was last taken off the account. | The next one is, or with the account. |

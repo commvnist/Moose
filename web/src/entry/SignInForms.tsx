@@ -8,6 +8,7 @@ import { CopyButton, useCopy } from "../ui/Copy";
 import { useSeen } from "../ui/useSeen";
 import { Notice, orSay, quietly } from "../ui/Notice";
 import { useNoPasskeys } from "../noPasskeys";
+import { AccountCodeField } from "../AccountCode";
 import { AskFriends } from "../HelpFromFriends";
 import { Cancelled, passkeysLikely, usePasskey } from "../passkey";
 import { useRun } from "../settingsState";
@@ -44,6 +45,7 @@ export function SignIn({
   const [byFriends, setByFriends] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
+  const [code, setCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   /// What the server left out, where that stopped the sign-in.
@@ -110,11 +112,11 @@ export function SignIn({
 
   async function withPassword(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim() || !secret) return;
+    if (!name.trim() || !secret || (!own && !code.trim())) return;
     setError(null);
     setBusy("Signing in…");
     try {
-      await client.request({ op: "signInPassword", name: name.trim(), password: secret, inviteCode });
+      await client.request({ op: "signInPassword", name: name.trim(), password: secret, code, inviteCode });
       onDone();
     } catch (e) {
       setBusy(null);
@@ -233,10 +235,11 @@ export function SignIn({
           disabled={busy !== null}
         />
       </label>
+      <AccountCodeField value={code} onChange={setCode} disabled={busy !== null} kept={!!own} />
       {error && (
         <Notice kind="error">{error}</Notice>
       )}
-      <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret}>
+      <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret || (!own && !code.trim())}>
         {busy ?? "Sign in"}
       </button>
       {passkeyOffered && busy === null && (

@@ -154,8 +154,12 @@ server sees is under [Security model](README.md#security-model).
 - **An unsaved recovery key** can be read on the unlocked device that made it
   for 30 days. After that only the password or passkey opens the copy there.
   Someone with the files of that device, if it isn't locked, can then guess at
-  the password, slowed down by the server; whoever runs the server can guess
-  without a limit.
+  the password, slowed down by the server, and together with whoever runs the
+  server without a limit, as such a device also holds the account code.
+- **A password is as strong as its account code** against whoever has only the
+  server or a copy of its data: each guess would have to hold both. Who signs
+  in on the server's website gives that page both, so the code helps only
+  those who use the app.
 - **Friends who can give an account back** can take it, if most of them agree:
   at once together with whoever runs its server, else after 7 days if nobody
   stops it. One of them can't, nor whoever hears the code. Whoever runs the

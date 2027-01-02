@@ -327,6 +327,8 @@ export interface Saved {
   /// The key that seals vault items, and a session token for the home
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
+  /// The account code, as its home last gave it.
+  accountCode?: string;
   token: string | null;
   /// When that was given, and when the person last signed in here.
   signIn?: SignInKept;

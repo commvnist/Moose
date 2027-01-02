@@ -1,5 +1,6 @@
 // Opening a locked device, erasing it, and waiting for its key storage.
 
+import { AccountCodeField } from "../AccountCode";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { seedSteps } from "../steps";
 import { onceLeft, useOnceLeft } from "../Leaving";
@@ -174,6 +175,7 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
   const { main, onOpen, onGone } = props;
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const { busy, error, run } = useRun();
   return (
     <form
@@ -181,7 +183,7 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
       onSubmit={(e) => {
         e.preventDefault();
         void run(() =>
-          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen, (err: unknown) => {
+          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password, code }).then(onOpen, (err: unknown) => {
             if (err instanceof WorkerError && err.code === "GONE") onGone(err.message);
             else throw err;
           }),
@@ -211,8 +213,9 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
           disabled={busy}
         />
       </label>
+      <AccountCodeField value={code} onChange={setCode} disabled={busy} />
       {error && <Notice kind="error">{error}</Notice>}
-      <button className="primary" type="submit" disabled={busy || !name.trim() || !password}>
+      <button className="primary" type="submit" disabled={busy || !name.trim() || !password || !code.trim()}>
         {busy ? "Opening…" : "Open"}
       </button>
     </form>
