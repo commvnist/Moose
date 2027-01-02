@@ -133,7 +133,7 @@
 # Private mode (sudo moose private). A server's link has a secret in it, its
 # door: https://<name>/<door>/. In private mode, someone who came through
 # neither that nor the cookie it leaves gets what a Caddy has whose site is one
-# empty page: that page, which is a file here too (install.sh makes it), so that
+# empty page: that page, which is a file here too (moose-host makes it), so that
 # all that is said of it is Caddy's own, and 404 at every other address. So the
 # server never sees them, and it's the same while the server is away. The door
 # signs nobody in. With private mode off it leads to the same server as the
@@ -245,7 +245,7 @@
 				</style>
 				<h1>Back in a moment</h1>
 				<p>This server is starting, or being updated. Nothing is lost. The page opens by itself once it's ready.</p>
-				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo /opt/moose/moose doctor</code> on its machine.</small></p>
+				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo moose doctor</code> on its machine.</small></p>
 				</html>
 				HTML 503
 		}
