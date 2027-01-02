@@ -147,7 +147,6 @@ fn issue(key: &TokenKey, info: &[u8], blinded: &[Vec<u8>]) -> Issued {
     Issued {
         evaluated: evaluated.collect(),
         proof: result.proof.serialize().to_vec(),
-        ..Default::default()
     }
 }
 

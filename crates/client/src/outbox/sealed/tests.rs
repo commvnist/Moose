@@ -1014,9 +1014,12 @@ fn a_token_fetch_is_due_only_while_one_can_be_made() {
     assert_eq!(e.sealing_wakeup(), None);
 }
 
+/// At which second of the hour something was asked for, and what.
+type Asked = (u64, Vec<(Id, Class, usize)>);
+
 /// What a device asks for in an hour, at each moment it does: how far into the
 /// hour, and the batches. It sends `texts` as the hour's tokens have come.
-fn fetched_in_an_hour(texts: usize) -> Vec<(u64, Vec<(Id, Class, usize)>)> {
+fn fetched_in_an_hour(texts: usize) -> Vec<Asked> {
     let key = TokenKey::generate();
     let (mut r, hour) = sender(1);
     r.e.set_signed_in(true);

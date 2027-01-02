@@ -260,8 +260,6 @@ const MAX_UNKNOWN_CHANNELS: usize = 16;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// What a person is told before a deletion goes signed in.
-
 /// Why an edit wasn't saved whose message was then deleted, but stayed.
 const EDIT_HELD: &str = "You deleted the message before it was sent, and the message wasn't deleted. To delete it after all, cancel this first.";
 /// What a person is told when a server's community isn't the one their

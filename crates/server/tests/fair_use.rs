@@ -26,12 +26,11 @@ async fn text_channel(client: &mut Client, owner: &Person) -> u64 {
 
 /// Somebody who joins now, signed in.
 async fn newcomer(server: &TestServer, owner: &Person, client: &mut Client) -> (Person, Client) {
-    change(client, owner.signer(), invite(b"welcome")).await;
+    let code: [u8; 16] = moose_server::random_bytes();
+    change(client, owner.signer(), invite(&code)).await;
     let person = Person::new();
     let (mut theirs, _) = Client::login(server, &person).await;
-    let entry = theirs
-        .entry(person.signer(), join(&person, b"welcome"))
-        .await;
+    let entry = theirs.entry(person.signer(), join(&person, &code)).await;
     theirs.submit(entry).await.unwrap();
     (person, theirs)
 }
@@ -186,6 +185,8 @@ async fn the_301st_unit_of_an_hour_in_a_channel_waits_for_the_next() {
     well_within_an_hour().await;
     let (_server, owner, mut client) = founded().await;
     let channel = text_channel(&mut client, &owner).await;
+    // In the same group, with 300 of its own.
+    let other = text_channel(&mut client, &owner).await;
     let epoch = start_group(&mut client, &owner, channel).await;
     // 300 units, 15 in each.
     for _ in 0..20 {
@@ -195,28 +196,14 @@ async fn the_301st_unit_of_an_hour_in_a_channel_waits_for_the_next() {
     }
     let refused = send(&mut client, of(channel, epoch, 1)).await.unwrap_err();
     waits_for_allowance(&refused, 3_600_000);
-    // Another channel has its own 300.
-    let other = text_channel(&mut client, &owner).await;
-    let epoch = start_group(&mut client, &owner, other).await;
     send(&mut client, of(other, epoch, 1)).await.unwrap();
 }
 
-/// How many SEND tokens `client` gets for `channel`, 64 and then one at a
-/// time, before the server gives no more.
+/// How many SEND tokens `client` gets for `channel` of a few more than 300 asked
+/// for at once, in batches by which any number up to that can come.
 async fn all_that_come(client: &mut Client, channel: u64) -> usize {
-    let mut all = 0;
-    for count in [64, 1] {
-        loop {
-            let (answer, tokens) = fetch(client, Class::Send, channel, count).await;
-            if tokens.is_empty() {
-                let wait = answer.batches[0].wait_seconds;
-                assert!((1..=3600).contains(&wait), "{wait}");
-                break;
-            }
-            all += tokens.len();
-        }
-    }
-    all
+    let batches = [64, 64, 64, 64, 64, 32, 16, 8, 4, 2, 1];
+    given(client, &batches.map(|n| (Class::Send, channel, n))).await
 }
 
 /// 300 in a channel and 2,400 in all are a person's, not a device's, and an
@@ -228,6 +215,7 @@ async fn a_person_gets_300_in_a_channel_and_2400_in_all_over_two_devices_and_aft
     let channel = text_channel(&mut client, &owner).await;
     let on_phone = owner.another_device();
     client.give_steps(owner.account()).await.unwrap();
+    change(&mut client, owner.signer(), owner.steps()).await;
     let (mut laptop, _) = Client::login(&server, &owner).await;
     let (mut phone, _) = Client::login(&server, &on_phone).await;
 
@@ -257,7 +245,8 @@ async fn a_person_gets_300_in_a_channel_and_2400_in_all_over_two_devices_and_aft
     assert_eq!(all, 2_400);
 }
 
-/// How many tokens came in all for the batches asked for in one request.
+/// How many tokens came in all for the batches asked for in one request. Of
+/// those that didn't come, the server says when they do.
 async fn given(client: &mut Client, batches: &[(Class, u64, usize)]) -> usize {
     let batches = batches
         .iter()
@@ -273,6 +262,9 @@ async fn given(client: &mut Client, batches: &[(Class, u64, usize)]) -> usize {
     let Ok(Reply::SendTokens(answer)) = client.request(asked).await else {
         panic!("no tokens");
     };
+    for refused in answer.batches.iter().filter(|b| b.evaluated.is_empty()) {
+        assert!((1..=3600).contains(&refused.wait_seconds), "{refused:?}");
+    }
     answer.batches.iter().map(|b| b.evaluated.len()).sum()
 }
 

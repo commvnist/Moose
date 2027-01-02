@@ -375,6 +375,7 @@ async fn nobody_waits_for_tokens_that_never_come() {
     run("it asks", [&mut app], |[app]| asks(app)).await;
     assert!(sealed(&app).is_empty(), "nothing went before they said so");
     app.engine.send_signed(general, app.clock());
+    run("it goes", [&mut app], |[app]| !sealed(app).is_empty()).await;
     assert_eq!(sealed(&app), [false], "without a token");
     run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
         owner.heard("two")
