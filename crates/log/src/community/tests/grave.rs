@@ -710,6 +710,19 @@ fn grave_needs_second_by_a_way_of_the_author_at_that_place() {
         assert_eq!(refused, EntryError::BadSignature, "{what}");
     }
 
+    // Nor for another community.
+    let elsewhere = sign_approved(
+        owner.signer(),
+        Some((&owner.password, &[9; 32])),
+        log.state.head_sequence + 1,
+        Some(log.state.head_hash),
+        log.time,
+        change(),
+        None,
+    );
+    let refused = log.state.clone().apply(&elsewhere).unwrap_err();
+    assert!(matches!(refused, EntryError::Invalid(_)), "{refused}");
+
     // A new password counts from its step on, and the old one no more; a
     // recovery key that the password brought waits.
     let (mut later, new) = (owner.clone(), RecoveryKey::generate());

@@ -784,7 +784,8 @@ impl Client {
     pub async fn approved(&mut self, author: &Person, change: Change) -> Signed {
         let head = self.head().await;
         let previous = Some(head.hash.try_into().unwrap());
-        sign_by(author, head.sequence + 1, previous, now(), change)
+        let root = head.root_hash.try_into().unwrap();
+        sign_by(author, &root, head.sequence + 1, previous, now(), change)
     }
 }
 

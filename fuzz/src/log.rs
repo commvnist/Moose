@@ -66,7 +66,7 @@ impl Log {
         };
         sign_approved(
             signer,
-            way,
+            way.map(|way| (way, &self.state.root_hash)),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,

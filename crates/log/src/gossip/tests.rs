@@ -35,7 +35,7 @@ impl Log {
     fn next(&self, author: &Person, change: Change) -> Signed {
         let (next, at) = (self.state.head_sequence + 1, self.time + 10);
         let asks = self.state.needs_second(&author.id(), &change, at);
-        let way = asks.then_some(&author.password);
+        let way = asks.then_some((&author.password, &self.state.root_hash));
         let head = Some(self.state.head_hash);
         sign_approved(author.signer(), way, next, head, at, change, None)
     }

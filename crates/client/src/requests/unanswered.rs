@@ -757,7 +757,9 @@ impl Requests {
             }
             let anew = sign_approved(
                 keys.signer(),
-                asked.approval.as_ref().and_then(|a| a.way(clock.now_ms)),
+                { asked.approval.as_ref() }
+                    .and_then(|a| a.way(clock.now_ms))
+                    .map(|way| (way, &after.root_hash)),
                 after.head_sequence + 1,
                 Some(after.head_hash),
                 clock.next_time(&after),

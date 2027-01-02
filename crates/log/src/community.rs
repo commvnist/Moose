@@ -466,7 +466,9 @@ impl Community {
         if account.device(&key(&entry.device)?).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
-        check_approver(&entry.approver, entry.created_at, &account)?;
+        if !entry.approver.is_empty() {
+            return Err(EntryError::NotAWay);
+        }
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
         roles.insert(
@@ -828,16 +830,6 @@ struct Context {
     approver: Option<PublicKey>,
     /// The account that the entry brings ([`Community::brings`]).
     brings: Option<Arc<AccountState>>,
-}
-
-/// Refuses an entry whose second signature is by no way of its author's
-/// `account` as it is at the entry's time, `at`.
-fn check_approver(approver: &[u8], at: u64, account: &AccountState) -> Result<(), EntryError> {
-    if approver.is_empty() {
-        return Ok(());
-    }
-    let way = account.which_way(&key(approver)?, at);
-    way.map(|_| ()).ok_or(EntryError::NotAWay)
 }
 
 /// The account of `author` that `steps`, a whole chain, begin or bring up to

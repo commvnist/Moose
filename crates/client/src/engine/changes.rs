@@ -75,7 +75,7 @@ impl Engine {
         self.keys.list_in(&mut c, at);
         let entry = sign_approved(
             self.keys.signer(),
-            way.as_ref(),
+            way.as_ref().map(|way| (way, &c.root_hash)),
             c.head_sequence + 1,
             Some(c.head_hash),
             self.next_time(&c),
@@ -252,7 +252,7 @@ impl Engine {
             let way = { approval.as_ref() }.and_then(|a| a.way(self.out.clock.now_ms));
             sign_approved(
                 self.keys.signer(),
-                way,
+                way.map(|way| (way, &c.root_hash)),
                 next,
                 head,
                 self.next_time(c),

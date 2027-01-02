@@ -52,7 +52,7 @@ impl Log {
         self.time += 10;
         let (next, head) = (self.state.head_sequence + 1, Some(self.state.head_hash));
         let asks = self.state.needs_second(&author.id(), &change, self.time);
-        let way = asks.then_some(&author.password);
+        let way = asks.then_some((&author.password, &self.state.root_hash));
         let signed = sign_approved(author.signer(), way, next, head, self.time, change, None);
         self.state.apply(&signed).unwrap()
     }

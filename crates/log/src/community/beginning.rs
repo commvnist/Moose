@@ -154,7 +154,7 @@ impl Community {
     /// What `since` shows that the owner here made `who`, by entries numbered as
     /// in `lost`: the owner, or their deputy. Whose devices signed those this log
     /// can't tell: it takes the owner's second signature, by what their password
-    /// and recovery key are at `time`, and `who` themselves. None counts once
+    /// and recovery key are at `time`, for this community, and `who` themselves. None counts once
     /// this log knows of a later offer or deputy. One that was taken back in what
     /// was lost still looks good here: only an app that knows of that can tell.
     pub fn made_by(
@@ -170,7 +170,8 @@ impl Community {
             None => sequence > changed,
         };
         let way = PublicKey::from_bytes(&said.approver).ok()?;
-        if !self.acts_as_owner(&from) || !self.is_way(&from, &way, time) {
+        let here = said.root_hash == self.root_hash;
+        if !here || !self.acts_as_owner(&from) || !self.is_way(&from, &way, time) {
             return None;
         }
         match said.change? {

@@ -194,7 +194,17 @@ impl Community {
         if account.device(&device).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
-        check_approver(&entry.approver, entry.created_at, account)?;
+        if !entry.approver.is_empty() {
+            let way = key(&entry.approver)?;
+            if account.which_way(&way, entry.created_at).is_none() {
+                return Err(EntryError::NotAWay);
+            }
+            if entry.root_hash != self.root_hash {
+                return Err(EntryError::Invalid(
+                    "the second signature is for another community",
+                ));
+            }
+        }
         Ok(brings)
     }
 

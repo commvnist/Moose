@@ -156,10 +156,11 @@ pub fn sign_entry_with(
 }
 
 /// As [`sign_entry_with`], approved by `way`, the author's password or recovery
-/// key, where there is one.
+/// key, where there is one, for the community whose founding entry has the hash
+/// beside it.
 pub fn sign_approved(
     author: Signer<'_>,
-    way: Option<&SigningKey>,
+    way: Option<(&SigningKey, &Hash)>,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
@@ -172,14 +173,15 @@ pub fn sign_approved(
         author: author.account.to_vec(),
         device: author.device.public().to_vec(),
         created_at,
-        approver: way.map(|way| way.public().to_vec()).unwrap_or_default(),
+        approver: way.map_or_else(Vec::new, |(way, _)| way.public().to_vec()),
+        root_hash: way.map_or_else(Vec::new, |(_, root)| root.to_vec()),
         change: Some(change),
         names_key,
     };
     let body = entry.encode_to_vec();
     let signed = author.device.sign(Purpose::CommunityEntry, body);
     match way {
-        Some(way) => { way.sign_second(Purpose::CommunityEntry, signed) }
+        Some((way, _)) => { way.sign_second(Purpose::CommunityEntry, signed) }
             .expect("an entry may have a second signature"),
         None => signed,
     }

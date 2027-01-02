@@ -69,6 +69,7 @@ impl Log {
     ) -> Signed {
         self.time += 10;
         let (next, head) = (self.state.head_sequence + 1, Some(self.state.head_hash));
+        let way = way.map(|way| (way, &self.state.root_hash));
         sign_approved(author, way, next, head, self.time, change, None)
     }
 
@@ -108,9 +109,10 @@ impl Log {
 }
 
 /// `change` by `who`, approved by their password where it may give power, which
-/// only the log itself can tell for sure.
+/// only the log itself can tell for sure. `root`: its founding entry's hash.
 pub fn sign_by(
     who: &Person,
+    root: &Hash,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
@@ -126,7 +128,7 @@ pub fn sign_by(
         | PbChange::NewBeginning(_) => true,
         _ => false,
     };
-    let way = may_give.then_some(&who.password);
+    let way = may_give.then_some((&who.password, root));
     sign_approved(
         who.signer(),
         way,

@@ -1978,7 +1978,7 @@ mod tests {
                 let at = there.state.head_time;
                 let entry = community::sign_approved(
                     who.signer(),
-                    Some(&who.password),
+                    Some((&who.password, &there.state.root_hash)),
                     next,
                     head,
                     at,

@@ -21,6 +21,9 @@ message CommunityEntry {
   // over this body; empty where nothing did. An entry that gives power or
   // hands the community over counts only with it (moose-core `gives_power`).
   bytes approver = 6;
+  // With an approver: the founding entry's hash, so that their signature counts
+  // in this community alone, wherever the entry is shown.
+  bytes root_hash = 7;
   oneof change {
     Found found = 10;
     SetCommunity set_community = 11;

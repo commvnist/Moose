@@ -523,7 +523,7 @@ impl Restoring {
         }
         let entry = sign_approved(
             host.keys().signer(),
-            way,
+            way.map(|way| (way, &theirs.root_hash)),
             theirs.head_sequence + 1,
             Some(theirs.head_hash),
             time,

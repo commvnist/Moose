@@ -45,7 +45,7 @@ pub(crate) fn sign_on(
     step: Option<NamesKeyStep>,
 ) -> Signed {
     let asks = c.needs_second(&who.id(), &change, at);
-    let way = asks.then_some(&who.password);
+    let way = asks.then_some((&who.password, &c.root_hash));
     let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
     community::sign_approved(who.signer(), way, next, head, at, change, step)
 }
