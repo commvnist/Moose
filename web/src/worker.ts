@@ -419,8 +419,8 @@ const triesOf = async (document: string) => b64(await sha256(new TextEncoder().e
 /// may be there. So may it where the server no longer knows the sign-up it is
 /// to finish: a browser sends a request again by itself whose answer was lost,
 /// and the first one used the sign-up up.
-async function maybeMade<T>(move: Pick<MoveTry, "name" | "by"> | null, make: () => Promise<T>): Promise<T> {
-  const id = move && (await noteTry(await triesOf(movingHandover().document), move.name, move.by));
+async function maybeMade<T>(move: Pick<MoveTry, "name" | "by" | "code"> | null, make: () => Promise<T>): Promise<T> {
+  const id = move && (await noteTry(await triesOf(movingHandover().document), move.name, move.by, move.code));
   if (id) postMessage({ type: "making" } satisfies Push);
   try {
     return await make();
@@ -10657,6 +10657,9 @@ async function signUpAgain(password: string): Promise<string | null> {
     );
     const finished = JSON.parse(registration.finish(started.response, vaultKey)) as PasswordMade;
     const document = with_address(keys.identitySeed, keys.document, `${name}@${location.hostname}`);
+    // Kept before the home can have it: should its answer be lost, this
+    // device still signs in.
+    noteCode(finished.wrapped);
     const session = await api<{ token: string }>("/v1/account/password/register/finish", {
       ceremony: started.ceremony,
       upload: finished.upload,
@@ -15845,14 +15848,24 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         made.items.push({ item: "wrap/password", ciphertext: finished.wrapped });
         made.state.keyStore = true;
         await readyForAccount();
-        await maybeMade("move" in admission ? { name, by: "password" } : null, async () => {
+        // Nobody has seen the code yet: where no answer says whether the
+        // account was made, it is told with that.
+        const code = account_code(finished.wrapped, made.vaultKey);
+        await maybeMade("move" in admission ? { name, by: "password", code } : null, async () => {
           const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
             ceremony: started.ceremony,
             upload: finished.upload,
             account: { identity_document: made.document, vault: made.items },
           });
           await finishAccount(made.state, signedIn);
+        }).catch((error: unknown) => {
+          if ("move" in admission || !(error instanceof Problem) || error.code !== "MAYBE_MADE") throw error;
+          throw new Problem(
+            `${error.message} If your account was made all the same, sign in as ${name} with your password and the account code ${code}.`,
+            "MAYBE_MADE",
+          );
         });
+        noteCode(finished.wrapped);
         void tookSignIn({ exportKey: finished.exportKey });
         accountMade(admission);
         return name;

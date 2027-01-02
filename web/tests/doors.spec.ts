@@ -11,6 +11,7 @@ import { chromium, expect, test, type Browser, type BrowserContext, type Page } 
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
 import { CALLS as NO_CALLS, CHROMIUM, started, WEBKIT } from "./engine";
+import { accountCode, signInCode } from "./settings";
 
 const ONE_ADDRESS = "Firefox and WebKit find every name below localhost at 127.0.0.1, and two servers here share a port";
 
@@ -423,6 +424,7 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   await chats(eve).getByRole("button", { name: /^Ada/ }).first().click();
 
   // A new device of Eve's has it from her account.
+  const code = await accountCode(eve);
   const another = await browserOf(browser);
   const asked = new Set<string>();
   another.on("request", (r) => asked.add(r.url()));
@@ -430,6 +432,7 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   await tablet.goto(`${open.origin}/`);
   await tablet.getByLabel("Your name here").fill("eve");
   await tablet.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
+  await signInCode(tablet, code);
   await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
   await toHome(tablet);
   await chats(tablet).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
@@ -713,26 +716,29 @@ test("an account moves its home from a private server to another one, signs in a
       await expect(log(reader).getByText(`${text}, ${name}`)).toBeVisible({ timeout: 60_000 });
     }
   };
-  const signsIn = async (link: string, password = "correct horse battery staple") => {
+  const signsIn = async (link: string, code: string, password = "correct horse battery staple") => {
     const page = await (await browserOf(browser)).newPage();
     await page.goto(link);
     await page.getByLabel("Your name here").fill("ada");
     await page.getByRole("textbox", { name: "Password" }).fill(password);
+    await signInCode(page, code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(rail(page, /^Day birds/)).toBeVisible({ timeout: 60_000 });
     return page;
   };
 
+  // The password at the home she leaves keeps its code.
+  const first = await accountCode(ada);
   const away = await moves(ada, open);
   await writes(away, "moved out");
   // The page left behind sends nothing to the home it had.
   await writes(ada, "on the page left behind", ["Day birds"]);
   // A device that was never at the private server.
-  await writes(await signsIn(`${open.origin}/`), "from a new device");
+  await writes(await signsIn(`${open.origin}/`, await accountCode(away)), "from a new device");
 
   // Back at the server she left she has an account: signing in to it, with
   // the password it has, makes it her home again.
-  const back = await signsIn(`${hidden.origin}/${FIRST}/`, "correct horse battery");
+  const back = await signsIn(`${hidden.origin}/${FIRST}/`, first, "correct horse battery");
   await expect(back.locator(".me-open")).toContainText("ada@hidden.localhost", { timeout: 60_000 });
   await writes(back, "moved back");
   // The page at the home in between goes on in both.
@@ -957,10 +963,12 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
   expect(listening.got.text).not.toMatch(/content-encoding/i);
 
   // A new sign-in is said to every device at once.
+  const code = await accountCode(ada);
   const other = await (await browserOf(browser)).newPage();
   await other.goto(`${hidden.origin}/${FIRST}/`);
   await other.getByLabel("Your name here").fill("ada");
   await other.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
+  await signInCode(other, code);
   const from = Date.now();
   await other.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect.poll(() => listening.got.text, { timeout: 30_000 }).toMatch(/^id: \S+\ndata: \S+\n\n/m);

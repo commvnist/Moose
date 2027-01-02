@@ -8,7 +8,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { checksum, mendDatabases } from "../src/mend.js";
-import { launch, temp } from "./keyring";
+import { accountCode, launch, temp } from "./keyring";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const BLOCK = 32_768;
@@ -265,6 +265,7 @@ async function two(name: string) {
   await ada.page.getByRole("button", { name: "Invite people" }).click();
   const invite = await ada.page.getByLabel("Community invite link").inputValue();
   await ada.page.getByRole("button", { name: "Close" }).click();
+  const code = await accountCode(ada.page);
   const bea = await launch(homes[1]);
   await bea.page.getByLabel("Server address or link").fill(invite);
   await bea.page.getByRole("button", { name: "Continue" }).click();
@@ -280,7 +281,7 @@ async function two(name: string) {
   const profile = await ada.app.evaluate(({ app }) => app.getPath("userData"));
   const folder = path.join(profile, "IndexedDB", OWN_NAME);
   const log = path.join(folder, readdirSync(folder).filter((name) => /^\d+\.log$/.test(name)).sort().at(-1)!);
-  return { ada, bea, home: homes[0], profile, log, upTo: readFileSync(log).length };
+  return { code, ada, bea, home: homes[0], profile, log, upTo: readFileSync(log).length };
 }
 
 /// Garbage in `log`, `at` bytes from its start or, below 0, from its end.
@@ -352,7 +353,7 @@ test("where the account itself went with the damage the first page says so, and 
   test.setTimeout(400_000);
   const server = await ownServer();
   try {
-    const { ada, bea, home, profile, log } = await two("mend-old");
+    const { code, ada, bea, home, profile, log } = await two("mend-old");
     await ada.page.evaluate(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
     await ada.app.close();
     // Only behind the damage is there an account.
@@ -365,6 +366,7 @@ test("where the account itself went with the damage the first page says so, and 
     await expect(page.getByRole("heading", { name: "What Moose stored on this device was damaged" })).toBeVisible({ timeout: 90_000 });
     await page.getByLabel("Your name here").fill("ada");
     await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
+    await page.getByLabel("Account code", { exact: true }).fill(code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 90_000 });
     await send(page, "here again", bea.page);
@@ -504,7 +506,7 @@ test("where the account from before a damage can't be read any more the first pa
   test.setTimeout(400_000);
   const server = await ownServer();
   try {
-    const { ada, bea, home, profile, log, upTo } = await two("mend-keys");
+    const { code, ada, bea, home, profile, log, upTo } = await two("mend-keys");
     const { page } = ada;
     await page.evaluate(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
     await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -521,6 +523,8 @@ test("where the account from before a damage can't be read any more the first pa
     await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect.poll(() => dialog.allInnerTexts(), { timeout: 60_000 }).toEqual([]);
     await page.waitForTimeout(5_000);
+    // New keys, and a new code with the password.
+    const changed = await accountCode(ada.page);
     await ada.app.close();
     const damaged = hit(log, upTo + 50, 3_000);
 
@@ -549,6 +553,7 @@ test("where the account from before a damage can't be read any more the first pa
     await expect(again.page.getByRole("heading", { name: "What Moose stored on this device was damaged" })).toBeVisible({ timeout: 90_000 });
     await again.page.getByLabel("Your name here").fill("ada");
     await again.page.getByLabel("Password", { exact: true }).fill("staple horse battery");
+    await again.page.getByLabel("Account code", { exact: true }).fill(changed);
     await again.page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(again.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 90_000 });
     await send(again.page, "back with the new keys", bea.page);
@@ -567,7 +572,7 @@ test("an account whose file something deleted isn't shut out: the first page say
   test.setTimeout(400_000);
   const server = await ownServer();
   try {
-    const { ada, bea, home, profile, log } = await two("mend-file");
+    const { code, ada, bea, home, profile, log } = await two("mend-file");
     await ada.page.evaluate(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
     await ada.app.close();
     // Overwritten with nothing, which Chromium reads as null, or gone.
@@ -587,6 +592,7 @@ test("an account whose file something deleted isn't shut out: the first page say
     await expect(page.getByRole("heading", { name: "What Moose stored on this device is deleted" })).toBeVisible({ timeout: 60_000 });
     await page.getByLabel("Your name here").fill("ada");
     await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
+    await page.getByLabel("Account code", { exact: true }).fill(code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 90_000 });
     await send(page, "here again", bea.page);
@@ -603,7 +609,7 @@ test("an account that was signed out stays so whenever the app is ended, also wh
   test.setTimeout(400_000);
   const server = await ownServer();
   try {
-    const { ada, bea, home, profile } = await two("mend-out");
+    const { code, ada, bea, home, profile } = await two("mend-out");
     const [folder, before] = [path.join(profile, "IndexedDB"), path.join(profile, "before")];
     let { app, page } = ada;
     for (const after of [0, 1_000, 6_000]) {
@@ -631,6 +637,7 @@ test("an account that was signed out stays so whenever the app is ended, also wh
       await expect(box(page)).toHaveCount(0);
       await page.getByLabel("Your name here").fill("ada");
       await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
+      await page.getByLabel("Account code", { exact: true }).fill(code);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 90_000 });
       // Somebody is in again: the next start opens it.

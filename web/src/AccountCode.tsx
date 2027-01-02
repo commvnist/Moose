@@ -2,7 +2,7 @@
 // find a weak password by trying. The account's devices have it; it is typed
 // where a password signs in without one of them.
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { client } from "./session";
 import { useRun } from "./settingsState";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -51,10 +51,13 @@ export function AccountCodeSetting() {
 /// Where it is typed. `kept`: this device still has it, so it may be left
 /// empty.
 export function AccountCodeField({ value, onChange, disabled, kept }: { value: string; onChange: (code: string) => void; disabled: boolean; kept?: boolean }) {
+  const hint = useId();
   return (
     <label>
       <span>Account code</span>
       <input
+        aria-label="Account code"
+        aria-describedby={hint}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder="XXXX-XXXX-XXXX-XXXX"
@@ -63,7 +66,7 @@ export function AccountCodeField({ value, onChange, disabled, kept }: { value: s
         spellCheck={false}
         disabled={disabled}
       />
-      <small className="muted">
+      <small className="muted" id={hint}>
         {kept
           ? "This device has it. Type it only if you changed your password on another one."
           : "On a device where you're signed in: Settings › Privacy and security › Account code."}
