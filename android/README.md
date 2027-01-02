@@ -57,16 +57,8 @@ packages that count as Chromium does (`CHROMIUM` there). Any other, such as
 Huawei's, is let in whatever its age, and the app may then not start: its
 Chromium version is known only once it runs in the app.
 
-The app signs in with a password (OPAQUE: the server never learns it), or from
-Android 14 on with a passkey that the person's passkey app keeps
-(`PasskeyBridge.java`, over Android's own calls). Such an app gives one only
-where the server names Moose in `/.well-known/assetlinks.json`, as servers do:
-this app, and the certificate releases are signed with. So a debug build offers
-none, and neither does the app with a private server, whose file nobody can
-read without its link. A page can ask for its own server's passkeys only.
-Whether a passkey needs the finger or takes the phone's PIN is up to the
-passkey app. Where the app offers none, "Use your passkey in the browser" signs
-it in with one there.
+The app signs in with a password (OPAQUE: the server never learns it) and the
+account code.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored

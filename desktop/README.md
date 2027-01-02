@@ -155,17 +155,6 @@ more is asked for, and what differed until then is said.
 `node scripts/webcheck.mjs` makes the same check from a terminal, against a
 release in a folder.
 
-### Passkeys
-
-The app signs in with a password (OPAQUE: the server never learns it). It
-is built with `VITE_MOOSE_PACKAGED=1`, which keeps the web app from
-offering passkeys. "Use your passkey in the browser" opens the server's page
-in the person's browser, which signs the app in with one once the code the app
-shows is typed there. On macOS, system passkeys need each server's domain
-named in the signed app (Apple's associated domains), which a self-hosted
-server can't be; on Linux Electron has no passkey support; on Windows,
-Windows Hello may work and is untested.
-
 ## Install and update
 
 Each [release](https://github.com/commvnist/Moose/releases/latest)
