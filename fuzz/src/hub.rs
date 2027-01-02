@@ -2,10 +2,11 @@
 //! that an engine under test holds real groups and gets real answers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use moose_client::Engine;
-use moose_crypto::keys::PublicKey;
+use moose_crypto::keys::{PublicKey, SigningKey};
+use moose_crypto::tokens::{self, Class, TokenKey};
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };
@@ -107,6 +108,33 @@ impl Hub {
             held.time = log.time;
         }
         hub
+    }
+
+    /// Passes to read with, to whoever asks, and no other tokens.
+    fn passes(&self, asked: &pb::GetSendTokens, now: u64) -> Answer {
+        static KEY: LazyLock<TokenKey> = LazyLock::new(TokenKey::generate);
+        let Some(log) = self.state() else {
+            return refused(ErrorCode::Unavailable);
+        };
+        let period = tokens::period(now);
+        let issued = asked.batches.iter().map(|batch| {
+            let class = Class::from_u32(batch.class).filter(|class| class.is_pass());
+            let issued = class.and_then(|class| {
+                let info = tokens::info(0, class, batch.channel, (log.rights, 0), period);
+                KEY.issue(&info, &batch.blinded).ok()
+            });
+            issued.map_or_else(Default::default, |issued| pb::IssuedTokens {
+                evaluated: issued.evaluated,
+                proof: issued.proof,
+            })
+        });
+        Answer::SendTokens(pb::SendTokens {
+            key: KEY.public().to_vec(),
+            rights: log.rights,
+            ended: 0,
+            period,
+            batches: issued.collect(),
+        })
     }
 
     fn state(&self) -> Option<&Community> {
@@ -434,6 +462,7 @@ impl Hub {
                     messages,
                     control_apart: g.control() != pb::ControlRows::With,
                     next: 0,
+                    recent_only: false,
                 })
             }
             Request::GetAttestations(_) => Answer::Attestations(Default::default()),
@@ -504,7 +533,7 @@ impl Hub {
                     through: vec![],
                 })
             }
-            Request::GetSendTokens(_) => refused(ErrorCode::Unavailable),
+            Request::GetSendTokens(asked) => self.passes(&asked, now),
             Request::CreateUpload(_) => Answer::UploadReady(pb::UploadReady {
                 blob: vec![4; 16],
                 token: "token".into(),
@@ -689,6 +718,8 @@ pub struct Side {
     pub who: usize,
     pub engine: Engine,
     pub asked: Vec<(u64, Request)>,
+    /// The ids of those it posted without a session.
+    posted: BTreeSet<u64>,
     /// What the engine told its app.
     pub told: Vec<moose_client::Event>,
 }
@@ -700,12 +731,23 @@ impl Side {
             who,
             engine,
             asked: vec![],
+            posted: BTreeSet::new(),
             told: vec![],
         }
     }
 
     pub fn device(&self) -> PublicKey {
         people()[self.who].device.public()
+    }
+
+    /// The person makes `change`, and approves it by their password where it
+    /// takes that.
+    pub fn change(&mut self, change: Change, now: u64) -> bool {
+        if !self.engine.takes_approval(&change) {
+            return self.engine.change(change, now);
+        }
+        let way = SigningKey::from_seed(&people()[self.who].password.to_seed());
+        self.engine.change_approved(change, way, now, false)
     }
 
     /// Notes what the engine asked and told.
@@ -717,6 +759,12 @@ impl Side {
             if let Some(request) = frame.request {
                 self.asked.push((frame.request_id, request));
             }
+        }
+        for (id, frame) in self.engine.take_sealed() {
+            let frame = pb::ClientFrame::decode(frame.as_slice()).expect("the engine sends frames");
+            self.posted.insert(id);
+            self.asked
+                .extend(frame.request.map(|request| (id, request)));
         }
     }
 }
@@ -762,7 +810,16 @@ impl World {
 
     pub fn receive(&mut self, side: usize, frame: &[u8]) {
         let (now, side_) = (self.now, &mut self.sides[side]);
-        if side_.engine.receive(frame, now).is_err() {
+        let answers = pb::ServerFrame::decode(frame).ok().and_then(|f| f.frame);
+        let posted = match answers {
+            Some(Frame::Response(r)) if side_.posted.remove(&r.request_id) => Some(r.request_id),
+            _ => None,
+        };
+        let taken = match posted {
+            Some(id) => side_.engine.receive_sealed(id, frame, now),
+            None => side_.engine.receive(frame, now),
+        };
+        if taken.is_err() {
             // What the app does then.
             reached("refused");
             side_.engine.disconnected();

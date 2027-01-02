@@ -2,6 +2,7 @@
 //! what comes back.
 
 use super::arriving::told_unopened;
+use super::history::Naming;
 use crate::messages::deletions::{self, Answered, Waited};
 use crate::messages::pages::{self};
 use crate::messages::polls;
@@ -445,8 +446,8 @@ impl Engine {
                 continue;
             }
             carried_keys.push(CarriedNamesKeys::of(&o));
-            if let Some(gossip) = o.gossip.clone() {
-                heads.push((m.id, o.device, gossip, m.server_time));
+            if let Some(naming) = Naming::of(&o) {
+                heads.push((m.id, naming, m.server_time));
             }
             pages.push((m, o));
         }
@@ -478,8 +479,9 @@ impl Engine {
         for keys in carried_keys {
             self.offer_carried_names_keys(channel, &keys);
         }
-        for (id, device, gossip, server_time) in heads {
-            self.heard(channel, id, device, gossip, server_time);
+        for (id, naming, server_time) in heads {
+            self.message_named(channel, &naming, server_time.min(self.server_now()));
+            self.heard(channel, id, naming.device, naming.entry, server_time);
         }
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         for (id, request) in requests {

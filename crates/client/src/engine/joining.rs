@@ -22,7 +22,6 @@ impl Engine {
             },
             Request::GetWelcome(pb::GetWelcome {
                 group,
-                open: false,
                 channel,
                 epoch,
             }),

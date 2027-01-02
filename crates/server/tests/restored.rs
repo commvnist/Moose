@@ -629,7 +629,7 @@ async fn nobody_hands_in_their_own_join_dated_back() {
 }
 
 async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
-    let entry = client.entry(who.signer(), change).await;
+    let entry = client.approved(who, change).await;
     client.submit(entry).await.unwrap().sequence
 }
 

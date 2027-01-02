@@ -381,11 +381,11 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
     let mut c = community.clone();
     c.name = show(keys, Field::CommunityName, &c.name, &c.sealed_name);
     c.automod = open_automod(keys, &c.sealed_automod);
-    for (&id, category) in &mut c.categories {
+    for (&id, category) in c.categories.iter_mut() {
         let hash = category.name_hash.as_ref();
         category.name = keys.show_at(Field::CategoryName, &category.name, id, hash);
     }
-    for (&id, channel) in &mut c.channels {
+    for (&id, channel) in c.channels.iter_mut() {
         let (name, topic) = (channel.name_hash.as_ref(), channel.topic_hash.as_ref());
         channel.name = keys.show_at(Field::ChannelName, &channel.name, id, name);
         channel.topic = keys.show_at(Field::ChannelTopic, &channel.topic, id, topic);
@@ -404,7 +404,7 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
             &member.sealed_nickname,
         );
     }
-    for (member, reason) in &mut c.bans {
+    for (member, reason) in c.bans.iter_mut() {
         if let Some((place, hash)) = community.ban_reason(member) {
             *reason = keys.show_at(Field::BanReason, reason, place, Some(&hash));
         }

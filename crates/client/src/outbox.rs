@@ -31,9 +31,10 @@ use crate::{Outgoing, Queued};
 mod allowance;
 mod ended;
 mod handed_back;
+pub(crate) mod passes;
 pub(crate) mod queues;
-pub(crate) mod reading;
 pub(crate) mod sealed;
+pub(crate) mod wallet;
 
 /// What the outbox may see of the engine. Whether the log differs from the
 /// server's, and whether this member appears offline, are arguments of what
@@ -72,12 +73,9 @@ pub(crate) struct Outbox {
     /// The handle of the newest file asked to be uploaded.
     uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
-    sealing: sealed::Sealing,
-    /// The pass this device reads files with.
-    pass: Option<pb::TokenPayment>,
-    /// When that of a conversation is fetched next, Unix ms, while it is due,
-    /// and after which change of who its members are.
-    pass_at: Option<(u64, u64)>,
+    sealing: wallet::Sealing,
+    /// The passes this device reads with.
+    passes: passes::Passes,
     /// When this identity's last text in each channel was stored, Unix
     /// seconds, by what this device saw.
     last_sent: BTreeMap<Id, u64>,
@@ -112,6 +110,7 @@ impl Outbox {
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
         self.sent_with = std::mem::take(&mut before.sent_with);
         self.sealing = std::mem::take(&mut before.sealing);
+        self.passes = std::mem::take(&mut before.passes);
         self.uploads = self.uploads.max(before.uploads);
     }
 

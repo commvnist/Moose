@@ -880,6 +880,18 @@ pub struct Session {
 }
 
 impl Session {
+    fn change_asked(
+        &self,
+        action: &Value,
+    ) -> Result<moose_proto::v1::community_entry::Change, JsError> {
+        match (action["kind"].as_str(), self.engine.community()) {
+            // `{kind: "approve", member}`: lets a member held back by the
+            // approval level take part.
+            (Some("approve"), Some(c)) => manage::approval(c, action),
+            _ => manage::change_of(action),
+        }
+    }
+
     /// The engine, for a call that may change what [`Session::view`] gives.
     /// Sending, reading back and what arrives use the engine itself: they
     /// come with each message, and what they change has an event.
@@ -1666,12 +1678,12 @@ impl Session {
         ) as f64)
     }
 
-    /// What files of this community or conversation are asked for with, in the
+    /// What files of `channel` are asked for with, in the
     /// header `moose-pass`; undefined while it is on its way, empty where the
     /// server gives this member no more for now, "left" where this person is no
     /// member any more, and "clock" where this device's clock is too far off.
-    pub fn read_pass(&mut self, now_ms: f64) -> Option<String> {
-        match self.engine.read_pass(now_ms as u64) {
+    pub fn read_pass(&mut self, channel: f64, now_ms: f64) -> Option<String> {
+        match self.engine.read_pass(channel as Id, now_ms as u64) {
             ReadPass::Ready(pass) => Some(b64(&pass)),
             ReadPass::Coming => None,
             ReadPass::None => Some(String::new()),
@@ -1820,28 +1832,44 @@ impl Session {
     /// [`manage::change_of`]). A change refused at once comes back as a
     /// `failed` event. With `anew: true` beside its `kind`, one that writes
     /// a name may name a new key while others may hold the older one
-    /// (`mayNameAnew` in the view): only where the person said so.
-    pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
+    /// (`mayNameAnew` in the view): only where the person said so. One that
+    /// gives power ([`Session::takes_approval`]) is approved by the password, by
+    /// its `export_key`, or by the recovery key.
+    #[allow(clippy::needless_pass_by_value)] // what the page hands over
+    pub fn act(
+        &mut self,
+        action: &str,
+        now_ms: f64,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        let change = match (action["kind"].as_str(), self.engine.community()) {
-            // `{kind: "approve", member}`: lets a member held back by the
-            // approval level take part.
-            (Some("approve"), Some(c)) => manage::approval(c, &action)?,
-            // `{kind: "offerCommunity", member, recovery}`.
-            (Some("offerCommunity"), Some(c)) => manage::offer(c, &action, now_ms)?,
-            _ => manage::change_of(&action)?,
-        };
+        let change = self.change_asked(&action)?;
+        let anew = action["anew"].as_bool() == Some(true);
+        if export_key.is_some() || recovery.is_some() {
+            let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+            self.changing()
+                .change_approved(change, way, now_ms as u64, anew);
+            return Ok(());
+        }
         if let moose_proto::v1::community_entry::Change::DeleteMessage(d) = &change
             && let Some(id) = action["id"].as_u64()
         {
             self.changing()
                 .delete_as_moderator(d.channel, id, now_ms as u64);
-        } else if action["anew"].as_bool() == Some(true) {
+        } else if anew {
             self.changing().change_anew(change, now_ms as u64);
         } else {
             self.changing().change(change, now_ms as u64);
         }
         Ok(())
+    }
+
+    /// Whether `action`, as [`Session::act`] takes it, gives power, so that it
+    /// takes the person's password or recovery key.
+    pub fn takes_approval(&self, action: &str) -> Result<bool, JsError> {
+        let action: Value = serde_json::from_str(action).map_err(err)?;
+        Ok(self.engine.takes_approval(&self.change_asked(&action)?))
     }
 
     /// Reports message `id` of `channel` to its moderators, for `reason`
@@ -1918,10 +1946,17 @@ impl Session {
     /// The person starts over from the state of a server that went back to an
     /// older one, as the view's `wentOn` says by `id`, and wants done again what
     /// its lines `done` say. False where that isn't theirs to say, or it says
-    /// something else by now.
+    /// something else by now. Approved as in [`Session::act`].
     #[allow(clippy::needless_pass_by_value)] // what the page hands over
-    pub fn start_over(&mut self, id: &str, done: Vec<String>) -> bool {
-        self.changing().start_over(id, &done)
+    pub fn start_over(
+        &mut self,
+        id: &str,
+        done: Vec<String>,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<bool, JsError> {
+        let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+        Ok(self.changing().start_over(id, &done, way))
     }
 
     /// What `identity` (hex) is called, as in [`Session::view`], also once they
@@ -2002,6 +2037,14 @@ impl Session {
         self.engine.sealed_not_served(id as u64, now_ms as u64);
     }
 
+    /// The answer's body to the sealed request `id`.
+    pub fn receive_sealed(&mut self, id: f64, answer: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.steady(now_ms);
+        self.engine
+            .receive_sealed(id as u64, answer, now_ms as u64)
+            .map_err(err)
+    }
+
     /// The sealed request `id` couldn't be posted: it goes again later.
     pub fn sealed_unposted(&mut self, id: f64, now_ms: f64) {
         self.engine.sealed_unposted(id as u64, now_ms as u64);
@@ -2011,7 +2054,7 @@ impl Session {
     /// `{frames, sealed, events, keep, queued, logMoved, viewMoved}`,
     /// `frames` an array of `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
     /// POST to the server's `/v1/sealed` (the answer's body goes to
-    /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
+    /// [`Session::receive_sealed`]; a failed post to [`Session::sealed_unposted`]),
     /// `events` a JSON string (see [`event_json`]), `keep` what to save and
     /// whether before sending (the engine's [`Keep`]), `queued` the texts
     /// to save with it, `logMoved` whether an entry joined the log, and `viewMoved` whether
@@ -2320,6 +2363,10 @@ impl Session {
                     "moderators": c.moderators,
                     "strict": c.strict,
                 })),
+                // From whom this server keeps entries that took something
+                // away, hex: they went on naming an older head though
+                // others sent them those.
+                "keptFrom": self.engine.kept_from().iter().map(hex).collect::<Vec<_>>(),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
@@ -2346,6 +2393,8 @@ impl Session {
                 "moderates": self.engine.moderates(),
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
+                // Who may start over in the owner's place, hex.
+                "deputy": c.deputy.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
             })
         });
@@ -3637,7 +3686,7 @@ mod tests {
                 overwrites: rules[1].clone(),
             },
         );
-        c.channels.clear();
+        c.channels.retain(|_, _| false);
         for id in 0..16 {
             let synced = id % 5 == 4;
             let channel = Channel {

@@ -8,7 +8,7 @@ use moose_core::encryption::Head;
 
 use crate::engine::tests::{engine, engine_of};
 use crate::names::telling;
-use crate::signing::{goes_to, lets_in, me_of, sign_entry, sign_entry_with, steps_for};
+use crate::signing::{goes_to, lets_in, me_of, sign_entry, sign_on, steps_for};
 use crate::*;
 use moose_core::names::{self, NamesKey, NamesKeys};
 use moose_core::testing::Person;
@@ -113,9 +113,7 @@ impl Read {
         change: Change,
         step: Option<pb::NamesKeyStep>,
     ) -> Signed {
-        let c = self.log();
-        let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_entry_with(author, next, head, self.e.now().max(T0), change, step)
+        sign_on(self.log(), author, self.e.now().max(T0), change, step)
     }
 
     pub(crate) fn write(
@@ -221,7 +219,7 @@ impl Read {
 
     fn names(&self) -> BTreeSet<String> {
         let shown = self.e.shown_community().unwrap();
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 
     /// Forms the channel's group at log head `sequence` and sends what is

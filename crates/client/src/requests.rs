@@ -27,12 +27,18 @@ pub(crate) mod asking;
 pub(crate) mod failed;
 pub(crate) mod unanswered;
 
+/// Where the ids of posted requests begin: past any that a connection reaches,
+/// and still a number that JavaScript holds.
+const FIRST_POSTED: u64 = 1 << 52;
+
 /// One engine's requests: what it asks the server, how often it may, what
 /// awaits an answer and the changes waiting to be submitted.
 pub(crate) struct Requests {
     /// Requests sent since the last read of a channel's messages.
     since_read: u32,
     next_id: u64,
+    /// How many requests were posted without a session.
+    posted: u64,
     /// Requests sent and not yet answered, kept whole to send again if the
     /// server refuses one as too fast.
     requests: BTreeMap<u64, (Pending, Request)>,
@@ -89,6 +95,7 @@ impl Default for Requests {
         Self {
             since_read: 0,
             next_id: 1,
+            posted: 0,
             requests: BTreeMap::new(),
             queue: VecDeque::new(),
             tokens: REQUEST_BURST,
@@ -201,8 +208,13 @@ impl Requests {
     /// wait for them all. One request in [`READS_ONE_IN`] is a read all the
     /// same, so that whoever adds many people still sees messages. Reads of
     /// the channel the person looks at come before the others', as do those
-    /// an edit waits for.
-    fn next_request(&self, now_ms: u64, wants_reads: impl Fn(Id) -> bool) -> Option<usize> {
+    /// an edit waits for. Those of a channel that `may_read` holds back stay.
+    fn next_request(
+        &self,
+        now_ms: u64,
+        may_read: impl Fn(Id) -> bool,
+        wants_reads: impl Fn(Id) -> bool,
+    ) -> Option<usize> {
         let uploading = self.uploading();
         let (mut other, mut wanted, mut read) = (None, None, None);
         for (i, (at, _, request)) in self.queue.iter().enumerate() {
@@ -210,6 +222,7 @@ impl Requests {
                 continue;
             }
             let first = match request {
+                Request::GetHistory(g) if !may_read(g.channel) => continue,
                 Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
                 Request::GetHistory(_) => &mut read,
                 _ => &mut other,
@@ -229,16 +242,18 @@ impl Requests {
 
     /// Takes the queued request that goes now ([`Requests::next_request`]),
     /// if the rate allows one and one is due by `now_ms`. `wants_reads` says
-    /// of which channels the reads come before the others'.
+    /// of which channels the reads come before the others', `may_read` of which
+    /// they may go at all.
     pub(crate) fn take_next(
         &mut self,
         now_ms: u64,
+        may_read: impl Fn(Id) -> bool,
         wants_reads: impl Fn(Id) -> bool,
     ) -> Option<(Pending, Request)> {
         if self.tokens < 1.0 {
             return None;
         }
-        let i = self.next_request(now_ms, wants_reads)?;
+        let i = self.next_request(now_ms, may_read, wants_reads)?;
         let (_, pending, request) = self.queue.remove(i).expect("found above");
         self.tokens -= 1.0;
         self.since_read = match request {
@@ -248,8 +263,32 @@ impl Requests {
         Some((pending, request))
     }
 
-    /// When the next queued request may go, or the rate allows one (ms).
-    pub(crate) fn wakeup(&self) -> Option<u64> {
+    /// The channels whose messages are asked for by `now_ms`.
+    pub(crate) fn channels_read(&self, now_ms: u64) -> BTreeSet<Id> {
+        let due = self.queue.iter().filter(|(at, ..)| *at <= now_ms);
+        let channels = due.filter_map(|(_, _, request)| match request {
+            Request::GetHistory(g) => Some(g.channel),
+            _ => None,
+        });
+        channels.collect()
+    }
+
+    /// Takes the queued reads of `channels`' messages.
+    pub(crate) fn take_reads(&mut self, channels: &[Id]) -> Vec<(Pending, Request)> {
+        if channels.is_empty() {
+            return Vec::new();
+        }
+        let queue = std::mem::take(&mut self.queue).into_iter();
+        let (taken, left): (VecDeque<_>, VecDeque<_>) = queue.partition(|(_, _, request)| {
+            matches!(request, Request::GetHistory(g) if channels.contains(&g.channel))
+        });
+        self.queue = left;
+        taken.into_iter().map(|(_, p, r)| (p, r)).collect()
+    }
+
+    /// When the next queued request may go, or the rate allows one (ms); and
+    /// whether a read is held back by `may_read` beside that.
+    pub(crate) fn wakeup(&self, may_read: impl Fn(Id) -> bool) -> (Option<u64>, bool) {
         let token_at = if self.tokens >= 1.0 {
             self.refilled_ms
         } else {
@@ -257,11 +296,18 @@ impl Requests {
             self.refilled_ms + wait.ceil() as u64
         };
         let uploading = self.uploading();
-        self.queue
-            .iter()
-            .filter(|(_, _, request)| !(uploading && in_parts(request)))
+        let mut waits = false;
+        let may_go = self.queue.iter().filter(|(_, _, request)| match request {
+            Request::GetHistory(g) if !may_read(g.channel) => {
+                waits = true;
+                false
+            }
+            request => !(uploading && in_parts(request)),
+        });
+        let at = may_go
             .map(|(not_before, _, _)| (*not_before).max(token_at))
-            .min()
+            .min();
+        (at, waits)
     }
 }
 
@@ -307,6 +353,18 @@ impl Requests {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// The id of a request posted without a session, which the server isn't
+    /// told. It is none of the connection's: one left out there would say that
+    /// this device posted something in between.
+    pub(crate) fn allocate_posted_id(&mut self) -> u64 {
+        self.posted += 1;
+        FIRST_POSTED + self.posted
+    }
+
+    pub(crate) fn inflight_request(&self, id: u64) -> Option<&(Pending, Request)> {
+        self.requests.get(&id)
     }
 
     pub(crate) fn insert_inflight_request(&mut self, id: u64, pending: Pending, request: Request) {
@@ -581,7 +639,7 @@ mod tests {
     /// What goes now: each read's channel, and 0 for the rest.
     fn taken(requests: &mut Requests, looked_at: Id) -> Vec<Id> {
         let next = || {
-            let next = requests.take_next(0, |channel| channel == looked_at);
+            let next = requests.take_next(0, |_| true, |channel| channel == looked_at);
             next.map(|(_, request)| match request {
                 Request::GetHistory(g) => g.channel,
                 _ => 0,

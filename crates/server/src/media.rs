@@ -1,7 +1,7 @@
 //! Attachments: sealed files the apps upload over HTTPS and attach to
 //! messages. The server never holds a file's key; it stores the sealed bytes
 //! under `MOOSE_MEDIA_DIR`, named by the blob id, and serves them to
-//! whoever holds the read secret and a member's pass ([`passes`]), while the
+//! whoever holds the read secret and a member's pass ([`pass`]), while the
 //! message naming them is stored.
 //!
 //! Every blob counts against the server-wide media cap (`media_usage`) from
@@ -15,7 +15,6 @@
 //! meets it, and nobody can take the last of it.
 
 pub mod library;
-pub(crate) mod passes;
 pub mod pieces;
 pub mod sent;
 pub mod sets;
@@ -47,6 +46,7 @@ use crate::allowances::{Allowance, Wait, What};
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
+use crate::sealed::pass;
 use crate::shares::{Holder, NoRoom, Shares};
 use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
 use library::Libraries;
@@ -843,7 +843,7 @@ impl Media {
 
     /// Serves a blob's sealed bytes to the holder of its read secret, while
     /// a stored message names it; 404 otherwise, whatever the reason. They
-    /// show a pass of its community or conversation too ([`passes`]); 401 says
+    /// show a pass of its community or conversation too ([`pass`]); 401 says
     /// to come back with a new one.
     async fn get(&self, app: &App, id: [u8; 16], request: Request) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
@@ -864,7 +864,7 @@ impl Media {
             Err(e) => return internal(e),
         };
         let community = conversation.as_deref().unwrap_or(&app.community);
-        let pass = match passes::shown(app, community, request.headers()).await {
+        let shown = match pass::shown(app, community, request.headers()).await {
             Ok(pass) => pass,
             Err(Failure::Refused(_)) => return no_pass(),
             Err(Failure::Server(e)) => return internal(e),
@@ -893,7 +893,7 @@ impl Media {
                     // for.
                     let length = response.headers().get(header::CONTENT_LENGTH);
                     let bytes = length.and_then(|l| l.to_str().ok()?.parse().ok());
-                    match passes::charge(&self.pool, &pass, bytes.unwrap_or_default()).await {
+                    match pass::charge(&self.pool, &shown, bytes.unwrap_or_default()).await {
                         Ok(true) => {}
                         Ok(false) => return no_pass(),
                         Err(e) => return internal(e),

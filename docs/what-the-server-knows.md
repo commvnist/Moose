@@ -54,7 +54,8 @@ reasons. What is written in those channels they can't read: that has keys of its
 own. Who saw a name once may have kept it.
 
 Someone who controls the server while you use it can see more than is stored,
-such as your network address and who sends each message signed in.
+such as your network address, who sends each message signed in, and what is read
+(see [Reading](#reading)).
 
 ## How to read the tables
 
@@ -167,6 +168,35 @@ is stored apart from it, and only for some:
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
 | `keyring_answers` | `space`, `message_id`, `device_key`, `claimed_at` | That a device is answering a request for keys to older messages. The device is a mark that only the server's memory can tie to it. | 5 minutes. |
 
+## Reading
+
+What is read isn't stored. What someone who controls the server sees of it while
+it happens:
+
+- **In the community** an app asks for messages without signing in. It shows a
+  pass, which says that whoever has it may read that channel now, and neither who
+  they are nor on which device. The server sees which channel and which part of
+  it is asked for, when, and from which network address. Each device has passes
+  of its own, so what is read with one pass within an hour can be seen to belong
+  together: that is, the channels that the same people may read. Two such sets of
+  channels have different passes.
+- **Getting passes** is done signed in. An app gets them for all channels it may
+  read, at random moments and whether or not anything is read, so this tells what
+  someone may read, not what they do. Where passes end before their hour is over,
+  as when somebody is banned or loses a role, the app gets new ones, again for all
+  channels, when it next needs one, and a bot always does it so. Somebody who then sees reading begin from the
+  same network address can guess whose it is.
+- **New messages** go to every device that may read them, over the connection it
+  is signed in on, whether or not the channel is open. An app that
+  has just been let into a channel asks signed in for what opens its older
+  messages, as `keyring_answers` shows for who answers.
+- **In conversations** messages are asked for signed in, so the server sees which
+  member reads which part.
+
+Who was removed, banned or suspended gets no pass any more, and the ones they
+had end. Someone who may not see what was sent before they came gets a pass for
+the last 31 days alone, whose older part their app can't open.
+
 ## Files
 
 The files themselves are beside the database, sealed. Nothing in them or here
@@ -179,9 +209,9 @@ suspended gets no pass any more, and the one they had ends. Someone who
 controls the server while you fetch a file sees which file it is, when, and
 from which network address. Beyond that:
 
-- **In the community** each device has a pass of its own. So files fetched
-  with one pass within an hour can be seen to belong together, but not whose
-  pass it is.
+- **In the community** it is one of the passes that messages are read with. So
+  files and messages fetched with one pass within an hour can be seen to belong
+  together, but not whose pass it is.
 - **In a conversation** all members' apps get the same pass, so it doesn't
   show which files one person fetched. Apps ask for it as they open the
   conversation, each hour, and when somebody leaves it, not as a file is
@@ -256,10 +286,10 @@ nobody more.
 |---|---|---|---|
 | `allowances` | `member`, `space`, `what`, `full_at` | That somebody used a limit lately, such as that on texts, mentions, uploads or people joining by their invites, and when it will be whole again. Not what they did. `member` is a hash under a key that is in a file beside members' files (`.places-key.part`), so the database alone doesn't tell who. | It is whole again: an hour at most, for joining a day. |
 | `sent_sums` | `mark`, `period`, `goes`, `megabytes` | How many whole megabytes of files someone sent in conversations hosted here, lately. `mark` is made as `allowances.member` is; `goes` is about when, for files that disappear. No file, message or conversation. | It counts no more: 30 to 60 days, or when what it counts goes. |
-| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send without a name, so this tells where they may have written, not that they did. | The hour is over. |
+| `free_tokens` | `member`, `space`, `period`, `given` | How many sending tokens and passes somebody, named by the same hash, got free this hour, for which channels and of which kind. Their app uses these to send and read without a name, so this tells where they may write and read, not that they did. | The hour is over. |
 | `slow_turns` | `mark`, `space`, `channel`, `wrote_at`, `ends_at` | That somebody wrote in a channel with slow mode, when, and when they may again. Not which message, though while it is kept the time can point at one. `mark` is a hash of the member and the channel under the same key, so the database alone doesn't tell who. | The channel's interval is over: 6 hours at most. |
 | `spent_tokens` | `hash`, `period` | That a sending token was used, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
-| `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for the community's files, and from which hour it is. Nothing ties it to who got it. Passes for files of conversations leave nothing here. | Its hour and the next are over. |
+| `read_passes` | `hash`, `period`, `used` | How much was read with a pass for the community's messages and files, and from which hour it is. Not what, in which channel, nor who got it. Passes for files of conversations leave nothing here. Emptied too if the database stops without warning. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
 
 ## The server itself

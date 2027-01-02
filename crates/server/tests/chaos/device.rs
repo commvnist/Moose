@@ -574,9 +574,7 @@ impl Device {
         };
         match posted.answer {
             Ok(Some(answer)) => {
-                if seat.engine.receive(&answer, now).is_err() {
-                    seat.engine.sealed_unposted(posted.id, now);
-                }
+                seat.engine.receive_sealed(posted.id, &answer, now).unwrap();
             }
             Ok(None) => seat.engine.sealed_not_served(posted.id, now),
             Err(()) => seat.engine.sealed_unposted(posted.id, now),

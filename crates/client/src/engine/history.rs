@@ -2,9 +2,31 @@
 //! what it does together with other modules, and the server's answers to the
 //! requests of the community log, with its refusals.
 
+use crate::history::kept_back::{Named, stored_at};
 use crate::history::trust::{Away, InCharge};
 use crate::history::{Around, History, Left, Waiting};
 use crate::*;
+use moose_core::community::verify_attestation;
+
+/// A message's part in what its device holds of the log.
+pub(crate) struct Naming {
+    who: PublicKey,
+    pub(crate) device: PublicKey,
+    sent_at: u64,
+    pub(crate) entry: Signed,
+}
+
+impl Naming {
+    /// None where it names no entry.
+    pub(crate) fn of(opened: &Opened) -> Option<Self> {
+        Some(Self {
+            who: opened.identity,
+            device: opened.device,
+            sent_at: opened.sent_at,
+            entry: opened.gossip.clone()?,
+        })
+    }
+}
 
 impl Engine {
     /// What history may see.
@@ -100,6 +122,122 @@ impl Engine {
         self.goes_on_catching_up(left);
     }
 
+    /// What `naming`, of a message in `channel` that the server dates `at`, says
+    /// of the head its device holds.
+    pub(crate) fn message_named(&mut self, channel: Id, naming: &Naming, at: u64) {
+        let Some(entry) = decode_entry(&naming.entry) else {
+            return;
+        };
+        let named = Named {
+            who: naming.who,
+            device: naming.device,
+            sequence: entry.sequence,
+            hash: entry_hash(&naming.entry),
+            at,
+            signed_at: naming.sent_at,
+            in_message: true,
+        };
+        self.head_named(Some(channel), &named);
+    }
+
+    /// What `signer`'s attestation says of the head their device holds: as it
+    /// was made, or one the server had `stored`.
+    pub(crate) fn attestation_named(&mut self, signer: PublicKey, signed: &Signed, stored: bool) {
+        let c = self.replay.community.as_ref();
+        let Some(a) = c.and_then(|c| verify_attestation(c, &signer, signed).ok()) else {
+            return;
+        };
+        let now = self.server_now();
+        let named = Named {
+            who: signer,
+            device: a.device,
+            sequence: a.head_sequence,
+            hash: a.head_hash,
+            at: if stored {
+                stored_at(a.created_at).min(now)
+            } else {
+                now
+            },
+            signed_at: a.created_at,
+            in_message: false,
+        };
+        self.head_named(None, &named);
+    }
+
+    /// The server's time, as far as this device knows it.
+    pub(crate) fn server_now(&self) -> u64 {
+        self.session.server_clock().at(self.out.clock.now)
+    }
+
+    /// Whether others' heads say what the server keeps from them: not while
+    /// it lacks changes that this device holds, as it was put back to a
+    /// backup, or its log parted from this one.
+    fn watches(&self) -> bool {
+        !self.giving_back() && !self.log_differs()
+    }
+
+    fn head_named(&mut self, channel: Option<Id>, named: &Named) {
+        if !self.watches() {
+            return;
+        }
+        let (history, around, out) = self.history_parts();
+        if !history.head_named(&around, out, named) {
+            return;
+        }
+        let device = named.device;
+        let channels = channel.into_iter().chain(self.text_channel_ids());
+        let read = channels.filter_map(|id| Some((id, self.current_readers(id)?)));
+        let mine = self.device_key();
+        let both = |r: &Readers| [mine, device].iter().all(|d| r.devices.contains_key(d));
+        let Some((channel, readers)) = read.into_iter().find(|(_, r)| both(r)) else {
+            return;
+        };
+        let online = |who: &PublicKey| !self.presence.online_known() || self.online().contains(who);
+        let see_it = readers.devices.values().copied().filter(online).collect();
+        let (history, around, _) = self.history_parts();
+        history.send_in_turn(&around, device, channel, &see_it);
+    }
+
+    /// Sends each device what it lacks, once it is this one's turn.
+    pub(crate) fn kept_back_tick(&mut self) {
+        if !self.watches() {
+            return self.history.watch_anew(&mut self.out);
+        }
+        let (history, around, _) = self.history_parts();
+        let sends = history.sends_lacking(&around);
+        for (device, channel, content) in sends {
+            let readers = self.current_readers(channel);
+            if readers.is_some_and(|r| r.devices.contains_key(&device)) {
+                self.outbox.push(channel, Outgoing::Control(content));
+                self.sync_channel(channel);
+            }
+        }
+    }
+
+    /// When the next device is sent what it lacks (ms).
+    pub(crate) fn kept_back_wakeup(&self) -> Option<u64> {
+        self.history.watch_wakeup(&self.history_around())
+    }
+
+    /// The members from whom the server keeps entries that took something
+    /// away, such as a removal: each went on naming an older head after
+    /// others sent them those. Someone whose app was changed can bring that
+    /// about for themselves, and for nobody else.
+    pub fn kept_from(&self) -> BTreeSet<PublicKey> {
+        self.history.kept_from(&self.history_around())
+    }
+
+    /// The log took in `entry`: one that took something away is watched.
+    pub(crate) fn watch_entry(&mut self, entry: &pb::CommunityEntry) {
+        let c = self.replay.community.as_ref();
+        let took_away = c.is_some_and(|c| c.rights == entry.sequence && entry.sequence > 0);
+        if !took_away && entry.sequence > 0 {
+            return;
+        }
+        let (history, around, _) = self.history_parts();
+        history.watch_entry(&around, entry.sequence, entry.created_at, took_away);
+    }
+
     /// Whether sending waits: a refusal of changes other members hold is
     /// being checked, or the server failed and is being tried again.
     /// Queued texts go once it settles.
@@ -152,6 +290,25 @@ impl Engine {
         let (history, around, _) = self.history_parts();
         let left = history.entries_requested(&around, channel, requester, r);
         self.goes_on_catching_up(left);
+    }
+
+    /// `d` came in the message `id` of `channel`, by `device`. What it wasn't
+    /// asked for it sends whoever lacks it: to this device that names a head,
+    /// as a message does.
+    pub(crate) fn entries_came(
+        &mut self,
+        channel: Id,
+        (id, server_time): (u64, u64),
+        device: PublicKey,
+        d: pb::EntriesDelivery,
+    ) {
+        if self.history.awaits_entries_of(&device) {
+            return self.entries_delivered(device, d);
+        }
+        self.history.entries_told(&d.entries);
+        if let Some(last) = d.entries.into_iter().next_back() {
+            self.heard(channel, id, device, last, server_time);
+        }
     }
 
     /// The sender's entries arrived: replay them toward the heard head.
@@ -272,6 +429,7 @@ impl Engine {
                 continue;
             };
             self.heard_attestation(signer, &signed);
+            self.attestation_named(signer, &signed, true);
         }
         self.history.stored_all_in();
         self.load_if_answered();

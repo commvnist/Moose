@@ -8,11 +8,13 @@ impl Engine {
     /// time given is one that `tick` acts on, offline too: one it left
     /// standing would have the app call it without end.
     pub fn next_wakeup(&self) -> Option<u64> {
-        let waiting = self.out.requests.wakeup();
+        let waiting = self.queue_wakeup();
         waiting
             .into_iter()
             .chain(self.history.catch_up_wakeup())
+            .chain(self.kept_back_wakeup())
             .chain(self.restoring_wakeup())
+            .chain(self.out.requests.approvals_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
             .chain(self.names.names_ask_wakeup())
@@ -43,7 +45,9 @@ impl Engine {
             self.out.tell(Event::CommunityChanged);
         }
         self.catch_up_tick();
+        self.kept_back_tick();
         self.restoring_tick();
+        self.approvals_tick();
         self.missing_keys_tick();
         self.told_keys_tick();
         self.ask_for_names();

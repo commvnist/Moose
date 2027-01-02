@@ -176,7 +176,7 @@ fn weight_of(lacked: &Lacked) -> u8 {
     match lacked {
         Lacked::Banned(_) | Lacked::Removed(_) | Lacked::Left(_) | Lacked::BannedOut(_) => 0,
         Lacked::Owner => 1,
-        Lacked::Offer(_) => 2,
+        Lacked::Offer(_) | Lacked::Deputy(_) => 2,
         Lacked::Devices(_) => 3,
         Lacked::TimedOut(_) | Lacked::Invite(_) | Lacked::Joining | Lacked::Verification => 4,
         Lacked::Roles(_)
@@ -193,7 +193,7 @@ fn weight_of(lacked: &Lacked) -> u8 {
 fn weight_of_undue(undue: &Undue) -> u8 {
     match undue {
         Undue::Owner => 1,
-        Undue::Offered(_) => 2,
+        Undue::Offered(_) | Undue::Deputy(_) => 2,
         Undue::Devices(_) => 3,
         Undue::Member(_)
         | Undue::Gone(_)
@@ -361,7 +361,8 @@ pub struct WentOn {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Decides {
     You,
-    /// Whoever owns it, or the other one in a conversation of two.
+    /// Whoever owns it or else their deputy, or the other one in a
+    /// conversation of two.
     Owner(String),
     /// Whoever owns it isn't in there.
     #[default]
@@ -457,11 +458,14 @@ impl Restoring {
         // Whether `who` may say so there as well.
         let can = |who: &PublicKey| {
             let there = theirs.is_member(who);
-            (there && (theirs.may_begin_anew(who) || theirs.offered_to == Some(*who)))
-                || ours.owner_since(who, &parted.lost).is_some_and(|since| {
-                    let time = view.now().max(theirs.head_time);
-                    theirs.handed_to(who, &since, None, time)
-                })
+            let time = view.now().max(theirs.head_time);
+            let made = |since: Option<pb::OwnerSince>| {
+                since.is_some_and(|since| theirs.made_by(who, &since, None, time).is_some())
+            };
+            let owns = ours.acts_as_owner(who);
+            (there && (theirs.may_begin_anew(who) || (owns && theirs.offered_to == Some(*who))))
+                || (owns && made(ours.owner_since(who, &parted.lost)))
+                || (ours.deputy == Some(*who) && made(ours.deputy_since(who, &parted.lost)))
         };
         if ours.may_begin_anew(&me) {
             return match theirs.is_member(&me) && can(&me) {
@@ -469,9 +473,11 @@ impl Restoring {
                 false => Decides::Nobody,
             };
         }
-        match ours.acts_as_owner(&ours.owner) && can(&ours.owner) {
-            true => Decides::Owner(self.who_in(view, here, &ours.owner)),
-            false => Decides::Nobody,
+        let owner = Some(ours.owner).filter(|owner| ours.acts_as_owner(owner));
+        let mut who = owner.into_iter().chain(ours.deputy);
+        match who.find(can) {
+            Some(who) => Decides::Owner(self.who_in(view, here, &who)),
+            None => Decides::Nobody,
         }
     }
 
@@ -843,6 +849,10 @@ impl Restoring {
             }
             Lacked::Owner => own(whose(&both.ours.owner).0, " became the owner"),
             Lacked::Offer(to) => said("no longer offered the community to ", person(to)),
+            Lacked::Deputy(who) => match whose(who) {
+                (you, "your") => own(you, " were no longer the owner's deputy"),
+                (who, _) => own(who, " was no longer the owner's deputy"),
+            },
             Lacked::Invite(hash) => {
                 let invite = both.theirs.invites.get(hash);
                 let maker = invite.map_or_else(|| GONE.to_owned(), |i| person(&i.creator));
@@ -1039,6 +1049,9 @@ impl Restoring {
                 " took over the community, though it isn't offered to them by what this device knows",
             ),
             Undue::Offered(to) => said("offered the community to ", person(to)),
+            Undue::Deputy(who) => {
+                Said::new(format!("{by} made "), person(who), " the owner's deputy")
+            }
             Undue::Role(who, id) => {
                 let all = both.theirs.roles.get(id);
                 let all = all.is_some_and(|r| r.permissions.contains(Permissions::ADMINISTRATOR));
@@ -1210,6 +1223,7 @@ impl Both<'_> {
             }
             (Lacked::InChannel(id, _), Change::EditChannel(e)) => e.channel == *id,
             (Lacked::Offer(_), _) => set(&|s| s.offer_to.is_some()),
+            (Lacked::Deputy(_), Change::Deputy(_)) => true,
             (Lacked::Invite(hash), Change::RevokeInvite(i)) => i.code_hash == hash,
             (Lacked::Joining, _) => set(&|s| s.join_policy.is_some()),
             (Lacked::Verification, _) => set(&|s| s.verification_level.is_some()),
@@ -1283,6 +1297,7 @@ impl Both<'_> {
             | Change::DeleteRole(_)
             | Change::MoveRole(_)
             | Change::TakeOver(_)
+            | Change::Deputy(_)
             // Stated again by whoever starts over now.
             | Change::NewBeginning(_)
             // By themselves.
@@ -1360,7 +1375,7 @@ impl Both<'_> {
                             may.minus(given).is_empty() || !theirs.channels.contains_key(id)
                         })
                     }),
-                    None => theirs.been_members.contains(key),
+                    None => theirs.been_members.contains_key(key),
                 })
             }
             // No log takes one.
@@ -1405,7 +1420,8 @@ impl Both<'_> {
 
 #[cfg(test)]
 mod tests {
-    use moose_core::community::{beginning, invite_code_hash};
+    use moose_core::community::{self, beginning, invite_code_hash};
+    use moose_core::keys::SigningKey;
     use moose_core::recovery::RecoveryKey;
     use moose_core::testing::Person;
     use moose_proto::v1::ErrorCode;
@@ -1414,7 +1430,7 @@ mod tests {
 
     use super::*;
     use crate::names::names_keys::{Read, channel};
-    use crate::signing::{me_of, sign_entry, steps_for};
+    use crate::signing::{sign_on, steps_for};
     use crate::{Event, Pending};
 
     const A: Permissions = Permissions::SEND_MESSAGES;
@@ -1439,8 +1455,7 @@ mod tests {
 
         fn write(&mut self, by: &Person, change: Change) -> Signed {
             let c = &self.state;
-            let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-            let entry = sign_entry(by, next, head, c.head_time, change);
+            let entry = sign_on(c, by, c.head_time, change, None);
             self.state.apply(&entry).unwrap();
             self.entries.push(entry.clone());
             entry
@@ -1474,12 +1489,17 @@ mod tests {
         ticked.map(|m| m.id.clone()).collect()
     }
 
+    /// What approves that the owner starts over: their password's key.
+    fn approval(r: &Read) -> SigningKey {
+        SigningKey::from_seed(&r.owner_key().password.to_seed())
+    }
+
     /// The person starts over and wants the lines `done`, and the server takes
     /// each step. What was done again or undone, before they said that the log
     /// counts.
     fn starts(r: &mut Read, there: &mut There, done: &[String]) -> Vec<Change> {
         let id = lacks(r).id;
-        assert!(r.e.start_over(&id, done), "{:?}", lacks(r));
+        assert!(r.e.start_over(&id, done, approval(r)), "{:?}", lacks(r));
         let (mut made, mut said) = (Vec::new(), false);
         while let Some(change) = a_step(r, there) {
             match change {
@@ -1804,7 +1824,7 @@ mod tests {
             let is = lacks(&r);
             let named = is.missing.iter().filter(|m| !m.by_right);
             assert_eq!(named.map(|m| m.count).sum::<usize>(), 2);
-            assert!(r.e.start_over(&is.id, &ticked(&is)));
+            assert!(r.e.start_over(&is.id, &ticked(&is), approval(&r)));
             // Somebody is faster than the first step.
             let asked = r.requests();
             let steps = asked
@@ -1901,7 +1921,8 @@ mod tests {
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
         let ban = is.missing.iter().find(|m| m.text.contains("banned"));
-        assert!(r.e.start_over(&is.id, &[ban.unwrap().id.clone()]));
+        let done = [ban.unwrap().id.clone()];
+        assert!(r.e.start_over(&is.id, &done, approval(&r)));
         let first = a_step(&mut r, &mut there);
         assert!(matches!(first, Some(Change::Ban(_))), "{first:?}");
         // As the app starts again: what it kept, and nothing that is under way.
@@ -1910,7 +1931,11 @@ mod tests {
         (r.e.restoring.starting, r.e.restoring.parted) = (Some(kept), None);
         r.requests();
         assert!(!follows(&mut r, &there));
-        assert!(lacks(&r).starting);
+        // What approved it isn't kept, so the person is asked once more.
+        assert!(!lacks(&r).starting && a_step(&mut r, &mut there).is_none());
+        let asks = |e: &Event| matches!(e, Event::ChangeLost { message } if message.contains("your password"));
+        assert!(r.e.events().iter().any(asks), "{:?}", r.e.events());
+        assert!(r.e.start_over(&lacks(&r).id, &[], approval(&r)));
         let next = a_step(&mut r, &mut there);
         assert!(matches!(next, Some(Change::NewBeginning(_))), "{next:?}");
         assert!(follows(&mut r, &there));
@@ -1943,6 +1968,88 @@ mod tests {
         assert_eq!(made, [steps, kick(eve.id())]);
     }
 
+    /// Steps of the person's own that the log lacks go first, by no password that
+    /// it doesn't know yet; then `did`, and what says that the log counts.
+    fn steps_go_first(r: &mut Read, there: &mut There, me: &Person, steps: Change, did: &[Change]) {
+        assert!(!there.is_read(r));
+        // What the app hands in by itself is on its way still.
+        r.e.tick(r.e.now_ms() + 2_000);
+        let given = r.requests().into_iter().filter_map(|(_, q)| match q {
+            Request::SubmitEntry(s) => s.entry,
+            _ => None,
+        });
+        assert_eq!(given.count(), 1);
+        let (is, from) = (lacks(r), there.entries.len());
+        let way = SigningKey::from_seed(&me.password.to_seed());
+        assert!(r.e.start_over(&is.id, &ticked(&is), way));
+        let made: Vec<Change> = std::iter::from_fn(|| a_step(r, there)).collect();
+        assert_eq!(made[0], steps, "{made:?}");
+        let begins = made.len() - 1;
+        assert!(matches!(made[begins], Change::NewBeginning(_)), "{made:?}");
+        assert_eq!(made[1..begins], *did);
+        let approver = |n: usize| open_entry(&there.entries[from + n]).unwrap().0.approver;
+        assert!(approver(0).is_empty());
+        assert_eq!(approver(begins), me.password.public().to_vec());
+        assert!(follows(r, there));
+    }
+
+    fn still_here(eve: &Person) -> Change {
+        Change::SetNickname(pb::SetNickname {
+            member: eve.id().to_vec(),
+            nickname: "still here".into(),
+            ..Default::default()
+        })
+    }
+
+    /// The server went back to before the owner changed their password, on a
+    /// device that its log lists already.
+    #[test]
+    fn owner_starts_over_by_a_password_the_log_doesnt_know_yet() {
+        let mut r = Read::owned();
+        let mut by = r.owner_key();
+        let eve = person("Eve");
+        r.admit(&eve);
+        let mut there = There::at(&r);
+        by.renew(&[]);
+        crate::signing::goes_to(&mut r.e, &by);
+        let steps = steps_for(r.log(), &by);
+        r.write(&by, steps.clone(), None);
+        r.write(&by, kick(eve.id()), None);
+        there.write(&eve, still_here(&eve));
+        steps_go_first(&mut r, &mut there, &by, steps, &[kick(eve.id())]);
+    }
+
+    /// As the owner, so their deputy.
+    #[test]
+    fn deputy_starts_over_by_a_password_the_log_doesnt_know_yet() {
+        let ada = Read::owned();
+        let by = ada.owner_key();
+        let (mut me, eve) = (person("Me"), person("Eve"));
+        let mut r = ada.beside(crate::engine::tests::engine_of(&me));
+        for entry in ada.e.log() {
+            r.e.take_entry(entry);
+        }
+        for (who, code) in [(&me, b"me".as_slice()), (&eve, b"eve")] {
+            r.write(&by, invites(code), None);
+            let comes = joins(&r, who, code);
+            r.write(who, comes, None);
+        }
+        r.e.set_member(true);
+        r.e.set_signed_in(true);
+        let names = Change::Deputy(pb::NameDeputy {
+            member: me.id().to_vec(),
+        });
+        r.write(&by, names, None);
+        let mut there = There::at(&r);
+        me.renew(&[]);
+        crate::signing::goes_to(&mut r.e, &me);
+        let steps = steps_for(r.log(), &me);
+        r.write(&me, steps.clone(), None);
+        r.write(&by, kick(eve.id()), None);
+        there.write(&eve, still_here(&eve));
+        steps_go_first(&mut r, &mut there, &me, steps, &[]);
+    }
+
     /// Only whoever owns the community is shown what is missing and can start
     /// over; a member's app follows once they did, and not before.
     #[test]
@@ -1959,13 +2066,24 @@ mod tests {
         let is = lacks(&r);
         assert!(matches!(is.decides, Decides::Owner(_)), "{is:?}");
         assert!(is.missing.is_empty() && is.readable);
-        assert!(!r.e.start_over(&is.id, &[]), "it isn't theirs to say");
+        assert!(
+            !r.e.start_over(&is.id, &[], approval(&r)),
+            "it isn't theirs to say"
+        );
         let all = r.e.log()[usize::try_from(there.after).unwrap() + 1..].to_vec();
         let says = |there: &mut There, who: &Person, known: &[Signed]| {
             for said in beginning::beginnings(there.after, known) {
                 let (next, head) = (there.state.head_sequence + 1, Some(there.state.head_hash));
                 let at = there.state.head_time;
-                let entry = sign_entry(who, next, head, at, Change::NewBeginning(said));
+                let entry = community::sign_approved(
+                    who.signer(),
+                    Some((&who.password, &there.state.root_hash)),
+                    next,
+                    head,
+                    at,
+                    Change::NewBeginning(said),
+                    None,
+                );
                 there.state.apply(&entry)?;
                 there.entries.push(entry);
             }
@@ -1999,11 +2117,11 @@ mod tests {
         for offered_before in [false, true] {
             let mut ada = Read::owned();
             let by = ada.owner_key();
-            let mut r = ada.beside(crate::engine::tests::engine());
+            let me = person("Me");
+            let mut r = ada.beside(crate::engine::tests::engine_of(&me));
             for entry in ada.e.log() {
                 r.e.take_entry(entry);
             }
-            let me = me_of(&r.e);
             let eve = person("Eve");
             let both = |ada: &mut Read, r: &mut Read, who: &Person, change: Change| {
                 ada.write(who, change, None);
@@ -2019,11 +2137,7 @@ mod tests {
             r.e.set_member(true);
             r.e.set_signed_in(true);
             let mut there = There::at(&r);
-            let offer = {
-                let c = ada.log();
-                c.offer(&by.recovery, &me.id(), c.head_time).unwrap()
-            };
-            both(&mut ada, &mut r, &by, Change::SetCommunity(offer));
+            both(&mut ada, &mut r, &by, community::offer_to(&me.id()));
             if offered_before {
                 there = There::at(&r);
             }
@@ -2050,7 +2164,8 @@ mod tests {
             let owner = is.missing.iter().find(|m| m.text == "You became the owner");
             assert_eq!(owner.unwrap().again, Again::Itself);
             let id = is.id.clone();
-            assert!(r.e.start_over(&id, &ticked(&is)));
+            let way = SigningKey::from_seed(&me.password.to_seed());
+            assert!(r.e.start_over(&id, &ticked(&is), way));
             let first = a_step(&mut r, &mut there);
             match offered_before {
                 true => assert!(matches!(first, Some(Change::TakeOver(_))), "{first:?}"),
@@ -2068,6 +2183,63 @@ mod tests {
             assert!(follows(&mut r, &there));
             // And whoever owned it before follows them.
             assert!(there.is_read(&mut ada));
+        }
+    }
+
+    /// Whom the owner named their deputy starts over in their place, also where
+    /// that is part of what was lost: by their own password, and only with what
+    /// they may do themselves.
+    #[test]
+    fn a_deputy_starts_over_by_their_own_password() {
+        for named_before in [false, true] {
+            let mut ada = Read::owned();
+            let by = ada.owner_key();
+            let (me, eve) = (person("Me"), person("Eve"));
+            let mut r = ada.beside(crate::engine::tests::engine_of(&me));
+            for entry in ada.e.log() {
+                r.e.take_entry(entry);
+            }
+            let both = |ada: &mut Read, r: &mut Read, who: &Person, change: Change| {
+                ada.write(who, change, None);
+                let entry = ada.e.log().last().unwrap().clone();
+                r.e.take_entry(&entry);
+            };
+            for (who, code) in [(&me, b"me".as_slice()), (&eve, b"eve")] {
+                both(&mut ada, &mut r, &by, invites(code));
+                let join = joins(&r, who, code);
+                both(&mut ada, &mut r, who, join);
+            }
+            r.e.set_member(true);
+            r.e.set_signed_in(true);
+            let mut there = There::at(&r);
+            let names = Change::Deputy(pb::NameDeputy {
+                member: me.id().to_vec(),
+            });
+            both(&mut ada, &mut r, &by, names);
+            if named_before {
+                there = There::at(&r);
+            }
+            both(&mut ada, &mut r, &by, kick(eve.id()));
+            let other = Change::SetNickname(pb::SetNickname {
+                member: eve.id().to_vec(),
+                nickname: "still here".into(),
+                ..Default::default()
+            });
+            there.write(&eve, other);
+            assert!(!there.is_read(&mut r));
+            let is = lacks(&r);
+            assert_eq!(is.decides, Decides::You, "{is:?}");
+            let removed = is.missing.iter().find(|m| m.text.contains("removed"));
+            let removed = removed.unwrap_or_else(|| panic!("{is:?}"));
+            assert_eq!(removed.again, Again::Nobody, "no right of theirs");
+            let way = SigningKey::from_seed(&me.password.to_seed());
+            assert!(r.e.start_over(&is.id, &ticked(&is), way));
+            let made: Vec<Change> = std::iter::from_fn(|| a_step(&mut r, &mut there)).collect();
+            let begins = |change: &Change| matches!(change, Change::NewBeginning(_));
+            assert!(!made.is_empty() && made.iter().all(begins), "{made:?}");
+            assert_eq!(there.state.owner, by.id());
+            assert!(follows(&mut r, &there));
+            assert!(there.is_read(&mut ada), "{:?}", lacks(&ada));
         }
     }
 
@@ -2091,7 +2263,7 @@ mod tests {
         r.e.tick(later);
         assert!(r.e.went_on().is_some() && looks(&r));
         let shown = r.e.went_on().unwrap_or_default();
-        assert!(!r.e.start_over(&shown.id, &[]));
+        assert!(!r.e.start_over(&shown.id, &[], approval(&r)));
         for _ in 0..3 {
             r.e.split_read(None);
             assert!(r.e.restoring.split.is_none() && looks(&r));
@@ -2181,11 +2353,7 @@ mod tests {
         let by = r.owner_key();
         let mallory = person("Mallory");
         r.admit(&mallory);
-        let offer = {
-            let c = r.log();
-            c.offer(&by.recovery, &mallory.id(), c.head_time).unwrap()
-        };
-        r.write(&by, Change::SetCommunity(offer), None);
+        r.write(&by, community::offer_to(&mallory.id()), None);
         assert_eq!(r.log().offered_to, Some(mallory.id()));
         let mut there = There::at(&r);
         let ends = pb::SetCommunity {
@@ -2201,7 +2369,7 @@ mod tests {
         assert!(!there.is_read(&mut r));
         let is = lacks(&r);
         assert_eq!(is.decides, Decides::Nobody, "{is:?}");
-        assert!(!r.e.start_over(&is.id, &[]));
+        assert!(!r.e.start_over(&is.id, &[], approval(&r)));
         let lost = r.e.log()[usize::try_from(there.after).unwrap() + 1..].to_vec();
         for said in beginning::beginnings(there.after, &lost) {
             there.write(&mallory, Change::NewBeginning(said));
@@ -2531,7 +2699,7 @@ mod tests {
             let shown = lacks(&r).id;
             let entry = there.write(who, change);
             r.e.parted_goes_on(&entry);
-            assert!(!r.e.start_over(&shown, &[]), "{what}");
+            assert!(!r.e.start_over(&shown, &[], approval(&r)), "{what}");
             assert_ne!(lacks(&r).id, shown, "{what}");
         }
         there.write(&mallory, channel("light"));

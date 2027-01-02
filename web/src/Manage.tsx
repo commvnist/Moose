@@ -1251,8 +1251,8 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
 
 // -- Members ------------------------------------------------------------------
 
-/// The owner offers the community to `member`: whom, that only they could
-/// give it back, and the recovery key that signs the offer.
+/// The owner offers the community to `member`: whom, and that only they could
+/// give it back.
 function HandOverDialog({
   client,
   screen,
@@ -1266,27 +1266,18 @@ function HandOverDialog({
   member: Member;
   onClose: () => void;
 }) {
-  const [recovery, setRecovery] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const me = screen.view?.me;
   const name = member.name;
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
-  const holds = screen.recoveryState === "plain";
   const plain = !community.members.find((m) => m.id === me)?.roles.length;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
-    setError(null);
-    try {
-      await client.request({ op: "offerCommunity", member: member.id, recovery: holds ? "" : recovery });
-      onClose();
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
+    if (await act(client, { kind: "offerCommunity", member: member.id })) onClose();
+    else setBusy(false);
   }
 
   return (
@@ -1306,17 +1297,8 @@ function HandOverDialog({
             Only you can see {names}. Give {name} access first, or they can't read what was written there.
           </p>
         )}
-        {holds ? (
-          <p className="muted">This device still has your recovery key, which signs the offer, so you don't need to enter it.</p>
-        ) : (
-          <label>
-            <span>Your recovery key</span>
-            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Privacy and security shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
-          </label>
-        )}
-        {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action="Hand over" busy={busy && "Handing over…"} disabled={!holds && !recovery.trim()} onCancel={onClose} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
+        <FormEnd action="Hand over…" busy={busy && "Handing over…"} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -1368,6 +1350,7 @@ export function MemberCard({
   const timedOut = member.timeoutUntil > now;
   const owns = community.members.some((m) => m.id === me && m.owner);
   const offered = community.offeredTo === member.id;
+  const deputy = community.deputy === member.id;
   const assignable = community.roles.filter((r) => !r.everyone);
   const mayName = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
@@ -1382,7 +1365,7 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={member.name} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
+    <Dialog title={member.name} mark={(member.owner || deputy) && <span className="badge">{member.owner ? "owner" : "deputy"}</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
@@ -1491,7 +1474,7 @@ export function MemberCard({
             {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
           </section>
         )}
-        {owns && me && !self && !member.bot && (offered || !timedOut) && (
+        {owns && me && !self && !member.bot && (offered || deputy || !timedOut) && (
           <section className="stack" aria-labelledby="ownership-title">
             <h3 id="ownership-title" className="dialog-section">
               Ownership
@@ -1506,6 +1489,22 @@ export function MemberCard({
               <Setting name="Make them the owner" about="In your place, once they accept.">
                 <button type="button" onClick={() => setOpen("handOver")}>
                   Hand over…
+                </button>
+              </Setting>
+            )}
+            {deputy ? (
+              <Setting name="Your deputy" about={`If the server goes back to an older state, ${name} can say in your place how it goes on.`}>
+                <button type="button" onClick={() => void act(client, { kind: "nameDeputy" })}>
+                  End…
+                </button>
+              </Setting>
+            ) : (
+              <Setting
+                name="Make them your deputy"
+                about={`If the server goes back to an older state while you're away, they can say how it goes on, and nothing else.${community.deputy ? " They take the place of your deputy now." : ""}`}
+              >
+                <button type="button" onClick={() => void act(client, { kind: "nameDeputy", member: member.id })}>
+                  Name…
                 </button>
               </Setting>
             )}

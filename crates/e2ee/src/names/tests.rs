@@ -335,7 +335,10 @@ impl Named {
         }
         let beside = seal_change(&mut change, &self.key, false);
         self.beside.extend(beside);
-        let entry = self.log.next(author.signer(), change);
+        let at = self.log.time + 10;
+        let asks = self.log.state.needs_second(&author.id(), &change, at);
+        let way = asks.then_some(&author.password);
+        let entry = self.log.next_with(author.signer(), way, change);
         match step {
             Some(step) => with_step(author, &entry, step),
             None => entry,
@@ -358,7 +361,7 @@ impl Named {
     /// The channel names, as whoever was given `key` reads them.
     fn read(&self, key: NamesKey) -> Vec<String> {
         let shown = shown(&self.log.state, &self.keys(key));
-        shown.channels.into_values().map(|c| c.name).collect()
+        shown.channels.values().map(|c| c.name.clone()).collect()
     }
 }
 
@@ -571,8 +574,7 @@ fn a_new_names_key_is_judged_as_at_its_entrys_own_time() {
     let (owner, bob) = (Person::new(), Person::new());
     let mut n = Named::found(&owner);
     n.log.admit(&owner, &bob);
-    let offered = offer(&n.log, &owner, bob.id());
-    n.log.by(&owner, offered);
+    n.log.by(&owner, offer(bob.id()));
     let until = n.log.time + 100;
     n.log.by(&owner, time_out(&bob, until));
     let step = next_step(bob.secrets.newest(), &n.log.state, &n.keys(n.key)).1;

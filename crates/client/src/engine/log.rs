@@ -187,6 +187,7 @@ impl Engine {
         };
         self.replay.log.push(entry.clone());
         self.names.entry_landed(&decoded);
+        self.watch_entry(&decoded);
         if self.restoring.parted.is_some() {
             // Others know what this log lacks.
             self.parted_goes_on(entry);

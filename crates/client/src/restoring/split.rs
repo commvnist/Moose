@@ -54,8 +54,7 @@ impl Restoring {
         let after = usize::try_from(after).ok()?;
         let base = Community::replay(view.log().get(..=after)?).ok()?;
         let ours = view.community().cloned()?;
-        let since = view.log().get(after + 1..)?;
-        let mut theirs = Box::new(Onward::new(base, ours, since));
+        let mut theirs = Box::new(Onward::new(base, ours));
         theirs.take(entry).ok()?;
         Some(theirs)
     }

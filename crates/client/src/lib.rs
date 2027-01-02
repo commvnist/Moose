@@ -11,6 +11,7 @@
 //! The web app runs it in a worker; tests run it against a real server.
 
 mod accounts;
+mod approval;
 use accounts::{Accounts, Whose};
 pub use accounts::{Took, take as offered};
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{library, mentions, rich};
 use messages::{moderation, polls, timer};
 pub use moose_core::status::Status;
-pub use outbox::reading::ReadPass;
+pub use outbox::passes::ReadPass;
 pub use outbox::sealed::Signing;
 use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 pub use presence::{Source, Wish};
@@ -66,7 +67,8 @@ pub use restoring::lacking::{Again, Decides, MissingChange, WentOn};
 
 use moose_core::chain::AccountState;
 use moose_core::community::{
-    Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
+    Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_approved, sign_entry,
+    sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
@@ -275,6 +277,10 @@ fn change_refused(e: &EntryError) -> String {
         }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
+        }
+        EntryError::NeedsSecond => "That takes your password or recovery key.".into(),
+        EntryError::NotAWay => {
+            "That isn't the password or recovery key that your account has now.".into()
         }
         EntryError::NotFound(what) => format!("That {what} no longer exists."),
         EntryError::Limit(what) => format!("A limit was reached: {what}."),
@@ -1188,7 +1194,7 @@ enum Pending {
         from: Option<u64>,
     },
     /// Send tokens (decision record 0006); the blinded inputs wait in
-    /// [`outbox::sealed::Sealing`].
+    /// [`outbox::wallet::Sealing`].
     Tokens,
 }
 

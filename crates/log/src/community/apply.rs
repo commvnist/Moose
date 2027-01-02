@@ -53,9 +53,9 @@ pub(super) fn level_of(level: i32) -> Option<Verification> {
 impl Community {
     /// Ends the invites of `who`, whom others removed.
     pub(super) fn end_invites_of(&mut self, who: &PublicKey) {
-        for invite in self.invites.values_mut().filter(|i| i.creator == *who) {
-            invite.maker_removed = true;
-        }
+        let theirs = |_: &Hash, invite: &Invite| invite.creator == *who && !invite.maker_removed;
+        self.invites
+            .change_each(theirs, |invite| invite.maker_removed = true);
     }
 
     pub(super) fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
@@ -157,30 +157,45 @@ impl Community {
         let Some(category) = self.categories.remove(&id) else {
             return false;
         };
-        let channels = self.channels.values_mut();
-        for channel in channels.filter(|ch| ch.category == Some(id)) {
+        let within = |_: &Id, channel: &Channel| channel.category == Some(id);
+        self.channels.change_each(within, |channel| {
             if channel.synced {
                 channel.overwrites = category.overwrites.clone();
             }
             channel.category = None;
             channel.synced = false;
-        }
+        });
         true
     }
 
     pub(super) fn drop_role(&mut self, id: Id) {
         self.roles.remove(&id);
         self.role_order.retain(|&role| role != id);
-        for member in self.members.values_mut() {
-            member.roles.remove(&id);
-        }
-        let subject = Subject::Role(id);
-        for channel in self.channels.values_mut() {
-            channel.overwrites.remove(&subject);
-        }
-        for category in self.categories.values_mut() {
-            category.overwrites.remove(&subject);
-        }
+        self.members.change_each(
+            |_, member| member.roles.contains(&id),
+            |member| {
+                member.roles.remove(&id);
+            },
+        );
+        self.change_sets_of(&Subject::Role(id), |set, subject| {
+            set.remove(subject);
+        });
+    }
+
+    /// Changes what every channel and category sets for `whose`, where it does.
+    pub(super) fn change_sets_of(
+        &mut self,
+        whose: &Subject,
+        mut change: impl FnMut(&mut BTreeMap<Subject, Overwrite>, &Subject),
+    ) {
+        self.channels.change_each(
+            |_, channel| channel.overwrites.contains_key(whose),
+            |channel| change(&mut channel.overwrites, whose),
+        );
+        self.categories.change_each(
+            |_, category| category.overwrites.contains_key(whose),
+            |category| change(&mut category.overwrites, whose),
+        );
     }
 
     pub(super) fn change(&mut self, cx: &Context, change: PbChange) -> Result<Effect, EntryError> {
@@ -248,7 +263,8 @@ impl Community {
                     && !self.is_conversation()
                 {
                     if level == Verification::Approval && self.verification != level {
-                        self.members.values_mut().for_each(|m| m.approved = true);
+                        self.members
+                            .change_each(|_, m| !m.approved, |m| m.approved = true);
                     }
                     self.verification = level;
                 }
@@ -258,9 +274,10 @@ impl Community {
                     self.sealed_automod = rules;
                 }
                 if let Some(to) = c.offer_to
-                    && self.offer_stands(&author, &to, c.offer_order.as_ref(), cx.time)
+                    && self.offer_stands(&author, &to, cx.time)
                 {
                     self.offered_to = key(&to).ok();
+                    self.offered_by = self.offered_to.and(cx.approver);
                     self.offer_changed = cx.sequence;
                 }
                 Ok(Effect::None)
@@ -693,7 +710,7 @@ impl Community {
                 if self.bans.contains_key(&author) {
                     return Err(EntryError::Invalid("banned"));
                 }
-                if self.removed_bots.contains(&author) {
+                if self.removed_bots.contains_key(&author) {
                     return Err(EntryError::Invalid("a removed bot can't join as a person"));
                 }
                 if self.members.len() >= self.member_limit() {
@@ -753,7 +770,7 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
-                self.been_members.insert(author);
+                self.been_members.insert(author, ());
                 self.gone.remove(&author);
                 self.members.insert(
                     author,
@@ -897,9 +914,8 @@ impl Community {
                 let member = self.members.get_mut(&who);
                 let member = member.ok_or(EntryError::NotFound("member"))?;
                 let was = std::mem::replace(&mut member.account, account);
-                // The recovery key that signed an offer signs for it no more.
-                let recovery = |account: &AccountState| account.way(WayKind::Recovery, cx.time);
-                if who == self.owner && recovery(&was) != recovery(&self.members[&who].account) {
+                // What approved an offer is their way no more.
+                if who == self.owner && self.offered_to.is_some() && !self.offer_holds(cx.time) {
                     self.offered_to = None;
                     self.offer_changed = cx.sequence;
                 }
@@ -911,7 +927,10 @@ impl Community {
             ),
             PbChange::TakeOver(c) => {
                 self.require_member(&author)?;
-                if self.offered_to != Some(author) || key(&c.from)? != self.owner {
+                if self.offered_to != Some(author)
+                    || key(&c.from)? != self.owner
+                    || !self.offer_holds(cx.time)
+                {
                     return Err(EntryError::Invalid(
                         "the owner doesn't offer you the community, or not any more",
                     ));
@@ -923,6 +942,29 @@ impl Community {
                 }
                 self.owner_is(&author, cx.time);
                 Ok(Effect::AccessChanged)
+            }
+            PbChange::Deputy(c) => {
+                if self.is_conversation() {
+                    return Err(EntryError::Invalid("only a community has a deputy"));
+                }
+                if !self.acts_as_owner(&author) {
+                    return Err(EntryError::NotPermitted);
+                }
+                let deputy = match c.member.is_empty() {
+                    true => None,
+                    false => Some(key(&c.member)?),
+                };
+                if deputy == self.deputy {
+                    return Err(EntryError::Invalid("the deputy is the same"));
+                }
+                if deputy.is_some_and(|who| !self.may_own(&who, cx.time)) {
+                    return Err(EntryError::Invalid(
+                        "only a member who isn't the owner, a bot or timed out can be the deputy",
+                    ));
+                }
+                self.deputy = deputy;
+                self.deputy_changed = cx.sequence;
+                Ok(Effect::None)
             }
             PbChange::NewBeginning(c) => self.begin_anew(cx, c),
         }

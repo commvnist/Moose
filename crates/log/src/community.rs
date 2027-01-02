@@ -37,10 +37,9 @@ use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Chang
 use sha2::{Digest, Sha256};
 
 use crate::names::{self, KeyId, MAX_OWN_NAME, OTHER_PLACEHOLDER, PLACEHOLDER, SEALED_OWN_NAME};
-use crate::permissions::{self, Evaluation, Overwrite, Permissions};
+use crate::permissions::{self, Evaluation, Overwrite, Permissions, Standing, gives_power};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
-use moose_identity::chain::{AccountState, Offer, StepError, WayKind};
-use moose_identity::recovery::RecoveryKey;
+use moose_identity::chain::{AccountState, Offer, StepError};
 
 pub type Hash = [u8; 32];
 /// Roles, categories and channels are named by the sequence number of the
@@ -80,6 +79,10 @@ pub enum EntryError {
     BadSignature,
     #[error("the device that signed this is not, or no longer, one of its account's")]
     UnlistedDevice,
+    #[error("the second signature is not by the author's password or recovery key")]
+    NotAWay,
+    #[error("this takes the author's password or recovery key as well")]
+    NeedsSecond,
     #[error("the entry is not the next one: expected sequence {expected}")]
     WrongSequence { expected: u64 },
     #[error("the entry does not follow the current head")]
@@ -339,7 +342,7 @@ pub struct Community {
     /// The keys named after the first, by their check. No permission and no
     /// entry's validity hangs on them, so a release that skips them agrees
     /// on everything else.
-    pub names_steps: BTreeMap<names::Check, NamesStep>,
+    pub names_steps: Tracked<names::Check, NamesStep>,
     /// The ids of all of them, the first key's too, in the order they were
     /// named.
     pub names_ids: Vec<KeyId>,
@@ -366,34 +369,41 @@ pub struct Community {
     /// The member the owner offers the community to: it is theirs once they
     /// sign a `TakeOver`. Gone when either of them goes.
     pub offered_to: Option<PublicKey>,
-    /// The sequence of the last entry that made an offer or took one back:
-    /// the next [`pb::HandOver`] names it.
+    /// The owner's password or recovery key, whichever approved that offer. It
+    /// stands as long as this key is theirs.
+    offered_by: Option<PublicKey>,
+    /// The sequence of the last entry that made an offer or took one back.
     pub offer_changed: u64,
+    /// The member who may sign a new beginning in the owner's place
+    /// ([`pb::NameDeputy`]). Gone when either of them goes.
+    pub deputy: Option<PublicKey>,
+    /// The sequence of the last entry by which somebody was named, or nobody.
+    pub deputy_changed: u64,
     /// When the owner took the community over, by their `TakeOver`'s own
     /// time; `None` for its founder.
     pub taken_over_at: Option<u64>,
-    pub roles: BTreeMap<Id, Role>,
+    pub roles: Tracked<Id, Role>,
     /// Role ids from lowest to highest; @everyone is always first.
     pub role_order: Vec<Id>,
-    pub categories: BTreeMap<Id, Category>,
-    pub channels: BTreeMap<Id, Channel>,
-    pub members: BTreeMap<PublicKey, Member>,
-    pub bans: BTreeMap<PublicKey, String>,
+    pub categories: Tracked<Id, Category>,
+    pub channels: Tracked<Id, Channel>,
+    pub members: Tracked<PublicKey, Member>,
+    pub bans: Tracked<PublicKey, String>,
     /// The reasons given for bans, removals and time-outs, by the sequence of
     /// the entry that gives each.
-    pub reasons: hashed::Reasons,
-    pub invites: BTreeMap<Hash, Invite>,
+    pub reasons: Tracked<Id, hashed::Reason>,
+    pub invites: Tracked<Hash, Invite>,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
-    pub removed_bots: BTreeSet<PublicKey>,
+    pub removed_bots: Tracked<PublicKey, ()>,
     /// Every account that has been a member here, the members now included.
-    pub been_members: BTreeSet<PublicKey>,
+    pub been_members: Tracked<PublicKey, ()>,
     /// Whose each device is, of the members'. None is two members': as a
     /// device agrees to each account that lists it, only its holder could
     /// make that so.
-    listed: Arc<BTreeMap<PublicKey, PublicKey>>,
+    listed: Arc<Tracked<PublicKey, PublicKey>>,
     /// Every account that was a member's and is no longer.
-    pub gone: BTreeMap<PublicKey, Gone>,
+    pub gone: Tracked<PublicKey, Gone>,
     /// The sequence of the newest entry that may narrow what someone may
     /// send or read (a kick, ban, timeout, role or overwrite change, a
     /// channel's edit or deletion, a community setting or a device's
@@ -467,6 +477,9 @@ impl Community {
         if account.device(&key(&entry.device)?).is_none() {
             return Err(EntryError::UnlistedDevice);
         }
+        if !entry.approver.is_empty() {
+            return Err(EntryError::NotAWay);
+        }
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
         roles.insert(
@@ -507,7 +520,7 @@ impl Community {
             sealed_name: found.sealed_name,
             names_key_id: found.names_key_id.as_slice().try_into().ok(),
             names_key_newest: found.names_key_id.as_slice().try_into().ok(),
-            names_steps: BTreeMap::new(),
+            names_steps: Tracked::holding(BTreeMap::new()),
             names_ids: KeyId::try_from(found.names_key_id.as_slice())
                 .into_iter()
                 .collect(),
@@ -522,20 +535,23 @@ impl Community {
             automod: None,
             owner: author,
             offered_to: None,
+            offered_by: None,
             offer_changed: 0,
+            deputy: None,
+            deputy_changed: 0,
             taken_over_at: None,
-            roles,
+            roles: Tracked::holding(roles),
             role_order: vec![EVERYONE],
-            categories: BTreeMap::new(),
-            channels: BTreeMap::new(),
-            members,
-            bans: BTreeMap::new(),
-            reasons: BTreeMap::new(),
-            invites: BTreeMap::new(),
-            removed_bots: BTreeSet::new(),
-            been_members: BTreeSet::from([author]),
-            listed: Arc::default(),
-            gone: BTreeMap::new(),
+            categories: Tracked::holding(BTreeMap::new()),
+            channels: Tracked::holding(BTreeMap::new()),
+            members: Tracked::holding(members),
+            bans: Tracked::holding(BTreeMap::new()),
+            reasons: Tracked::holding(BTreeMap::new()),
+            invites: Tracked::holding(BTreeMap::new()),
+            removed_bots: Tracked::holding(BTreeMap::new()),
+            been_members: Tracked::holding(BTreeMap::from([(author, ())])),
+            listed: Arc::new(Tracked::holding(BTreeMap::new())),
+            gone: Tracked::holding(BTreeMap::new()),
             rights: 0,
             begun: Arc::default(),
         };
@@ -562,12 +578,25 @@ impl Community {
 
     /// Checks that an entry extends the head, that a device of its author's
     /// signed it and that its author was entitled to make it; if so, applies
-    /// it. On error nothing changes.
+    /// it. One that gives power ([`gives_power`]) takes the author's second
+    /// signature too, by what their password and recovery key are at this
+    /// place. On error nothing changes.
     ///
     /// Times (invite expiry, timeouts) are judged by the entry's own
     /// `created_at`, which only has to not go backwards here; the server
     /// refuses to append an entry whose time is far from its own clock.
     pub fn apply(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, false)
+    }
+
+    /// As [`Self::apply`], as though a second signature that is missing were
+    /// there: to see what would become of a change that nobody approved yet.
+    /// Never for an entry that counts.
+    pub fn foresee(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, true)
+    }
+
+    fn apply_as(&mut self, signed: &Signed, foreseen: bool) -> Result<Applied, EntryError> {
         let (entry, author) = open_entry(signed)?;
         if entry.sequence != self.head_sequence + 1 {
             return Err(EntryError::WrongSequence {
@@ -587,8 +616,13 @@ impl Community {
             device: key(&entry.device)?,
             sequence: entry.sequence,
             time: entry.created_at,
+            approver: match entry.approver.is_empty() {
+                true => None,
+                false => Some(key(&entry.approver)?),
+            },
             brings,
         };
+        let unapproved = context.approver.is_none() && !foreseen;
         let before = match &change {
             PbChange::Account(c) => self.members.get(&key(&c.account)?),
             _ => None,
@@ -596,7 +630,20 @@ impl Community {
         let before = before.map(|member| member.account.clone());
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
-        let effect = self.change(&context, change)?;
+        let was = self.begin();
+        let done = self.change(&context, change).and_then(|effect| {
+            match unapproved && self.gave_power(&was) {
+                true => Err(EntryError::NeedsSecond),
+                false => Ok(effect),
+            }
+        });
+        let effect = match done {
+            Ok(effect) => effect,
+            Err(e) => {
+                self.undo(was);
+                return Err(e);
+            }
+        };
         if let Some(before) = before
             && let Some(member) = self.members.get(before.account())
             && !(before.devices().keys()).all(|device| member.account.device(device).is_some())
@@ -616,6 +663,7 @@ impl Community {
         self.head_sequence = entry.sequence;
         self.head_hash = hash;
         self.head_time = entry.created_at;
+        self.settle();
         Ok(Applied {
             sequence: entry.sequence,
             hash,
@@ -811,6 +859,8 @@ struct Context {
     device: PublicKey,
     sequence: u64,
     time: u64,
+    /// The author's password or recovery key, where one signed as well.
+    approver: Option<PublicKey>,
     /// The account that the entry brings ([`Community::brings`]).
     brings: Option<Arc<AccountState>>,
 }
@@ -845,6 +895,7 @@ pub mod beginning;
 mod benchmark;
 mod entry;
 mod fresh;
+mod grave;
 pub mod hashed;
 mod hidden;
 mod later_fields;
@@ -855,6 +906,7 @@ mod parted;
 mod places;
 mod roles;
 mod shadow;
+mod undo;
 use apply::{check_text, level_of};
 pub use beginning::{Begun, Word};
 pub use benchmark::*;
@@ -863,6 +915,7 @@ pub use lengths::check_lengths;
 pub use onward::{By, Onward, Stands, Undue};
 pub use parted::{Lack, Lacked};
 pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
+pub use undo::Tracked;
 
 mod bots;
 pub use bots::{

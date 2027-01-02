@@ -236,7 +236,7 @@ const screen: Screen = {
       verifyWait: 0,
       moderates: false,
       messageTimer: 0, mayChangeTimer: false,
-      offeredTo: null,
+      offeredTo: null, deputy: null,
       permissions: 0x70060,
     },
   },
@@ -597,6 +597,8 @@ export class Client {
   subscribeScreen = (listener: (s: Screen) => void) => this.onScreen(listener);
   screen = () => told;
   whilePuttingBack = { subscribe: () => () => {}, part: () => null };
+  wayAsked = { subscribe: () => () => {}, now: () => null };
+  answerWay = () => {};
   whileLeaving = { subscribe: () => () => {}, says: () => null, stay: () => false };
   onNotice = (listener: (notice: Notice) => void) => {
     noticed.add(listener);

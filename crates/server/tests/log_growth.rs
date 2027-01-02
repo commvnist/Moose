@@ -23,7 +23,8 @@ impl Writer<'_> {
     async fn signed(&self, by: &Person, made: u64, change: Change) -> Signed {
         let head = self.server.app.community.head().await.unwrap();
         let previous = head.hash.try_into().unwrap();
-        sign_entry(by.signer(), head.sequence + 1, Some(previous), made, change)
+        let root = head.root_hash.try_into().unwrap();
+        sign_by(by, &root, head.sequence + 1, Some(previous), made, change)
     }
 
     async fn submit(

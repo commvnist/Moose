@@ -31,7 +31,7 @@ type Community = NonNullable<View["community"]>;
 const community = (changed: Partial<Community>): Community => ({
   ...{ name: "Book club", root: "", namesKey: null, channels: [channel(1, CLOSED), channel(2, CLOSED), channel(3, CLOSED, "voice")], categories: [] },
   ...{ members: [member(me, "Ada"), member(sam, "Sam")], roles: [role(5, CLOSED), role(0, "everyone")], bans: [], invited: [] },
-  ...{ verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
+  ...{ verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null },
   ...{ permissions: permissionsOf("manageServer", "manageChannels", "manageRoles") },
   ...changed,
 });

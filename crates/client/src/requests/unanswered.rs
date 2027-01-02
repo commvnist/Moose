@@ -19,11 +19,12 @@
 
 use std::collections::BTreeMap;
 
-use moose_core::community::{EVERYONE, Hash, Subject, entry_hash, sign_entry};
+use moose_core::community::{EVERYONE, Hash, Subject, entry_hash, sign_approved};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
+use crate::approval::Approval;
 use crate::out::{Clock, Out};
 use crate::{Community, Event, Keep, Keys, Pending, change_refused, decode_entry, open_change};
 
@@ -77,11 +78,18 @@ pub(crate) struct Asked {
     /// None for what this device does by itself: it does that again where
     /// the log lacks it.
     pub(crate) made: Option<Made>,
+    /// What the person approved it by, never saved: without it a change that
+    /// gives power isn't made.
+    pub(crate) approval: Option<Approval>,
 }
 
 impl From<Change> for Asked {
     fn from(change: Change) -> Self {
-        Self { change, made: None }
+        Self {
+            change,
+            made: None,
+            approval: None,
+        }
     }
 }
 
@@ -271,6 +279,8 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::Timeout(t) => vec![member(&t.member)],
         Change::SetNickname(n) => vec![Name(n.member.clone())],
         Change::DeleteMessage(d) => vec![Message(d.channel, d.message_id.clone())],
+        // Naming somebody lets go of whoever was named before.
+        Change::Deputy(d) => vec![Community, member(&d.member)],
         Change::EditBot(b) => vec![member(&b.bot)],
         Change::RemoveBot(b) => vec![member(&b.bot)],
         Change::CreateWebhook(_)
@@ -360,6 +370,9 @@ fn takes_from(c: &Community, change: &Change) -> Option<Whom> {
 /// `change`, as a sentence names it.
 fn named(change: &Change) -> &'static str {
     match change {
+        Change::SetCommunity(s) if s.offer_to.as_ref().is_some_and(|to| !to.is_empty()) => {
+            "the offer to hand over the community"
+        }
         Change::SetCommunity(_) => "your change to the settings",
         Change::CreateCategory(_) => "the new category",
         Change::EditCategory(_) => "your change to a category",
@@ -371,6 +384,8 @@ fn named(change: &Change) -> &'static str {
         Change::EditRole(_) | Change::MoveRole(_) => "your change to a role",
         Change::DeleteRole(_) => "the deletion of a role",
         Change::SetMemberRoles(_) => "your change to a member's roles",
+        Change::Deputy(d) if d.member.is_empty() => "the end of a deputy",
+        Change::Deputy(_) => "the naming of a deputy",
         Change::SetOverwrite(_) => "your change to who may do what",
         Change::CreateInvite(_) => "the new invite",
         Change::RevokeInvite(_) => "the end of an invite",
@@ -411,7 +426,11 @@ impl Asked {
             dropped: !signed_in,
             refused: None,
         });
-        Self { change, made }
+        Self {
+            change,
+            made,
+            approval: None,
+        }
     }
 }
 
@@ -439,6 +458,31 @@ impl Requests {
                 Change::Kick(_) | Change::Ban(_) | Change::RemoveBot(_)
             )
         })
+    }
+
+    fn approvals(&mut self) -> impl Iterator<Item = &mut Approval> {
+        let sent = self.unanswered.iter_mut().map(|u| &mut u.asked);
+        let all = sent.chain(&mut self.submitted).chain(&mut self.changes);
+        all.filter_map(|asked| asked.approval.as_mut())
+    }
+
+    /// When an approval ends next, in milliseconds.
+    pub(crate) fn approvals_wakeup(&self) -> Option<u64> {
+        let sent = self.unanswered.iter().map(|u| &u.asked);
+        let all = sent.chain(&self.submitted).chain(&self.changes);
+        let ends = all.filter_map(|asked| asked.approval.as_ref()?.ends_at());
+        ends.min()
+    }
+
+    /// Lets go of the approvals whose time is over at `now_ms`, and returns whether
+    /// there were any.
+    pub(crate) fn end_approvals(&mut self, now_ms: u64) -> bool {
+        let ended = self.approvals().filter_map(|a| a.end(now_ms).then_some(()));
+        let any = ended.count() > 0;
+        if any {
+            self.changes_looked_at = None;
+        }
+        any
     }
 
     /// The person's change sent and not answered.
@@ -611,8 +655,12 @@ impl Requests {
             return Lost::default();
         }
         let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
-        let goes =
-            |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(clock.now, a);
+        let holds = |a: &Approval| a.way(clock.now_ms).is_some();
+        let goes = |a: &Asked| {
+            a.made.as_ref().is_none_or(as_seen)
+                && a.approval.as_ref().is_none_or(holds)
+                && self.still_meant(clock.now, a)
+        };
         if self.changes.iter().all(goes) {
             return Lost::default();
         }
@@ -707,12 +755,16 @@ impl Requests {
                 lost.add(change, about, "");
                 continue;
             }
-            let anew = sign_entry(
+            let anew = sign_approved(
                 keys.signer(),
+                { asked.approval.as_ref() }
+                    .and_then(|a| a.way(clock.now_ms))
+                    .map(|way| (way, &after.root_hash)),
                 after.head_sequence + 1,
                 Some(after.head_hash),
                 clock.next_time(&after),
                 change.clone(),
+                None,
             );
             let taken = after.check_meant(&anew);
             match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
@@ -750,7 +802,7 @@ impl Requests {
         let sent = sent.map(|u| (Some(u.entry), u.asked, u.refused));
         let queued = self.changes.iter().map(|a| (None, a.clone(), false));
         let all = sent.into_iter().chain(queued);
-        all.filter_map(|(entry, Asked { change, made }, refused)| {
+        all.filter_map(|(entry, Asked { change, made, .. }, refused)| {
             let made = made?;
             Some(pb::UnansweredChange {
                 entry,
@@ -785,6 +837,7 @@ impl Requests {
             let asked = Asked {
                 change,
                 made: Some(made),
+                approval: None,
             };
             match saved.entry {
                 Some(entry) if open_change(&entry).is_some() => {
@@ -921,6 +974,88 @@ mod tests {
             assert_ne!(again.as_ref(), Some(&sent));
             assert_eq!(told.is_some(), !made, "{mine:?}");
         }
+    }
+
+    fn makes_manager() -> Change {
+        Change::CreateRole(pb::CreateRole {
+            name: "managers".into(),
+            permissions: Permissions::MANAGE_ROLES.0,
+            ..Default::default()
+        })
+    }
+
+    fn password(r: &Read) -> moose_core::keys::SigningKey {
+        moose_core::keys::SigningKey::from_seed(&r.owner_key().password.to_seed())
+    }
+
+    /// What gives power is made only with the person's password or recovery key,
+    /// which is never saved, and is signed again with it where another entry
+    /// came first.
+    #[test]
+    fn what_gives_power_is_signed_by_the_password_too() {
+        let mut r = Read::owned();
+        let (owner, now) = (r.owner_key(), r.e.now_ms());
+        r.requests();
+        assert!(r.e.takes_approval(&makes_manager()));
+        assert!(!r.e.takes_approval(&slow(r.channel, 5)));
+        let refused = |r: &mut Read, way: Option<_>| {
+            r.e.events_mut().clear();
+            let asked = match way {
+                Some(way) => r.e.change_approved(makes_manager(), way, now, false),
+                None => r.e.change(makes_manager(), now),
+            };
+            let told = r.e.events().iter().any(|e| {
+                matches!(e, Event::Failed { message, .. }
+                    if message.contains("password or recovery key"))
+            });
+            assert!(!asked && submitted(r).is_none());
+            told
+        };
+        assert!(refused(&mut r, None));
+        assert!(refused(
+            &mut r,
+            Some(moose_core::keys::SigningKey::generate())
+        ));
+        let way = password(&r);
+        let seed = way.to_seed();
+        assert!(r.e.change_approved(makes_manager(), way, now, false));
+        let sent = submitted(&mut r).expect("it went out");
+        let approver = owner.password.public().to_vec();
+        assert_eq!(decode_entry(&sent).unwrap().approver, approver);
+        let saved = r.e.snapshot();
+        assert!(!saved.windows(32).any(|at| at == seed), "never saved");
+        // Another entry came first.
+        answered(&mut r, Some(ErrorCode::StaleHead));
+        r.write(&owner, category("first"), None);
+        let (again, told) = back(&mut r);
+        assert_eq!(told, None);
+        let again = again.expect("it is signed once more");
+        assert_eq!(decode_entry(&again).unwrap().approver, approver);
+        assert_ne!(again, sent);
+    }
+
+    /// Once the minute is over nothing holds the key, and what still waits isn't
+    /// made.
+    #[test]
+    fn what_gives_power_waits_for_a_minute_at_most() {
+        let (mut r, _) = on_its_way(slow(Read::owned().channel, 5));
+        let now = r.e.now_ms();
+        let way = password(&r);
+        assert!(r.e.change_approved(makes_manager(), way, now, false));
+        r.e.events_mut().clear();
+        r.e.tick(now + 59_000);
+        assert_eq!(r.e.changes_waiting(), 2);
+        r.e.tick(now + 60_000);
+        assert_eq!(r.e.changes_waiting(), 1);
+        let told = { r.e.events().iter() }.find_map(|e| match e {
+            Event::ChangeLost { message } => Some(message.clone()),
+            _ => None,
+        });
+        let told = told.expect("the person is told");
+        assert!(
+            told.contains("the new role") && told.contains("password or recovery key"),
+            "{told}"
+        );
     }
 
     /// Whatever takes something from somebody goes though they did all they

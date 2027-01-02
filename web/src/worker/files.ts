@@ -670,17 +670,17 @@ export class FilesService {
     const f = this.fileSecrets.get(where, channel, message, index);
     if (!f) throw new Problem(UNOPENABLE);
     const host = where.includes("/") ? hostOf(where) : where;
-    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}`, passes: this.passesOf(where) };
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}`, passes: this.passesOf(where, channel) };
   }
 
-  /// The passes of the community or conversation at `where`, which its session
-  /// gets.
-  private passesOf(where: string): Passes {
+  /// The passes that files of `channel` at `where` are fetched with, which its
+  /// session gets.
+  private passesOf(where: string, channel: number): Passes {
     return {
       get: async () => {
         for (let waited = 0; waited < PASS_WAITS_MS; waited += PASS_EVERY_MS) {
           const at = sessionOf(where);
-          const pass = at?.session.read_pass(Date.now());
+          const pass = at?.session.read_pass(channel, Date.now());
           if (pass === "clock") throw new Problem("This device's clock is wrong, so files can't be opened. Set it to update automatically, then try again.");
           if (pass === "left") throw new Problem("You're no longer a member here, so this file can't be opened.");
           if (pass === "") throw new Problem("This server lets you open no more files for now. Try again in a few minutes.");

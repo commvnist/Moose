@@ -60,7 +60,10 @@ fn said<'a>(given: &'a Value, name: &str) -> Result<&'a str, JsError> {
 }
 
 /// The one of both ways that is given.
-fn way_of(export_key: Option<&str>, recovery: Option<&str>) -> Result<SigningKey, JsError> {
+pub(crate) fn way_of(
+    export_key: Option<&str>,
+    recovery: Option<&str>,
+) -> Result<SigningKey, JsError> {
     match (export_key, recovery) {
         (Some(key), None) => Ok(ways::password_way(&unb64(key)?)),
         (None, Some(key)) => {

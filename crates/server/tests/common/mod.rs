@@ -12,7 +12,7 @@ pub use moose_core::community::{
 };
 pub use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
 pub use moose_core::recovery::RecoveryKey;
-pub use moose_core::testing::{adding, sealed_name};
+pub use moose_core::testing::{adding, sealed_name, sign_by};
 pub use moose_proto::Message;
 pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -434,6 +434,9 @@ pub struct Client {
     pub says_got: bool,
     /// Whoever signs in without an account is made one first.
     pub makes_account: bool,
+    /// The passes it reads each channel of the community with.
+    pub passes: std::collections::BTreeMap<u64, pb::TokenPayment>,
+    addr: SocketAddr,
     pool: PgPool,
 }
 
@@ -480,6 +483,8 @@ impl Client {
             frame_spaces: Vec::new(),
             says_got: false,
             makes_account: true,
+            passes: Default::default(),
+            addr: server.addr,
             pool: server.pool.clone(),
         };
         let Frame::Challenge(challenge) = client.frame().await else {
@@ -648,9 +653,41 @@ impl Client {
         frame.frame.unwrap()
     }
 
-    /// Sends a request and returns its reply, keeping events that arrive
-    /// meanwhile.
+    /// Sends a request as a member's app does, and returns its reply: messages
+    /// of the community are asked for with a pass and no session.
     pub async fn request(&mut self, request: Request) -> Result<Reply, pb::Error> {
+        match request {
+            Request::GetHistory(h) if self.space == 0 && h.pass.is_none() => {
+                Box::pin(self.read_by_pass(h)).await
+            }
+            request => self.ask(request).await,
+        }
+    }
+
+    /// Reads with the pass there is, or a new one where that ended.
+    async fn read_by_pass(&mut self, h: pb::GetHistory) -> Result<Reply, pb::Error> {
+        for kept in [true, false] {
+            let pass = match self.passes.get(&h.channel) {
+                Some(pass) if kept => pass.clone(),
+                _ => tokens::pass_for(self, h.channel).await?,
+            };
+            self.passes.insert(h.channel, pass.clone());
+            let ask = pb::GetHistory {
+                pass: Some(pass),
+                ..h.clone()
+            };
+            let read = tokens::post_to(self.addr, 0, Request::GetHistory(ask)).await;
+            match read {
+                Err(e) if kept && e.code() == ErrorCode::StaleToken => {}
+                read => return read,
+            }
+        }
+        unreachable!("the second try answers")
+    }
+
+    /// Sends a request on the connection and returns its reply, keeping events
+    /// that arrive meanwhile.
+    pub async fn ask(&mut self, request: Request) -> Result<Reply, pb::Error> {
         let id = self.next_id;
         self.next_id += 1;
         let frame = pb::ClientFrame {
@@ -799,6 +836,14 @@ impl Client {
             now(),
             change,
         )
+    }
+
+    /// The same, approved by their password where it may give power.
+    pub async fn approved(&mut self, author: &Person, change: Change) -> Signed {
+        let head = self.head().await;
+        let previous = Some(head.hash.try_into().unwrap());
+        let root = head.root_hash.try_into().unwrap();
+        sign_by(author, &root, head.sequence + 1, previous, now(), change)
     }
 }
 
@@ -1211,7 +1256,7 @@ pub async fn read_pass(server: &TestServer) -> String {
     let key = TokenKey::from_secret(&secret).unwrap();
     let (rights, ended) = (server.app.community.rights().await, ended as u64);
     let period = period(now());
-    let what = info(0, Class::Read, 0, (rights, ended), period);
+    let what = info(0, Class::Read, 1, (rights, ended), period);
     let blinded = Blinded::new(1);
     let issued = key.issue(&what, &blinded.blinded).unwrap();
     let token = blinded
@@ -1226,6 +1271,8 @@ pub async fn read_pass(server: &TestServer) -> String {
             input: token.input.to_vec(),
             output: token.output,
         }],
+        channel: 1,
+        older: false,
     };
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pass.encode_to_vec())
 }

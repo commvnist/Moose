@@ -3,8 +3,6 @@
 //! is sealed under the names key, and the sealed name travels beside the
 //! entry, to those who may see it ([`Community::may_read_names`]).
 
-use std::collections::BTreeMap;
-
 use super::{Community, EntryError, Hash, Id, PbChange};
 use crate::names::{Field, hash_of};
 use crate::permissions::Permissions;
@@ -211,5 +209,3 @@ pub fn placed(names: impl IntoIterator<Item = (Id, Vec<u8>)>) -> Vec<pb::SealedN
         .map(|(place, sealed)| pb::SealedName { place, sealed })
         .collect()
 }
-
-pub type Reasons = BTreeMap<Id, Reason>;

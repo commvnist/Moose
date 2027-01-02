@@ -9,7 +9,7 @@ doesn't exist.
 ## [Unreleased]
 
 **If you run a server:** update the server and the apps together. An older app
-can't open files with the new server. One server process now
+can't open files or older messages with the new server. One server process now
 serves a server, and Valkey is gone: `MOOSE_PROCESSES` and `MOOSE_VALKEY_URL`
 do nothing any more.
 
@@ -91,6 +91,11 @@ or before isn't carried over by it: install anew.
 - `moose-bot post` sends one message, a line or a file's text, as a bot and
   ends: for scripts and monitoring tools.
 - Each release has the bot program for Linux on x86-64 ready to download.
+- **The app says when your server keeps a removal from somebody:** if a
+  member's app goes on without knowing that a person, a device or a right was
+  taken away, others' apps send it that. Where it still doesn't know some minutes
+  later, you read "Your server keeps changes from some members", with their
+  names, until it does.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -113,6 +118,9 @@ or before isn't carried over by it: install anew.
   server stores, what it tells of whom, and for how long.
 - **The app asks now and then whether you still have your recovery key:** 30
   days after you saved it, 90 days after that, then twice a year.
+- **A deputy.** The owner can name one member who may say how the community goes
+  on after its server went back to an older state, and nothing else: in the
+  member list, under Ownership. Everybody sees who it is.
 - **Each release names all releases before it,** in the new file `RELEASES`. The
   desktop and Android apps remember what they saw and refuse a version that hides
   another, as one made for you alone would. They also tell you if the version
@@ -157,6 +165,11 @@ or before isn't carried over by it: install anew.
   joins can read them.
 - Friend requests and invitations to conversations no longer tell the server the
   names in them.
+- **The server isn't told any more who reads which channel of your community.** Apps
+  ask for messages without signing in, with a pass that says only that its holder
+  may read there. What the server can still see is in
+  [What the server knows](docs/what-the-server-knows.md#reading). If your device's
+  clock is more than 5 minutes off, older messages may not load: the app says so.
 - **An update tries the new version on a copy of the database,** and goes back to
   the one before if it doesn't work. It needs room for that copy.
 - **An install asks whether new versions may install themselves at night.**
@@ -169,6 +182,11 @@ or before isn't carried over by it: install anew.
   `MOOSE_CALLS_ON_443`.
 - `sudo moose uninstall --delete-data` deletes no Docker volume but the server's
   own, also where another of your Docker projects is called `moose`.
+- **Giving power asks for your password or recovery key:** making somebody an
+  administrator or letting them manage the server or roles, offering the
+  community, naming a deputy, and starting over after a restore. Every app checks
+  it, so nobody who only has your device can do these. Handing a community over
+  takes either of the two now, not the recovery key alone.
 - **A removed device is shut out for good.** Removing one asks for your
   password or your recovery key, and gives your account new keys in the same
   step: whoever holds that device can open nothing your account keeps from then

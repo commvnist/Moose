@@ -86,6 +86,8 @@ pub const fn of(request: &Request) -> Rule {
 
         // By who reads and who writes in the channel.
         Request::SendMessage(_) => MEMBERS,
+        // In a conversation alone: the community is read by a pass
+        // (`sealed::pass`), signed in by nobody.
         Request::GetHistory(_) => MEMBERS,
         Request::GetSendTokens(_) => MEMBERS,
         Request::CreateUpload(_) => MEMBERS,

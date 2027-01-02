@@ -493,9 +493,8 @@ message GetWelcome {
   uint64 epoch = 2;
   reserved 3;
   uint64 group = 4; // as for GetCommits
-  // The app shows one of the group's channels now: served ahead of other
-  // welcomes while the server is busy serving them.
-  bool open = 5;
+  reserved 5;
+  reserved "open";
 }
 
 // The welcome cut to the asking device's own entries (those sealed to
@@ -738,7 +737,8 @@ message StoredMessage {
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
-// (≤ 100; 0 for 100). For devices that may read the channel.
+// (≤ 100; 0 for 100). In space 0 by POST /v1/sealed alone, with `pass`;
+// signed in it is MALFORMED there. In a conversation signed in, for its members' devices, without `pass`.
 message GetHistory {
   uint64 channel = 1;
   uint64 before = 2;
@@ -773,6 +773,10 @@ message GetHistory {
   // roots of the channel (at most 50, else MALFORMED); the other filters
   // are ignored.
   repeated uint64 headlines_of = 72;
+  // Space 0 only: one READ or READ_OLDER token that is good for `channel`.
+  // With a READ token every filter looks at the last 31 days alone
+  // (Messages.recent_only).
+  TokenPayment pass = 80;
 }
 
 // Rows with StoredMessage.control carry keys and show nothing.
@@ -788,6 +792,9 @@ message Messages {
   bool control_apart = 70;
   // With GetHistory.by_activity: `before` of the next page, 0 after the last.
   uint64 next = 71;
+  // Only the last 31 days were looked at: one of GetHistory.ids that isn't
+  // here may still be stored.
+  bool recent_only = 80;
 }
 
 // Claims the answer to the keyring request in message `message_id`, so
@@ -955,8 +962,11 @@ message Response {
 //
 // A member fetches anonymous tokens while signed in and spends them on
 // requests that carry no session: POST https://{server}/v1/sealed with an
-// encoded ClientFrame (space 0: SendMessage, CreateUpload or RemoveUpload)
-// as the body, answered with an encoded ServerFrame holding its Response.
+// encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload or
+// GetHistory) as the body, answered with an encoded ServerFrame holding its
+// Response. Its request_id is 0, as a count would tell which requests come
+// from one device, and MALFORMED with any other. Apps send neither a cookie
+// nor an Authorization header, and the server looks at neither.
 // The core's tokens module says what a token pays for.
 
 // In a conversation, a member's: one READ token, channel 0, for the input that
@@ -967,13 +977,20 @@ message Response {
 // SEND_FILES: and attach files; CONTROL: this device reads `channel`;
 // UPLOAD, channel 0: may attach files in some channel; MENTION, channel 0:
 // a member not timed out; MENTION_ALL: may send in `channel` and mention
-// everyone there; READ, channel 0: a member). At most 8 batches
-// of at most 64 inputs. The first 4 tokens a member gets for each channel
-// and class in an hour are free; the rest are charged to the hourly
+// everyone there; READ: this device reads `channel`; READ_OLDER: and may
+// read its history). A bot gets READ and READ_OLDER alone. At most 256 batches
+// of at most 64 inputs, 2048 inputs in all. The first 4 tokens a member gets
+// for each channel and class in an hour are free, and the first 24 of READ and
+// of READ_OLDER; the rest are charged to the hourly
 // allowances signed-in requests spend (4 KiB each to the store allowance;
 // UPLOAD 1 MiB each to the media allowance, more as the space for files
-// fills; MENTION and MENTION_ALL to 30 an hour, both together; READ to 200 an
-// hour).
+// fills; MENTION and MENTION_ALL to 30 an hour, both together; READ and
+// READ_OLDER to 200 an hour, both together).
+// READ and READ_OLDER tokens aren't spent: each is a pass, shown with every
+// request until it ends or was used for 1 GiB. One given for `channel` is good
+// for each channel that is in the same group now, as all of a group's channels
+// have the same readers; one of READ_OLDER for those of them that the same
+// devices may read the history of.
 // A server from before 0.14 answers MALFORMED to a request that asks for
 // either of those two, whatever else it asks for.
 message GetSendTokens {
@@ -982,9 +999,9 @@ message GetSendTokens {
 
 message TokenBatch {
   // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD, 5 MENTION, 6 MENTION_ALL,
-  // 7 READ
+  // 7 READ, 8 READ_OLDER
   uint32 class = 1;
-  uint64 channel = 2;          // 0 for UPLOAD, MENTION and READ
+  uint64 channel = 2;          // 0 for UPLOAD and MENTION, and for READ in a conversation
   repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
 }
 
@@ -1016,12 +1033,17 @@ message SendToken {
 // Tokens a sealed request spends: issued for `rights` and `period`. STALE_TOKEN
 // when a newer entry narrows rights, `ended` rose or the period has passed (a token is
 // taken in its period and the next); NOT_PERMITTED when a token isn't valid
-// for what the request is, or was spent.
+// for what the request is, or was spent. A pass is also answered STALE_TOKEN
+// where it is used up or isn't good for the channel now, whatever the reason,
+// so that nobody learns from it which channels there are.
 message TokenPayment {
   uint64 rights = 1;
   uint64 period = 2;
   repeated SendToken tokens = 3;
   uint64 ended = 4; // SendTokens.ended
+  // A pass of space 0: TokenBatch.channel as it was asked for. 0 otherwise.
+  uint64 channel = 5;
+  bool older = 6; // it is one of READ_OLDER
 }
 
 // -- Attachments --------------------------------------------------------------
@@ -1031,7 +1053,8 @@ message TokenPayment {
 // "Authorization: Bearer {token}" and exactly `size` bytes. Readers fetch it
 // with GET on the same path and "Authorization: Bearer {read secret as
 // base64url}", once a stored message names it, and with a pass in the header
-// "moose-pass": a TokenPayment of one READ token of the file's space,
+// "moose-pass": a TokenPayment of one READ token of the file's space (in space
+// 0 of any channel, as the secret says that its holder could read the message),
 // base64url. 401: the pass isn't good any more.
 
 // Starts an upload of `size` sealed bytes for `channel`, by a member whose

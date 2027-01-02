@@ -81,8 +81,9 @@ pub fn message_number(message_id: &[u8]) -> Option<i64> {
     (number > 0).then_some(number)
 }
 
-/// Decodes an entry and verifies the signature of the device it names, without
-/// judging it against any state: that the device is the author's, as the entry
+/// Decodes an entry and verifies the signature of the device it names, and the
+/// second one where it names who approves it, without
+/// judging it against any state: that both keys are the author's, as the entry
 /// says, only a community tells ([`Community::apply`],
 /// [`Community::lists_device`]).
 pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
@@ -94,12 +95,15 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
         return Err(EntryError::TooLarge);
     }
     let author = key(&entry.author)?;
-    key(&entry.device)?
-        .verify(Purpose::CommunityEntry, signed)
-        .map_err(|e| match e {
-            KeyError::BadPublicKey => EntryError::Malformed,
-            _ => EntryError::BadSignature,
-        })?;
+    let device = key(&entry.device)?;
+    let verified = match entry.approver.is_empty() {
+        true => device.verify(Purpose::CommunityEntry, signed),
+        false => device.verify_both(Purpose::CommunityEntry, &key(&entry.approver)?, signed),
+    };
+    verified.map_err(|e| match e {
+        KeyError::BadPublicKey => EntryError::Malformed,
+        _ => EntryError::BadSignature,
+    })?;
     Ok((entry, author))
 }
 
@@ -140,18 +144,55 @@ pub fn sign_entry_with(
     change: PbChange,
     names_key: Option<pb::NamesKeyStep>,
 ) -> Signed {
+    sign_approved(
+        author,
+        None,
+        sequence,
+        previous_hash,
+        created_at,
+        change,
+        names_key,
+    )
+}
+
+/// As [`sign_entry_with`], approved by `way`, the author's password or recovery
+/// key, where there is one, for the community whose founding entry has the hash
+/// beside it.
+pub fn sign_approved(
+    author: Signer<'_>,
+    way: Option<(&SigningKey, &Hash)>,
+    sequence: u64,
+    previous_hash: Option<Hash>,
+    created_at: u64,
+    change: PbChange,
+    names_key: Option<pb::NamesKeyStep>,
+) -> Signed {
     let entry = CommunityEntry {
         sequence,
         previous_hash: previous_hash.map(|h| h.to_vec()).unwrap_or_default(),
         author: author.account.to_vec(),
         device: author.device.public().to_vec(),
         created_at,
+        approver: way.map_or_else(Vec::new, |(way, _)| way.public().to_vec()),
+        root_hash: way.map_or_else(Vec::new, |(_, root)| root.to_vec()),
         change: Some(change),
         names_key,
     };
-    author
-        .device
-        .sign(Purpose::CommunityEntry, entry.encode_to_vec())
+    let body = entry.encode_to_vec();
+    let signed = author.device.sign(Purpose::CommunityEntry, body);
+    match way {
+        Some((way, _)) => { way.sign_second(Purpose::CommunityEntry, signed) }
+            .expect("an entry may have a second signature"),
+        None => signed,
+    }
+}
+
+/// What the owner says to offer the community to `to`.
+pub fn offer_to(to: &PublicKey) -> PbChange {
+    PbChange::SetCommunity(pb::SetCommunity {
+        offer_to: Some(to.to_vec()),
+        ..Default::default()
+    })
 }
 
 /// Signs an attestation of the head a member's device holds.

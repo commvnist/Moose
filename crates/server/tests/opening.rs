@@ -76,13 +76,13 @@ async fn with_plans() -> Plans {
         permissions: Permissions::MANAGE_ROLES.0,
         ..Default::default()
     });
-    let entry = admin.entry(owner.signer(), role).await;
+    let entry = admin.approved(&owner, role).await;
     let keepers = admin.submit(entry).await.unwrap().sequence;
     let given = Change::SetMemberRoles(pb::SetMemberRoles {
         member: mallory.id().to_vec(),
         roles: vec![keepers],
     });
-    let entry = admin.entry(owner.signer(), given).await;
+    let entry = admin.approved(&owner, given).await;
     admin.submit(entry).await.unwrap();
     let plans = Change::CreateChannel(pb::CreateChannel {
         name: "plans".into(),

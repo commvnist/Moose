@@ -55,9 +55,9 @@ fn sight(target: Target, who: Option<&Person>, may: bool) -> Change {
 /// What `app` shows the channels and categories as.
 fn shown(app: &App) -> Vec<String> {
     let c = app.engine.shown_community().unwrap();
-    let categories = c.categories.into_values().map(|c| c.name);
+    let categories = c.categories.values().map(|c| c.name.clone());
     categories
-        .chain(c.channels.into_values().map(|c| c.name))
+        .chain(c.channels.values().map(|c| c.name.clone()))
         .collect()
 }
 

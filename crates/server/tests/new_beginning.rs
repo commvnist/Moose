@@ -115,12 +115,12 @@ async fn the_server_takes_a_new_beginning_from_the_owner_alone_and_so_often() {
         let said = beginning::beginnings(head.sequence, &known).remove(0);
         Change::NewBeginning(said)
     };
-    let his_word = his.entry(bob.signer(), says()).await;
+    let his_word = his.approved(&bob, says()).await;
     let refused = his.submit(his_word).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted);
     // Signed by the owner, and handed in once more after it was taken: it
     // changes nothing.
-    let word = client.entry(owner.signer(), says()).await;
+    let word = client.approved(&owner, says()).await;
     client.submit(word.clone()).await.unwrap();
     let head = client.head().await;
     client.submit(word.clone()).await.unwrap();
@@ -131,10 +131,10 @@ async fn the_server_takes_a_new_beginning_from_the_owner_alone_and_so_often() {
         if n % 10 == 0 {
             client = Client::login(&server, &owner).await.0;
         }
-        let word = client.entry(owner.signer(), says()).await;
+        let word = client.approved(&owner, says()).await;
         client.submit(word).await.unwrap();
     }
-    let word = client.entry(owner.signer(), says()).await;
+    let word = client.approved(&owner, says()).await;
     let refused = client.submit(word).await.unwrap_err();
     assert!(refused.message.contains("too often today"), "{refused:?}");
 }

@@ -58,7 +58,7 @@ pub fn login(here: &str, nonce: &[u8], auth: &pb::Auth) -> Option<(PublicKey, Pu
 
 /// How many tokens a payment for `count` of them shows.
 pub fn payment(payment: &pb::TokenPayment, count: usize) -> Option<usize> {
-    sealed::shown(payment, count).map(|tokens| tokens.len())
+    sealed::spend::shown(payment, count).map(|tokens| tokens.len())
 }
 
 pub fn uploader(secret: &[u8]) -> bool {

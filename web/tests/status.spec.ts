@@ -365,7 +365,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
     community: {
       ...{ name: "Book club", root: "", namesKey: null, categories: [], members, roles: [], bans: [], invited: [] },
       ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false },
-      ...{ offeredTo: null, permissions: 1 },
+      ...{ offeredTo: null, deputy: null, permissions: 1 },
       channels: [
         {
           ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },

@@ -70,11 +70,14 @@ pub(super) struct Brought<'a> {
     pub(super) author: &'a PublicKey,
     /// The device that signed it just now; none where it is given back.
     pub(super) device: Option<&'a PublicKey>,
+    /// The password or recovery key that approved it just now, if any did.
+    pub(super) approver: Option<&'a PublicKey>,
 }
 
 /// Takes the steps that an entry brings into what this server holds, by the
 /// rules for every step ([`steps::take`]), and refuses an entry of a device
-/// that its account doesn't list by then, even where the log here is behind.
+/// that its account doesn't list by then, or approved by a password or recovery
+/// key that it has no more, even where the log here is behind.
 ///
 /// An entry given back after a restore may bring steps that don't go with the
 /// chain held here, as its person renewed the account another way since. The
@@ -106,33 +109,49 @@ pub(super) async fn take_brought(
     }
     if let Some(device) = brought.device {
         let held = steps::of(tx, brought.author).await?;
-        if held.is_some_and(|chain| chain.device(device).is_none()) {
+        if { held.as_ref() }.is_some_and(|chain| chain.device(device).is_none()) {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
                 "This device isn't on your account any more. Sign in again on it.",
             )
             .into());
         }
+        let now = crate::gateway::now_seconds();
+        if let (Some(chain), Some(approver)) = (held, brought.approver)
+            && chain.which_way(approver, now).is_none()
+        {
+            return Err(refused(&EntryError::NotAWay).into());
+        }
     }
     Ok(new)
 }
 
-/// Refuses an entry brought by somebody else that a device of `signer` signed
-/// which their account here has no more, even where the log is behind. After a
-/// restore such entries may be from before it left, as they say.
-async fn check_given_device(
+/// Refuses an entry brought by somebody else that a device of `signer` signed,
+/// or a password or recovery key approved, which their account here has no more,
+/// even where the log is behind. After a restore such entries may be from before
+/// it left, as they say.
+async fn check_given_signers(
     tx: &mut PgConnection,
     signer: &PublicKey,
     entry: &pb::CommunityEntry,
 ) -> Result<(), Failure> {
     let device = PublicKey::from_bytes(&entry.device).map_err(|_| ApiError::malformed())?;
     let held = steps::of(&mut *tx, signer).await?;
-    let Some(left) = held.and_then(|chain| chain.removed_at(&device)) else {
+    let Some(chain) = held else {
         return Ok(());
     };
-    let from_before = entry.created_at <= left.saturating_add(CLOCK_SLACK);
+    let approver = PublicKey::from_bytes(&entry.approver).ok();
+    let replaced = approver.is_some_and(|way| chain.which_way(&way, entry.created_at).is_none());
+    let left = chain.removed_at(&device);
+    if left.is_none() && !replaced {
+        return Ok(());
+    }
+    let from_before = left.is_none_or(|left| entry.created_at <= left.saturating_add(CLOCK_SLACK));
     if from_before && db::went_back_within(&mut *tx, steps::COLLECTS_DAYS).await? {
         return Ok(());
+    }
+    if left.is_none() {
+        return Err(refused(&EntryError::NotAWay).into());
     }
     Err(ApiError::new(
         ErrorCode::NotPermitted,
@@ -266,8 +285,9 @@ impl CommunityService {
         let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
             .map_err(|_| ApiError::malformed())?;
         if append.submitted.is_none() {
-            check_given_device(tx, append.signer, &entry).await?;
+            check_given_signers(tx, append.signer, &entry).await?;
         }
+        let approver = PublicKey::from_bytes(&entry.approver).ok();
         let steps = match entry.change {
             Some(Change::Account(account)) => Some(account),
             Some(Change::Join(join)) => Some(pb::Account {
@@ -291,6 +311,7 @@ impl CommunityService {
             backed,
             author: append.author,
             device: append.submitted.map(|(device, _)| device),
+            approver: approver.as_ref(),
         };
         take_brought(tx, brought).await
     }
