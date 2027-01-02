@@ -30,7 +30,7 @@ const channel: Channel = {
 
 const community: View["community"] = {
   name: "", root: "", namesKey: null, channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
-  verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null,
+  verification: "none", automod: [], verifyWait: 0, moderates: false, messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null,
   permissions: 0,
 };
 

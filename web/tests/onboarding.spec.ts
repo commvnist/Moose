@@ -52,6 +52,18 @@ async function agree(page: Page) {
   await page.getByRole("alertdialog").locator(".actions > button").last().click();
 }
 
+/// Gives the password, or what `by` holds, where the app asks for it before
+/// what the button `act` does.
+async function approves(page: Page, act = "Give rights", by: { password?: string; recovery?: string } = {}) {
+  const asked = page.getByRole("dialog").filter({ has: page.getByRole("button", { name: act, exact: true }) }).last();
+  if (by.recovery === undefined) await asked.getByLabel("Your password", { exact: true }).fill(by.password ?? "correct horse battery", { timeout: 30_000 });
+  else {
+    await asked.getByRole("button", { name: "your recovery key" }).click({ timeout: 30_000 });
+    await asked.getByLabel("Recovery key", { exact: true }).fill(by.recovery);
+  }
+  await asked.getByRole("button", { name: act, exact: true }).click();
+}
+
 /// The account's devices in its settings `section` "Devices".
 function devicesIn(section: Locator): Locator {
   return section.getByRole("list", { name: "Your devices" }).getByRole("listitem");
@@ -1817,19 +1829,20 @@ test.describe.serial("a community from its setup link", () => {
       await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name }).first().click();
       return page.getByRole("dialog").getByRole("region", { name: "Ownership" });
     };
-    // Offered with the keyboard alone, by the recovery key Ada saved.
+    // Offered with the keyboard, by the recovery key Ada saved.
     const ownership = await card(owner, "Erin");
     await ownership.getByRole("button", { name: "Hand over…" }).focus();
     await owner.keyboard.press("Enter");
     const asked = owner.getByRole("dialog", { name: "Hand over Book club to Erin?" });
     await expect(asked).toContainText("only Erin can give it back to you");
-    const typed = asked.getByLabel("Your recovery key");
-    await typed.focus();
-    await owner.keyboard.type("not my recovery key");
+    await asked.getByRole("button", { name: "Hand over…" }).focus();
     await owner.keyboard.press("Enter");
-    await expect(asked.getByRole("alert")).toHaveText("That isn't your recovery key.");
-    await typed.fill(ownerRecovery);
+    const way = owner.getByRole("dialog", { name: "Offer the community?" });
+    await expect(way.getByLabel("Your password")).toBeFocused();
+    await owner.keyboard.type("not my password");
     await owner.keyboard.press("Enter");
+    await expect(way.getByRole("alert")).toHaveText("That isn't your account password.", { timeout: 30_000 });
+    await approves(owner, "Offer", { recovery: ownerRecovery });
     await expect(ownership).toContainText("Offered to them");
     const become = erin.getByRole("button", { name: "Become the owner…" });
     await expect(become).toBeVisible({ timeout: 30_000 });
@@ -1837,8 +1850,8 @@ test.describe.serial("a community from its setup link", () => {
     await ownership.getByRole("button", { name: "Take back" }).click();
     await expect(become).toHaveCount(0, { timeout: 30_000 });
     await ownership.getByRole("button", { name: "Hand over…" }).click();
-    await typed.fill(ownerRecovery);
-    await asked.getByRole("button", { name: "Hand over", exact: true }).click();
+    await asked.getByRole("button", { name: "Hand over…" }).click();
+    await approves(owner, "Offer");
     await expect(ownership).toContainText("Offered to them");
     await owner.getByRole("button", { name: "Close" }).click();
 
@@ -1877,13 +1890,23 @@ test.describe.serial("a community from its setup link", () => {
     const erins = await card(erin, "Ada");
     await erins.getByRole("button", { name: "Hand over…" }).click();
     const back = erin.getByRole("dialog", { name: "Hand over Book club to Ada?" });
-    await back.getByLabel("Your recovery key").fill(erinRecovery);
-    await back.getByRole("button", { name: "Hand over", exact: true }).click();
+    await back.getByRole("button", { name: "Hand over…" }).click();
+    await approves(erin, "Offer", { recovery: erinRecovery });
     await expect(erins).toContainText("Offered to them");
     await erin.getByRole("button", { name: "Close" }).click();
     await owner.getByRole("button", { name: "Become the owner…" }).click({ timeout: 30_000 });
     await agree(owner);
     await expect(members.getByRole("button", { name: /Ada.*owner/ })).toBeVisible({ timeout: 30_000 });
+    // Ada names Erin her deputy, which everybody sees, and ends it.
+    const again = await card(owner, "Erin");
+    await again.getByRole("button", { name: "Name…" }).click();
+    await approves(owner, "Name deputy");
+    const seen = erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Erin.*deputy/ });
+    await expect(seen).toBeVisible({ timeout: 30_000 });
+    await again.getByRole("button", { name: "End…" }).click();
+    await approves(owner, "End it");
+    await expect(seen).toHaveCount(0, { timeout: 30_000 });
+    await owner.getByRole("button", { name: "Close" }).click();
     await owner.getByRole("button", { name: "Community settings" }).click();
     await owner.getByRole("button", { name: "Audit log", exact: true }).click();
     const audit = owner.getByRole("list", { name: "Audit log" });
@@ -5999,6 +6022,9 @@ test("an owner makes someone an administrator once others have joined", async ({
     await choose.getByLabel("Member").selectOption({ index: 1 });
     await phones(page, choose, "88-phone-administrator");
     await choose.getByRole("button", { name: "Give role" }).click();
+    // The role is made, and then given.
+    await approves(page);
+    await approves(page);
     await expect(choose).toHaveCount(0, { timeout: 30_000 });
     await expect(setup).toHaveCount(0);
     await page.reload();
@@ -6051,6 +6077,8 @@ test("who becomes an administrator is who the owner pressed for, whatever the co
       const before = entries();
       await gatewayOf(page).evaluate((how) => void ((globalThis as any).__gateway[how] = true), how);
       await give.click();
+      // Making the role gives power; moving one that nobody has doesn't.
+      if (how === "mute") await approves(page);
       if (how === "deaf") await expect.poll(entries).toBe(before + 1);
       else await expect(choose.getByRole("button", { name: "Saving…" })).toBeVisible();
       await gatewayOf(page).evaluate(() => {
@@ -6105,6 +6133,7 @@ test("who becomes an administrator is who the owner pressed for, whatever the co
     await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.deaf = true));
     const before = Number(sql("SELECT count(*) FROM governance_log"));
     await give.click();
+    await approves(page);
     await expect.poll(() => Number(sql("SELECT count(*) FROM governance_log"))).toBe(before + 1);
     await gatewayOf(page).evaluate(() => {
       const g = (globalThis as any).__gateway;
@@ -10884,10 +10913,15 @@ test("the first invite ends after 7 days, and a channel made private is never se
     await page.getByLabel("New role name").fill("Keepers");
     await page.getByRole("button", { name: "Create", exact: true }).click();
     await page.getByRole("button", { name: "Keepers" }).click();
-    for (const name of ["Manage roles", "Manage channels"]) await page.getByRole("checkbox", { name }).check();
+    await page.getByRole("checkbox", { name: "Manage roles" }).check();
+    await approves(page);
+    await expect(page.getByRole("dialog", { name: "Give these rights?" })).toHaveCount(0, { timeout: 30_000 });
+    await page.getByRole("checkbox", { name: "Manage channels" }).check();
     await page.getByRole("button", { name: "Close" }).click();
     await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Eve/ }).click();
     await page.getByRole("checkbox", { name: "Keepers" }).check();
+    await approves(page);
+    await expect(page.getByRole("dialog", { name: "Give these rights?" })).toHaveCount(0, { timeout: 30_000 });
     await page.getByRole("button", { name: "Close" }).click();
     await eve.page.getByRole("button", { name: "Create channel", exact: true }).click({ timeout: 30_000 });
     await eve.page.getByLabel("Channel name").fill("nook");
@@ -10929,9 +10963,13 @@ test("in channels a server let someone open, words wait and a call is left, unti
     await page.getByRole("button", { name: "Create", exact: true }).click();
     await page.getByRole("button", { name: "Keepers" }).click();
     await page.getByRole("checkbox", { name: "Manage roles" }).check();
+    await approves(page);
+    await expect(page.getByRole("dialog", { name: "Give these rights?" })).toHaveCount(0, { timeout: 30_000 });
     await close();
     await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Mallory/ }).click();
     await page.getByRole("checkbox", { name: "Keepers" }).check();
+    await approves(page);
+    await expect(page.getByRole("dialog", { name: "Give these rights?" })).toHaveCount(0, { timeout: 30_000 });
     await close();
     const setPrivate = async (name: string) => {
       await page.getByRole("button", { name: `Edit ${name}` }).click();

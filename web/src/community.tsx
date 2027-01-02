@@ -21,7 +21,7 @@ export function memberWith(community: Community, id: string | null): Member | un
   return id === null ? undefined : community.members.find((m) => m.id === id);
 }
 
-/// How many acts came to no answer: `useLocal` then drops what it shows.
+/// How many acts came to nothing: `useLocal` then drops what it shows.
 let unanswered = 0;
 const waiting = new Set<() => void>();
 const onUnanswered = (listener: () => void) => {
@@ -50,20 +50,20 @@ export function act(client: Client, action: Action & { anew?: true }): Promise<b
 
 async function takes(client: Client, action: Action & { anew?: true }): Promise<boolean> {
   try {
-    return await client.request<boolean>({ op: "act", action });
+    if (await client.request<boolean>({ op: "act", action })) return true;
   } catch (error) {
     say(wordsOf(error));
-    unanswered++;
-    for (const listener of waiting) listener();
-    return false;
   }
+  unanswered++;
+  for (const listener of waiting) listener();
+  return false;
 }
 
 /// A value shown before the change that sets it has come back: starts as
 /// `value` and follows it whenever it changes, so that several quick
 /// edits each build on the one before instead of on what was last applied.
-/// A change refused (`failures` grows) or never answered drops what was
-/// shown back to `value`.
+/// A change refused (`failures` grows), given up by the person or never
+/// answered drops what was shown back to `value`.
 export function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
   const lost = useSyncExternalStore(onUnanswered, () => unanswered);
   const seen = JSON.stringify([value, failures, lost]);

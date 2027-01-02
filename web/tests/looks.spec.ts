@@ -26,7 +26,7 @@ const view = (name: string, channels: Channel[], members: Member[]): View => ({
   ...{ me: who(1), member: true, removed: false, hubClears: true, serverAhead: 0, newestSent: 0 },
   community: {
     ...{ name, root: "", namesKey: null, channels, categories: [], members, roles: [], bans: [], invited: [] },
-    ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
+    ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null },
     ...{ permissions: permissionsOf("manageServer") },
   },
 });

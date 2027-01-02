@@ -2,7 +2,7 @@
 
 import { apply, tell } from "./shared/changes";
 import { cleaners } from "./shared/cleaning";
-import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./shared/protocol";
+import type { CallEvent, Draft, Envelope, GraveKind, Profile, Push, ReplyEnvelope, Request, Screen, WayIn } from "./shared/protocol";
 import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./shared/given";
 import { forgetHadAccount } from "./keep";
 import { replaced } from "./offline";
@@ -17,6 +17,15 @@ import { quietly, say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
+
+/// What the worker asks a way into the account for; `times` grows each time.
+export interface WayAsked {
+  id: string;
+  kind: GraveKind;
+  /// Why the last answer won't do.
+  wrong: string | null;
+  times: number;
+}
 
 export class WorkerError extends Error {
   constructor(
@@ -108,6 +117,8 @@ export class Client {
   /// The app still looks at what is stored here, before it is opened.
   private checking = false;
   private puttingListeners = new Set<() => void>();
+  private asksWay: WayAsked | null = null;
+  private wayListeners = new Set<() => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
   private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
@@ -240,6 +251,9 @@ export class Client {
           quietly((call.startsWith("leaving") ? Promise.resolve(leavingHere(call)) : askKeyStore(call, bytes)).then((answer) => this.request({ op: "systemAnswer", id, answer })));
         } else if (data.type === "clean") {
           this.clean(data);
+        } else if (data.type === "way") {
+          this.asksWay = data.asks && { id: data.id, ...data.asks, times: (this.asksWay?.times ?? 0) + 1 };
+          for (const listener of this.wayListeners) listener();
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.copy);
         } else if (data.type === "leaving") {
@@ -407,6 +421,20 @@ export class Client {
     says: () => this.leaving.says,
     stay: () => this.leaving.stay,
   };
+
+  /// What the worker asks the person's password or recovery key for.
+  readonly wayAsked = {
+    subscribe: (listener: () => void) => {
+      this.wayListeners.add(listener);
+      return () => void this.wayListeners.delete(listener);
+    },
+    now: () => this.asksWay,
+  };
+
+  /// Answers that; null: the person won't.
+  answerWay(id: string, way: WayIn | null) {
+    quietly(this.request({ op: "way", id, way }));
+  }
 
   private leaves(says: string | null, stay: boolean) {
     this.leaving = { says, stay };

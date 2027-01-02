@@ -50,18 +50,17 @@ const WAITS = `Until then ${WAIT}`;
 
 /// What is so for somebody who has nothing to decide.
 function says({ decides, owner, looking, readable, starting, knewLess, notTheOwner }: WentOnState, group: boolean): string {
-  const what = group ? "group" : "community";
   if (looking) return `${BACK} This app is finding out what is missing there. Until then, what you write waits here.`;
   if (!readable)
     return `${BACK} What it holds now doesn't fit what this device knows, and it can't be read here. You can still read what this device has. Ask whoever runs the server. To go on without it, remove it from this app and join again with a new invite.`;
   if (starting) return `${BACK} You started over from there. This app is putting right what you chose: keep it open until this message is gone.`;
-  const denied = notTheOwner ? ` ${notTheOwner} started over from there, but by what this device knows they don't own the ${what}, or did it on a device they removed since, so this app doesn't follow.` : "";
+  const denied = notTheOwner ? ` ${notTheOwner} started over from there, but by what this device knows they ${group ? "don't own the group" : "are neither its owner nor their deputy"}, or did it on a device they removed since, so this app doesn't follow.` : "";
   if (decides === "nobody")
     return group
       ? `${BACK}${denied} Whoever owns this group isn't in it there, so nobody can say how it goes on. You can still read what this device has. To go on writing, start a new group with the same people.`
-      : `${BACK}${denied} Whoever owns this community isn't in it there, so nobody can say how it goes on. You can still read what this device has. Ask whoever runs the server.`;
+      : `${BACK}${denied} Neither its owner nor a deputy of theirs is in it there, so nobody can say how it goes on. You can still read what this device has. Ask whoever runs the server.`;
   if (knewLess) return `${BACK} ${owner} started over from there, but didn't know all that this device does. This app told theirs of it. It goes on here once ${owner} has looked at it. ${WAITS}`;
-  return `${BACK}${denied} ${owner}, who owns this ${what}, has to say how it goes on. ${WAITS}`;
+  return `${BACK}${denied} ${owner} has to say how it goes on${group ? "" : " for everybody"}. ${WAITS}`;
 }
 
 /// A group that nobody can bring to an end: another one with the same people.
@@ -110,7 +109,7 @@ function Decide({ where, state }: { where: string; state: WentOnState }) {
     setBusy(true);
     try {
       if (!(await ask(asks(missing, ticks)))) return;
-      const starts = client.request<boolean>({ op: "startOver", where, id, done: missing.filter(ticks).map((m) => m.id) });
+      const starts = client.request<boolean | null>({ op: "startOver", where, id, done: missing.filter(ticks).map((m) => m.id) });
       orSay(starts);
       if ((await starts.catch(() => true)) === false) say("What is missing there has changed meanwhile. Look at it again.");
     } finally {

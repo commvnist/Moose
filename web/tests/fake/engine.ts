@@ -173,8 +173,12 @@ class Engine {
   name_of(): string | undefined {
     return undefined;
   }
-  act(action: string) {
-    this.out.push(bytes({ acts: JSON.parse(action) }));
+  act(action: string, _now: number, exportKey?: string, recovery?: string) {
+    const by = exportKey ?? recovery;
+    this.out.push(bytes({ acts: JSON.parse(action), ...(by ? { by } : {}) }));
+  }
+  takes_approval(action: string) {
+    return ["createRole", "offerCommunity", "nameDeputy"].includes(JSON.parse(action).kind);
   }
   take_account() {}
   account_of(): string | undefined {
@@ -297,7 +301,8 @@ class Engine {
   /// What a server that went back lacks, as the view names it, until the
   /// person starts over.
   wentOn: { id?: string } | null = null;
-  start_over(id: string, _done: string[]) {
+  start_over(id: string, _done: string[], exportKey?: string, recovery?: string) {
+    if (!exportKey && !recovery) throw new Error("no way given");
     if (!this.wentOn || this.wentOn.id !== id) return false;
     this.wentOn = null;
     this.events.push({ type: "changed" });

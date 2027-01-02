@@ -898,6 +898,18 @@ pub struct Session {
 }
 
 impl Session {
+    fn change_asked(
+        &self,
+        action: &Value,
+    ) -> Result<moose_proto::v1::community_entry::Change, JsError> {
+        match (action["kind"].as_str(), self.engine.community()) {
+            // `{kind: "approve", member}`: lets a member held back by the
+            // approval level take part.
+            (Some("approve"), Some(c)) => manage::approval(c, action),
+            _ => manage::change_of(action),
+        }
+    }
+
     /// The engine, for a call that may change what [`Session::view`] gives.
     /// Sending, reading back and what arrives use the engine itself: they
     /// come with each message, and what they change has an event.
@@ -1845,28 +1857,44 @@ impl Session {
     /// [`manage::change_of`]). A change refused at once comes back as a
     /// `failed` event. With `anew: true` beside its `kind`, one that writes
     /// a name may name a new key while others may hold the older one
-    /// (`mayNameAnew` in the view): only where the person said so.
-    pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
+    /// (`mayNameAnew` in the view): only where the person said so. One that
+    /// gives power ([`Session::takes_approval`]) is approved by the password, by
+    /// its `export_key`, or by the recovery key.
+    #[allow(clippy::needless_pass_by_value)] // what the page hands over
+    pub fn act(
+        &mut self,
+        action: &str,
+        now_ms: f64,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        let change = match (action["kind"].as_str(), self.engine.community()) {
-            // `{kind: "approve", member}`: lets a member held back by the
-            // approval level take part.
-            (Some("approve"), Some(c)) => manage::approval(c, &action)?,
-            // `{kind: "offerCommunity", member, recovery}`.
-            (Some("offerCommunity"), Some(c)) => manage::offer(c, &action, now_ms)?,
-            _ => manage::change_of(&action)?,
-        };
+        let change = self.change_asked(&action)?;
+        let anew = action["anew"].as_bool() == Some(true);
+        if export_key.is_some() || recovery.is_some() {
+            let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+            self.changing()
+                .change_approved(change, way, now_ms as u64, anew);
+            return Ok(());
+        }
         if let moose_proto::v1::community_entry::Change::DeleteMessage(d) = &change
             && let Some(id) = action["id"].as_u64()
         {
             self.changing()
                 .delete_as_moderator(d.channel, id, now_ms as u64);
-        } else if action["anew"].as_bool() == Some(true) {
+        } else if anew {
             self.changing().change_anew(change, now_ms as u64);
         } else {
             self.changing().change(change, now_ms as u64);
         }
         Ok(())
+    }
+
+    /// Whether `action`, as [`Session::act`] takes it, gives power, so that it
+    /// takes the person's password or recovery key.
+    pub fn takes_approval(&self, action: &str) -> Result<bool, JsError> {
+        let action: Value = serde_json::from_str(action).map_err(err)?;
+        Ok(self.engine.takes_approval(&self.change_asked(&action)?))
     }
 
     /// Reports message `id` of `channel` to its moderators, for `reason`
@@ -1943,10 +1971,17 @@ impl Session {
     /// The person starts over from the state of a server that went back to an
     /// older one, as the view's `wentOn` says by `id`, and wants done again what
     /// its lines `done` say. False where that isn't theirs to say, or it says
-    /// something else by now.
+    /// something else by now. Approved as in [`Session::act`].
     #[allow(clippy::needless_pass_by_value)] // what the page hands over
-    pub fn start_over(&mut self, id: &str, done: Vec<String>) -> bool {
-        self.changing().start_over(id, &done)
+    pub fn start_over(
+        &mut self,
+        id: &str,
+        done: Vec<String>,
+        export_key: Option<String>,
+        recovery: Option<String>,
+    ) -> Result<bool, JsError> {
+        let way = account::way_of(export_key.as_deref(), recovery.as_deref())?;
+        Ok(self.changing().start_over(id, &done, way))
     }
 
     /// What `identity` (hex) is called, as in [`Session::view`], also once they
@@ -2365,6 +2400,8 @@ impl Session {
                 "moderates": self.engine.moderates(),
                 // Whom the owner offers the community to, hex.
                 "offeredTo": c.offered_to.as_ref().map(hex),
+                // Who may start over in the owner's place, hex.
+                "deputy": c.deputy.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
             })
         });

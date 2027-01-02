@@ -67,7 +67,7 @@ const screen: Screen = {
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1,
+      messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null, permissions: 1,
     },
   },
   ready: [1, 2],
