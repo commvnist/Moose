@@ -2,21 +2,6 @@
 
 use super::*;
 
-pub(super) const ONLY_NAMES: &str =
-    "only a community has settings besides its name and message timer";
-
-/// Whether `c` sets nothing but what a conversation has too.
-pub(super) fn only_names(c: &pb::SetCommunity) -> bool {
-    let naming = pb::SetCommunity {
-        name: c.name.clone(),
-        sealed_name: c.sealed_name.clone(),
-        names_key_id: c.names_key_id.clone(),
-        message_timer_seconds: c.message_timer_seconds,
-        ..Default::default()
-    };
-    *c == naming
-}
-
 const NOT_SEALED: EntryError =
     EntryError::Invalid("a person's name is sealed, so that members alone read it");
 
@@ -44,8 +29,6 @@ impl Community {
         self.check_meant(signed)?;
         let (entry, _) = open_entry(signed)?;
         match &entry.change {
-            // A mask's proof holds the name, and the replay takes none beside it.
-            Some(PbChange::Join(_)) if self.masks.is_some() => Ok(()),
             Some(PbChange::Join(c)) => check_own_name(&c.sealed_name),
             Some(PbChange::SetNickname(c)) => {
                 if c.nickname != PLACEHOLDER && c.nickname != OTHER_PLACEHOLDER {
@@ -61,10 +44,9 @@ impl Community {
     }
 
     /// Checks a founding entry made now, besides [`Community::found`]: its
-    /// author's name is sealed. Who founds by a mask has it in the proof.
+    /// author's name is sealed.
     pub fn check_founding(signed: &Signed) -> Result<(), EntryError> {
         match open_entry(signed)?.0.change {
-            Some(PbChange::Found(c)) if !c.root.is_empty() => Ok(()),
             Some(PbChange::Found(c)) => check_own_name(&c.sealed_own_name),
             _ => Err(EntryError::NotFounding),
         }
@@ -128,8 +110,19 @@ impl Community {
                 // it, which must not let one of them have its messages
                 // expire: whatever isn't its name is refused, a setting
                 // added later too.
-                if self.is_conversation() && !only_names(c) {
-                    return Err(EntryError::Invalid(ONLY_NAMES));
+                if self.is_conversation() {
+                    let naming = pb::SetCommunity {
+                        name: c.name.clone(),
+                        sealed_name: c.sealed_name.clone(),
+                        names_key_id: c.names_key_id.clone(),
+                        message_timer_seconds: c.message_timer_seconds,
+                        ..Default::default()
+                    };
+                    if *c != naming {
+                        return Err(EntryError::Invalid(
+                            "only a community has settings besides its name and message timer",
+                        ));
+                    }
                 }
                 if let Some(seconds) = c.message_timer_seconds
                     && !self.sets_timer(&author, seconds)
@@ -235,7 +228,6 @@ impl Community {
             Some(
                 PbChange::Leave(_)
                 | PbChange::Account(_)
-                | PbChange::MaskDevices(_)
                 // Judged by the permissions in its channel.
                 | PbChange::DeleteMessage(_),
             )
@@ -407,18 +399,10 @@ impl Community {
         Ok(())
     }
 
-    /// Whether the time of `invite` is over at `now`. Among masks it works through
-    /// the whole day that it names.
-    pub fn is_late(&self, invite: &Invite, now: u64) -> bool {
-        invite.expires_at != 0 && self.by_day(now) > invite.expires_at
-    }
-
     /// Whether whoever made `invite` was removed or banned from this
     /// community since: it lets nobody in then. A group's invites name who
-    /// they are for, whom its owner keeps out apart from who asked them in; but
-    /// not where the members go by masks, and there the replay refuses it too.
+    /// they are for, whom its owner keeps out apart from who asked them in.
     pub fn maker_out(&self, invite: &Invite) -> bool {
-        (self.masks.is_some() || !self.is_conversation())
-            && (invite.maker_removed || self.bans.contains_key(&invite.creator))
+        !self.is_conversation() && (invite.maker_removed || self.bans.contains_key(&invite.creator))
     }
 }

@@ -795,7 +795,7 @@ async fn a_backup_with_copies_of_others_conversations_is_put_back_and_goes_on_al
     .await
     .unwrap();
     let tokens = async || -> i64 {
-        sqlx::query_scalar("SELECT number FROM tokens_ended WHERE id = 1")
+        sqlx::query_scalar("SELECT number FROM tokens_ended")
             .fetch_one(&pool)
             .await
             .unwrap()
@@ -1315,7 +1315,7 @@ async fn all_that_is_stored_is_in_the_list_of_what_the_server_knows() {
 async fn a_restored_server_ends_the_tokens_of_before() {
     let server = TestServer::start().await;
     let number = || async {
-        let number: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended WHERE id = 1")
+        let number: i64 = sqlx::query_scalar("SELECT number FROM tokens_ended")
             .fetch_one(&server.pool)
             .await
             .unwrap();
@@ -1459,7 +1459,7 @@ async fn a_backup_beside_the_server_takes_its_place_without_what_ended_since() {
     const LAST: &str = "SELECT last_value FROM messages_id_seq";
     assert_eq!(number(&beside, SESSIONS).await, 1);
     assert!(number(&beside, "SELECT min(version) FROM vault_versions").await > 1 << 32);
-    assert!(number(&beside, "SELECT number FROM tokens_ended WHERE id = 1").await > 9000);
+    assert!(number(&beside, "SELECT number FROM tokens_ended").await > 9000);
     assert!(number(&beside, LAST).await > number(&live, LAST).await + (1 << 26));
     // The one in use is only read.
     assert_eq!(number(&live, SESSIONS).await, 2);

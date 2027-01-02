@@ -5,7 +5,6 @@ mod accounts;
 mod beginning;
 mod grave;
 mod hashed;
-mod masks;
 mod parted;
 mod shadows;
 mod signers;

@@ -19,7 +19,7 @@ use sqlx::{PgConnection, PgPool};
 
 use super::{notices, renew, sessions};
 use crate::community::CommunityService;
-use crate::delivery::ended::{self, By, Of};
+use crate::delivery::ended;
 use crate::error::{ApiError, ServerError};
 use crate::events::Events;
 use crate::{App, db, push, told};
@@ -290,26 +290,17 @@ pub(crate) async fn take(
         .copied()
         .collect();
     let off = off.into_iter().filter(|d| after.device(d).is_none());
-    let off: Vec<PublicKey> = off.collect();
     let renewed = before
         .as_ref()
         .is_some_and(|b| b.secrets() != after.secrets());
-    // Only an account here has passes that could go on.
-    if name.is_some() && (renewed || !off.is_empty()) {
-        let by = match renewed {
-            true => By::Renewed(&account),
-            false => By::Member(&account),
-        };
-        ended::raise(&mut *tx, Of::Lines, by).await?;
-    }
     if let Some(name) = name.as_ref().filter(|_| renewed) {
         sessions::end_tickets(&mut *tx, name).await?;
     }
     if renewed {
-        ended::raise(&mut *tx, Of::Community, By::Member(&account)).await?;
+        ended::raise(&mut *tx, ended::By::Member(&account)).await?;
     }
     let mut changed = Changed {
-        off,
+        off: off.collect(),
         chain: after,
         common,
         notice: None,

@@ -9,22 +9,17 @@ syntax = "proto3";
 package moose.v1;
 
 import "moose/v1/account.proto";
-import "moose/v1/mask.proto";
 import "moose/v1/signed.proto";
 
 message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
   bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
   bytes author = 3;          // account of the member who made this entry
-  // Unix seconds, as the author's clock saw it. Where members go by masks the
-  // beginning of that day.
-  uint64 created_at = 4;
+  uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
   bytes device = 5;          // key of the author's device that signed this entry
   // The key that made `Signed.second` over this body; empty where nothing did:
   // the author's password's or recovery key's. An entry that gives power or
   // hands the community over counts only with it (moose-core `gives_power`).
-  // Where members go by masks it is the author's root, and stands on the entries
-  // that list keys alone: Found, Join and MaskDevices.
   bytes approver = 6;
   // With an approver: the founding entry's hash, so that their signature counts
   // in this community alone, wherever the entry is shown. A founding entry
@@ -63,7 +58,6 @@ message CommunityEntry {
     Account account = 43;
     NameDeputy deputy = 44;
     NewAddress new_address = 45;
-    MaskDevices mask_devices = 46;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -75,7 +69,7 @@ message CommunityEntry {
   // this key. A step that breaks its rules, or whose author isn't a member
   // before and after the entry, is refused when made and skipped in replay.
   NamesKeyStep names_key = 90;
-  reserved 34, 35, 36, 41, 91;
+  reserved 34, 35, 36, 41, 46, 91;
   reserved "rotate_identity", "change_recovery", "update_identity", "bind_identity", "identity_commitment";
 }
 
@@ -130,10 +124,7 @@ message Found {
   bytes sealed_name = 31;
   // What the founder is called here, as Join.sealed_name.
   bytes sealed_own_name = 32;
-  // Of a conversation whose members go by masks, in place of `steps`: the
-  // founder's root, whose first public key is the mask, and their keys here.
-  bytes root = 40;
-  repeated MaskDevice devices = 41;
+  reserved 40, 41;
 }
 
 // A conversation's entry sets only its name (`name`, `names_key_id`,
@@ -362,8 +353,6 @@ message SetOverwrite {
 
 message CreateInvite {
   bytes code_hash = 1; // SHA-256 of the secret code
-  // Where members go by masks: the beginning of the last day it works, at most
-  // 31 days on, and one use.
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
   bytes invitee = 4;     // an account: only it may join with this invite; empty: anyone
@@ -394,9 +383,7 @@ message Join {
   // link or item carried (moose-core `names`), all of one size. A join without
   // it is refused.
   bytes sealed_name = 12;
-  // Where members go by masks, in place of `steps`: as in Found.
-  bytes root = 40;
-  repeated MaskDevice devices = 41;
+  reserved 40, 41;
 }
 
 message Leave {}

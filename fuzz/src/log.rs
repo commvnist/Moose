@@ -529,11 +529,11 @@ fn speaks_for_its_author(before: &Community, after: &Community, signed: &Signed)
         }
     }
     // A device is one member's.
-    let listed = after.members.values().map(|m| m.account.devices().count());
+    let listed = after.members.values().map(|m| m.account.devices().len());
     let apart: BTreeSet<_> = after
         .members
         .values()
-        .flat_map(|m| m.account.devices())
+        .flat_map(|m| m.account.devices().keys())
         .collect();
     assert_eq!(listed.sum::<usize>(), apart.len(), "two have one device");
 }

@@ -313,7 +313,7 @@ pub(crate) async fn wake(
                 return Err(ApiError::not_permitted().into());
             }
             let allowance = match shown {
-                Needs::Talk => crate::delivery::fair_use::by_line(Class::Wake, false),
+                Needs::Talk => crate::delivery::fair_use::wakes_in_talks(),
                 _ => crate::delivery::fair_use::wakes_here(community.space()),
             };
             let taken = allowance.take(&mut tx, &session.identity, 1.0).await;

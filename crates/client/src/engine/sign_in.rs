@@ -158,7 +158,6 @@ impl Engine {
         }
         self.outbox.sealing_reached();
         self.tokens_ended(ready.tokens_ended);
-        self.lines_ended(ready.lines_ended);
         self.compare_heads(ready.head.as_ref());
         if ready.lost_given {
             self.lost_was_given();

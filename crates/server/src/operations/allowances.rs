@@ -48,33 +48,17 @@ pub(crate) enum What {
     Joins = 10,
     Downloads = 11,
     Publications = 12,
-    LinesEnded = 20,
-    LinesEndedByRenewal = 21,
-    Talks = 22,
-    NewTalks = 23,
-    Begun = 24,
-    InboxItems = 25,
     Wakes = 26,
     Pins = 27,
     WakesHere = 28,
 }
 
 impl What {
-    /// Those that take a day to refill.
-    const DAILY: [What; 5] = [
-        What::Joins,
-        What::LinesEnded,
-        What::LinesEndedByRenewal,
-        What::Begun,
-        What::InboxItems,
-    ];
-
     /// How long it takes to refill from empty, seconds.
     fn refill(self) -> f64 {
-        if Self::DAILY.contains(&self) {
-            24.0 * HOUR
-        } else {
-            HOUR
+        match self {
+            What::Joins => 24.0 * HOUR,
+            _ => HOUR,
         }
     }
 }
@@ -224,10 +208,10 @@ pub(crate) async fn expire(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM allowances
          WHERE full_at <= now() OR full_at > now() + 2 * make_interval(
-             secs => CASE WHEN what = ANY($1) THEN $2 ELSE $3 END)",
+             secs => CASE WHEN what = $1 THEN $2 ELSE $3 END)",
     )
-    .bind(What::DAILY.map(|what| what as i16).to_vec())
-    .bind(24.0 * HOUR)
+    .bind(What::Joins as i16)
+    .bind(What::Joins.refill())
     .bind(HOUR)
     .execute(pool)
     .await?;

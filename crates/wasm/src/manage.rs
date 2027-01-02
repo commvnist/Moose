@@ -494,7 +494,7 @@ pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
                 "removed"
             } else if i.max_uses != 0 && i.uses >= i.max_uses {
                 "used"
-            } else if c.is_late(i, now) {
+            } else if i.expires_at != 0 && now > i.expires_at {
                 "expired"
             } else {
                 "open"
@@ -597,7 +597,6 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::SetNickname(c) => ("changed the name of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::Account(c) => ("changed the account of", Some(c.account.clone())),
-                Change::MaskDevices(_) => ("changed their devices", None),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)

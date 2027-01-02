@@ -1,7 +1,6 @@
 //! The gateway: one WebSocket per device, carrying protobuf frames. Here are
-//! the places and limits of its connections; [`signed`] runs them, [`line`]
-//! those that say no account, [`frames`] reads and writes, [`answers`] does
-//! what is asked.
+//! the places and limits of its connections; [`signed`] runs them, [`frames`]
+//! reads and writes, [`answers`] does what is asked.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -19,15 +18,12 @@ use crate::limits::{Limiter, Place, Places};
 
 mod answers;
 mod frames;
-mod line;
 mod signed;
 
 pub use frames::Replies;
 pub(crate) use frames::To;
 #[cfg(feature = "fuzzing")]
 pub(crate) use frames::sized;
-pub use line::{Lines, upgrade as upgrade_line};
-pub(crate) use signed::still_listed;
 pub use signed::upgrade;
 
 /// What each connection keeps for reading, for as long as it is open: most
@@ -244,15 +240,6 @@ impl SocketPlaces {
         };
         held.recount(self, ip, member)?;
         Ok(held)
-    }
-
-    /// The places of its network alone, for a connection that says nobody's
-    /// name.
-    fn of_network(&self, ip: IpAddr) -> Option<[Place<String>; 2]> {
-        Some([
-            self.by_network.take(prefix(ip))?,
-            self.by_site.take(site(ip))?,
-        ])
     }
 
     fn non_member(&self, ip: IpAddr) -> Option<[Place<String>; 2]> {

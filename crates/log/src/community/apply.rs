@@ -1,7 +1,5 @@
 //! What an entry changes.
 
-use moose_identity::proof::DAY;
-
 use super::hashed::held;
 use super::*;
 
@@ -256,9 +254,7 @@ impl Community {
                     && self.sets_timer(&author, seconds)
                 {
                     if self.message_timer != 0 {
-                        // Sent at any time of that day, among masks.
-                        let day = self.masks.as_ref().map_or(0, |_| DAY);
-                        let last = cx.time.saturating_add(day + u64::from(self.message_timer));
+                        let last = cx.time.saturating_add(self.message_timer.into());
                         self.timed_until = self.timed_until.max(last);
                     }
                     self.message_timer = seconds;
@@ -756,9 +752,8 @@ impl Community {
                         None => {}
                     }
                     if invite.revoked
-                        || self.is_late(invite, cx.time)
+                        || (invite.expires_at != 0 && cx.time > invite.expires_at)
                         || (invite.max_uses != 0 && invite.uses >= invite.max_uses)
-                        || (self.masks.is_some() && self.maker_out(invite))
                     {
                         return Err(EntryError::Invalid("the invite is no longer valid"));
                     }
@@ -775,7 +770,6 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
-                self.note_mask(&account);
                 self.been_members.insert(author, ());
                 self.gone.remove(&author);
                 self.members.insert(
@@ -801,9 +795,6 @@ impl Community {
                     return Err(EntryError::Invalid("the owner cannot leave"));
                 }
                 let effect = self.drop_member(author, false, cx.time);
-                if self.masks.is_some() {
-                    self.end_invites_of(&author);
-                }
                 if author == self.owner {
                     self.pass_ownership();
                 }
@@ -931,7 +922,6 @@ impl Community {
                 self.relist(&who, Some(&was));
                 Ok(Effect::MemberChanged(who))
             }
-            PbChange::MaskDevices(c) => self.change_mask(cx, &c),
             PbChange::HubMove(_) | PbChange::LostBranch(_) | PbChange::ReplicaSet(_) => Err(
                 EntryError::Invalid("a log stays on its server, which keeps no copies elsewhere"),
             ),
