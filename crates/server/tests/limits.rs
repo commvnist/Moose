@@ -13,7 +13,7 @@ use common::*;
 use moose_core::account::Suite;
 use moose_server::gateway::now_seconds;
 use opaque_ke::ClientRegistration;
-use serde_json::{Value, json};
+use serde_json::json;
 
 fn url(server: &TestServer, path: &str) -> String {
     format!("http://{}{path}", server.addr)
@@ -981,7 +981,6 @@ async fn subscribe(server: &TestServer, session: &str, endpoint: &str) {
 async fn one_account_s_devices_never_hold_up_another_s_pushes() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.push_any_endpoint = true).await;
-    let http = reqwest::Client::new();
     let (mut many, one) = (Person::new(), Person::new());
     // An account with as many devices as it can have, each pushed through a
     // service that never answers in time.
@@ -994,21 +993,11 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
         make_home_account(&server, person, name).await;
     }
     let (slow, mut slow_asked) = push_service(Duration::from_secs(60)).await;
-    let mut wakes = Vec::new();
+    let mut sessions = Vec::new();
     for device in &devices {
         let made = session_of_device(&server, "many", device).await;
         subscribe(&server, &made, &slow).await;
-        let wake: Value = http
-            .post(url(&server, "/v1/push/tokens"))
-            .bearer_auth(made)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let token = B64.decode(wake["token"].as_str().unwrap()).unwrap();
-        wakes.push((token, moose_server::push::Kind::Message));
+        sessions.push(made);
     }
 
     let (fast, mut asked) = push_service(Duration::ZERO).await;
@@ -1018,9 +1007,10 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
         &fast,
     )
     .await;
-    moose_server::push::wake_tokens(&server.app, &wakes)
-        .await
-        .unwrap();
+    for session in &sessions {
+        let kind = moose_server::push::Kind::Message;
+        assert!(common::tags::push_by(&server.app, session, [1; 16], kind).await);
+    }
     tokio::time::timeout(Duration::from_secs(5), slow_asked.recv())
         .await
         .expect("the slow service is asked too");
@@ -1028,7 +1018,7 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
     server
         .app
         .push
-        .wake_account(&server.pool, "one", moose_server::push::Kind::Message)
+        .wake_account(&server.app, "one", moose_server::push::Kind::Message)
         .await;
     let at = tokio::time::timeout(Duration::from_secs(30), asked.recv())
         .await

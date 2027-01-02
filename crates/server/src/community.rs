@@ -153,35 +153,6 @@ impl Views {
     }
 }
 
-/// Whom a community message mentions, for waking devices.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Mentioned {
-    /// @everyone, by a sender who may.
-    Everyone,
-    /// These members.
-    These(std::collections::BTreeSet<PublicKey>),
-}
-
-/// Whose mentions wake devices.
-#[derive(Clone, Copy)]
-pub enum Mentioner<'a> {
-    Known(&'a PublicKey),
-    /// An unnamed member, whose mention token says whom they may name.
-    Sealed(MayMention),
-}
-
-/// What a sealed message's mention token pays for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MayMention {
-    /// It has none.
-    #[default]
-    NoOne,
-    /// Members, and members of roles anyone may mention.
-    Named,
-    /// Also @everyone, and members of any role.
-    Everyone,
-}
-
 /// A group of text channels as it stands.
 pub struct GroupView {
     pub channels: std::collections::BTreeSet<Id>,
@@ -1238,16 +1209,6 @@ impl CommunityService {
             .collect()
     }
 
-    /// Whether waking all that `wake` names takes the right to mention
-    /// everyone (moose-client `mentions::needs_all`).
-    pub async fn needs_mention_all(&self, wake: &pb::Wake) -> bool {
-        let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| {
-            let open = |r: &Id| c.roles.get(r).is_none_or(|role| role.mentionable);
-            wake.everyone || !wake.roles.iter().take(100).all(open)
-        })
-    }
-
     /// Whether `member` may attach files in some channel now.
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
         use moose_log::permissions::Permissions;
@@ -1321,63 +1282,6 @@ impl CommunityService {
                     .contains(moose_log::permissions::Permissions::MANAGE_MESSAGES)
             })
             .collect()
-    }
-
-    /// Who a message from `sender` in `channel` mentions, by the wake
-    /// hints it carries (design 0011): the identities named, members of
-    /// the roles named that are mentionable or that `sender` may mention,
-    /// and everyone when `sender` may mention @everyone there. A sealed
-    /// message mentions those its mention token pays for. Readers are not checked here; the
-    /// caller wakes readers only. `None` for a conversation, whose every
-    /// message wakes.
-    pub async fn mentioned(
-        &self,
-        sender: Mentioner<'_>,
-        channel: Id,
-        wake: &pb::Wake,
-        now: u64,
-    ) -> Option<Mentioned> {
-        use moose_log::permissions::Permissions;
-        let guard = self.state.read().await;
-        let c = guard.as_ref()?;
-        if c.is_conversation() {
-            return None;
-        }
-        let may = match sender {
-            Mentioner::Known(sender) => c
-                .channel_permissions(sender, channel, now)
-                .contains(Permissions::MENTION_EVERYONE),
-            Mentioner::Sealed(MayMention::NoOne) => {
-                return Some(Mentioned::These(Default::default()));
-            }
-            Mentioner::Sealed(MayMention::Named) => false,
-            Mentioner::Sealed(MayMention::Everyone) => true,
-        };
-        if wake.everyone && may {
-            return Some(Mentioned::Everyone);
-        }
-        let roles: std::collections::BTreeSet<Id> = wake
-            .roles
-            .iter()
-            .take(100)
-            .copied()
-            .filter(|r| c.roles.get(r).is_some_and(|role| may || role.mentionable))
-            .collect();
-        let mut named: std::collections::BTreeSet<PublicKey> = wake
-            .identities
-            .iter()
-            .take(100)
-            .filter_map(|i| PublicKey::from_bytes(i).ok())
-            .collect();
-        if !roles.is_empty() {
-            named.extend(
-                c.members
-                    .iter()
-                    .filter(|(_, m)| m.roles.iter().any(|r| roles.contains(r)))
-                    .map(|(k, _)| *k),
-            );
-        }
-        Some(Mentioned::These(named))
     }
 
     /// Whether `channel` has a call: a voice channel, or in a

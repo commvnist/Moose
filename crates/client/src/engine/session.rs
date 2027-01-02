@@ -151,7 +151,12 @@ impl Engine {
             (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
                 self.out.tell(Event::HostState(h));
             }
-            (Pending::SetWake, Reply::Ok(_)) => {}
+            (Pending::SetTags, Reply::TagsSet(set)) => {
+                if !self.wake.left(set) {
+                    return Err(ClientError::Malformed);
+                }
+            }
+            (Pending::WakeTags(_), Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -167,9 +172,11 @@ impl Engine {
             Pending::CreateSpace => self.out.tell(Event::SpaceRefused { message: e.message }),
             // The next one is sent a minute later.
             Pending::KeepOpen => {}
-            // A server that doesn't take it (an older one) gives this
-            // device no wakes until it connects again.
-            Pending::SetWake => self.out.tell(Event::WakeRefused { message: e.message }),
+            Pending::SetTags => {
+                self.wake.not_left();
+                self.out.tell(Event::WakeRefused { message: e.message });
+            }
+            Pending::WakeTags(text) => self.not_woken(*text, code),
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.set_fetching_entries(false);
                 // The server's word takes no device off: a step may, and is

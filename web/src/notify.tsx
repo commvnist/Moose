@@ -1,7 +1,7 @@
 // System notifications: shown by the page for what arrives while it isn't
 // looked at, and by the service worker (sw/sw.js) for pushes that wake it
-// with the app closed. Pushes carry no content: they name only a wake
-// token, which the worker maps to a place's name (design 0011). In the
+// with the app closed. Pushes carry no content: they name only the tag
+// that woke this device, which the worker maps to a place's name (design 0011). In the
 // Android app, the app itself does both (phonePush.ts).
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
@@ -650,11 +650,12 @@ export function NotificationSettings({ client }: { client: Client }) {
       )}
       {!blocked && <NotifyWay client={client} />}
       <p className="fine">
-        To notify you while the app is closed, this server is told which channels and threads you chose. It isn't told which
-        threads you write in or which library items you publish in: to hear of those with the app closed, turn that on in their own notifications.
+        To notify you while the app is closed, this device leaves tags with your server that don't tell it which channels, roles or
+        threads they are for. It leaves none for a thread just because you wrote in it, nor for what you publish in a
+        library: to hear of those with the app closed, turn that on in their own notifications.
       </p>
-      {notify?.on && notify.push?.on && notify.refused.length > 0 && (
-        <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>
+      {notify?.on && notify.push?.on && notify.refused && (
+        <p className="fine">Your server didn't take what this device is to be told of, so what you chose last may not reach it while {APP} is closed.</p>
       )}
       {hint && (
         <p className="fine" id="notify-off">

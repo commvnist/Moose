@@ -30,6 +30,8 @@ const FIXED_CONTROL_BATCH: usize = 1;
 const FIXED_RARE_BATCH: usize = 1;
 /// MENTION tokens fetched then.
 const FIXED_MENTION_BATCH: usize = 2;
+/// WAKE_HERE tokens fetched then: one for the texts of some seconds.
+const FIXED_WAKE_BATCH: usize = 4;
 /// PIN tokens fetched then for each channel whose messages this person manages.
 const FIXED_PIN_BATCH: usize = 2;
 /// REPORT tokens fetched then. The server gives a member few in an hour, and an
@@ -359,13 +361,16 @@ impl Outbox {
     }
 
     /// The fixed batches: for texts, of each channel this device may send
-    /// sealed in; for deletions, of each it reads; for files and mentions,
-    /// wherever it may use them; for release sets, of each library it may
+    /// sealed in; for deletions, of each it reads; for files, mentions and
+    /// waking, wherever it may use them; for release sets, of each library it may
     /// publish in; and a pass of each kind for each group it reads. All
     /// whether or not it ever does, so that fetching says nothing.
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = self.pass_batches();
         batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
+        if around.community().is_some_and(|c| !c.is_conversation()) {
+            batches.push((0, Class::WakeHere, FIXED_WAKE_BATCH));
+        }
         batches.push((0, Class::Report, FIXED_REPORT_BATCH));
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));

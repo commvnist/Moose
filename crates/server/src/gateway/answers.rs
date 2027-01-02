@@ -305,24 +305,24 @@ pub(super) async fn handle(
                 )
                 .await
             {
-                Ok((accepted, _)) => {
-                    crate::push::after_message(
-                        app,
-                        community,
-                        crate::community::Mentioner::Known(&session.identity),
-                        &m,
-                        now_seconds(),
-                    )
-                    .await;
+                Ok(accepted) => {
+                    app.missed.stored(accepted.server_time);
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::SetWake(w) => match crate::push::set_wake(app, community, session, &w).await {
-            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+        Request::SetTags(t) => match crate::tags::set(app, session, &t, now_seconds()).await {
+            Ok(set) => to.reply(id, Reply::TagsSet(set)),
             Err(f) => to.failure(id, f),
         },
+        Request::WakeTags(w) => {
+            let asker = crate::tags::Asker::Signed(session);
+            match crate::tags::wake(app, community, asker, &w, now_seconds()).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
         Request::CreateUpload(c) => {
             match app
                 .media

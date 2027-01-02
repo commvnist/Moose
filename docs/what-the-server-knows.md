@@ -307,12 +307,23 @@ What is said and shown in a call is encrypted between the devices.
 These are filled only for devices that have notifications on for when the app
 is closed. What is pushed doesn't say who wrote or what.
 
+- Each device leaves numbers that say nothing by themselves, for four weeks at a
+  time, and is woken where a text comes with one of them. The apps work them out
+  from keys that the server doesn't have. A text in the server's own community
+  names them without saying who wrote it, some seconds after the text.
+- **Which devices a text wakes, the server sees,** and so whose. Devices that left
+  the same number hear of the same thing, and one that only a single account
+  left stands for that person: by these the server can guess who reads what and
+  who is mentioned. It isn't told.
+- It isn't told who is mentioned of those who don't have these notifications on.
+- In slow mode, in conversations and for bots, it sees who wakes the others, and
+  doesn't keep it.
+
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `push_subscriptions` | `session`, `endpoint`, `p256dh`, `auth`, `updated_at` | Where a signed-in device gets its notifications: the address at its push service, which shows whose service it is, and the keys to encrypt them for it. | Notifications are turned off, the push service says that it is gone, or with the sign-in. |
-| `push_tokens` | `id`, `hash`, `session`, `created_at` | That a device has itself woken for a community or conversation here, and since when. | With the sign-in. Only the last 2,000 are kept. |
-| `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, of which kind, and since when. | The phone has it, or a day. |
-| `push_wakes` | `space`, `device`, `token`, `level`, `places`, `updated_at` | Which devices to wake for a space: the server their account is on, what they want to hear of, and which channels and threads they chose, muted or follow. | They turn it off, or 30 days after the device last connected. |
+| `push_subscriptions` | `session`, `endpoint`, `p256dh`, `auth`, `updated_at`, `reminded` | Where a signed-in device gets its notifications: the address at its push service, which shows whose service it is, and the keys to encrypt them for it. Also when it was last asked to be opened, as its numbers run out. | Notifications are turned off, the push service says that it is gone, or with the sign-in. |
+| `push_waiting` | `session`, `place`, `kind`, `id`, `at` | That a notification waits for an Android phone that connects to this server itself, by which number, of which kind, and since when. | The phone has it, or a day. |
+| `wake_tags` | `tag`, `session`, `needs`, `urgent`, `period` | The numbers a signed-in device left, for which four weeks, whether a text, a mention or @everyone is needed to wake it by each, and whether that should sound at once. How many there are goes up in steps, with made-up ones among them. | With the sign-in, when notifications are turned off, or when the four weeks are over. |
 | `push_vapid` | `id`, `secret` | The server's own key towards push services. | For ever. It names nobody. |
 
 ## Reports

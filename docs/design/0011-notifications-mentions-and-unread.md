@@ -4,6 +4,8 @@
 
 > **Parts removed since 0.19.0.** No conversation is relayed through a home any more: a device sets its wake at the conversation's own server, over its own connection. No conversation moves or is copied to another server. What follows on these is how it was.
 
+> **Devices are woken by tags since 0.20.0** ([record 0011](../adr/0011-content-free-push-wakes.md)). `SetWake`, its levels and places, `/v1/push/tokens`, `push_tokens`, `push_wakes` and the `Wake` of a text are gone. A device leaves tags with `SetTags` and a text is followed by `WakeTags`; the table is `wake_tags`. A push's `t` is the tag. What counts as a mention, the levels and how often a device is pushed are as below.
+
 - Status: approved (2026-12-15, under the owner's delegation: "Go with your recommendation"; three plan reviews)
 - Owner: Nick
 - Approvers: Nick (delegated: "Go with your recommendation", and merging, releasing and deploying preapproved, 2026-12-15)

@@ -14,7 +14,6 @@ import type {
   Screen,
   ThreadRef,
   View,
-  WakeLevel,
 } from "../shared/protocol";
 import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
@@ -28,19 +27,8 @@ import type { Problem } from "../problem";
 /// sent unpadded.
 export type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number; width?: number; height?: number };
 
-/// A place whose server can wake this device.
-export interface Wakeful {
-  /// What became of this device's wake here since it last signed in: to be
-  /// asked for, asked for at a level, or not to be had. Absent before that.
-  wakeAsked?: "due" | WakeLevel | "failed";
-  /// What the latest ask told: the level, and the chosen places as JSON.
-  wakeTold?: { level: string; places: string };
-  /// The name last kept for its pushes.
-  wakeName?: string;
-}
-
 /// One server's session and connection.
-export interface Conn extends Wakeful {
+export interface Conn {
   host: string;
   session: Session | null;
   /// Whether `session` came from a snapshot, so signs in only.
@@ -124,7 +112,7 @@ export interface OpenThread {
 }
 
 /// A conversation's session, on its host's connection.
-export interface Space extends Wakeful {
+export interface Space {
   key: string;
   host: string;
   space: string;
@@ -184,7 +172,7 @@ export interface Space extends Wakeful {
 }
 
 /// A community's or conversation's session, as its kept messages need it.
-export interface Keeper extends Wakeful {
+export interface Keeper {
   session: Session | null;
   screen: Pick<Screen, "messages" | "pending" | "earlier" | "spans"> & { view: View | null };
   /// The session whose kept messages were shown, so a new one shows them

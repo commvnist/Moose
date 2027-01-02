@@ -34,8 +34,8 @@ import "moose/v1/community.proto";
 // any other a conversation hosted beside it. A connection signs in once
 // (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
-  reserved 15, 37, 38, 39, 40, 90, 91;
-  reserved "publish_identity", "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports";
+  reserved 15, 37, 38, 39, 40, 50, 90, 91;
+  reserved "publish_identity", "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports", "set_wake";
   uint64 request_id = 1;
   uint64 space = 2;
   oneof request {
@@ -65,7 +65,6 @@ message ClientFrame {
     ClaimCommit claim_commit = 34;
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
-    SetWake set_wake = 50;
     SetReportKey set_report_key = 60;
     GetReportKeys get_report_keys = 61;
     SubmitReport submit_report = 62;
@@ -92,6 +91,8 @@ message ClientFrame {
     OpenLine open_line = 160;
     OpenSpaces open_spaces = 161;
     GetProfiles get_profiles = 170;
+    SetTags set_tags = 171;
+    WakeTags wake_tags = 172;
   }
   reserved 80;
 }
@@ -676,10 +677,6 @@ message SendMessage {
   // attached before, and started less than 23 hours ago, else NOT_FOUND.
   // Needs Attach Files as well as Send Messages.
   repeated bytes attachments = 6;
-  // Whom the text mentions, so the server can wake their devices (SetWake).
-  // Not stored or logged. A non-control message only. A sealed message
-  // wakes those it names only with `mention_payment`.
-  Wake wake = 20;
   // Server-side indexes, so a thread or the pin lists list with one
   // GetHistory. Readers place messages by their sealed content alone.
   // `thread`: the root's id, 0 for the channel itself; it must name a
@@ -700,12 +697,8 @@ message SendMessage {
   // Since 0.14 also signed in, with an empty one for each file this
   // identity uploaded signed in.
   repeated bytes attach_secrets = 31;
-  // Sealed only, since 0.14: one more token, beside `payment`, for waking
-  // those `wake` names. MENTION wakes members, and members of roles anyone
-  // may mention; MENTION_ALL also @everyone and members of any role.
-  // Without it a sealed message is stored and wakes no one by `wake`.
-  TokenPayment mention_payment = 32;
-  reserved 40;
+  reserved 20, 32, 40, 52;
+  reserved "wake", "mention_payment", "quiet";
   // What lets this message's sender, and nobody else, have the server
   // delete it later: SHA-256("moose.v1 delete-tag" || secret), where
   // `secret` is made from the sender's account secret and the message's ref
@@ -727,9 +720,6 @@ message SendMessage {
   // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
   // sent one named: only that device's member deletes it, signed in.
   repeated Deletion deletes = 61;
-  // It shows nothing (it only carries a key), so it wakes no device. A
-  // server from before this wakes them as for any message.
-  bool quiet = 52;
   // How long the server keeps its copy, in seconds from now, 1 to
   // 31,543,200 and rounded up to the full hour; 0: it stays. A message's
   // own is its SealedBody.disappears_after; an edit or reaction has what is
@@ -760,46 +750,64 @@ message Deletion {
   bytes secret = 2; // 32 bytes
 }
 
-// The mentions a message's text names (design 0011). Identities and roles
-// that can't read the channel are ignored; roles that aren't mentionable,
-// and `everyone`, count only when the sender has Mention @everyone there.
-// None count in a sealed message, whose sender the server doesn't know.
-message Wake {
-  repeated bytes identities = 1; // ≤ 100, 32 bytes each
-  repeated uint64 roles = 2;     // ≤ 100
-  bool everyone = 3;
+// -- Waking closed apps ------------------------------------------------------
+//
+// A tag is 16 bytes that whoever may hear of something works out, of a person,
+// a role, everyone, a channel's texts or a thread, under a key that only the
+// community's members hold and that changes every 28 days (moose-crypto
+// `wake`). A device leaves the tags it is to be woken by; who writes names the
+// tags of what they wrote. The server finds the one in the other and knows of
+// neither what it stands for.
+
+// What has to be shown to wake a device by a tag.
+enum WakeNeed {
+  WAKE_NEED_UNSPECIFIED = 0; // nothing wakes by it: see WakeTag.needs
+  WAKE_NEED_TEXT = 1;        // a member who may write
+  WAKE_NEED_TALK = 2;        // a member of a conversation
+  WAKE_NEED_MENTION = 3;     // who may mention people
+  WAKE_NEED_EVERYONE = 4;    // who may mention everyone
 }
 
-// Wakes this device by a push when a message here should notify it while it
-// isn't connected. Replaces the device's earlier one in this space; an empty token removes
-// it. NOT_PERMITTED for a device that isn't a member's here; MALFORMED for
-// a token that isn't 40 bytes.
-message SetWake {
-  bytes token = 1; // from the home's POST /v1/push/tokens
-  WakeLevel level = 2;
-  // The channels this device chose a level of their own for, and the
-  // threads it follows or not; at most 200 of each, else MALFORMED. They
-  // replace those given before.
-  repeated ChannelWake channels = 3;
-  repeated ThreadWake threads = 4;
+message WakeTag {
+  bytes tag = 1; // 16 bytes
+  // UNSPECIFIED: a request that names this tag wakes the device by none of its
+  // others, but for urgent ones: a thread turned off in a channel of which the
+  // device hears everything.
+  WakeNeed needs = 2;
+  // Goes though another push went just before, as one for a mention does
+  // anyway.
+  bool urgent = 3;
+  uint32 period = 4; // of 28 days since 1970, in which it is good
 }
 
-message ChannelWake {
-  uint64 channel = 1;
-  WakeLevel level = 2;
+// Changes the tags this device is woken by, of all spaces together: signed in,
+// space 0. `before`: the SHA-256 of those the device takes to be here
+// (moose-crypto `wake::digest`). Where it isn't of those, nothing is changed.
+// So one with `before` of what it wants, and nothing else, asks whether that is
+// here. At most 2048 in all.
+message SetTags {
+  bytes before = 1;
+  repeated WakeTag add = 2;
+  repeated bytes drop = 3;
 }
 
-message ThreadWake {
-  uint64 channel = 1;
-  uint64 thread = 2; // the root's id
-  bool follow = 3;   // false: not followed, though the device would by itself
+message TagsSet {
+  bool kept = 1;
+  repeated WakeTag stands = 2; // where not kept: those that are here
 }
 
-enum WakeLevel {
-  WAKE_LEVEL_UNSPECIFIED = 0; // as MENTIONS
-  WAKE_LEVEL_MENTIONS = 1;    // mentions and @everyone; in a conversation, every message
-  WAKE_LEVEL_ALL = 2;         // every message
-  WAKE_LEVEL_NONE = 3;        // none: as an empty token
+// Wakes the devices that left one of `tags`, for one text, a while after it was
+// sent. Without a session it pays with a token: WAKE_HERE shows TEXT, MENTION
+// shows MENTION, MENTION_ALL shows EVERYONE. Signed in it has no payment and
+// `shows` is judged by who asks, as the token would be given.
+message WakeTags {
+  repeated bytes tags = 1; // 1 to 50, all different
+  // MessageAccepted.server_time of the text: a connected device that said
+  // something since has it.
+  uint64 at = 2;
+  WakeNeed shows = 3;
+  uint64 channel = 4; // of EVERYONE: where they may; else 0
+  TokenPayment payment = 5;
 }
 
 message MessageAccepted {
@@ -1063,6 +1071,7 @@ message Response {
     LineOpen line_open = 160;
     SpacesOpened spaces_opened = 161;
     Profiles profiles = 170;
+    TagsSet tags_set = 171;
   }
   reserved 80;
 }
@@ -1072,8 +1081,8 @@ message Response {
 // A member fetches anonymous tokens while signed in and spends them on
 // requests that carry no session: POST https://{server}/v1/sealed with an
 // encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload,
-// GetHistory, OpenSet, GetSets, DropSet, SubmitReport or GetProfiles) as the
-// body, answered with an encoded ServerFrame holding its
+// GetHistory, OpenSet, GetSets, DropSet, SubmitReport, GetProfiles or WakeTags)
+// as the body, answered with an encoded ServerFrame holding its
 // Response. Its request_id is 0, as a count would tell which requests come
 // from one device, and MALFORMED with any other. Apps send neither a cookie
 // nor an Authorization header, and the server looks at neither.
@@ -1085,8 +1094,8 @@ message Response {
 // each batch the member is entitled to now,
 // exactly as a signed-in request is judged (SEND: may send in `channel`;
 // SEND_FILES: and attach files; CONTROL: this device reads `channel`;
-// UPLOAD, channel 0: may attach files in some channel; MENTION, channel 0:
-// a member not timed out; MENTION_ALL: may send in `channel` and mention
+// UPLOAD, channel 0: may attach files in some channel; MENTION and WAKE_HERE
+// (19), channel 0: a member not timed out; MENTION_ALL: may send in `channel` and mention
 // everyone there; READ: this device reads `channel`; READ_OLDER: and may
 // read its history; PIN: may send in `channel` and manage its messages;
 // REPORT, channel 0: a member, also one timed out). A bot gets READ,
@@ -1097,7 +1106,8 @@ message Response {
 // allowances signed-in requests spend (4 KiB each to the store allowance;
 // UPLOAD 1 MiB each to the media allowance, more as the space for files
 // fills; MENTION and MENTION_ALL to 30 an hour, both together; PIN to 60 an
-// hour; READ and READ_OLDER to 200 an hour, both together). Of REPORT there are
+// hour; WAKE_HERE to 1200 an hour; READ and READ_OLDER to 200 an hour, both
+// together). Of REPORT there are
 // 10 in an hour and no more, and those again, up to 30, where `rights` or
 // `ended` rose and ended the ones before.
 // READ and READ_OLDER tokens aren't spent: each is a pass, shown with every
@@ -1147,9 +1157,9 @@ message BlindedPlaces {
 message TokenBatch {
   // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD, 5 MENTION, 6 MENTION_ALL,
   // 7 READ, 8 READ_OLDER, 9 PIN, 10 PUBLISH, 11 UPLOAD_LARGE, 12 REPORT,
-  // 13 LINE, 14 TALK, 15 BEGIN, 16 INBOX, 17 WAKE, 18 READ_TALK
+  // 13 LINE, 14 TALK, 15 BEGIN, 16 INBOX, 17 WAKE, 18 READ_TALK, 19 WAKE_HERE
   uint32 class = 1;
-  uint64 channel = 2;          // 0 for UPLOAD, MENTION and REPORT, and for READ in a conversation
+  uint64 channel = 2;          // 0 for UPLOAD, MENTION, REPORT and WAKE_HERE, and for READ in a conversation
   repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
 }
 

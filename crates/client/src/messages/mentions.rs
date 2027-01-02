@@ -1,23 +1,28 @@
 //! Mentions in a text's body, as the app writes them: `<@{account id in
 //! hex}>` names a member, `<@&{role id}>` a role, and `@everyone` and
 //! `@here` (whole words) their groups. The body is encrypted with the rest
-//! of the message; the server learns only the wake hints made here, so it
-//! can wake the devices of those named (design 0011). `@here` names who is
-//! online, whose devices need no waking, so it makes no hint.
+//! of the message, and the server isn't told whom it names: those are woken by
+//! tags that say nothing to it (`crate::wake`). `@here` names who is online,
+//! whose devices need no waking, so it makes no hint.
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
-use moose_proto::v1 as pb;
 
-/// Hints for at most this many identities and roles each, as the server
-/// reads no more.
+/// At most this many people and roles of one text are woken.
 const MOST: usize = 100;
 
-/// The wake hints `body` makes, or `None` when it mentions no one a hint
-/// could wake.
-pub fn wake_hints(body: &str) -> Option<pb::Wake> {
-    let mut wake = pb::Wake::default();
+/// Whom a text names, each once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub identities: Vec<[u8; 32]>,
+    pub roles: Vec<Id>,
+    pub everyone: bool,
+}
+
+/// Whom `body` names, or `None` when it mentions no one to wake.
+pub fn wake_hints(body: &str) -> Option<Named> {
+    let mut wake = Named::default();
     let mut rest = body;
     while let Some(at) = rest.find("<@") {
         rest = &rest[at + 2..];
@@ -41,15 +46,8 @@ pub fn wake_hints(body: &str) -> Option<pb::Wake> {
     (wake.everyone || !wake.identities.is_empty() || !wake.roles.is_empty()).then_some(wake)
 }
 
-/// Whether waking all that `wake` names takes the right to mention everyone:
-/// it names @everyone, or a role not everyone may mention.
-pub fn needs_all(c: &Community, wake: &pb::Wake) -> bool {
-    let open = |r: &Id| c.roles.get(r).is_none_or(|role| role.mentionable);
-    wake.everyone || !wake.roles.iter().all(open)
-}
-
 /// Whether a message `sender` wrote in `channel` mentions `me`, by the
-/// rules the server wakes by: `me` named, or a role `me` holds named that
+/// rules others are woken by: `me` named, or a role `me` holds named that
 /// is mentionable or that `sender` may mention, or `@everyone` or `@here`
 /// from a sender who may mention everyone there. In a conversation any
 /// mention of `me`, `@everyone` or `@here` counts. One's own message
@@ -69,11 +67,7 @@ pub fn mentions_me(
     let Some(wake) = wake_hints(body) else {
         return here && (c.is_conversation() || may_mention_everyone(c, sender, channel, now));
     };
-    if wake
-        .identities
-        .iter()
-        .any(|i| i.as_slice() == me.as_bytes())
-    {
+    if wake.identities.contains(me.as_bytes()) {
         return true;
     }
     if c.is_conversation() {
@@ -102,13 +96,15 @@ pub(crate) fn may_mention_everyone(
 }
 
 /// 64 hex digits as 32 bytes: an account's id as mentions write it.
-pub fn hex32(text: &str) -> Option<Vec<u8>> {
+pub fn hex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
         return None;
     }
-    (0..32)
-        .map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok())
-        .collect()
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(bytes)
 }
 
 /// Whether `word` stands in `text` with no letter, accent, digit or `_` just
@@ -131,7 +127,7 @@ mod tests {
         let erin = "ab".repeat(32);
         let body = format!("hi <@{erin}> and <@&42>, <@{erin}> again, @everyone");
         let wake = wake_hints(&body).unwrap();
-        assert_eq!(wake.identities, vec![vec![0xab; 32]]);
+        assert_eq!(wake.identities, vec![[0xab; 32]]);
         assert_eq!(wake.roles, vec![42]);
         assert!(wake.everyone);
     }

@@ -92,11 +92,10 @@ async fn a_session_names_the_device_that_signed_in() {
 async fn a_device_in_use_stays_signed_in_and_a_copied_sign_in_ends() {
     let two = Two::new().await;
     let http = &two.http;
-    let row =
-        "SELECT id FROM account_sessions WHERE token_hash = (SELECT session FROM push_tokens)";
+    let row = "SELECT id FROM account_sessions WHERE id = (SELECT session FROM wake_tags)";
     sqlx::query(
-        "INSERT INTO push_tokens (id, hash, session, created_at)
-         VALUES ('\\x0000000000000001', $1, $1, now())",
+        "INSERT INTO wake_tags (tag, session, needs, urgent, period)
+         SELECT gen_random_uuid(), id, 1, false, 0 FROM account_sessions WHERE token_hash = $1",
     )
     .bind(hash_of(&two.phone))
     .execute(&two.server.pool)

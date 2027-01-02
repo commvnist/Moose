@@ -20,7 +20,7 @@ const screen = {
   },
 } as unknown as Screen;
 
-const off: NotifyState = { on: false, text: true, levels: {}, push: null, refused: [] };
+const off: NotifyState = { on: false, text: true, levels: {}, push: null, refused: false };
 const KEY = "B".repeat(87);
 const ENDPOINT = "https://push.example/up";
 

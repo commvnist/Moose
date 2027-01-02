@@ -278,6 +278,15 @@ or before isn't carried over by it: install anew.
   still guess: [what the server knows](docs/what-the-server-knows.md) says how.
   The limits stay as they are. If you have uploaded a lot within an hour, the
   rest waits and goes on by itself. A library file can be 45,000 MB at most.
+- **The server isn't told any more whom a message mentions,** nor which channels
+  and threads you hear of while the app is closed. Your device leaves numbers
+  that say nothing by themselves, and is woken by those. The server still sees
+  which devices a message wakes:
+  [what the server knows](docs/what-the-server-knows.md#notifications).
+- **A device that isn't opened for weeks** is asked with a notification to be
+  opened before its numbers run out, after four to eight weeks. Without that it
+  would hear of nothing any more while the app is closed.
+- What you muted for a while still arrives with the app closed, without a sound.
 - The server isn't told any more which library items you made or published in.
   To hear of new versions of those while the app is closed, turn that on in the
   item's own notifications.
