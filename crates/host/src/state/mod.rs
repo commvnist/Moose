@@ -252,8 +252,10 @@ pub struct Swap {
 pub struct Nights {
     /// When it last looked for a new version at night.
     pub last: Option<Moment>,
-    /// How many nights in a row a call put it off.
+    /// Nights in a row on which a call put the new version off.
     pub put_off: u32,
+    /// It waits for a call to end, tonight.
+    pub waits: bool,
     /// When a backup was last made because its owner pressed the button.
     pub button: Option<Moment>,
 }
@@ -281,6 +283,9 @@ pub struct State {
     pub update_failed: Option<Version>,
     pub backup: Backups,
     pub nights: Nights,
+    /// The SHA-256 of a private server's next link, which works already and isn't
+    /// the one it gives out yet.
+    pub next_link: Option<String>,
     /// Restarts of parts that are stuck, by service.
     pub tries: BTreeMap<String, Tries>,
     /// What the next person at the keyboard is told, once.

@@ -713,6 +713,7 @@ impl Databases for MadeUp {
     }
     fn copy(&self, from: &str, to: &str) -> Done {
         self.database(&format!("copy {from} to {to}"), |w| {
+            no_server(w);
             if w.disk.full {
                 return Err(Fault::new(Kind::Full, "No space left on the disk"));
             }
@@ -741,7 +742,7 @@ impl Databases for MadeUp {
             name: Some(name.to_string()),
         }))
     }
-    fn drop(&self, name: &str) -> Done {
+    fn remove(&self, name: &str) -> Done {
         self.database(&format!("drop {name}"), |w| {
             w.docker.databases.remove(name);
             Ok(())
@@ -753,6 +754,7 @@ impl Databases for MadeUp {
             .map(|(from, to)| format!("{from} to {to}"))
             .collect();
         self.database(&format!("rename {}", names.join(", ")), |w| {
+            no_server(w);
             let mut after = w.docker.databases.clone();
             for (from, to) in pairs {
                 let content = after.remove(*from).ok_or_else(|| no_database(from))?;
@@ -776,6 +778,18 @@ impl Databases for MadeUp {
 
 fn no_database(name: &str) -> Fault {
     Fault::new(Kind::Gone, format!("There is no database {name}"))
+}
+
+/// A server that runs while its database becomes another one writes into
+/// whichever it finds.
+fn no_server(w: &mut World) {
+    if w.docker
+        .of_service("moosed")
+        .is_some_and(|c| c.part.running)
+    {
+        w.leaks
+            .push("a server ran while its database changed".into());
+    }
 }
 
 impl MadeUp {

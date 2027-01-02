@@ -164,7 +164,7 @@ impl Databases for RealDatabases {
         ];
         self.docker.exec_taking(&self.container()?, &args)
     }
-    fn drop(&self, name: &str) -> Done {
+    fn remove(&self, name: &str) -> Done {
         self.first(&format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE);",
             plain(name)?

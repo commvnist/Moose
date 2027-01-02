@@ -372,7 +372,7 @@ pub trait Databases: Send + Sync {
     /// Takes a dump into an empty database. Any error ends it.
     fn load(&self, name: &str) -> Done<Box<dyn Out>>;
     /// Ends its connections first. Not there is fine.
-    fn drop(&self, name: &str) -> Done;
+    fn remove(&self, name: &str) -> Done;
     /// From, to: all of them or none, in this order. Ends the connections to
     /// them first.
     fn rename(&self, pairs: &[(&str, &str)]) -> Done;
