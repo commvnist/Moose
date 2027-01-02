@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -19,15 +19,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
-use moose_core::address::{Address, suggest_name};
 use moose_core::bot_commands::{self, CommandSecret};
+use moose_core::chain::{AccountState, StepDraft, consent};
 use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
-use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_core::keys::{PublicKey, SigningKey, random_bytes};
 use moose_core::names;
 use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
-use moose_proto::v1::Signed;
+use moose_proto::v1::{self as pb, DeviceKind};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -41,8 +40,6 @@ use post::{Post, Step};
 const LOCK_FILE: &str = "lock";
 /// The state file in the state folder.
 pub const STATE_FILE: &str = "bot.json";
-/// The host part of every bot's address: bots have no account at a server.
-pub const BOT_HOST: &str = "bot.invalid";
 /// Pauses between connection attempts: 1 s, doubling to 30 s.
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 const RECONNECT_MOST: Duration = Duration::from_secs(30);
@@ -90,20 +87,25 @@ pub enum BotError {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     name: String,
-    identity: String,
     device: String,
-    recovery: String,
+    /// The bot's account (`moose.v1.Account`), base64url.
+    account: String,
     command_secret: String,
     forward_secret: String,
-    /// The identity document and device certificate, base64url.
-    document: String,
-    certificate: String,
     commands: Vec<(String, String)>,
     /// The engine's snapshot, base64url, once it has run.
     engine: Option<String>,
     /// The secret path a private server's addresses start with.
     #[serde(default)]
     door: Option<String>,
+}
+
+/// The bot's keys, as the state file's text stands for.
+struct Parts {
+    device: SigningKey,
+    account: AccountState,
+    command: CommandSecret,
+    forward: [u8; 32],
 }
 
 /// A bot's keys and its engine's saved state.
@@ -191,9 +193,8 @@ fn seed(text: &str) -> Option<[u8; 32]> {
 }
 
 impl State {
-    /// Makes a bot named `name` in `dir`: new identity, device, recovery,
-    /// command and forward keys, and an identity document at
-    /// `<name>@bot.invalid`. Refuses a folder that already holds one.
+    /// Makes a bot named `name` in `dir`: new device, command and forward keys,
+    /// and an account that this device alone has, for good. Refuses a folder that already holds one.
     pub fn init(dir: &Path, name: &str) -> Result<Self, BotError> {
         if !valid_bot_name(name) {
             return Err(BotError::BadName);
@@ -202,35 +203,21 @@ impl State {
         if path.exists() {
             return Err(BotError::Exists(path));
         }
-        let identity = SigningKey::generate();
         let device = SigningKey::generate();
-        let recovery_seed: [u8; 32] = random_bytes();
-        let recovery = RecoveryKey::from_seed(recovery_seed);
-        let certificate = issue_device_certificate(&identity, device.public(), "Bot", 1);
-        let address = Address::parse(&format!("{}@{BOT_HOST}", suggest_name(name)))
-            .expect("a suggested name is a valid address name");
-        let document = sign_document(
-            &identity,
-            &DocumentContent {
-                recovery: recovery.public(),
-                address,
-                display_name: name.to_owned(),
-                devices: vec![certificate.clone()],
-                revoked: vec![],
-                version: 1,
-            },
-        );
+        // Dated at the beginning of time: no clock has to be right for it.
+        let first = StepDraft::begin(1, |draft| {
+            let agrees = consent(draft.account(), &device);
+            draft.add(&device.public(), agrees, vec![], DeviceKind::Bot)
+        });
+        let account = AccountState::begin(&first).expect("made as the rules say");
         let state = Self {
             dir: dir.to_owned(),
             saved: Saved {
                 name: name.to_owned(),
-                identity: B64.encode(identity.to_seed()),
                 device: B64.encode(device.to_seed()),
-                recovery: B64.encode(recovery_seed),
+                account: B64.encode(account.to_proto(0).encode_to_vec()),
                 command_secret: B64.encode(*CommandSecret::generate().to_bytes()),
                 forward_secret: B64.encode(random_bytes::<32>()),
-                document: B64.encode(document.encode_to_vec()),
-                certificate: B64.encode(certificate.encode_to_vec()),
                 commands: vec![],
                 engine: None,
                 door: None,
@@ -303,40 +290,35 @@ impl State {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn parts(
-        &self,
-    ) -> Option<(
-        SigningKey,
-        SigningKey,
-        CommandSecret,
-        [u8; 32],
-        Signed,
-        Signed,
-    )> {
+    fn parts(&self) -> Option<Parts> {
         let s = &self.saved;
-        Some((
-            SigningKey::from_seed(&seed(&s.identity)?),
-            SigningKey::from_seed(&seed(&s.device)?),
-            CommandSecret::from_bytes(seed(&s.command_secret)?),
-            seed(&s.forward_secret)?,
-            Signed::decode(B64.decode(&s.document).ok()?.as_slice()).ok()?,
-            Signed::decode(B64.decode(&s.certificate).ok()?.as_slice()).ok()?,
-        ))
+        let account = pb::Account::decode(B64.decode(&s.account).ok()?.as_slice()).ok()?;
+        let parts = Parts {
+            device: SigningKey::from_seed(&seed(&s.device)?),
+            account: AccountState::replay(&account.steps).ok()?,
+            command: CommandSecret::from_bytes(seed(&s.command_secret)?),
+            forward: seed(&s.forward_secret)?,
+        };
+        let lists = parts.account.device(&parts.device.public()).is_some();
+        lists.then_some(parts)
+    }
+
+    fn checked(&self) -> Parts {
+        self.parts().expect("checked at load")
     }
 
     pub fn name(&self) -> &str {
         &self.saved.name
     }
 
-    /// The bot's identity key.
+    /// The id of the bot's account.
     pub fn identity(&self) -> PublicKey {
-        self.parts().expect("checked at load").0.public()
+        *self.checked().account.account()
     }
 
     /// The secret that signs forwarded messages (HMAC-SHA256), as hex.
     pub fn forward_secret(&self) -> String {
-        hex(&self.parts().expect("checked at load").3)
+        hex(&self.checked().forward)
     }
 
     /// Sets the commands the card lists, each `(name, description)`.
@@ -374,14 +356,19 @@ impl State {
     }
 
     /// The bot's card, as the code an admin pastes to add it: its
-    /// identity document, name, command key and commands, signed by its
+    /// account, name, command key and commands, signed by its
     /// device.
     pub fn card(&self) -> String {
-        let (_, device, command, _, document, _) = self.parts().expect("checked at load");
+        let Parts {
+            device,
+            account,
+            command,
+            ..
+        } = self.checked();
         B64.encode(
             sign_card(
                 &device,
-                document,
+                account.signed(),
                 &self.saved.name,
                 command.public(),
                 &self.saved.commands,
@@ -395,15 +382,14 @@ impl State {
             let bytes = B64.decode(snapshot).map_err(|e| e.to_string())?;
             return Engine::restore(&bytes, server_name).map_err(|e| e.to_string());
         }
-        let (identity, device, _, _, document, certificate) =
-            self.parts().expect("checked at load");
+        let Parts {
+            device, account, ..
+        } = self.checked();
         let keys = Keys {
-            // A bot is one device and renews nothing: its key is all it has.
-            secrets: Secrets::first(identity.to_seed()),
-            identity,
+            // Kept with the engine's state from here on.
+            secrets: Secrets::generate(),
             device,
-            document,
-            certificate,
+            account: Arc::new(account),
         };
         Engine::new(keys, server_name, Intent::SignIn).map_err(|e| e.to_string())
     }
@@ -611,7 +597,11 @@ async fn run_connected(
                 .map_err(|e| BotError::BadState(dir.join(STATE_FILE), e))?
         }
     };
-    let (_, _, secret, forward_key, _, _) = state.parts().expect("checked at load");
+    let Parts {
+        command: secret,
+        forward: forward_key,
+        ..
+    } = state.checked();
     let me = state.identity();
     let (done, given) = mpsc::unbounded_channel();
     let mut receipts = Receipts {
@@ -1270,7 +1260,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let mut engine = state.engine("chat.example").unwrap();
         let (incoming, mut heard) = mpsc::unbounded_channel();
-        let secret = state.parts().unwrap().2;
+        let secret = state.checked().command;
         let mut session = Session {
             engine: &mut engine,
             secret: &secret,
