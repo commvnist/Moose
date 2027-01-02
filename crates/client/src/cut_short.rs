@@ -7,6 +7,7 @@ use moose_core::keys::{Purpose, SigningKey};
 
 use super::*;
 use crate::engine::tests::engine;
+use crate::groups::place::tests::hand_out;
 use crate::names::names_keys::{Read, channel};
 use crate::requests::failed::tests::{failure, told};
 use crate::signing::sign_entry;
@@ -742,10 +743,16 @@ fn a_start_that_another_beat_leaves_the_keys_this_device_had() {
         let ch = r.e.groups_mut().keys_mut(channel);
         *ch.kept_keys_mut() = kept.clone();
         ch.set_left_out(keys > 0);
+        // The server gave this device the turn to start it.
+        let head = r.log().head_sequence;
+        r.e.groups_mut().claim_granted(channel, head);
         match at {
             0 => r.e.start_group(channel).unwrap(),
             _ => r.e.restart_group(channel, at).unwrap(),
         }
+        let owner = r.owner_key();
+        hand_out(&mut r, &[&owner]);
+        assert!(r.e.slots()[&channel].sent_commit().is_some(), "at {at}");
         let given = r.e.slots()[&channel].group().as_ref().unwrap();
         let held = |k: &HeldKey| given.holds_key(channel, k.epoch, &k.key);
         assert!(kept.iter().all(held), "at {at}");

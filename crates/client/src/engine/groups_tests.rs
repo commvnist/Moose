@@ -9,7 +9,7 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
 
 use crate::groups::place::OutAt;
-use crate::groups::place::tests::{asked_by_a_reader, four};
+use crate::groups::place::tests::{asked_by_a_reader, four, hand_out, package_of};
 use crate::names::names_keys::{Read, channel};
 use crate::signing::first_certificate;
 use crate::*;
@@ -199,7 +199,8 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
     let (mut r, them) = four();
     let slot = r.channel;
     let (mut theirs, _) = asked_by_a_reader(&mut r, &them);
-    r.admit(&SigningKey::generate());
+    let who = SigningKey::generate();
+    r.admit(&who);
     let head = r.e.current_readers(slot).unwrap().head.sequence;
     let me = r.e.device().device_key();
     *r.e.slots_mut().get_mut(&slot).unwrap().ranked_mut() = Some((head, vec![me]));
@@ -212,14 +213,18 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
     r.answer(|p| matches!(p, Pending::Lease { .. }), lease);
     assert_eq!(said(&mut r), ["GetCommits 1 from 1"]);
     in_step(&mut r, slot);
+    assert_eq!(said(&mut r), ["ClaimKeyPackage"]);
+    hand_out(&mut r, &[&who]);
     assert_eq!(said(&mut r), ["SubmitCommit 1 at 1 under 9"]);
 
     // The other's change reaches the server first.
     let other = them[1].device();
     let readers = r.e.current_readers(slot).unwrap();
     let epoch = theirs.epoch();
+    let new = first_device(&who).public();
+    let package = |d: &PublicKey| (*d == new).then(|| package_of(&who));
     let commit = other
-        .reconcile(&mut theirs, &readers, &|_| None, false)
+        .reconcile(&mut theirs, &readers, &package, false)
         .unwrap()
         .unwrap();
     let stale = Reply::Error(pb::Error {
@@ -235,6 +240,7 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
             epoch,
             commit: commit.commit,
             head_sequence: readers.head.sequence,
+            has_welcome: true,
             ..Default::default()
         }],
         ..Default::default()
