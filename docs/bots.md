@@ -29,8 +29,13 @@ settings below are refused.
 
 ## Running a bot
 
-Build the `moose-bot` program from this repository (`cargo build
---release -p moose-bot`; it is `target/release/moose-bot`), then:
+For Linux on x86-64, each release has the program ready:
+`moose-bot-linux-amd64` on the
+[releases page](https://github.com/commvnist/Moose/releases)
+([checking it](releases.md#checking-an-app-you-downloaded)). Save it as
+`moose-bot` and make it executable (`chmod +x moose-bot`). Elsewhere, build
+it from this repository (`cargo build --release -p moose-bot`; it is
+`target/release/moose-bot`). Then:
 
 ```sh
 moose-bot init --name Weather          # its keys, in ./moose-bot
@@ -110,6 +115,61 @@ The bot reconnects by itself after a dropped connection: after 1 second,
 then waiting twice as long each time, up to 30 seconds. If it can't go on, the
 program ends with a code other than 0, also while its input is held open: have
 a service manager start it again.
+
+## Posting from a script or a monitoring tool
+
+`moose-bot post` sends one message and ends:
+
+```sh
+moose-bot post --server chat.example.com --channel alerts "Disk almost full"
+df -h | moose-bot post --server chat.example.com --channel alerts
+moose-bot post --server chat.example.com --channel alerts --file report.txt
+```
+
+It ends with 0 once the server has taken the message. Otherwise it ends with
+another code and says why on standard error: a channel the bot can't read, no
+right to send there, a message too long, or a server it couldn't reach. It
+gives up after 60 seconds (`--timeout <seconds>` changes that) and doesn't try
+that message again later; have your script do so if it matters. `--channel`
+takes the channel's name, or its id where two have one name. A text that
+begins with `--` goes on standard input.
+
+Make a bot for this as [above](#running-a-bot) and grant it Send Messages in
+the channels it posts to. `--state <dir>` names its folder, and `--door <file>`
+is for a private server, as for `run`. One folder serves one program at a time:
+`post` waits for another `post` to end, but can't use the folder of a bot that
+is running. Send through that bot's `--json` input, or make a second bot.
+
+Don't run the bot on the machine your Moose server is on. A bot holds the keys
+of the channels it reads, so whoever has root where it runs can read what those
+channels hold, and on the server's machine that would undo the encryption.
+
+Some services can only call a web address. Put a small program beside the bot
+that takes the call and hands the text on, for example:
+
+```python
+import http.server, os, subprocess
+
+SECRET = os.environ["HOOK_SECRET"]  # long and random; part of the address
+
+class Hook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("content-length", 0))
+        if self.path != "/" + SECRET or not 0 < length <= 4000:
+            self.send_error(404)
+            return
+        posted = subprocess.run(
+            ["moose-bot", "post", "--server", "chat.example.com",
+             "--channel", "alerts"],
+            input=self.rfile.read(length))
+        self.send_response(204 if posted.returncode == 0 else 502)
+        self.end_headers()
+
+http.server.HTTPServer(("127.0.0.1", 8090), Hook).serve_forever()
+```
+
+It posts the request's body as it comes; take the field you want out of it
+first where the service sends JSON. Put it behind a proxy that serves HTTPS.
 
 ## Webhooks
 

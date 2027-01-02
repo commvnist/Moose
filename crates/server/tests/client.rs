@@ -12368,6 +12368,82 @@ async fn noted(dir: &std::path::Path, message: &moose_bot::Incoming) {
     }
 }
 
+#[tokio::test]
+async fn a_bot_posts_one_text_and_says_why_one_cannot_go() {
+    use moose_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| {
+        matches!(e, moose_bot::Incoming::Ready { .. })
+    })
+    .await;
+    bot_reads(&mut owner_peer, &dir, card, general, P::VIEW_CHANNEL).await;
+    let config = moose_bot::Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: None,
+    };
+    let post = |channel: &str, text: String| {
+        let (dir, config, channel) = (dir.clone(), config.clone(), channel.to_owned());
+        async move {
+            let within = Duration::from_secs(60);
+            let posted = moose_bot::post(&dir, config, &channel, &text, within).await;
+            posted.map_err(|e| e.to_string())
+        }
+    };
+    // While the bot runs from the same folder.
+    let busy = moose_bot::post(
+        &dir,
+        config.clone(),
+        "general",
+        "hello",
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(busy, Err(moose_bot::BotError::Running(_))));
+    drop(outgoing);
+    task.await.unwrap().unwrap();
+
+    let refused = alongside(&mut owner_peer, post("general", "hello".into())).await;
+    assert!(refused.unwrap_err().contains("may not send"));
+    let none = alongside(&mut owner_peer, post("nowhere", "hello".into())).await;
+    assert!(none.unwrap_err().contains("no channel nowhere"));
+
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    let grant = Change::EditBot(pb::EditBot {
+        bot: moose_bot::State::load(&dir)
+            .unwrap()
+            .identity()
+            .as_bytes()
+            .to_vec(),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: may.0,
+        }],
+        card: None,
+    });
+    assert!(owner_peer.engine.change(grant, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    let before = stored_messages(&server, general).await;
+    let long = alongside(&mut owner_peer, post("general", "x".repeat(200_000))).await;
+    assert!(long.unwrap_err().contains("too long"));
+    // By name and by id, one after the other though asked at once.
+    let both = async {
+        tokio::join!(
+            post("#general", "disk full\n".into()),
+            post(&general.to_string(), "disk fine".into())
+        )
+    };
+    let (first, second) = alongside(&mut owner_peer, both).await;
+    first.unwrap();
+    second.unwrap();
+    owner_peer.text(general, "disk full").await;
+    owner_peer.text(general, "disk fine").await;
+    assert_eq!(stored_messages(&server, general).await, before + 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A way to `server`'s gateway that keeps back each request for history,
 /// as if the connection ended before it was answered.
 async fn gateway_without_history(server: &TestServer) -> String {

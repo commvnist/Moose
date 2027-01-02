@@ -1,9 +1,12 @@
 //! moose-bot: sets up and runs a Moose bot.
 
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use moose_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run, sender_in_words};
+use moose_bot::{
+    Config, Handing, Incoming, Outgoing, State, parse_command, post, run, sender_in_words,
+};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
@@ -25,6 +28,12 @@ Usage:
       --door <file>, for a private server: the file holds the link its owner
       gave, https://<server>/<...>/, which other programs' lists of what
       runs would show here. Needed once; the bot keeps it in <dir>.
+  moose-bot post --server <domain[:port]> --channel <name or id> [--file <path>] [--timeout <seconds>]
+                 [--door <file>] [--state <dir>] [<text>]
+      Posts one message and ends: <text>, or what the file holds, or else
+      what comes on standard input. Ends with 0 once the server has taken
+      it, and otherwise says why on standard error. Gives up after
+      --timeout seconds (60). --gateway works as for run.
   moose-bot forward-secret [--state <dir>]
       Prints, as hex, the 32-byte key --forward signs with, for the
       receiving end: decode the hex and key the HMAC with those bytes.
@@ -40,7 +49,14 @@ struct Args {
     forward: Option<String>,
     door: Option<PathBuf>,
     json: bool,
+    channel: Option<String>,
+    file: Option<PathBuf>,
+    timeout: Option<u64>,
+    text: Option<String>,
 }
+
+/// The most read of a file or standard input: far past what a message holds.
+const READ_MOST: u64 = 1 << 20;
 
 fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = raw.next().ok_or("say which command")?;
@@ -54,6 +70,10 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         forward: None,
         door: None,
         json: false,
+        channel: None,
+        file: None,
+        timeout: None,
+        text: None,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().ok_or(format!("{flag} needs a value"));
@@ -66,6 +86,17 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--forward" => args.forward = Some(value()?),
             "--door" => args.door = Some(PathBuf::from(value()?)),
             "--json" => args.json = true,
+            "--channel" => args.channel = Some(value()?),
+            "--file" => args.file = Some(PathBuf::from(value()?)),
+            "--timeout" => {
+                let seconds = value()?.parse().ok().filter(|s| (1..=86_400).contains(s));
+                args.timeout = Some(seconds.ok_or("--timeout takes seconds, 1 to 86400")?);
+            }
+            text if args.command == "post" && !text.starts_with("--") => {
+                if args.text.replace(text.to_owned()).is_some() {
+                    return Err("post takes the text as one argument: quote it".into());
+                }
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -124,6 +155,31 @@ async fn go(args: Args) -> Result<(), String> {
             println!("{}", state.card());
             Ok(())
         }
+        "post" => {
+            let server = args.server.ok_or("post needs --server <domain>")?;
+            let channel = args.channel.ok_or("post needs --channel <name or id>")?;
+            let text = match (args.text, args.file) {
+                (Some(_), Some(_)) => return Err("give post a text or --file, not both".into()),
+                (Some(text), None) => text,
+                (None, Some(file)) => std::fs::File::open(&file)
+                    .and_then(read_text)
+                    .map_err(|e| format!("{} can't be read: {e}", file.display()))?,
+                (None, None) => read_text(std::io::stdin())
+                    .map_err(|e| format!("Standard input can't be read: {e}"))?,
+            };
+            if let Some(file) = args.door {
+                keep_door(&args.state, &file)?;
+            }
+            let config = Config {
+                server,
+                gateway: args.gateway,
+                forward: None,
+            };
+            let within = Duration::from_secs(args.timeout.unwrap_or(60));
+            post(&args.state, config, &channel, &text, within)
+                .await
+                .map_err(|e| e.to_string())
+        }
         "forward-secret" => {
             let state = State::load(&args.state).map_err(|e| e.to_string())?;
             println!("{}", state.forward_secret());
@@ -132,10 +188,7 @@ async fn go(args: Args) -> Result<(), String> {
         "run" => {
             let server = args.server.ok_or("run needs --server <domain>")?;
             if let Some(file) = args.door {
-                let link = std::fs::read_to_string(&file)
-                    .map_err(|e| format!("{} can't be read: {e}", file.display()))?;
-                let mut state = State::load(&args.state).map_err(|e| e.to_string())?;
-                state.set_door(&link).map_err(|e| e.to_string())?;
+                keep_door(&args.state, &file)?;
             }
             let config = Config {
                 server,
@@ -170,6 +223,23 @@ async fn go(args: Args) -> Result<(), String> {
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}")),
     }
+}
+
+fn keep_door(state: &Path, file: &Path) -> Result<(), String> {
+    let link = std::fs::read_to_string(file)
+        .map_err(|e| format!("{} can't be read: {e}", file.display()))?;
+    let mut state = State::load(state).map_err(|e| e.to_string())?;
+    state.set_door(&link).map_err(|e| e.to_string())
+}
+
+/// The text of `from`, which must be UTF-8.
+fn read_text(from: impl std::io::Read) -> std::io::Result<String> {
+    let mut text = String::new();
+    from.take(READ_MOST + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > READ_MOST {
+        return Err(std::io::Error::other("it is too long for a message"));
+    }
+    Ok(text)
 }
 
 /// Reads JSON lines from stdin, each an [`Outgoing`]; ends the run at end

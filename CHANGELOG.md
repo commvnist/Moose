@@ -13,6 +13,9 @@ can't open the community's files with the new server.
 
 ### Added
 
+- `moose-bot post` sends one message, a line or a file's text, as a bot and
+  ends: for scripts and monitoring tools.
+- Each release has the bot program for Linux on x86-64 ready to download.
 - **A ban can suspend the account too,** on the server whose own community it
   is. The box is ticked when you ban somebody. Unbanning lets them in again.
 - **Ban who they brought:** when you ban somebody, the app offers to ban
@@ -22,6 +25,8 @@ can't open the community's files with the new server.
 
 ### Changed
 
+- A second `moose-bot run` from one bot's folder is refused: the two spoiled
+  each other's saved state.
 - In a new community, members no longer make invites unless you let them. In
   one you have already, nothing changes: take **Create invites** from
   everyone under **Roles** if you want the same.

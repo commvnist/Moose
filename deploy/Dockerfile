@@ -21,6 +21,15 @@ RUN --mount=type=secret,id=cacert,required=false \
     cargo build --release --locked -p moose-server \
     && cp target/release/moosed /moosed
 
+# The bot program, which a release offers to download.
+FROM build AS bot
+RUN --mount=type=secret,id=cacert,required=false \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    if [ -f /run/secrets/cacert ]; then export CARGO_HTTP_CAINFO=/run/secrets/cacert; fi; \
+    cargo build --release --locked -p moose-bot \
+    && cp target/release/moose-bot /moose-bot
+
 # The engine as WebAssembly for the web app, with the wasm-bindgen CLI at
 # the version Cargo.lock pins.
 FROM build AS wasm
@@ -136,10 +145,11 @@ pack --mtime="@$SOURCE_DATE_EPOCH" -cf - manifest.json config.json base.tar moos
 EOF
 
 # A release's files that are built, for `docker build --target artifacts
-# --output type=local,dest=<dir>`: the server for linux/amd64, the web app
-# and what a server sends of it, the image that holds both, and age.
+# --output type=local,dest=<dir>`: the server and the bot program for
+# linux/amd64, the web app and what a server sends of it, the image that holds both, and age.
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
+COPY --from=bot /moose-bot /moose-bot-linux-amd64
 COPY --from=web /moose-web.tar.gz /moose-web.files /moose-web.headers /
 COPY --from=image /moose-image-linux-amd64.tar.gz /moose-image-linux-amd64.tar.gz
 COPY --from=age-file / /
