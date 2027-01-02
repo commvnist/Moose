@@ -62,6 +62,7 @@ message CommunityEntry {
     NewBeginning new_beginning = 42;
     Account account = 43;
     NameDeputy deputy = 44;
+    NewAddress new_address = 45;
     MaskDevices mask_devices = 46;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
@@ -492,6 +493,15 @@ message TakeOver {
 // member any more.
 message NameDeputy {
   bytes member = 1; // their account; empty: nobody
+}
+
+// Signed by the owner, and by their password or recovery key: the server is at
+// this address from now on, or will be. The newest one in the log counts. An
+// app goes there only once whoever answers there shows that it has the server's
+// key and the newest entry that the app knows (servers.proto `Holds`).
+message NewAddress {
+  string address = 1;   // as addresses name the server; empty: it stays where it is
+  bytes server_key = 2; // the server's own (ServerCard); empty without an address
 }
 
 // Signed by the owner or their deputy, in a conversation of two by either, and

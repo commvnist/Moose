@@ -115,6 +115,27 @@ services:
       <<: *check
       timeout: 6s
 
+  # In the place of a server that moved to another address, as its owner signed
+  # in the app: it says where to and nothing else, at the name the web server
+  # asks. It has no secret, no database and none of people's files, and runs only
+  # once `moose export` closed the server.
+  closed:
+    <<: *rights
+    image: ${MOOSE_IMAGE}
+    command: ["closed", "/moved/where-to"]
+    profiles: [closed]
+    mem_limit: 256m
+    networks:
+      default:
+        aliases: [moosed]
+    logging: *logging
+    volumes:
+      - ./moved:/moved:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/moosed", "closed", "check"]
+      <<: *check
+      timeout: 6s
+
   livekit:
     <<: *rights
     image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20

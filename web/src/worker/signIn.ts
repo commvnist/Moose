@@ -5,6 +5,7 @@
 
 import { Problem } from "../problem";
 import { passwordProblem } from "../password";
+import { inheriting, type Carried } from "../shared/carried";
 import type { AccountInfo, Vault, Wraps } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
 import type { CalledEntry } from "../shared/ownName";
@@ -446,7 +447,10 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
   const host = location.host;
   const list = held<ListEntry[]>("servers");
   const entries = (list ?? []).filter((e) => e.server);
-  const root = entries.find((e) => e.server === host)?.root;
+  // From before the server moved, where nobody is left online to hand them on.
+  const carried = held<Partial<Carried>>("carried");
+  // The list of who founded it may not say.
+  const root = entries.find((e) => e.server === host)?.root ?? carried?.places?.[""]?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
   const last = lastRenewalIn(textOf("last-renewal"));
   const { inviteCode, seen, anyway, byPassword, newCode } = how;
@@ -470,9 +474,12 @@ export async function signInNew(device: PendingDevice, of: { account: string; va
         // this server's invite page, joining with that invite.
         intent: JSON.stringify(inviteCode ? hands.joinIntent(inviteCode) : root ? { root } : {}),
         inviteLink: null,
+        // An invite may lead to another community, which gets none of them.
+        ...(inviteCode ? {} : inheriting(carried, "", root)),
       },
     }),
     list: entries.filter((e) => e.server === host),
+    ...(carried?.places ? { carried } : {}),
     vaultKey,
     token: entered.token,
     ...socialDefaults(),
@@ -558,7 +565,7 @@ async function ticketByRecovery(name: string, recovery: string): Promise<Ticket>
 export function nameTyped(asTyped: string): string {
   const typed = asTyped.trim().toLowerCase();
   const at = typed.lastIndexOf("@");
-  if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
+  if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there, or if that server is at this address now, type only what stands before the @.`);
   const name = login_name(at < 0 ? typed : typed.slice(0, at));
   if (!name) throw new Problem("That isn't a sign-in name. It isn't the name others see, but the one you chose to sign in with.", NO_MATCH);
   return name;

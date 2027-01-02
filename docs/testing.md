@@ -67,6 +67,7 @@ on. It is for a machine without a Moose server, as it deletes the one it makes.
 | `power` | kills everything in the middle of an update, at four places |
 | `backup` | puts a backup back, also over a damaged database |
 | `move` | exports, deletes everything, imports; also half an export |
+| `address` | exports, looks what the closed server says, imports under another name (`scripts/install-test-move.sh` runs it alone) |
 | `full-disk` | backs up and changes a setting on a full disk |
 
 `sudo sh scripts/install-test.sh move` runs one part, `scripts/check.sh install`

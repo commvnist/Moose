@@ -27,8 +27,14 @@ const NUMBERED: &str =
 
 /// Readies the database `beside`, all of it or nothing. Doing it twice does no
 /// harm. `url` names the one in use, which is only read. `made` is when the
-/// backup was made, in Unix seconds, where that is known.
-pub async fn ready(url: &str, beside: &str, made: Option<i64>) -> Result<Lost, sqlx::Error> {
+/// backup was made, in Unix seconds, where that is known; `name`, where the
+/// server goes on under another name, that one.
+pub async fn ready(
+    url: &str,
+    beside: &str,
+    made: Option<i64>,
+    name: Option<&moose_identity::address::Host>,
+) -> Result<Lost, sqlx::Error> {
     let options = url.parse::<PgConnectOptions>()?;
     if options.get_database() == Some(beside) {
         return Err(sqlx::Error::Configuration(
@@ -61,6 +67,9 @@ pub async fn ready(url: &str, beside: &str, made: Option<i64>) -> Result<Lost, s
         end_sessions(in_use, &mut restored).await?;
         lost.files = deleted_files(in_use, &mut restored).await?;
         past_its_rights_number(in_use, &mut restored).await?;
+    }
+    if let Some(name) = name {
+        super::set_setting(&mut restored, super::DOMAIN, name.as_str().as_bytes()).await?;
     }
     sqlx::raw_sql(AFTER_RESTORE).execute(&mut restored).await?;
     restored.close().await?;

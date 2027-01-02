@@ -166,6 +166,16 @@ fn accounts() -> Seeds {
             ),
         ),
         (
+            "a new address",
+            log::saying(
+                COMMUNITY,
+                &[
+                    by(0, owner, new_address("chat.new.example")),
+                    by(0, owner, new_address("")),
+                ],
+            ),
+        ),
+        (
             "a deputy",
             log::saying(
                 COMMUNITY,
@@ -176,6 +186,14 @@ fn accounts() -> Seeds {
             ),
         ),
     ]
+}
+
+fn new_address(address: &str) -> Change {
+    let key = SigningKey::from_seed(&[5; 32]).public().to_vec();
+    Change::NewAddress(pb::NewAddress {
+        address: address.into(),
+        server_key: if address.is_empty() { vec![] } else { key },
+    })
 }
 
 fn beginning() -> pb::NewBeginning {

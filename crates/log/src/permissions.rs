@@ -283,6 +283,8 @@ pub struct Standing {
     /// To whom the community is offered, and by which entry.
     pub(crate) offered: Option<(PublicKey, u64)>,
     pub(crate) deputy: Option<(PublicKey, u64)>,
+    /// The last entry that said where the server is.
+    pub(crate) addressed: u64,
     /// How many new beginnings there are.
     pub(crate) begun: usize,
     /// From the lowest, @everyone, to the highest.
@@ -307,12 +309,14 @@ pub struct Standing {
 ///   stood below, or somebody with one of them does;
 /// - the community is offered to somebody, or changes hands without that;
 /// - another deputy is named, or none instead of one;
+/// - the server is said to be at another address, or to stay where it is;
 /// - the log begins anew.
 ///
 /// It is asked about every entry, and looks at no kind of change.
 pub fn gives_power(before: &Standing, after: &Standing) -> bool {
     hands_over(before, after)
         || after.begun > before.begun
+        || after.addressed != before.addressed
         || gives_rights(before, after)
         || lifts(before, after)
 }

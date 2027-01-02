@@ -128,6 +128,7 @@ fn kind(change: &PbChange) -> &'static str {
         PbChange::DeleteMessage(_) => "delete_message",
         PbChange::TakeOver(_) => "take_over",
         PbChange::Deputy(_) => "deputy",
+        PbChange::NewAddress(_) => "new_address",
         PbChange::NewBeginning(_) => "new_beginning",
         PbChange::Account(_) => "account",
         PbChange::AddBot(_) => "add_bot",
@@ -144,7 +145,7 @@ fn kind(change: &PbChange) -> &'static str {
     }
 }
 
-const KINDS: usize = 31;
+const KINDS: usize = 32;
 
 /// Without a second signature `change` is refused, and nothing comes of it;
 /// with either of the author's two it counts.
@@ -201,6 +202,11 @@ fn gives_power_says_of_every_kind_of_entry_whether_it_does() {
     offered.by(owner, offer(t.bob.id()));
     let mut deputised = t.log.clone();
     deputised.by(owner, deputy(Some(t.hal.id())));
+    const NEW: &str = "chat.new.example";
+    let key = SigningKey::from_seed(&[3; 32]).public();
+    let moves = |to: &str| new_address(to, &key);
+    let mut moving = t.log.clone();
+    moving.by(owner, moves(NEW));
     let mut banned = t.log.clone();
     banned.by(owner, ban(&t.bob));
     let mut renewed = t.ada.clone();
@@ -450,6 +456,15 @@ fn gives_power_says_of_every_kind_of_entry_whether_it_does() {
             ban(&t.hal),
             false,
         ),
+        ("another address", &t.log, owner, moves(NEW), true),
+        (
+            "one more",
+            &moving,
+            owner,
+            moves("chat.third.example"),
+            true,
+        ),
+        ("the server stays", &moving, owner, moves(""), true),
         ("a new beginning", &t.log, owner, t.says_anew(), true),
         ("one by the deputy", &deputised, &t.hal, t.says_anew(), true),
         // Whoever comes, goes or is held back.
@@ -904,6 +919,9 @@ fn somebody_gained(before: &Community, after: &Community) -> Option<String> {
     }
     if is.0.is_some() && is.0 != was.0 {
         return Some("an offer".into());
+    }
+    if after.new_address != before.new_address {
+        return Some("another address".into());
     }
     if is.1 > was.1 {
         return Some("a new beginning".into());

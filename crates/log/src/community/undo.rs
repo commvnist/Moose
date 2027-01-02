@@ -248,6 +248,8 @@ parts! {
         offer_changed: u64,
         deputy: Option<PublicKey>,
         deputy_changed: u64,
+        new_address: Option<Addressed>,
+        address_changed: u64,
         taken_over_at: Option<u64>,
         role_order: Vec<Id>,
         rights: u64,

@@ -148,6 +148,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::LostBranch(_)
         | C::TakeOver(_)
         | C::Deputy(_)
+        | C::NewAddress(_)
         | C::AddBot(_)
         | C::EditBot(_)
         | C::RemoveBot(_)

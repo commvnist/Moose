@@ -142,6 +142,26 @@ pub fn inbox_item_is_by(item: &str, account: &str, now_ms: f64) -> Result<bool, 
     Ok(!account.ahead_of((now_ms / 1000.0) as u64) && item.is_by(&account))
 }
 
+/// Whether `answer` to `asked`, one of what [`crate::Session::moved_to`] gave
+/// for `moved`, shows that the server is at the new address.
+#[wasm_bindgen]
+pub fn is_there(moved: &[u8], asked: &[u8], answer: &[u8]) -> bool {
+    let (Ok(moved), Ok(asked), Ok(answer)) = (
+        pb::Moved::decode(moved),
+        pb::HoldsAsked::decode(asked),
+        Signed::decode(answer),
+    ) else {
+        return false;
+    };
+    moose_core::community::address::is_there(&moved, &asked, &answer)
+}
+
+/// Where a closed server says that it went, by its own word alone.
+#[wasm_bindgen]
+pub fn says_it_moved(moved: &[u8]) -> Option<String> {
+    moose_core::community::address::says(&pb::Moved::decode(moved).ok()?)
+}
+
 /// A server card as `/.well-known/moose/server` serves it, signed by the
 /// key it gives, as JSON `{domain, key, keyMadeAt}`: the server's name, its key and
 /// when it was made (Unix seconds; 0 where it doesn't say).

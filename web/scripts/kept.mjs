@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,safety-number,device-details,member-status"
+  ..."login-challenge,community-entry,attestation,vouch,message,inbox-item,server-card,server-holds,call-ask,call-setup,invite-proof,report-key,bot-card,device-sign-in,notice-answer,safety-number,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,line-space,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
@@ -53,7 +53,7 @@ const KEPT = {
     // Between two tabs.
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
     // In the account's vault, which every device of it reads.
-    .concat(`"device-key/"`),
+    .concat(`"device-key/"`, `vault.change("carried"`),
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/shared/store/connection.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`],
   "web/src/shared/store/lock.ts": [`RECOVERY_COPY = "recovery-copy"`],

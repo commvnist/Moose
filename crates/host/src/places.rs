@@ -61,6 +61,13 @@ impl Places {
     pub fn page(&self) -> PathBuf {
         self.at("page")
     }
+    /// What says where this server went, for the part that answers in its place.
+    pub fn moved(&self) -> PathBuf {
+        self.at("moved")
+    }
+    pub fn where_to(&self) -> PathBuf {
+        self.at("moved/where-to")
+    }
     /// Where systemd looks for units.
     pub fn units(&self) -> PathBuf {
         PathBuf::from("/etc/systemd/system")

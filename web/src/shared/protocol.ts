@@ -335,6 +335,8 @@ export type Request =
   | { op: "checkRecovery"; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
+  /// Where this page's server says that it went, if it was closed.
+  | { op: "closedTo" }
   /// Whether the setup link with `token` may still set this server up.
   | { op: "setupLinkWorks"; token: string }
   /// Saves this account's profile (shared, sealed, with whoever reads its
@@ -602,6 +604,9 @@ export type Action =
   /// The owner names who may start over in their place; without `member`,
   /// nobody.
   | { kind: "nameDeputy"; member?: string }
+  /// The owner says where the server will be, by its own key, which the worker
+  /// fills in; without an address: it stays where it is.
+  | { kind: "newAddress"; address?: string; serverKey?: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
   | { kind: "removeBot"; member: string };
@@ -1048,6 +1053,8 @@ export interface View {
     offeredTo: string | null;
     /// Who may start over in the owner's place, hex.
     deputy: string | null;
+    /// Where the owner said that the server will be, or is.
+    newAddress?: string | null;
     /// How long messages stay that are sent from now on, in seconds; 0: for
     /// good.
     messageTimer: number;
@@ -1396,6 +1403,10 @@ export interface Screen {
   /// The home was set up anew since it had this account, so nothing of the
   /// account is there and it can't come back with a backup.
   startedOver: boolean;
+  /// The server was closed as it went on elsewhere: where to, by its owner's
+  /// word, whether this device saw it there, and the address of its page;
+  /// "unclear" where the owner's word can't be told from a made-up one.
+  moved?: { address: string; there: boolean; page: string } | "unclear" | null;
   notice: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
@@ -1652,8 +1663,8 @@ export type WayIn =
   | { recovery: string };
 
 /// What takes such a way beside a signed-in device: giving rights that lead to
-/// more, and what `offerCommunity`, `nameDeputy` and `startOver` do.
-export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "startOver";
+/// more, and what `offerCommunity`, `nameDeputy`, `newAddress` and `startOver` do.
+export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "newAddress" | "sameAddress" | "startOver";
 
 /// When a device of the account was last used, as its home says, in seconds.
 export interface LastUse {
