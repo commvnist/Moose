@@ -260,7 +260,8 @@ export type Request =
   /// The emoji last used here, the newest first, to keep with the account.
   | { op: "keepEmoji"; used: string[] }
   /// Answers whether this device found nothing against it; the server may
-  /// still refuse it.
+  /// still refuse it. One that gives power has the worker ask for the password
+  /// first (worker/grave.ts); false too where the person won't.
   /// With `anew` a change that writes a name may have it read under a new
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
@@ -268,8 +269,11 @@ export type Request =
   | WhoSendsRequest
   /// The person starts over from the state of a server that went back to an
   /// older one (`wentOn`), and wants done again, or undone, what the lines
-  /// `done` say: `where` is a server or a conversation.
+  /// `done` say: `where` is a server or a conversation. Answers whether it
+  /// does, or null where they don't give their password.
   | { op: "startOver"; where: string; id: string; done: string[] }
+  /// Answers what the worker asked by a `way` push; null: the person won't.
+  | { op: "way"; id: string; way: WayIn | null }
   /// Sends what waits in a channel of the shown community, and what is
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
@@ -328,10 +332,6 @@ export type Request =
   /// The person has the recovery key: it is the account's, and opens what the
   /// home keeps for it.
   | { op: "checkRecovery"; recovery: string }
-  /// Offers the community shown, its owner's, to `member`. `recovery` is the
-  /// account's recovery key, which signs the offer; empty uses the one this
-  /// device still holds.
-  | { op: "offerCommunity"; member: string; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
   /// Whether the setup link with `token` may still set this server up.
@@ -589,11 +589,15 @@ export type Action =
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
   | { kind: "approve"; member: string }
-  /// The owner takes back the offer to hand the community over that
-  /// `offerCommunity` made.
+  /// The owner offers the community to `member`.
+  | { kind: "offerCommunity"; member: string }
+  /// And takes that back.
   | { kind: "withdrawOffer" }
   /// Accepts it, from `member`, the owner.
   | { kind: "takeOver"; member: string }
+  /// The owner names who may start over in their place; without `member`,
+  /// nobody.
+  | { kind: "nameDeputy"; member?: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
   | { kind: "removeBot"; member: string };
@@ -1035,6 +1039,8 @@ export interface View {
     moderates: boolean;
     /// The member the owner offers the community to, hex.
     offeredTo: string | null;
+    /// Who may start over in the owner's place, hex.
+    deputy: string | null;
     /// How long messages stay that are sent from now on, in seconds; 0: for
     /// good.
     messageTimer: number;
@@ -1637,6 +1643,10 @@ export type WayIn =
   | { password: string }
   | { recovery: string };
 
+/// What takes such a way beside a signed-in device: giving rights that lead to
+/// more, and what `offerCommunity`, `nameDeputy` and `startOver` do.
+export type GraveKind = "power" | "offer" | "deputy" | "noDeputy" | "startOver";
+
 /// When a device of the account was last used, as its home says, in seconds.
 export interface LastUse {
   device: string;
@@ -1794,6 +1804,9 @@ export type Push =
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }
+  /// Asks the person for a way into the account, answered by `way`; again, with
+  /// what is `wrong`, where that one won't do. Null: it isn't asked any more.
+  | { type: "way"; id: string; asks: { kind: GraveKind; wrong: string | null } | null }
   /// Has the page start or end a worker that cleans a file (cleaning.ts),
   /// and answer by `cleanAnswer`.
   | CleanCall;

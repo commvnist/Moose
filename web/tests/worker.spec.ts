@@ -214,6 +214,20 @@ type Tab = Awaited<ReturnType<typeof tab>>;
 
 const ask = ({ worker }: Tab, request: Record<string, unknown>) =>
   worker.evaluate((r) => (globalThis as any).inside.serve(r), { conversation: ROOM, ...request });
+/// From now on answers what the worker asks a way into the account for, with
+/// `ways` in turn and null after them. Gives what was asked.
+const answersWays = ({ worker }: Tab, ways: object[]) =>
+  worker.evaluate((ways) => {
+    const g = globalThis as any;
+    const tell = (g.tellsPage ??= globalThis.postMessage);
+    g.asksWay = [];
+    globalThis.postMessage = ((m: any, ...more: []) => {
+      if (m?.type !== "way") return tell(m, ...more);
+      g.asksWay.push(m.asks);
+      if (m.asks) void g.inside.serve({ op: "way", id: m.id, way: ways.shift() ?? null });
+    }) as typeof globalThis.postMessage;
+  }, ways);
+const askedWays = ({ worker }: Tab): Promise<({ kind: string; wrong: string | null } | null)[]> => worker.evaluate(() => (globalThis as any).asksWay);
 /// Writes a message, and waits until it is kept.
 async function write(tab: Tab, text: string, conversation: string | undefined = ROOM) {
   await ask(tab, { op: "send", key: text, channel: 1, text, conversation });
@@ -8247,6 +8261,10 @@ test("the owner starts over from the state of a server that went back, in a comm
   const at = (where: string) => app.worker.evaluate((where) => (globalThis as any).inside.sessionOf(where)?.screen.view?.wentOn ?? null, where);
   await says(app, HOME, { space: "", wentOn });
   await says(app, HOME, { space: ROOM.split("/")[1], wentOn });
+  // The person doesn't give their password.
+  await answersWays(app, []);
+  expect(await starts(ROOM, "a1")).toBeNull();
+  await answersWays(app, Array.from({ length: 8 }, () => ({ recovery: "my key" })));
   for (const where of [HOME, ROOM]) {
     await expect.poll(() => at(where)).toEqual(wentOn);
     // What was shown says something else by now.
@@ -8258,6 +8276,48 @@ test("the owner starts over from the state of a server that went back, in a comm
     expect(await starts(where, "a1")).toBe(false);
   }
   expect(await starts("gone.example", "a1")).toBe(false);
+});
+
+test("what gives power takes the password or recovery key, asked again while it is wrong, and nothing else does", async ({ context }) => {
+  await device(context, true, { token: "a token" });
+  const app = await tab(context);
+  await says(app, HOME, { space: "", community: { name: "Quilting", members: [] }, events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).inside.conn.signedIn && (globalThis as any).inside.conn.screen.connection)).toBe("online");
+  /// What was signed meanwhile, and by what.
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    const { session } = g.inside.conn;
+    const act = session.act.bind(session);
+    g.signed = [];
+    session.act = (action: string, now: number, exportKey?: string, recovery?: string) => {
+      g.signed.push([JSON.parse(action).kind, exportKey ?? null, recovery ?? null]);
+      act(action, now, exportKey, recovery);
+    };
+  });
+  const signed = () => app.worker.evaluate(() => (globalThis as any).signed.splice(0));
+  const act = (action: object) => ask(app, { op: "act", action, conversation: undefined });
+
+  await answersWays(app, []);
+  expect(await act({ kind: "rename", name: "Knitting" })).toBe(true);
+  expect(await askedWays(app)).toEqual([]);
+  expect(await signed()).toEqual([["rename", null, null]]);
+
+  expect(await act({ kind: "createRole", name: "Keepers", permissions: 1 })).toBe(false);
+  expect(await askedWays(app)).toEqual([{ kind: "power", wrong: null }, null]);
+  expect(await signed()).toEqual([]);
+
+  const NOT_IT = "That isn't your recovery key.";
+  await answersWays(app, [{ recovery: "another key" }, { recovery: "mistyped?" }, { recovery: " my key " }]);
+  expect(await act({ kind: "offerCommunity", member: "ab" })).toBe(true);
+  expect(await askedWays(app)).toEqual([{ kind: "offer", wrong: null }, { kind: "offer", wrong: NOT_IT }, { kind: "offer", wrong: NOT_IT }, null]);
+  expect(await signed()).toEqual([["offerCommunity", null, "my key"]]);
+
+  // Asked anew for each, as nothing is kept of it.
+  await answersWays(app, [{ recovery: "my key" }]);
+  expect(await act({ kind: "nameDeputy", member: "ab" })).toBe(true);
+  expect(await act({ kind: "nameDeputy" })).toBe(false);
+  expect(await askedWays(app)).toEqual([{ kind: "deputy", wrong: null }, null, { kind: "noDeputy", wrong: null }, null]);
+  expect(await signed()).toEqual([["nameDeputy", null, "my key"]]);
 });
 
 test("whoever joins a community again keeps the keys of its older messages, unless another is there now or it is refused", async ({ context }) => {

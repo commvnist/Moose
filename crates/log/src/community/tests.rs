@@ -3,12 +3,14 @@ use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 mod accounts;
 mod beginning;
+mod grave;
 mod parted;
 mod shadows;
 mod signers;
 
 use crate::names::MAX_AUTOMOD_BYTES;
 use crate::testing::*;
+use moose_identity::recovery::RecoveryKey;
 
 fn role(name: &str, permissions: Permissions) -> PbChange {
     PbChange::CreateRole(pb::CreateRole {
@@ -195,7 +197,7 @@ fn an_entry_signed_by_someone_other_than_its_author_is_refused() {
 }
 
 #[test]
-fn an_entry_with_a_second_signature_is_refused() {
+fn an_entry_whose_second_signature_nobody_answers_for_is_refused() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     let signed = log.next(owner.signer(), channel("general", 0));
@@ -1265,8 +1267,6 @@ fn a_communitys_owner_still_cannot_leave() {
     );
 }
 
-/// The offer of the community as `log` stands to `to`, by the recovery key
-/// of `owner`.
 fn take_back() -> PbChange {
     PbChange::SetCommunity(pb::SetCommunity {
         offer_to: Some(vec![]),
@@ -1284,7 +1284,7 @@ fn a_community_changes_hands_once_the_member_offered_it_accepts() {
         .by(&owner, role("Helper", Permissions::KICK_MEMBERS))
         .sequence;
     log.by(&owner, set_roles(&owner, &[helper]));
-    log.by(&owner, offer(&log, &owner, bob.id()));
+    log.by(&owner, offer(bob.id()));
     assert_eq!(log.state.owner, owner.id(), "an offer alone moves nothing");
     log.try_by(&carol, take_over(&owner)).unwrap_err();
     log.by(&bob, take_over(&owner));
@@ -1303,7 +1303,7 @@ fn a_community_changes_hands_once_the_member_offered_it_accepts() {
     // Bob alone can give it back.
     log.try_by(&owner, take_over(&bob)).unwrap_err();
     let mut back = log.clone();
-    back.by(&bob, offer(&back, &bob, owner.id()));
+    back.by(&bob, offer(owner.id()));
     back.by(&owner, take_over(&bob));
     assert_eq!(back.state.owner, owner.id());
     log.by(&owner, PbChange::Leave(pb::Leave {}));
@@ -1316,7 +1316,7 @@ fn an_offer_of_the_community_ends_with_what_it_rested_on() {
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
     log.by(&owner, invite(b"again", 0, 0));
-    log.by(&owner, offer(&log, &owner, bob.id()));
+    log.by(&owner, offer(bob.id()));
     let accepts = |mut log: Log| log.try_by(&bob, take_over(&owner)).is_ok();
     assert!(accepts(log.clone()));
 
@@ -1338,39 +1338,30 @@ fn an_offer_of_the_community_ends_with_what_it_rested_on() {
     let mut gone = log.clone();
     gone.by(&owner, kick(&bob));
     assert_eq!(gone.state.offered_to, None);
-    // One made by a recovery key that the owner has replaced since is none,
-    // nor is one by a key that still waits for its day.
+    // It stands as long as what approved it is the owner's password or recovery
+    // key, and a new one that waits for its day replaces none yet.
     let (old, new) = (owner.clone(), RecoveryKey::generate());
-    for way in [
-        old.recovery.signing_key(),
-        SigningKey::from_seed(&owner.password.to_seed()),
+    let recovery = old.recovery.signing_key();
+    for (approved_by, renewed_by, stands) in [
+        (&old.password, &old.password, false),
+        (&old.password, &recovery, false),
+        (&recovery, &old.password, true),
+        (&recovery, &recovery, false),
     ] {
         let mut log = log.clone();
         log.by(&owner, take_back());
-        let early = offer(&log, &old, bob.id());
-        let waits = owner.state.which_way(&way.public(), 1) == Some(WayKind::Password);
+        log.try_with(&owner, Some(approved_by), offer(bob.id()))
+            .unwrap();
         let mut later = owner.clone();
         later.at = log.time;
-        let step = later.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
-        let mut open = log.clone();
-        open.by(&owner, early.clone());
-        open.by(&owner, account(&later, vec![step.clone()]));
-        // One that is open ends with the key that signed it.
-        assert_eq!(open.state.offered_to, waits.then(|| bob.id()));
+        let step = later.renew_by(renewed_by, |draft| draft.recovery(&new.signing_key()));
         log.by(&owner, account(&later, vec![step]));
-        later.recovery = RecoveryKey::parse(&new.to_display()).unwrap();
-        let counts = |log: &Log, who: &Person| {
-            log.state
-                .offer(&who.recovery, &bob.id(), log.time)
-                .is_some()
-        };
-        assert_eq!((counts(&log, &old), counts(&log, &later)), (waits, !waits));
-        let entry = log.next(later.signer(), early.clone());
-        assert_eq!(log.state.check_new(&entry).is_ok(), waits);
+        assert_eq!(log.state.offered_to, stands.then(|| bob.id()));
+        assert_eq!(accepts(log.clone()), stands);
         log.time += moose_identity::chain::WAIT;
-        assert_eq!((counts(&log, &old), counts(&log, &later)), (false, true));
-        let late = log.next(later.signer(), early);
-        assert!(log.state.check_new(&late).is_err());
+        assert!(!accepts(log.clone()), "the new recovery key counts now");
+        let again = log.try_with(&later, Some(approved_by), offer(bob.id()));
+        assert_eq!(again.map(|_| ()), Err(EntryError::NotAWay));
     }
 }
 
@@ -1389,62 +1380,25 @@ fn only_the_owner_offers_the_community_and_only_to_someone_who_could_act_as_its_
     log.by(&owner, time_out(&bob, log.time + 1000));
 
     let stranger = Person::new().id();
-    let to_admin = offer(&log, &owner, admin.id());
-    let to = |who| offer(&log, &owner, who);
+    let to_admin = offer(admin.id());
     let refused = [
         (admin.signer(), to_admin.clone()),
-        (owner.signer(), to(bob.id())),
-        (owner.signer(), to(bot.person.id())),
-        (owner.signer(), to(owner.id())),
-        (owner.signer(), to(stranger)),
+        (owner.signer(), offer(bob.id())),
+        (owner.signer(), offer(bot.person.id())),
+        (owner.signer(), offer(owner.id())),
+        (owner.signer(), offer(stranger)),
     ];
     for (author, change) in refused {
         let entry = log.next(author, change);
         assert!(log.state.check_new(&entry).is_err());
-        // Releases before offers take such an entry, so replay does too,
-        // and offers nothing by it.
+        // Replay passes over it, and offers nothing by it.
         let mut state = log.state.clone();
         state.apply(&entry).unwrap();
         assert_eq!(state.offered_to, None);
     }
-    let entry = log.next(owner.signer(), to_admin);
+    let entry = log.next_with(owner.signer(), Some(&owner.password), to_admin);
     log.state.check_new(&entry).unwrap();
-}
-
-/// A device and the password alone don't do it: else what the recovery key
-/// gives the owner back would lack their community.
-#[test]
-fn whoever_only_got_at_the_owners_sign_in_gives_the_community_to_nobody() {
-    let (owner, thief) = (Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &thief);
-    let offers = |who: &Person| log.state.offer(&who.recovery, &thief.id(), log.time);
-    let real = offers(&owner).unwrap();
-    assert!(offers(&thief).is_none());
-    let mut unsigned = real.clone();
-    unsigned.offer_order = None;
-    let body = real.offer_order.as_ref().unwrap().body.clone();
-    let signed_by = |key: &SigningKey| pb::SetCommunity {
-        offer_order: Some(key.sign(Purpose::HandOver, body.clone())),
-        ..real.clone()
-    };
-    let (by_device, by_password) = (signed_by(&owner.device), signed_by(&owner.password));
-    // One made and taken back serves no more.
-    let mut used = log.clone();
-    used.by(&owner, PbChange::SetCommunity(real.clone()));
-    used.by(&owner, take_back());
-    for (mut log, offer) in [
-        (log.clone(), unsigned),
-        (log.clone(), by_device),
-        (log, by_password),
-        (used, real),
-    ] {
-        let entry = log.next(owner.signer(), PbChange::SetCommunity(offer));
-        assert!(log.state.check_new(&entry).is_err());
-        let mut state = log.state.clone();
-        state.apply(&entry).unwrap();
-        assert_eq!(state.offered_to, None);
-    }
+    log.state.apply(&entry).unwrap();
 }
 
 /// `cargo test --release -p moose-log replay_benchmark -- --ignored --nocapture`
@@ -3259,6 +3213,7 @@ fn measure_hidden_channels_with_10_000_members() {
             device: owner.device.public(),
             sequence,
             time: state.head_time,
+            approver: None,
             brings: None,
         };
         state.change(&by, change).unwrap();

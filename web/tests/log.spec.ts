@@ -468,11 +468,11 @@ test("whoever doesn't own the community reads who decides how it goes on, and ha
     await expect(region.getByRole("button")).toHaveCount(0);
     await expect(region.getByRole("list")).toHaveCount(0);
   };
-  await says({}, "This server was put back to an older state. Ada, who owns this community, has to say how it goes on.", "what you write waits here");
+  await says({}, "This server was put back to an older state. Ada has to say how it goes on for everybody.", "what you write waits here");
   await look(page, "went-on-waits");
   await says({ knewLess: true }, "Ada started over from there, but didn't know all that this device does.", "once Ada has looked at it");
-  await says({ notTheOwner: "Mallory" }, "Mallory started over from there, but by what this device knows they don't own the community, or did it on a device they removed since, so this app doesn't follow.", "Ada, who owns this community");
-  await says({ decides: "nobody", owner: null }, "Whoever owns this community isn't in it there", "Ask whoever runs the server");
+  await says({ notTheOwner: "Mallory" }, "Mallory started over from there, but by what this device knows they are neither its owner nor their deputy, or did it on a device they removed since, so this app doesn't follow.", "Ada has to say how it goes on");
+  await says({ decides: "nobody", owner: null }, "Neither its owner nor a deputy of theirs is in it there", "Ask whoever runs the server");
   await says({ decides: "nobody", owner: null, looking: true, readable: false }, "finding out what is missing");
   await expect(notice).not.toContainText("join again");
   await says({ decides: "nobody", owner: null, readable: false }, "join again with a new invite");

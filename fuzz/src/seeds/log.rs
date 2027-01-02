@@ -3,7 +3,7 @@ use moose_log::names::PLACEHOLDER;
 use moose_log::permissions::Permissions;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
-use moose_proto::v1::{self as pb, AccountStep, DeviceKind, Signed};
+use moose_proto::v1::{self as pb, AccountStep, DeviceKind};
 
 use super::Seeds;
 use crate::log::{self, COMMUNITY, GROUP, PROVEN_CODE, SHOWN_CODE, bot_card, ids, input, join};
@@ -85,7 +85,6 @@ fn accounts() -> Seeds {
     };
     let offers = Change::SetCommunity(pb::SetCommunity {
         offer_to: Some(id(2)),
-        offer_order: Some(Signed::default()),
         ..Default::default()
     });
     let by = |who: usize, device: &SigningKey, change: Change| {
@@ -166,7 +165,28 @@ fn accounts() -> Seeds {
                 ],
             ),
         ),
+        (
+            "a deputy",
+            log::saying(
+                COMMUNITY,
+                &[
+                    by(0, owner, Change::Deputy(pb::NameDeputy { member: id(2) })),
+                    by(2, &people()[2].device, Change::NewBeginning(beginning())),
+                ],
+            ),
+        ),
     ]
+}
+
+fn beginning() -> pb::NewBeginning {
+    pb::NewBeginning {
+        replaces_sequence: 2,
+        replaces_hash: vec![7; 32],
+        parted_sequence: 1,
+        known_after: 1,
+        known: vec![7; 32],
+        owner_since: None,
+    }
 }
 
 /// A name, the log it starts from, and who changes what how much later.
@@ -438,14 +458,7 @@ pub fn entries() -> Seeds {
     out.push((
         "starting over",
         COMMUNITY,
-        vec![owner(Change::NewBeginning(pb::NewBeginning {
-            replaces_sequence: 2,
-            replaces_hash: vec![7; 32],
-            parted_sequence: 1,
-            known_after: 1,
-            known: vec![7; 32],
-            owner_since: None,
-        }))],
+        vec![owner(Change::NewBeginning(beginning()))],
     ));
     out.push((
         "messages",

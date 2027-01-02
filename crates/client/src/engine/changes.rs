@@ -2,6 +2,7 @@
 //! answered for them, what the requests are given to decide by and what they
 //! leave to be done.
 
+use crate::approval::{Approval, FOR_A_CHANGE_MS};
 use crate::requests::unanswered::{Around, ForGood, Settled};
 use crate::*;
 
@@ -12,7 +13,30 @@ impl Engine {
     /// refuses later gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, now_ms, false)
+        self.queue_change(change, None, now_ms, false)
+    }
+
+    /// As [`Engine::change`], approved by `way`, the key of the person's
+    /// password or recovery key ([`Engine::takes_approval`]). It is held for a
+    /// minute at most, to sign again where others came first. `anew`: as with
+    /// [`Engine::change_anew`].
+    pub fn change_approved(
+        &mut self,
+        change: Change,
+        way: SigningKey,
+        now_ms: u64,
+        anew: bool,
+    ) -> bool {
+        self.queue_change(change, Some(way), now_ms, anew)
+    }
+
+    /// Whether `change` by this member gives power, and so takes their password
+    /// or recovery key as well.
+    pub fn takes_approval(&self, change: &Change) -> bool {
+        let Some(c) = &self.replay.community else {
+            return false;
+        };
+        c.needs_second(&self.identity(), change, self.next_time(c))
     }
 
     /// As [`Engine::change`], of a moderator's deletion of message `id`.
@@ -21,11 +45,17 @@ impl Engine {
             channel,
             message_id: id.to_be_bytes().to_vec(),
         });
-        self.queue_change(change, now_ms, false)
+        self.queue_change(change, None, now_ms, false)
     }
 
     /// [`Engine::change`], or with `anew` [`Engine::change_anew`].
-    pub(crate) fn queue_change(&mut self, change: Change, now_ms: u64, anew: bool) -> bool {
+    pub(crate) fn queue_change(
+        &mut self,
+        change: Change,
+        way: Option<SigningKey>,
+        now_ms: u64,
+        anew: bool,
+    ) -> bool {
         self.set_time(now_ms);
         self.news();
         // Said of one change, it holds for no later one like it.
@@ -43,12 +73,14 @@ impl Engine {
         }
         let at = self.next_time(&c);
         self.keys.list_in(&mut c, at);
-        let entry = sign_entry(
+        let entry = sign_approved(
             self.keys.signer(),
+            way.as_ref().map(|way| (way, &c.root_hash)),
             c.head_sequence + 1,
             Some(c.head_hash),
             self.next_time(&c),
             change.clone(),
+            None,
         );
         if let Err(e) = c
             .check_meant(&entry)
@@ -57,7 +89,9 @@ impl Engine {
             self.fail(None, change_refused(&e));
             return false;
         }
-        let asked = self.made_now(change);
+        let mut asked = self.made_now(change);
+        let until = self.out.clock.now_ms + FOR_A_CHANGE_MS;
+        asked.approval = way.map(|way| Approval::new(way, until));
         self.changes_mut().push_back(asked);
         if self.log_needs_steps() {
             self.queue_steps();
@@ -119,10 +153,15 @@ impl Engine {
             return;
         }
         self.look_at_changes();
-        let Some(Asked { change, made }) = self.changes_mut().pop_front() else {
+        let Some(asked) = self.changes_mut().pop_front() else {
             self.out.requests.clear_changes_landed();
             return;
         };
+        let Asked {
+            change,
+            made,
+            approval,
+        } = asked;
         let brings_steps = matches!(change, Change::Account(_));
         // What the log lacks by now, which may be less or more.
         let change = match &self.replay.community {
@@ -141,7 +180,11 @@ impl Engine {
             return self.submit_next();
         };
         let Some(c) = &self.replay.community else {
-            self.changes_mut().push_front(Asked { change, made });
+            self.changes_mut().push_front(Asked {
+                change,
+                made,
+                approval,
+            });
             return;
         };
         let renews = self.renews_names_key(&change);
@@ -190,8 +233,10 @@ impl Engine {
         }
         let sign = |change: Change, step: Option<pb::NamesKeyStep>| {
             let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-            sign_entry_with(
+            let way = { approval.as_ref() }.and_then(|a| a.way(self.out.clock.now_ms));
+            sign_approved(
                 self.keys.signer(),
+                way.map(|way| (way, &c.root_hash)),
                 next,
                 head,
                 self.next_time(c),
@@ -214,6 +259,7 @@ impl Engine {
         *self.out.requests.submitted_mut() = Some(Asked {
             change: plain,
             made,
+            approval,
         });
     }
 
@@ -297,5 +343,13 @@ impl Engine {
             &self.replay.log,
         );
         lost.tell(&mut self.out);
+    }
+
+    /// Lets go of what approves changes once its time is over. Those that still
+    /// wait for the server then aren't made.
+    pub(crate) fn approvals_tick(&mut self) {
+        if self.out.requests.end_approvals(self.out.clock.now_ms) {
+            self.look_at_changes();
+        }
     }
 }

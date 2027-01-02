@@ -58,7 +58,7 @@ export const MemberList = memo(function MemberList({
   onPick: (id: string) => void;
 }) {
   const own = ownState(useOwnStatus());
-  const { members, roles } = community;
+  const { members, roles, deputy } = community;
   const viewers = channel?.viewers;
   // Another channel with viewers of its own is another list, begun anew.
   const list = viewers ? channel.id : null;
@@ -78,10 +78,10 @@ export const MemberList = memo(function MemberList({
   const row = useCallback(
     (m: Member, near: boolean) => (
       <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(m.name)}</p>}>
-        <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+        <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} deputy={m.id === deputy} onPick={onPick} />
       </ErrorBoundary>
     ),
-    [here, me, contacts, blocked, onPick],
+    [here, me, contacts, blocked, deputy, onPick],
   );
   let before = 0;
   return (
@@ -120,6 +120,7 @@ const MemberRow = memo(function MemberRow({
   me,
   contacts,
   blocked,
+  deputy,
   onPick,
 }: {
   member: Member;
@@ -128,12 +129,13 @@ const MemberRow = memo(function MemberRow({
   me: string | undefined;
   contacts: Contacts;
   blocked: boolean;
+  deputy: boolean;
   onPick: (id: string) => void;
 }) {
   return (
     <button data-member={m.id} className={here ? "member" : "member offline"} title={markOf(m.id)} onClick={() => onPick(m.id)}>
       {far ? (
-        inWords(m, contacts.verified.includes(m.id), blocked)
+        inWords(m, contacts.verified.includes(m.id), blocked, deputy)
       ) : (
         <>
           <MemberName member={m} me={me} />
@@ -144,6 +146,11 @@ const MemberRow = memo(function MemberRow({
               owner
             </span>
           )}
+          {deputy && (
+            <span className="badge" title="The owner's deputy">
+              deputy
+            </span>
+          )}
         </>
       )}
     </button>
@@ -151,10 +158,10 @@ const MemberRow = memo(function MemberRow({
 });
 
 /// A member as a screen reader says them.
-function inWords(m: Member, verified: boolean, blocked: boolean): string {
+function inWords(m: Member, verified: boolean, blocked: boolean, deputy: boolean): string {
   const state = stateOf(m);
   const away = (state === "away" || state === "dnd") && STATE_NAMES[state];
-  return [m.name, away, m.alike && markOf(m.id), verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
+  return [m.name, away, m.alike && markOf(m.id), verified && "verified", blocked && "blocked", m.owner && "owner", deputy && "deputy"].filter(Boolean).join(", ");
 }
 
 /// A member's picture with their state, and their name, with their status

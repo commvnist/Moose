@@ -71,8 +71,7 @@ impl Base {
 /// it lacks.
 pub(super) fn stands(base: &Log, here: &Log, there: &Log) -> Vec<Stands> {
     let now = here.time.max(there.time);
-    let (since, ours) = (after_fork(here, base), here.state.clone());
-    let mut onward = Onward::new(base.state.clone(), ours, &since);
+    let mut onward = Onward::new(base.state.clone(), here.state.clone());
     for signed in after_fork(there, base) {
         onward.take(&signed).unwrap();
     }
@@ -418,8 +417,7 @@ fn a_used_up_invite_is_a_way_in_once_nobody_needs_it() {
             assert_eq!(lacks[0].again, Some(again), "{name}");
         }
         // The same of a server's record that went on.
-        let since = after_fork(here, &b.log);
-        let mut onward = Onward::new(b.log.state.clone(), here.state.clone(), &since);
+        let mut onward = Onward::new(b.log.state.clone(), here.state.clone());
         for signed in after_fork(there, &b.log) {
             onward.take(&signed).unwrap();
         }

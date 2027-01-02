@@ -58,6 +58,7 @@ import type {
   Draft,
   ConversationScreen,
   Envelope,
+  GraveKind,
   HomeScreen,
   Opened,
   Remembered as Desk,
@@ -245,6 +246,7 @@ import {
 import { authed, enterHere, nameTyped, signInGoOn, signInPassword, signInRecovery, signInRenew, signInsHere, signInStop, startSignIns, unsigned } from "./worker/signIn";
 import { linkAccept, linkCancel, linkCode, linkConfirm, linkDecline, linkFinish, linkKept, linkStart, linkUse, startLinking } from "./worker/linking";
 import { accountChange, deletionBy, homeAnswered, lastUses, noticesAreDue, noticesSeen, notMine, readNotices } from "./worker/devices";
+import { wayAnswered, withWay, type Opens } from "./worker/grave";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -1519,7 +1521,6 @@ function serverTab(): ServerTab | null {
   };
 }
 
-const MANAGE_SERVER = 1n << 1n;
 /// Tells the page what changed, once for all that happens in one go.
 function push() {
   viewsSvc.push();
@@ -5607,7 +5608,6 @@ function openSpace(key: string) {
     noted: "",
     refused: false,
     leaving: false,
-    renamable: false,
     timing: false,
   };
   c.spaces.set(key, s);
@@ -5804,7 +5804,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
             s.refused = false;
             screen.notice = null;
           }
-          s.renamable = false;
           s.timing = false;
           s.opens = 0;
           s.races = 0;
@@ -5956,7 +5955,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       if (!s.leaving && !s.acted) screen.notice = null;
       s.inviting = [];
       s.doubt = null;
-      s.renamable = false;
       s.timing = false;
     } else {
       dropped = true;
@@ -6014,9 +6012,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   checkInvites(s, dropped);
   sendInvites(s);
-  // In a direct conversation, for how long messages stay, which only a
-  // server that clears them by it needs.
-  if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
   if (timerToSet(kept) && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
@@ -6214,8 +6209,7 @@ function actIn(s: Space, action: Action | { kind: "leave" }) {
   const before = s.screen.failures;
   s.screen.notice = null;
   acting = true;
-  // `letMembersRename` is the app's own.
-  if (action.kind !== "editRole") s.acted = true;
+  s.acted = true;
   try {
     s.session!.act(JSON.stringify(action), Date.now());
     afterSpace(conn!, s);
@@ -6238,28 +6232,6 @@ function timerSet(s: Space | null | undefined): TimerSet | null {
   if (!last) return null;
   const name = nameOf(s.session, last.author) ?? saved?.spaces[s.key]?.people?.[last.author]?.name ?? "Someone";
   return { name, mine: last.author === s.screen.view?.me, time: last.time };
-}
-
-/// A log lets only its owner name it, and in a direct conversation set how
-/// long messages stay, unless @everyone holds Manage server.
-/// In a conversation that right covers its name and revoking invites to it,
-/// not roles nor who is in it, so a group's owner gives it to all: here once
-/// the owner's device sees a group without it, new or old. A server from
-/// before its check_new refused them also takes how long messages are kept,
-/// who may join, an icon and automod rules from whoever holds it.
-function letMembersRename(s: Space, view: View) {
-  const everyone = view.community?.roles.find((r) => r.everyone);
-  const mine = view.community?.members.find((m) => m.id === view.me);
-  if (s.renamable || !view.member || !mine?.owner || !everyone) return;
-  if (!conn?.signedIn || saved?.spaces[s.key]?.invites.length) return;
-  s.renamable = true;
-  if ((BigInt(everyone.permissions) & MANAGE_SERVER) !== 0n) return;
-  const permissions = Number(BigInt(everyone.permissions) | MANAGE_SERVER);
-  try {
-    actIn(s, { kind: "editRole", role: everyone.id, permissions });
-  } catch (e) {
-    console.warn("moose: a group's members couldn't be let rename it:", e);
-  }
 }
 
 /// How long messages of a new direct conversation stay where this account
@@ -9327,6 +9299,13 @@ function invitesOf(c: Conn): Invite[] {
   return invites.map((i) => ({ ...i, link: i.link && way.linkFor(i.link) }));
 }
 
+/// What the person is asked their password for, for `action`.
+function graveKind(action: Action): GraveKind {
+  if (action.kind === "offerCommunity") return "offer";
+  if (action.kind === "nameDeputy") return action.member ? "deputy" : "noDeputy";
+  return "power";
+}
+
 /// What removing someone from `c`'s community is done with (removal.ts).
 function handsOn(c: Conn): Hands {
   let failures = c.screen.failures;
@@ -10366,12 +10345,24 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         push();
         return false;
       }
-      const { failures } = c.screen;
-      c.session!.act(JSON.stringify(request.action), Date.now());
-      after(c);
-      push();
-      return c.screen.failures === failures;
+      const action = JSON.stringify(request.action);
+      const acts = (by: Opens = {}) => {
+        const { failures } = c.screen;
+        c.session!.act(action, Date.now(), by.exportKey, by.recovery);
+        after(c);
+        push();
+        return c.screen.failures === failures;
+      };
+      if (!c.session!.takes_approval(action)) return acts();
+      const acted = await withWay(graveKind(request.action), (by) => {
+        if (shown(on) !== c) throw new Problem("The connection was made anew meanwhile. Nothing was changed. Try again.");
+        return !cantTake(c) && acts(by);
+      });
+      return acted?.done ?? false;
     }
+    case "way":
+      wayAnswered(request.id, request.way);
+      return null;
     case "answerSigned":
     case "removeUnopened": {
       const c = shown(on);
@@ -10382,11 +10373,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return done;
     }
     case "startOver": {
-      const at = sessionOf(request.where);
-      const starts = at?.session.start_over(request.id, request.done) ?? false;
-      at?.flush();
-      push();
-      return starts;
+      const started = await withWay("startOver", ({ exportKey, recovery }) => {
+        const at = sessionOf(request.where);
+        const starts = at?.session.start_over(request.id, request.done, exportKey, recovery) ?? false;
+        at?.flush();
+        push();
+        return starts;
+      });
+      return started && started.done;
     }
     case "hostState":
       await askHost(request.wish);
@@ -10434,23 +10428,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       target.flush();
       push();
       return null;
-    }
-    case "offerCommunity": {
-      const c = shown(on);
-      const { failures } = c.screen;
-      const recovery = request.recovery.trim() || unsavedRecovery();
-      if (!recovery) throw new Problem("Enter your recovery key.");
-      if (cantTake(c)) return false;
-      const action = { kind: "offerCommunity", member: request.member, recovery };
-      try {
-        c.session!.act(JSON.stringify(action), Date.now());
-      } catch (error) {
-        throw new Problem(error instanceof Error ? error.message : String(error));
-      }
-      c.screen.notice = null;
-      after(c);
-      push();
-      return c.screen.failures === failures;
     }
     case "report": {
       const c = shown(on);

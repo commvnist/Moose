@@ -471,7 +471,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
         permissions: Some(Permissions::EVERYONE_DEFAULT.0 | Permissions::MANAGE_SERVER.0),
         ..Default::default()
     });
-    let entry = a.entry(alice.signer(), grant).await;
+    let entry = a.approved(&alice, grant).await;
     a.submit(entry).await.unwrap();
     let retention = || {
         Change::SetCommunity(pb::SetCommunity {

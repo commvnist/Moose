@@ -179,8 +179,6 @@ export interface Space extends Wakeful {
   refused: boolean;
   /// This account is leaving: it comes off the list once the log says so.
   leaving: boolean;
-  /// This device saw to it that every member of the group may rename it.
-  renamable: boolean;
   /// Its timer was asked for in this session (`setTimerOnce`).
   timing: boolean;
 }

@@ -302,7 +302,7 @@ impl Engine {
     /// writes a name names one. Where it holds one by the time the change
     /// goes out, that seals the name as ever.
     pub fn change_anew(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, now_ms, true)
+        self.queue_change(change, None, now_ms, true)
     }
 
     pub(crate) fn no_names_key(&self) -> &'static str {

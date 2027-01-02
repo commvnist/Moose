@@ -187,7 +187,7 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
     community: {
       ...{ name: "Book club", root: "", namesKey: null, channels: [general], categories: [], members: [ada], roles: [], bans: [], invited: [] },
       ...{ verification: "none", automod: [], verifyWait: 0, moderates: false },
-      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1 },
+      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null, permissions: 1 },
     },
   },
   ready: [1],
@@ -463,6 +463,41 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(card).toHaveCount(0);
   await expect(server).toBeVisible();
   await look("129-one-at-a-time-server");
+});
+
+test("the one dialog for what gives power asks for the password or the recovery key, says what was wrong, and forgets what was typed", async ({ page }) => {
+  await open(page, screen());
+  const asks = (id: string, asks: { kind: string; wrong: string | null } | null) =>
+    page.workers()[0].evaluate((push) => postMessage(push), { type: "way", id, asks });
+  const answers = () => page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; id?: string; way?: unknown }[] }).asked.filter((r) => r.op === "way").map((r) => [r.id, r.way]));
+  await asks("a", { kind: "power", wrong: null });
+  const dialog = page.getByRole("dialog", { name: "Give these rights?" });
+  const password = dialog.getByLabel("Your password");
+  const give = dialog.getByRole("button", { name: "Give rights" });
+  await expect(password).toBeFocused();
+  await expect(give).toBeDisabled();
+  await look(page, "grave");
+  await password.fill("not it");
+  await page.keyboard.press("Enter");
+  await expect.poll(answers).toEqual([["a", { password: "not it" }]]);
+  await expect(dialog.getByRole("button", { name: "Checking…" })).toBeVisible();
+  await expect(password).toHaveValue("");
+  // It can't be left while it is looked at.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  await asks("a", { kind: "power", wrong: "That isn't your account password." });
+  await expect(dialog.getByRole("alert")).toHaveText("That isn't your account password.");
+  await dialog.getByRole("button", { name: "your recovery key" }).click();
+  await dialog.getByLabel("Recovery key").fill("my key");
+  await give.click();
+  await expect.poll(async () => (await answers()).at(-1)).toEqual(["a", { recovery: "my key" }]);
+  await asks("a", null);
+  await expect(dialog).toHaveCount(0);
+
+  await asks("b", { kind: "startOver", wrong: null });
+  const other = page.getByRole("dialog", { name: "Start over with your password" });
+  await other.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(async () => (await answers()).at(-1)).toEqual(["b", null]);
 });
 
 test("making someone an administrator sends each step once, and says what comes of it when the owner is gone", async ({ page }) => {

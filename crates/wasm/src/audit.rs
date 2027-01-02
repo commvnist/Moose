@@ -363,6 +363,24 @@ fn describe(
             vec![say("became the owner in place of "), Member(c.from.clone())],
         )
         .about(&c.from),
+        Change::Deputy(c) if c.member.is_empty() => {
+            line("community", vec![say("named no deputy any more")])
+        }
+        Change::Deputy(c) => line(
+            "community",
+            vec![say("made "), Member(c.member.clone()), say(" their deputy")],
+        )
+        .about(&c.member),
+        Change::NewBeginning(c)
+            if { c.owner_since.as_ref() }.is_some_and(|s| s.taken.is_none()) =>
+        {
+            line(
+                "community",
+                vec![say(
+                    "became the owner's deputy again, as they were before the server was put back to an older state",
+                )],
+            )
+        }
         Change::NewBeginning(c) if c.owner_since.is_some() => line(
             "community",
             vec![say(
@@ -967,6 +985,16 @@ mod tests {
             (ANA, says(0, None)),
             (ANA, says(7, None)),
             (BEN, says(0, Some(pb::OwnerSince::default()))),
+            (
+                BEN,
+                says(
+                    0,
+                    Some(pb::OwnerSince {
+                        taken: Some(Signed::default()),
+                        ..Default::default()
+                    }),
+                ),
+            ),
         ];
         let all = Query {
             person: None,
@@ -974,12 +1002,28 @@ mod tests {
             limit: 10,
         };
         assert_eq!(
-            sentences(changes, &all)[..3],
+            sentences(changes, &all)[..4],
             [
                 "community: became the owner, as the community was handed to them before the server was put back to an older state",
+                "community: became the owner's deputy again, as they were before the server was put back to an older state",
                 "community: started over after the server was put back to an older state",
                 "community: started over from 1000 after the server was put back to an older state",
             ]
+        );
+    }
+
+    #[test]
+    fn a_deputy_is_told_of_by_name() {
+        let names = |member: Vec<u8>| Change::Deputy(pb::NameDeputy { member });
+        let changes = vec![(ANA, names(BEN.to_vec())), (ANA, names(vec![]))];
+        let of_ben = Query {
+            person: Some(hex(&BEN)),
+            kind: None,
+            limit: 10,
+        };
+        assert_eq!(
+            sentences(changes, &of_ben),
+            ["community: made Ben their deputy"]
         );
     }
 

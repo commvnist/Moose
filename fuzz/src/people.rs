@@ -273,21 +273,6 @@ pub fn steps(steps: &mut [Signed], held: Option<&AccountState>) {
     }
 }
 
-/// Signs with a recovery key: the first one where there is no signature, the
-/// next one where it is a single byte.
-pub fn hand_over(signed: &mut Signed) {
-    let from = pb::HandOver::decode(signed.body.as_slice());
-    let Some(person) = from.ok().and_then(|body| person(&body.from)) else {
-        return;
-    };
-    let recovery = match signed.signature.len() {
-        0 => &person.recovery,
-        1 => &person.next_recovery,
-        _ => return,
-    };
-    signed_by(signed, Some(&recovery.signing_key()), Purpose::HandOver);
-}
-
 /// Signs a bot's card by the device it names, and the steps it holds.
 pub fn card(signed: &mut Signed) {
     if !signed.signature.is_empty() {

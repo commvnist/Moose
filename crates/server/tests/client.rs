@@ -3268,9 +3268,9 @@ async fn a_member_passing_on_a_handover_to_a_closed_account_stops_no_one() {
     let mut ada_client = Client::login(&server, &ada).await.0;
     let entry = ada_client.entry(ada.signer(), join(&ada, b"welcome")).await;
     ada_client.submit(entry).await.unwrap();
-    let log = Community::replay(&admin.entries().await.unwrap()).unwrap();
-    let offer = Change::SetCommunity(log.offer(&owner.recovery, &ada.id(), now()).unwrap());
-    let entry = admin.entry(owner.signer(), offer).await;
+    let entry = admin
+        .approved(&owner, moose_core::community::offer_to(&ada.id()))
+        .await;
     admin.submit(entry).await.unwrap();
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let head = admin.head().await.sequence;
@@ -7554,21 +7554,8 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
 /// goes on sending.
 async fn passed_on_in_a_group(change: impl Fn(&Community, u64) -> Change) {
     let bob = Person::new();
-    let (server, owner, mut owner_peer, _, mut bob_peer, space, chat) =
+    let (_server, _, mut owner_peer, _, mut bob_peer, space, chat) =
         group_conversation_with(&bob).await;
-    let (mut admin, _) = Client::login(&server, &owner).await;
-    admin.open_space(space).await.unwrap();
-    let everyone = moose_core::community::EVERYONE;
-    let held = owner_peer.in_space(space).community().unwrap().roles[&everyone].permissions;
-    let naming = Change::EditRole(pb::EditRole {
-        role: everyone,
-        permissions: Some((held | moose_core::permissions::Permissions::MANAGE_SERVER).0),
-        ..Default::default()
-    });
-    let entry = admin.entry(owner.signer(), naming).await;
-    admin.submit(entry).await.unwrap();
-    owner_peer.run_for(Duration::from_secs(1)).await;
-    bob_peer.run_for(Duration::from_secs(1)).await;
 
     let c = bob_peer.in_space(space).community().unwrap().clone();
     let odd = sign_entry(
@@ -12090,7 +12077,7 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
 
 /// Submits `change` by `who` and returns its sequence.
 async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
-    let entry = client.entry(who.signer(), change).await;
+    let entry = client.approved(who, change).await;
     client.submit(entry).await.unwrap().sequence
 }
 
@@ -13391,11 +13378,12 @@ async fn follows(server: &TestServer, mut peer: Peer) -> Peer {
 }
 
 /// The owner starts over with what is ticked as they are shown it.
-fn starts_over(peer: &mut Peer) -> bool {
+fn starts_over(peer: &mut Peer, who: &Person) -> bool {
     let shown = peer.engine.went_on().unwrap_or_default();
     let ticked = { shown.missing.iter() }.filter(|m| m.again == Again::Here && !m.by_right);
     let done: Vec<String> = ticked.map(|m| m.id.clone()).collect();
-    peer.engine.start_over(&shown.id, &done)
+    let way = SigningKey::from_seed(&who.password.to_seed());
+    peer.engine.start_over(&shown.id, &done, way)
 }
 
 /// What is missing there, or was done there by somebody who may not.
@@ -13415,7 +13403,7 @@ fn has_followed(peer: &Peer) -> bool {
 /// Cleo nothing, and does it again once the owner starts over. Bob's app waits
 /// for that and follows. So each time the server goes back.
 async fn removes_again(days: i64) {
-    let (mut server, _owner, mut a, mut b, general) = with_bob().await;
+    let (mut server, owner, mut a, mut b, general) = with_bob().await;
     let cleo = Person::new();
     let mut c = Peer::of(&server, &cleo, joining()).await;
     together(&mut [&mut a, &mut b, &mut c], 2).await;
@@ -13465,7 +13453,7 @@ async fn removes_again(days: i64) {
         together(&mut [&mut again, &mut n], 2).await;
         assert_eq!(again.engine.went_on().unwrap().missing, lacks.missing);
 
-        assert!(starts_over(&mut again));
+        assert!(starts_over(&mut again, &owner));
         let mut waited = 0;
         while !has_followed(&again) && waited < 10 {
             together(&mut [&mut again, &mut n], 1).await;
@@ -13524,7 +13512,7 @@ async fn a_removal_the_server_went_on_without_after_days_is_told_and_done_again(
 async fn rights_taken_that_the_server_went_on_without_are_told_and_taken_again() {
     use moose_core::permissions::Permissions;
     use pb::set_overwrite::{Subject, Target};
-    let (server, _owner, mut a, b, general) = with_bob().await;
+    let (server, owner, mut a, b, general) = with_bob().await;
     let bob = b.engine.identity();
     async fn makes(server: &TestServer, a: &mut Peer, change: Change) -> u64 {
         assert!(a.engine.change(change, a.clock()), "{:?}", a.events);
@@ -13579,7 +13567,7 @@ async fn rights_taken_that_the_server_went_on_without_are_told_and_taken_again()
     let lacks = missing(&a);
     assert_eq!(lacks.len(), 4, "{lacks:?}");
     assert!(lacks.iter().all(|m| m.again == Again::Here));
-    assert!(starts_over(&mut a));
+    assert!(starts_over(&mut a, &owner));
     for _ in 0..20 {
         together(&mut [&mut a, &mut n], 1).await;
         if has_followed(&a) {
@@ -13642,9 +13630,9 @@ async fn an_app_that_knows_less_than_the_owner_follows_their_word() {
     assert_eq!((lacks[0].count, &lacks[0].again), (2, &Again::Here));
     assert!(of_b.missing.is_empty(), "{of_b:?}");
     assert_eq!(of_b.decides, Decides::Owner("Someone".into()));
-    assert!(!starts_over(&mut b));
+    assert!(!starts_over(&mut b, &owner));
     // The owner settles it for both, with Bob's app open.
-    assert!(starts_over(&mut a));
+    assert!(starts_over(&mut a, &owner));
     let mut told = Vec::new();
     for _ in 0..15 {
         together(&mut [&mut a, &mut b, &mut n], 1).await;
@@ -13724,7 +13712,7 @@ async fn what_a_members_app_knows_reaches_the_owner() {
         }
         assert_eq!(count(&a), 2, "{:?}", a.engine.went_on());
         assert_eq!(a.engine.went_on().unwrap().given, !knows_some);
-        assert!(starts_over(&mut a));
+        assert!(starts_over(&mut a, &owner));
         for _ in 0..15 {
             together(&mut [&mut a, &mut b, &mut n], 1).await;
             if has_followed(&a) {
@@ -13743,8 +13731,13 @@ async fn what_a_members_app_knows_reaches_the_owner() {
 }
 
 /// Has `peer`, the owner's, start over from the server's state, and follow it.
-async fn started_over(server: &TestServer, mut peer: Peer, others: &mut [&mut Peer]) -> Peer {
-    assert!(starts_over(&mut peer));
+async fn started_over(
+    server: &TestServer,
+    mut peer: Peer,
+    who: &Person,
+    others: &mut [&mut Peer],
+) -> Peer {
+    assert!(starts_over(&mut peer, who));
     for _ in 0..20 {
         let mut all: Vec<&mut Peer> = others.iter_mut().map(|p| &mut **p).collect();
         all.push(&mut peer);
@@ -13763,7 +13756,7 @@ async fn started_over(server: &TestServer, mut peer: Peer, others: &mut [&mut Pe
 async fn who_was_removed_and_is_back_on_a_new_device_is_told_of_and_removed_again() {
     for bans in [false, true] {
         println!("bans: {bans}");
-        let (server, _owner, mut a, mut b, general) = with_bob().await;
+        let (server, owner, mut a, mut b, general) = with_bob().await;
         let mut cleo = Person::new();
         let mut c = Peer::of(&server, &cleo, joining()).await;
         together(&mut [&mut a, &mut b, &mut c], 2).await;
@@ -13805,7 +13798,7 @@ async fn who_was_removed_and_is_back_on_a_new_device_is_told_of_and_removed_agai
         let did = if bans { "banned" } else { "removed" };
         assert_eq!(texts, [format!("You {did} Someone")]);
         assert!(out[0].is_in && !c.heard("not for cleo"));
-        let mut a = started_over(&server, a, &mut [&mut c]).await;
+        let mut a = started_over(&server, a, &owner, &mut [&mut c]).await;
         for _ in 0..15 {
             together(&mut [&mut a, &mut c], 1).await;
         }
