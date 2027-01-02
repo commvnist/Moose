@@ -1605,7 +1605,7 @@ test("devices that change while the account is renewed are looked at again, with
   await expect(dialog.getByRole("alert")).toHaveText("Your devices changed while this was open. Look at them again.");
   await expect(dialog.getByLabel("Your password")).toHaveValue("");
   await expect(dialog.getByRole("checkbox", { name: "New one" })).not.toBeChecked();
-  await expect(dialog.getByRole("checkbox", { name: "Old laptop" })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: /^Old laptop/ })).toBeChecked();
   expect(await renewals(page)).toEqual([]);
 });
 

@@ -627,12 +627,12 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_signed() {
     assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
 
     let changed = change(&owner.recovery, &stored, &new);
+    let refused = put_identity(http, token, &changed).await;
+    assert_eq!(refused.status, 403, "{:?}", refused.body);
     let changed = next_document(&owner.identity, &changed, |c| {
         revoke_device(c, &two.phone_key.public());
     })
     .unwrap();
-    let refused = put_identity(http, token, &changed).await;
-    assert_eq!(refused.status, 403, "{:?}", refused.body);
     let renewing = Renewing::begin(http, token, changed, "pw").await;
     let taken = renewing.send(http, token, by()).await;
     assert_eq!(taken.status, 204, "{:?}", taken.body);
@@ -644,6 +644,7 @@ async fn a_renewal_sets_a_new_recovery_key_that_the_current_one_signed() {
 
     // The replaced one signs no further change, and signs nobody in.
     let again = change(&owner.recovery, &stored, &RecoveryKey::generate());
+    let again = next_document(&owner.identity, &again, |_| {}).unwrap();
     let again = next_document(&owner.identity, &again, |_| {}).unwrap();
     let renewing = Renewing::begin(http, token, again, "pw").await;
     let refused = renewing.send(http, token, by()).await;

@@ -37,7 +37,7 @@ import {
 import { homeName, info, keysOf, movedTo } from "./document";
 import { refusal } from "./friends";
 import { hub } from "./hub";
-import type { PasswordMade } from "./password";
+import { noteCode, type PasswordMade } from "./password";
 import { allConns, saved } from "./state";
 import { isOpenedBy, keyOf, openVault, ownWrap, sealItems, vaultOf, type OwnWrap } from "./vault";
 
@@ -197,6 +197,7 @@ export async function takeKey(vaultKey: string, vault: Vault, byThis = false) {
   s.vaultKey = vaultKey;
   s.pastKeys = held.keys;
   s.renewedOff = held.off;
+  noteCode(vault.wraps.password);
   // The counters go on in the new vault.
   if (s.vaultSeen) s.vaultSeen = { ...s.vaultSeen, of };
   delete s.putBack;

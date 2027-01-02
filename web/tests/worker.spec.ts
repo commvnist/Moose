@@ -7054,7 +7054,7 @@ for (const [what, said, more, goes] of [
           version: 1,
           pieces: [
             { name: "AA", sealed: sealed({ item: "identity", text: JSON.stringify({ identitySeed: "seed", document: "" }) }) },
-            { name: "AB", sealed: sealed({ item: "secrets", text: JSON.stringify({ secrets: "first" }) }) },
+            { name: "AB", sealed: sealed({ item: "secrets", text: JSON.stringify({ secrets: "1" }) }) },
           ],
           wraps: { recovery: "AAAA", ...(said ? { said: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }) } : {}) },
         };
@@ -8491,7 +8491,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
 
   // The account a link sent, to a device that is signed out of it.
   await look(`(i) => {
-    globalThis.pieces = i.sealedLists("v", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    globalThis.pieces = i.sealedLists("v", { identitySeed: "seed", secrets: "1", document: "", list: [], friends: [], conversations: [] }, "a seed");
     i.sent({ token: "another session", name: "ada", vaultKey: "v" });
   }`);
   await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
@@ -8510,7 +8510,7 @@ test("a new device signs in to the account a link sent it, as shown", async ({ c
     await g.inside.serve({ op: "init" });
     const own = { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] };
     g.documents = { "": own, AQID: own };
-    const pieces = g.inside.sealedLists("a vault key", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    const pieces = g.inside.sealedLists("a vault key", { identitySeed: "seed", secrets: "1", document: "", list: [], friends: [], conversations: [] }, "a seed");
     g.fetch = async (path: string) => {
       if (path === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: {} });
       if (path === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1, 2, 3));
