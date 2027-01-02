@@ -69,7 +69,7 @@ async function judged(c: Conn, said: Uint8Array): Promise<(NonNullable<Saved["mo
   if (!text) return null;
   const { address, sequence, asks } = JSON.parse(text) as { address: string; sequence: number; asks: string[] };
   for (const ask of asks) {
-    const asked = unb64(ask);
+    const asked = Uint8Array.from(unb64(ask));
     const answer = await answerAt(address, "/v1/holds", asked);
     if (!answer || !is_there(said, asked, answer)) return { address, sequence, there: false };
   }

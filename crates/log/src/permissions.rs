@@ -261,7 +261,7 @@ impl std::ops::BitOr for Permissions {
 pub(crate) struct RoleStands {
     pub(crate) id: Id,
     pub(crate) rights: Permissions,
-    /// Somebody has it.
+    /// Somebody has it. Noted where a role moved, and of the newer state.
     pub(crate) held: bool,
 }
 
@@ -289,9 +289,11 @@ pub struct Standing {
     pub(crate) begun: usize,
     /// From the lowest, @everyone, to the highest.
     pub(crate) roles: Vec<RoleStands>,
-    /// Everybody with a role but the owner.
+    /// Who isn't the owner and has one of the three rights by a role in the newer
+    /// state, as far as that touched them.
     pub(crate) people: BTreeMap<PublicKey, Stands>,
-    /// What is allowed in a channel (false) or a category (true), to whom.
+    /// What is allowed in a channel (false) or a category (true), to whom, where
+    /// that was touched.
     pub(crate) overwrites: BTreeMap<(bool, Id, Subject), Permissions>,
     /// Of the owner and the deputy before the change, who is still a member.
     pub(crate) stayed: BTreeSet<PublicKey>,

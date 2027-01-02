@@ -3,7 +3,7 @@
 import { appServers } from "../appServers";
 import { APP } from "../shared/name";
 import { behindDoor, originOf, serverName } from "../shared/links";
-import { openedAt } from "../arrive";
+import { arrivedWith, openedAt } from "../arrive";
 import { Centered, Logo } from "../ui/Card";
 import { SignedOut } from "./SignedOut";
 
@@ -50,7 +50,6 @@ export function Moved({ address, page, onKeep }: { address: string; page: string
 export function ClosedHere({ address }: { address: string }) {
   const { pathname, search, hash } = openedAt;
   const there = new URL(`${pathname}${search}${hash}`, originOf(address));
-  const door = openedAt.door;
   return (
     <SignedOut>
       <Logo />
@@ -60,7 +59,7 @@ export function ClosedHere({ address }: { address: string }) {
         {APP} can't check that here, as you aren't signed in. If you didn't expect it, ask whoever runs the server, or who
         sent you here.
       </p>
-      <button type="button" className="primary" onClick={() => goThere(door ? behindDoor(there.href, door) : there.href)}>
+      <button type="button" className="primary" onClick={() => goThere(arrivedWith ? behindDoor(there.href, arrivedWith) : there.href)}>
         Go to {address}
       </button>
     </SignedOut>

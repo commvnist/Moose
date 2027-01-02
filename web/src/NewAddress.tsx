@@ -88,7 +88,7 @@ export function MoveNotices({ screen }: { screen: Screen }) {
   const here = serverName(location.host);
   useNotice(
     !moved &&
-      to && {
+      to !== null && {
         id: `new-address:${to}`,
         level: "tip",
         name: "Your server moves",

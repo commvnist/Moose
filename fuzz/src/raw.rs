@@ -202,7 +202,7 @@ fn alike(a: &(bool, Community), b: &(bool, Community), names: bool) {
         let mut state = state.clone();
         if !names {
             state.names_key_newest = None;
-            state.names_steps.clear();
+            state.names_steps.retain(|_, _| false);
             state.names_ids.clear();
             state.names_key_due = false;
         }
