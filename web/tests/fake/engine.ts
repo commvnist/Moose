@@ -180,21 +180,6 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_secrets() {}
-  settle_doubt(member: string, held: string, other: string, newer: boolean) {
-    const members = (this.community.members ?? []) as { id: string; identity: string; keysChanged?: string | null; doubt?: { held: { key: string }; seen: { key: string }[] } | null; was?: string[] }[];
-    const them = members.find((m) => m.id === member);
-    // It was judged against somebody who counts no more.
-    if (them?.doubt?.held.key !== held) return false;
-    const as = newer ? them.doubt.seen.find((s) => s.key === other) : undefined;
-    const left = them.doubt.seen.filter((s) => s.key !== other);
-    if (left.length === them.doubt.seen.length) return false;
-    const raw = atob(other.replaceAll("-", "+").replaceAll("_", "/"));
-    const key = [...raw].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
-    const still = left.length > 0;
-    Object.assign(them, { keysChanged: still ? "doubted" : null, doubt: still ? { ...them.doubt, held: as ?? them.doubt.held, seen: left } : null, ...(newer ? { was: [them.identity], identity: key } : { was: [key] }) });
-    this.events.push({ type: "changed" });
-    return true;
-  }
   /// The channel said to be open last, and how often the machine's state was
   /// asked for.
   open: number | null = null;

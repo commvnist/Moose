@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, Notice, Place, ReadPass, Restored, Sending,
-    Signing, Trust, Unsent, UnsentEdit, Unsure, library, rich,
+    Signing, Trust, Unsent, UnsentEdit, library, rich,
 };
 use moose_core::account::{AccountCode, Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
@@ -211,35 +211,8 @@ fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
-/// What a member key is called until its profile arrives; lists tell two of
-/// them apart by [`mark_of`].
+/// What stands for the name of a member who gave none.
 const UNNAMED: &str = "someone unnamed";
-
-/// Why it isn't certain who a member is, as the view's `keysChanged` has it.
-fn unsure_name(unsure: Unsure) -> &'static str {
-    match unsure {
-        Unsure::Unread => "unread",
-        Unsure::Doubted => "doubted",
-        Unsure::Unconfirmed => "unconfirmed",
-    }
-}
-
-/// What a member is called, and who stands behind them as far as this device knows.
-struct Called<'a> {
-    /// They take part under a key made for the community.
-    member_key: bool,
-    /// Who that is, where it is certain.
-    is: Option<&'a moose_core::member::Profile>,
-    name: String,
-    /// Something this device read or knows gives that name.
-    named: bool,
-    unsure: Option<Unsure>,
-}
-
-/// The first characters of a member key, from its address.
-fn mark_of(address: &str) -> &str {
-    address.get(2..8).unwrap_or_default()
-}
 
 fn trust_name(trust: Trust) -> &'static str {
     match trust {
@@ -1622,8 +1595,8 @@ impl Session {
     }
 
     /// What each of `ids` (a JSON list of hex identities) that isn't a member now
-    /// is called: `{id: {identity, address, name, nickname, keysChanged}}`, all as
-    /// in [`Session::view`], without those that nothing here knows of.
+    /// is called: `{id: {address, name, nickname}}`, all as in [`Session::view`],
+    /// without those that nothing here knows of.
     pub fn former(&self, ids: &str) -> Result<String, JsError> {
         let ids: Vec<String> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
@@ -1635,31 +1608,20 @@ impl Session {
             else {
                 continue;
             };
-            let (last, called) = (self.engine.last_said(&key), self.called(&key));
-            if last.is_none() && !called.named && called.unsure.is_none() {
+            let Some(last) = self.engine.last_said(&key) else {
                 continue;
-            }
-            let last = last.unwrap_or_default();
+            };
             let nickname = moose_core::names::open_nickname(
                 self.engine.names_keys(),
                 &last.nickname,
                 &last.sealed_nickname,
             );
-            let (identity, address) = match called.is {
-                Some(d) => (hex(&d.identity_key), d.address.to_string()),
-                None if called.member_key => {
-                    (id.clone(), moose_core::member::address(&key).to_string())
-                }
-                None => (id.clone(), last.address),
-            };
             people.insert(
                 id,
                 json!({
-                    "identity": identity,
-                    "address": address,
-                    "name": called.name,
+                    "address": last.address,
+                    "name": self.called(&key),
                     "nickname": nickname,
-                    "keysChanged": called.unsure.map(unsure_name),
                 }),
             );
         }
@@ -2523,49 +2485,17 @@ impl Session {
         self.changing().start_over(id, &done)
     }
 
-    /// What `identity` (hex) is called, also once they left, as JSON `{name,
-    /// keysChanged}`, both as in [`Session::view`]; None where nothing here gives a
-    /// name or a doubt.
+    /// What `identity` (hex) is called, as in [`Session::view`], also once they
+    /// left; None where nothing here gives them a name.
     pub fn name_of(&self, identity: &str) -> Option<String> {
-        let id = moose_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
-        let called = self.called(&id);
-        let unsure = called.unsure.map(unsure_name);
-        (called.named || unsure.is_some())
-            .then(|| json!({"name": called.name, "keysChanged": unsure}).to_string())
-    }
-
-    /// Signed changes of keys show that two of the view's `doubt` of the
-    /// member `member` (hex) are one person: `held`, who counted as that was
-    /// asked, and `other` (of its `seen`; both base64url) by their `newer` key, or
-    /// by one from before. False where that isn't in doubt any more, or another
-    /// counts since: that one is asked about anew.
-    pub fn settle_doubt(&mut self, member: &str, held: &str, other: &str, newer: bool) -> bool {
-        let key = |bytes: Option<Vec<u8>>| PublicKey::from_bytes(&bytes?).ok();
-        let member = key(manage::key_hex(member).ok());
-        let (held, other) = (key(unb64(held).ok()), key(unb64(other).ok()));
-        let (Some(member), Some(held), Some(other)) = (member, held, other) else {
-            return false;
-        };
-        self.changing().settle_behind(&member, &held, &other, newer)
+        let id = PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
+        self.engine.called(&id)
     }
 
     /// What a member is called ([`Engine::called`]), or what stands for a name.
-    fn called(&self, member: &PublicKey) -> Called<'_> {
-        let moose_client::Called { name, unsure } = self.engine.called(member);
-        let member_key = self.engine.is_member_key(member);
-        let nobody = match unsure {
-            Some(Unsure::Doubted) => "Someone",
-            _ => UNNAMED,
-        };
-        Called {
-            member_key,
-            is: member_key
-                .then(|| self.engine.member_profile(member))
-                .flatten(),
-            named: name.is_some(),
-            name: name.unwrap_or_else(|| nobody.to_owned()),
-            unsure,
-        }
+    fn called(&self, member: &PublicKey) -> String {
+        let called = self.engine.called(member);
+        called.unwrap_or_else(|| UNNAMED.to_owned())
     }
 
     /// Every key the holder of `identity` (hex) has had, the one they have
@@ -2798,7 +2728,7 @@ impl Session {
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles,
-    /// bans: [{id, name, keysChanged, reason}], `name` null where nothing gives one,
+    /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
     /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
@@ -2903,57 +2833,13 @@ impl Session {
                 .members
                 .iter()
                 .map(|(id, m)| {
-                    // A member key shows the identity its profile names;
-                    // until one arrives, it has no name.
-                    let own = m.identity.document();
-                    let called = self.called(id);
-                    let (member_key, behind) = (called.member_key, called.is);
-                    let made = member_key.then(|| moose_core::member::address(id));
-                    let unnamed = made.as_ref().filter(|_| !called.named);
-                    let (identity, address) = match behind {
-                        Some(b) => (b.identity_key, &b.address),
-                        None => (own.identity_key, made.as_ref().unwrap_or(&own.address)),
-                    };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
-                    // Their log moved the keys they had to this one, or the key
-                    // stayed as they changed theirs; who they are is named only
-                    // in the profiles.
-                    let mut was: Vec<PublicKey> = Vec::new();
-                    if let Some(now) = behind {
-                        for key in earlier.iter().chain([id]) {
-                            let is = self.engine.member_profile(key).map(|p| p.identity_key);
-                            for who in self.engine.former_behind(key).iter().copied().chain(is) {
-                                if who != now.identity_key && !was.contains(&who) {
-                                    was.push(who);
-                                }
-                            }
-                        }
-                    }
-                    let both = member_key.then(|| self.engine.both_behind(id)).flatten();
-                    let doubt = both.map(|(held, seen)| {
-                        let fresh = self.engine.doubted_lately(id);
-                        let who = |p: &moose_core::member::Profile| {
-                            json!({
-                                "key": b64(p.identity_key.as_bytes()),
-                                "recovery": b64(p.recovery.sign_key.as_bytes()),
-                                "address": p.address.to_string(),
-                            })
-                        };
-                        let seen: Vec<Value> = seen.into_iter().map(who).collect();
-                        json!({"held": who(held), "seen": seen, "fresh": fresh})
-                    });
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
-                        "identity": hex(&identity),
-                        "was": was.iter().map(hex).collect::<Vec<_>>(),
-                        "memberKey": member_key,
-                        "name": called.name,
-                        "unnamed": unnamed.map(|a| mark_of(a.name())),
-                        "keysChanged": called.unsure.map(unsure_name),
-                        "doubt": doubt,
-                        "address": address.to_string(),
+                        "name": self.called(id),
+                        "address": m.identity.document().address.to_string(),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
@@ -2969,11 +2855,9 @@ impl Session {
                 .bans
                 .iter()
                 .map(|(id, reason)| {
-                    let called = self.engine.called(id);
                     json!({
                         "id": hex(id),
-                        "name": called.name,
-                        "keysChanged": called.unsure.map(unsure_name),
+                        "name": self.engine.called(id),
                         "reason": reason,
                     })
                 })

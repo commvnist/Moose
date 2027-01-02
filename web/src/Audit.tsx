@@ -10,7 +10,7 @@ import { Notice } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
 import { can, memberWith, type Community } from "./community";
 import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./shared/protocol";
-import { nameInList, NameInList, nameOfBan } from "./unnamed";
+import { nameOfBan, shownName } from "./shared/names";
 
 const PAGE = 50;
 
@@ -67,14 +67,14 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
 
   const members = useNamed(community.members);
   const people = useMemo(
-    () => [...members.map((m) => ({ id: m.id, name: nameInList(m) })), ...community.bans.map((b) => ({ id: b.id, name: `${nameOfBan(b)} (banned)` }))],
+    () => [...members.map((m) => ({ id: m.id, name: shownName(m) })), ...community.bans.map((b) => ({ id: b.id, name: `${nameOfBan(b)} (banned)` }))],
     [members, community.bans],
   );
   const who = (id: string, name: string | null) => {
     const m = memberWith(community, id);
     return (
       <strong dir="auto" title={m?.address}>
-        {m ? <NameInList of={m} /> : (name ?? `someone (${id.slice(0, 8)})`)}
+        {m ? shownName(m) : (name ?? `someone (${id.slice(0, 8)})`)}
       </strong>
     );
   };

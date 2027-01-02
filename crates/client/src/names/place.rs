@@ -73,7 +73,7 @@ impl Place {
     pub(crate) fn write(&mut self, author: &SigningKey, change: Change) {
         let c = self.replay.community.as_mut().unwrap();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        let entry = sign_entry_with(author, next, head, 1_000, change, None, Vec::new());
+        let entry = sign_entry_with(author, next, head, 1_000, change, None);
         c.apply(&entry).unwrap();
         self.replay.log.push(entry);
     }

@@ -15,7 +15,7 @@ import { Setting } from "../ui/Setting";
 import { ConversationTimer } from "../Disappearing";
 import { P } from "../shared/permissions";
 import { GROUP_SIZE } from "../shared/protocol";
-import { NameInList } from "../unnamed";
+import { shownName } from "../shared/names";
 import type { HomeScreen } from "../shared/protocol";
 import { label } from "../memberLabel";
 import { plural } from "../counts";
@@ -133,7 +133,7 @@ export function GroupDetails({
                 <Avatar name={label(m)} of={m.address} />
                 <span>
                   <strong>
-                    <NameInList of={m} />
+                    {shownName(m)}
                   </strong>
                   <small className="muted">
                     {m.address}

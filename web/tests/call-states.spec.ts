@@ -18,7 +18,7 @@ const PLACE = "here.example/1";
 const CHANNEL = 1;
 
 const member = (id: string, name: string): Member => ({
-  id, identity: id, memberKey: false, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [],
+  id, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [],
   timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null,
 });
 
@@ -992,7 +992,7 @@ test("a tab whose release is gone loads anew as a call is joined, and not as a p
 
 test("whom this device can't hear, who may not hear it, and to whom its sound doesn't go is said", async ({ page }) => {
   const [BEN, CARA] = ["03".repeat(32), "04".repeat(32)];
-  const named = (id: string, name: string) => ({ [id]: { name, address: `${name}@here.example`, identity: id } });
+  const named = (id: string, name: string) => ({ [id]: { name, address: `${name}@here.example` } });
   const app = await open(page, screen, PLACE, { ...named(ANA, "Ana"), ...named(BEN, "Ben"), ...named(CARA, "Cara") });
   await talking(app);
   const others: [string, string][] = [["ana", ANA], ["ben", BEN], ["cara", CARA]];
@@ -1318,16 +1318,15 @@ test("a call that reaches the server but can't get through names the network, by
   await expect(bar).toContainText("Your network seems to block calls.");
 });
 
-test("someone verified carries the mark in a call, by the key they have everywhere", async ({ page }) => {
-  const known = "03".repeat(32);
-  const names = { [ANA]: { name: "Ana", address: "ana@here.example", identity: known }, [ME]: { name: "Ben", address: "ben@here.example", identity: ME } };
-  const app = await open(page, { ...screen, contacts: { verified: [ANA], changed: [] } }, PLACE, names);
+test("someone verified carries the mark in a call", async ({ page }) => {
+  const names = { [ANA]: { name: "Ana", address: "ana@here.example" }, [ME]: { name: "Ben", address: "ben@here.example" } };
+  const app = await open(page, { ...screen, contacts: { verified: [], changed: [] } }, PLACE, names);
   await talking(app);
   const there = (name: string) => page.getByRole("list", { name: "In this call" }).getByRole("listitem").filter({ hasText: name });
   const mark = there("Ana").getByTitle("Verified");
   await expect(there("Ana")).toBeVisible();
-  await expect(mark, "the key they take part by isn't the one that was verified").toHaveCount(0);
-  await app.show({ contacts: { verified: [known], changed: [] } });
+  await expect(mark).toHaveCount(0);
+  await app.show({ contacts: { verified: [ANA], changed: [] } });
   await expect(mark).toHaveCount(1);
   await expect(there("Ben").getByTitle("Verified")).toHaveCount(0);
   await app.show({ contacts: { verified: [], changed: [] } });
@@ -1338,7 +1337,7 @@ test.describe("under a finger", () => {
   test.use({ hasTouch: true, isMobile: MOBILE, viewport: { width: 360, height: 740 } });
 
   test("the middle of a small picture makes it large, and its name opens what is there for them", async ({ page }) => {
-    const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone", address: "ana@here.example", identity: ANA } });
+    const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone", address: "ana@here.example" } });
     await talking(app);
     await app.lk((lk) => {
       const canvas = document.createElement("canvas");

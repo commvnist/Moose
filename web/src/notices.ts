@@ -66,7 +66,6 @@ export const ORDER = [
   "change-lost",
   "edit-left",
   "password-changed",
-  "key-taken",
   "new-sign-in",
   // Where nobody saw it on their first day (RecoveryNotices.tsx).
   "forgets-unseen",

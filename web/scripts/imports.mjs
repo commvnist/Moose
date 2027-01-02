@@ -63,7 +63,6 @@ const LAYER_EXCEPTIONS = new Map([
   ["steps.ts -> ui/back.ts", "back-navigation history step"],
   ["folding.ts -> log/rows.ts", "keeps folded rows equal across refresh"],
   ["memberGroups.ts -> ui/runs.ts", "builds member run rows"],
-  ["memberGroups.ts -> unnamed.tsx", "names members for run rows"],
 ]);
 
 /// Today's runtime import cycles, each the exact set of files in one strongly

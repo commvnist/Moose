@@ -911,6 +911,13 @@ async fn a_secret_deletes_no_message_another_members_device_sent() {
         .await
         .unwrap()
         .id;
+    // As in a library, where the server keeps whose device sent it.
+    sqlx::query("UPDATE messages SET sender_device = $2 WHERE id = $1")
+        .bind(message as i64)
+        .bind(owner.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let err = alice
         .delete(channel, epoch, message, [1; 32])
         .await

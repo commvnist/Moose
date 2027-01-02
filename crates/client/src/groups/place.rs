@@ -143,7 +143,7 @@ enum WaitFor {
 }
 
 /// How long this device has been out of a slot's group. Only time on a
-/// connection to the hub counts, where a member could have added it, over
+/// connection to the server counts, where a member could have added it, over
 /// all of them: the sum of the earlier ones is each channel's
 /// [`Channel::out_ms`].
 #[derive(Default)]
@@ -853,7 +853,7 @@ impl Groups {
         key == me
     }
 
-    /// The connection to the hub ended: the time until the next doesn't
+    /// The connection to the server ended: the time until the next doesn't
     /// count as waited.
     pub(crate) fn outside_paused(&mut self, around: &Around<'_>, out: &mut Out) {
         let slots: Vec<Id> = self.slots.keys().copied().collect();

@@ -33,8 +33,8 @@ const named = (bytes = crypto.getRandomValues(new Uint8Array(16))) => Buffer.fro
 /// A piece that doesn't open, in place of an item's.
 const junk = (): Piece[] => [{ name: named(), sealed: Buffer.alloc(16_424, 7).toString("base64url") }];
 
-type List = "members" | "friends" | "blocked";
-const LISTS: List[] = ["members", "friends", "blocked"];
+type List = "verified" | "friends" | "blocked";
+const LISTS: List[] = ["verified", "friends", "blocked"];
 const merge = (a: string, b: string) => wasm.merge_entries(a, b, "id");
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
@@ -110,7 +110,7 @@ interface Kept {
   seen: VaultSeen;
   profileKey: string | null;
 }
-const fresh = (seen?: VaultSeen): Kept => ({ lists: { members: "[]", friends: "[]", blocked: "[]" }, seen: seen ?? { of: "", n: 0, items: {} }, profileKey: null });
+const fresh = (seen?: VaultSeen): Kept => ({ lists: { verified: "[]", friends: "[]", blocked: "[]" }, seen: seen ?? { of: "", n: 0, items: {} }, profileKey: null });
 
 class Device {
   /// Each time the person would be told, and whether the newest came back.
@@ -216,7 +216,7 @@ async function missing(home: Home, seen?: VaultSeen): Promise<string[]> {
 }
 
 /// An account whose vault has no counters and no index, as where its home
-/// took none: it holds a friend, a blocked person, a member key and a profile.
+/// took none: it holds a friend, a blocked person, a verified one and a profile.
 function uncounted(...devices: string[]): Home {
   const home = new Home();
   home.devices = devices;
@@ -225,7 +225,7 @@ function uncounted(...devices: string[]): Home {
   put("profile", { key: "the profile's" });
   put("friends", [{ id: "fay", addedAt: 1 }]);
   put("blocked", [{ id: "mallory", addedAt: 1 }]);
-  put("members", [{ id: "club", addedAt: 1, seed: "a member key" }]);
+  put("verified", [{ id: "zoe", addedAt: 1 }]);
   return home;
 }
 
@@ -273,7 +273,7 @@ for (const arrives of [false, true]) {
       expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", later: { kept: true } });
       expect(await missing(home)).toEqual([]);
       expect(one.told).toEqual([]);
-      expect([one.ids("friends"), one.ids("blocked"), one.ids("members")]).toEqual([["fay"], ["mallory"], ["club"]]);
+      expect([one.ids("friends"), one.ids("blocked"), one.ids("verified")]).toEqual([["fay"], ["mallory"], ["zoe"]]);
     }
     // Each save of a first run was the last one in turn.
     expect(stopped).toBeGreaterThanOrEqual(6);
@@ -307,7 +307,7 @@ for (const restarted of [false, true]) {
 }
 
 test("a list, the profile or the identity left out is put back by a device that has it", async () => {
-  for (const item of ["members", "identity", "profile"]) {
+  for (const item of ["verified", "identity", "profile"]) {
     const { home, one } = await settled();
     one.kept.profileKey = "the profile's";
     const had = home.text(item);
@@ -366,8 +366,8 @@ test("a new device finds what is older, left out, or without a counter, and the 
   home.items.set("blocked", unmarked);
   expect(await missing(home)).toEqual(["blocked"]);
   home.items = new Map(newest);
-  home.items.delete("members");
-  expect(await missing(home)).toEqual(["members"]);
+  home.items.delete("verified");
+  expect(await missing(home)).toEqual(["verified"]);
   home.items = new Map(newest);
   home.items.delete("index");
   expect(await missing(home)).toEqual(["index"]);
@@ -475,14 +475,14 @@ test("a device doesn't take a list for the newest while it can't read the vault"
   const two = new Device(home, "two");
   const { list } = home;
   home.list = async () => Promise.reject(new Stops());
-  await two.sync.sync("members");
-  expect(two.sync.hasNewest("members")).toBe(false);
+  await two.sync.sync("verified");
+  expect(two.sync.hasNewest("verified")).toBe(false);
   home.list = list;
   await two.read();
-  expect(two.sync.hasNewest("members")).toBe(true);
+  expect(two.sync.hasNewest("verified")).toBe(true);
   home.list = async () => Promise.reject(new Stops());
-  await one.sync.sync("members");
-  expect(one.sync.hasNewest("members")).toBe(false);
+  await one.sync.sync("verified");
+  expect(one.sync.hasNewest("verified")).toBe(false);
 });
 
 test("with the index left out too, what a device knows to be missing stays known", async () => {
@@ -513,20 +513,20 @@ test("with the index left out too, what a device knows to be missing stays known
 test("a list left out that this device never got counts as lost, whatever it saves in its place", async () => {
   const { home, one } = await settled();
   const linked = JSON.parse(JSON.stringify(one.kept.seen)) as VaultSeen;
-  home.items.delete("members");
+  home.items.delete("verified");
   // Linked by one that saw the list, which it doesn't hold yet.
   const two = new Device(home, "two", fresh({ ...linked, lacks: lacksAll(linked) }));
   home.join("two");
   await two.read();
   await two.quiet();
-  expect(await losing(two)).toEqual(["members"]);
-  expect(two.sync.hasNewest("members")).toBe(false);
+  expect(await losing(two)).toEqual(["verified"]);
+  expect(two.sync.hasNewest("verified")).toBe(false);
   expect(two.sync.hasNewest("friends")).toBe(true);
   await one.read();
   await one.quiet();
   await two.read();
   await two.quiet();
-  expect(two.ids("members")).toEqual(["club"]);
+  expect(two.ids("verified")).toEqual(["zoe"]);
   expect(await losing(two)).toEqual([]);
 });
 
@@ -989,7 +989,7 @@ test("vault pieces are all of one size, and a list of which one is missing, old,
 });
 
 test("vault pieces a device has aren't asked for again, unless the home no longer goes by the same versions", async () => {
-  const [a, b, c] = [seal("friends", "[]")[0], seal("blocked", "[]")[0], seal("members", "[]")[0]];
+  const [a, b, c] = [seal("friends", "[]")[0], seal("blocked", "[]")[0], seal("verified", "[]")[0]];
   const asked: number[] = [];
   let pieces: GivenVault["pieces"] = [a, b];
   const ask = async (after: number): Promise<GivenVault> => {

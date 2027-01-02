@@ -23,7 +23,6 @@ impl Engine {
             .chain(self.session.unlisted_due_at())
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
-            .chain(self.binding_wakeup())
             .chain(self.groups.wakeups())
             .chain(
                 self.verification_wakeup()
@@ -66,7 +65,6 @@ impl Engine {
             }
         }
         self.names_key_due_tick();
-        self.binding_tick();
         self.look_outside();
         let now_ms = self.out.clock.now_ms;
         let turns = self.groups.turns_due(now_ms);

@@ -3,15 +3,14 @@
 import {
   memo,
   useCallback,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { useBlocked } from "../Blocking";
-import { checkedAs, doubtOf, isDoubted } from "../shared/names";
-import { client, profiles } from "../session";
+import { shownName } from "../shared/names";
+import { profiles } from "../session";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { Avatar } from "../ui/Avatar";
 import { RoleTag } from "../Manage";
@@ -22,7 +21,6 @@ import { stateOf, STATE_NAMES } from "../shared/status";
 import { VerifiedBadge } from "../Verify";
 import { Grouped } from "../memberGroups";
 import { AT_FIRST, Run, useTogether } from "../ui/LongList";
-import { nameInList, NameInList } from "../unnamed";
 import type { Channel, Contacts, Member, Screen } from "../shared/protocol";
 import { label } from "../memberLabel";
 
@@ -79,7 +77,7 @@ export const MemberList = memo(function MemberList({
   const together = useTogether(list);
   const row = useCallback(
     (m: Member, near: boolean) => (
-      <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(nameInList(m))}</p>}>
+      <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(shownName(m))}</p>}>
         <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
       </ErrorBoundary>
     ),
@@ -139,11 +137,11 @@ const MemberRow = memo(function MemberRow({
   return (
     <button data-member={whoseRow(m)} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
       {far ? (
-        inWords(m, contacts.verified.includes(checkedAs(m)), blocked)
+        inWords(m, contacts.verified.includes(m.id), blocked)
       ) : (
         <>
           <MemberName member={m} me={me} />
-          <VerifiedBadge identity={checkedAs(m)} contacts={contacts} />
+          <VerifiedBadge identity={m.id} contacts={contacts} />
           {blocked && <span className="badge">blocked</span>}
           {m.owner && (
             <span className="badge" title="Owner">
@@ -160,7 +158,7 @@ const MemberRow = memo(function MemberRow({
 function inWords(m: Member, verified: boolean, blocked: boolean): string {
   const state = stateOf(m);
   const away = (state === "away" || state === "dnd") && STATE_NAMES[state];
-  return [nameInList(m), away, m.alike && m.address, verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
+  return [shownName(m), away, m.alike && m.address, verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
 }
 
 /// A member's picture with their state, and their name, with their status
@@ -168,22 +166,14 @@ function inWords(m: Member, verified: boolean, blocked: boolean): string {
 function MemberName({ member, me }: { member: Member; me: string | undefined }) {
   const state = useStateOf(member, me);
   const line = useLine(member);
-  // Said beside the name in this run of the app, and on their card for good.
-  const news = member.keysChanged === "unread" && !member.keysTold;
-  useEffect(() => {
-    if (news) void client.request({ op: "keysShown", member: member.id }).catch(() => undefined);
-  }, [news, member.id]);
   return (
     <>
-      <Avatar name={member.nickname || member.name} of={member.address} mark={state} />
+      <Avatar name={shownName(member)} of={member.address} mark={state} />
       <span className="member-text">
-        <span className="member-name">
-          <NameInList of={member} beneath />
-        </span>
+        <span className="member-name">{shownName(member)}</span>
         {(state === "away" || state === "dnd") && <span className="visually-hidden">, {STATE_NAMES[state]}</span>}
         {member.alike && <small className="member-status">{member.address}</small>}
-        {/* Whose word it would be isn't certain, and the row has two lines. */}
-        {!doubtOf(member) && !isDoubted(member) && <StatusLine line={line} />}
+        <StatusLine line={line} />
       </span>
     </>
   );

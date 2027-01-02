@@ -660,7 +660,6 @@ fn measure_10_000_names_keys() {
             time,
             PbChange::SetCommunity(pb::SetCommunity::default()),
             Some(step),
-            Vec::new(),
         );
         n.log.state.check_new(&entry).unwrap();
         n.log.state.apply(&entry).unwrap();

@@ -142,12 +142,6 @@ impl Engine {
             self.changes_mut().push_front(Asked { change, made });
             return;
         };
-        let binds = only_binds(&change);
-        if binds && !self.may_bind() {
-            // Bound since, or no longer for all to see that its member is there.
-            self.plan_binding();
-            return self.submit_next();
-        }
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
@@ -188,9 +182,6 @@ impl Engine {
                     core_names::seal(&key, core_names::Field::Nickname, plain.as_bytes());
             }
             (Some(key), Some(step))
-        } else if binds {
-            // What it is for and nothing else.
-            (None, None)
         } else {
             self.names_key_for(c, &change)
         };
@@ -211,21 +202,16 @@ impl Engine {
                 n.nickname = core_names::other_placeholder(&n.nickname).to_owned();
             }
         }
-        let commitment = self.own_commitment();
         let sign = |change: Change, step: Option<pb::NamesKeyStep>| {
-            let signed = |commitment| {
-                let next = c.head_sequence + 1;
-                let (head, at) = (Some(c.head_hash), self.next_time(c));
-                let (change, step) = (change.clone(), step.clone());
-                sign_entry_with(self.keys.signer(), next, head, at, change, step, commitment)
-            };
-            let entry = signed(commitment.clone());
-            // One with no room for it leaves it to the next.
-            if commitment.is_empty() || entry.body.len() <= moose_core::community::MAX_ENTRY_BYTES {
-                entry
-            } else {
-                signed(Vec::new())
-            }
+            let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+            sign_entry_with(
+                self.keys.signer(),
+                next,
+                head,
+                self.next_time(c),
+                change,
+                step,
+            )
         };
         let entry = if step.is_none() || core_names::writes_name(&plain, community) {
             sign(change, step)

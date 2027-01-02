@@ -13,7 +13,7 @@ watchConsole();
 const LONG = "Bartholomew Featherstonehaugh-Cholmondeley";
 const who = (n: number) => String(n).padStart(2, "0").repeat(32);
 const member = (n: number, name: string, more: Partial<Member> = {}): Member => ({
-  ...{ id: who(n), identity: who(n), memberKey: false, name, address: `member${n}@a-rather-long-server-name.example`, nickname: "", owner: n === 1, roles: [] },
+  ...{ id: who(n), name, address: `member${n}@a-rather-long-server-name.example`, nickname: "", owner: n === 1, roles: [] },
   ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
   ...more,
 });
@@ -50,7 +50,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
     ready: [1],
     contacts: { verified: [who(2), who(3)], changed: [] },
     home: {
-      friends: friends.map((f, i) => ({ identity: f.identity, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
+      friends: friends.map((f, i) => ({ identity: f.id, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
       ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, devices: [] },
       ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false },
       ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },

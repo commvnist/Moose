@@ -15,9 +15,7 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { befriend, asking } = useBefriend();
-  // Under a member key, who they are is known once their profile comes.
-  const known = !member.memberKey || member.identity !== member.id;
-  if (member.bot || !known || blocked.has(member.id)) return null;
+  if (member.bot || blocked.has(member.id)) return null;
   const run = (request: Parameters<typeof client.request>[0]) => {
     setBusy(true);
     setError(null);
@@ -25,8 +23,8 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
-  const friend = home.friends.find((f) => f.hex === member.identity);
-  const theirs = home.requests.find((r) => r.hex === member.identity);
+  const friend = home.friends.find((f) => f.hex === member.id);
+  const theirs = home.requests.find((r) => r.hex === member.id);
   const asked = home.asked.find((a) => a.address === member.address);
   return (
     <>
@@ -62,7 +60,7 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
           <button
             type="button"
             disabled={busy}
-            onClick={() => run({ op: "addFriend", address: member.address, identity: member.identity })}
+            onClick={() => run({ op: "addFriend", address: member.address, identity: member.id })}
           >
             {busy ? "Sending…" : "Add friend"}
           </button>

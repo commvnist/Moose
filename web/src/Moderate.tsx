@@ -11,7 +11,7 @@ import { Dialog } from "./ui/Dialog";
 import { Notice, Told, say } from "./ui/Notice";
 import { DAY, HOUR, WEEK } from "./shared/removal";
 import type { Invite, Member, RecentMessages, Removal, Removed, Screen } from "./shared/protocol";
-import { nameOf } from "./unnamed";
+import { shownName } from "./shared/names";
 
 /// Says who reads a reason.
 const READ_BY = "Optional. Shown in the audit log, to those who can open it.";
@@ -182,7 +182,7 @@ export function RemoveDialog({
   const made = out ? open.filter((i) => i.maker === id) : [];
   const ends = out ? 0 : open.filter((i) => i.maker === id).length;
   const cameBy = open.filter((i) => i.maker !== id && i.joined.some((j) => j.member === id));
-  const names = new Map(community.members.map((m) => [m.id, nameOf(m)]));
+  const names = new Map(community.members.map((m) => [m.id, shownName(m)]));
   const brought = [
     ...new Set(
       left.invites

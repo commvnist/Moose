@@ -1,14 +1,12 @@
 //! Names keys and what members are called: which keys are held, when to make
-//! and tell one, who stands behind a member key, and what each member's log
-//! says they are called.
+//! and tell one, and what the log says each member is called.
 //!
 //! The names keys held and waiting, telling and leaving schedules, lost-key
-//! state, member bindings and the log-name cache are private here. What names
+//! state and the log-name cache are private here. What names
 //! decide by is lent to them ([`Around`], [`Standing`]), and what they ask and
 //! tell goes to `Out`; the sequences with other modules are in
 //! `engine/names.rs`.
 
-pub(crate) mod behind;
 pub(crate) mod called;
 pub(crate) mod leaving;
 pub(crate) mod lost;
@@ -96,8 +94,7 @@ pub(crate) enum ToSubmit {
 }
 
 /// One engine's names state: keys held and waiting, what is being told or
-/// named anew, keys lost and asked for, member profiles and bindings, and the
-/// names read from the log.
+/// named anew, keys lost and asked for, and the names read from the log.
 pub(crate) struct Names {
     /// The names keys held of those the log names.
     names_keys: NamesKeys,
@@ -140,24 +137,9 @@ pub(crate) struct Names {
     names_key_looked: bool,
     /// A key was made for a log that names none, on this connection.
     naming_sent: bool,
-    /// This member's own profile (moose-core `member::profile`), when it
-    /// takes part under a member key.
-    own_profile: Vec<u8>,
-    /// Who they were before.
-    own_former: Vec<PublicKey>,
-    /// Who was seen behind each member key, as the profiles members' texts
-    /// carry say.
-    behind: BTreeMap<PublicKey, behind::Behind>,
-    /// What logs that lost to another had bound member keys to.
-    lost_bindings: BTreeMap<PublicKey, Vec<behind::Commitment>>,
-    /// When an entry of its own binds this member's key, unless another has by
-    /// then (Unix ms), and how often one was refused.
-    bind_at: Option<u64>,
-    binds_refused: u32,
-    wrote: Option<behind::Wrote>,
     /// What logs say everybody is called, read on as it is asked for.
     log_names: RefCell<called::LogNames>,
-    /// A names key or a member's profile came since `take_names_moved`.
+    /// A names key came since `take_names_moved`.
     names_moved: bool,
     /// What the last `take` told of `names_lost` and `may_name_anew`.
     names_told: (bool, bool, Option<u64>),
@@ -183,13 +165,6 @@ impl Default for Names {
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
-            own_profile: Vec::new(),
-            own_former: Vec::new(),
-            behind: BTreeMap::new(),
-            lost_bindings: BTreeMap::new(),
-            bind_at: None,
-            binds_refused: 0,
-            wrote: None,
             log_names: Default::default(),
             names_moved: false,
             names_told: (false, false, None),
@@ -245,16 +220,6 @@ impl Names {
     #[cfg(test)]
     pub(crate) fn names_key_due_at(&self) -> Option<u64> {
         self.names_key_due_at
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bind_at(&self) -> Option<u64> {
-        self.bind_at
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_bind_at(&mut self, at: Option<u64>) {
-        self.bind_at = at;
     }
 
     #[cfg(test)]
@@ -498,10 +463,6 @@ impl Names {
         }
     }
 
-    pub(crate) fn own_profile(&self) -> &Vec<u8> {
-        &self.own_profile
-    }
-
     /// Whether what names are shown by changed since the last call.
     pub(crate) fn take_moved(&mut self) -> bool {
         std::mem::take(&mut self.names_moved)
@@ -603,16 +564,6 @@ impl Names {
             .iter()
             .filter_map(|id| id.as_slice().try_into().ok())
             .collect();
-    }
-
-    /// Takes over what the app gave the engine `before`, which no saved state
-    /// holds, and what it had seen behind member keys.
-    pub(crate) fn take_app_set(&mut self, before: &mut Names) {
-        self.own_profile = std::mem::take(&mut before.own_profile);
-        self.own_former = std::mem::take(&mut before.own_former);
-        self.behind = std::mem::take(&mut before.behind);
-        self.binds_refused = before.binds_refused;
-        self.lost_bindings = std::mem::take(&mut before.lost_bindings);
     }
 
     pub(crate) fn names_disconnected(&mut self, now_ms: u64) {

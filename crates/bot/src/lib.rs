@@ -18,7 +18,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, Unsure, rich};
+use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
 use moose_core::address::{Address, suggest_name};
 use moose_core::bot_commands::{self, CommandSecret};
 use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
@@ -41,7 +41,7 @@ use post::{Post, Step};
 const LOCK_FILE: &str = "lock";
 /// The state file in the state folder.
 pub const STATE_FILE: &str = "bot.json";
-/// The host part of every bot's address: bots have no home server.
+/// The host part of every bot's address: bots have no account at a server.
 pub const BOT_HOST: &str = "bot.invalid";
 /// Pauses between connection attempts: 1 s, doubling to 30 s.
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
@@ -482,8 +482,6 @@ pub enum Incoming {
         sender: String,
         /// What they call themselves; empty where that isn't known.
         sender_name: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sender_doubt: Option<SenderDoubt>,
         text: String,
         /// Whether the sender is a bot.
         bot: bool,
@@ -496,53 +494,12 @@ pub enum Incoming {
         id: u64,
         sender: String,
         sender_name: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sender_doubt: Option<SenderDoubt>,
         name: String,
         args: String,
     },
     Error {
         message: String,
     },
-}
-
-/// Why it isn't certain that the sender is who their name says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SenderDoubt {
-    /// Somebody else may be using their key.
-    MaybeSomeoneElse,
-    /// Nothing confirmed the name yet, and nothing speaks against it.
-    NotConfirmed,
-    /// Their keys changed; the name is the one they had before.
-    KeysChanged,
-}
-
-impl SenderDoubt {
-    /// As the app says it beside a name.
-    pub fn words(self) -> &'static str {
-        Unsure::from(self).words()
-    }
-}
-
-impl From<Unsure> for SenderDoubt {
-    fn from(unsure: Unsure) -> Self {
-        match unsure {
-            Unsure::Doubted => Self::MaybeSomeoneElse,
-            Unsure::Unconfirmed => Self::NotConfirmed,
-            Unsure::Unread => Self::KeysChanged,
-        }
-    }
-}
-
-impl From<SenderDoubt> for Unsure {
-    fn from(doubt: SenderDoubt) -> Self {
-        match doubt {
-            SenderDoubt::MaybeSomeoneElse => Self::Doubted,
-            SenderDoubt::NotConfirmed => Self::Unconfirmed,
-            SenderDoubt::KeysChanged => Self::Unread,
-        }
-    }
 }
 
 /// An [`Incoming`] on its way to whoever reads the bot's messages.
@@ -1194,18 +1151,16 @@ impl Session<'_> {
     /// command for another bot, or one that doesn't open.
     fn opened(&self, m: Message) -> Option<Incoming> {
         let community = self.engine.community();
-        // Names as members see them: sealed ones opened, and a member
-        // key's holder by the identity its profile names, with what is
-        // uncertain about that.
+        // Names as members see them, sealed ones opened.
         let channel_name = self.channel_name(m.channel);
-        let (sender_name, sender_doubt) = named(self.engine, &m.sender);
+        let sender_name = self.engine.called(&m.sender).unwrap_or_default();
         let bot = community.is_some_and(|c| c.is_bot(&m.sender));
         match &m.command {
             Some(command) if command.bot == self.me.as_bytes().as_slice() => {
                 let Some((name, args)) =
                     bot_commands::open(self.secret, command, m.channel, &m.sender)
                 else {
-                    let from = sender_in_words(&sender_name, sender_doubt);
+                    let from = sender_in_words(&sender_name);
                     self.tell(format!(
                         "A command for this bot in #{channel_name} from {from} didn't open, or names another channel or sender; it was dropped."
                     ));
@@ -1217,7 +1172,6 @@ impl Session<'_> {
                     id: m.id,
                     sender: hex(m.sender.as_bytes()),
                     sender_name,
-                    sender_doubt,
                     name,
                     args,
                 })
@@ -1229,7 +1183,6 @@ impl Session<'_> {
                 id: m.id,
                 sender: hex(m.sender.as_bytes()),
                 sender_name,
-                sender_doubt,
                 text: m.text,
                 bot,
             }),
@@ -1237,22 +1190,9 @@ impl Session<'_> {
     }
 }
 
-/// What `sender` is called, empty where nothing says, and why that may not be who
-/// wrote.
-fn named(engine: &Engine, sender: &PublicKey) -> (String, Option<SenderDoubt>) {
-    let called = engine.called(sender);
-    let name = called.name.unwrap_or_default();
-    (name, called.unsure.map(SenderDoubt::from))
-}
-
-/// A sender for a person to read: with the word that says so where it isn't
-/// certain who they are.
-pub fn sender_in_words(name: &str, doubt: Option<SenderDoubt>) -> String {
-    let name = if name.is_empty() { "someone" } else { name };
-    match doubt {
-        Some(doubt) => format!("{name} ({})", doubt.words()),
-        None => name.to_owned(),
-    }
+/// A sender for a person to read.
+pub fn sender_in_words(name: &str) -> &str {
+    if name.is_empty() { "someone" } else { name }
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -1266,142 +1206,6 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
-
-    /// Whoever holds a member key writes the name in its document themselves.
-    #[test]
-    fn a_program_is_given_the_logs_name_for_an_identity_and_not_for_a_member_key() {
-        use moose_core::community::{first_device, invite_code_hash, sign_entry};
-        use moose_core::keys::Signer;
-        use moose_core::member;
-        use moose_proto::v1::{self as pb, community_entry::Change};
-        let document = |key: &SigningKey, name: &str, address: String| {
-            let content = DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse(&address).unwrap(),
-                display_name: name.into(),
-                devices: vec![issue_device_certificate(
-                    key,
-                    first_device(key).public(),
-                    "Laptop",
-                    1,
-                )],
-                revoked: vec![],
-                version: 1,
-            };
-            sign_document(key, &content)
-        };
-        let [bot, device, owner, known, silent, wrote, ada] =
-            std::array::from_fn(|_| SigningKey::generate());
-        let mut log: Vec<Signed> = Vec::new();
-        let mut write = |by: &SigningKey, change| {
-            let head = log.last().map(moose_core::community::entry_hash);
-            let signer = Signer {
-                account: by.public(),
-                device: &first_device(by),
-            };
-            log.push(sign_entry(signer, log.len() as u64, head, 1_000, change));
-        };
-        let found = pb::Found {
-            name: "Friends".into(),
-            owner_document: Some(document(&owner, "Olga", "olga@a.example".into())),
-            ..Default::default()
-        };
-        write(&owner, Change::Found(found));
-        for key in [&known, &silent, &wrote] {
-            let made = member::address(&key.public()).to_string();
-            let is_known = key.public() == known.public();
-            let address = if is_known {
-                "al@a.example".into()
-            } else {
-                made
-            };
-            let code = key.public().to_vec();
-            let invite = pb::CreateInvite {
-                code_hash: invite_code_hash(&code).to_vec(),
-                ..Default::default()
-            };
-            write(&owner, Change::CreateInvite(invite));
-            let join = pb::Join {
-                invite_code: code,
-                identity_document: Some(document(key, "Alice", address)),
-                ..Default::default()
-            };
-            write(key, Change::Join(join));
-        }
-        let certificate = issue_device_certificate(&bot, device.public(), "Bot", 1);
-        let content = DocumentContent {
-            recovery: RecoveryKey::generate().public(),
-            address: Address::parse("news@bot.invalid").unwrap(),
-            display_name: "News".into(),
-            devices: vec![certificate.clone()],
-            revoked: vec![],
-            version: 1,
-        };
-        let keys = Keys {
-            secrets: Secrets::first(bot.to_seed()),
-            document: sign_document(&bot, &content),
-            identity: bot,
-            device,
-            certificate,
-        };
-        let e = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
-        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
-        state.log = log;
-        let of = document(&ada, "Ada", "ada@a.example".into());
-        let of = moose_core::identity::verify_document(&of).unwrap();
-        state.member_profiles = vec![member::bound_profile(&ada, &of, &wrote)];
-        state.behind_keys = vec![pb::BehindKey {
-            member_key: wrote.public().to_vec(),
-            uncounted: true,
-            ..Default::default()
-        }];
-        let e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        assert_eq!(e.community().unwrap().members.len(), 4);
-        assert_eq!(named(&e, &known.public()), ("Alice".into(), None));
-        assert_eq!(named(&e, &silent.public()), (String::new(), None));
-        let doubt = Some(SenderDoubt::NotConfirmed);
-        assert_eq!(named(&e, &wrote.public()), ("Ada".into(), doubt));
-    }
-
-    #[test]
-    fn a_program_is_told_where_it_isnt_certain_who_the_sender_is() {
-        let given = |sender_doubt| {
-            let text = Incoming::Message {
-                channel: 1,
-                channel_name: "general".into(),
-                id: 1,
-                sender: "ab".into(),
-                sender_name: "Ann".into(),
-                sender_doubt,
-                text: "hello".into(),
-                bot: false,
-            };
-            let command = Incoming::Command {
-                channel: 1,
-                channel_name: "general".into(),
-                id: 1,
-                sender: "ab".into(),
-                sender_name: "Ann".into(),
-                sender_doubt,
-                name: "ban".into(),
-                args: String::new(),
-            };
-            [text, command].map(|one| {
-                let given = serde_json::to_value(one).unwrap();
-                assert_eq!(given["senderName"], "Ann");
-                given.get("senderDoubt").cloned()
-            })
-        };
-        assert_eq!(given(None), [None, None]);
-        for (unsure, name) in [
-            (Unsure::Doubted, "maybeSomeoneElse"),
-            (Unsure::Unconfirmed, "notConfirmed"),
-            (Unsure::Unread, "keysChanged"),
-        ] {
-            let name = Some(serde_json::Value::from(name));
-            assert_eq!(given(Some(unsure.into())), [name.clone(), name]);
-        }
-    }
 
     #[test]
     fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {

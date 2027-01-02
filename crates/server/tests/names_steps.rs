@@ -231,7 +231,6 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
         now(),
         change,
         Some(step),
-        Vec::new(),
     );
     let mut raw = Client::login(&server, &owner).await.0;
     let head = raw.submit(entry).await.unwrap().sequence;
@@ -976,7 +975,6 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
             at,
             change,
             Some(step),
-            Vec::new(),
         );
         log.apply(&entry).unwrap();
         let mut raw = Client::login(&server, by).await.0;

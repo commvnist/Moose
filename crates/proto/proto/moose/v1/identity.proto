@@ -37,7 +37,7 @@ message DeviceStart {
   // The counter of the account's saved lists the device started from, 8
   // bytes, little-endian, sealed under the vault key for this device: always
   // 48 bytes. The account's other devices tell by it that it was given
-  // older lists. Never in a member key's certificate.
+  // older lists.
   optional bytes saved_lists = 90;
   // When the certificate was issued (Unix seconds, 8 bytes, little-endian)
   // and the device's name (its length in one byte, then 24 bytes, zero
@@ -52,7 +52,7 @@ message RecoveryPublic {
   bytes seal_key = 2; // X25519 public key, 32 bytes
 }
 
-// Published by the home server; signed by the identity key.
+// Published by their server; signed by the identity key.
 message IdentityDocument {
   bytes identity_key = 1;
   RecoveryPublic recovery = 2;
@@ -84,29 +84,4 @@ message RecoveryChange {
   bytes identity_key = 1;
   RecoveryPublic new_recovery = 2;
   uint64 issued_at = 3;
-}
-
-// Signed by an identity key: names the member key it joined one community
-// as. Sealed inside a `MemberProfile`, so only the community's members see
-// it.
-// It says all that the others need to know of the identity, as its document
-// has it, apart from its devices, which are none of their business, and its
-// recovery-key changes, which whoever compares keys asks its home for. One
-// made before 0.18 names the two keys only, beside the document itself.
-message MemberBinding {
-  bytes identity_key = 1;
-  bytes member_key = 2;
-  RecoveryPublic recovery = 3;
-  string address = 4;
-  string display_name = 5;
-  uint64 version = 6;
-  // Opens the member key's `CommunityEntry.identity_commitment`. The same for
-  // as long as the member key is, whoever is behind it.
-  bytes salt = 7;
-}
-
-// Who is behind a member key.
-message MemberProfile {
-  Signed identity_document = 1; // only beside a binding from before 0.18
-  Signed binding = 2; // a MemberBinding
 }

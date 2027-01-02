@@ -1,4 +1,4 @@
-//! What is sealed under a key or to one: names, profiles, a vault and its
+//! What is sealed under a key or to one: names, a vault and its
 //! wrappings, a device lock, a link between devices, files.
 
 use std::sync::OnceLock;
@@ -8,19 +8,19 @@ use moose_e2ee::names::{self, Field, KeyId, NamesKey, NamesKeys};
 use moose_e2ee::status::Status;
 use moose_e2ee::{attachment, status};
 use moose_identity::account::VaultKey;
-use moose_identity::{device_lock, link, member, pieces};
+use moose_identity::{device_lock, link, pieces};
 use moose_log::community::Community;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
 use crate::log::{COMMUNITY, complete_step, start};
-use crate::people::{self, PEOPLE, Person, people};
+use crate::people::{PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
 use crate::sealing::{boxed, public, with_nonce};
 
 const KEY: [u8; 32] = [21; 32];
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 11] = [
     Field::CommunityName,
     Field::CategoryName,
     Field::ChannelName,
@@ -29,7 +29,6 @@ const FIELDS: [Field; 12] = [
     Field::Nickname,
     Field::BanReason,
     Field::Reason,
-    Field::Profile,
     Field::OlderKey,
     Field::Status,
     Field::TagName,
@@ -37,26 +36,24 @@ const FIELDS: [Field; 12] = [
 
 /// What a record is the content of.
 pub const NAME: u8 = 0;
-pub const PROFILE: u8 = 1;
-pub const ITEM: u8 = 2;
-pub const VAULT_RECOVERY: u8 = 3;
-pub const MEMBER_RECOVERY: u8 = 4;
-pub const LINK: u8 = 5;
-pub const FILE: u8 = 6;
+pub const ITEM: u8 = 1;
+pub const VAULT_RECOVERY: u8 = 2;
+pub const LINK: u8 = 3;
+pub const FILE: u8 = 4;
 /// A file's sizes and chunk numbers, 8 bytes each.
-pub const SIZES: u8 = 7;
+pub const SIZES: u8 = 5;
 /// A device lock's salt and cost.
-pub const LOCK: u8 = 8;
+pub const LOCK: u8 = 6;
 /// Sealed bytes as they are, for every opener.
-pub const SEALED: u8 = 9;
+pub const SEALED: u8 = 7;
 /// What a member says of themselves, by the member the tag names.
-pub const STATUS: u8 = 10;
+pub const STATUS: u8 = 8;
 /// An invite's preview: the community's name, sealed under the names key its
 /// first byte means, and the steps back to that from the one the tag means.
-pub const STEPS: u8 = 11;
+pub const STEPS: u8 = 9;
 /// What a piece of a vault holds before it is sealed.
-pub const PIECE: u8 = 12;
-pub const KINDS: u8 = 13;
+pub const PIECE: u8 = 10;
+pub const KINDS: u8 = 11;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -96,7 +93,6 @@ pub fn sealed(data: &[u8]) {
                     names::open(&KEY, field, s).is_some()
                 });
             }
-            PROFILE => profile(bytes),
             ITEM => try_both("vault item", with_nonce(&KEY, b"item", bytes), &|s| {
                 VaultKey::from_bytes(KEY).open("item", s).is_ok()
             }),
@@ -114,11 +110,6 @@ pub fn sealed(data: &[u8]) {
                 "vault key",
                 boxed(b"moose.v1 vault-wrap recovery", &recovery_key, bytes),
                 &|s| VaultKey::open_with_recovery(recovery, s).is_ok(),
-            ),
-            MEMBER_RECOVERY => try_both(
-                "member key",
-                boxed(b"moose.v1 member-recovery", &recovery_key, bytes),
-                &|s| member::open_recovery(recovery, s).is_some(),
             ),
             LINK => {
                 let to = public(&KEY);
@@ -183,7 +174,6 @@ pub fn sealed(data: &[u8]) {
                 assert!(vault.open("item", bytes).is_err());
                 assert!(VaultKey::unwrap_with_password(&KEY, bytes).is_err());
                 assert!(VaultKey::open_with_recovery(recovery, bytes).is_err());
-                assert!(member::open_recovery(recovery, bytes).is_none());
                 assert!(link::open_as_new_device(&KEY, bytes).is_err());
                 let _ = attachment::open(&KEY, bytes);
             }
@@ -202,7 +192,6 @@ pub fn name(key: &NamesKey, field: Field, plain: &[u8]) -> Vec<u8> {
         Field::Nickname => b"moose.v1 name nickname",
         Field::BanReason => b"moose.v1 name ban-reason",
         Field::Reason => b"moose.v1 name reason",
-        Field::Profile => b"moose.v1 name profile",
         Field::OlderKey => b"moose.v1 name older-key",
         Field::Status => b"moose.v1 name status",
         Field::TagName => b"moose.v1 name tag",
@@ -293,26 +282,4 @@ fn names_keys() -> &'static NamesKeys {
         state.names_key_id = Some(names::key_id([0; 8], &KEY));
         NamesKeys::of(&state, [KEY])
     })
-}
-
-fn profile(bytes: &[u8]) {
-    let mut bytes = bytes.to_vec();
-    if let Ok(mut profile) = pb::MemberProfile::decode(&bytes[..]) {
-        profile
-            .identity_document
-            .iter_mut()
-            .for_each(people::document);
-        if let Some(binding) = &mut profile.binding {
-            people::by_identity(binding, Purpose::MemberBinding, |b: &pb::MemberBinding| {
-                &b.identity_key
-            });
-        }
-        bytes = profile.encode_to_vec();
-    }
-    let member = people()[1].key.public();
-    let named = member::read_profile(&bytes);
-    if member::open_profile(&bytes, &member).is_ok() {
-        assert_eq!(named.expect("it opened").0, member);
-        reached("profile");
-    }
 }

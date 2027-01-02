@@ -273,8 +273,6 @@ export type Request =
   /// older one (`wentOn`), and wants done again, or undone, what the lines
   /// `done` say: `where` is a server or a conversation.
   | { op: "startOver"; where: string; id: string; done: string[] }
-  /// The list of members said of `member` that their keys changed.
-  | { op: "keysShown"; member: string }
   /// Sends what waits in a channel of the shown community, and what is
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
@@ -917,48 +915,14 @@ export interface Category {
   overwrites: Overwrite[];
 }
 
-/// An identity as a member's text names it.
-export interface DoubtedKey {
-  key: string;
-  recovery: string;
-  address: string;
-}
-
 export interface Member {
-  /// The key the member takes part under, hex: a member key or the identity.
+  /// Their identity key, hex.
   id: string;
   /// The keys they had before it, hex: what they sent then keeps those.
   earlier?: string[];
-  /// The identity behind it, hex: `id` itself unless `memberKey`, where it
-  /// is the identity the member's profile names, once one was received.
-  identity: string;
-  /// The other identities seen behind `earlier` and `id`, hex: they changed
-  /// their keys.
-  was?: string[];
-  /// Takes part under a member key (decision record 0006).
-  memberKey: boolean;
-  /// The name and address of `identity`.
   name: string;
   address: string;
   nickname: string;
-  /// Their profile hasn't come, so `name` says only "someone unnamed": the first
-  /// characters of their key (unnamed.tsx).
-  unnamed?: string | null;
-  /// Why it isn't certain who writes as them. `unread`: their log moved them to
-  /// a new key and nothing read since says who has it, so `name` is that of the
-  /// key before, and `identity` is `id`. `doubted`: something under their key
-  /// was signed by somebody else, who may be using it; `identity` is who they
-  /// are where that is certain all the same, and `id` otherwise.
-  /// `checking`: the same, while their home is asked whether they changed their
-  /// keys, for a few seconds at most.
-  keysChanged?: "unread" | "doubted" | "checking" | "unconfirmed" | null;
-  /// Who counts under their key and the others that were named under it, whom
-  /// signed changes of keys may show to be one person (base64url). `fresh`: the
-  /// doubt arose since the app started. Nothing the page shows.
-  doubt?: { held: DoubtedKey; seen: DoubtedKey[]; fresh: boolean } | null;
-  /// `unread` was said beside their name in an earlier run of the app: only
-  /// their card says it now.
-  keysTold?: boolean;
   /// Another member's name looks like this one's, so both show their address.
   alike?: boolean;
   owner: boolean;
@@ -980,7 +944,7 @@ export interface Member {
 }
 
 /// What is known of someone who left a community.
-export type Former = Pick<Member, "identity" | "address" | "name" | "nickname" | "keysChanged">;
+export type Former = Pick<Member, "address" | "name" | "nickname">;
 
 /// A conversation's text channel, as far as this account reads it: one
 /// taken out of it may view no channel, but reads what its devices kept.
@@ -1103,8 +1067,8 @@ export interface View {
     members: Member[];
     /// Highest first; @everyone last.
     roles: Role[];
-    /// `name` null where nothing gives one; `keysChanged` as a member's.
-    bans: { id: string; name?: string | null; keysChanged?: Member["keysChanged"]; reason: string }[];
+    /// `name` null where nothing gives one.
+    bans: { id: string; name?: string | null; reason: string }[];
     /// Hex identities the log holds an invite bound to.
     invited: string[];
     verification: Verification;

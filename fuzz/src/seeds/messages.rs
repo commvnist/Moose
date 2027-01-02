@@ -1,4 +1,3 @@
-use moose_crypto::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::{self as pb, Signed};
@@ -9,7 +8,7 @@ use crate::log::{COMMUNITY, start};
 use crate::messages::{
     BOX, DELIVERY, ENVELOPE, HISTORY, KEYRING_KINDS, KINDS, LIVE, PAGE, PLAIN, REQUEST, STORED,
 };
-use crate::people::{binding, people, unsigned};
+use crate::people::{people, unsigned};
 
 pub fn handed() -> Seeds {
     // The commit and readers that fit are the first of each.
@@ -32,13 +31,6 @@ pub fn handed() -> Seeds {
         ),
         ("raw", one(tag(RAW, 0), &[0, 1, 0, 2, 0, 1, 0, 3, 5, 5, 5])),
     ]
-}
-
-/// `profile` as a message has it: its length, itself and what is left over.
-fn in_room(profile: pb::MemberProfile) -> Vec<u8> {
-    let profile = profile.encode_to_vec();
-    let length = (profile.len() as u16).to_be_bytes();
-    [&length[..], &profile, &[0; 8]].concat()
 }
 
 /// A `Sealed` around `body`, for the target to sign.
@@ -141,14 +133,7 @@ pub fn messages() -> Seeds {
         gossip: Some(newest),
         names_key: vec![5; 32],
         newest_names_key: vec![7; 32],
-        profile: in_room(pb::MemberProfile {
-            identity_document: None,
-            binding: Some(
-                people()[1]
-                    .key
-                    .sign(Purpose::MemberBinding, binding(1, 1).encode_to_vec()),
-            ),
-        }),
+        room: vec![0; 300],
         token_key: vec![6; 32],
         tokens_ended: Some(3),
         ..Default::default()

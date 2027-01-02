@@ -1,51 +1,29 @@
-//! What a member is called, and how certain that is: here alone, for the
-//! member list, the bans, the links, the log's page, bots and what the engine
-//! says itself.
+//! What a member is called: here alone, for the member list, the bans, the
+//! links, the log's page, bots and what the engine says itself.
 //!
-//! - Whoever takes part under their identity is called what the log says, also
-//!   once they left, for they signed that themselves. Nothing is uncertain
-//!   about it, whatever a text says.
-//! - The log's name for a member key is worth nothing: whoever holds the key can
-//!   write any. What the member wrote names them ([`super::behind`]), with how
-//!   far that is known, wherever they are. A key that was a member key once stays
-//!   one, whatever address its document names later, and so does the one its
-//!   member changes to.
-//! - One whom only a log knew that lost to another is called what that one said,
-//!   by the same two rules, while this app runs.
+//! - Everybody is called what the log says, also once they left, for they signed
+//!   that themselves. Nothing a text says changes it.
+//! - One whom only entries know that the log lost is called what those said,
+//!   while this app runs.
 //!
-//! A nickname stands before the name wherever members have one. It is the
-//! community's, so the doubt about who they are stands beside it as well.
+//! A nickname stands before the name wherever members have one.
 
 use std::collections::HashMap;
 
-use moose_core::community::{Community, key_replaced, open_card, open_entry};
+use moose_core::community::{Community, open_card, open_entry};
 use moose_core::identity::{Document, verify_document};
 use moose_core::keys::PublicKey;
-use moose_core::member::is_member_address;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
-use super::behind::Unsure;
 use super::{Around, Names};
 use crate::decode_entry;
-
-/// What a member is called.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Called {
-    /// None where nothing this device read gives a name that may be theirs.
-    pub name: Option<String>,
-    pub unsure: Option<Unsure>,
-}
 
 /// What a log last said of somebody.
 #[derive(Clone, Debug, Default)]
 pub struct Last {
-    /// Empty for a member key, whose document may say anything there.
     name: String,
     pub address: String,
-    /// Any document of theirs was a member key's, or one of the key they had
-    /// before.
-    pub member_key: bool,
     /// The nickname they had, plain or sealed under the names key.
     pub nickname: String,
     pub sealed_nickname: Vec<u8>,
@@ -53,12 +31,8 @@ pub struct Last {
 
 impl Last {
     fn says(&mut self, document: Document, name: Option<String>) {
-        self.member_key |= is_member_address(&document.address);
         self.address = document.address.to_string();
-        self.name = match self.member_key {
-            true => String::new(),
-            false => name.unwrap_or(document.display_name),
-        };
+        self.name = name.unwrap_or(document.display_name);
     }
 }
 
@@ -125,7 +99,6 @@ impl LogNames {
                 }
             }
             Some(change) => {
-                let of_member_key = self.replaces_member_key(&change);
                 if matches!(change, Change::Join(_)) {
                     // Nobody keeps a nickname over leaving and joining again.
                     if let Some(last) = known(&entry.author).and_then(|who| self.of.get_mut(&who)) {
@@ -134,22 +107,11 @@ impl LogNames {
                 }
                 if let Some((document, name)) = brings(change) {
                     let last = self.of.entry(document.identity_key).or_default();
-                    last.member_key |= of_member_key;
                     last.says(document, name);
                 }
             }
             None => {}
         }
-    }
-
-    /// Whether `change` moves a member from a member key to a new one.
-    fn replaces_member_key(&self, change: &Change) -> bool {
-        let Change::RotateIdentity(change) = change else {
-            return false;
-        };
-        let was = key_replaced(change);
-        let said = was.map(|was| [self.of.get(&was), self.lost.get(&was)]);
-        said.is_some_and(|said| said.into_iter().flatten().any(|last| last.member_key))
     }
 
     /// Entries that no log verified.
@@ -161,12 +123,8 @@ impl LogNames {
             let Some(change) = entry.change else {
                 continue;
             };
-            let of_member_key = self.replaces_member_key(&change);
             if let Some((document, name)) = brings(change) {
-                // Of nobody but themselves, as nothing checked what it replaces.
-                let own = entry.author == document.identity_key.as_bytes();
                 let last = self.lost.entry(document.identity_key).or_default();
-                last.member_key |= of_member_key && own;
                 last.says(document, name);
             }
         }
@@ -175,8 +133,8 @@ impl LogNames {
 
 impl Names {
     /// What `member` is called, wherever they are: here, gone, or under another
-    /// key since.
-    pub(crate) fn called(&self, around: &Around<'_>, member: &PublicKey) -> Called {
+    /// key since. None where nothing here gives them a name.
+    pub(crate) fn called(&self, around: &Around<'_>, member: &PublicKey) -> Option<String> {
         self.called_in(around, around.community(), member)
     }
 
@@ -186,77 +144,27 @@ impl Names {
         around: &Around<'_>,
         c: Option<&Community>,
         member: &PublicKey,
-    ) -> Called {
-        match self.log_name(around, c, member) {
-            Some(name) => Called {
-                name: (!name.is_empty()).then_some(name),
-                unsure: None,
-            },
-            None => self.called_behind(around, member),
-        }
-    }
-
-    /// The name that the log has for an identity; None for a member key, and for
-    /// whoever it never knew.
-    fn log_name(
-        &self,
-        around: &Around<'_>,
-        c: Option<&Community>,
-        member: &PublicKey,
     ) -> Option<String> {
-        let here = c.and_then(|c| c.members.get(member));
-        if here.is_some_and(|m| is_member_address(&m.identity.document().address))
-            || self.is_member_key(around, member)
-        {
-            return None;
-        }
-        match here {
+        let name = match c.and_then(|c| c.members.get(member)) {
             Some(m) => {
                 let name = &m.identity.document().display_name;
-                Some(m.bot.as_ref().map_or(name, |b| &b.name).clone())
+                m.bot.as_ref().map_or(name, |b| &b.name).clone()
             }
-            None => Some(self.last_said(around, member)?.name),
-        }
+            None => self.last_said(around, member)?.name,
+        };
+        (!name.is_empty()).then_some(name)
     }
 
-    /// Whether `member` is a key made for this community, whose name is in what
-    /// they wrote and not in the log. So is one that only what they wrote shows.
-    pub(crate) fn is_member_key(&self, around: &Around<'_>, member: &PublicKey) -> bool {
-        let c = around.community();
-        let here = c.and_then(|c| c.members.get(member));
-        let said = self.in_logs(around, member, |last| last.member_key);
-        here.is_some_and(|m| is_member_address(&m.identity.document().address))
-            || c.is_some_and(|c| c.bound.contains_key(member))
-            || said.contains(&Some(true))
-            || (said == [None, None] && self.behind.contains_key(member))
-    }
-
-    /// Whether `member` takes part under their identity, behind which nobody
-    /// else can stand.
-    pub(crate) fn is_identity(&self, around: &Around<'_>, member: &PublicKey) -> bool {
-        self.log_name(around, around.community(), member).is_some()
-    }
-
-    /// What the log last said of `member`, also once they left, or one that lost
-    /// to it where it never knew them.
+    /// What the log last said of `member`, also once they left, or what the
+    /// entries it lost said where it never knew them.
     pub(crate) fn last_said(&self, around: &Around<'_>, member: &PublicKey) -> Option<Last> {
-        self.in_logs(around, member, Last::clone)
-            .into_iter()
-            .flatten()
-            .next()
-    }
-
-    /// `what` the log last said of `member`, and the same of what those said that
-    /// lost to it.
-    fn in_logs<T>(
-        &self,
-        around: &Around<'_>,
-        member: &PublicKey,
-        what: impl Fn(&Last) -> T,
-    ) -> [Option<T>; 2] {
         let mut names = self.log_names.borrow_mut();
         names.read_on(around.log());
-        [names.of.get(member), names.lost.get(member)].map(|last| last.map(&what))
+        names
+            .of
+            .get(member)
+            .or_else(|| names.lost.get(member))
+            .cloned()
     }
 
     /// Entries that this log doesn't hold: whom only they know has a name all

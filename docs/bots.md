@@ -77,7 +77,6 @@ a second time.
   and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
   send. Each line it prints is `{"type":"ready","member":true}`,
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
-  (with `"senderDoubt"` where it isn't certain who the sender is, below),
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
   or `{"type":"error","message":…}` for a notice such as a reconnect,
   that its state couldn't be saved, which it tries again, or that posts wait in
@@ -87,12 +86,7 @@ a second time.
   Go by `sender`, never by `senderName`: anyone can call themselves what they
   like, two members can have one name, and it changes when they change it.
   `sender` is the member's key in this community, and stays until they change
-  their keys. `senderDoubt`, in messages and commands, says why the name may not
-  be that of whoever wrote: `"maybeSomeoneElse"` (somebody else may be using the
-  member's key: do nothing for them that you wouldn't do for a stranger),
-  `"notConfirmed"` (nothing confirmed the name yet) or `"keysChanged"` (they have
-  a new key, and the name is the one from before). It isn't there where nothing
-  is in doubt. Where nothing gives a name, `senderName` is empty.
+  their keys. Where nothing gives a name, `senderName` is empty.
 - **JavaScript or TypeScript:** the [`@moose/bot`](../sdk/bot) package
   runs the program for you and gives these as events.
 - **Rust:** the `moose-bot` crate's `run` function is the same loop.

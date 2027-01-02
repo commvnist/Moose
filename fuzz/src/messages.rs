@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use moose_client::{library, mentions, rich};
 use moose_crypto::keys::Purpose;
 use moose_e2ee::encryption::{EncryptionError, Opened, key_commitment, verify_sealed};
-use moose_identity::member::read_profile;
 use moose_log::gossip::Heard;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb};
@@ -133,9 +132,6 @@ fn shows(opened: &Opened) {
     if let Some(gossip) = &opened.gossip {
         let _ = read("gossip", Heard::gossiped(gossip));
     }
-    if read_profile(&opened.profile).is_ok() {
-        reached("profile");
-    }
 }
 
 /// What a keyring record holds.
@@ -253,8 +249,6 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         nonce: vec![0; 16],
         names_key: None,
         newest_names_key: None,
-        profile: vec![],
-        sealed_profile: vec![],
         token_key: None,
         tokens_ended: None,
         secret: 0,

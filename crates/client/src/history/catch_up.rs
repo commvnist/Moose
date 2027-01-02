@@ -530,7 +530,7 @@ impl History {
     /// - it holds this member's own entries to the lengths of new ones;
     ///
     /// A removal by another member, this member's own too, is never among
-    /// them at the hub: a server that refuses that is caught.
+    /// them at the server: one that refuses that is caught.
     fn may_be_refused(&self, around: &Around<'_>, entry: &Signed) -> bool {
         let Ok((opened, author)) = open_entry(entry) else {
             return false;

@@ -639,7 +639,6 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
                 Change::RotateIdentity(_) => ("moved to a new identity key", None),
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
-                Change::BindIdentity(_) => ("got their key here tied to an account", None),
                 // No log takes one.
                 Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
                     ("changed the community's server", None)

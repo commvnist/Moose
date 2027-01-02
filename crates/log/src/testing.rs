@@ -252,13 +252,5 @@ pub fn sign_entry_with_step(
     change: PbChange,
     step: pb::NamesKeyStep,
 ) -> Signed {
-    sign_entry_with(
-        author,
-        sequence,
-        head_hash,
-        at,
-        change,
-        Some(step),
-        Vec::new(),
-    )
+    sign_entry_with(author, sequence, head_hash, at, change, Some(step))
 }

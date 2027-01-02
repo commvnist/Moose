@@ -1,7 +1,7 @@
 // People this account blocked, as the vault item `blocked` every device of
-// the account shares holds them. Someone takes part in a community under a
-// key made for it, so blocking them names every key they are known by: the
-// one they were blocked under, and those learnt since.
+// the account shares holds them. Who changes their keys stays blocked: an entry
+// names every key they are known by, the one they were blocked under and those
+// learnt since.
 
 import type { BlockedEntry } from "./shared/store";
 
@@ -15,14 +15,12 @@ export function blockedKeys(list: BlockedEntry[]): Set<string> {
   return new Set(list.flatMap(keysOfBlocked));
 }
 
-/// Adds to entries of `list` the keys `members` link to one blocked: the
-/// identity behind a blocked member key, the member key of a blocked identity,
-/// and those its log says one had before (`earlier`), so that who changes keys
-/// stays blocked. Answers the entries that gained one, whole.
-export function learnKeys(list: BlockedEntry[], members: { id: string; identity: string; earlier?: string[] }[]): BlockedEntry[] {
+/// Adds to entries of `list` the keys that `members` link to one blocked, as
+/// their log says what they had before (`earlier`). Answers the entries that gained one, whole.
+export function learnKeys(list: BlockedEntry[], members: { id: string; earlier?: string[] }[]): BlockedEntry[] {
   const learnt = new Map<string, BlockedEntry>();
-  for (const { id, identity, earlier = [] } of members) {
-    const theirs = new Set([id, identity, ...earlier]);
+  for (const { id, earlier = [] } of members) {
+    const theirs = new Set([id, ...earlier]);
     if (theirs.size === 1) continue;
     for (const before of list) {
       const e = learnt.get(before.identity) ?? before;

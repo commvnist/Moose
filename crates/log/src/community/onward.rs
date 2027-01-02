@@ -324,10 +324,8 @@ impl Onward {
                 .collect()
         };
         match change {
-            // Of no weight: names, and what a key is bound to. Who owns it is
-            // seen by itself.
+            // Of no weight: names. Who owns it is seen by itself.
             PbChange::Found(_)
-            | PbChange::BindIdentity(_)
             | PbChange::SetNickname(_)
             | PbChange::EditCategory(_)
             | PbChange::NewBeginning(_)

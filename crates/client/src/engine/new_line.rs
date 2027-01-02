@@ -79,7 +79,6 @@ impl Engine {
     fn keep_what_the_app_set(&mut self, before: &mut Self) {
         self.session
             .set_profile_key(before.session.take_profile_key());
-        self.keep_app_set_names(before);
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
         self.history.goes_on_as(&before.history);

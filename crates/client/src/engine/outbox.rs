@@ -391,7 +391,6 @@ impl Engine {
                 self.tell_in(slot);
                 if let Some(Outgoing::Text(text)) = &sent {
                     self.done_with(channel, text);
-                    self.wrote(channel, text);
                     for file in text.files() {
                         self.outbox.secret_done(&file.blob);
                     }
@@ -486,7 +485,6 @@ impl Engine {
                                 message.command.clone_from(&t.command);
                             }
                         }
-                        self.seen_from(&message.sender);
                         self.out.tell(Event::Message(Box::new(message)));
                     }
                     if deleted {

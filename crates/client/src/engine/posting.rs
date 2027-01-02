@@ -241,7 +241,6 @@ impl Engine {
         }
         let newest_names_key = carried_names_key.and_then(|id| self.names.names_keys().get(&id));
         let hiding = self.history.hiding();
-        let own_profile = self.names.own_profile().clone();
         if hiding {
             if let Some(Outgoing::Text(text)) = self.outbox.pop(channel) {
                 self.give_up_text(channel, &text, HIDING);
@@ -323,15 +322,8 @@ impl Engine {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
         };
-        // Who stands behind a member key goes with every text, so whichever
-        // of them another device opens tells it.
         let epoch = group.channel_epoch(channel).expect("checked above");
-        let profile = match next {
-            Outgoing::Text(t) if t.deletes.is_empty() => own_profile,
-            _ => Vec::new(),
-        };
         let account = account.number();
-        self.device.carry_profile(profile);
         self.device.carry_secret(account);
         self.device.carry_newest_names_key(newest_names_key);
         // Said of everything a person sends, for good too; a control message
@@ -359,7 +351,6 @@ impl Engine {
                     .seal_in(group, channel, content, gossip, self.out.clock.now)
             }
         };
-        self.device.carry_profile(Vec::new());
         self.device.carry_newest_names_key(None);
         self.device.disappear_after(0);
         let envelope = match sealed {

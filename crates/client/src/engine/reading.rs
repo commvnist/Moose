@@ -289,7 +289,6 @@ impl Engine {
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
-        let mut profiles = Vec::new();
         for m in messages {
             if ch.seen(m.id) {
                 shown += usize::from(!m.control && !m.deletion);
@@ -441,10 +440,6 @@ impl Engine {
                 continue;
             }
             carried_keys.push(CarriedNamesKeys::of(&o));
-            if !o.profile.is_empty() || !o.sealed_profile.is_empty() {
-                let profile = (o.profile.clone(), o.sealed_profile.clone());
-                profiles.push((o.identity, profile, m.server_time, o.gossip.clone()));
-            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
@@ -471,18 +466,12 @@ impl Engine {
                 let words = polls::judged(&message.text, message.poll.as_ref());
                 message.held =
                     self.automod_hold_post(&message.sender, channel, &message.title, &words);
-                self.seen_from(&message.sender);
                 shown += 1;
                 self.out.tell(Event::Message(Box::new(message)));
             }
         }
         for keys in carried_keys {
             self.offer_carried_names_keys(channel, &keys);
-        }
-        for (member, (plain, sealed), server_time, head) in profiles {
-            let head = head.as_ref();
-            let written = names::behind::Written { server_time, head };
-            self.offer_profile(&member, &plain, &sealed, &written);
         }
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);

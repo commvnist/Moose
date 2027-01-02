@@ -1,8 +1,7 @@
 //! Keys someone is known by, compared (`moose_core::identity::compare`).
 //! One crosses as JSON `{key, recovery, changes}`: the identity key, the
 //! recovery key named with it and the signed changes of recovery key its
-//! document carries, all base64url. `changes` is left out where what named the
-//! key says nothing of them.
+//! document carries, all base64url.
 
 use moose_core::identity::{Compared, Held, compare};
 use moose_core::keys::PublicKey;
@@ -72,43 +71,32 @@ pub fn compare_keys(
 impl Session {
     /// What the members say of themselves who claim one of the addresses in
     /// `who` (a JSON list) or are named there by their key (hex), in documents
-    /// their devices signed, which the server can't alter: JSON `[{member, address, name, held}]`, `member` hex. Bots and
-    /// those not known yet are left out.
+    /// their devices signed, which the server can't alter: JSON
+    /// `[{member, address, name, held}]`, `member` hex. Bots are left out.
     pub fn claims(&self, who: &str) -> Result<String, JsError> {
         let who: Vec<String> = serde_json::from_str(who).map_err(err)?;
         let members = self.engine.community().into_iter().flat_map(|c| &c.members);
         let claims = members.filter_map(|(id, m)| {
-            let own = m.identity.document();
-            let behind = moose_core::member::Profile::from(own);
-            let profile = self.engine.member_profile(id);
-            let profile = profile.filter(|_| self.engine.is_member_key(id));
-            let document = profile.unwrap_or(&behind);
+            let document = m.identity.document();
             let address = document.address.to_string();
             let named = who.contains(&address) || who.contains(&hex(id));
-            let known = profile.is_some() || !self.engine.is_member_key(id);
-            if m.bot.is_some() || !named || !known {
+            if m.bot.is_some() || !named {
                 return None;
             }
             let mut held = Held::from(document);
             // Its log moved them to a key whose document hasn't come yet.
-            if document.identity_key == own.identity_key && !m.identity.document_is_current() {
+            if !m.identity.document_is_current() {
                 held.key = m.identity.current_key();
                 held.recovery = m.identity.recovery().sign_key;
-            }
-            let mut held = held_json(&held);
-            if profile.is_some() {
-                // A profile doesn't carry them: whoever needs them asks the
-                // home.
-                held.as_object_mut()?.remove("changes");
             }
             Some(json!({
                 "member": hex(id),
                 "address": address,
                 "name": match m.nickname.as_str() {
-                    "" => self.engine.called(id).name.unwrap_or_default(),
+                    "" => self.engine.called(id).unwrap_or_default(),
                     nickname => nickname.to_owned(),
                 },
-                "held": held,
+                "held": held_json(&held),
             }))
         });
         Ok(Value::Array(claims.collect()).to_string())

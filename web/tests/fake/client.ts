@@ -31,8 +31,6 @@ const ME = who(1);
 const NAMES = ["Alex Reyes", "Maren Holt", "Jun", "Priya Raman", "Bartholomew Featherstonehaugh-Cholmondeley", "أميرة حداد"];
 const members: Member[] = Array.from({ length: MEMBERS }, (_, i) => NAMES[i] ?? `Member ${i + 1}`).map((name, i) => ({
   id: who(i + 1),
-  identity: who(i + 1),
-  memberKey: false,
   name,
   address: `member${i + 1}@example.com`,
   nickname: "",

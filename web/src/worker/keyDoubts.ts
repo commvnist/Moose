@@ -96,7 +96,7 @@ export async function checkVerifying(identity: string) {
   let address = shownFriends().find((f) => f.identity === identity)?.address;
   if (!address) {
     const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
-    address = members.find((m) => m.identity === hex)?.address;
+    address = members.find((m) => m.id === hex)?.address;
     const own = address && claimsOf([address]).find((c) => c.held.key === identity);
     if (!address || !own) return;
     verifying = { identity, address, name: own.name, held: own.held, notFriend: true };

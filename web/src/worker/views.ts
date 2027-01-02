@@ -12,7 +12,7 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { Views } from "../views";
 import { Sent } from "../shared/changes";
 import { learnBlocked } from "./blocking";
-import { learnChanged, settleDoubts, withKeysTold } from "./verifying";
+import { learnChanged } from "./verifying";
 
 /// What the views service asks of the worker around it: when the screen may
 /// be shown and what it is, which only the worker knows.
@@ -69,10 +69,9 @@ export class ViewsService {
 
   /// What `session` shows, its names as they may be shown.
   viewOf(session: Session): View {
-    const view = withKeysTold(this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session));
+    const view = this.withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, this.namesClosedIn.has(session))), session);
     learnBlocked(view);
     learnChanged(view);
-    settleDoubts(session, view);
     return view;
   }
 

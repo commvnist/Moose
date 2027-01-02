@@ -22,7 +22,6 @@ struct Http {
 struct Reply {
     status: u16,
     body: Value,
-    allow_origin: Option<String>,
 }
 
 impl Reply {
@@ -43,15 +42,10 @@ impl Http {
     async fn send(&self, request: reqwest::RequestBuilder) -> Reply {
         let response = request.send().await.unwrap();
         let status = response.status().as_u16();
-        let allow_origin = response
-            .headers()
-            .get("access-control-allow-origin")
-            .map(|v| v.to_str().unwrap().to_owned());
         let text = response.text().await.unwrap();
         Reply {
             status,
             body: serde_json::from_str(&text).unwrap_or(Value::Null),
-            allow_origin,
         }
     }
 
@@ -222,7 +216,6 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
 
     let first = http.post_item("bob", &request(&alice, &bob, 1)).await;
     assert_eq!(first.status, 204, "{:?}", first.body);
-    assert_eq!(first.allow_origin.as_deref(), Some("*"));
     bob_client
         .event_where(|e| matches!(e, pb::event::Event::InboxChanged(_)).then_some(()))
         .await;
@@ -919,20 +912,4 @@ async fn items_go_after_30_days_and_asks_when_they_lapse() {
             .status,
         204
     );
-}
-
-#[tokio::test]
-async fn any_page_may_ask_to_post_to_an_inbox() {
-    let server = TestServer::start_on(fresh_database().await).await;
-    let http = Http::new(&server);
-    let reply = http
-        .send(
-            http.client
-                .request(reqwest::Method::OPTIONS, http.url("/v1/inbox/bob"))
-                .header("origin", "https://other.example")
-                .header("access-control-request-method", "POST"),
-        )
-        .await;
-    assert_eq!(reply.status, 204);
-    assert_eq!(reply.allow_origin.as_deref(), Some("*"));
 }

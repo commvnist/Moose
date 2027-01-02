@@ -128,10 +128,6 @@ impl Engine {
         self.out.clock.now = now;
     }
 
-    pub(crate) fn advance_now(&mut self, by: u64) {
-        self.out.clock.now += by;
-    }
-
     pub(crate) fn now_ms(&self) -> u64 {
         self.out.clock.now_ms
     }
@@ -310,14 +306,6 @@ impl Engine {
         self.names.names_key_due_at()
     }
 
-    pub(crate) fn bind_at(&self) -> Option<u64> {
-        self.names.bind_at()
-    }
-
-    pub(crate) fn set_bind_at(&mut self, at: Option<u64>) {
-        self.names.set_bind_at(at);
-    }
-
     pub(crate) fn names_keys_waiting(&self) -> &Vec<(NamesKey, Option<PublicKey>)> {
         self.names.names_keys_waiting()
     }
@@ -364,10 +352,6 @@ impl Engine {
 
     pub(crate) fn presence_mut(&mut self) -> &mut crate::presence::Presence {
         &mut self.presence
-    }
-
-    pub(crate) fn seem_offline(&mut self) {
-        self.presence.statuses.seem_offline();
     }
 
     /// As right after signing in, before the app said whether they do.

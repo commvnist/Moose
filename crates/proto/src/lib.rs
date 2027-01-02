@@ -30,7 +30,7 @@ mod numbers {
 
 /// Whether `frame`, an encoded `ServerFrame`, names no number above
 /// [`MAX_NUMBER`] anywhere, whichever field it stands in; what it carries as
-/// bytes (signed or sealed, or a hub's frame) isn't looked into.
+/// bytes (signed or sealed) isn't looked into.
 pub fn within_bounds(frame: &[u8]) -> bool {
     let all = numbers::MESSAGES.iter();
     let at = all.clone().position(|(name, _)| *name == "ServerFrame");

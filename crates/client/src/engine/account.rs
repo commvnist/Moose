@@ -160,22 +160,12 @@ impl Engine {
                 .joins_at(self.out.clock, self.out.requests.joins_late()),
             change,
             None,
-            self.own_commitment(),
         );
         self.submit(entry, String::new());
     }
 
     pub(super) fn sign_founding(&self, found: Change) -> Signed {
-        let commitment = self.own_commitment();
-        sign_entry_with(
-            self.keys.signer(),
-            0,
-            None,
-            self.out.clock.now,
-            found,
-            None,
-            commitment,
-        )
+        sign_entry_with(self.keys.signer(), 0, None, self.out.clock.now, found, None)
     }
 
     pub(super) fn key_packages(&mut self) -> Option<pb::PublishKeyPackages> {

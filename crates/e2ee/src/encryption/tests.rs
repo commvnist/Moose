@@ -789,18 +789,17 @@ fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
         let opened = group.open(&envelope).unwrap();
         assert_eq!(body(&opened).len(), n);
     }
-    // The least there is: room for who wrote it takes over 1 KiB.
-    assert_eq!(sizes.first(), Some(&2048));
+    // The least there is, with the room for who wrote it.
+    assert_eq!(sizes.first(), Some(&1024));
     assert!(sizes.contains(&MAX_CIPHERTEXT_BYTES), "{sizes:?}");
 }
 
-/// The server sees how long a message is. Someone at home here, a member under
-/// a member key and one whose recovery key changed 8 times write the same text
-/// at the same length, whatever it says and whatever log entry goes with it.
+/// The server sees how long a message is. Someone with a picture, one without
+/// and a bot, whose certificate says less, write the same text at the same
+/// length, whatever it says and whatever log entry goes with it.
 #[test]
 fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
-    use moose_identity::identity::{change_recovery, issue_own_certificate, verify_document};
-    use moose_identity::member::{MemberKeys, bound_profile, device_key};
+    use moose_identity::identity::issue_own_certificate;
     let head = Head {
         sequence: 0,
         hash: [0; 32],
@@ -821,25 +820,15 @@ fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
     let home = || Device::new(SigningKey::from_seed(&own.to_seed()), certificate.clone()).unwrap();
     // Each with whether their texts bring a key to a picture and description.
     let mut writers = vec![(home(), false), (home(), true)];
-    for changes in [0, 8] {
-        let person = Person::new();
-        let mut document = person.document();
-        let original_device = person.device_key();
-        let mut recovery = person.recovery;
-        for _ in 0..changes {
-            let next = RecoveryKey::generate();
-            document = change_recovery(&person.identity, &document, &recovery, &next, 1).unwrap();
-            recovery = next;
-        }
-        let shown = verify_document(&document).unwrap();
-        assert_eq!(shown.recovery_changes.len(), changes);
-        let member = MemberKeys::generate().key;
-        let device = device_key(&member, &original_device);
-        let certificate = issue_device_certificate(&member, device.public(), "", 0);
-        let mut device = Device::new(device, certificate).unwrap();
-        device.carry_profile(bound_profile(&person.identity, &shown, &member));
-        writers.push((device, true));
-    }
+    let plain = || {
+        let certificate = issue_device_certificate(&identity, own.public(), "", 0);
+        Device::new(SigningKey::from_seed(&own.to_seed()), certificate).unwrap()
+    };
+    writers.extend([(plain(), false), (plain(), true)]);
+    // And one whose account has had many secrets.
+    let mut late = home();
+    late.carry_secret(u64::MAX);
+    writers.push((late, true));
     let groups: Vec<_> = writers
         .iter()
         .map(|(device, _)| device.create_group(1, 0, head).unwrap())

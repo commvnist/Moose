@@ -279,7 +279,7 @@ export function Conversation({
   const [unhidden, setUnhidden] = useState<ReadonlySet<string>>(NONE_UNHIDDEN);
   const channelKey = `${where}#${channel.id}`;
   const sort = useForumSort(channelKey);
-  // The worker's list starts by activity, and again on another server.
+  // The worker's list starts by activity.
   useEffect(() => {
     if (forum && posts && sort !== posts.sort) quietly(client.request({ op: "sortPosts", channel: channel.id, by: sort }));
   }, [forum, sort, posts?.sort, channelKey]);

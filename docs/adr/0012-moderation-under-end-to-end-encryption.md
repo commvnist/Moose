@@ -8,6 +8,8 @@ decision-makers: Nick (project owner; delegated open choices to the recommended 
 
 *Before 1.0 no version older than the last is supported. What this record says of older apps and servers is its history.*
 
+> **An account belongs to one server since 0.19.0** ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on other servers is how it was.
+
 ## Context and Problem Statement
 
 Communities need automatic filters, slow mode, a gate on new members and a way to report messages to moderators. The server stores only sealed envelopes and must gain no power the signed community log doesn't give it, so each tool has to be enforced by whoever can see what it needs: devices for message text, the server for who sent when, and the log for who may change what.

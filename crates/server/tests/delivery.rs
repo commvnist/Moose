@@ -2045,7 +2045,6 @@ async fn a_file_attached_to_a_message_comes_back_byte_for_byte_to_its_read_secre
     assert_eq!(attachment::open(&[3; 32], &body).unwrap(), plain);
     assert_eq!(headers["cache-control"], "no-store");
     assert_eq!(headers["content-type"], "application/octet-stream");
-    assert_eq!(headers["access-control-allow-origin"], "*");
 
     // One range resumes; several get the whole file; past the end is 416.
     let (status, body, headers) =
