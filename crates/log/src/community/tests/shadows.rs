@@ -879,10 +879,9 @@ fn whoever_comes_by_the_invite_of_someone_banned_is_let_in() {
     assert_eq!(open.people, [dana.id()].into());
 }
 
-/// What the side of a failover that lost had narrowed, carried over, and a
-/// dispute open nothing to those let in.
+/// A dispute opens nothing to those let in, and takes out who is disputed.
 #[test]
-fn what_another_side_took_away_lets_nobody_in() {
+fn a_dispute_lets_nobody_in() {
     let (mut log, [owner, alice, dana], plans) = plans();
     log.admit(&owner, &dana);
     let to = Target::Channel(plans);
@@ -897,26 +896,13 @@ fn what_another_side_took_away_lets_nobody_in() {
         open.unwrap_or_default().people
     };
     assert_eq!(let_in(&follows, &log.state), [alice.id(), dana.id()].into());
-    // What was allowed there is taken away; everyone sees it as they see any.
-    let before = log.state.clone();
-    let set = &mut log.state.channels.get_mut(&plans).unwrap().overwrites;
-    set.remove(&everyone);
-    log.state.head_sequence += 1;
-    let entry = pb::CommunityEntry {
-        sequence: log.state.head_sequence,
-        author: owner.id().to_vec(),
-        change: Some(PbChange::LostBranch(pb::LostBranch::default())),
-        ..Default::default()
-    };
-    let shadow = follows.0.as_mut().unwrap();
-    shadow.follow(Some(&before), &log.state, &entry, &Effect::AccessChanged);
-    assert_eq!(let_in(&follows, &log.state), [alice.id(), dana.id()].into());
     let disputed = Effect::IdentityDisputed(dana.id());
     log.state.members.remove(&dana.id());
     let entry = pb::CommunityEntry {
         sequence: log.state.head_sequence + 1,
+        author: owner.id().to_vec(),
         change: Some(PbChange::RotateIdentity(pb::RotateIdentity::default())),
-        ..entry
+        ..Default::default()
     };
     let shadow = follows.0.as_mut().unwrap();
     shadow.follow(None, &log.state, &entry, &disputed);

@@ -182,7 +182,8 @@ fn every_request() -> Vec<Request> {
 // -- Who may ask ------------------------------------------------------------
 
 /// Whoever has an account on the server, and isn't in its community, gets
-/// nothing that is its members'. Nor does whoever was banned from it.
+/// nothing that is its members'. Whoever was banned from it isn't even
+/// connected any more.
 #[tokio::test]
 async fn nobody_from_outside_is_answered_what_members_are() {
     let mut scene = scene(1).await;
@@ -200,9 +201,10 @@ async fn nobody_from_outside_is_answered_what_members_are() {
     change(&mut scene.client, &scene.owner, ban(mallory))
         .await
         .unwrap();
-    let asked = Request::GetEntries(pb::GetEntries::default());
-    let refused = theirs.request(asked).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::Banned);
+    assert!(
+        theirs.closes().await,
+        "the connection of whoever was banned"
+    );
 }
 
 // -- How much ---------------------------------------------------------------

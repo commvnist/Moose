@@ -964,7 +964,7 @@ impl Groups {
     }
 
     /// The readers of `channel` at the log entry `head`, if the log still holds
-    /// it: another may stand in its place since the log gave way to another side.
+    /// it: another may stand in its place since the server lost that one.
     fn readers_under(&self, around: &Around<'_>, channel: Id, head: Head) -> Option<Readers> {
         let readers = around.seen.readers_at(channel, head.sequence);
         readers.filter(|readers| readers.head == head)

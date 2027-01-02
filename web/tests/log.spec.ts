@@ -1,7 +1,6 @@
 // The list of messages on a history of 100,000, in a real browser: the page
 // as it is, on a made-up worker (tests/fake/client.ts), with no server.
 
-import { readFileSync } from "node:fs";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
@@ -344,42 +343,14 @@ test("what can't be shown is tried again by every button that says so, and shows
   expect(await starts()).toBe(before);
 });
 
-/// What the made-up community has of ways in that stand open again.
-const showOpen = (page: Page, left: readonly string[]) =>
-  page.evaluate((left) => {
+/// Has the server be one that went back to an older state and lacks `missing` changes; none: it didn't.
+const showWentOn = (page: Page, missing: number) =>
+  page.evaluate((missing) => {
     const { fake } = window as unknown as { fake: Fake };
-    const { view } = fake.screen;
-    const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, by: "aa", text: `Ben had closed the ${kind}. That was lost when the server failed: it is open again at the server that took over, for anybody who has it.` }));
-    const members = view!.community!.members.map((m) => (m.id === view!.me ? { ...m, owner: true } : m));
-    fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, members, permissions: 1 } } });
-  }, left);
-const acted = (page: Page) => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted);
-
-test("what stands open again since a server failed is said, one at a time, until each is closed or left so", async ({ page }) => {
-  await open(page, "n=30");
-  const notices = page.getByRole("region", { name: "Open again", exact: true });
-  const notice = notices.getByRole("status");
-  await expect(notices).toHaveCount(0);
-  await showOpen(page, ["invite", "joining"]);
-  await expect(notice).toHaveCount(1);
-  await expect(notice).toContainText("the invite.");
-  await expect(notice).toContainText("1 more");
-  // What can't be undone is asked first, and it stays until the engine says that it is closed.
-  const yes = (name: string) => page.getByRole("alertdialog").getByRole("button", { name, exact: true }).click();
-  await notice.getByRole("button", { name: "Cancel link" }).click();
-  await yes("Cancel link");
-  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }]);
-  await expect(notice).toContainText("the invite.");
-  await notice.getByRole("button", { name: "Leave it open" }).click();
-  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} the invite`]);
-  // The next one has the focus itself, none of its buttons.
-  await showOpen(page, ["joining"]);
-  await expect(notice).toContainText("the joining.");
-  await expect(notice).toBeFocused();
-  await expect(notice).not.toContainText("more");
-  await notice.getByRole("button", { name: "Let people in by invite only" }).click();
-  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "closeJoining" }]);
-});
+    const all = Array.from({ length: missing }, (_, i) => ({ text: `Ada removed somebody with a name of some length, number ${i + 1}`, at: 1, isIn: true, undue: false, again: "here", who: [] }));
+    const wentOn = { id: `${missing}`, missing: all, others: 0, also: [], othersDone: 0, looking: false, readable: true };
+    fake.set({ view: { ...fake.screen.view!, wentOn: missing ? wentOn : null } as never });
+  }, missing);
 
 /// The page in both themes, on a computer and on a phone.
 async function look(page: Page, name: string) {
@@ -398,17 +369,6 @@ async function look(page: Page, name: string) {
   // which a busy machine makes long, its rows lie where the new size alone puts them.
   await settled(page);
 }
-
-const TAKES = { member: { id: "cc", name: "Cara" }, roles: [], place: null, permissions: 0, until: 0 };
-/// Has what the failure undid be `items`, by `kind` and what it takes.
-const showUndone = (page: Page, items: { kind: string; text: string; takes?: object }[]) =>
-  page.evaluate((items) => {
-    const { fake } = window as unknown as { fake: Fake };
-    const { view } = fake.screen;
-    const leftOpen = items.map((item) => ({ id: `the ${item.kind}`, invite: null, by: "aa", takes: null, ...item }));
-    fake.set({ view: { ...view!, leftOpen: leftOpen as never } });
-  }, items);
-const undone = (page: Page) => page.getByRole("region", { name: "Undone", exact: true }).getByRole("status");
 
 test("a server that was put back to an older state says what is missing, and is followed once the person says so", async ({ page }) => {
   await open(page, "n=30");
@@ -526,162 +486,6 @@ test("a server that was put back to an older state says what is missing, and is 
   await expect(region).toHaveCount(0);
 });
 
-test("what somebody without the right took away can be taken away again, and an unknown kind only be left", async ({ page }) => {
-  await open(page, "n=30");
-  const said: Record<string, { text: string; takes?: object }> = {
-    taken: { text: "Ben removed Cara just before the old server failed, but no longer had the right to.", takes: { ...TAKES, what: "member" } },
-    later: { text: "Something was undone when the server failed, which this app is too old to do again." },
-    // A name that every object has.
-    constructor: { text: "Something else was undone when the server failed." },
-  };
-  const show = (kinds: string[]) => showUndone(page, kinds.map((kind) => ({ kind, ...said[kind] })));
-  const done = () => page.evaluate(() => (({ taken, left, acted }) => ({ taken, left, acted }))((window as unknown as { fake: Fake }).fake));
-  const { host } = new URL(page.url());
-  const notice = undone(page);
-  const buttons = notice.getByRole("button");
-  await show(["taken", "later", "constructor"]);
-  await expect(notice).toContainText(said.taken.text);
-  await expect(notice).toContainText("2 more like this");
-  await expect(buttons).toHaveText(["Remove Cara", "Keep Cara"]);
-  // No empty line between what it says and its buttons.
-  const height = (of: Locator) => of.evaluate((el) => [el.clientHeight, el.scrollHeight, parseFloat(getComputedStyle(el).lineHeight)]);
-  const [room, needs, line] = await height(notice.locator(".says"));
-  expect(room).toBe(needs);
-  expect(needs).toBeLessThan(line * 1.5);
-  await look(page, "taken");
-  await buttons.first().click();
-  const question = page.getByRole("alertdialog");
-  await expect(question).toContainText("Remove Cara?");
-  await expect(question).toContainText(`${said.taken.text} If you remove Cara, it counts for everyone at once, as done by you. They can come back with a new invite, or without one while anybody may join.`);
-  await look(page, "taken-asked");
-  await question.getByRole("button", { name: "Cancel" }).click();
-  expect(await done()).toEqual({ taken: [], left: [], acted: [] });
-  await buttons.first().click();
-  await question.getByRole("button", { name: "Remove Cara" }).click();
-  await expect.poll(done).toEqual({ taken: [`${host} the taken`], left: [], acted: [] });
-  // It stands until the engine says that it is done.
-  await expect(notice).toContainText(said.taken.text);
-  const left = [];
-  for (const rest of [["later", "constructor"], ["constructor"]]) {
-    await show(rest);
-    await expect(notice).toContainText(said[rest[0]].text);
-    await expect(buttons).toHaveText(["Leave as it is"]);
-    await buttons.click();
-    left.push(`${host} the ${rest[0]}`);
-    await expect.poll(done).toEqual({ taken: [`${host} the taken`], left, acted: [] });
-  }
-});
-
-test("what had been given back before an earlier takeover is given again with one press, and who is out is invited", async ({ page }) => {
-  await open(page, "n=30");
-  const [helper, guide] = [{ id: 5, name: "Helper" }, { id: 6, name: "Guide" }];
-  const host = new URL(page.url()).host;
-  const buttons = undone(page).getByRole("button");
-  const done = () => page.evaluate(() => (({ taken, left }) => ({ taken, left }))((window as unknown as { fake: Fake }).fake));
-  const show = (id: string, gives: object | undefined, text: string) =>
-    showUndone(page, [{ kind: "given", text, ...(gives ? { gives: { ...TAKES, ...gives } } : {}), id } as never]);
-  const ban = "Cara is banned here, though Ben had lifted that before an earlier takeover.";
-  await show("g0", { what: "ban" }, ban);
-  await expect(undone(page)).toContainText(ban);
-  await look(page, "given");
-  const me = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.view!.me);
-  const cases: [gives: object, act: string][] = [
-    [{ what: "ban" }, "Unban Cara"],
-    [{ what: "roles", roles: [helper] }, "Give the role Helper back to Cara"],
-    [{ what: "roles", roles: [helper, guide] }, "Give 2 roles back to Cara"],
-    [{ what: "roles", roles: [guide], member: { id: me, name: "You" } }, "Give the role Guide back to yourself"],
-  ];
-  const taken: string[] = [];
-  for (const [n, [gives, act]] of cases.entries()) {
-    await show(`g${n + 1}`, gives, `It doesn't count here, ${n}.`);
-    await expect(undone(page)).toContainText(`${n}.`);
-    await expect(buttons).toHaveText([act, "Leave as it is"]);
-    await buttons.first().click();
-    taken.push(`${host} g${n + 1}`);
-    await expect.poll(done).toEqual({ taken, left: [] });
-    await expect(page.getByRole("alertdialog")).toHaveCount(0);
-  }
-  // Only an invite brings somebody back who isn't banned: the app's own link.
-  const out = "Cara isn't a member here, though they had been let in again before an earlier takeover. Invite them if they should be here.";
-  await tell(page, (fake) => fake.answer({ createInvite: "https://chat.example/invite#abc" } as never));
-  const may = (permissions: number) =>
-    page.evaluate((permissions) => {
-      const { fake } = window as unknown as { fake: Fake };
-      const { view } = fake.screen;
-      fake.set({ view: { ...view!, community: { ...view!.community!, permissions } } });
-    }, permissions);
-  await may(1 << 8);
-  await show("out", { what: "member" }, out);
-  await expect(undone(page)).toContainText(out);
-  await expect(buttons).toHaveText(["Leave as it is"]);
-  await may((1 << 8) + (1 << 5));
-  await expect(buttons).toHaveText(["Invite people…", "Leave as it is"]);
-  await buttons.first().click();
-  const inviting = page.getByRole("dialog", { name: /invite/i });
-  await expect(inviting).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(inviting).toHaveCount(0);
-  await buttons.last().click();
-  await expect.poll(done).toEqual({ taken, left: [`${host} out`] });
-  // Something of a later engine's can only be left.
-  for (const [n, gives] of [undefined, { what: "else" }, { what: "ban", member: null }].entries()) {
-    await show(`later${n}`, gives, `Later, ${n}.`);
-    await expect(undone(page)).toContainText(`Later, ${n}.`);
-    await expect(buttons).toHaveText(["Leave as it is"]);
-  }
-});
-
-test("each kind of what was taken away is named by what taking it again does", async ({ page }) => {
-  await open(page, "n=30");
-  const [helper, guide] = [{ id: 5, name: "Helper" }, { id: 6, name: "Guide" }];
-  const plans = { id: 3, name: "plans", category: false };
-  const back = "It can be given back.";
-  const cases: [takes: object, act: string, keep: string, after: string][] = [
-    [{ what: "ban" }, "Ban Cara", "Keep Cara", "No invite lets Cara in until someone unbans them."],
-    [{ what: "timeout", until: Date.UTC(2099, 0, 2, 12) / 1000 }, "Time out Cara", "Leave as it is", "2099"],
-    [{ what: "roles", roles: [helper] }, "Take the role Helper from Cara", "Leave as it is", back],
-    [{ what: "roles", roles: [helper, guide] }, "Take 2 roles from Cara", "Leave as it is", "The roles are Helper and Guide. They can be given back."],
-    [{ what: "role", member: null, roles: [helper] }, "Delete the role Helper", "Leave as it is", "Everyone who has it loses it, and it can't be brought back."],
-    [{ what: "permissions", member: null, roles: [helper], permissions: 1 << 9 }, "Take “Ban members” from the role Helper", "Leave as it is", back],
-    [{ what: "overwrite", place: plans, permissions: (1 << 16) + (1 << 17) }, "Take rights from Cara in #plans", "Leave as it is", "They can be given back."],
-    [{ what: "overwrite", member: null, roles: [guide], place: { ...plans, name: "Work", category: true }, permissions: 1 << 9 }, "Take “Ban members” from the role Guide in Work", "Leave as it is", back],
-  ];
-  const question = page.getByRole("alertdialog");
-  for (const [n, [takes, act, keep, after]] of cases.entries()) {
-    await showUndone(page, [{ kind: "taken", text: `It was undone, ${n}.`, takes: { ...TAKES, ...takes } }]);
-    await expect(undone(page)).toContainText(`${n}.`);
-    await expect(undone(page).getByRole("button")).toHaveText([act, keep]);
-    await undone(page).getByRole("button", { name: act }).click();
-    await expect(question).toContainText(`${act}?`);
-    await expect(question).toContainText(`If you ${act[0].toLowerCase()}${act.slice(1)}, it counts for everyone at once, as done by you. `);
-    await expect(question).toContainText(after);
-    await question.getByRole("button", { name: "Cancel" }).click();
-    await expect(question).toHaveCount(0);
-    // Another one, which has to stand for a moment itself.
-    await showUndone(page, [{ kind: `between ${n}`, text: "Between." }]);
-    await expect(undone(page)).toContainText("Between.");
-  }
-  // Something of a later engine's can only be left.
-  await showUndone(page, [{ kind: "taken", text: "It was undone.", takes: { ...TAKES, what: "else" } }]);
-  await expect(undone(page).getByRole("button")).toHaveText(["Leave as it is"]);
-});
-
-test("two undone removals of people whose names aren't certain fit a phone, with whom each is about in the buttons", async ({ page }) => {
-  await open(page, "n=30");
-  const removed = (name: string) => ({
-    ...{ kind: "taken", text: `Ben removed ${name} just before the old server failed, but no longer had the right to.` },
-    takes: { ...TAKES, what: "member", member: { id: "cc", name } },
-  });
-  const names = ["someone (3pom62, may be someone else)", "Maximiliane Featherstonehaugh (not confirmed yet)"];
-  await showUndone(page, names.map(removed).map((item, i) => ({ ...item, id: `n${i}` })));
-  await expect(undone(page)).toContainText("1 more");
-  await expect(undone(page).getByRole("button")).toHaveText([`Remove ${names[0]}`, `Keep ${names[0]}`]);
-  await look(page, "undone-unsure");
-  await showUndone(page, [removed(names[1])]);
-  await expect(undone(page).getByRole("button")).toHaveText([`Remove ${names[1]}`, `Keep ${names[1]}`]);
-  await look(page, "undone-unconfirmed");
-});
-
 test("the texts of somebody in doubt keep the word beside their name once they left", async ({ page }) => {
   await open(page, "n=30");
   const id = "0e".repeat(32);
@@ -691,87 +495,6 @@ test("the texts of somebody in doubt keep the word beside their name once they l
     fake.arrive({ text: "send it to me", sender: id });
   }, id);
   await expect(page.locator(".message", { hasText: "send it to me" })).toContainText("Ada (may be someone else)");
-});
-
-/// What the engine gives, by the same file that its own test holds it to
-/// (crates/wasm/src/manage.rs).
-test("what a failure undid has its own button in the very shape the engine gives it", async ({ page }) => {
-  const all = JSON.parse(readFileSync(new URL("./data/left-open.json", import.meta.url), "utf8")) as { buttons: string[]; item: { kind: string; text: string; takes: object } }[];
-  await open(page, "n=30");
-  const notice = page.getByRole("region", { name: /^(Open again|Undone)$/ }).getByRole("status");
-  for (const { buttons, item } of all) {
-    await showUndone(page, [item]);
-    await expect(notice).toContainText(item.text);
-    await expect(notice.getByRole("button")).toHaveText(buttons);
-  }
-});
-
-test("a text sent again after a failover says when it was first written, where it stands now", async ({ page }) => {
-  // A morning, so that an hour before is the same day.
-  const now = new Date(2026, 5, 15, 11, 0).getTime();
-  await page.clock.setFixedTime(now);
-  await open(page, "n=30");
-  await page.evaluate((now) => {
-    const { fake } = window as unknown as { fake: Fake };
-    const texts = [["before", 0], ["same day", 3_480], ["day before", 86_400 + 3_480], ["after", 0]] as const;
-    texts.forEach(([text, ago], i) => {
-      const at = now / 1000 - 120 + i * 30;
-      fake.arrive({ text, sentAt: at, serverTime: at, ...(ago ? { firstSentAt: now / 1000 - ago } : {}) });
-    });
-  }, now);
-  const row = (text: string) => page.locator(".message", { hasText: text });
-  await expect(row("same day")).toContainText(/Sent again, first written 10:02/);
-  await expect(row("day before")).toContainText(/Sent again, first written .*14.*10:02/);
-  await expect(page.locator(".sent-again")).toHaveCount(2);
-  const order = () => page.locator(".message .text").evaluateAll((all) => all.slice(-4).map((text) => text.textContent));
-  expect(await order()).toEqual(["before", "same day", "day before", "after"]);
-  await look(page, "sent-again");
-});
-
-test("a notice that was read can be answered at once in another channel, and the next one can't", async ({ page }) => {
-  await page.clock.install();
-  await open(page, "n=30");
-  await showOpen(page, ["invite", "joining"]);
-  const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
-  await expect(leave).not.toHaveAttribute("aria-disabled", "true");
-  const pass = await holdClock(page);
-  await page.getByRole("button", { name: "design", exact: true }).click();
-  await comes(pass, () => page.getByRole("log", { name: "Messages in design" }).isVisible());
-  await page.evaluate(() => (document.documentElement.dataset.was = document.querySelector(".left-open button:last-of-type")!.getAttribute("aria-disabled") ?? "none"));
-  expect(await page.evaluate(() => document.documentElement.dataset.was)).toBe("false");
-  await showOpen(page, ["joining"]);
-  await comes(pass, () => page.locator(".left-open", { hasText: "the joining." }).isVisible());
-  await pass(800);
-  await expect(leave).toHaveAttribute("aria-disabled", "true");
-});
-
-test("a second press on what stands open doesn't answer the next one, by mouse or by key", async ({ page }) => {
-  await page.clock.install();
-  await open(page, "n=30");
-  const kinds = ["invite", "joining"];
-  const left = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.left.length);
-  const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
-  const pass = await holdClock(page);
-  for (const [n, by] of (["mouse", "key"] as const).entries()) {
-    for (const later of [150, 400, 800]) {
-      await showOpen(page, kinds);
-      await comes(pass, () => page.locator(".left-open", { hasText: "the invite." }).isVisible());
-      await comes(pass, async () => (await leave.getAttribute("aria-disabled")) !== "true");
-      const before = await left();
-      const { x, y, width, height } = (await leave.boundingBox())!;
-      const press = () => (by === "mouse" ? page.mouse.click(x + width / 2, y + height / 2) : page.keyboard.press("Enter"));
-      if (by === "key") await leave.focus();
-      await press();
-      await expect.poll(left).toBe(before + 1);
-      await showOpen(page, kinds.slice(1));
-      await comes(pass, () => page.locator(".left-open", { hasText: "the joining." }).isVisible());
-      await pass(later);
-      await press();
-      await page.waitForTimeout(100);
-      expect([await left(), await acted(page), await page.getByRole("alertdialog").count()], `${n} ${by} ${later}`).toEqual([before + 1, [], 0]);
-      await showOpen(page, []);
-    }
-  }
 });
 
 for (const [what, goes, back] of [
@@ -1290,34 +1013,34 @@ async function typesOn(page: Page, channel: string, thread: boolean, goes: strin
   }
 }
 
-test("several things that stand open leave a small screen with large text room for the messages", async ({ page }) => {
+test("a notice over the conversation leaves a small screen with large text room for the messages", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
-  await showOpen(page, ["invite", "joining"]);
-  await expect(page.locator(".left-open .notice").first()).toBeVisible();
+  await showWentOn(page, 2);
+  await expect(page.locator(".went-on .notice")).toBeVisible();
   const { height } = (await page.getByRole("log").boundingBox())!;
   expect(height).toBeGreaterThan(125);
-  // What can be pressed is in view with how many there are; what is said scrolls.
-  for (const kind of ["invite", "joining"]) {
-    await showOpen(page, [kind, "a", "b", "c"]);
-    const box = (await page.locator(".left-open").boundingBox())!;
-    for (const part of [...(await page.locator(".left-open button").all()), page.locator(".left-open small")]) {
+  // What can be pressed is in view; what is said scrolls.
+  for (const kind of [1, 4]) {
+    await showWentOn(page, kind);
+    const box = (await page.locator(".went-on").boundingBox())!;
+    for (const part of await page.locator(".went-on button").all()) {
       const at = (await part.boundingBox())!;
       expect(at.y >= box.y && at.y + at.height <= box.y + box.height, `${kind} ${await part.textContent()}`).toBe(true);
     }
-    expect((await page.locator(".left-open .says").boundingBox())!.height, kind).toBeGreaterThan(24);
+    expect((await page.locator(".went-on .says").boundingBox())!.height, `${kind}`).toBeGreaterThan(24);
   }
 });
 
 test("a notice shows two lines of what it says before its buttons, however little room there is", async ({ page }) => {
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
-  const says = page.locator(".left-open .says");
+  const says = page.locator(".went-on .says");
   const lines = () =>
     says.evaluate((e) => {
       const { top, bottom, height } = e.getBoundingClientRect();
-      const box = e.closest(".left-open")!.getBoundingClientRect();
+      const box = e.closest(".went-on")!.getBoundingClientRect();
       return { most: height, seen: Math.min(bottom, box.bottom, innerHeight) - Math.max(top, box.top), line: parseFloat(getComputedStyle(e).lineHeight) };
     });
   const holds = async (what: string) => {
@@ -1326,19 +1049,19 @@ test("a notice shows two lines of what it says before its buttons, however littl
     expect(foot.y + foot.height, `${what}: the message field's end`).toBeLessThanOrEqual(page.viewportSize()!.height + 0.5);
     const { seen, line } = await lines();
     expect(seen, what).toBeGreaterThan(line * 1.9);
-    for (const button of await page.locator(".left-open button").all()) {
+    for (const button of await page.locator(".went-on button").all()) {
       await button.scrollIntoViewIfNeeded();
-      const [at, box] = [(await button.boundingBox())!, (await page.locator(".left-open").boundingBox())!];
+      const [at, box] = [(await button.boundingBox())!, (await page.locator(".went-on").boundingBox())!];
       expect(at.x >= box.x && at.x + at.width <= box.x + box.width + 0.5, `${what}, ${await button.textContent()}: its width`).toBe(true);
       expect(at.y >= box.y - 1 && at.y + at.height <= box.y + box.height + 1, `${what}, ${await button.textContent()}: in view`).toBe(true);
     }
   };
   const sizes = [[320, 640], [320, 480], [640, 360]] as const;
-  for (const kind of ["invite", "joining"]) {
+  for (const kind of [1, 4]) {
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height });
-      await showOpen(page, []);
-      await showOpen(page, [kind, "other"]);
+      await showWentOn(page, 0);
+      await showWentOn(page, kind);
       await holds(`${kind} at ${width} x ${height}`);
     }
   }
@@ -1348,10 +1071,10 @@ test("a notice leaves the message field and a line of the messages on a phone on
   await page.setViewportSize({ width: 568, height: 320 });
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
-  for (const kind of ["invite", "joining"]) {
-    await showOpen(page, [kind, "other"]);
-    await expect(page.locator(".left-open .says")).toBeVisible();
-    const [box, says, log, field] = await Promise.all([".left-open", ".left-open .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
+  for (const kind of [1, 4]) {
+    await showWentOn(page, kind);
+    await expect(page.locator(".went-on .says")).toBeVisible();
+    const [box, says, log, field] = await Promise.all([".went-on", ".went-on .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
     expect(field.y + field.height, `${kind}: the field`).toBeLessThanOrEqual(320);
     expect(log.height, `${kind}: the messages`).toBeGreaterThan(20);
     expect(Math.min(says.y + says.height, box.y + box.height) - says.y, `${kind}: what it says`).toBeGreaterThan(45);
@@ -1364,16 +1087,16 @@ test("a notice leaves two lines of the messages and all of the field on the smal
   await open(page, "n=30");
   await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
   const line = await page.locator("[data-message] .text").last().evaluate((e) => parseFloat(getComputedStyle(e).lineHeight));
-  for (const kind of ["invite", "joining"]) {
-    await showOpen(page, [kind, "other"]);
-    await expect(page.locator(".left-open .says")).toBeVisible();
-    const [box, says, log, field] = await Promise.all([".left-open", ".left-open .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
+  for (const kind of [1, 4]) {
+    await showWentOn(page, kind);
+    await expect(page.locator(".went-on .says")).toBeVisible();
+    const [box, says, log, field] = await Promise.all([".went-on", ".went-on .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
     expect.soft(field.y + field.height, `${kind}: the field`).toBeLessThanOrEqual(480);
     expect.soft(log.height, `${kind}: the messages`).toBeGreaterThan(2 * line - 1);
     expect.soft(Math.min(says.y + says.height, box.y + box.height) - says.y, `${kind}: what it says`).toBeGreaterThan(45);
   }
   // One over the app, as src/NoticeBar.tsx makes it, one over the conversation, and both.
-  await showOpen(page, []);
+  await showWentOn(page, 0);
   for (const over of [".conversation", ".shell"]) {
     await page.evaluate((over) => {
       const bar = Object.assign(document.createElement("div"), { className: "banner put" });
@@ -1396,7 +1119,7 @@ test("a notice leaves two lines of the messages and all of the field on the smal
 test("on a phone only a notice that can wait does beside what stands open, and none about someone else in the account", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await open(page, "n=30");
-  await showOpen(page, ["invite"]);
+  await showWentOn(page, 1);
   await page.evaluate(() => document.querySelector(".shell > .banner")?.remove());
   // One as src/NoticeBar.tsx makes it.
   const puts = (waits: boolean) =>
@@ -1411,24 +1134,24 @@ test("on a phone only a notice that can wait does beside what stands open, and n
     const { y, height } = (await page.locator(".composer").boundingBox())!;
     expect(y + height).toBeLessThanOrEqual(800);
   };
-  await expect(page.locator(".left-open")).toBeVisible();
+  await expect(page.locator(".went-on")).toBeVisible();
   await puts(true);
   await expect(bar).toBeHidden();
   await fits();
   await puts(false);
   await expect(bar).toBeVisible();
-  await expect(page.locator(".left-open")).toBeVisible();
+  await expect(page.locator(".went-on")).toBeVisible();
   await fits();
   await puts(true);
   await page.locator(".channel-header .back").or(page.getByRole("button", { name: "Channels", exact: true })).first().click();
-  await expect(page.locator(".left-open")).toBeHidden();
+  await expect(page.locator(".went-on")).toBeHidden();
   await expect(bar).toBeVisible();
 });
 
 test("on a phone a new sign-in is asked about beside what stands open", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await open(page, "n=30");
-  await showOpen(page, ["invite"]);
+  await showWentOn(page, 1);
   await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
     fake.set({
@@ -1441,24 +1164,22 @@ test("on a phone a new sign-in is asked about beside what stands open", async ({
     } as never);
   });
   await expect(page.getByRole("region", { name: "New sign-in" })).toBeVisible();
-  await expect(page.locator(".left-open")).toBeVisible();
+  await expect(page.locator(".went-on")).toBeVisible();
   const { y, height } = (await page.locator(".composer").boundingBox())!;
   expect(y + height).toBeLessThanOrEqual(800);
 });
 
-test("a forum's list says of a post that its deletion was lost", async ({ page }) => {
+test("a forum's list says of a post that the server lost it", async ({ page }) => {
   await open(page, "n=30&kind=plain");
   await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
     const { view, messages } = fake.screen;
-    const { ref } = messages[1].find((m) => m.id === 29)!;
-    const channels = view!.community!.channels.map((c) => ({ ...c, forum: c.id === 1, canManageMessages: true }));
-    const stillThere = [{ id: "a", channel: 1, message: "28", ref: ref ?? null, by: null }];
-    fake.set({ messages: { ...messages, 1: messages[1].map((m) => ({ ...m, title: `Post ${m.id}` })) }, view: { ...view!, community: { ...view!.community!, channels }, stillThere } } as never);
+    const channels = view!.community!.channels.map((c) => ({ ...c, forum: c.id === 1 }));
+    fake.set({ messages: { ...messages, 1: messages[1].map((m) => ({ ...m, title: `Post ${m.id}` })) }, view: { ...view!, community: { ...view!.community!, channels }, numbersLost: [[28, 29]] } } as never);
   });
   const posts = page.getByRole("list", { name: "Posts in general" }).getByRole("listitem");
-  await expect(posts.filter({ hasText: "Its deletion was lost" })).toHaveCount(1);
-  await expect(posts.filter({ hasText: "Its deletion was lost" })).toContainText("Post 29");
+  await expect(posts.filter({ hasText: "No longer on the server" })).toHaveCount(1);
+  await expect(posts.filter({ hasText: "No longer on the server" })).toContainText("Post 29");
 });
 
 /// A forum, open.
@@ -2119,49 +1840,16 @@ test("a message gone to in a forum shows in its thread", async ({ page }) => {
   await expect(page.locator(`[data-message="${id}"]`)).toBeInViewport();
 });
 
-test("a message whose deletion was lost says so at itself, and is deleted again or kept", async ({ page }) => {
+test("a message that its server lost says so at itself, and the others don't", async ({ page }) => {
   await open(page, "n=30&kind=plain");
-  const refs = await page.evaluate(() => {
-    const { fake } = window as unknown as { fake: Fake };
-    const { view, messages } = fake.screen;
-    const at = (id: number) => messages[1].find((m) => m.id === id)!;
-    const by = view!.community!.members.find((m) => m.id !== view!.me)!;
-    const community = { ...view!.community!, channels: view!.community!.channels.map((c) => ({ ...c, canManageMessages: true })) };
-    const stillThere = [
-      // Its number is another message's here: the ref says which it is.
-      { id: "a", channel: 1, message: "28", ref: at(29).ref ?? null, by: by.id },
-      { id: "b", channel: 1, message: "30", ref: null, by: null },
-      { id: "c", channel: 2, message: "27", ref: null, by: null },
-    ];
-    fake.set({ view: { ...view!, community, stillThere } });
-    return { ref: at(29).ref, name: by.nickname || by.name };
-  });
-  expect(refs.ref).toBeTruthy();
-  const row = (id: number) => page.locator(`[data-message="${id}"]`);
-  const lost = "had deleted this before the server failed. That deletion was lost.";
-  await expect(row(29)).toContainText(`${refs.name} ${lost}`);
-  await expect(row(30)).toContainText(`A moderator ${lost}`);
-  await expect(page.getByText(lost)).toHaveCount(2);
-  await row(30).getByRole("button", { name: "Keep" }).click();
-  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} b`]);
-  // Once it is so, its row has the focus.
+  await expect(page.getByText("No longer on the server")).toHaveCount(0);
   await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
-    const { view } = fake.screen;
-    fake.set({ view: { ...view!, stillThere: view!.stillThere!.filter((s) => s.id !== "b") } });
+    fake.set({ view: { ...fake.screen.view!, numbersLost: [[20, 22], [28, 29]] } });
   });
-  await expect(row(30)).not.toContainText(lost);
-  await expect(row(30)).toBeFocused();
-  await row(29).getByRole("button", { name: "Delete again" }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted)).toEqual([{ kind: "deleteMessage", channel: 1, id: 29, ref: refs.ref }]);
-  // One that may delete nothing is told nothing.
-  await page.evaluate(() => {
-    const { fake } = window as unknown as { fake: Fake };
-    const { view } = fake.screen;
-    fake.set({ view: { ...view!, community: { ...view!.community!, channels: view!.community!.channels.map((c) => ({ ...c, canManageMessages: false })) } } });
-  });
-  await expect(page.getByText(lost)).toHaveCount(0);
+  await expect(page.locator("[data-message]", { hasText: "No longer on the server" })).toHaveCount(3);
+  for (const id of [21, 22, 29]) await expect(page.locator(`[data-message="${id}"]`)).toContainText("No longer on the server");
+  await look(page, "lost");
 });
 
 test("a member who can't be shown takes only their own row, which says who they are", async ({ page }) => {

@@ -69,7 +69,7 @@ pub(crate) struct LogNames {
     read: usize,
     last: Vec<u8>,
     of: HashMap<PublicKey, Last>,
-    /// The same of entries that lost to the log.
+    /// The same of entries the log doesn't hold.
     lost: HashMap<PublicKey, Last>,
 }
 
@@ -124,7 +124,6 @@ impl LogNames {
                     last.name = card.name;
                 }
             }
-            Some(Change::LostBranch(lost)) => self.lost(&lost.entries),
             Some(change) => {
                 let of_member_key = self.replaces_member_key(&change);
                 if matches!(change, Change::Join(_)) {

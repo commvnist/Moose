@@ -151,9 +151,13 @@ do nothing any more, and the update removes the Valkey container.
   message waits until you choose **Send** or **Keep as draft**.
 - Whoever moderates is still told when many messages can't be opened, and can
   remove them. The app no longer says whom the server names as their sender.
+- **After a backup was put back, the app marks what is gone:** under a message
+  that your device has and the server lost stands "No longer on the server".
 
 ### Fixed
 
+- What was deleted after a backup was made no longer stays on the server once
+  that backup is put back: the app of whoever deleted it deletes it again.
 - Sending limits no longer start anew when the server restarts.
 - A suspended account's app can't send to the server's own community or open its
   files from that moment, also while nobody who manages the community is

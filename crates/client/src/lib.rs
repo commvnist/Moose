@@ -13,8 +13,8 @@
 #[cfg(test)]
 mod breaks;
 mod call;
-mod divergence;
 mod engine;
+mod restoring;
 pub use engine::Engine;
 mod group_names;
 use group_names::RETRY_MAX_MS as NAMES_RETRY_MAX_MS;
@@ -49,10 +49,6 @@ pub use presence::{Source, Wish};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub use divergence::lacking::{Again, MissingChange, WentOn};
-pub use divergence::restored::Restored;
-use divergence::taken_over;
-pub use divergence::taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 pub use groups::opened::{HOLDS_OPENED, Opening};
 #[cfg(test)]
 use groups::place::OutAt;
@@ -64,6 +60,8 @@ pub use history::trust::{Away, InCharge};
 pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use requests::unanswered::Asked;
+pub use restoring::giving::Restored;
+pub use restoring::lacking::{Again, MissingChange, WentOn};
 
 use moose_core::community::{
     Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
@@ -152,9 +150,6 @@ const LOOKED_AT_WAIT_MS: u64 = 100;
 /// The others wait twice as long for each time in a row, up to this.
 const RATE_LIMITED_MAX_WAIT_MS: u64 = 4_000;
 
-/// How long a side lost to a failover waits whose changes are dated later than
-/// the server's clock says; a minute where it only asks to wait.
-const CARRIES_AGAIN_MS: u64 = 3_600_000;
 /// How far ahead of its clock a server takes a change (300 s), less some for
 /// the way there.
 const LATEST_SECONDS: u64 = 290;
@@ -334,15 +329,8 @@ fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
 
 const UNOPENED: &str = "A message couldn't be opened, so it isn't shown.";
 
-/// How many of this device's texts a hub took are kept to send again
-/// should a failover's split drop them ([`Engine::fail_over`]).
+/// How many of this device's texts a server took are kept by their numbers.
 const SENT_KEPT: usize = 200;
-/// The most bytes of entries one `LostBranch` part carries, below the
-/// largest entry a log takes.
-const LOST_PART_BYTES: usize = 12 * 1024;
-/// The most bytes an entry has that a part of its own carries, as one that
-/// carried such a part itself does.
-const LOST_ENTRY_BYTES: usize = moose_core::community::MAX_ENTRY_BYTES - 512;
 
 const BOT_NOT_IN: &str = "That bot can't read this channel yet. Try again in a moment. If it still can't, its program may not be running.";
 const REMOVED: &str = "You're no longer a member of this community.";
@@ -454,8 +442,8 @@ pub enum Event {
     /// that takes long enough to say; `None`: nothing any more.
     Awaits { channel: Id, what: Option<Awaits> },
     /// A change to the community on its way as the connection dropped wasn't
-    /// made, and isn't made any more, or something was lost as the server
-    /// failed: `message` says which and why. Several may come at once.
+    /// made, and isn't made any more, or was lost as the server went back to
+    /// an older state: `message` says which and why. Several may come at once.
     ChangeLost { message: String },
     /// How the server's machine is doing ([`Engine::fetch_host_state`]).
     HostState(Box<pb::HostState>),
@@ -482,8 +470,8 @@ pub enum Event {
     SpaceCreated { space: u64 },
     /// The server refused [`Engine::create_space`]: the person sees why.
     SpaceRefused { message: String },
-    /// The log goes on with its other side: the engine follows that now, and
-    /// sends again what was on this one alone.
+    /// The log goes on as the server's, which went back to an older state and
+    /// on from there: the engine follows that now.
     Superseded,
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
@@ -546,21 +534,6 @@ pub enum Event {
         channel: Id,
         roots: Vec<u64>,
         whole: bool,
-    },
-    /// Another server took this conversation over from a copy, after a
-    /// failover, and gives the numbers of messages its copy lacks to others:
-    /// what is shown and kept by its number is dropped, and read again.
-    ReadAnew,
-    /// After [`Event::ReadAnew`] or [`Event::Superseded`]: the numbers above
-    /// `id` in `channel` may be given anew, so nothing noted under them before
-    /// (how far the person has read, say) counts. None where nobody can tell
-    /// (`refused`: the server gives no history there); that is said once. The
-    /// app says when it has kept what follows from a known one
-    /// ([`Engine::copied_through_kept`]).
-    CopiedThrough {
-        channel: Id,
-        id: Option<u64>,
-        refused: bool,
     },
     /// Boxed, as a message is several times larger than any other event.
     Message(Box<Message>),
@@ -725,10 +698,6 @@ pub struct Message {
     pub device: PublicKey,
     /// When the sender sealed it, Unix seconds, by the sender's clock.
     pub sent_at: u64,
-    /// When its sender first sent it, by their clock, where their app sent it
-    /// again because the server failed and what took over didn't have it; 0
-    /// otherwise.
-    pub first_sent_at: u64,
     /// When the server stored it, Unix seconds.
     pub server_time: u64,
     /// How long it stays, in seconds, as its sender signed it: a day to a
@@ -940,7 +909,6 @@ impl Message {
             title: shown.title,
             tags: shown.tags,
             library: shown.library,
-            first_sent_at: 0,
             hash: at.hash,
             replies: 0,
             last_reply_at: 0,
@@ -1100,11 +1068,6 @@ enum Pending {
     /// groups ([`Engine::before_switch`]).
     LogAhead,
     Groups,
-    /// What a server that took over holds of what this device names.
-    Numbers {
-        channel: Id,
-        ask: taken_over::Ask,
-    },
     /// The newest rows of a channel that carry keys and show nothing.
     ControlRows {
         channel: Id,
@@ -1282,8 +1245,6 @@ struct Queued {
     queued_at: u64,
     /// An earlier try may be stored: it went out and no answer came.
     tried: bool,
-    /// The log's newest entry as it was tried first; 0 where that isn't known.
-    tried_at: u64,
     /// An earlier try went on the signed connection. The server finds that
     /// one only for this device, so it goes sealed no more.
     signed: bool,
@@ -1298,13 +1259,8 @@ struct Queued {
     secret: u64,
     /// For a deletion: the newest edit of its message that waited here as
     /// it was queued. The person is given its words back should the
-    /// deletion not go through. For a text sent again after a failover: the
-    /// edit whose words it says, an edit after all should the server have it.
+    /// deletion not go through.
     edit: Option<Box<pb::Edit>>,
-    /// The number of the edit whose words a text the hub has says here; 0
-    /// where it says its own. One that goes again keeps the number the edit
-    /// had at the hub before.
-    edited_in: u64,
     /// For a deletion: what it may tell the server, and what it is paid
     /// with next (not kept over a restart, which tries again from the
     /// start).
@@ -1337,13 +1293,11 @@ impl Queued {
             thread,
             queued_at: 0,
             tried: false,
-            tried_at: 0,
             signed: false,
             deletes: Vec::new(),
             sent_with: BTreeMap::new(),
             secret: 0,
             edit: None,
-            edited_in: 0,
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
@@ -1443,7 +1397,6 @@ impl Queued {
             content: Some(self.content.clone()),
             queued_at: self.queued_at,
             tried: self.tried,
-            tried_at: self.tried_at,
             signed: self.signed,
             deletes: self
                 .deletes
@@ -1457,7 +1410,6 @@ impl Queued {
             secret: self.secret,
             signing: self.signing.saved(),
             edit: self.edit.as_deref().cloned(),
-            edited_in: self.edited_in,
             attach_secrets: self.secrets.clone(),
             set: self.set.clone(),
             agreed_signed: self.agreed,
@@ -1479,7 +1431,6 @@ impl Queued {
             pay: Pay::first(signing),
             queued_at: q.queued_at,
             tried: q.tried,
-            tried_at: q.tried_at,
             signed: q.signed,
             deletes: q
                 .deletes
@@ -1492,7 +1443,6 @@ impl Queued {
                 .collect(),
             secret: q.secret,
             edit: q.edit.map(Box::new),
-            edited_in: q.edited_in,
             quiet: false,
             lasting: Lasting {
                 after: timer::counted(q.disappears_after),
@@ -1603,40 +1553,12 @@ pub enum Keep {
     State,
 }
 
-/// A text of this device's a hub took, as `id` in `channel` of its space
-/// `space` on `hub`.
+/// A text of this device's the server took, as `id` in `channel`.
 #[derive(Clone)]
 struct SentText {
-    hub: String,
-    space: u64,
-    /// Which stay there (`pb::Stay::since`).
-    since: u64,
     id: u64,
     channel: Id,
-    text: Queued,
-    /// When that was heard, by this device's clock.
-    taken_at: u64,
-    /// The words it had before each edit it says now, and the number of the
-    /// edit that gave it those, oldest first, at most
-    /// [`messages::own_changes::WORDS_KEPT`].
-    earlier: Vec<(u64, pb::Edit)>,
-    /// The hub had it from an earlier try, which may name another message or
-    /// say other words: it is still to be read ([`Engine::read_what_was_there`]).
-    unread: bool,
-}
-
-impl SentText {
-    fn stay(&self) -> pb::Stay {
-        match self.since {
-            // Where it was founded no entry names.
-            0 => pb::Stay::default(),
-            since => pb::Stay {
-                hub: self.hub.clone(),
-                space: self.space,
-                since,
-            },
-        }
-    }
+    send_id: [u8; 16],
 }
 
 /// Files a message may carry, as the server allows.
@@ -1649,8 +1571,6 @@ const MAX_UNFINISHED_SETS: usize = 3;
 
 pub(crate) use groups::slot::Slot;
 
-/// One channel's message state.
-pub(crate) type Channel = messages::channel::ChannelMessages;
 /// One channel's group state.
 pub(crate) type ChannelKeys = groups::ChannelKeys;
 pub(crate) use messages::FirstOpening;
@@ -1669,15 +1589,6 @@ fn refuses_for_good(code: ErrorCode) -> bool {
 /// name.
 fn sent_by_member(community: Option<&Community>, opened: &Opened, at: u64) -> bool {
     community.is_some_and(|c| c.sender_known(&opened.identity, &opened.device, at))
-}
-
-/// When `m`, or what was written last in the thread it starts, was stored; 0
-/// where it shows nothing.
-fn written_at(m: &pb::StoredMessage) -> u64 {
-    match m.control || m.deletion {
-        true => 0,
-        false => m.server_time.max(m.last_reply_at),
-    }
 }
 
 /// Whether a right key may yet open `m`, which failed to open with those
@@ -1704,12 +1615,6 @@ pub(crate) fn said(content: &pb::Content) -> &str {
         Some(pb::content::Kind::Edit(e)) => &e.body,
         _ => "",
     }
-}
-
-/// Whether `pending` is a side lost to a failover, given to the log.
-fn carries_lost(pending: &Pending) -> bool {
-    matches!(pending, Pending::Submit(entry)
-        if matches!(open_change(entry), Some(Change::LostBranch(_))))
 }
 
 fn open_change(entry: &Signed) -> Option<Change> {
@@ -1851,12 +1756,6 @@ fn server_frame(bytes: &[u8]) -> Result<pb::ServerFrame, ClientError> {
     let frame = pb::ServerFrame::decode(bytes).map_err(|_| ClientError::Malformed)?;
     let within = moose_proto::within_bounds(bytes);
     within.then_some(frame).ok_or(ClientError::Malformed)
-}
-
-/// Whether `entry` is a failover move.
-fn is_failover(entry: &Signed) -> bool {
-    matches!(decode_entry(entry).and_then(|e| e.change),
-        Some(Change::HubMove(m)) if m.reason == pb::MoveReason::Failover as i32)
 }
 
 /// An entry's content, decoded without checking its signature: only for

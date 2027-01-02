@@ -26,11 +26,6 @@ impl Engine {
         if behind && self.layout.pending().is_some() {
             return;
         }
-        if let Some(side) = self.take_pending_side()
-            && self.give_way(side)
-        {
-            return;
-        }
         if self.give_back_from(e.head.as_ref()) {
             return;
         }
@@ -39,40 +34,6 @@ impl Engine {
         self.load_if_answered();
         self.fetched_for_catch_up();
         self.asks_who_waits();
-    }
-
-    /// Notes what this device sent, now stored as message `id`: sent again if
-    /// a failover drops it.
-    pub(crate) fn note_sent(&mut self, channel: Id, id: u64, text: &Queued) {
-        self.note_sent_at(channel, id, text, self.out.clock.now);
-    }
-
-    /// The same, taken by a server at `taken_at`.
-    pub(crate) fn note_sent_at(&mut self, channel: Id, id: u64, text: &Queued, taken_at: u64) {
-        let (hub, space) = (self.server_name().to_owned(), self.space());
-        let since = self.stay_since().unwrap_or(0);
-        if self.messages.noted(channel, id, since) {
-            return;
-        }
-        if let Some(before) = self.messages.make_room_for_sent() {
-            self.sent_long_before(&before);
-        }
-        let mut text = text.clone();
-        if text.deletes.is_empty() {
-            // The hub's says so, or it was given back.
-            (text.edit, text.edited_in) = (None, 0);
-        }
-        self.messages.note_sent(SentText {
-            hub,
-            space,
-            since,
-            id,
-            channel,
-            text,
-            taken_at,
-            earlier: Vec::new(),
-            unread: false,
-        });
     }
 
     /// The log reaches the server's head: list this device if the log
@@ -100,9 +61,9 @@ impl Engine {
         }
         self.session.set_removed(false);
         self.groups.start_openings(head);
-        self.carry_lost_branch();
-        self.looks_for_given();
-        self.settling_starts();
+        if !self.fetching_entries() {
+            self.delete_again();
+        }
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
         // the whole log, so waits for a fetch under way.
@@ -183,7 +144,6 @@ impl Engine {
         }
         let opened = self.judge_opening(entry, &decoded);
         let blind = self.members_in_no_channel(&decoded);
-        let passed_over = self.passed_over(&decoded);
         let applied = match &mut self.replay.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.session.wrong_root(&c.root_hash) => {
@@ -248,32 +208,9 @@ impl Engine {
             && let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice())
         {
             let (channel, id) = (*channel, u64::from_be_bytes(id));
-            // A thread's root takes its replies with it.
-            let (elsewhere, deleted) = self.named_elsewhere(channel, id);
-            self.drop_edits(channel, |t| match t.edits() {
-                // By the number another hub gave, that may be another message.
-                Some((_, of)) if elsewhere.contains(&t.send_id) => Some(of) == deleted,
-                edits => {
-                    edits.is_some_and(|(of, _)| of == id) || t.thread.is_some_and(|t| t.id == id)
-                }
-            });
-            self.own_one_goes(channel, id);
-            // Nor does the hub of a failover get it again.
-            let there = self.log_stay();
-            self.messages.forget_sent_deleted(channel, &there, id);
             self.deletion_landed(channel, id);
             self.groups.message_deleted(channel, id);
             self.out.tell(Event::MessageDeleted { channel, id });
-        }
-        if let Some(Change::LostBranch(carried)) = &decoded.change {
-            let c = self.replay.community.as_ref();
-            let left_out = |e: &Signed| c.is_some_and(|c| c.left_out(e));
-            let there = carried.entries.iter().filter(|e| !left_out(e));
-            let there: Vec<Signed> = there.cloned().collect();
-            self.lost_were_carried(&there, &passed_over);
-        }
-        if let (Some(change), Ok(by)) = (&decoded.change, PublicKey::from_bytes(&decoded.author)) {
-            self.settles_what_was_left(change, &by);
         }
         let c = self.replay.community.as_ref().expect("applied above");
         let was_waiting = self.replay.tracker.waiting();

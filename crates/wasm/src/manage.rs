@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use moose_client::{Engine, LeftOpen, Takes, Taking, WayIn};
 use moose_core::community::{Community, Subject, decode_entry, invite_named};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
@@ -438,85 +437,6 @@ pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     }
 }
 
-/// `[{id, kind, invite, by, byName, takes, why, text}]`: `kind` is "invite"
-/// (`invite` is its id in [`invites`]), "joining" (anybody may
-/// join) or "taken" (a member's being here, or a right, that whoever took it
-/// away may not take here); `by` is who had closed it, hex, and `text` says it
-/// all in words. `take_again` takes any of them away: of "taken" what `takes`
-/// says, `{what, member: {id, name}, roles: [{id, name}], place: {id, name,
-/// category}, permissions, until}`, `what` being "member", "ban", "timeout",
-/// "roles" (those of the member), "role" (all of it), "permissions" (of the
-/// role) or "overwrite" (of the member or role in that place), and `member` by
-/// the key they have now; `why` is "letInAgain" or "noRight". Null where there
-/// is none. Of the kind "given" (somebody is out or without a role that they had
-/// been given back before an earlier server failed) `take_again` gives back what
-/// `gives` says, in the same shape: `what` is "ban" (it unbans them), "roles" or
-/// "member", which only an invite brings back.
-pub fn left_open(engine: &Engine) -> Vec<Value> {
-    engine.left_open().iter().map(one_left_open).collect()
-}
-
-fn one_left_open(l: &LeftOpen) -> Value {
-    let (kind, invite) = match l.way {
-        WayIn::Invite(hash) => ("invite", Some(crate::b64(&hash))),
-        WayIn::Joining => ("joining", None),
-        WayIn::Taken => ("taken", None),
-        WayIn::Given => ("given", None),
-    };
-    let mut one = json!({
-        "id": crate::b64(&l.id),
-        "kind": kind,
-        "invite": invite,
-        "by": hex(&l.by),
-        "byName": l.by_name,
-        "takes": l.takes.as_ref().map(taken),
-        "why": l.takes.as_ref().map(|_| if l.let_in_again { "letInAgain" } else { "noRight" }),
-        "text": l.text,
-    });
-    if let Some(gives) = &l.gives {
-        one["gives"] = taken(gives);
-    }
-    one
-}
-
-fn taken(t: &Takes) -> Value {
-    let what = match t.what {
-        Taking::Member => "member",
-        Taking::Ban => "ban",
-        Taking::Timeout => "timeout",
-        Taking::Roles => "roles",
-        Taking::Role => "role",
-        Taking::Permissions => "permissions",
-        Taking::Overwrite => "overwrite",
-    };
-    let member = t.member.as_ref();
-    let place = t.place.as_ref();
-    json!({
-        "what": what,
-        "member": member.map(|(key, name)| json!({"id": hex(key), "name": name})),
-        "roles": t.roles.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
-        "place": place.map(|(id, name, category)| json!({"id": id, "name": name, "category": category})),
-        "permissions": t.permissions.0,
-        "until": t.until,
-    })
-}
-
-/// `[{id, channel, message, ref, by}]`: `message` is its number here
-/// (decimal) and `ref` as in a message, either of them null where unknown; `by` is who had deleted it, hex, null where unknown.
-pub fn still_there(engine: &Engine) -> Vec<Value> {
-    let all = engine.still_there().into_iter();
-    all.map(|s| {
-        json!({
-            "id": crate::b64(&s.id),
-            "channel": s.channel,
-            "message": s.message.map(|id| id.to_string()),
-            "ref": s.reference.map(|of| crate::b64(&of)),
-            "by": s.by.as_ref().map(hex),
-        })
-    })
-    .collect()
-}
-
 /// Every invite the log holds, newest first: `[{id, maker, made,
 /// expiresAt, maxUses, state, invitee, joined: [{member, at}]}]`.
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
@@ -798,69 +718,6 @@ mod tests {
             panic!("not an edit")
         };
         assert_eq!(other.tags, None);
-    }
-
-    /// The page's tests show and press what stands in this file, so it has to
-    /// be what the engine gives.
-    #[test]
-    fn what_a_failure_undid_has_the_shape_the_page_is_tested_with() {
-        let all = include_str!("../../../web/tests/data/left-open.json");
-        let all: Vec<Value> = serde_json::from_str(all).unwrap();
-        // Not every 32 bytes are a key; these stand for one in the file.
-        let (ben, cara) = (key(), key());
-        let stands = |v: &Value| {
-            let v = v.to_string();
-            let v = v.replace(&hex(&ben), &"aa".repeat(32));
-            serde_json::from_str::<Value>(&v.replace(&hex(&cara), &"cc".repeat(32))).unwrap()
-        };
-        let (who, helper) = (
-            Some((cara, "Cara".to_owned())),
-            vec![(5, "Helper".to_owned())],
-        );
-        let of = |what, member: bool, roles: bool| Takes {
-            what,
-            member: who.clone().filter(|_| member),
-            roles: if roles { helper.clone() } else { Vec::new() },
-            ..Default::default()
-        };
-        let ban_members = Permissions::BAN_MEMBERS;
-        let takes = [
-            Some(of(Taking::Member, true, false)),
-            Some(of(Taking::Ban, true, false)),
-            Some(Takes {
-                until: 4_070_952_000,
-                ..of(Taking::Timeout, true, false)
-            }),
-            Some(of(Taking::Roles, true, true)),
-            Some(of(Taking::Role, false, true)),
-            Some(Takes {
-                permissions: ban_members,
-                ..of(Taking::Permissions, false, true)
-            }),
-            Some(Takes {
-                permissions: ban_members,
-                place: Some((3, "plans".into(), false)),
-                ..of(Taking::Overwrite, true, false)
-            }),
-            None,
-        ];
-        assert_eq!(all.len(), takes.len());
-        for (i, (shown, takes)) in all.iter().zip(takes).enumerate() {
-            let open = LeftOpen {
-                id: vec![1],
-                way: match takes {
-                    Some(_) => WayIn::Taken,
-                    None => WayIn::Invite([7; 32]),
-                },
-                by: ben,
-                by_name: "Ben".into(),
-                takes,
-                gives: None,
-                let_in_again: i == 0,
-                text: shown["item"]["text"].as_str().unwrap().into(),
-            };
-            assert_eq!(stands(&one_left_open(&open)), shown["item"], "{i}");
-        }
     }
 
     #[test]

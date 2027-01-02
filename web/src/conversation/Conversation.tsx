@@ -11,7 +11,6 @@ import {
 import { flushSync } from "react-dom";
 import { useBlocked } from "../Blocking";
 import { CallBack, CallButton, placeOf } from "../calls/CallStart";
-import { letBe, stillThereOf } from "../TakenOver";
 import { slowmodeText } from "../slowmode";
 import { isLoading, isUnread } from "../shared/names";
 import { NameHere } from "../NamesAnew";
@@ -33,7 +32,8 @@ import { PlaceBell, type Target } from "../PlaceMenu";
 import { deleting } from "../Moderate";
 import { DISAPPEARED, TimerLine } from "../Disappearing";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "../Verify";
-import { numberOf, type Shown } from "../shared/rich";
+import { type Shown } from "../shared/rich";
+import { serverLost } from "../shared/restored";
 import { byId } from "../shared/sorted";
 import { library, named } from "../emoji";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft } from "../drafts";
@@ -240,7 +240,7 @@ export function Conversation({
   const threaded = !!community;
   const posts = forum || (isLibrary && !root) ? (screen.spans[channel.id]?.posts ?? null) : null;
   const { threadSpan } = screen;
-  const inSpan = root && threadSpan?.channel === channel.id && threadSpan.root === numberOf(root) ? threadSpan : null;
+  const inSpan = root && threadSpan?.channel === channel.id && threadSpan.root === root.id ? threadSpan : null;
   const span = root ? inSpan : forum || isLibrary ? null : (screen.spans[channel.id] ?? null);
   const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
@@ -253,7 +253,7 @@ export function Conversation({
           kind: "thread",
           where,
           channel: channel.id,
-          root: numberOf(root),
+          root: root.id,
           follows: root.sender === me || folding.wroteIn(root),
           library: isLibrary,
         }
@@ -266,7 +266,7 @@ export function Conversation({
   /// Drawn by this page as Enter is pressed (own.ts).
   const own = useOwn(where);
   const pending = useMemo(() => {
-    const here = (p: PendingMessage) => p.channel === channel.id && (p.thread ?? null) === (root ? numberOf(root) : null);
+    const here = (p: PendingMessage) => p.channel === channel.id && (p.thread ?? null) === (root ? root.id : null);
     const taken = screen.pending.filter(here);
     const there = new Set([...taken.map((p) => p.key), ...pages.slice(-200).map((m) => m.sentKey)]);
     const all = [...taken, ...own.filter((p) => !there.has(p.key) && here(p))];
@@ -379,10 +379,10 @@ export function Conversation({
     // An item's page shows it even with no version.
     return itemsOf(shownAll, root?.sender ?? me ?? "", publishes).filter((i) => !blocked.has(i.by));
   }, [isLibrary, shownAll, root?.sender, me, channel.publishers, blocked]);
-  const item = root && isLibrary ? items.find((i) => i.root === numberOf(root)) : undefined;
+  const item = root && isLibrary ? items.find((i) => i.root === root.id) : undefined;
   /// Reports an item or a version as it shows now, as a message in a chat is.
   const reportItem = (id: number, what: string) => {
-    const s = shownAll.find((s) => numberOf(s.message) === id);
+    const s = shownAll.find((s) => s.message.id === id);
     if (s) reportMessage(s.current, label(members.get(s.message.sender)), what);
   };
   const ready = screen.ready.includes(channel.id);
@@ -617,7 +617,7 @@ export function Conversation({
       pending: {
         key,
         channel: channel.id,
-        ...(root ? { thread: numberOf(root) } : {}),
+        ...(root ? { thread: root.id } : {}),
         ...(w.title ? { title: w.title } : {}),
         ...(w.tags.length ? { tags: w.tags } : {}),
         text: w.text,
@@ -771,7 +771,6 @@ export function Conversation({
     report: (m, name) => reportMessage(m.current, name),
     remove: (m, name, how) =>
       orSay(how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
-    keep: (id) => letBe(id),
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
@@ -819,7 +818,7 @@ export function Conversation({
   const mayThread = threaded && !root && !readOnly;
   const people = !!onPerson;
   const canDelete = channel.canManageMessages;
-  const stillThere = canDelete && !conversation ? screen.view?.stillThere : undefined;
+  const numbersLost = screen.view?.numbersLost;
   const serverAhead = screen.view?.serverAhead ?? 0;
   // A list that stops short of the newest may lack a poll's votes.
   const partialBelow = inThread && (lacks.more || lacks.breaks.length > 0) ? Infinity : (span?.gap?.before ?? 0);
@@ -832,7 +831,7 @@ export function Conversation({
       online,
       maySend,
       canDelete,
-      stillThere,
+      numbersLost,
       takesBack: true,
       reportAs,
       threads: mayThread,
@@ -845,7 +844,7 @@ export function Conversation({
       partialBelow,
       actions,
     }),
-    [serverAhead, partialBelow, blocked, members, roleById, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [serverAhead, partialBelow, blocked, members, roleById, where, me, online, maySend, canDelete, numbersLost, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -888,7 +887,7 @@ export function Conversation({
     running: (screen.publishing ?? []).filter((p) => p.channel === channel.id),
     nameOf: (id: string) => label(members.get(id)),
   };
-  const pinCommon = { ...common, maySend: false, canDelete: false, stillThere: undefined, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
+  const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   const lock = (
     <span className="lock" title="End-to-end encrypted">
@@ -1048,7 +1047,7 @@ export function Conversation({
           nameOf={(m) => label(members.get(m.sender))}
           isBlocked={(m) => blocked.has(m.sender)}
           reveal={canDelete}
-          undone={(m) => !!stillThereOf(stillThere, m)}
+          lost={(m) => serverLost(screen.view, m.id)}
           ready={ready}
           empty={nothingHere(`No posts in ${channel.name} yet. Start one below.`)}
           onOpen={community.onThread}
@@ -1140,7 +1139,7 @@ export function Conversation({
           may={writes && !!root.hash && !!root.ref && (root.sender === me || channel.canManageMessages)}
           hidden={later.hidden}
           onShow={() => setUnfolded(postKey)}
-          onSet={(closed, solved) => orSay(client.request({ op: "setPostState", channel: channel.id, post: numberOf(root), closed, solved }))}
+          onSet={(closed, solved) => orSay(client.request({ op: "setPostState", channel: channel.id, post: root.id, closed, solved }))}
         />
       )}
       {!shut && !isLibrary && <MentionOptions value={options}>

@@ -352,7 +352,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("sealed", "sizes", &["size"]),
     ("sealed", "lock", &["lock"]),
     ("sealed", "sealed", &[]),
-    ("items", "move proof", &["proof"]),
+    ("items", "member proof", &["proof"]),
     ("items", "session proof", &["proof"]),
     ("items", "order to erase", &["proof"]),
     ("items", "order to sign in", &["proof"]),

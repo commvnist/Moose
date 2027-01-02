@@ -5,12 +5,12 @@
 // a server that swaps ids shows no thread rather than a wrong one.
 
 import type { ChatMessage, ThreadHere, ThreadRef } from "./protocol";
-import { byId, numberOf, placeOf } from "./sorted";
+import { byId, placeOf } from "./sorted";
 
 /// The replies shown under `root`, oldest first.
 export function repliesOf(root: ChatMessage, list: ChatMessage[]): ChatMessage[] {
   if (!root.hash) return [];
-  return list.filter((m) => m.thread?.id === numberOf(root) && m.thread.hash === root.hash && !m.deleted);
+  return list.filter((m) => m.thread?.id === root.id && m.thread.hash === root.hash && !m.deleted);
 }
 
 /// The replies in a thread: those this device has, and whether its server
@@ -65,7 +65,7 @@ export function replyCounts(list: ChatMessage[]): Map<number, Replies> {
   const out = new Map<number, Replies>();
   for (const m of list) {
     if (m.thread) continue;
-    const replies = countReplies(m, (m.hash && arrived.get(`${numberOf(m)}:${m.hash}`)) || [], (r) => changed.get(numberOf(r)) ?? []);
+    const replies = countReplies(m, (m.hash && arrived.get(`${m.id}:${m.hash}`)) || [], (r) => changed.get(r.id) ?? []);
     if (replies.count > 0 || replies.more) out.set(m.id, replies);
   }
   return out;
@@ -82,7 +82,7 @@ export function repliesSaid(r: Replies | undefined, unknown: string): string {
 
 /// What a reply or pin names `m` by.
 export function refOf(m: ChatMessage): ThreadRef | null {
-  return m.hash ? { id: numberOf(m), hash: m.hash } : null;
+  return m.hash ? { id: m.id, hash: m.hash } : null;
 }
 
 /// The message a pin names: shown only when its hash matches; `changed`

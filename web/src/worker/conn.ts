@@ -18,8 +18,6 @@ import type {
 } from "../shared/protocol";
 import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
-import { numberOf } from "../shared/rich";
-import type { KeptMessage, SearchHit } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Answer as PostsAnswer } from "../forum";
 import type { ThreadAnswer, ThreadReading } from "../thread";
@@ -203,8 +201,6 @@ export interface Keeper extends Wakeful {
   /// Messages deleted for everyone while kept ones were being read, as
   /// `channel:id`, which the reading mustn't show again.
   dropped: Set<string>;
-  /// What failovers left unsettled of its messages' numbers (`anewIn`).
-  anew?: Unsettled;
   /// The automod rules the shown messages were last judged by, as JSON.
   heldBy?: string;
   /// The session whose messages that are due went, once it knew its server's
@@ -217,29 +213,6 @@ export interface Keeper extends Wakeful {
   /// How far this device's clock is behind, in seconds, where that keeps
   /// messages that are over from being deleted; else 0.
   behind?: number;
-}
-
-/// What is unsettled of the numbers in a place.
-export interface Unsettled {
-  of: Session;
-  /// The last failover, as the engine counts them.
-  era: number;
-  channels: Set<number>;
-  /// The messages here that came since, by channel and number.
-  fresh: Map<number, Set<number>>;
-  /// Those of them that were here before, by the same number, as
-  /// `channel:id`.
-  had: Set<string>;
-  /// Those of them deleted since, likewise.
-  dropped: Set<string>;
-  /// How far the copy went, by channel, where that isn't settled: null where
-  /// nobody can tell.
-  through: Map<number, number | null>;
-  /// Channels of which nobody can tell, until they are settled here: the
-  /// engine knows of them no more.
-  untold: Set<number>;
-  /// Channels whose messages are in order on the disk.
-  moved: Set<number>;
 }
 
 /// A message the engine has not sent, as it gives it.
@@ -350,11 +323,6 @@ export type EngineEvent =
   /// A message that can't be opened; `member`, whose device the server says
   /// sent it, by the log.
   | { type: "unopened"; channel: number; id: number; serverTime: number }
-  /// Another server took over from a copy that may have lagged: the numbers
-  /// of what was kept here count for nothing until `copiedThrough` says up to
-  /// which its copy went. Null where that isn't known.
-  | { type: "readAnew" }
-  | { type: "copiedThrough"; channel: number; id: number | null; refused: boolean }
   | { type: "deletedRoot"; channel: number; id: number; hash: string; serverTime: number; replies: number; lastReplyAt: number; lastReply: number }
   | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
   | { type: "editRefused"; edit: UnsentEdit; message: string }
@@ -382,12 +350,11 @@ export type EngineEvent =
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library" | "poll" | "vote"> & {
+export type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "postState" | "tags" | "deletion" | "received" | "library" | "poll" | "vote"> & {
   library?: LibraryNote | null;
   poll: Poll | null;
   vote: NonNullable<ChatMessage["vote"]> | null;
   tags?: number[] | null;
-  firstSentAt?: number | null;
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
@@ -400,25 +367,6 @@ export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "
 /// The server's time (Unix seconds), by which messages are stamped: this
 /// device's clock may be wrong.
 export const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
-
-/// Whether what is kept as `m`, from before a failover, is shown as the new
-/// server gave it.
-export function isGivenAgain(k: Keeper, m: KeptMessage): boolean {
-  const { anew } = k;
-  if (!anew?.channels.has(m.channel) || m.era === anew.era || !m.ref) return false;
-  return !!k.screen.messages[m.channel]?.some((x) => x.ref === m.ref && x.sender === m.sender && anew.fresh.get(m.channel)?.has(x.id));
-}
-
-/// Gives `h`, found of `m`, the number it shows by where another message
-/// has its own.
-export function numbered(k: Keeper, h: SearchHit, m: KeptMessage): true {
-  const { anew } = k;
-  const name = `${m.channel}:${m.id}`;
-  if (anew?.channels.has(m.channel) && m.era !== anew.era && anew.fresh.get(m.channel)?.has(m.id) && !anew.had.has(name)) {
-    h.id = k.screen.messages[m.channel]?.find((x) => numberOf(x) === m.id && x.id !== m.id && x.ref === m.ref)?.id ?? m.id + 0.5;
-  }
-  return true;
-}
 
 /// The engines on `c`: its own, and its conversations'.
 export function sessionsOf(c: Conn): Session[] {

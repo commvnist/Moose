@@ -3,7 +3,7 @@
 use crate::*;
 
 impl Engine {
-    pub(crate) fn divergence_answered(
+    pub(crate) fn restoring_answered(
         &mut self,
         pending: Pending,
         reply: Reply,
@@ -19,7 +19,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn divergence_refused(
+    pub(crate) fn restoring_refused(
         &mut self,
         pending: Pending,
         e: pb::Error,

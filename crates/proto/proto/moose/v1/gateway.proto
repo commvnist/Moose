@@ -157,6 +157,16 @@ message Ready {
   uint32 max_release_files = 29;
   // SendTokens.ended as it is now; 0 in a conversation.
   uint64 tokens_ended = 30;
+  // For members: the numbers of the messages that this server lost, each
+  // time it was put back to an older backup.
+  repeated NumbersLost numbers_lost = 31;
+}
+
+// A message numbered after `after`, up to and with `through`, is no longer on
+// the server.
+message NumbersLost {
+  uint64 after = 1;
+  uint64 through = 2;
 }
 
 message Head {
@@ -569,10 +579,8 @@ message Wake {
   bool everyone = 3;
 }
 
-// Wakes this device, through its home, when a message here should notify
-// it while it isn't connected to this server: a push from the home (see
-// POST /v1/push/wake). The home is the member's home as the log names it.
-// Replaces the device's earlier one in this space; an empty token removes
+// Wakes this device by a push when a message here should notify it while it
+// isn't connected. Replaces the device's earlier one in this space; an empty token removes
 // it. NOT_PERMITTED for a device that isn't a member's here; MALFORMED for
 // a token that isn't 40 bytes.
 message SetWake {

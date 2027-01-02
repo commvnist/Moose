@@ -119,14 +119,6 @@ impl Groups {
         }
     }
 
-    /// For the Host of divergence: forgets which keys every channel lacks, as
-    /// the numbers the old hub gave mean other messages now, or none.
-    pub(crate) fn forget_all_missing(&mut self) {
-        for ch in self.channels.values_mut() {
-            ch.groups.forget_missing();
-        }
-    }
-
     /// Another reader's claim, or the server, settled the request `message`:
     /// it is no longer answered late.
     pub(crate) fn late_answer_dropped(&mut self, channel: Id, message: u64) {

@@ -3,7 +3,6 @@
 // messages as they are shown (rich.ts), and decided here alone.
 
 import type { ChatMessage } from "./protocol";
-import { numberOf } from "./sorted";
 import type { Shown } from "./rich";
 
 export type ItemKind = "releases" | "document";
@@ -156,13 +155,13 @@ export function filesOf(sources: readonly Pick<ChatMessage, "id" | "library">[])
 export const holdsVersion = (all: readonly Pick<ChatMessage, "thread" | "library" | "deleted">[], root: number) => all.some((m) => m.thread?.id === root && !!m.library?.version && !m.deleted);
 
 /// Whether `m` is in the thread of the message `root`.
-const isIn = (m: ChatMessage, root: ChatMessage) => m.thread?.id === numberOf(root) && m.thread.hash === root.hash;
+const isIn = (m: ChatMessage, root: ChatMessage) => m.thread?.id === root.id && m.thread.hash === root.hash;
 
 /// Whether `m` adds files to the version `version`: only its own sender's do,
 /// in its thread, naming it by number and ref.
 export function addsTo(m: ChatMessage, version: ChatMessage): boolean {
   const named = m.library?.addsTo;
-  return !!named && m.sender === version.sender && !!version.thread && m.thread?.id === version.thread.id && m.thread.hash === version.thread.hash && named.version === numberOf(version) && named.ref === version.ref;
+  return !!named && m.sender === version.sender && !!version.thread && m.thread?.id === version.thread.id && m.thread.hash === version.thread.hash && named.version === version.id && named.ref === version.ref;
 }
 
 function versionOf(s: Shown, all: readonly Shown[], mayPublish: (who: string) => boolean): Version {
@@ -172,7 +171,7 @@ function versionOf(s: Shown, all: readonly Shown[], mayPublish: (who: string) =>
   const state = (m.saving ?? s.current).library?.state ?? said;
   const added = all.filter((a) => !a.gone && addsTo(a.message, m)).map((a) => a.message);
   return {
-    message: numberOf(m),
+    message: m.id,
     ref: m.ref!,
     name: s.title,
     number: said.number,
@@ -208,7 +207,7 @@ export function itemsOf(shown: Shown[], me: string, mayPublish: (who: string) =>
     const root = s.message;
     const kind = root.library?.item;
     if (s.gone || root.thread || !kind) return [];
-    const its = (versionsIn.get(numberOf(root)) ?? []).filter((v) => isIn(v.message, root));
+    const its = (versionsIn.get(root.id) ?? []).filter((v) => isIn(v.message, root));
     const order = kind === "document" ? highest : newest;
     const versions = its
       .filter((v) => !v.gone && v.message.library?.version && v.message.ref)
@@ -219,6 +218,6 @@ export function itemsOf(shown: Shown[], me: string, mayPublish: (who: string) =>
       if (v.number > 0) v.beside = versions.filter((o) => o !== v && o.number === v.number).map((o) => o.message);
     }
     const latest = versions.find((v) => !v.preRelease && v.withdrawn === null) ?? null;
-    return [{ root: numberOf(root), kind, name: s.title, about: s.text, by: root.sender, versions, latest, held: s.held }];
+    return [{ root: root.id, kind, name: s.title, about: s.text, by: root.sender, versions, latest, held: s.held }];
   });
 }

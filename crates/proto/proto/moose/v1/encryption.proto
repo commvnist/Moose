@@ -216,7 +216,7 @@ message Text {
   // server's index (SendMessage.thread) only lists it.
   uint64 thread = 11;
   bytes thread_hash = 12;
-  reserved 40;
+  reserved 40, 111;
   // A command for a bot, which only the bot can open; `body` is empty.
   Command command = 41;
   // What became of a conversation's call, for which this text stands: its
@@ -225,10 +225,6 @@ message Text {
   // guess from its timing, since it sees who joins and leaves a call. An
   // app shows a note only for a text of a conversation that is nothing more.
   CallNote call = 110;
-  // For a text its sender's app sent again after a failover, whose new hub
-  // didn't have it: when it was first sent, Unix seconds, by the sender's
-  // clock. 0 otherwise. Apps show it beside the new time.
-  uint64 first_sent_at = 111;
   // At most one of these three, on a library channel alone; apps check it
   // and ignore them elsewhere. An item's name, and a release's version
   // name, is `title` (at most 100 characters).

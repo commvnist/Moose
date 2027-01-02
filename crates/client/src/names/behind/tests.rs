@@ -771,9 +771,9 @@ fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before(
         assert_eq!(after(&mut r, BIND_WITHIN_MS), [], "by itself");
     }
     // Nor does the app look every few seconds whether they still do, where
-    // another server took over and the key is to be bound soon.
-    let c = r.e.community_mut().as_mut().unwrap();
-    c.failover_base = Some(std::sync::Arc::new(c.clone()));
+    // the server lost what bound the key, which is to be bound soon.
+    let me = r.e.identity();
+    r.e.all_bound_now(&BTreeMap::from([(me, [9; 32])]));
     r.e.plan_binding();
     let (until, mut looks) = (r.e.now_ms() + 3_600_000, 0);
     while let Some(at) = r.e.binding_wakeup().filter(|at| *at < until) {

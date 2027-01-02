@@ -261,67 +261,6 @@ test("what takes the place of a record, a key or a copy is written through to th
   expect(loose).toEqual({ seen: ["a message", "account", "account@2", "lock"], loose: [], drafts: [false, true] });
 });
 
-test("after a failover the new server's messages take the place of those its copy lacked, in one write and with their pictures", async ({ tab }) => {
-  const pictured = (id: number, text: string, ref: string) => ({ ...message(id, text), ref, attachments: [{ blob: `b${ref}`, readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 }] });
-  const found = await (await tab()).evaluate(
-    async ([place, old, first, fresh]) => {
-      const history = await store.openHistory(() => {});
-      const written = async () => {
-        while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
-      };
-      const { sideOf } = await import("/src/shared/store.ts" as string);
-      const [one, two] = [sideOf(place, 10), sideOf(place, 20)];
-      for (const m of old) history.keep(place, m);
-      for (const m of first) history.keep(one, m);
-      for (const m of fresh) history.keep(two, m);
-      await written();
-      await history.keepFile(place, 1, 4, 0, "bfour", new Uint8Array([4]));
-      await history.keepFile(two, 1, 5, 0, "bnew", new Uint8Array([5]));
-      const writes: string[] = [];
-      const { transaction } = IDBDatabase.prototype;
-      IDBDatabase.prototype.transaction = function (names, mode, options) {
-        const tx = transaction.call(this, names, mode, options);
-        if (this.name === "moose-history" && mode === "readwrite") writes.push(tx.durability);
-        return tx;
-      };
-      await history.settle(place, 1, 2, [one, two], 20);
-      IDBDatabase.prototype.transaction = transaction;
-      const now = async () => (await history.newest(place, 99)).messages.map((m: any) => [m.id, m.text]);
-      const after = await now();
-      await history.settle(place, 1, 2, [one, two], 20);
-      return {
-        after,
-        twice: await now(),
-        beside: [...(await history.newest(one, 9)).messages, ...(await history.newest(two, 9)).messages].length,
-        pictures: [await history.file(place, 1, 3, 0, "bfour"), await history.file(place, 1, 5, 0, "bnew")].map((x) => x && [...x]),
-        first: writes[0],
-      };
-    },
-    [
-      place,
-      [{ ...message(1, "one"), ref: "one" }, { ...message(3, "three"), ref: "three" }, pictured(4, "four", "four")],
-      [{ ...message(2, "of the first"), ref: "f2" }, { ...message(3, "lost with it"), ref: "f3" }].map((m) => ({ ...m, era: 10 })),
-      [pictured(3, "four", "four"), pictured(5, "new", "new")].map((m) => ({ ...m, era: 20 })),
-    ] as const,
-  );
-  const all = [[1, "one"], [2, "of the first"], [3, "four"], [5, "new"]];
-  expect(found).toEqual({ after: all, twice: all, beside: 0, pictures: [[4], [5]], first: "strict" });
-});
-
-test("one kept beside another's number after a failover is read between the two as any other", async ({ tab }) => {
-  const read = await (await tab()).evaluate(
-    async ([place, all]) => {
-      const history = await store.openHistory(() => {});
-      for (const m of all) history.keep(place, m);
-      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
-      const { messages, more } = await history.later(place, 1, 3, 4, 9);
-      return [messages.map((m: any) => m.id), more];
-    },
-    [place, [message(3, "new three"), message(3.5, "three"), message(4, "four")]] as const,
-  );
-  expect(read).toEqual([[3.5], false]);
-});
-
 test("many deletions go to the disk together and written through, each with its edits, in the order they came", async ({ tab }) => {
   const found = await (await tab()).evaluate(
     async ([place, all, again]) => {

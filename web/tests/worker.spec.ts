@@ -8244,13 +8244,8 @@ test("a new device signs in to the account a link sent it, as shown", async ({ c
   expect(used).toEqual({ other: "Start linking again.", before: false, token: "t", waits: null });
 });
 
-// -- After a failover ---------------------------------------------------------------
+// -- After its server was put back ---------------------------------------------------
 
-const BEFORE = [message(1, "one"), message(2, "two"), message(3, "three"), message(4, "four")];
-/// The channels the engine was told are settled.
-const settled = ({ worker }: Tab): Promise<number[]> =>
-  worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.settles, ROOM);
-const unsettled = ({ worker }: Tab): Promise<any> => worker.evaluate((room) => (globalThis as any).inside.saved().anew?.[room] ?? null, ROOM);
 /// The numbers shown, with each message's text.
 const numbers = ({ worker }: Tab): Promise<[number, string][]> =>
   worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] ?? []).map((m: any) => [m.id, m.text]), ROOM);
@@ -8262,257 +8257,16 @@ async function again(context: BrowserContext, app: Tab): Promise<Tab> {
   return tab(context);
 }
 
-test("after a failover what is here stays, and none of it is taken for a message the new server gives its number", async ({ context }) => {
+test("a deleted thread's replies go too, also those that are only on this device's disk", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  await says(app, HOME, {
-    space: "7",
-    events: [...BEFORE, message(5, "👍", { text: "", reaction: { target: 3, emoji: "👍", custom: null, remove: false }, targetRef: "r3" })],
-  });
+  const within = (id: number, text: string) => message(id, text, { thread: { id: 1, hash: "h1" } });
+  await says(app, HOME, { space: "7", events: [message(1, "the root"), within(2, "a reply"), message(3, "another"), message(4, "the last")] });
+  await expect.poll(async () => (await numbers(app)).at(-1)).toEqual([4, "the last"]);
   await keeps(app);
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(3, "new three", { ref: "n3", hash: "k3" })] });
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "new three"], [3.5, "three"], [4, "four"], [5, ""]]);
-  // By its number the disk still has only the old one.
-  expect(await keeps(app)).toEqual(["", "four", "one", "three", "two"]);
-  const refused = (request: Record<string, unknown>) => ask(app, { channel: 1, ...request }).then(() => null, (e: Error) => e.message);
-  for (const target of [3.5, 4]) {
-    expect(await refused({ op: "react", target, targetRef: "r4", emoji: "👍", remove: false })).toContain("Another server took over");
-    expect(await refused({ op: "deleteMessage", id: target })).toContain("Another server took over");
-  }
-  expect(await refused({ op: "react", target: 3, targetRef: "n3", emoji: "👍", remove: false })).toBeNull();
-  await says(app, HOME, { space: "7", through: [1, 2] });
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "new three"]]);
-  await expect.poll(() => settled(app)).toEqual([1]);
-  expect(await keeps(app)).toEqual(["new three", "one", "two"]);
-  expect(await unsettled(app)).toBeNull();
-});
-
-test("answers count for who started the thread, also where another message has its number since a failover", async ({ context }) => {
-  await device(context, false, {
-    conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
-    read: { [ROOM]: { since: 0, channels: { 1: 4 } } },
-  });
-  const app = await tab(context);
-  await says(app, HOME, { space: "7", events: [message(3, "three", { sender: "me" }), message(4, "four")] });
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(3, "new three", { ref: "n3", hash: "k3" }), message(6, "an answer", { thread: { id: 3, hash: "h3" } })] });
-  await expect.poll(() => numbers(app)).toEqual([[3, "new three"], [3.5, "three"], [4, "four"], [6, "an answer"]]);
-  const seen = () => app.worker.evaluate((room) => {
-    const its = (globalThis as any).inside.homeScreen().conversations.find((c: any) => c.key === room);
-    return [its.count, its.mentions];
-  }, ROOM);
-  await expect.poll(seen).toEqual([2, 1]);
-});
-
-test("where nobody can tell how far the copy of a failover went, nothing goes, and it is settled for good", async ({ context }) => {
-  test.setTimeout(60_000);
-  await device(context);
-  for (const heard of [true, false]) {
-    let app = await tab(context);
-    const at = heard ? 0 : 100;
-    await says(app, HOME, { space: "7", events: [1, 2, 3, 4].map((id) => message(at + id, `old ${at + id}`)) });
-    await keeps(app);
-    await says(app, HOME, { space: "7", anew: [1] });
-    await says(app, HOME, { space: "7", events: [message(at + 3, `new ${at + 3}`, { ref: `n${at + 3}` }), message(at + 5, `old ${at + 4}`, { ref: `r${at + 4}` })] });
-    const right: [number, string][] = [[1, "old 1"], [2, "old 2"], [3, "new 3"], [3.5, "old 3"], [5, "old 4"]];
-    const all = heard ? right : [...right, ...right.map(([id, text]): [number, string] => [id + 100, text.replace(/\d+/, (n) => String(Number(n) + 100))])];
-    await expect.poll(() => numbers(app)).toEqual(all);
-    // Or the app closed before it heard, and its engine knows of nothing any more.
-    if (heard) await says(app, HOME, { space: "7", through: [1, null] });
-    else {
-      await app.worker.evaluate((room) => void ((globalThis as any).inside.sessionOf(room).session.unsettled = {}), ROOM);
-      // Saved only after it says that something changed.
-      await says(app, HOME, { space: "7", events: [] });
-    }
-    if (heard) await expect.poll(() => unsettled(app)).toBeNull();
-    app = await again(context, app);
-    await expect.poll(() => numbers(app)).toEqual(all);
-    await expect.poll(() => unsettled(app)).toBeNull();
-    await expect.poll(() => onDisk(app)).toEqual(all);
-    await app.page.close();
-  }
-});
-
-test("a message the new server gives by another number shows once, with what names it", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  await says(app, HOME, { space: "7", events: BEFORE });
-  await keeps(app);
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(3, "new three", { ref: "n3" }), message(4, "three", { ref: "r3" })] });
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "new three"], [4, "three"], [4.5, "four"]]);
-  await says(app, HOME, { space: "7", through: [1, 2] });
-  await expect.poll(() => settled(app)).toEqual([1]);
-  expect(await numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "new three"], [4, "three"]]);
-  expect(await keeps(app)).toEqual(["new three", "one", "three", "two"]);
-});
-
-test("two failovers one after the other, with the app closed before each is settled, mix nothing up", async ({ context }) => {
-  test.setTimeout(60_000);
-  await device(context);
-  let app = await tab(context);
-  await says(app, HOME, { space: "7", events: BEFORE });
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(3, "of the second", { ref: "s3" })] });
-  app = await again(context, app);
-  await expect.poll(async () => (await shows(app)).sort()).toEqual(["four", "of the second", "one", "three", "two"]);
-  expect((await unsettled(app)).eras).toHaveLength(1);
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(3, "of the third", { ref: "t3" })] });
-  await expect.poll(async () => (await numbers(app)).find(([id]) => id === 3)).toEqual([3, "of the third"]);
-  app = await again(context, app);
-  await expect.poll(async () => (await numbers(app)).find(([id]) => id === 3)).toEqual([3, "of the third"]);
-  await expect.poll(async () => (await shows(app)).sort()).toEqual(["four", "of the second", "of the third", "one", "three", "two"]);
-  expect((await unsettled(app)).eras).toHaveLength(2);
-  await says(app, HOME, { space: "7", through: [1, 2] });
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "of the third"]]);
-  app = await again(context, app);
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "two"], [3, "of the third"]]);
-  expect(await unsettled(app)).toBeNull();
-});
-
-test("a failover is settled at the next start where the app closed once it was known how far the copy went", async ({ context }) => {
-  await device(context);
-  const before = await tab(context);
-  await says(before, HOME, { space: "7", events: BEFORE });
-  await says(before, HOME, { space: "7", anew: [1] });
-  await says(before, HOME, { space: "7", events: [message(3, "new three", { ref: "n3" })] });
-  await keeps(before);
-  // Nothing can be moved any more.
-  await before.worker.evaluate(() => {
-    (globalThis as any).inside.kept().settle = () => new Promise(() => {});
-  });
-  await says(before, HOME, { space: "7", through: [1, 2] });
-  await save(before);
-  await before.page.close();
-  const next = await tab(context);
-  await says(next, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
-  await expect.poll(() => settled(next)).toEqual([1]);
-  expect(await numbers(next)).toEqual([[1, "one"], [2, "two"], [3, "new three"]]);
-});
-
-test("the read mark waits for a failover to be settled, is lowered once, and what is read again doesn't ring", async ({ context }) => {
-  await device(context, false, {
-    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
-    conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
-    read: { [ROOM]: { since: 0, channels: { 1: 4 } } },
-  });
-  const app = await tab(context);
-  await app.worker.evaluate(() => {
-    const { postMessage: tell } = globalThis;
-    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push(m.body), tell(m, ...more))) as typeof tell;
-  });
-  await says(app, HOME, { space: "7", events: BEFORE });
-  await says(app, HOME, { space: "7", anew: [1] });
-  const now = ago(0);
-  const fresh = [message(3, "read again", { ref: "n3", history: true, serverTime: now }), message(4, "just now", { ref: "n4", serverTime: now })];
-  await says(app, HOME, { space: "7", events: fresh });
-  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? [])).toEqual(["just now"]);
-  const mark = () => app.worker.evaluate((room) => (globalThis as any).inside.saved().read[room].channels[1], ROOM);
-  const count = () => app.worker.evaluate((room) => (globalThis as any).inside.homeScreen().conversations.find((c: any) => c.key === room)?.count, ROOM);
-  expect(await mark()).toBe(4);
-  // What was read before stays read, though another has its number now.
-  await app.page.waitForTimeout(300);
-  await expect.poll(count).toBe(2);
-  await says(app, HOME, { space: "7", through: [1, 2] });
-  await expect.poll(() => settled(app)).toEqual([1]);
-  expect(await mark()).toBe(2);
-  await expect.poll(count).toBe(2);
-  // Said again, it lowers nothing.
-  await app.worker.evaluate((room) => void ((globalThis as any).inside.saved().read[room].channels[1] = 4), ROOM);
-  await says(app, HOME, { space: "7", events: [{ type: "copiedThrough", channel: 1, id: 2, refused: false }] });
-  await app.page.waitForTimeout(300);
-  expect(await mark()).toBe(4);
-});
-
-test("a deletion by number waits for a failover to be settled, and what was deleted here before stays so", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  await says(app, HOME, { space: "7", events: BEFORE });
-  await ask(app, { op: "deleteMessage", channel: 1, id: 2, hide: true });
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 1 }, { type: "deleted", channel: 1, id: 4 }] });
-  await app.page.waitForTimeout(300);
-  expect((await shows(app)).filter(Boolean)).toEqual(["one", "three", "four"]);
-  await says(app, HOME, { space: "7", events: [message(2, "two"), message(3, "new three", { ref: "n3" })] });
-  await expect.poll(async () => (await shows(app)).filter(Boolean)).toEqual(["one", "new three", "three", "four"]);
-  await says(app, HOME, { space: "7", through: [1, 2] });
-  await expect.poll(async () => (await shows(app)).filter(Boolean)).toEqual(["new three"]);
-  await expect.poll(async () => (await keeps(app)).filter(Boolean)).toEqual(["new three"]);
-});
-
-test("a deleted thread's replies go before a failover is settled too, also those that are only on this device's disk", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  await says(app, HOME, { space: "7", events: [...BEFORE, message(5, "an old reply", { thread: { id: 1, hash: "h1" } })] });
-  await keeps(app);
-  await says(app, HOME, { space: "7", anew: [1] });
-  const within = (id: number, text: string) => message(id, text, { ref: `n${id}`, thread: { id: 6, hash: "k6" } });
-  await says(app, HOME, { space: "7", events: [message(6, "new root", { ref: "n6", hash: "k6" }), within(7, "new reply"), message(8, "the last", { ref: "n8" })] });
-  await expect.poll(async () => (await numbers(app)).at(-1)).toEqual([8, "the last"]);
-  await app.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await shownOnly(app, 8);
-  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 6 }] });
-  await says(app, HOME, { space: "7", through: [1, 5] });
-  await expect.poll(() => settled(app)).toEqual([1]);
-  await expect.poll(() => keeps(app)).toEqual(["an old reply", "four", "one", "the last", "three", "two"]);
-});
-
-test("what a takeover left open stays open once the person says so, also in a community that isn't shown", async ({ context }) => {
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await says(app, HOME, { space: "", left: ["one", "two"] });
-  const open = (at = app) => at.worker.evaluate(() => (globalThis as any).inside.conn.screen.view?.leftOpen?.map((l: any) => l.id));
-  await expect.poll(() => open()).toEqual(["one", "two"]);
-  expect(await ask(app, { op: "letBe", id: "one" })).toBeNull();
-  await expect.poll(() => open()).toEqual(["two"]);
-  // One gone meanwhile is no error.
-  expect(await ask(app, { op: "letBe", id: "one" })).toBeNull();
-  expect(await open()).toEqual(["two"]);
-  await app.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await app.page.close();
-  const next = await tab(context);
-  await expect.poll(() => open(next)).toEqual(["two"]);
-});
-
-test("what somebody had no right to take away is taken away from here, or it is said that it can't be", async ({ context }) => {
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await says(app, HOME, { space: "", left: ["one", "refused"], events: [{ type: "signedIn", member: true }] });
-  const at = () =>
-    app.worker.evaluate(() => (({ view, notice }) => ({ open: view?.leftOpen?.map((l: any) => l.id), notice }))((globalThis as any).inside.conn.screen));
-  await expect.poll(at).toEqual({ open: ["one", "refused"], notice: null });
-  const take = (id: string) => ask(app, { op: "takeAgain", id });
-  expect(await take("refused")).toBe(false);
-  expect(await at()).toEqual({ open: ["one", "refused"], notice: "You may not do that here." });
-  expect(await take("one")).toBe(true);
-  expect(await at()).toEqual({ open: ["refused"], notice: null });
-  // One gone meanwhile.
-  expect(await take("one")).toBe(false);
-});
-
-test("what is given back again stands until the log has it, whoever did it, and nothing is said of what only an invite brings", async ({ context }) => {
-  await device(context, false, { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } });
-  const app = await tab(context);
-  await says(app, HOME, { space: "", left: ["asked", "invite"], events: [{ type: "signedIn", member: true }] });
-  const at = () =>
-    app.worker.evaluate(() => (({ view, notice }) => ({ open: view?.leftOpen?.map((l: any) => l.id), notice }))((globalThis as any).inside.conn.screen));
-  await expect.poll(at).toEqual({ open: ["asked", "invite"], notice: null });
-  const give = (id: string) => ask(app, { op: "takeAgain", id });
-  expect(await give("asked")).toBe(true);
-  expect(await at()).toEqual({ open: ["asked", "invite"], notice: null });
-  // The community refuses it: that is said, and it can be tried again.
-  await says(app, HOME, { space: "", events: [{ type: "failed", message: "You may not do that here." }] });
-  await expect.poll(at).toEqual({ open: ["asked", "invite"], notice: "You may not do that here." });
-  expect(await give("asked")).toBe(true);
-  expect(await at()).toEqual({ open: ["asked", "invite"], notice: null });
-  await says(app, HOME, { space: "", left: ["invite"] });
-  await expect.poll(at).toEqual({ open: ["invite"], notice: null });
-  expect(await give("invite")).toBe(false);
-  expect(await at()).toEqual({ open: ["invite"], notice: null });
-  expect(await ask(app, { op: "letBe", id: "invite" })).toBeNull();
-  await expect.poll(at).toEqual({ open: [], notice: null });
+  await shownOnly(app, 4);
+  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 1 }] });
+  await expect.poll(() => keeps(app)).toEqual(["another", "the last"]);
 });
 
 test("the person goes on with the state of a server that went back, in a community and in a conversation", async ({ context }) => {
@@ -8556,21 +8310,6 @@ test("whoever joins a community again keeps the keys of its older messages, unle
   expect(await joined("root 7")).toEqual({ during: ['{"of":"7"}', '["7"]'], after: [false, false, false] });
 });
 
-test("when a text sent again was first written is kept with it", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  const events = [message(1, "before"), { ...message(2, "again"), firstSentAt: 1 }, { ...message(3, "after"), firstSentAt: null }];
-  await says(app, HOME, { space: "7", events });
-  const at = ({ worker }: Tab) =>
-    worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).screen.messages[1]?.map((m: any) => [m.text, m.firstSentAt ?? null]), ROOM);
-  const all = [["before", null], ["again", 1], ["after", null]];
-  await expect.poll(() => at(app)).toEqual(all);
-  await app.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await app.page.close();
-  const next = await tab(context);
-  await expect.poll(() => at(next)).toEqual(all);
-});
-
 test("three changes lost at once all stay until each was read", async ({ context }) => {
   await device(context);
   const all = ["Your pins were lost.", "Your deletion was lost.", "Your timer was lost."];
@@ -8586,57 +8325,6 @@ test("three changes lost at once all stay until each was read", async ({ context
     if (left.length) await ask(app, { op: "changeLostRead", key: ROOM, text: left[0] });
   }
 });
-
-test("what is found after a failover is shown by the number it has here, and once", async ({ context }) => {
-  await device(context, false, { conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }] });
-  const app = await tab(context);
-  await says(app, HOME, { space: "7", community: { channels: [{ id: 1, kind: "text", name: "", topic: "", canView: true, voice: [] }] } });
-  await says(app, HOME, { space: "7", events: [message(1, "word one"), message(2, "word two"), message(3, "word three")] });
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(2, "word new", { ref: "n2" }), message(3, "word two", { ref: "r2" })] });
-  const finds = async () => {
-    const { hits } = (await ask(app, { op: "search", query: "word", everywhere: false, limit: 10 })) as { hits: { id: number; text: string }[] };
-    return hits.map((h) => [h.id, h.text]).sort(([a], [b]) => (a as number) - (b as number));
-  };
-  const all = [[1, "word one"], [2, "word new"], [3, "word two"], [3.5, "word three"]];
-  await expect.poll(finds).toEqual(all);
-  await keeps(app);
-  await expect.poll(finds).toEqual(all);
-  // One the log names by the new server's number is no other here.
-  await app.worker.evaluate(() => void ((globalThis as any).deletedByLog = [[1, 3]]));
-  await expect.poll(finds).toEqual(all);
-  await app.worker.evaluate(() => void ((globalThis as any).deletedByLog = []));
-  await says(app, HOME, { space: "7", through: [1, 1] });
-  await expect.poll(finds).toEqual(all.slice(0, 3));
-});
-
-test("a picture of a message whose number another took is still read from this device", async ({ context }) => {
-  await device(context);
-  const app = await tab(context);
-  const file = { blob: "bold", readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3, paddedSize: 3 };
-  await says(app, HOME, { space: "7", events: [message(1, "one"), message(2, "a picture", { attachments: [file] })] });
-  await keeps(app);
-  await app.worker.evaluate((where) => (globalThis as any).inside.kept().keepFile({ where, root: "root 7" }, 1, 2, 0, "bold", new Uint8Array([1, 2, 3])), ROOM);
-  await says(app, HOME, { space: "7", anew: [1] });
-  await says(app, HOME, { space: "7", events: [message(2, "new two", { ref: "n2" })] });
-  await expect.poll(() => numbers(app)).toEqual([[1, "one"], [2, "new two"], [2.5, "a picture"]]);
-  const asked = await app.worker.evaluate(async (where) => {
-    const { inside } = globalThis as any;
-    const read: (number[] | null)[] = [];
-    const file = inside.kept().file;
-    inside.kept().file = async function (...of: unknown[]) {
-      const its = await file.apply(this, of);
-      read.push(its && [...its]);
-      return its;
-    };
-    void inside.fetchFile(where, 1, 2.5, 0).catch(() => {});
-    for (let i = 0; i < 100 && read.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
-    return read.filter(Boolean);
-  }, ROOM);
-  expect(asked).toEqual([[1, 2, 3]]);
-});
-
-// -- After its server was put back ---------------------------------------------------
 
 /// Past the numbers a restored server skips.
 const LATER = 2 ** 26;

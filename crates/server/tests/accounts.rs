@@ -1611,8 +1611,13 @@ async fn a_document_with_a_shortened_list_of_removed_devices_is_taken() {
         }
     })
     .unwrap();
-    assert_eq!(put_identity(&http, &token, &full).await.status, 204);
-    assert_eq!(served_document(&http, "owner").await.revoked.len(), 100);
+    // As many renewals left it.
+    sqlx::query("UPDATE identities SET document = $1, version = 2 WHERE identity_key = $2")
+        .bind(full.encode_to_vec())
+        .bind(owner.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let phone = SigningKey::generate().public();
     let added = next_document(&owner.identity, &full, |content| {
         add_device(
@@ -1676,7 +1681,7 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
         (400, "MALFORMED"),
         "{refused:?}"
     );
-    let third = document_listing(&owner, &address, 3, &[], &owner.recovery);
+    let third = document_listing(&owner, &address, 3, &[phone], &owner.recovery);
     assert_eq!(put_identity(&http, "AAAA", &third).await.status, 401);
 
     assert_eq!(served_document(&http, "owner").await.version, 2);
@@ -2198,9 +2203,9 @@ async fn nobody_signs_in_without_an_account() {
     let stranger = Person::new();
     for person in [&stranger, &alice] {
         let document = person.document(1, vec![]);
-        let (client, refused) = Client::login_without_account(&server, person, document).await;
+        let (mut client, refused) = Client::login_without_account(&server, person, document).await;
         assert_eq!(refused.unwrap_err().code(), ErrorCode::NotAuthenticated);
-        assert!(closes(client).await, "the connection");
+        assert!(client.closes().await, "the connection");
     }
     let kept = tables_holding(&server.pool, &stranger.id()).await;
     assert!(kept.is_empty(), "{kept:?}");
@@ -3216,22 +3221,6 @@ async fn recovery_login(
     http.post(&format!("{path}/finish"), body).await
 }
 
-/// A connection that the server closes within ten seconds.
-async fn closes(mut client: Client) -> bool {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::Message;
-    let closed = async {
-        loop {
-            match client.socket.next().await {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
-                Some(Ok(_)) => {}
-            }
-        }
-    };
-    let within = std::time::Duration::from_secs(10);
-    tokio::time::timeout(within, closed).await.is_ok()
-}
-
 #[tokio::test]
 async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     use moose_server::operator;
@@ -3246,11 +3235,11 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
         let document = signed_document(&http, "ada").await;
         Client::login_with(&server, &ada, document).await
     };
-    let (open, ready) = sign_in().await;
+    let (mut open, ready) = sign_in().await;
     ready.unwrap();
 
     operator::suspend(&server.pool, "ada").await.unwrap();
-    assert!(closes(open).await, "its connection");
+    assert!(open.closes().await, "its connection");
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
     let refused = password_login(&http, "ada", "pw").await;
     assert_eq!(refused.status, 403, "{:?}", refused.body);
@@ -3283,7 +3272,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
 
     // Suspended while the server can't hear of it, as when the database was
     // out of its reach: it looks once it can again.
-    let (open, ready) = sign_in().await;
+    let (mut open, ready) = sign_in().await;
     ready.unwrap();
     let meanwhile = "UPDATE home_accounts SET suspended_at = now() WHERE name = 'ada';
                      DELETE FROM account_sessions WHERE name = 'ada'";
@@ -3299,14 +3288,14 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     .await
     .unwrap();
     assert_eq!(cut, [true]);
-    assert!(closes(open).await, "its connection");
+    assert!(open.closes().await, "its connection");
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
     // Changed in the community's log alone, a key is still hers.
     operator::resume(&server.pool, "ada").await.unwrap();
     let entry = owner_client.entry(&renewed.identity, rotate).await;
     stranger.submit(entry).await.unwrap();
     operator::suspend(&server.pool, "ada").await.unwrap();
-    assert!(closes(stranger).await, "the new key's connection");
+    assert!(stranger.closes().await, "the new key's connection");
     owner_client.head().await;
     let unknown = operator::suspend(&server.pool, "nobody").await;
     assert!(matches!(unknown, Err(operator::Refusal::Unknown(_))));
@@ -3527,7 +3516,7 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     let held = tables_holding(&server.pool, &ada.id()).await;
     assert!(held.contains(&"home_accounts".into()), "{held:?}");
     let document = signed_document(&http, "ada").await;
-    let (open, ready) = Client::login_with(&server, &ada, document.clone()).await;
+    let (mut open, ready) = Client::login_with(&server, &ada, document.clone()).await;
     ready.unwrap();
 
     let delete = async |signer: &RecoveryKey, of: &PublicKey, check: bool| {
@@ -3542,7 +3531,7 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
     assert_eq!(delete(&ada.recovery, &ada.id(), true).await, 204);
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
     assert_eq!(delete(&ada.recovery, &ada.id(), false).await, 204);
-    assert!(closes(open).await, "its connection");
+    assert!(open.closes().await, "its connection");
     assert!(word(&http, &ada, &ada.device.public()).await.removed);
     assert_eq!(lock_open(&http, 1, 7).await.status, 404);
     let refused = Client::login_with(&server, &ada, document.clone()).await.1;
@@ -3829,7 +3818,8 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     let phones = phone_again().await;
     assert!(told(&phones).await.is_empty());
 
-    // However often someone signs in, a changed password is still told.
+    // However often someone signs in, a changed password is still told, and
+    // that it was given to take the laptop off.
     let changed = password_change(&http, &again, "owner", "old", "new").await;
     assert_eq!(changed.status, 204, "{:?}", changed.body);
     sqlx::query(
@@ -3840,7 +3830,7 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     .await
     .unwrap();
     assert_eq!(told(&phones).await.len(), 20);
-    assert_eq!(notices(&http, &phones, "password").await.len(), 1);
+    assert_eq!(notices(&http, &phones, "password").await.len(), 2);
 }
 
 /// One answer is enough for all of a person's devices, but not one of

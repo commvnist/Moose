@@ -7,7 +7,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
 use crate::engine::tests::member;
 use crate::messages::moderation;
-use crate::{Candidate, ClientError, Pending, Reply, Request, call, taken_over};
+use crate::{Candidate, ClientError, Pending, Reply, Request, call};
 
 /// Adding a variant of `Pending` fails to compile here, and then the test
 /// until it has a case below.
@@ -47,7 +47,6 @@ fn name(pending: &Pending) -> &'static str {
         Pending::LeftSegments { .. } => "LeftSegments",
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
-        Pending::Numbers { .. } => "Numbers",
         Pending::OpenSet { .. } => "OpenSet",
         Pending::OwnKeys { .. } => "OwnKeys",
         Pending::OwnKeysHead { .. } => "OwnKeysHead",
@@ -329,14 +328,6 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::Numbers {
-                channel: 1,
-                ask: taken_over::Ask::Copied,
-            },
-            Some(Reply::Messages(Default::default())),
-            false,
-        ),
-        (
             || Pending::ControlRows { channel: 1 },
             Some(Reply::Messages(Default::default())),
             false,
@@ -528,5 +519,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 66, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 60, "a variant has no case: {seen:?}");
 }

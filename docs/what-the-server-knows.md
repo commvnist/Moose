@@ -216,7 +216,7 @@ nobody more.
 |---|---|---|---|
 | `server_key` | `id`, `seed`, `created_at` | The server's own secret key. Whoever has it can pass for the server. | For ever. |
 | `token_key` | `id`, `secret`, `created_at` | The secret that it makes sending tokens with. | For ever. |
-| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its clock, and when a backup was last put back. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
+| `server_settings` | `name`, `value` | What the server notes for itself: its domain, the secret that password records are made with, its own private link, a hash of the setup link until it is used, its clock, when a backup was last put back, and which message numbers went with what each restore lost. For a day after that also which devices had older records of a conversation. | It is replaced. Most stay for ever. |
 | `host_troubles` | `kind`, `since`, `told_at` | What is wrong with the machine, since when, and when the owner was told. | It is mended. |
 | `host_asks` | `wish`, `asked_at` | When someone who may last asked for a backup or an update from the app. Not who. | The next time. |
 | `senders_forgotten` | `only_row`, `vacuum_due` | Whether the database still has to clear away old rows that named senders. | For ever. It names nobody. |

@@ -32,7 +32,7 @@ other than in its tests.
 
 In the engine each module (`client/src/history`, `outbox`, `groups` and so on)
 owns its state and never names `Engine`. What several modules do together is
-written in `client/src/engine`. `divergence` is the one exception, and there is
+written in `client/src/engine`. `restoring` is the one exception, and there is
 no common module trait, both on purpose:
 [record 0021](docs/adr/0021-the-engine-and-its-modules.md) says why, and how
 the worker and the server are divided. `scripts/check.sh borders` checks these

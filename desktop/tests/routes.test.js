@@ -67,7 +67,7 @@ test("a moose:// link opens only the invite or setup link it stands for", () => 
   for (const text of [
     "moose://chat.example/",
     "moose://chat.example/invite",
-    "moose://chat.example/join#code",
+    "moose://chat.example/link#code",
     "moose://chat.example/invite?x=1#AbC",
     "moose://user:pw@chat.example/invite#AbC",
     "moose://evil.example%2fchat.example/invite#AbC",

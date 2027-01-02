@@ -63,17 +63,6 @@ impl Engine {
         (&mut self.outbox, around, &mut self.out)
     }
 
-    /// The queues, for the Host of divergence, which is handed the whole
-    /// engine (docs/adr/0021). Nothing else reads them this way.
-    pub(crate) fn hosts_queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
-        self.outbox.lent()
-    }
-
-    /// As [`Engine::hosts_queues`], to be changed: for the same.
-    pub(crate) fn hosts_queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
-        self.outbox.lent_mut()
-    }
-
     /// Sends texts sealed where the server allows it (decision record
     /// 0006), or stops; texts already queued follow the setting when sent.
     pub fn set_sealed_sending(&mut self, on: bool) {
@@ -260,8 +249,8 @@ impl Engine {
         self.outbox.route_sealed(space, id, request)
     }
 
-    /// The community went on at another server, whose tokens and token key
-    /// are its own. Members may name the key of the one before for a while.
+    /// The server went back to an older state, and its tokens of before ended.
+    /// Members may name the token key of before for a while.
     pub(crate) fn sealing_moved(&mut self) {
         let CarriesNone = self.outbox.sealing_moved();
         self.device.carry_no_token_key();
@@ -443,7 +432,6 @@ impl Engine {
                     for &(id, of) in deletes.iter().filter(|(id, _)| a.deleted.contains(id)) {
                         self.heard_deletion(channel, a.id, (id, of), &me);
                     }
-                    self.own_deleted(channel, |id| deletes.iter().any(|(of, _)| *of == id));
                 }
                 if let Some(Outgoing::Text(queued)) = &sent
                     && queued.deletes.is_empty()
@@ -458,10 +446,7 @@ impl Engine {
                 if let Some(Outgoing::Text(queued)) = &sent
                     && !deleted
                 {
-                    self.note_sent(channel, a.id, queued);
-                    if repeat {
-                        self.was_there(channel, a.id, queued);
-                    }
+                    self.messages.note_sent(channel, a.id, queued.send_id);
                 }
                 let mut ch = self.messages.reading(channel);
                 if let Some(Outgoing::Text(queued)) = sent
@@ -484,7 +469,7 @@ impl Engine {
                             device: self.keys.device.public(),
                             sent_at: self.out.clock.now,
                             server_time: a.server_time,
-                            disappears_after: queued.stays(self.out.clock.now).unwrap_or(0),
+                            disappears_after: queued.lasting.after,
                             nonce: queued.send_id.to_vec(),
                             secret: queued.secret,
                             hash,
@@ -499,7 +484,6 @@ impl Engine {
                             message.title = queued.title().to_owned();
                             if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
                                 message.command.clone_from(&t.command);
-                                message.first_sent_at = t.first_sent_at;
                             }
                         }
                         self.seen_from(&message.sender);

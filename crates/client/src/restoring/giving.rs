@@ -8,11 +8,11 @@
 use moose_core::community::{Hash, entry_hash, key_replaced, sign_vouch};
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
-use super::Divergence;
-use super::host::{DivergenceHost, DivergenceView};
+use super::Restoring;
+use super::host::{RestoringHost, RestoringView};
 use crate::random_below;
 use crate::{
-    BTreeSet, Change, ClientError, ENTRIES_PAGE, Event, Id, Pending, commit_frame, decode_entry,
+    Change, ClientError, ENTRIES_PAGE, Event, Id, Pending, commit_frame, decode_entry,
     parse_group_id, replaces,
 };
 
@@ -58,36 +58,6 @@ pub enum Restored {
     Differs,
 }
 
-/// How this engine's log and groups compare with the server's.
-#[derive(Default)]
-pub(crate) struct Restoring {
-    told: Restored,
-    /// Changes the server lacks, being given back on this connection.
-    giving: Option<Giving>,
-    /// The server doesn't know this member's join: when to look again.
-    join_at: Option<u64>,
-    /// How often it was looked for.
-    join_looks: usize,
-    differs: bool,
-    /// Other keys took the place of this member's there.
-    pub(crate) replaced: bool,
-    /// The server's log, being read back to where it parts from this one,
-    /// and whether it was on this connection.
-    pub(crate) split: Option<super::split::Split>,
-    pub(crate) split_looked: bool,
-    /// When it is asked for again, as it couldn't be had.
-    pub(crate) split_at: Option<u64>,
-    /// It was, and can't be followed.
-    pub(crate) unreadable: bool,
-    /// The server's log where it went on without this one's last changes,
-    /// and without which of them the person goes on with it.
-    pub(crate) parted: Option<super::lacking::Parted>,
-    pub(crate) agreed: Option<super::lacking::Agreed>,
-    /// The slots whose group the server lost, until a group holds this
-    /// device there again.
-    lost: BTreeSet<Id>,
-}
-
 pub(crate) struct Giving {
     /// The sequence of the next entry to give back.
     next: u64,
@@ -104,32 +74,19 @@ pub(crate) struct Giving {
 }
 
 impl Restoring {
-    /// What was under way ends with the connection: the next one compares
-    /// the logs afresh.
-    pub(crate) fn disconnected(&mut self) {
-        self.giving = None;
-        self.join_at = None;
-        self.split = None;
-        self.split_looked = false;
-        self.split_at = None;
-        self.unreadable = false;
-    }
-}
-
-impl Divergence {
     /// The server's log ended at `head` as this device connected: whether
     /// it went back behind this log, or took other changes.
-    pub(crate) fn compare_heads(&mut self, host: &mut DivergenceHost<'_>, head: Option<&pb::Head>) {
-        self.restoring.disconnected();
-        self.restoring.differs = false;
-        self.restoring.parted = None;
+    pub(crate) fn compare_heads(&mut self, host: &mut RestoringHost<'_>, head: Option<&pb::Head>) {
+        self.disconnected();
+        self.differs = false;
+        self.parted = None;
         self.compare_logs(host, head);
-        if !self.restoring.differs {
-            self.restoring.agreed = None;
+        if !self.differs {
+            self.agreed = None;
         }
     }
 
-    pub(super) fn compare_logs(&mut self, host: &mut DivergenceHost<'_>, head: Option<&pb::Head>) {
+    pub(super) fn compare_logs(&mut self, host: &mut RestoringHost<'_>, head: Option<&pb::Head>) {
         let (root_hash, head_sequence) = match host.community() {
             Some(c) => (c.root_hash, c.head_sequence),
             None => return,
@@ -148,10 +105,10 @@ impl Divergence {
         };
         let same = entry_hash(ours).as_slice() == head.hash.as_slice();
         if !same {
-            self.restoring.differs = true;
+            self.differs = true;
             self.look_for_split(host);
         } else if head.sequence < head_sequence {
-            self.restoring.giving = Some(Giving {
+            self.giving = Some(Giving {
                 next: head.sequence + 1,
                 end: head_sequence + 1,
                 at: Some(host.now_ms() + random_below(GIVE_BACK_SPREAD_MS)),
@@ -166,14 +123,14 @@ impl Divergence {
     /// Gives it the changes all the same: what a member it knows wrote it
     /// takes from anybody, and more once it knows who this is. Looks again
     /// later where it went on without them.
-    pub(crate) fn join_lost(&mut self, host: &mut DivergenceHost<'_>) -> bool {
+    pub(crate) fn join_lost(&mut self, host: &mut RestoringHost<'_>) -> bool {
         let me = host.identity();
-        let lost = (self.restoring.giving.is_some() || self.restoring.differs)
+        let lost = (self.giving.is_some() || self.differs)
             && host.community().is_some_and(|c| c.is_member(&me));
         if lost {
             host.set_member(self, false);
-            if self.restoring.giving.is_some() {
-                self.restoring.join_looks += 1;
+            if self.giving.is_some() {
+                self.join_looks += 1;
             } else {
                 self.join_still_lost(host);
             }
@@ -184,15 +141,15 @@ impl Divergence {
     /// This member was removed: the server takes nothing back from them, and
     /// their join isn't what it lacks. Nor is there anything to go on with.
     pub(crate) fn restores_no_more(&mut self) {
-        (self.restoring.giving, self.restoring.join_at) = (None, None);
-        self.restoring.join_looks = 0;
-        self.restoring.differs = false;
-        (self.restoring.split, self.restoring.split_at) = (None, None);
-        (self.restoring.parted, self.restoring.agreed) = (None, None);
+        (self.giving, self.join_at) = (None, None);
+        self.join_looks = 0;
+        self.differs = false;
+        (self.split, self.split_at) = (None, None);
+        (self.parted, self.agreed) = (None, None);
     }
 
     /// Looks whether the server knows this member's join by now.
-    pub(crate) fn look_for_join(&mut self, host: &mut DivergenceHost<'_>) {
+    pub(crate) fn look_for_join(&mut self, host: &mut RestoringHost<'_>) {
         let after = host.community().map_or(0, |c| c.head_sequence);
         host.request(
             self,
@@ -206,19 +163,19 @@ impl Divergence {
     }
 
     /// The server still refuses this member.
-    pub(crate) fn join_still_lost(&mut self, host: &mut DivergenceHost<'_>) {
-        if let Some(giving) = &mut self.restoring.giving {
+    pub(crate) fn join_still_lost(&mut self, host: &mut RestoringHost<'_>) {
+        if let Some(giving) = &mut self.giving {
             // Nor did another's app give it back: it may be taken by now.
             giving.left = false;
             return self.give_back_next(host);
         }
-        let wait = JOIN_WAITS_MS[self.restoring.join_looks.min(JOIN_WAITS_MS.len() - 1)];
-        self.restoring.join_looks += 1;
-        self.restoring.join_at = Some(host.now_ms() + wait);
+        let wait = JOIN_WAITS_MS[self.join_looks.min(JOIN_WAITS_MS.len() - 1)];
+        self.join_looks += 1;
+        self.join_at = Some(host.now_ms() + wait);
     }
 
     /// The change by which this member got the key they have.
-    pub(super) fn own_key_change(&self, view: &DivergenceView<'_>) -> Option<pb::RotateIdentity> {
+    pub(super) fn own_key_change(&self, view: &RestoringView<'_>) -> Option<pb::RotateIdentity> {
         let me = view.identity();
         let entries = view.log().iter().rev().filter_map(decode_entry);
         let changes = entries.filter_map(|entry| match entry.change {
@@ -235,8 +192,8 @@ impl Divergence {
     /// The server went on where it knows this member by the key they had
     /// before: their recovery key said that it is another now, and that says
     /// it again. Nobody but them can put it into a log that went on.
-    pub(super) fn asks_where_to_give_own_keys(&mut self, host: &mut DivergenceHost<'_>) -> bool {
-        let gives = self.restoring.differs && self.own_key_change(&host.view()).is_some();
+    pub(super) fn asks_where_to_give_own_keys(&mut self, host: &mut RestoringHost<'_>) -> bool {
+        let gives = self.differs && self.own_key_change(&host.view()).is_some();
         if gives {
             let head = Request::GetHead(pb::GetHead::default());
             host.request(self, Pending::OwnKeysHead, head);
@@ -244,7 +201,7 @@ impl Divergence {
         gives
     }
 
-    pub(crate) fn give_own_keys(&mut self, host: &mut DivergenceHost<'_>, head: &pb::Head) {
+    pub(crate) fn give_own_keys(&mut self, host: &mut RestoringHost<'_>, head: &pb::Head) {
         let previous = head.hash.as_slice().try_into().ok();
         let (Some(change), Some(previous)) = (self.own_key_change(&host.view()), previous) else {
             return self.look_for_join(host);
@@ -269,9 +226,9 @@ impl Divergence {
     }
 
     /// The server knows this member again.
-    pub(crate) fn join_found(&mut self, host: &mut DivergenceHost<'_>, e: pb::Entries) {
-        self.restoring.join_looks = 0;
-        self.restoring.replaced = false;
+    pub(crate) fn join_found(&mut self, host: &mut RestoringHost<'_>, e: pb::Entries) {
+        self.join_looks = 0;
+        self.replaced = false;
         self.compare_heads(host, e.head.as_ref());
         host.set_member(self, true);
         host.event(Event::SignedIn { member: true });
@@ -281,7 +238,7 @@ impl Divergence {
 
     #[cfg(test)]
     pub(crate) fn seem_giving(&mut self) {
-        self.restoring.giving = Some(Giving {
+        self.giving = Some(Giving {
             next: 1,
             end: 2,
             at: None,
@@ -293,57 +250,57 @@ impl Divergence {
     /// Whether changes are being given back: until that is done, the server
     /// takes no group and no change built on this log.
     pub(crate) fn giving_back(&self) -> bool {
-        self.restoring.giving.is_some()
+        self.giving.is_some()
     }
 
     /// Whether the server's log holds other changes than this one, so that
     /// what is built on either is refused by those who follow the other.
     pub(crate) fn log_differs(&self) -> bool {
-        self.restoring.differs
+        self.differs
     }
 
     /// What a restore of the server means here now.
     pub fn restored(&self) -> Restored {
-        self.restoring.told
+        self.told
     }
 
-    pub(crate) fn found_to_differ(&mut self, host: &mut DivergenceHost<'_>) {
-        self.restoring.differs = true;
-        self.restoring.giving = None;
+    pub(crate) fn found_to_differ(&mut self, host: &mut RestoringHost<'_>) {
+        self.differs = true;
+        self.giving = None;
         self.look_for_split(host);
         self.tell_restored(host);
     }
 
     pub(crate) fn restoring_wakeup(&self) -> Option<u64> {
-        let giving = self.restoring.giving.as_ref().and_then(|g| g.at);
-        let split = self.restoring.split.as_ref().and_then(|s| s.tell_at);
-        let waits = giving.into_iter().chain(self.restoring.join_at);
-        waits.chain(split).chain(self.restoring.split_at).min()
+        let giving = self.giving.as_ref().and_then(|g| g.at);
+        let split = self.split.as_ref().and_then(|s| s.tell_at);
+        let waits = giving.into_iter().chain(self.join_at);
+        waits.chain(split).chain(self.split_at).min()
     }
 
-    pub(crate) fn restoring_tick(&mut self, host: &mut DivergenceHost<'_>) {
+    pub(crate) fn restoring_tick(&mut self, host: &mut RestoringHost<'_>) {
         let now = host.now_ms();
         if !host.signed_in() {
             return;
         }
-        if self.restoring.join_at.is_some_and(|at| now >= at) {
-            self.restoring.join_at = None;
+        if self.join_at.is_some_and(|at| now >= at) {
+            self.join_at = None;
             if !self.asks_where_to_give_own_keys(host) {
                 self.look_for_join(host);
             }
         }
-        if self.restoring.split_at.is_some_and(|at| now >= at) {
-            self.restoring.split_at = None;
+        if self.split_at.is_some_and(|at| now >= at) {
+            self.split_at = None;
             self.look_for_split(host);
         }
-        if let Some(split) = &mut self.restoring.split
+        if let Some(split) = &mut self.split
             && split.tell_at.is_some_and(|at| now >= at)
         {
             split.tell_at = None;
             self.tell_restored(host);
         }
         let due = |g: &Giving| g.at.is_some_and(|at| now >= at);
-        if self.restoring.giving.as_ref().is_some_and(due) {
+        if self.giving.as_ref().is_some_and(due) {
             self.give_back_next(host);
         }
     }
@@ -351,8 +308,8 @@ impl Divergence {
     /// Gives the server the next change it lacks, vouched for by this
     /// member, or looks whether another member's app did; with none left,
     /// goes on as any connection does.
-    pub(super) fn give_back_next(&mut self, host: &mut DivergenceHost<'_>) {
-        let Some(giving) = &mut self.restoring.giving else {
+    pub(super) fn give_back_next(&mut self, host: &mut RestoringHost<'_>) {
+        let Some(giving) = &mut self.giving else {
             return;
         };
         giving.at = None;
@@ -366,7 +323,7 @@ impl Divergence {
             .filter(|_| sequence < end)
             .and_then(|s| host.log().get(s).cloned());
         let (Some(entry), Some(community)) = (next, host.community().cloned()) else {
-            self.restoring.giving = None;
+            self.giving = None;
             return self.look_at_log(host);
         };
         let hash: Hash = entry_hash(&entry);
@@ -393,7 +350,7 @@ impl Divergence {
     /// by which a server whose log ends before them knows who this is.
     pub(super) fn own_keys_replaced(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         from: u64,
     ) -> Vec<pb::RotateIdentity> {
         let from = usize::try_from(from).unwrap_or(usize::MAX);
@@ -418,7 +375,7 @@ impl Divergence {
 
     /// Asks where the server's log ends by now: as a member, or whether it
     /// knows this one by now.
-    pub(super) fn look_at_log(&mut self, host: &mut DivergenceHost<'_>) {
+    pub(super) fn look_at_log(&mut self, host: &mut RestoringHost<'_>) {
         if host.member() {
             host.fetch_entries(self);
         } else {
@@ -426,17 +383,17 @@ impl Divergence {
         }
     }
 
-    pub(crate) fn given_back(&mut self, host: &mut DivergenceHost<'_>) {
-        if let Some(giving) = &mut self.restoring.giving {
+    pub(crate) fn given_back(&mut self, host: &mut RestoringHost<'_>) {
+        if let Some(giving) = &mut self.giving {
             giving.next += 1;
             giving.put_off = 0;
             self.give_back_next(host);
         }
     }
 
-    pub(crate) fn give_back_refused(&mut self, host: &mut DivergenceHost<'_>, code: ErrorCode) {
+    pub(crate) fn give_back_refused(&mut self, host: &mut RestoringHost<'_>, code: ErrorCode) {
         let member = host.member();
-        let Some(giving) = &mut self.restoring.giving else {
+        let Some(giving) = &mut self.giving else {
             return;
         };
         match code {
@@ -460,8 +417,8 @@ impl Divergence {
     }
 
     /// Nothing came of the last try: the next is later.
-    pub(super) fn put_giving_off(&mut self, host: &mut DivergenceHost<'_>) {
-        if let Some(giving) = &mut self.restoring.giving {
+    pub(super) fn put_giving_off(&mut self, host: &mut RestoringHost<'_>) {
+        if let Some(giving) = &mut self.giving {
             let wait = GIVE_BACK_WAITS_MS[giving.put_off.min(GIVE_BACK_WAITS_MS.len() - 1)];
             giving.put_off += 1;
             giving.at = Some(host.now_ms() + wait);
@@ -470,13 +427,8 @@ impl Divergence {
 
     /// The server didn't say where its log ends: asked again later, if
     /// giving back goes on from there.
-    pub(crate) fn giving_look_failed(&mut self, host: &mut DivergenceHost<'_>) {
-        if self
-            .restoring
-            .giving
-            .as_ref()
-            .is_some_and(|g| g.at.is_none())
-        {
+    pub(crate) fn giving_look_failed(&mut self, host: &mut RestoringHost<'_>) {
+        if self.giving.as_ref().is_some_and(|g| g.at.is_none()) {
             self.put_giving_off(host);
         }
     }
@@ -485,10 +437,10 @@ impl Divergence {
     /// on from there. Whether the rest of catching up waits for that.
     pub(crate) fn give_back_from(
         &mut self,
-        host: &mut DivergenceHost<'_>,
+        host: &mut RestoringHost<'_>,
         head: Option<&pb::Head>,
     ) -> bool {
-        let Some(giving) = &mut self.restoring.giving else {
+        let Some(giving) = &mut self.giving else {
             return false;
         };
         let Some(head) = head else {
@@ -502,7 +454,7 @@ impl Divergence {
             return false;
         }
         if head.sequence + 1 >= giving.end {
-            self.restoring.giving = None;
+            self.giving = None;
             return false;
         }
         if giving.at.is_none() {
@@ -520,7 +472,7 @@ impl Divergence {
 
     /// The server sent `entry`, whose sequence this log holds already or
     /// goes on from: whether it follows another log.
-    pub(crate) fn other_log(&self, view: &DivergenceView<'_>, entry: &Signed) -> bool {
+    pub(crate) fn other_log(&self, view: &RestoringView<'_>, entry: &Signed) -> bool {
         let Some(e) = decode_entry(entry) else {
             return false;
         };
@@ -545,7 +497,7 @@ impl Divergence {
     /// that starts there, so the other group stands since before.
     pub(crate) fn group_lost(
         &self,
-        view: &DivergenceView<'_>,
+        view: &RestoringView<'_>,
         slot: Id,
         page: &pb::Commits,
     ) -> bool {
@@ -569,40 +521,40 @@ impl Divergence {
     /// device started it again, a commit from `page` on lets this one in.
     pub(crate) fn let_go_of_lost(
         &mut self,
-        host: &mut DivergenceHost<'_>,
+        host: &mut RestoringHost<'_>,
         slot: Id,
         page: &pb::Commits,
     ) -> Result<(), ClientError> {
         host.let_go(self, slot)?;
         // The server counts from an older step again.
         host.forget_out_at(slot);
-        self.restoring.lost.insert(slot);
+        self.lost.insert(slot);
         self.tell_restored(host);
         host.try_page(self, slot, page);
         Ok(())
     }
 
     /// A group holds this device in the slot again.
-    pub(crate) fn lost_no_more(&mut self, host: &mut DivergenceHost<'_>, slot: Id) {
-        if self.restoring.lost.remove(&slot) {
+    pub(crate) fn lost_no_more(&mut self, host: &mut RestoringHost<'_>, slot: Id) {
+        if self.lost.remove(&slot) {
             self.tell_restored(host);
         }
     }
 
     /// Tells the person what a restore means here, if that changed.
-    pub(crate) fn tell_restored(&mut self, host: &mut DivergenceHost<'_>) {
+    pub(crate) fn tell_restored(&mut self, host: &mut RestoringHost<'_>) {
         // A slot that ended, or whose channels this member may no longer
         // read, gets no group back. While the groups are being named
         // nothing says which slots there are.
         if !host.group_names_pending() {
-            let mut lost = std::mem::take(&mut self.restoring.lost);
+            let mut lost = std::mem::take(&mut self.lost);
             let channels = |slot| host.slot_channels(slot);
             let reads = |c| host.reads_texts(c);
             lost.retain(|&slot| channels(slot).iter().any(|&c| reads(c)));
-            self.restoring.lost = lost;
+            self.lost = lost;
         }
         let out = !host.member() && !host.removed();
-        let r = &self.restoring;
+        let r = &*self;
         let looks = !out && r.split.as_ref().is_some_and(|s| s.tell_at.is_some());
         let state = if r.differs && looks {
             // Told once it is known which side counts, or that takes long.
@@ -622,7 +574,7 @@ impl Divergence {
             Restored::Over
         };
         if state != r.told {
-            self.restoring.told = state;
+            self.told = state;
             host.event(Event::Restored(state));
         }
     }
@@ -634,26 +586,27 @@ mod tests {
     use crate::Engine;
     use crate::OutAt;
     use crate::engine::tests::{T0, engine};
+    use crate::restoring::lacking::Chosen;
 
     #[test]
     fn a_restore_is_over_once_nothing_is_left_to_wait_for() {
         // Nobody but the server knows that the join was given back.
         let mut e = engine();
-        e.divergence.restoring.join_looks = 2;
+        e.restoring.join_looks = 2;
         e.tell_restored();
-        assert_eq!(e.divergence.restoring.told, Restored::JoinLost);
+        assert_eq!(e.restoring.told, Restored::JoinLost);
         e.server_ready(pb::Ready {
             member: true,
             ..Default::default()
         });
-        assert_eq!(e.divergence.restoring.told, Restored::Over);
+        assert_eq!(e.restoring.told, Restored::Over);
 
         // A channel deleted, or closed to this member, before its group
         // was started again.
-        e.divergence.restoring.told = Restored::SettingUp;
-        e.divergence.restoring.lost.insert(7);
+        e.restoring.told = Restored::SettingUp;
+        e.restoring.lost.insert(7);
         e.tell_restored();
-        assert_eq!(e.divergence.restoring.told, Restored::Over);
+        assert_eq!(e.restoring.told, Restored::Over);
     }
 
     #[test]
@@ -680,14 +633,14 @@ mod tests {
     }
 
     #[test]
-    fn another_side_of_a_split_says_nothing_of_where_a_device_was_out() {
+    fn going_on_with_the_servers_log_says_nothing_of_where_a_device_was_out() {
         let mut r = crate::names::names_keys::Read::owned();
         let (by, out) = (r.owner_key(), OutAt::of(&pb::GroupCommit::default()));
         *r.e.slots_mut().entry(r.channel).or_default().out_at_mut() = Some(out);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         assert_eq!(kept.slots()[&r.channel].out_at(), Some(out));
         let entry = r.signed(&by, crate::names::names_keys::channel("theirs"), None);
-        assert!(r.e.give_way(vec![entry]));
+        assert!(r.e.go_on_with(vec![entry], Chosen::default()));
         assert!(r.e.slots().values().all(|s| s.out_at().is_none()));
     }
 
@@ -721,7 +674,7 @@ mod tests {
                 e.set_intent(crate::Intent::SignIn);
                 e.server_ready(ready);
             } else {
-                e.divergence.restoring.giving = Some(Giving {
+                e.restoring.giving = Some(Giving {
                     next: 1,
                     end: length,
                     at: None,
@@ -749,7 +702,7 @@ mod tests {
                 e.set_member(member);
                 e.set_removed(removed);
                 e.set_signed_in(true);
-                e.divergence.restoring.differs = true;
+                e.restoring.differs = true;
                 assert!(e.look_for_split());
                 let refused = || pb::Error {
                     code: code.into(),
@@ -759,11 +712,11 @@ mod tests {
                 let case = format!("{code:?} {member} {removed}");
                 // A member's own log says whether they still are one.
                 assert_eq!(e.fetching_entries(), member, "{case}");
-                assert!(e.divergence.restoring.split.is_none(), "{case}");
+                assert!(e.restoring.split.is_none(), "{case}");
                 assert_eq!(e.restoring_wakeup(), None, "{case}");
                 // Any other failure passes.
                 e.set_member(member);
-                e.divergence.restoring.split_looked = false;
+                e.restoring.split_looked = false;
                 assert!(e.look_for_split());
                 let failure = pb::Error {
                     code: ErrorCode::Internal.into(),
@@ -779,14 +732,14 @@ mod tests {
     fn nothing_of_a_restore_is_due_while_offline() {
         let mut e = engine();
         e.set_signed_in(true);
-        e.divergence.restoring.giving = Some(Giving {
+        e.restoring.giving = Some(Giving {
             next: 1,
             end: 3,
             at: Some(T0 + 1_000),
             put_off: 0,
             left: false,
         });
-        e.divergence.restoring.join_at = Some(T0 + 1_000);
+        e.restoring.join_at = Some(T0 + 1_000);
         assert_eq!(e.next_wakeup(), Some(T0 + 1_000));
         e.disconnected();
         e.tick(T0 + 2_000);

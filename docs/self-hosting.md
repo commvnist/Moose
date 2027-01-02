@@ -563,12 +563,16 @@ opens. `--yes` answers all it asks.
 
 **What is gone afterwards:** every message, account, group and setting made
 since the backup is gone from the server. Messages that people's apps had
-received stay on their devices.
+received stay on their devices, where "No longer on the server" stands under
+them. Nobody can answer them in a thread.
 
 **What comes back by itself:** who joined, left or was removed since the
 backup, and changes to channels and roles. People's apps hold a record of
 these and give the server what it lost when they connect. Then they set up
-the channels' encryption again, which takes some seconds, and go on.
+the channels' encryption again, which takes some seconds, and go on. What
+somebody was still sending is sent. What somebody deleted since the backup is
+there again until the app of whoever deleted it connects, which deletes it
+again. Apps that knew of the deletion don't show it meanwhile.
 
 **What waits until then:** new members and any other change to members,
 channels or roles. A change taken too early would have the place of a lost

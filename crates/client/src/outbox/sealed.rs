@@ -1366,8 +1366,8 @@ impl Outbox {
         self.sealing.asked_who.clear();
     }
 
-    /// The community went on at another server, whose tokens and token key
-    /// are its own. Members may name the key of the one before for a while.
+    /// The server went back to an older state, and its tokens of before ended.
+    /// Members may name the token key of before for a while.
     pub(crate) fn sealing_moved(&mut self) -> CarriesNone {
         let before = std::mem::take(&mut self.sealing);
         self.sealing.on = before.on;
@@ -2321,7 +2321,7 @@ mod tests {
             assert_eq!(carried(&mut r), Some(key.public()), "{period} {late}");
         }
 
-        // At another server, it names none until that one's is known.
+        // After the server went back, it names none until its key is known.
         let (mut r, hour) = sender(1800);
         let (ch, rights) = (r.channel, r.log().rights);
         assert_eq!(r.e.sealed_plan(ch), None);

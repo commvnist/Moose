@@ -72,9 +72,9 @@ impl Log {
     }
 }
 
-/// What the page is given by an app that holds `log` and `lost`, and read
+/// What the page is given by an app that holds `log`, and read
 /// `profiles`, the first of each key the one that stands for it.
-fn session(log: &Log, lost: Vec<Signed>, read: &[(&SigningKey, Vec<Vec<u8>>)]) -> Session {
+fn session(log: &Log, read: &[(&SigningKey, Vec<Vec<u8>>)]) -> Session {
     let (identity, device) = (SigningKey::generate(), SigningKey::generate());
     let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
     let keys = Keys {
@@ -97,11 +97,6 @@ fn session(log: &Log, lost: Vec<Signed>, read: &[(&SigningKey, Vec<Vec<u8>>)]) -
     let e = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
     let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
     state.log = log.entries.clone();
-    state.stay_since = Some(0);
-    state.unsettled = Some(pb::Unsettled {
-        lost_before: lost,
-        ..Default::default()
-    });
     for (key, profiles) in read {
         let Some((first, others)) = profiles.split_first() else {
             continue;
@@ -130,7 +125,6 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
         Here,
         Left,
         Banned,
-        Lost,
     }
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Known {
@@ -138,14 +132,10 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
         Bound,
         Doubted,
     }
-    for is in [Is::Here, Is::Left, Is::Banned, Is::Lost] {
+    for is in [Is::Here, Is::Left, Is::Banned] {
         for member_key in [false, true] {
             for wrote in [false, true] {
                 for known in [Known::Unbound, Known::Bound, Known::Doubted] {
-                    // What binds a key is in the log.
-                    if is == Is::Lost && known == Known::Bound {
-                        continue;
-                    }
                     let what = format!("{is:?}, member key {member_key}, wrote {wrote}, {known:?}");
                     let mut log = Log::founded();
                     let [key, ada, eve] = std::array::from_fn(|_| SigningKey::generate());
@@ -156,23 +146,18 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
                         identity_document: Some(document(&key, "Alice", address)),
                         ..Default::default()
                     });
-                    let mut lost = Vec::new();
-                    if is == Is::Lost {
-                        lost.push(log.signed(&key, join, Vec::new()));
+                    log.by_owner(Change::CreateInvite(pb::CreateInvite {
+                        code_hash: invite_code_hash(&key.public().to_vec()).to_vec(),
+                        ..Default::default()
+                    }));
+                    let salt = member::salt(&key);
+                    let to = member::commitment(&salt, &key.public(), &ada.public());
+                    let bound = if known == Known::Unbound {
+                        Vec::new()
                     } else {
-                        log.by_owner(Change::CreateInvite(pb::CreateInvite {
-                            code_hash: invite_code_hash(&key.public().to_vec()).to_vec(),
-                            ..Default::default()
-                        }));
-                        let salt = member::salt(&key);
-                        let to = member::commitment(&salt, &key.public(), &ada.public());
-                        let bound = if known == Known::Unbound {
-                            Vec::new()
-                        } else {
-                            to.to_vec()
-                        };
-                        log.write(&key, join, bound);
-                    }
+                        to.to_vec()
+                    };
+                    log.write(&key, join, bound);
                     match is {
                         Is::Left => log.write(&key, Change::Leave(pb::Leave {}), Vec::new()),
                         Is::Banned => log.by_owner(Change::Ban(pb::Ban {
@@ -188,18 +173,13 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
                     if known == Known::Doubted {
                         texts.push(says("Eve", &eve, &key));
                     }
-                    let session = session(&log, lost, &[(&key, texts)]);
+                    let session = session(&log, &[(&key, texts)]);
 
                     let (name, unsure) = match (member_key, wrote, known) {
                         (false, ..) => (Some("Alice"), None),
                         (true, true, Known::Bound) => (Some("Ada"), None),
                         (true, true, Known::Unbound) => (Some("Ada"), Some("unconfirmed")),
-                        (true, true, Known::Doubted) if is != Is::Lost => {
-                            (Some("Ada"), Some("doubted"))
-                        }
-                        (true, false, Known::Doubted) if is == Is::Lost => {
-                            (Some("Eve"), Some("unconfirmed"))
-                        }
+                        (true, true, Known::Doubted) => (Some("Ada"), Some("doubted")),
                         (true, _, Known::Doubted) => (None, Some("doubted")),
                         (true, false, _) => (None, None),
                     };

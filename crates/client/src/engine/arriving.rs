@@ -146,12 +146,8 @@ impl Engine {
         // Nor does one of this device's own that the server hasn't ordered:
         // at its epoch others still seal in the group it is to replace.
         let (again, standing) = slot.map_or((false, None), |s| self.groups.standing(s));
-        let may_fork = slot.is_some_and(|s| self.stood_before_a_failover(s));
-        let stay = self.stay_since().unwrap_or(0);
-        let me = self.identity();
         let group = standing.and_then(|g| Some((g, g.channel_epoch(channel)?)));
         let mut ch = self.messages.reading(channel);
-        ch.written(written_at(&m));
         if ch.seen(m.id) {
             return;
         }
@@ -189,9 +185,7 @@ impl Engine {
                 }
                 return self.ask_keyring(channel, false, None, BTreeSet::new());
             }
-            // Another group may stand at this step here: its commits tell.
-            Err(EncryptionError::BadMessage) if may_fork && m.epoch == now_epoch => Err(true),
-            // The same, with a key from a keyring that may be a wrong one.
+            // A key from a keyring may be a wrong one.
             Err(EncryptionError::BadMessage)
                 if may_read_history
                     && !m.control
@@ -250,12 +244,10 @@ impl Engine {
                 if m.control {
                     self.groups.notes(channel).stays_row_came(m.id);
                 }
-                self.divergence
-                    .read_unsettled(&m, Some(&opened), &me, &self.replay.log);
                 if m.deletion {
                     ch.heard_as_it_came(m.id);
                 }
-                if !ch.first_opening(opened.body_id, FirstOpening::of(&opened, m.id, stay)) {
+                if !ch.first_opening(opened.body_id, FirstOpening::of(&opened, m.id)) {
                     return;
                 }
                 self.offer_carried_names_keys(channel, &CarriedNamesKeys::of(&opened));
@@ -286,7 +278,6 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if self.is_gone(&m, &opened) {
-                    // Deleted before the server that has it now took over.
                     self.delete_gone(&m, &opened);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
                     if message.sender == self.identity() && message.counts_for_slow_mode() {
@@ -425,7 +416,6 @@ impl Engine {
         for ids in opens.chunks(MAX_PINS) {
             self.load_messages(channel, ids.to_vec());
         }
-        self.divergence.unsettled_keys_came(channel);
         self.ask_newest(channel);
         // Pin lists and deletions sealed before this device's keys open now
         // too.

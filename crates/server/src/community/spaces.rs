@@ -232,7 +232,7 @@ impl Spaces {
         if !home {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
-                "Conversations are started on your home server.",
+                "Only who has an account here starts conversations.",
             )
             .into());
         }

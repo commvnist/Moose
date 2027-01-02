@@ -109,7 +109,7 @@ pub fn items() -> Seeds {
         one(PROOF + choice * KINDS, [&side[..], &side].join(&0xff))
     };
     vec![
-        ("move proof", proof(0, &[0, 0, 5])),
+        ("member proof", proof(0, &[0, 0, 5])),
         ("session proof", proof(1, b"")),
         ("order to erase", proof(2, b"")),
         ("order to sign in", proof(2, b"a")),

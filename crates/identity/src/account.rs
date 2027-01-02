@@ -561,7 +561,7 @@ mod tests {
                 "{host} {name} {time}"
             );
         }
-        // The same body signed for another purpose is no move proof.
+        // The same body signed for another purpose is no member proof.
         let other = identity.sign(Purpose::Message, member_proof_body(&server, "ana", 1));
         assert_eq!(
             verify_member_proof(&public, &other.signature, &server, "ana", 1),

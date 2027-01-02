@@ -7,8 +7,8 @@ use moose_crypto::keys::PublicKey;
 use moose_proto::v1 as pb;
 
 use crate::{
-    account, calls, device_lock, doors, gateway, identity, inbox, link, media, push, sealed,
-    status, vault,
+    account, account::renew, calls, device_lock, doors, gateway, identity, inbox, link, media,
+    push, sealed, status, vault,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {

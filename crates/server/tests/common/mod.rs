@@ -560,6 +560,19 @@ impl Client {
         (client, ready.unwrap())
     }
 
+    /// Whether the server closes this connection within ten seconds.
+    pub async fn closes(&mut self) -> bool {
+        let closed = async {
+            while let Some(Ok(message)) = self.socket.next().await {
+                if matches!(message, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+        };
+        let within = std::time::Duration::from_secs(10);
+        tokio::time::timeout(within, closed).await.is_ok()
+    }
+
     pub async fn frame(&mut self) -> Frame {
         let bytes = loop {
             let message = tokio::time::timeout(PATIENCE, self.socket.next())

@@ -41,14 +41,8 @@ export interface Part {
   hubClears?: boolean;
   /// What it has posted sealed, with no session.
   posts?: number;
-  /// Another server took over: these channels are to be settled.
-  anew?: number[];
-  /// What a takeover left open, by id.
-  left?: string[];
   /// What its server, gone back to an older state, lacks.
   wentOn?: Record<string, unknown>;
-  /// How far the copy of a channel went; null where that isn't known.
-  through?: [number, number | null];
   /// What its community is besides.
   community?: Record<string, unknown>;
 }
@@ -116,7 +110,7 @@ class Engine {
   }
 
   snapshot() {
-    return bytes({ space: this.space, texts: this.texts, unsettled: this.unsettled, era: this.era, leftOpen: this.leftOpen });
+    return bytes({ space: this.space, texts: this.texts });
   }
   queue_again(text: Uint8Array) {
     const its = textIn(text);
@@ -155,25 +149,6 @@ class Engine {
   heardAgain: [number, number][] = [];
   hear_deletions_again(channel: number, after: number) {
     this.heardAgain.push([channel, after]);
-  }
-  /// What failovers left unsettled: the channels, and how many there were.
-  /// `anew` in what it is given begins one of these channels, `through` tells
-  /// how far the copy went. Both are in its snapshot.
-  unsettled: Record<number, number | null> = {};
-  era = 0;
-  /// Counted where the worker can read it.
-  settles: number[] = [];
-  unsettled_channels() {
-    return JSON.stringify(Object.keys(this.unsettled).map(Number));
-  }
-  times_read_anew() {
-    return this.era;
-  }
-  copied_through_kept(channel: number) {
-    if (this.unsettled[channel] == null) return;
-    this.settles.push(channel);
-    delete this.unsettled[channel];
-    this.keep = "soon";
   }
   deletions_queued() {
     return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
@@ -331,22 +306,6 @@ class Engine {
   view_pending() {
     return false;
   }
-  /// What a takeover left open, as the view names it.
-  leftOpen: { id: string }[] = [];
-  let_be(id: string) {
-    this.leftOpen = this.leftOpen.filter((l) => l.id !== id);
-    this.events.push({ type: "changed" });
-    this.keep = "state";
-  }
-  /// One named "refused" the community doesn't take, one named "asked" is on its
-  /// way there, and what one named "invite" is about only an invite brings back.
-  take_again(id: string) {
-    if (id === "asked" || id === "invite") return id === "asked";
-    if (id === "refused") this.events.push({ type: "failed", message: "You may not do that here." });
-    if (id === "refused" || !this.leftOpen.some((l) => l.id === id)) return false;
-    this.let_be(id);
-    return true;
-  }
   /// What a server that went back lacks, as the view names it, until the
   /// person goes on.
   wentOn: { id?: string } | null = null;
@@ -403,22 +362,9 @@ class Engine {
     const { maxFile = this.server.maxFile, hubClears = this.server.hubClears } = part;
     this.server = { maxFile, hubClears };
     Object.assign(this.community, part.community);
-    if (part.anew) {
-      this.era = Math.max(this.era + 1, Math.floor(Date.now() / 1000));
-      for (const channel of part.anew) this.unsettled[channel] = null;
-      this.events.push({ type: "readAnew" });
-    }
-    if (part.through) {
-      const [channel, id] = part.through;
-      // Said once where nobody can tell.
-      if (id === null) delete this.unsettled[channel];
-      else this.unsettled[channel] = id;
-      this.events.push({ type: "copiedThrough", channel, id, refused: false });
-    }
     if (part.posts) this.sealed.push({ id: part.posts, frame: bytes("sealed") });
-    if (part.left) this.leftOpen = part.left.map((id) => ({ id }));
     if (part.wentOn) this.wentOn = part.wentOn;
-    if (part.maxFile || part.community || part.left || part.wentOn) this.events.push({ type: "changed" });
+    if (part.maxFile || part.community || part.wentOn) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
     const done = (was: Text[]) => this.fresh.push(...was.map((t) => kept(t, true)));
     done(this.texts.filter((t) => t.text === part.takes));
@@ -450,7 +396,7 @@ class Engine {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], automod: [] };
     // Those a test has its person out of (`outOf`, by space).
     const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
-    return JSON.stringify({ me: "me", member, removed: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
+    return JSON.stringify({ me: "me", member, removed: false, ...this.clock, ...this.server, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
   }
 }
 
@@ -460,7 +406,7 @@ class Engine {
 function session(space: string, engine = new Engine(space)): Session {
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "heardAgain" || name === "settles" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes" || name === "wakes") return engine[name];
+      if (name === "texts" || name === "heardAgain" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes" || name === "wakes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -480,16 +426,9 @@ export class Session {
     return session(space);
   }
   static restore(snapshot: Uint8Array) {
-    const kept = read<{ space: string; texts: Text[]; unsettled?: Engine["unsettled"]; era?: number; leftOpen?: { id: string }[] }>(snapshot);
+    const kept = read<{ space: string; texts: Text[] }>(snapshot);
     const engine = new Engine(kept.space);
     engine.texts.push(...kept.texts);
-    engine.era = kept.era ?? 0;
-    engine.leftOpen = kept.leftOpen ?? [];
-    // What is still to be settled is told again.
-    engine.unsettled = kept.unsettled ?? {};
-    const channels = Object.entries(engine.unsettled);
-    if (channels.length > 0) engine.events.push({ type: "readAnew" });
-    for (const [channel, id] of channels) if (id !== null) engine.events.push({ type: "copiedThrough", channel: Number(channel), id, refused: false });
     return session(kept.space, engine);
   }
 }

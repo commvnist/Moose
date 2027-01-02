@@ -14,9 +14,6 @@ export type KeptMessage = Omit<ChatMessage, "attachments"> & {
   /// naming its ref, as web/src/shared/rich.ts applies edits), and that edit's id:
   /// what search finds it by.
   shown?: { text: string; title?: string; tags?: number[]; by: number };
-  /// After which failover it came (`Anew`), so that its number is the new
-  /// server's.
-  era?: number;
 };
 
 /// Where kept messages belong: a community's host, or a conversation's

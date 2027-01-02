@@ -467,8 +467,6 @@ impl Engine {
     /// whether the server may keep one no deletion waiting here names.
     pub(super) fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
         let named = |t: &Queued| t.edits().is_some() && named(t);
-        // Nor should a split that dropped one have it sent again.
-        self.messages.forget_sent_edits(channel, &named);
         let recalled = self.recall(channel, named);
         let Silenced { left, waited_for } =
             self.outbox.silence_edits(&mut self.out, channel, named);
@@ -666,14 +664,8 @@ impl Engine {
         self.pump();
     }
 
-    /// Done with a text that won't be sent. The uploads it carried are given
-    /// up, so they stop counting against this member's waiting files at once.
-    pub(crate) fn give_up(&mut self, channel: Id, text: &Queued) {
-        self.outbox.give_up(&mut self.out, channel, text);
-    }
-
     /// Asks this space's server to wake this device through its home
-    /// (`token` from the home's `POST /v1/push/tokens`) at `level` while
+    /// (`token` from `POST /v1/push/tokens`) at `level` while
     /// it isn't connected; an empty token stops it. `channels` and `threads`
     /// are those chosen here, in place of any given before. Answered only on
     /// refusal, with [`Event::WakeRefused`].
