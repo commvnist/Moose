@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::spoiling::Spoiling;
 use super::*;
 use moose_identity::testing::Person;
-use moose_log::community::{Applied, sign_entry};
+use moose_log::community::{Applied, sign_approved, sign_entry};
 use moose_log::testing::steps;
 use moose_mls_wire::encryption::leaf_key;
 use moose_proto::v1::community_entry::Change;
@@ -50,13 +50,10 @@ impl Log {
 
     fn by(&mut self, author: &Person, change: Change) -> Applied {
         self.time += 10;
-        let signed = sign_entry(
-            author.signer(),
-            self.state.head_sequence + 1,
-            Some(self.state.head_hash),
-            self.time,
-            change,
-        );
+        let (next, head) = (self.state.head_sequence + 1, Some(self.state.head_hash));
+        let asks = self.state.needs_second(&author.id(), &change, self.time);
+        let way = asks.then_some(&author.password);
+        let signed = sign_approved(author.signer(), way, next, head, self.time, change, None);
         self.state.apply(&signed).unwrap()
     }
 
