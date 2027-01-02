@@ -6,6 +6,8 @@ decision-makers: Nick (project owner)
 
 # Members' statuses, sealed under the names key
 
+> **Since 0.19.0 a member is always the account itself** ([record 0028](0028-a-member-is-who-the-log-names.md)), so a status is shown in every community from the start. What follows on member keys and on homes elsewhere is how it was.
+
 ## Context and Problem Statement
 
 People want to say whether they are online, away, not to be disturbed or offline, and to add a few words of their own (owner's request, 2026-12-22: "online, do not disturb, away, offline, similar to slack and discord"). Until now the server told members who is connected, and a status line sat in the profile, which an app reads every 10 minutes and which stays open to anyone who ever had a message from its author.
