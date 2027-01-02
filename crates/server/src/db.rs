@@ -581,9 +581,9 @@ pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>,
 pub const DOMAIN: &str = "domain";
 
 /// Refuses a name other than the one this database's community was set up
-/// under: its members' accounts, links and passkeys carry that name, so
-/// under another they'd all be stranded. A server set up before the name
-/// was kept keeps the one it runs under now.
+/// under: its members' accounts and links carry that name, so under
+/// another they'd all be stranded. A server set up before the name was kept
+/// keeps the one it runs under now.
 pub async fn keep_domain(
     pool: &PgPool,
     domain: &moose_identity::address::Host,

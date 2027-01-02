@@ -5,7 +5,6 @@
 //! encrypted under a random vault key the server never sees. The vault key
 //! is wrapped once per way in:
 //!
-//! * a passkey: under a key derived from the passkey's PRF output;
 //! * a password with the account code: under a key derived from OPAQUE's
 //!   export key;
 //! * the recovery key: sealed to its X25519 key.
@@ -244,10 +243,6 @@ pub enum RecoveryOrder<'a> {
     Delete(&'a PublicKey),
     /// The account may move to this server.
     Move(&'a Host),
-    /// The passkey with this credential id becomes a way in...
-    AddPasskey(&'a [u8]),
-    /// ...or is one no more.
-    RemovePasskey(&'a [u8]),
     /// This is what the vault keeps as the key's word on whose it is
     /// ([`crate::identity::RecoveryAccount`]).
     Account(&'a [u8]),
@@ -265,8 +260,6 @@ impl RecoveryOrder<'_> {
             Self::Password(upload) => ("password", Sha256::digest(upload).into()),
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
             Self::Move(to) => ("move", Sha256::digest(to.as_str()).into()),
-            Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
-            Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
             Self::Account(said) => ("account", Sha256::digest(said).into()),
         };
         let mut body = server.as_str().as_bytes().to_vec();
@@ -317,10 +310,6 @@ pub enum DeviceOrder<'a> {
     Waiting,
     /// It is dropped.
     Cancel,
-    /// The passkey with this credential id becomes a way in...
-    AddPasskey(&'a [u8]),
-    /// ...or is one no more.
-    RemovePasskey(&'a [u8]),
     /// The device leaves the account.
     SignOut,
 }
@@ -340,8 +329,6 @@ impl DeviceOrder<'_> {
             }
             Self::Waiting => ("waiting", [0; 32]),
             Self::Cancel => ("cancel", [0; 32]),
-            Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
-            Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
             Self::SignOut => ("sign-out", [0; 32]),
         };
         let mut body = server.as_str().as_bytes().to_vec();
@@ -426,22 +413,6 @@ impl VaultKey {
     pub fn open_start(&self, device: &PublicKey, sealed: &[u8]) -> Option<u64> {
         let counter = open(&self.0, &start_label(device), sealed).ok()?;
         Some(u64::from_le_bytes(counter.as_slice().try_into().ok()?))
-    }
-
-    /// Wraps this key under a passkey's PRF output, for the credential
-    /// `credential_id`.
-    pub fn wrap_for_passkey(&self, prf_output: &[u8], credential_id: &[u8]) -> Vec<u8> {
-        let kek = derive(prf_output, b"moose.v1 vault-wrap passkey");
-        seal(&kek, credential_id, self.0.as_ref())
-    }
-
-    pub fn unwrap_with_passkey(
-        prf_output: &[u8],
-        credential_id: &[u8],
-        wrapped: &[u8],
-    ) -> Result<Self, VaultError> {
-        let kek = derive(prf_output, b"moose.v1 vault-wrap passkey");
-        Self::from_opened(open(&kek, credential_id, wrapped)?)
     }
 
     /// Wraps this key under the export key of an OPAQUE registration or login.
@@ -617,8 +588,6 @@ mod tests {
             },
             DeviceOrder::Waiting,
             DeviceOrder::Cancel,
-            DeviceOrder::AddPasskey(b"id"),
-            DeviceOrder::RemovePasskey(b"id"),
         ];
         for (i, order) in all.iter().enumerate() {
             let signature = order.sign(&device, &server, &challenge);
@@ -775,12 +744,6 @@ mod tests {
     #[test]
     fn each_wrapping_opens_with_its_own_secret_only() {
         let key = VaultKey::generate();
-        let by_passkey = key.wrap_for_passkey(&[7; 32], b"credential-1");
-        let opened = VaultKey::unwrap_with_passkey(&[7; 32], b"credential-1", &by_passkey).unwrap();
-        assert_eq!(opened.as_bytes(), key.as_bytes());
-        assert!(VaultKey::unwrap_with_passkey(&[8; 32], b"credential-1", &by_passkey).is_err());
-        assert!(VaultKey::unwrap_with_passkey(&[7; 32], b"credential-2", &by_passkey).is_err());
-
         let by_password = key.wrap_for_password(&[1; 64]);
         assert_eq!(
             VaultKey::unwrap_with_password(&[1; 64], &by_password)
@@ -789,11 +752,6 @@ mod tests {
             key.as_bytes()
         );
         assert!(VaultKey::unwrap_with_password(&[2; 64], &by_password).is_err());
-        // The two derivations differ even for the same secret.
-        assert!(
-            VaultKey::unwrap_with_password(&[7; 32], &key.wrap_for_passkey(&[7; 32], b"password"))
-                .is_err()
-        );
 
         let recovery = RecoveryKey::generate();
         let seal_key: [u8; 32] = recovery.public().seal_key.try_into().unwrap();

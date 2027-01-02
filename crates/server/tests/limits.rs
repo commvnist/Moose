@@ -1909,14 +1909,11 @@ async fn thousands_of_copies_to_read_back_hold_up_no_message() {
         for n in 0..5 {
             let other = conversation(c, pb::SpaceKind::Group).await;
             // The next one's founder has the same name.
-            sqlx::query(
-                "UPDATE home_accounts SET name = $1, user_handle = $2 WHERE name = 'alice'",
-            )
-            .bind(format!("alice{n}"))
-            .bind([n as u8].as_slice())
-            .execute(&c.pool)
-            .await
-            .unwrap();
+            sqlx::query("UPDATE home_accounts SET name = $1 WHERE name = 'alice'")
+                .bind(format!("alice{n}"))
+                .execute(&c.pool)
+                .await
+                .unwrap();
             let mut carol = at_home(b, &other.bob, &format!("carol{n}@b.example")).await;
             let copy = until_kept(&mut carol, "c.example", other.space, &other.root).await;
             late.push((other, carol, copy));

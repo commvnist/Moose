@@ -1,4 +1,4 @@
-//! Home accounts end to end: passkeys, passwords (OPAQUE), admission,
+//! Home accounts end to end: passwords (OPAQUE), admission,
 //! sessions, the vault and identity documents, against a real PostgreSQL.
 //!
 //! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
@@ -16,11 +16,7 @@ use opaque_ke::{
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
 use serde_json::{Value, json};
-use webauthn_authenticator_rs::softpasskey::SoftPasskey;
-use webauthn_authenticator_rs::{AuthenticatorBackend, WebauthnAuthenticator};
-use webauthn_rs::prelude::{
-    CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse, Url,
-};
+use url::Url;
 
 const ORIGIN: &str = "http://localhost";
 
@@ -152,132 +148,6 @@ fn new_account(person: &Person, name: &str) -> Value {
         "identity_document": B64.encode(document.encode_to_vec()),
         "vault": [{ "item": "keys/vault", "ciphertext": B64.encode(b"wrapped vault key") }],
     })
-}
-
-/// A device's passkey, with the user handle the server gave it (the soft
-/// authenticator keeps no resident credentials, so the test supplies it).
-struct Passkey {
-    authenticator: SoftPasskey,
-    credential_id: Vec<u8>,
-    user_handle: Vec<u8>,
-}
-
-async fn passkey_register(
-    http: &Http,
-    name: &str,
-    person: &Person,
-    admission: Value,
-) -> Result<(Passkey, String), HttpReply> {
-    let mut start = json!({ "name": name, "display_name": "Alice" });
-    start
-        .as_object_mut()
-        .unwrap()
-        .extend(admission.as_object().unwrap().clone());
-    let started = http.post("/v1/account/passkey/register/start", start).await;
-    if started.status != 200 {
-        return Err(started);
-    }
-    let options: CreationChallengeResponse =
-        serde_json::from_value(started.body["options"].clone()).unwrap();
-    assert_eq!(
-        started.body["options"]["publicKey"]["authenticatorSelection"]["residentKey"],
-        "required"
-    );
-    let user_handle = options.public_key.user.id.to_vec();
-    // The soft authenticator keeps no resident credentials and refuses a
-    // request for one; a browser's passkey provider honours it.
-    let mut options = options;
-    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
-        selection.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Discouraged);
-        selection.require_resident_key = false;
-    }
-    let mut authenticator = SoftPasskey::new(true);
-    let credential = authenticator
-        .do_registration(Url::parse(ORIGIN).unwrap(), options)
-        .unwrap();
-    let credential_id = credential.raw_id.to_vec();
-    let finished = http
-        .post(
-            "/v1/account/passkey/register/finish",
-            json!({
-                "ceremony": started.body["ceremony"],
-                "credential": credential,
-                "account": new_account(person, name),
-            }),
-        )
-        .await;
-    if finished.status != 200 {
-        return Err(finished);
-    }
-    let token = finished.body["token"].as_str().unwrap().to_string();
-    Ok((
-        Passkey {
-            authenticator,
-            credential_id,
-            user_handle,
-        },
-        token,
-    ))
-}
-
-async fn passkey_login(http: &Http, passkey: &mut Passkey) -> HttpReply {
-    let user_handle = passkey.user_handle.clone();
-    passkey_login_as(http, passkey, user_handle, None).await
-}
-
-/// Signs in, with the authenticator claiming `user_handle`.
-async fn passkey_login_as(
-    http: &Http,
-    passkey: &mut Passkey,
-    user_handle: Vec<u8>,
-    device_key: Option<String>,
-) -> HttpReply {
-    passkey_login_from(http, passkey, user_handle, device_key, ORIGIN).await
-}
-
-/// The same from `origin`, whatever a browser would say to it.
-async fn passkey_login_from(
-    http: &Http,
-    passkey: &mut Passkey,
-    user_handle: Vec<u8>,
-    device_key: Option<String>,
-    origin: &str,
-) -> HttpReply {
-    let (ceremony, credential) = passkey_shown(http, passkey, user_handle, origin).await;
-    http.post(
-        "/v1/account/passkey/login/finish",
-        json!({ "ceremony": ceremony, "credential": credential, "device_key": device_key }),
-    )
-    .await
-}
-
-/// The passkey used over a fresh challenge, as a request shows it.
-async fn passkey_shown(
-    http: &Http,
-    passkey: &mut Passkey,
-    user_handle: Vec<u8>,
-    origin: &str,
-) -> (Value, PublicKeyCredential) {
-    let started = http
-        .post("/v1/account/passkey/login/start", json!({}))
-        .await;
-    assert_eq!(started.status, 200, "{:?}", started.body);
-    let mut options: RequestChallengeResponse =
-        serde_json::from_value(started.body["options"].clone()).unwrap();
-    // A browser finds the resident credential itself; the soft authenticator
-    // needs to be told which one.
-    assert!(options.public_key.allow_credentials.is_empty());
-    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
-        type_: "public-key".into(),
-        id: passkey.credential_id.clone(),
-        transports: None,
-    }];
-    let mut credential: PublicKeyCredential = passkey
-        .authenticator
-        .perform_auth(Url::parse(origin).unwrap(), options.public_key, 60_000)
-        .unwrap();
-    credential.response.user_handle = Some(user_handle);
-    (started.body["ceremony"].clone(), credential)
 }
 
 async fn password_register(
@@ -452,13 +322,14 @@ fn invite_admission(code: &[u8]) -> Value {
 // -- Tests ----------------------------------------------------------------
 
 #[tokio::test]
-async fn the_setup_link_makes_a_passkey_account_that_signs_in_and_out() {
+async fn the_setup_link_makes_an_account_that_signs_in_and_out() {
     let server = server().await;
     let http = Http::new(&server);
     let alice = Person::new();
-    let (mut passkey, token) = passkey_register(&http, "Alice", &alice, claim(&server))
-        .await
-        .unwrap();
+    // The document names the account as it is stored.
+    let account = new_account(&alice, "alice");
+    let made = password_register_with(&http, "Alice", "pw", claim(&server), account).await;
+    let token = token_of(&made);
 
     // The name is stored in its canonical form.
     let me = http.get_as("/v1/account/me", &token).await;
@@ -466,11 +337,10 @@ async fn the_setup_link_makes_a_passkey_account_that_signs_in_and_out() {
     assert_eq!(me.body["name"], "alice");
     assert_eq!(me.body["identity_key"], B64.encode(alice.id().to_vec()));
 
-    // The credential presented under a user handle not its own fails.
-    let wrong = passkey_login_as(&http, &mut passkey, vec![7; 16], None).await;
+    let wrong = password_login(&http, "alice", "no").await;
     assert_eq!((wrong.status, wrong.code()), (401, "BAD_SIGNATURE"));
 
-    let signed_in = passkey_login(&http, &mut passkey).await;
+    let signed_in = password_login(&http, "alice", "pw").await;
     assert_eq!(signed_in.status, 200, "{:?}", signed_in.body);
     assert_eq!(signed_in.body["name"], "alice");
     let second = signed_in.body["token"].as_str().unwrap().to_string();
@@ -690,7 +560,7 @@ async fn the_identity_document_must_name_the_account_here() {
 }
 
 #[tokio::test]
-async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
+async fn what_opens_the_vault_for_a_password_changes_only_with_it() {
     let server = server().await;
     let http = Http::new(&server);
     let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
@@ -698,25 +568,21 @@ async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
     let sealed = B64.encode("sealed");
     sqlx::query(
         "INSERT INTO vault_items (name, item, ciphertext, version)
-         VALUES ('owner', 'wrap/password', $1, 1), ('owner', 'wrap/passkey/ab', $1, 1)",
+         VALUES ('owner', 'wrap/password', $1, 1)",
     )
     .bind(b"sealed".as_slice())
     .execute(&server.app.pool)
     .await
     .unwrap();
-    for (item, version) in [
-        ("wrap/password", 1),
-        ("wrap/passkey/ab", 1),
-        ("wrap/passkey/cd", 0),
-    ] {
+    for version in [0, 1] {
         let put = http
             .put_as(
-                &format!("/v1/account/vault/{item}"),
+                "/v1/account/vault/wrap/password",
                 &token,
                 json!({ "ciphertext": B64.encode("other"), "version": version }),
             )
             .await;
-        assert_eq!((put.status, put.code()), (403, "NOT_PERMITTED"), "{item}");
+        assert_eq!((put.status, put.code()), (403, "NOT_PERMITTED"));
     }
     let list = http.get_as("/v1/account/vault", &token).await;
     let wraps: Vec<_> = list.body["items"]
@@ -725,8 +591,8 @@ async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
         .iter()
         .filter(|i| i["item"].as_str().unwrap().starts_with("wrap/"))
         .collect();
-    assert_eq!(wraps.len(), 2);
-    assert!(wraps.iter().all(|i| i["ciphertext"] == json!(sealed)));
+    assert_eq!(wraps.len(), 1);
+    assert_eq!(wraps[0]["ciphertext"], json!(sealed));
     // The recovery key's is written by each device, as the key may change
     // on another.
     let recovery = http
@@ -893,7 +759,7 @@ async fn account_requests_from_one_network_are_rate_limited() {
     let mut limited = None;
     for attempt in 0..30 {
         let reply = http
-            .post("/v1/account/passkey/login/start", json!({}))
+            .post("/v1/account/recovery/login/start", json!({ "name": "ada" }))
             .await;
         if reply.status == 429 {
             limited = Some((attempt, reply));
@@ -1128,7 +994,7 @@ async fn a_ceremony_finishes_only_at_its_own_endpoint() {
     let server = server().await;
     let http = Http::new(&server);
     let started = http
-        .post("/v1/account/passkey/login/start", json!({}))
+        .post("/v1/account/recovery/login/start", json!({ "name": "ada" }))
         .await;
     let misused = http
         .post(
@@ -1780,21 +1646,6 @@ async fn a_session_names_the_device_that_signed_in() {
     );
     assert_eq!(device_of(phone_token).await, Some(phone.to_vec()));
     assert_eq!(device_of(unnamed).await, None);
-    // A passkey sign-in names its device the same way.
-    let (mut passkey, _) = passkey_register(&http, "bea", &Person::new(), invite_admission(b"x"))
-        .await
-        .unwrap_or_else(|r| panic!("{r:?}"));
-    let user_handle = passkey.user_handle.clone();
-    let tablet = SigningKey::generate().public();
-    let by_passkey = passkey_login_as(
-        &http,
-        &mut passkey,
-        user_handle,
-        Some(B64.encode(tablet.as_bytes())),
-    )
-    .await;
-    let token = by_passkey.body["token"].as_str().unwrap().to_string();
-    assert_eq!(device_of(token).await, Some(tablet.to_vec()));
     let malformed = password_login_naming(&http, "owner", "pw", Some("AAAA".into())).await;
     assert_eq!(malformed.status, 400);
 }
@@ -1997,9 +1848,10 @@ async fn refusals_say_when_to_try_again_and_keep_the_error_form() {
     for _ in 0..100 {
         let r = http
             .post(format!(
-                "http://{}/v1/account/passkey/login/start",
+                "http://{}/v1/account/recovery/login/start",
                 server.addr
             ))
+            .json(&json!({ "name": "ada" }))
             .send()
             .await
             .unwrap();
@@ -2078,11 +1930,10 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
 
 // -- Changing keys ------------------------------------------------------------
 
-/// What a key change sends: the credentials to make, the statement and the
+/// What a key change sends: the new password, the statement and the
 /// new identity's first document.
 struct KeyChange<'a> {
-    passkey: bool,
-    password: Option<&'a str>,
+    password: &'a str,
     statement: pb::Signed,
     document: pb::Signed,
 }
@@ -2095,10 +1946,9 @@ fn key_change<'a>(
     new: &Person,
     address: &str,
     recovery: &RecoveryKey,
-    password: Option<&'a str>,
+    password: &'a str,
 ) -> KeyChange<'a> {
     KeyChange {
-        passkey: true,
         password,
         statement: moose_core::identity::sign_rotation(recovery, old.id(), new.id(), now()),
         document: document_listing(new, address, 2, &[], &old.recovery),
@@ -2127,17 +1977,9 @@ async fn rotate_start(
     token: &str,
     change: &KeyChange<'_>,
 ) -> (HttpReply, Option<ClientRegistration<Suite>>) {
-    let mut body = json!({});
-    if change.passkey {
-        body["display_name"] = json!("Owner");
-    }
-    let mut registration = None;
-    if let Some(password) = change.password {
-        let started =
-            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).unwrap();
-        body["password_request"] = json!(B64.encode(started.message.serialize()));
-        registration = Some(started.state);
-    }
+    let password = change.password.as_bytes();
+    let started = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password).unwrap();
+    let body = json!({ "password_request": B64.encode(started.message.serialize()) });
     let reply = http
         .send(
             http.client
@@ -2146,49 +1988,26 @@ async fn rotate_start(
                 .json(&body),
         )
         .await;
-    (reply, registration)
+    (reply, Some(started.state))
 }
 
-/// Finishes a started key change, making the credentials the start asked
-/// for. Returns the reply and the new passkey.
+/// Finishes a started key change; without `registration`, with what is no
+/// password's.
 async fn rotate_finish(
     http: &Http,
     token: &str,
     started: &HttpReply,
     registration: Option<ClientRegistration<Suite>>,
     change: &KeyChange<'_>,
-) -> (HttpReply, Option<Passkey>) {
+) -> HttpReply {
     let mut body = json!({
         "ceremony": started.body["ceremony"],
         "statement": B64.encode(change.statement.encode_to_vec()),
         "document": B64.encode(change.document.encode_to_vec()),
         "vault": new_vault(),
+        "upload": "AAAA",
     });
-    let mut passkey = None;
-    if !started.body["passkey"].is_null() {
-        let mut options: CreationChallengeResponse =
-            serde_json::from_value(started.body["passkey"].clone()).unwrap();
-        assert_eq!(
-            started.body["passkey"]["publicKey"]["authenticatorSelection"]["residentKey"],
-            "required"
-        );
-        let user_handle = options.public_key.user.id.to_vec();
-        if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
-            selection.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Discouraged);
-            selection.require_resident_key = false;
-        }
-        let mut authenticator = SoftPasskey::new(true);
-        let credential = authenticator
-            .do_registration(Url::parse(ORIGIN).unwrap(), options)
-            .unwrap();
-        body["credential"] = serde_json::to_value(&credential).unwrap();
-        passkey = Some(Passkey {
-            authenticator,
-            credential_id: credential.raw_id.to_vec(),
-            user_handle,
-        });
-    }
-    if let (Some(state), Some(password)) = (registration, change.password) {
+    if let Some(state) = registration {
         let response = RegistrationResponse::<Suite>::deserialize(
             &B64.decode(started.body["password_response"].as_str().unwrap())
                 .unwrap(),
@@ -2197,25 +2016,23 @@ async fn rotate_finish(
         let finished = state
             .finish(
                 &mut rand_core::OsRng,
-                password.as_bytes(),
+                change.password.as_bytes(),
                 response,
                 ClientRegistrationFinishParameters::default(),
             )
             .unwrap();
         body["upload"] = json!(B64.encode(finished.message.serialize()));
     }
-    let reply = http
-        .send(
-            http.client
-                .post(format!("{}/v1/account/rotate/finish", http.base))
-                .bearer_auth(token)
-                .json(&body),
-        )
-        .await;
-    (reply, passkey)
+    http.send(
+        http.client
+            .post(format!("{}/v1/account/rotate/finish", http.base))
+            .bearer_auth(token)
+            .json(&body),
+    )
+    .await
 }
 
-async fn rotate(http: &Http, token: &str, change: &KeyChange<'_>) -> (HttpReply, Option<Passkey>) {
+async fn rotate(http: &Http, token: &str, change: &KeyChange<'_>) -> HttpReply {
     let (started, registration) = rotate_start(http, token, change).await;
     assert_eq!(started.status, 200, "{:?}", started.body);
     rotate_finish(http, token, &started, registration, change).await
@@ -2243,7 +2060,7 @@ async fn vault_of(http: &Http, token: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 #[tokio::test]
-async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_identity() {
+async fn changing_keys_replaces_the_password_and_moves_the_account_to_the_new_identity() {
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
@@ -2260,9 +2077,9 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
     assert_eq!(put.status, 200);
     let address = format!("owner@{DOMAIN}");
     let new = Person::new();
-    let change = key_change(&owner, &new, &address, &owner.recovery, Some("new pw"));
+    let change = key_change(&owner, &new, &address, &owner.recovery, "new pw");
 
-    let (finished, passkey) = rotate(&http, &laptop, &change).await;
+    let finished = rotate(&http, &laptop, &change).await;
     assert_eq!(finished.status, 204, "{:?}", finished.body);
 
     // The account is the new identity's.
@@ -2324,51 +2141,9 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
         .await
         .unwrap();
     assert_eq!(none.status(), 404);
-    // Only the new credentials sign in.
+    // Only the new password signs in.
     assert_eq!(password_login(&http, "owner", "old pw").await.status, 401);
     assert_eq!(password_login(&http, "owner", "new pw").await.status, 200);
-    let mut passkey = passkey.expect("a passkey was made");
-    let by_passkey = passkey_login(&http, &mut passkey).await;
-    assert_eq!(
-        (by_passkey.status, by_passkey.body["name"].as_str()),
-        (200, Some("owner"))
-    );
-}
-
-#[tokio::test]
-async fn after_a_key_change_the_old_passkey_signs_in_nowhere() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let (mut old_passkey, token) = passkey_register(&http, "owner", &owner, invite_admission(b"x"))
-        .await
-        .unwrap_or_else(|r| panic!("{r:?}"));
-    assert_eq!(passkey_login(&http, &mut old_passkey).await.status, 200);
-    let mut change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        Some("pw"),
-    );
-    change.passkey = false;
-
-    let (finished, passkey) = rotate(&http, &token, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-    assert!(passkey.is_none());
-
-    assert_eq!(passkey_login(&http, &mut old_passkey).await.status, 401);
-    // Not even when it claims the account's new user handle, which no
-    // one need keep secret.
-    let handle: Vec<u8> =
-        sqlx::query_scalar("SELECT user_handle FROM home_accounts WHERE name = 'owner'")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-    assert_ne!(handle, old_passkey.user_handle);
-    let refused = passkey_login_as(&http, &mut old_passkey, handle, None).await;
-    assert_eq!(refused.status, 401);
-    assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
 }
 
 #[tokio::test]
@@ -2384,7 +2159,7 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
         token_of(&password_register(&http, "other", "pw", &other, invite_admission(b"x")).await);
     let address = format!("owner@{DOMAIN}");
     let new = Person::new();
-    let right = || key_change(&owner, &new, &address, &owner.recovery, Some("new pw"));
+    let right = || key_change(&owner, &new, &address, &owner.recovery, "new pw");
 
     let mut cases: Vec<(&str, KeyChange, u16)> = Vec::new();
     let mut wrong_recovery = right();
@@ -2437,14 +2212,12 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     taken.document = document_listing(&other, &address, 2, &[], &owner.recovery);
     cases.push(("another account's identity key", taken, 400));
 
-    // The account's credentials as stored, before any attempt.
+    // The account as stored, before any attempt.
     let account_row = || {
         let pool = server.pool.clone();
         async move {
-            sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64)>(
-                "SELECT identity_key, user_handle, opaque_record,
-                        (SELECT count(*) FROM passkeys WHERE name = 'owner')
-                 FROM home_accounts WHERE name = 'owner'",
+            sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+                "SELECT identity_key, opaque_record FROM home_accounts WHERE name = 'owner'",
             )
             .fetch_one(&pool)
             .await
@@ -2455,7 +2228,7 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     for (case, change, status) in &cases {
         let (started, registration) = rotate_start(&http, &laptop, change).await;
         assert_eq!(started.status, 200, "{case}: {:?}", started.body);
-        let (refused, _) = rotate_finish(&http, &laptop, &started, registration, change).await;
+        let refused = rotate_finish(&http, &laptop, &started, registration, change).await;
         assert_eq!(refused.status, *status, "{case}: {:?}", refused.body);
         // Nothing changed.
         assert_eq!(
@@ -2490,7 +2263,7 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     );
 
     // The right statement still works afterwards.
-    let (finished, _) = rotate(&http, &laptop, &right()).await;
+    let finished = rotate(&http, &laptop, &right()).await;
     assert_eq!(finished.status, 204, "{:?}", finished.body);
 }
 
@@ -2509,19 +2282,19 @@ async fn a_key_change_finishes_only_after_its_own_start() {
         &Person::new(),
         &format!("owner@{DOMAIN}"),
         &owner.recovery,
-        Some("new pw"),
+        "new pw",
     );
     let made_up = HttpReply {
         status: 200,
         body: json!({ "ceremony": B64.encode([7u8; 16]) }),
     };
-    let (refused, _) = rotate_finish(&http, &token, &made_up, None, &change).await;
+    let refused = rotate_finish(&http, &token, &made_up, None, &change).await;
     assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
 
     // Another account's ceremony.
     let (theirs, registration) = rotate_start(&http, &other_token, &change).await;
     assert_eq!(theirs.status, 200);
-    let (refused, _) = rotate_finish(&http, &token, &theirs, registration, &change).await;
+    let refused = rotate_finish(&http, &token, &theirs, registration, &change).await;
     assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
 
     // A sign-up ceremony.
@@ -2540,60 +2313,31 @@ async fn a_key_change_finishes_only_after_its_own_start() {
         status: 200,
         body: json!({ "ceremony": signing_up.body["ceremony"] }),
     };
-    let (refused, _) = rotate_finish(&http, &token, &as_rotation, None, &change).await;
+    let refused = rotate_finish(&http, &token, &as_rotation, None, &change).await;
     assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
 
     // Without a session.
     let (started, registration) = rotate_start(&http, &token, &change).await;
-    let (refused, _) = rotate_finish(&http, "AAAA", &started, registration, &change).await;
+    let refused = rotate_finish(&http, "AAAA", &started, registration, &change).await;
     assert_eq!(refused.status, 401);
     let (unsigned, _) = rotate_start(&http, "AAAA", &change).await;
     assert_eq!(unsigned.status, 401);
 
-    // Credentials other than those the start asked for.
+    // Without the new password.
     let (started, _) = rotate_start(&http, &token, &change).await;
-    let (refused, _) = rotate_finish(&http, &token, &started, None, &change).await;
+    let refused = rotate_finish(&http, &token, &started, None, &change).await;
     assert_eq!(refused.status, 400, "{:?}", refused.body);
-    // A start asking for nothing.
-    let mut nothing = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        None,
-    );
-    nothing.passkey = false;
-    assert_eq!(rotate_start(&http, &token, &nothing).await.0.status, 400);
+    let path = "/v1/account/rotate/start";
+    let nothing = http.post_json_as(path, &token, json!({})).await;
+    assert_eq!(nothing.code(), "MALFORMED");
 
     // A ceremony finishes once.
     let (started, registration) = rotate_start(&http, &token, &change).await;
-    let (finished, _) = rotate_finish(&http, &token, &started, registration, &change).await;
+    let finished = rotate_finish(&http, &token, &started, registration, &change).await;
     assert_eq!(finished.status, 204, "{:?}", finished.body);
     let again = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, b"new pw").unwrap();
-    let (refused, _) = rotate_finish(&http, &token, &started, Some(again.state), &change).await;
+    let refused = rotate_finish(&http, &token, &started, Some(again.state), &change).await;
     assert_eq!((refused.status, refused.code()), (400, "NOT_FOUND"));
-}
-
-#[tokio::test]
-async fn a_password_account_changing_to_a_passkey_alone_keeps_no_password() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let token = token_of(&password_register(&http, "owner", "pw", &owner, claim(&server)).await);
-    let change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        None,
-    );
-    let (finished, passkey) = rotate(&http, &token, &change).await;
-    assert_eq!(finished.status, 204, "{:?}", finished.body);
-    assert_eq!(password_login(&http, "owner", "pw").await.status, 401);
-    assert_eq!(
-        passkey_login(&http, &mut passkey.unwrap()).await.status,
-        200
-    );
 }
 
 /// Waits until `waiting` connections to this test's database wait on a
@@ -2688,9 +2432,9 @@ async fn a_password_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
         &Person::new(),
         &format!("owner@{DOMAIN}"),
         &owner.recovery,
-        Some("new pw"),
+        "new pw",
     );
-    assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
+    assert_eq!(rotate(&http, &token, &change).await.status, 204);
 
     let late = password_login_ended(&http, &started, state, "old pw").await;
     assert!(
@@ -2715,7 +2459,7 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
         &Person::new(),
         &format!("owner@{DOMAIN}"),
         &owner.recovery,
-        Some("new pw"),
+        "new pw",
     );
     let (rotation, registration) = rotate_start(&http, &token, &change).await;
     assert_eq!(rotation.status, 200);
@@ -2740,9 +2484,7 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
         let token = token.clone();
         async move {
             let change = change;
-            rotate_finish(&http, &token, &rotation, registration, &change)
-                .await
-                .0
+            rotate_finish(&http, &token, &rotation, registration, &change).await
         }
     });
     until_waiting(&server, 2).await;
@@ -2751,84 +2493,6 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
     // to commit, and finds the password it ran against gone.
     assert_eq!(changing.await.unwrap().status, 204);
     let late = late.await.unwrap();
-    assert_eq!(late.status, 401, "{:?}", late.body);
-    assert_eq!(sessions_of(&server, "owner").await, 1);
-}
-
-#[tokio::test]
-async fn a_passkey_signs_in_from_the_android_app_and_from_no_other() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let (mut passkey, _) = passkey_register(&http, "owner", &owner, claim(&server))
-        .await
-        .unwrap_or_else(|r| panic!("{r:?}"));
-    let handle = passkey.user_handle.clone();
-    let app = "android:apk-key-hash:BeZr3I9ihmR61AEnh3qAyxpFNcv0F03DAxtLAVVfwg0";
-    let from_app = passkey_login_from(&http, &mut passkey, handle.clone(), None, app).await;
-    assert_eq!(from_app.status, 200, "{:?}", from_app.body);
-    for other in [
-        "android:apk-key-hash:AeZr3I9ihmR61AEnh3qAyxpFNcv0F03DAxtLAVVfwg0",
-        "android:apk-key-hash:",
-        "android:apk-key-hash:bezr3i9ihmr61aenh3qayxpfncv0f03daxtlavvfwg0",
-        "https://evil.example",
-        "http://chat.example.org",
-    ] {
-        let refused = passkey_login_from(&http, &mut passkey, handle.clone(), None, other).await;
-        assert_ne!(refused.status, 200, "{other}");
-    }
-
-    let links = http.get_as("/.well-known/assetlinks.json", "").await;
-    assert_eq!(links.status, 200);
-    let target = &links.body[0]["target"];
-    assert_eq!(target["package_name"], "io.github.commvnist.moose");
-    assert_eq!(
-        target["sha256_cert_fingerprints"],
-        json!([
-            "05:E6:6B:DC:8F:62:86:64:7A:D4:01:27:87:7A:80:CB:1A:45:35:CB:F4:17:4D:C3:03:1B:4B:01:55:5F:C2:0D"
-        ])
-    );
-}
-
-#[tokio::test]
-async fn a_passkey_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let (mut passkey, token) = passkey_register(&http, "owner", &owner, invite_admission(b"x"))
-        .await
-        .unwrap_or_else(|r| panic!("{r:?}"));
-    let started = http
-        .post("/v1/account/passkey/login/start", json!({}))
-        .await;
-    let mut options: RequestChallengeResponse =
-        serde_json::from_value(started.body["options"].clone()).unwrap();
-    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
-        type_: "public-key".into(),
-        id: passkey.credential_id.clone(),
-        transports: None,
-    }];
-    let mut credential: PublicKeyCredential = passkey
-        .authenticator
-        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
-        .unwrap();
-    credential.response.user_handle = Some(passkey.user_handle.clone());
-    let mut change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        Some("pw"),
-    );
-    change.passkey = false;
-    assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
-
-    let late = http
-        .post(
-            "/v1/account/passkey/login/finish",
-            json!({ "ceremony": started.body["ceremony"], "credential": credential }),
-        )
-        .await;
     assert_eq!(late.status, 401, "{:?}", late.body);
     assert_eq!(sessions_of(&server, "owner").await, 1);
 }
@@ -2845,7 +2509,7 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
         &Person::new(),
         &format!("owner@{DOMAIN}"),
         &owner.recovery,
-        Some("new pw"),
+        "new pw",
     );
     let (rotation, registration) = rotate_start(&http, &token, &change).await;
     // Pause the key change after it locks the account, before it ends
@@ -2860,9 +2524,7 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
         let token = token.clone();
         async move {
             let change = change;
-            rotate_finish(&http, &token, &rotation, registration, &change)
-                .await
-                .0
+            rotate_finish(&http, &token, &rotation, registration, &change).await
         }
     });
     until_waiting(&server, 1).await;
@@ -2951,74 +2613,6 @@ async fn a_vault_holds_at_most_4_mib_in_all() {
         )
         .await;
     assert_eq!(shrink.status, 200, "{:?}", shrink.body);
-}
-
-#[tokio::test]
-async fn a_passkey_sign_in_waiting_on_a_key_change_makes_no_session() {
-    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
-    let http = Http::new(&server);
-    let owner = Person::new();
-    let (mut passkey, token) = passkey_register(&http, "owner", &owner, invite_admission(b"x"))
-        .await
-        .unwrap_or_else(|r| panic!("{r:?}"));
-    let started = http
-        .post("/v1/account/passkey/login/start", json!({}))
-        .await;
-    let mut options: RequestChallengeResponse =
-        serde_json::from_value(started.body["options"].clone()).unwrap();
-    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
-        type_: "public-key".into(),
-        id: passkey.credential_id.clone(),
-        transports: None,
-    }];
-    let mut credential: PublicKeyCredential = passkey
-        .authenticator
-        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
-        .unwrap();
-    credential.response.user_handle = Some(passkey.user_handle.clone());
-    let mut change = key_change(
-        &owner,
-        &Person::new(),
-        &format!("owner@{DOMAIN}"),
-        &owner.recovery,
-        Some("pw"),
-    );
-    change.passkey = false;
-    let (rotation, registration) = rotate_start(&http, &token, &change).await;
-    // Hold the passkey's row: the key change waits to delete it, holding
-    // the account, and the sign-in, having read it, waits behind.
-    let mut hold = server.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM passkeys WHERE name = 'owner' FOR UPDATE")
-        .execute(&mut *hold)
-        .await
-        .unwrap();
-    let changing = tokio::spawn({
-        let http = Http::new(&server);
-        let token = token.clone();
-        async move {
-            let change = change;
-            rotate_finish(&http, &token, &rotation, registration, &change)
-                .await
-                .0
-        }
-    });
-    until_waiting(&server, 1).await;
-    let late = tokio::spawn({
-        let http = Http::new(&server);
-        async move {
-            http.post(
-                "/v1/account/passkey/login/finish",
-                json!({ "ceremony": started.body["ceremony"], "credential": credential }),
-            )
-            .await
-        }
-    });
-    until_waiting(&server, 2).await;
-    hold.commit().await.unwrap();
-    assert_eq!(changing.await.unwrap().status, 204);
-    let late = late.await.unwrap();
-    assert_eq!(late.status, 401, "{:?}", late.body);
-    assert_eq!(sessions_of(&server, "owner").await, 1);
 }
 
 // -- Moving home ----------------------------------------------------------
@@ -4966,7 +4560,7 @@ async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_one
         6,
         "a right proof doesn't reset the count"
     );
-    // A passkey, a PIN and a finger at most.
+    // Three ways at most.
     let four = http
         .put_as(
             "/v1/account/device-lock",
@@ -5097,8 +4691,8 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     // A key change asked by the laptop deletes every other device's share
     // and moves the laptop's to its new device key.
     let new = Person::new();
-    let change = key_change(&owner, &new, &address, &owner.recovery, Some("new pw"));
-    let (finished, _) = rotate(&http, &laptop, &change).await;
+    let change = key_change(&owner, &new, &address, &owner.recovery, "new pw");
+    let finished = rotate(&http, &laptop, &change).await;
     assert_eq!(finished.status, 204, "{:?}", finished.body);
     assert_eq!(lock_open(&http, 5, 5).await.status, 404);
     assert_eq!(lock_open(&http, 3, 3).await.status, 200);
@@ -5585,8 +5179,8 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
         recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
         ..Person::new()
     };
-    let change = key_change(&ada, &renewed, &at("ada"), &ada.recovery, None);
-    let (finished, _) = rotate(&http, &token, &change).await;
+    let change = key_change(&ada, &renewed, &at("ada"), &ada.recovery, "new pw");
+    let finished = rotate(&http, &token, &change).await;
     assert_eq!(finished.status, 204, "{:?}", finished.body);
     let (before, ada) = (ada, renewed);
     // As of an account from before the devices were noted.
@@ -6313,8 +5907,8 @@ async fn a_sign_in_naming_the_key_from_before_a_key_change_is_told_to_the_device
     let reply = http.put_as("/v1/account/session", &laptop, named).await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     let address = format!("owner@{DOMAIN}");
-    let change = key_change(&owner, &new, &address, &owner.recovery, Some("new"));
-    assert_eq!(rotate(&http, &laptop, &change).await.0.status, 204);
+    let change = key_change(&owner, &new, &address, &owner.recovery, "new");
+    assert_eq!(rotate(&http, &laptop, &change).await.status, 204);
 
     let thief = password_login_naming(&http, "owner", "new", Some(old.clone())).await;
     assert_eq!(thief.status, 200, "{:?}", thief.body);

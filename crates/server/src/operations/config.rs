@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use sha2::{Digest, Sha256};
-use webauthn_rs::prelude::Url;
+use url::Url;
 
 /// The most files a release may be allowed.
 pub(crate) const MOST_RELEASE_FILES: u32 = 1000;
@@ -138,7 +138,7 @@ pub struct Config {
     /// (`MOOSE_GROUP_MODE=shared`, the default), or one each
     /// (`per-channel`, the way back if sharing must be turned off).
     pub group_mode: moose_log::encryption::GroupMode,
-    /// Where the web app runs; passkeys are bound to its host. Defaults to
+    /// Where the web app runs. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
     /// The built web app, served at every path the API doesn't use.

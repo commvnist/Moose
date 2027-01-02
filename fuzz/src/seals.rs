@@ -171,7 +171,6 @@ pub fn sealed(data: &[u8]) {
                 }
                 let vault = VaultKey::from_bytes(KEY);
                 assert!(vault.open("item", bytes).is_err());
-                assert!(VaultKey::unwrap_with_passkey(&KEY, b"id", bytes).is_err());
                 assert!(VaultKey::unwrap_with_password(&KEY, bytes).is_err());
                 assert!(VaultKey::open_with_recovery(recovery, bytes).is_err());
                 assert!(member::open_recovery(recovery, bytes).is_none());

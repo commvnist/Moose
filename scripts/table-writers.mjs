@@ -100,7 +100,6 @@ const OWNERS = {
   move_refusals: "federation",
   moves_allowed: "account",
   network_lists: "federation",
-  passkeys: "account",
   password_requests: "account",
   peer_contact: "federation",
   peers: "federation",
