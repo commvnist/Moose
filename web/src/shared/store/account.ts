@@ -1,5 +1,6 @@
 // This browser's saved account (store.ts).
 
+import type { Carried } from "../carried";
 import type { NewKeySeen } from "../newKey";
 import type { KeptCopies } from "../recoveryCopy";
 import type { PlaceEntry } from "../levels";
@@ -257,6 +258,12 @@ export interface Saved {
   /// last signed in to the account there. Another one later: the server was
   /// set up anew. Absent until read.
   homeKey?: string;
+  /// Where the home went, once this device saw it there, and the entry of its
+  /// log that says so. Nothing goes to the old address any more.
+  moved?: { address: string; sequence: number };
+  /// What the vault held of keys as this device signed in, until the
+  /// conversations took theirs (carried.ts).
+  carried?: Partial<Carried>;
   /// The vault keys from before the account's renewals, by the number of the
   /// secret that went with each (the vault's item `secrets`).
   pastKeys?: Record<string, string>;

@@ -42,6 +42,10 @@ async function isThere(host: string): Promise<boolean> {
 /// the waits and the state of the start and of storage that the worker alone
 /// keeps make of a connection.
 export interface TransportHost {
+  /// The server went to another address, so that nothing connects here.
+  keepsAway(c: Conn): boolean;
+  /// `c` didn't get as far as being signed in.
+  notLetIn(c: Conn): void;
   storageOffline(): boolean;
   apart(place: string, session: Session, act: (session: Session) => void): boolean;
   beginStatus(session: Session): void;
@@ -100,6 +104,7 @@ export class TransportService {
     c.turnedAway = false;
     // Connected by `stored`.
     if (this.host.storageOffline()) return this.setConnection(c, "offline");
+    if (this.host.keepsAway(c)) return this.setConnection(c, "offline");
     this.setConnection(c, "connecting");
     if (way.asksFirst()) {
       if (this.entering.has(c)) return;
@@ -188,7 +193,9 @@ export class TransportService {
       c.backoff = Math.min(c.backoff * 2, 30_000);
       c.awayUntil = floor > 0 ? Date.now() + wait : 0;
       c.retryTimer = setTimeout(() => this.connect(c), wait);
-      if (!wasSignedIn) void this.lookForDoor(c);
+      if (wasSignedIn) return;
+      void this.lookForDoor(c);
+      this.host.notLetIn(c);
     };
     ws.onclose = (closed) => this.host.afterKept(() => ended(closed));
     this.endings.set(ws, () => this.host.afterKept(() => ended({ code: 1006, reason: "" })));

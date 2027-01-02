@@ -97,6 +97,7 @@ import { Publishing } from "./worker/publishing";
 import { keepUnopened, whoSends } from "./worker/unopened";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
+import { inheriting } from "./shared/carried";
 import { deletionKey, disappeared, emptied } from "./shared/deletions";
 import { copyWaits, openCopies, openCopy, passwordIn, passwordOf, sealCopies, sealCopy, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
 import { changes, clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
@@ -219,6 +220,7 @@ import { ASK_AGAIN_MS, blocked, strict, formerly, formersOf, peopleOf, shownFrie
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, storeKeptProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
 import { nameOf, setVerified, contacts, contactKey } from "./worker/verifying";
+import { closedServerSays, keepsAway, lookWhere, movedTo, setRoads, tendMove } from "./worker/moving";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { noteCode, ownCode, ownLogin, ticketByPassword, type PasswordMade } from "./worker/password";
 import { isOpenedBy, isVaultKeyOf, isVaultOwn, openVault, ownVault, saveItem, sealItems, vaultOf } from "./worker/vault";
@@ -228,6 +230,7 @@ import {
   addressOf,
   atHome as atAccountsHome,
   deviceLabel,
+  IN_BROWSER,
   devices,
   enter,
   heard,
@@ -1611,6 +1614,7 @@ function screenNow(): Screen {
     warningEnds: accountWarning() !== null && [olderWarning(), wentBackWarning()].includes(accountWarning()),
     repairable: accountWarning() === KEPT_DAMAGED ? damage : null,
     startedOver: !!listWarning && startedOver,
+    moved: movedTo(!!c?.signedIn),
     // With no community shown, Home is.
     atHome: atHome || !saved?.server,
     home,
@@ -1663,6 +1667,7 @@ function after(c: Conn) {
   if (!c.session) return;
   if (apart(c.host, c.session, (session) => afterOwn(c, session))) transport.schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
+  tendMove(c, (make) => vault.change("carried", make));
 }
 
 function afterOwn(c: Conn, session: Session) {
@@ -6650,6 +6655,7 @@ function homeScreen(): HomeScreen | null {
     passwordChanged: accountChange(saved, "password"),
     newSignIns: accountChange(saved, "sign-in"),
     renewalDue: renewalDue(),
+    browserAt: ownInfo(saved).browserAt ?? undefined,
     newKey: newKey(saved) ?? undefined,
     newCode: saved.newCode === true,
     listsChangedAt,
@@ -6677,8 +6683,9 @@ async function published(what: "account" | "profile", id: string): Promise<Respo
 async function friendAt(text: string): Promise<Found> {
   const link = parseFriendLink(typedUrl(text));
   if (!link) throw new Problem(`That isn't a friend link. They look like ${location.origin}/friend#…, and your friend finds theirs under Friends.`);
-  if (link.host !== saved!.home) throw new Problem("That person is on another server. Make an account there to write to them.");
   const there = await newestOf(link.id);
+  // A link from before this server moved names its old address.
+  if (link.host !== saved!.home && there.is !== "here") throw new Problem("That person is on another server. Make an account there to write to them.");
   if (there.is === "away") throw new Problem(NOT_REACHED);
   if (there.is !== "here" || !there.signsIn) throw new Problem("Nobody here has that friend link any more. Ask for a new one.");
   return { identity: link.id, hex: hexOf(link.id), name: personName(link.name || "Someone") };
@@ -7617,6 +7624,7 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     push();
     return;
   }
+  const carried = item === "conversations" ? saved.carried : undefined;
   const state = () =>
     JSON.stringify([
       saved![item],
@@ -7668,8 +7676,9 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
     for (const e of saved.conversations) if (!listed.has(e.conversation)) forgetKept(e.conversation);
     openListed();
+    delete saved.carried;
   }
-  if (same && state() === before) return;
+  if (same && !carried && state() === before) return;
   await persist();
   push();
 }
@@ -7682,7 +7691,7 @@ function openListed() {
   for (const e of present(saved.conversations)) {
     const key = e.conversation;
     if (saved.spaces[key] || key !== spaceKey(saved.home, e.space)) continue;
-    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [], ...(newSinceChosen(e) ? timerForNew() : {}) };
+    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [], ...inheriting(saved.carried, e.space, e.root), ...(newSinceChosen(e) ? timerForNew() : {}) };
     openSpace(key);
   }
 }
@@ -8355,7 +8364,8 @@ const heldLeaves = new Map<string, string>();
 function holdsItem(item: string): boolean {
   if (item === "profile") return !!saved?.profileKey;
   if (item === ownKey?.item) return true;
-  return item === "last-renewal" || item === "secrets" || isVaultList(item);
+  // `carried` helps whoever signs in later, and is nothing to lose sleep over.
+  return item === "last-renewal" || item === "secrets" || item === "carried" || isVaultList(item);
 }
 
 const isVaultList = (item: string) => item === "servers" || (VAULT_LISTS as string[]).includes(item);
@@ -8461,7 +8471,7 @@ function newAccount(
   vaultKey: string,
 ) {
   const host = location.host;
-  const given = { label: deviceLabel(), browser: true, vaultKey, exportKey, upload, wrapped };
+  const given = { label: deviceLabel(), browser: IN_BROWSER, vaultKey, exportKey, upload, wrapped };
   const made = JSON.parse(new_account(JSON.stringify(given), Date.now())) as Keys & { id: string; recovery: string; wraps: Wraps };
   const addedAt = Date.now();
   // An open sign-up joins no community, so its list starts empty.
@@ -9306,6 +9316,7 @@ function invitesOf(c: Conn): Invite[] {
 function graveKind(action: Action): GraveKind {
   if (action.kind === "offerCommunity") return "offer";
   if (action.kind === "nameDeputy") return action.member ? "deputy" : "noDeputy";
+  if (action.kind === "newAddress") return action.address ? "newAddress" : "sameAddress";
   return "power";
 }
 
@@ -10349,6 +10360,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         push();
         return false;
       }
+      if (request.action.kind === "newAddress" && request.action.address) {
+        const card = await homeCard();
+        if (!card) throw new Problem(NOT_REACHED);
+        request.action.serverKey = card.key;
+      }
       const action = JSON.stringify(request.action);
       const acts = (by: Opens = {}) => {
         const { failures } = c.screen;
@@ -10590,6 +10606,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "saveProfile":
       await saveProfile(request);
       return null;
+    case "closedTo":
+      return await closedServerSays();
     case "signupOpen":
       return await signupOpen();
     case "setupLinkWorks":
@@ -10638,8 +10656,11 @@ function plainly(error: unknown): string {
 /// The transport service: sockets, reconnect waits, connection closing and
 /// the private server's door probe. Its state lives in the service, not in
 /// this router.
+setRoads({ through: fetch, plain: (url, how) => globalThis.fetch(url, how), door: () => way.door });
 const transport = new TransportService({
   storageOffline: () => storageSvc.warning !== null,
+  keepsAway: (c) => keepsAway(c, () => transport.connect(c)),
+  notLetIn: (c) => void lookWhere(c),
   apart: (place, session, act) => apart(place, session, act),
   beginStatus: (session) => statuses.begin(session),
   afterKept,

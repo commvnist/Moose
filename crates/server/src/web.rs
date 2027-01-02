@@ -20,7 +20,14 @@ use crate::config::Config;
 
 /// The app's routes, or None when `config.web_dir` holds no built app.
 pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Router<S>> {
-    let dir = &config.web_dir;
+    routes_in(&config.web_dir, config.web_origin.scheme() == "https")
+}
+
+/// The routes of the app in `dir`, for a page that comes over HTTPS or not.
+pub fn routes_in<S: Clone + Send + Sync + 'static>(
+    dir: &std::path::Path,
+    https: bool,
+) -> Option<Router<S>> {
     let index = dir.join("index.html");
     if !index.is_file() {
         tracing::warn!(
@@ -58,7 +65,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
         .layer(axum::middleware::map_response(undated))
         .layer(axum::middleware::map_request(whole));
     let mut app = assets.merge(current);
-    for (name, value) in security_headers(config) {
+    for (name, value) in security_headers(https) {
         app = app.layer(SetResponseHeaderLayer::overriding(name, value));
     }
     Some(app)
@@ -108,8 +115,8 @@ async fn cache_found_assets(mut response: Response) -> Response {
 /// TLS when the page itself came over TLS. desktop/src/main.js
 /// `appHeaders` and the Android app's `AppWebViewClient.HEADERS` send the
 /// same headers on the apps' pages; change all three together.
-fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
-    let connect = if config.web_origin.scheme() == "https" {
+fn security_headers(https: bool) -> Vec<(HeaderName, HeaderValue)> {
+    let connect = if https {
         "wss: https:"
     } else {
         "ws: wss: http: https:"

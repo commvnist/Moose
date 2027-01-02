@@ -340,7 +340,7 @@ fn too_long() -> Failure {
 
 // -- Shared steps ---------------------------------------------------------
 
-fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {
+pub(crate) fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, headers);
     app.accounts
         .by_client

@@ -448,7 +448,7 @@ fn prepare(
     talk.say("Loading the backup beside what the server has now, which goes on running");
     store.write(|s| s.restoring = Some(given.backup.name.clone()))?;
     load_beside(machine, given)?;
-    let lost = make_ready(machine, to, made)?;
+    let lost = make_ready(machine, to, made, false)?;
     let files = add_files(machine, given, &lost.files)?;
 
     say_what_goes(talk, given, &lost, &files);
@@ -467,7 +467,7 @@ fn prepare(
         Some(kept.name)
     };
     // Once more, as people went on writing until the server stopped.
-    let deleted = make_ready(machine, to, made)?.files;
+    let deleted = make_ready(machine, to, made, false)?.files;
     drop_deleted(machine, &deleted)?;
     let plan = Plan {
         what: What::Restore,
@@ -560,7 +560,7 @@ fn put_aside(
     talk.say("Stopping the server");
     *stopped = true;
     run::stop(machine, true)?;
-    fill(machine, talk, given, to, basis.made)?;
+    fill(machine, talk, given, to, basis.made, false)?;
     let plan = Plan {
         what: What::Restore,
         to,
@@ -573,10 +573,16 @@ fn put_aside(
 
 /// For a first install: has the backup's messages in the new database, and its
 /// members' files in their place, before the server starts.
-pub fn into_new(machine: &Machine, talk: &Talk, given: &Given, to: SetNumber) -> Done {
+pub fn into_new(
+    machine: &Machine,
+    talk: &Talk,
+    given: &Given,
+    to: SetNumber,
+    renamed: bool,
+) -> Done {
     let made = made(machine, given)?;
     has_room_for(machine, given, 0)?;
-    fill(machine, talk, given, to, made)
+    fill(machine, talk, given, to, made, renamed)
 }
 
 /// Loads the backup into the volume of this set, which has nothing in it yet.
@@ -586,11 +592,12 @@ fn fill(
     given: &Given,
     to: SetNumber,
     made: Option<Moment>,
+    renamed: bool,
 ) -> Done {
     run::up_database(machine, &sets::project(machine, &machine.places.set(to))?)?;
     talk.say("Loading the backup");
     load_beside(machine, given)?;
-    make_ready(machine, to, made)?;
+    make_ready(machine, to, made, renamed)?;
     let files = add_files(machine, given, &HashSet::new())?;
     if files.missing > 0 {
         talk.say(&format!("{MISSING}: {}", files.missing));
@@ -698,12 +705,19 @@ fn lost(said: &str) -> Option<Lost> {
 }
 
 /// Has the server that will run ready the database beside. Can be done again.
-fn make_ready(machine: &Machine, set: SetNumber, made: Option<Moment>) -> Done<Lost> {
+/// `renamed`: under the name in this set's settings from then on.
+fn make_ready(
+    machine: &Machine,
+    set: SetNumber,
+    made: Option<Moment>,
+    renamed: bool,
+) -> Done<Lost> {
     let project = sets::project(machine, &machine.places.set(set))?;
     let made = made.map(|made| made.0.to_string());
     let args: Vec<&str> = ["after-restore", BESIDE]
         .into_iter()
         .chain(made.as_deref())
+        .chain(renamed.then_some("renamed"))
         .collect();
     let said = machine
         .docker

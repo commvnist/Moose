@@ -17,7 +17,7 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use sqlx::{PgConnection, PgPool};
 
-use super::{notices, renew};
+use super::{notices, renew, sessions};
 use crate::community::CommunityService;
 use crate::delivery::ended::{self, By, Of};
 use crate::error::{ApiError, ServerError};
@@ -32,6 +32,9 @@ const UNLISTED_DAYS: i32 = 90;
 /// dates from before: devices come back at any time, and give back what it
 /// lost.
 pub(crate) const COLLECTS_DAYS: i32 = 30;
+/// How far back a new recovery key that the password brings may be dated by
+/// the account's own devices alone: by so much they could cut its wait short.
+const SHORTENS: u64 = 24 * 60 * 60;
 /// Steps of one account a day that no way approved.
 const FREE_STEPS: usize = 20;
 
@@ -207,11 +210,13 @@ pub(crate) struct Changed {
 /// A step has the date of its making, give or take [`CLOCK_SLACK`]. Dated
 /// ahead, it would have a recovery key that waits count at once, and would
 /// keep every honest step out after it. Dated back, somebody with a recovery
-/// key that counts no more would sign as if it did. So steps from before are
+/// key that counts no more would sign as if it did, and a new one that the
+/// password brings would have waited already. So steps from before are
 /// taken only for [`COLLECTS_DAYS`] after a restore, where they go on from
-/// the chain held or take its place by a renewal; and one that counts by its
-/// date alone only where it is `backed`: somebody other than the account
-/// brings it, whose word counts (`Community` log entries go by the same).
+/// the chain held or take its place by a renewal; and one that gains by its
+/// date only where the restore can have lost it and it is `backed`: somebody
+/// other than the account brings it, whose word counts (`Community` log
+/// entries go by the same).
 /// A bot that wasn't here before has nothing that hangs on a date.
 pub(crate) async fn take(
     tx: &mut PgConnection,
@@ -262,12 +267,13 @@ pub(crate) async fn take(
     }
     let given_back = dated_back(&after, common, now)?;
     if given_back && !(before.is_none() && after.is_bot()) {
-        if !db::went_back_within(&mut *tx, COLLECTS_DAYS).await? {
+        let Some(lost) = db::lost_within(&mut *tx, COLLECTS_DAYS).await? else {
             return Err(refused(crate::community::CLOCK_MAY_BE_WRONG));
-        }
-        if !backed && hangs_on_a_date(&after, common, now)? {
+        };
+        let hanging = hang_on_dates(&after, common, now)?;
+        if !hanging.iter().all(|at| backed && lost.has(*at)) {
             return Err(refused(
-                "This change was signed with a recovery key that doesn't count any more. Somebody else who knows of it has to confirm it: try again once another member has opened the app.",
+                "This change of a recovery key, or by an old one, is from before. Somebody else who knows of it has to confirm it: try again once another member has opened the app.",
             ));
         }
     }
@@ -295,6 +301,9 @@ pub(crate) async fn take(
             false => By::Member(&account),
         };
         ended::raise(&mut *tx, Of::Lines, by).await?;
+    }
+    if let Some(name) = name.as_ref().filter(|_| renewed) {
+        sessions::end_tickets(&mut *tx, name).await?;
     }
     if renewed {
         ended::raise(&mut *tx, Of::Community, By::Member(&account)).await?;
@@ -338,27 +347,37 @@ fn dated_back(chain: &AccountState, common: usize, now: u64) -> Result<bool, Log
     Ok(first.is_some_and(|first| first.made_at.saturating_add(CLOCK_SLACK) < now))
 }
 
-/// Whether one of these steps was approved by a recovery key that counted on
-/// its date and wouldn't now.
-fn hangs_on_a_date(chain: &AccountState, common: usize, now: u64) -> Result<bool, LoginError> {
+/// The dates of those of these steps that gain by them: approved by a recovery
+/// key that counted then and wouldn't now, or bringing one that has to wait to
+/// an account that is here.
+fn hang_on_dates(chain: &AccountState, common: usize, now: u64) -> Result<Vec<u64>, LoginError> {
     let from = common.max(1);
     let steps = chain.signed();
     let Some(first) = steps.get(..from) else {
-        return Ok(false);
+        return Ok(vec![]);
     };
+    let mut hanging = vec![];
     let mut before = AccountState::replay(first).map_err(|e| wrong(&e))?;
     for signed in &steps[from..] {
         let step = step(signed)?;
         if let Ok(approver) = PublicKey::from_bytes(&step.approver) {
             let way = |at| before.which_way(&approver, at);
-            let then = way(step.made_at) == Some(WayKind::Recovery);
-            if then && way(now.max(step.made_at)).is_none() {
-                return Ok(true);
+            let gains = match way(step.made_at) {
+                Some(WayKind::Recovery) => way(now.max(step.made_at)).is_none(),
+                Some(WayKind::Password) => {
+                    common > 0
+                        && step.recovery.is_some()
+                        && step.made_at.saturating_add(SHORTENS) < now
+                }
+                None => false,
+            };
+            if gains {
+                hanging.push(step.made_at);
             }
         }
         before = before.apply(signed).map_err(|e| wrong(&e))?;
     }
-    Ok(false)
+    Ok(hanging)
 }
 
 /// Refuses more than [`FREE_STEPS`] steps a day that no way approved, so
@@ -733,3 +752,6 @@ pub(crate) async fn mark_erased(tx: &mut PgConnection, account: &[u8]) -> Result
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

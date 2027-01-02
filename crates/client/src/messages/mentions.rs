@@ -1,4 +1,4 @@
-//! Mentions in a text's body, as the app writes them: `<@{identity key in
+//! Mentions in a text's body, as the app writes them: `<@{account id in
 //! hex}>` names a member, `<@&{role id}>` a role, and `@everyone` and
 //! `@here` (whole words) their groups. The body is encrypted with the rest
 //! of the message, and the server isn't told whom it names: those are woken by
@@ -47,7 +47,7 @@ pub fn wake_hints(body: &str) -> Option<Named> {
 }
 
 /// Whether a message `sender` wrote in `channel` mentions `me`, by the
-/// rules the server wakes by: `me` named, or a role `me` holds named that
+/// rules others are woken by: `me` named, or a role `me` holds named that
 /// is mentionable or that `sender` may mention, or `@everyone` or `@here`
 /// from a sender who may mention everyone there. In a conversation any
 /// mention of `me`, `@everyone` or `@here` counts. One's own message
@@ -95,7 +95,7 @@ pub(crate) fn may_mention_everyone(
         .contains(Permissions::MENTION_EVERYONE)
 }
 
-/// 64 hex digits as 32 bytes: an identity key as mentions write it.
+/// 64 hex digits as 32 bytes: an account's id as mentions write it.
 pub fn hex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
         return None;

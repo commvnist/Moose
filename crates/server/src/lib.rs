@@ -34,7 +34,7 @@ pub mod operations;
 pub(crate) use operations::allowances;
 #[doc(hidden)]
 pub use operations::allowances::mark as counted_as;
-pub use operations::{asks, budget, card, config, health, host, limits, trouble, upkeep};
+pub use operations::{asks, budget, card, config, health, host, limits, moved, trouble, upkeep};
 pub mod presence;
 pub use presence::status;
 pub mod reports;
@@ -541,6 +541,10 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/.well-known/moose/server", get(card::card))
+        .route(
+            "/v1/holds",
+            post(moved::holds).layer(axum::extract::DefaultBodyLimit::max(moved::MOST_ASKED)),
+        )
         // Sealed sending: community requests paid with tokens, no session.
         .route(
             "/v1/sealed",

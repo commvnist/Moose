@@ -487,6 +487,43 @@ fn an_import_on_an_empty_machine_holds_wherever_it_breaks() {
     });
 }
 
+/// Under another name, which only an empty machine takes.
+#[test]
+fn an_import_goes_on_at_another_address() {
+    const NEW_NAME: &str = "chat.new.example";
+    let world = machine(|w| {
+        w.secrets.insert(NOW.into());
+        w.terminal.stdin = EXPORTED.clone();
+    });
+    let moving = |machine: &Machine| {
+        let key = from_file();
+        let asked = Asked {
+            domain: Some(NEW_NAME),
+            from: Some(From::Export(&words::Source::Dash)),
+            key_file: key.as_ref(),
+            ..Asked::default()
+        };
+        install_as(machine, &asked)
+    };
+    assert_eq!(world.run(moving).ended(), Exit::Done);
+    said(&world, "only if its owner signed this address");
+    world.with(|w| {
+        let env = settings_of(&owner(w));
+        assert_eq!(settings::get(&env, settings::DOMAIN), NEW_NAME);
+        assert_eq!(settings::get(&env, settings::PASSWORD), PASSWORD);
+        let server = w.docker.of_service(run::SERVER).unwrap();
+        assert_eq!(server.settings[settings::DOMAIN], NEW_NAME);
+    });
+
+    let there = WITH_BACKUP.another();
+    let import = |machine: &Machine| {
+        let (from, key) = (words::Source::Dash, from_file());
+        crate::export::import(machine, &[], &from, key.as_ref(), Some(NEW_NAME), &[])
+    };
+    assert_eq!(there.run(import).ended(), Exit::NotDone);
+    said(&there, "only onto a machine where none is installed");
+}
+
 fn known_good(w: &World) -> bool {
     try_known(w).good.is_some()
 }

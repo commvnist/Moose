@@ -4,14 +4,14 @@
 # the Docker and the systemd that are here. What breaks at each step of a
 # command, crates/host tests in a made-up machine.
 #
-#   sudo sh scripts/install-test.sh [install | update | power | backup | move | full-disk]...
+#   sudo sh scripts/install-test.sh [install | update | power | backup | move | address | full-disk]...
 #
 # Only for a machine that never had a server: it deletes the one it makes. Needs
 # root, systemd, Docker, and Rust for moose-host. Its releases are signed by a
 # key of its own, and MOOSE_TEST_IMAGE names a server image to use in them.
 set -eu
 cd "$(dirname "$0")/.."
-all="install update power backup move full-disk"
+all="install update power backup move address full-disk"
 [ $# -gt 0 ] || set -- $all
 for part in "$@"; do
     case " $all " in *" $part "*) ;; *) echo "There is no part $part, only: $all" >&2; exit 2 ;; esac
@@ -28,7 +28,7 @@ if [ -n "$containers" ] || [ -e /opt/moose ] || printf '%s\n' "$volumes" | grep 
     exit 1
 fi
 
-DOMAIN=chat.moose.test
+DOMAIN=chat.moose.test OTHER=new.moose.test
 HOST=/opt/moose/bin/moose-host
 WORK="$(mktemp -d /var/tmp/moose-install-test.XXXXXX)"
 wipe() {
@@ -53,7 +53,7 @@ finish() {
         docker ps -a --filter label=com.docker.compose.project=moose --format '{{.Names}} {{.Status}}' || :
     fi
     wipe
-    sed "/ $DOMAIN\$/d" /etc/hosts > "$WORK/hosts" && cat "$WORK/hosts" > /etc/hosts
+    sed "/ [a-z]*\.moose\.test\$/d" /etc/hosts > "$WORK/hosts" && cat "$WORK/hosts" > /etc/hosts
     rm -rf "$WORK"
     exit "$status"
 }
@@ -136,7 +136,8 @@ web_app() {
 }
 
 # A folder with a release's files. Its server says that it is this version, and
-# with `broken` it ends as soon as it starts.
+# with `broken` it ends as soon as it starts. Where it goes is what the test says,
+# as only an owner's app could sign it.
 release() { # release <version> [broken]
     folder="$WORK/$1" out="$WORK/image"
     mkdir -p "$folder" "$out"
@@ -149,6 +150,7 @@ release() { # release <version> [broken]
     cat > "$out/moosed" <<MOOSED
 #!/bin/sh
 ${2:+[ "\$1" != serve ] || exit 1}
+[ "\$1" != where-to ] || [ -z "\$MOOSE_TEST_MOVES" ] || { echo "moved \$MOOSE_TEST_MOVES"; exit 0; }
 [ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
 echo "moosed $1"
 MOOSED
@@ -383,6 +385,54 @@ test_move() {
     ok "imported on a machine that had nothing"
 }
 
+# What the closed server answers at a path: the code, and what it says in base64.
+answers() { curl -sk --max-time 5 -o "$WORK/answer" -w '%{http_code} ' "https://$DOMAIN$1"; base64 -w 0 < "$WORK/answer"; }
+stays_closed() { # stays_closed <when>
+    for i in $(seq 60); do
+        [ "$(answers /v1/moved)" != "200 $moves" ] || break
+        sleep 1
+    done
+    [ "$(answers /v1/moved)" = "200 $moves" ] || fail "$1, it says $(answers /v1/moved), and not where it went"
+    [ "$(answers /v1/signup)" = "503 $moves" ] || fail "$1, it answers as a server would: $(answers /v1/signup)"
+    [ "$(curl -sk -o /dev/null -w '%{http_code}' "https://$DOMAIN/")" = 200 ] || fail "$1, it has no page"
+    left="$(docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -e '^moosed' -e '^postgres' -e '^livekit' || :)"
+    [ -z "$left" ] || fail "$1, this still runs: $left"
+}
+test_address() {
+    moves="$(printf 'the new address, signed' | base64 -w 0)"
+    have_server
+    says "at the old address"
+    printf 'services:\n  moosed:\n    environment:\n      MOOSE_TEST_MOVES: "%s"\n' "$moves" > /opt/moose/moves.yaml
+    echo "COMPOSE_FILE=compose.yaml:moves.yaml" >> /opt/moose/.env
+    does moose start
+    runs 90.0.0 "at the old address"
+    does moose export --close "$WORK/goes"
+    case "$said" in *"--new-address <domain>"*) ;; *) fail "export doesn't say how it goes on: $said" ;; esac
+    stays_closed "closed"
+    refuses "another machine" moose start
+    does systemctl start moose-tick.service
+    stays_closed "a minute later"
+    docker ps -q --filter label=com.docker.compose.project=moose | xargs docker kill > /dev/null
+    does systemctl start moose-tick.service
+    stays_closed "after everything was killed"
+    ok "the old address says where it went, and nothing else"
+
+    typed "$DOMAIN\n" "moose uninstall --delete-data"
+    [ "$ended" = 0 ] || fail "uninstall --delete-data: $said"
+    [ ! -e /opt/moose ] || fail "something of it is left: $(ls -a /opt/moose)"
+    input="$WORK/goes"
+    does env MOOSE_SOURCE="$WORK/90.1.0" sh "$WORK/90.1.0/install.sh" import - --key-file "$WORK/key" --new-address "$OTHER"
+    input="" was="$DOMAIN" DOMAIN="$OTHER"
+    runs 90.1.0 "at the old address"
+    [ "$(sql "SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'domain'")" = "$OTHER" ] || fail "its database has another name"
+    grep -qx "MOOSE_DOMAIN=$OTHER" /opt/moose/.env || fail "its settings have another name"
+    does moose backup
+    does moose update
+    keeps_secrets
+    DOMAIN="$was"
+    ok "imported at another address"
+}
+
 test_full_disk() {
     wipe
     truncate -s 8G "$WORK/disk"
@@ -424,7 +474,7 @@ release 90.0.0
 release 90.1.0
 release 90.2.0 broken
 address="$(ip -4 route get 192.0.2.1 2> /dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
-echo "${address:-127.0.0.1} $DOMAIN" >> /etc/hosts
+for name in "$DOMAIN" "$OTHER"; do echo "${address:-127.0.0.1} $name" >> /etc/hosts; done
 ok "three releases are made"
 
 for part in "$@"; do
@@ -434,6 +484,7 @@ for part in "$@"; do
         power) test_power ;;
         backup) test_backup ;;
         move) test_move ;;
+        address) test_address ;;
         full-disk) test_full_disk ;;
     esac
 done

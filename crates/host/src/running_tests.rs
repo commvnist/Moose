@@ -58,6 +58,9 @@ const COMPOSE: &str = "services:
     image: ${MOOSE_IMAGE:?it}
     bots: ${MOOSE_BOTS:-false}
     private: ${MOOSE_PRIVATE:-false} ${MOOSE_DOOR:?it} ${MOOSE_DOOR_BEFORE:-}
+  closed:
+    image: ${MOOSE_IMAGE:?it}
+    profiles: [closed]
   caddy:
     image: caddy:2
     private: ${MOOSE_PRIVATE:-false} ${MOOSE_DOOR:?it} ${MOOSE_DOOR_BEFORE:-}
