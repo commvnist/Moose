@@ -1737,19 +1737,19 @@ impl CommunityService {
                 .and_then(|to| PublicKey::from_bytes(to).ok()),
             _ => None,
         };
-        if let Some(key) = concerned {
-            if let Some(why) = crate::operator::shut_out(&self.pool, &key).await? {
-                let offers = matches!(entry.change, Some(Change::SetCommunity(_)));
-                let refusal = match relay {
-                    Some(_) => self.put_off(signed, now).await,
-                    None if offers => ApiError::new(
-                        ErrorCode::NotPermitted,
-                        "Their account on this server is suspended or was deleted, so you can't offer them the community.",
-                    ),
-                    None => ApiError::new(ErrorCode::NotPermitted, why.message),
-                };
-                return Err(refusal.into());
-            }
+        if let Some(key) = concerned
+            && let Some(why) = crate::operator::shut_out(&self.pool, &key).await?
+        {
+            let offers = matches!(entry.change, Some(Change::SetCommunity(_)));
+            let refusal = match relay {
+                Some(_) => self.put_off(signed, now).await,
+                None if offers => ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "Their account on this server is suspended or was deleted, so you can't offer them the community.",
+                ),
+                None => ApiError::new(ErrorCode::NotPermitted, why.message),
+            };
+            return Err(refusal.into());
         }
         let hash = community::entry_hash(signed);
         let accepted = pb::EntryAccepted {
@@ -1904,6 +1904,14 @@ impl CommunityService {
             })
             .await
         {
+            // By a rule of this server's own, as for the steps it brings, which
+            // no app can know (put_off).
+            Err(Failure::Refused(e))
+                if !own && !matches!(e.code, ErrorCode::RateLimited | ErrorCode::StaleHead) =>
+            {
+                self.remember_refused(hash, now);
+                Err(put_off_for_now().into())
+            }
             Err(Failure::Refused(e)) => Err(e.into()),
             Ok(Appended { dropped, steps }) => {
                 self.count(c, signed, voucher, &applied.effect, now);

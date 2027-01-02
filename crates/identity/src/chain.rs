@@ -716,6 +716,16 @@ impl AccountState {
         self.gone.contains_key(key)
     }
 
+    /// When the step is dated that took `key` off.
+    pub fn removed_at(&self, key: &PublicKey) -> Option<u64> {
+        if !self.was_device(key) || self.device(key).is_some() {
+            return None;
+        }
+        let removes = |step: &AccountStep| step.remove.iter().any(|r| r == key.as_bytes());
+        let steps = self.steps.iter().rev().filter_map(|s| open(s).ok());
+        { steps }.find(removes).map(|step| step.made_at)
+    }
+
     /// Every device that is listed now or was.
     pub fn devices_ever(&self) -> impl Iterator<Item = &PublicKey> {
         self.devices.keys().chain(self.gone.keys())

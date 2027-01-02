@@ -9,7 +9,7 @@
 use std::sync::atomic::Ordering;
 
 use moose_crypto::keys::PublicKey;
-use moose_identity::chain::AccountState;
+use moose_identity::chain::{AccountState, CLOCK_SLACK};
 use moose_log::community::{self, Community, Effect, EntryError, Invite};
 use moose_log::permissions::Permissions;
 use moose_log::wait;
@@ -19,6 +19,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::account::steps::{self, Changed, LoginError, Taken};
 use crate::allowances::{Allowance, Wait, What};
+use crate::db;
 
 use super::{
     ApiError, CommunityService, Failure, PendingAppend, ServerError, Stamp, backs, gone_from,
@@ -114,6 +115,30 @@ pub(super) async fn take_brought(
         }
     }
     Ok(new)
+}
+
+/// Refuses an entry brought by somebody else that a device of `signer` signed
+/// which their account here has no more, even where the log is behind. After a
+/// restore such entries may be from before it left, as they say.
+async fn check_given_device(
+    tx: &mut PgConnection,
+    signer: &PublicKey,
+    entry: &pb::CommunityEntry,
+) -> Result<(), Failure> {
+    let device = PublicKey::from_bytes(&entry.device).map_err(|_| ApiError::malformed())?;
+    let held = steps::of(&mut *tx, signer).await?;
+    let Some(left) = held.and_then(|chain| chain.removed_at(&device)) else {
+        return Ok(());
+    };
+    let from_before = entry.created_at <= left.saturating_add(CLOCK_SLACK);
+    if from_before && db::went_back_within(&mut *tx, steps::COLLECTS_DAYS).await? {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::NotPermitted,
+        "The device that made this change isn't on its account any more.",
+    )
+    .into())
 }
 
 impl CommunityService {
@@ -239,6 +264,9 @@ impl CommunityService {
     ) -> Result<Option<Changed>, Failure> {
         let entry = pb::CommunityEntry::decode(append.signed.body.as_slice())
             .map_err(|_| ApiError::malformed())?;
+        if append.submitted.is_none() {
+            check_given_device(tx, append.signer, &entry).await?;
+        }
         let steps = match entry.change {
             Some(Change::Account(account)) => Some(account),
             Some(Change::Join(join)) => Some(pb::Account {

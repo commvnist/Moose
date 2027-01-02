@@ -2,7 +2,7 @@
 //
 // A service is a top-level module of crates/server/src (`account`, `community`,
 // `delivery`, ...). A file in a service's directory belongs to that service
-// (`account/signin.rs` is `account`). SQL under crates/server/migrations is
+// (`account/steps.rs` is `account`). SQL under crates/server/migrations is
 // the historical `migrations` writer and is pinned separately in
 // HISTORICAL_SQL, so a new migration that writes another table must be
 // deliberate too.
@@ -33,10 +33,7 @@ const MIGRATIONS = fileURLToPath(new URL("../crates/server/migrations/", import.
 
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
-const DYNAMIC_TABLES = {
-  // account/signin.rs: renewing a sign-in moves its notices and seen marks.
-  "account/signin.rs": ["account_notices", "account_notices_seen"],
-};
+const DYNAMIC_TABLES = {};
 
 /// Every SQL table and the one service that owns its writes.
 const OWNERS = {
@@ -46,10 +43,12 @@ const OWNERS = {
   slow_turns: "delivery",
   read_passes: "media",
   account_admissions: "account",
+  account_chains: "account",
   account_notices: "account",
   account_notices_seen: "account",
   account_sessions: "account",
   account_settings: "directory",
+  account_steps: "account",
   account_wraps: "account",
   attestations: "community",
   ban_prefixes: "community",
@@ -75,15 +74,12 @@ const OWNERS = {
   home_accounts: "account",
   host_asks: "operations",
   host_troubles: "operations",
-  identities: "directory",
-  identity_rotations: "account",
   inbox_contacts: "directory",
   inbox_items: "directory",
   key_packages: "delivery",
   keyring_answers: "delivery",
   link_messages: "account",
   link_relays: "account",
-  listed_devices: "directory",
   lost_entries: "community",
   media_usage: "media",
   member_presence: "community",
@@ -95,7 +91,6 @@ const OWNERS = {
   push_vapid: "notify",
   push_waiting: "notify",
   push_wakes: "notify",
-  removed_devices: "account",
   report_copies: "reports",
   report_keys: "reports",
   reports: "reports",
@@ -103,10 +98,10 @@ const OWNERS = {
   server_key: "operations",
   server_settings: "db",
   sign_in_places: "account",
-  signed_out_devices: "account",
   spaces: "community",
   spent_tokens: "delivery",
   tokens_ended: "delivery",
+  tickets: "account",
   token_key: "delivery",
   vault_pieces: "account",
   vault_versions: "account",
@@ -142,14 +137,12 @@ const SHARED = {
     owner: "delivery",
     others: {
       account: "operator deletion clears pacing",
-      community: "space and member removal cascades",
     },
   },
   commit_senders: {
     owner: "delivery",
     others: {
       account: "operator deletion clears senders",
-      community: "space and member removal cascades",
     },
   },
   file_sets: {
