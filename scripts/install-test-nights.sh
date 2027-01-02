@@ -49,7 +49,8 @@ sed '$d' deploy/install.sh > "$WORK/install.sh"
 unset MOOSE_RELEASE MOOSE_SOURCE MOOSE_IMAGE
 MOOSE_DIR="$WORK/stack"
 . "$WORK/install.sh"
-SIGNERS="releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")
+SIGNERS="# Needed: 1
+releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")
 "
 CRON="$WORK/cron-backup" ASKED_CRON="$WORK/cron-asked"
 if [ -d /run/systemd/system ]; then is_nightly_on() { [ -s "$CRON" ]; }; asks_on() { [ -s "$ASKED_CRON" ]; }; fi

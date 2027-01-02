@@ -21,6 +21,20 @@ release "$WORK/r2" 99.1.0 "$WORK/key" "$WORK/key"
 release "$WORK/r3" 99.2.0 "$WORK/key" "$WORK/key" "$WORK/new-key"
 release "$WORK/r4" 99.3.0 "$WORK/new-key" "$WORK/new-key"
 release "$WORK/old" 98.0.0 "$WORK/key" "$WORK/key"
+# As a release is once a second key has to sign.
+sign_second() { # sign_second <folder> <key>
+    cp "$1/SHA256SUMS" "$WORK/to-sign"
+    rm -f "$WORK/to-sign.sig"
+    ssh-keygen -Y sign -q -f "$2" -n moose-release "$WORK/to-sign" 2>/dev/null
+    cp "$WORK/to-sign.sig" "$1/SHA256SUMS.sig2"
+}
+takes_two() { # takes_two <folder>: whether a script that wants both keys takes it
+    sed -e '/^main "\$@"$/d' -e 's/^# Needed: 1$/# Needed: 2/' "$WORK/r3/install.sh" > "$WORK/two.sh"
+    (MOOSE_DIR="$WORK/two" MOOSE_RELEASE="$1" && export MOOSE_DIR MOOSE_RELEASE && mkdir -p "$WORK/two" && . "$WORK/two.sh" && get_release newest) > "$WORK/outs" 2>&1
+}
+cp -r "$WORK/r2" "$WORK/by-two" && sign_second "$WORK/by-two" "$WORK/new-key"
+cp -r "$WORK/r2" "$WORK/by-one-twice" && sign_second "$WORK/by-one-twice" "$WORK/key"
+check "where two keys are needed, one signature is not enough, nor one key twice" "takes_two '$WORK/by-two' && ! takes_two '$WORK/r2' && ! takes_two '$WORK/by-one-twice' && grep -q 'signed twice by one key' '$WORK/outs'"
 cp -r "$WORK/r2" "$WORK/bad-script" && sed -i "2i touch '$WORK/ran'" "$WORK/bad-script/install.sh"
 cp -r "$WORK/r2" "$WORK/bad-image" && cp "$WORK/r1/moose-image-linux-amd64.tar.gz" "$WORK/bad-image"
 cp -r "$WORK/r2" "$WORK/grown" && echo '# more' >> "$WORK/grown/install.sh"
@@ -32,8 +46,10 @@ refused() { # refused <what> <why> <folder> [<argument of update>]
 }
 # Checking a release by hand, against a checkout that trusts this test's key.
 mkdir -p "$WORK/checkout/scripts" "$WORK/checkout/deploy" "$WORK/files"
-cp scripts/verify-release.sh "$WORK/checkout/scripts"
-echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")" > "$WORK/checkout/deploy/release-signers"
+cp scripts/verify-release.sh scripts/release-lib.sh "$WORK/checkout/scripts"
+cp RELEASES "$WORK/checkout"
+echo "# Needed: 1
+releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")" > "$WORK/checkout/deploy/release-signers"
 verifies() { # verifies <version> <file besides those of every release>...
     rm -rf "$WORK/files" && mkdir "$WORK/files"
     printf 'Moose v%s\ncommit 0\n' "$1" > "$WORK/files/RELEASE"
