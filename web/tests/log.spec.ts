@@ -335,10 +335,10 @@ test("what can't be shown is tried again by every button that says so, and shows
   // The app itself.
   const starts = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.starts);
   const before = await starts();
-  const server = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.server);
-  await set({ server: { ...server, name: null } });
+  const strict = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.strict);
+  await set({ strict: null });
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
-  await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ server }));
+  await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ strict }));
   // What the worker runs goes on: started again, it would all run twice.
   expect(await starts()).toBe(before);
 });

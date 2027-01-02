@@ -268,7 +268,7 @@ test("an invite to another server opens that server's page with the name suggest
   };
   await open(page, "/", true);
   await (await pastes(page)).getByRole("button", { name: "Open b.example" }).click();
-  await expect.poll(() => told(page)).toEqual(["signed in", `open ${link}`]);
+  await expect.poll(() => told(page)).toEqual(["called Book club", "signed in", `open ${link}`]);
   const website = await context.newPage();
   await open(website, "/", true, false);
   const way = (await pastes(website)).getByRole("link", { name: "Open b.example in a new tab" });

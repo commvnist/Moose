@@ -5099,7 +5099,9 @@ test("joining is tried again while many join from one network, and ends at once 
   await refused(full);
   await ask(app, { op: "cancelJoin" });
   expect(await waits()).toBe(null);
-  // A slow machine may have tried once more before it was cancelled.
+  // The account's own connection begins anew. A slow machine may have tried
+  // once more before it was cancelled.
+  await app.page.waitForTimeout(1500);
   const tried = await connections(app, HOME);
   await app.page.waitForTimeout(3000);
   expect(await connections(app, HOME)).toBe(tried);

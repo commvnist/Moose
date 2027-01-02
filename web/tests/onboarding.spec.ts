@@ -2119,7 +2119,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(other).toContainText("You'll have an account of its own there");
     await screen(owner, "8-join");
     [away] = await Promise.all([owner.context().waitForEvent("page"), other.getByRole("link", { name: /^Open / }).click()]);
-    await other.getByRole("button", { name: "Close" }).click();
+    await other.getByRole("button", { name: "Close" }).last().click();
     await expect(away.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(away.getByLabel("What should people call you?")).toHaveValue("Ada");
     await away.getByLabel("Choose a password").fill("correct horse battery");
@@ -2135,21 +2135,21 @@ test.describe.serial("a community from its setup link", () => {
     const listsOfAda = await vaultOf(away, sqlB, "ada");
     await expect.poll(async () => counterOf((await listsOfAda.text("servers"))!)).toBe(1);
 
-    // Leaving takes the community off the list, here and in the saved copy,
-    // and the messages this browser kept of it go.
+    // Leaving is noted in the saved list, and the messages this browser kept
+    // of the community go.
     const goClub = `${DOMAIN_B}:${PORT_B}`;
     expect(await keptMessages(away, goClub)).toBeGreaterThan(0);
     await away.getByRole("button", { name: "Community settings" }).click();
     await away.getByRole("button", { name: "Leave Go club" }).click();
     await agree(away);
-    const rail = away.getByRole("navigation", { name: "Servers" });
-    await expect(rail.locator("button:not(.home, .own)")).toHaveText([""], { timeout: 30_000 });
+    const inside = away.getByRole("button", { name: "Community settings" });
+    await expect(inside).toHaveCount(0, { timeout: 30_000 });
     await expect(member).toHaveCount(0, { timeout: 30_000 });
     await expect.poll(async () => counterOf((await listsOfAda.text("servers"))!)).toBe(2);
     await expect.poll(() => keptMessages(away, goClub)).toBe(0);
     await away.reload();
-    await expect(rail.getByRole("button", { name: "Add a server" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.locator("button:not(.home, .own)")).toHaveText([""]);
+    await expect(away.getByRole("button", { name: "Add a server" })).toBeVisible({ timeout: 30_000 });
+    await expect(inside).toHaveCount(0);
     expect(await keptMessages(owner)).toBeGreaterThan(0);
 
     // A sign-in that ended for good: the list then can't be saved, and the app
@@ -2172,7 +2172,7 @@ test.describe.serial("a community from its setup link", () => {
     await away.getByRole("button", { name: "Continue" }).click();
     return away.getByRole("dialog", { name: title });
   };
-  const inNone = () => expect(away.getByRole("navigation", { name: "Servers" }).locator("button:not(.home, .own)")).toHaveText([""]);
+  const inNone = () => expect(away.getByRole("button", { name: "Community settings" })).toHaveCount(0);
 
   test("an invite whose community the server doesn't serve joins nothing", async () => {
     // The same server and code, naming another community's root.

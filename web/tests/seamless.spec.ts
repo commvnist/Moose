@@ -507,11 +507,11 @@ test("a quiet month in a group brings no security notice but the questions meant
         for (const who of there) await shot(people[who], `2-day-${world.day}-${place.name.replaceAll(" ", "-")}-${who}`);
       }
     };
+    const code = await accountCode(ada);
     world.watching = true;
     await together(all);
 
     await world.goTo(2);
-    const code = await accountCode(ada);
     const phone = await a.person("Ada's phone", { phone: true });
     await phone.goto(a.origin);
     await phone.getByLabel("Your name here").fill("ada");
