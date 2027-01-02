@@ -22,6 +22,9 @@ use std::{
 
 /// Whether a container gets well.
 pub type Healthy = Arc<dyn Fn(&Container) -> bool + Send + Sync>;
+/// What a container does to the databases as it starts, such as bringing them
+/// up to its own version.
+pub type Starts = Arc<dyn Fn(&Container, &mut BTreeMap<String, Vec<u8>>) + Send + Sync>;
 /// What a program in a container answers; None lets the next one try.
 pub type Answers = Arc<dyn Fn(&[&str], &[u8]) -> Option<Done<String>> + Send + Sync>;
 
@@ -59,6 +62,7 @@ pub struct Dockers {
     /// By name: what is in each.
     pub databases: BTreeMap<String, Vec<u8>>,
     pub healthy: Healthy,
+    pub starts: Starts,
     pub answers: Vec<Answers>,
     pub(super) made: u64,
 }
@@ -78,6 +82,7 @@ impl Dockers {
             volumes: BTreeSet::new(),
             databases: BTreeMap::new(),
             healthy: Arc::new(|_| true),
+            starts: Arc::new(|_, _| {}),
             answers: Vec::new(),
             made: 0,
         }
@@ -125,6 +130,7 @@ impl Dockers {
             .map(|(id, _)| id.clone())
     }
     fn run(&mut self, at: usize, now: Moment) {
+        (self.starts)(&self.containers[at], &mut self.databases);
         let well = (self.healthy)(&self.containers[at]);
         let part = &mut self.containers[at].part;
         (part.running, part.started) = (true, Some(now));
@@ -697,6 +703,23 @@ impl Databases for MadeUp {
                 ));
             }
             w.docker.databases.insert(name.to_string(), Vec::new());
+            Ok(())
+        })
+    }
+    fn copy(&self, from: &str, to: &str) -> Done {
+        self.database(&format!("copy {from} to {to}"), |w| {
+            if w.disk.full {
+                return Err(Fault::new(Kind::Full, "No space left on the disk"));
+            }
+            let content = w.docker.databases.get(from).cloned();
+            let content = content.ok_or_else(|| no_database(from))?;
+            if w.docker.databases.contains_key(to) {
+                return Err(Fault::new(
+                    Kind::There,
+                    format!("The database {to} is there already"),
+                ));
+            }
+            w.docker.databases.insert(to.to_string(), content);
             Ok(())
         })
     }

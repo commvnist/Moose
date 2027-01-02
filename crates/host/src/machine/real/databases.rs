@@ -52,6 +52,15 @@ pub(super) fn rename_sql(pairs: &[(&str, &str)]) -> Done<String> {
     Ok(sql + "COMMIT;\n")
 }
 
+/// The server's own files are copied, which is as quick as the disk.
+pub(super) fn copy_sql(from: &str, to: &str) -> Done<String> {
+    let (from, to) = (plain(from)?, plain(to)?);
+    Ok(format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{from}' AND pid <> pg_backend_pid();\n\
+         CREATE DATABASE {to} TEMPLATE {from} STRATEGY FILE_COPY;\n"
+    ))
+}
+
 impl RealDatabases {
     fn container(&self) -> Done<String> {
         let parts = self.docker.parts()?.into_iter();
@@ -139,6 +148,9 @@ impl Databases for RealDatabases {
             ));
         }
         self.first(&format!("CREATE DATABASE {};", plain(name)?))
+    }
+    fn copy(&self, from: &str, to: &str) -> Done {
+        self.first(&copy_sql(from, to)?)
     }
     fn load(&self, name: &str) -> Done<Box<dyn Out>> {
         let args = [

@@ -189,14 +189,16 @@ pub enum What {
 pub enum Step {
     /// All is prepared, and the old set still runs.
     Begun,
-    /// Only for a restore: the server stops.
+    /// Only where the database changes: the server stops.
     Stopped,
-    /// Only for a restore: the databases change names.
+    /// Only where the database changes: the databases change names.
     Swapped,
     /// `current` shows the new set.
     Placed,
     /// The containers are made anew, and have to get well.
     Started,
+    /// It is well inside, and people are let in.
+    Opened,
     /// It is well. From here on a change is finished, before here it is undone.
     Stays,
 }
@@ -210,21 +212,38 @@ pub struct Change {
     pub to: SetNumber,
     pub step: Step,
     pub began: Moment,
-    /// Only for a restore. Which of these there are is asked of PostgreSQL.
+    /// Where the server goes on with another database: for a restore, and for
+    /// another version, which goes on with a copy. Which of these there are is
+    /// asked of PostgreSQL.
     #[serde(default)]
     pub databases: Option<Swap>,
+    /// The server answered over HTTPS before, and has to again.
+    #[serde(default)]
+    pub https: bool,
     /// How often it was tried to end it.
     #[serde(default)]
     pub tries: Option<Tries>,
 }
 
-/// The databases of a restore.
+/// The databases of such a change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Swap {
-    /// What the backup was loaded into.
+    /// What the backup is loaded into, or the copy goes to.
     pub beside: String,
     /// What the server's own is called once the other took its name.
     pub before: String,
+}
+
+/// What the run each minute started by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Nights {
+    /// When it last looked for a new version at night.
+    pub last: Option<Moment>,
+    /// How many nights in a row a call put it off.
+    pub put_off: u32,
+    /// When a backup was last made because its owner pressed the button.
+    pub button: Option<Moment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +259,8 @@ pub struct State {
     /// from the releases' page.
     pub newest_ran: Option<Version>,
     pub held: Option<Hold>,
+    /// The highest number a change gave to a set.
+    pub highest: u32,
     /// None: its owner wasn't asked yet.
     pub auto_update: Option<bool>,
     pub seen: Vec<Seen>,
@@ -247,6 +268,7 @@ pub struct State {
     /// The newest version that was tried and didn't get well.
     pub update_failed: Option<Version>,
     pub backup: Backups,
+    pub nights: Nights,
     /// Restarts of parts that are stuck, by service.
     pub tries: BTreeMap<String, Tries>,
     /// What the next person at the keyboard is told, once.

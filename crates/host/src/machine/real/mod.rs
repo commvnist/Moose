@@ -92,6 +92,21 @@ struct RealClock {
     stop: Stop,
 }
 
+/// +0530 in seconds.
+fn ahead_of(zone: &str) -> Option<i64> {
+    let zone = zone.trim();
+    let (sign, digits) = match zone.split_at_checked(1)? {
+        ("+", digits) => (1, digits),
+        ("-", digits) => (-1, digits),
+        _ => return None,
+    };
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: i64 = digits.parse().ok()?;
+    Some(sign * (number / 100 * 3_600 + number % 100 * 60))
+}
+
 impl Clock for RealClock {
     fn now(&self) -> Moment {
         let seconds = |gone: Duration| i64::try_from(gone.as_secs()).unwrap_or(i64::MAX);
@@ -110,6 +125,12 @@ impl Clock for RealClock {
             boot,
             seconds: seconds.ok_or_else(|| Fault::damaged("/proc/uptime has no number"))?,
         })
+    }
+    fn ahead(&self) -> Done<i64> {
+        let said = program::Program::new("date", ["+%z"])
+            .limit(Duration::from_secs(10))
+            .text(&self.stop, 100)?;
+        ahead_of(&said).ok_or_else(|| Fault::damaged("date +%z says no time zone"))
     }
     fn sleep(&self, how_long: Duration) -> Done {
         let end = std::time::Instant::now() + how_long;

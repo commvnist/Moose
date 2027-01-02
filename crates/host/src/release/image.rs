@@ -64,7 +64,8 @@ impl Releases<'_> {
         }
     }
 
-    fn flush_images(&self) -> Done {
+    /// Has the disk hold what Docker holds.
+    pub fn flush_images(&self) -> Done {
         let files = &self.machine.files;
         files.flush_disk(&self.machine.docker.about()?.folder)?;
         if files.look(Path::new(CONTAINERD))?.is_some() {
