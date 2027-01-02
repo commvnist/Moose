@@ -169,9 +169,6 @@ services:
     <<: *rights
     image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
-    depends_on:
-      valkey:
-        condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
       LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"

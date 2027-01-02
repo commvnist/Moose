@@ -3927,8 +3927,8 @@ offer_updates() {
     fi
 }
 
-# The call server notes each call in Valkey while someone is in it.
-is_in_call() { [ "$(docker exec "$(container valkey)" valkey-cli --raw hlen rooms 2>/dev/null)" -gt 0 ] 2>/dev/null; }
+# The server asks its call server. Where it can't, nobody counts as in one.
+is_in_call() { docker exec "$(container moosed | head -n 1)" /usr/local/bin/moosed in-call > /dev/null 2>&1; }
 
 # Whether a call puts a new version off for another night, which is noted. Not
 # for ever: one device left in a call would keep the server as it is for good.

@@ -17,7 +17,6 @@
 //! of themselves (`call_presence`). Who can hear and be heard is decided in
 //! the apps, whose messages about their keys go through this server either way.
 
-pub mod crashed_calls;
 pub mod tickets;
 
 use std::sync::Arc;
@@ -185,8 +184,6 @@ pub struct Calls {
     livekit: Option<LiveKit>,
     /// Calls may be held on other servers (`MOOSE_FEDERATED_CALLS`).
     federated: bool,
-    /// Who a crashed LiveKit still lists.
-    pub crashed: crate::crashed_calls::Crashed,
     rechecks: tokio::sync::mpsc::Sender<Recheck>,
     waiting: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Recheck>>>,
     /// Whether LiveKit was out of reach when last checked (health.rs).
@@ -224,7 +221,6 @@ impl Calls {
                     .build()
                     .expect("an HTTP client"),
             }),
-            crashed: Default::default(),
             rechecks,
             waiting: std::sync::Mutex::new(Some(waiting)),
             outage: crate::health::Outage::default(),
@@ -669,6 +665,14 @@ impl Calls {
         Ok(pb::Voice { rooms })
     }
 
+    /// Whether somebody is in a call this server's LiveKit holds.
+    pub async fn somebody_in_a_call(&self) -> Result<bool, CallError> {
+        let listed = self.api("ListRooms", None, json!({})).await?;
+        let mut rooms = listed["rooms"].as_array().into_iter().flatten();
+        // Twirp's names; a room is empty for a while after its last one left.
+        Ok(rooms.any(|room| room["num_participants"].as_u64().is_some_and(|n| n > 0)))
+    }
+
     /// Asks for `space`'s rooms (or only `channel`'s) to be read again and
     /// checked against its log: asked after an entry is ordered there, and
     /// on joining a call, and on LiveKit's webhook. Never waits; a full queue
@@ -792,9 +796,6 @@ impl Calls {
         let now = crate::gateway::now_seconds();
         let mut kept = Vec::new();
         for value in listed["participants"].as_array().into_iter().flatten() {
-            if self.crashed.gone(&room, value) {
-                continue;
-            }
             let participant = read_participant(value);
             let ended = match &participant {
                 Some(p) => shut_out(&mut tx, community, &p.identity)
@@ -1050,7 +1051,6 @@ impl Calls {
                 }
             }
         });
-        let crashed = crate::crashed_calls::spawn(app.clone());
         let sweep = keep_running("reading calls", move || {
             let app = app.clone();
             async move {
@@ -1066,7 +1066,7 @@ impl Calls {
                 }
             }
         });
-        vec![recheck, settle, crashed, sweep]
+        vec![recheck, settle, sweep]
     }
 }
 
