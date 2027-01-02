@@ -5068,10 +5068,12 @@ test("joining is tried again while many join from one network, and ends at once 
   const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
   const waits = () => app.worker.evaluate(() => (globalThis as any).inside.conn?.screen.joinWaits ?? null);
   const refused = async (message: string) => {
+    // Its own connection ends, not one begun as it said so.
+    const nth = (await connections(app, HOME)) - 1;
     await says(app, HOME, { space: "", events: [{ type: "failed", channel: null, message, unsent: null }] });
     await app.worker.evaluate(
-      (from) => (globalThis as any).sockets.findLast((s: any) => s.host === from).onclose?.({ code: 1005, reason: "" }),
-      HOME,
+      ([from, n]) => (globalThis as any).sockets.filter((s: any) => s.host === from)[n].onclose?.({ code: 1005, reason: "" }),
+      [HOME, nth] as const,
     );
   };
   const card = (there: boolean) =>

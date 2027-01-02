@@ -321,44 +321,32 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
 #[tokio::test]
 async fn nobody_waits_for_tokens_that_never_come() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
+    // Texts and deletions: asking for a names key says nothing of either.
     let sealed = |app: &App| {
         let texts = app.sent.iter().filter_map(|r| match r {
-            Request::SendMessage(m) => Some(m.payment.is_some()),
+            Request::SendMessage(m) if !m.control => Some(m.payment.is_some()),
             _ => None,
         });
         texts.collect::<Vec<_>>()
     };
-    let mut round = 0;
-    let mut app = loop {
-        round += 1;
-        let mut app = App::joining(&server, &Person::new()).await;
-        say(
-            &mut owner_app,
-            general,
-            &format!("hello {round}"),
-            [&mut app],
-        )
-        .await;
-        app.engine.set_sealed_sending(true);
-        app.sent.clear();
-        // As many as one request for tokens pays for. Texts of this round
-        // alone, as those of the one before were heard already.
-        for text in ["one", "two", "three", "four"] {
-            let text = format!("{text} {round}");
-            say(&mut app, general, &text, [&mut owner_app]).await;
-        }
-        assert_eq!(sealed(&app), [true; 4]);
-        // At a random moment within minutes each app asks for some to spare:
-        // with those this one would wait for none.
-        let asks = |r: &&Request| matches!(r, Request::GetSendTokens(_));
-        if app.sent.iter().filter(asks).count() == 1 {
-            break app;
-        }
-    };
+    let mut app = App::joining(&server, &Person::new()).await;
+    say(&mut owner_app, general, "hello", [&mut app]).await;
+    app.engine.set_sealed_sending(true);
+    say(&mut app, general, "one", [&mut owner_app]).await;
+    assert_eq!(sealed(&app).last(), Some(&true));
+    let one = app.events.iter().find_map(|e| match e {
+        Event::Message(m) if m.text == "one" => Some((m.id, m.reference)),
+        _ => None,
+    });
 
+    // Started anew, it holds no tokens, whenever it asked for some before.
+    let engine = Engine::restore(&app.engine.snapshot(), DOMAIN).unwrap();
+    let mut app = App::connect(&server, engine, 0).await;
+    say(&mut owner_app, general, "hello again", [&mut app]).await;
     app.unanswered = |r| matches!(r, Request::GetSendTokens(_));
+    app.engine.set_sealed_sending(true);
     app.sent.clear();
-    app.say(general, "five");
+    app.say(general, "two");
     // Its time for them runs from when it asks, which it may do only after
     // looking for changes of the group.
     run("it asks for tokens", [&mut app], |[app]| {
@@ -376,14 +364,10 @@ async fn nobody_waits_for_tokens_that_never_come() {
     .await;
     assert_eq!(sealed(&app), [false], "without a token");
     run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
-        owner.heard("five")
+        owner.heard("two")
     })
     .await;
 
-    let one = app.events.iter().find_map(|e| match e {
-        Event::Message(m) if m.text == format!("one {round}") => Some((m.id, m.reference)),
-        _ => None,
-    });
     let now = app.clock();
     app.engine
         .delete_message(general, &[one.unwrap()], None, Signing::Never, now);

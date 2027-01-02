@@ -1668,7 +1668,7 @@ function screenNow(): Screen {
     storageFails: storageSvc.warning === null ? null : storageSvc.warning.startsWith(FULL) ? "full" : "other",
     warningEnds: accountWarning() !== null && [olderWarning(), wentBackWarning()].includes(accountWarning()),
     repairable: accountWarning() === KEPT_DAMAGED ? damage : null,
-    startedOver: !!listWarning && startedOver && !inHome(),
+    startedOver: !!listWarning && startedOver,
     // With no community shown, Home is.
     atHome: atHome || !saved?.server,
     home,
@@ -1972,7 +1972,6 @@ function handle(c: Conn, events: EngineEvent[]) {
             screen.notice = "You're still in this community: the connection dropped before you left it. Leave again to go.";
           }
           c.inSince = Date.now();
-          homeRefused = false;
           unmarkLeft(c);
         } else {
           c.inSince = 0;
@@ -2127,7 +2126,6 @@ function handle(c: Conn, events: EngineEvent[]) {
           break;
         }
         if (joinRefused(c, kept, event.message)) return;
-        homeRefused = true;
         if (saved?.token) void syncList();
         if (CLOCK_OFF.test(event.message) && kept?.intent) joinSoon(c);
         if (COLLECTS.test(event.message)) joinOnceWhole(c);
@@ -7488,9 +7486,6 @@ const ASIDE_SAID = "Some drafts and unsent messages from before couldn't be open
 let accountLost = false;
 /// Whether that is because the home was set up anew.
 let startedOver = false;
-/// Whether the home refused the join this device keeps trying there, as when
-/// it serves another community than the one to join.
-let homeRefused = false;
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 const ACCOUNT_LOST =
@@ -7989,16 +7984,6 @@ async function warnSignedOut() {
   push();
 }
 
-/// Whether the account is in the community at its home or on its way in, as
-/// far as this device knows: one joined since the home was set up anew has
-/// its only keys here.
-function inHome(): boolean {
-  const c = conn;
-  if (!saved || !c) return false;
-  const joins = !homeRefused && !!saved.server?.intent?.includes('"join"');
-  return !!c.joining || joins || c.screen.view?.member === true;
-}
-
 /// Whether the account this device keeps is from before the home was set up
 /// anew. A working setup link says so too, where the home's key doesn't
 /// speak against it.
@@ -8010,13 +7995,7 @@ async function fromBefore(claim: string | null): Promise<boolean> {
     return !!card && saved?.homeKey !== card.key;
   }
   await warnSignedOut();
-  // What this device kept says "a member" until the home answers.
-  const until = Date.now() + HOME_TIMEOUT_MS;
-  const home = saved && conn;
-  while (startedOver && home && inHome() && home.inSince === 0 && Date.now() < until) {
-    await new Promise((done) => setTimeout(done, 100));
-  }
-  return startedOver && !inHome();
+  return startedOver;
 }
 
 /// The home's card as it serves it now, or null when it can't be read.
@@ -9803,8 +9782,9 @@ async function signInGoOn(anyway: boolean) {
 }
 
 /// Gives up the sign-in that was stopped. One by linking stays offered.
-function signInStop() {
-  if (arriving) void signOut(arriving.session.token);
+/// `goesOn`: the session of one that isn't given up.
+function signInStop(goesOn?: string) {
+  if (arriving && arriving.session.token !== goesOn) void signOut(arriving.session.token);
   arriving = null;
   if (stopped && stopped.session.token !== stopped.device.linked?.token) void signOut(stopped.session.token);
   stopped = null;
@@ -9845,7 +9825,7 @@ async function signInWith(
     const me = newest ? { device: device.deviceKey, version, devices: devices.map((d) => d.device) } : null;
     const older = olderIn(listingOf(opened, seen ?? { of: "", n: 0, items: {} }, me));
     if (older.length > 0) {
-      if (stopped?.session.token !== session.token) signInStop();
+      if (stopped?.session.token !== session.token) signInStop(session.token);
       stopped = { session, device, vaultKey, how };
       throw new Problem(listsMissing(older), LISTS_OLDER);
     }
@@ -9929,7 +9909,7 @@ async function signInWith(
   };
   await finishAccount(state, session);
   if (stopped?.session.token === session.token) stopped = null;
-  else signInStop();
+  else signInStop(session.token);
   // A linked account kept but not used has a session nothing will hold.
   if (signInDevice?.linked && signInDevice.linked.token !== session.token) void signOut(signInDevice.linked.token);
   signInDevice = null;
