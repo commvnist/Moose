@@ -200,7 +200,7 @@ impl<'a> RestoringView<'a> {
         self.0.numbers_lost()
     }
 
-    pub(super) fn called_in(&self, c: Option<&Community>, member: &PublicKey) -> crate::Called {
+    pub(super) fn called_in(&self, c: Option<&Community>, member: &PublicKey) -> Option<String> {
         self.0.called_in(c, member)
     }
 }

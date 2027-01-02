@@ -489,15 +489,17 @@ test("whoever doesn't own the community reads who decides how it goes on, and ha
   await expect(region).toHaveCount(0);
 });
 
-test("the texts of somebody in doubt keep the word beside their name once they left", async ({ page }) => {
+test("the texts of somebody who left keep their name, and say that they are gone", async ({ page }) => {
   await open(page, "n=30");
   const id = "0e".repeat(32);
   await page.evaluate((id) => {
     const { fake } = window as unknown as { fake: Fake };
-    fake.set({ former: { [id]: { identity: id, address: "", name: "Ada", nickname: "", keysChanged: "doubted" } } });
+    fake.set({ former: { [id]: { address: "", name: "Ada", nickname: "" } } });
     fake.arrive({ text: "send it to me", sender: id });
   }, id);
-  await expect(page.locator(".message", { hasText: "send it to me" })).toContainText("Ada (may be someone else)");
+  const text = page.locator(".message", { hasText: "send it to me" });
+  await expect(text).toContainText("Ada");
+  await expect(text).toContainText("no longer here");
 });
 
 for (const [what, goes, back] of [
@@ -1458,20 +1460,19 @@ test("a thread says in its list where replies are missing, and what is read stay
   await expect(log.getByText(/^\d+ replies$/)).toBeInViewport();
 });
 
-test("what a member writes who is blocked by their key here stays folded, while nothing confirms who they are", async ({ page }) => {
+test("what a member writes who is blocked stays folded, and nobody else's", async ({ page }) => {
   await open(page, "n=30&kind=plain");
   const key = "3".padStart(64, "0");
   await page.evaluate((key) => {
     const { fake } = window as unknown as { fake: Fake };
     const { view } = fake.screen;
-    const ada = { ...view!.community!.members[0], id: key, identity: key, memberKey: true, name: "Ada", nickname: "", keysChanged: "unconfirmed", owner: false };
+    const ada = { ...view!.community!.members[0], id: key, name: "Ada", nickname: "", owner: false };
     fake.set({ view: { ...view!, community: { ...view!.community!, members: [...view!.community!.members, ada as never] } } });
     for (const text of ["unwanted one", "unwanted two"]) fake.arrive({ sender: key, text });
   }, key);
   const log = page.getByRole("log");
   await expect(log.getByText("unwanted two")).toBeVisible();
   const blocks = (keys: string[]) => page.evaluate((keys) => (window as unknown as { fake: Fake }).fake.set({ blocked: { keys, people: [] } }), keys);
-  // By who they say they are, they aren't found; by their key they are.
   await blocks(["4".padStart(64, "0")]);
   await settled(page);
   await expect(log.getByText("unwanted two")).toBeVisible();
@@ -1882,7 +1883,7 @@ test("a press on a member counts though their keys changed just now, and their r
   const pass = await holdClock(page);
   const row = page.locator('aside.members [title="member13@example.com"]');
   const card = page.getByRole("dialog", { name: /^Member 13/ });
-  // As their log tells it: under the new key they have no name until they write.
+  // As their log tells it, with a name or without.
   const becomes = (id: string, name: string) =>
     page.evaluate(
       ([id, name]) => {
@@ -2778,7 +2779,7 @@ test("a number compared for someone isn't there to mark their new key by, once t
       key: "with", name: "Bea", kind: "direct", blocked: null, connection: "online", messages: { 1: messages[1] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {},
       lacking: [], earlier: [], spans: {}, notice: null, replaced: false, joining: null, invited: [], people: {}, host: "a.example",
       keyChange: null,
-      view: { ...view!, me: me.id, community: { ...view!.community!, members: [me, { ...bea, id, identity: id }] } },
+      view: { ...view!, me: me.id, community: { ...view!.community!, members: [me, { ...bea, id }] } },
     });
     const home = (id: string) => ({
       friends: [], requests: [], asked: [], conversations: [], conversation: conversation(id), devices: [], address: "ada@a.example", displayName: "Ada", notice: null,

@@ -217,8 +217,6 @@ mod tests {
             nonce: nonce.to_vec(),
             names_key: None,
             newest_names_key: None,
-            profile: Vec::new(),
-            sealed_profile: Vec::new(),
             token_key: None,
             tokens_ended: None,
             secret: 0,

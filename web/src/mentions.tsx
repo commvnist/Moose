@@ -4,15 +4,13 @@
 // composer shows "@Name" and sends the token; a message shows the name.
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { doubtOf, shownName } from "./shared/names";
+import { shownName } from "./shared/names";
 import type { Member, Role } from "./shared/protocol";
 
 /// `text` in small letters, for two spellings of one name to be the same: an
 /// accent may be part of its letter or stand behind it, and a Greek word ends
 /// in another small letter than it has within.
 const small = (text: string) => (/^[\0-\x7f]*$/.test(text) ? text.toLowerCase() : text.normalize("NFC").toLowerCase().normalize("NFC").replaceAll("ς", "σ"));
-
-const capital = (text: string) => text.slice(0, 1).toUpperCase() + text.slice(1);
 
 /// What follows "@everyone" or "@here" and makes it another word is told by the
 /// engine too (`has_word` in crates/client/src/messages/mentions.rs): were the two not the
@@ -129,7 +127,7 @@ export function mentionOptions(
   const options: MentionOption[] = named.map(({ m, name }) => ({
     ...which(name, m.address, m.alike),
     token: `<@${m.id}>`,
-    detail: capital(doubtOf(m) ?? "") || (!m.nickname && m.unnamed) || m.address,
+    detail: m.address,
   }));
   for (const r of theirs) options.push({ ...which(r.name, "role"), token: `<@&${r.id}>`, detail: "Role" });
   if (mayEveryone) {

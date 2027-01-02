@@ -63,20 +63,6 @@ impl Person {
     }
 }
 
-/// What person `by` signs of standing behind the member key of person `member`.
-pub fn binding(by: usize, member: usize) -> pb::MemberBinding {
-    let document = people()[by].document(1);
-    pb::MemberBinding {
-        identity_key: document.identity_key,
-        member_key: people()[member].id(),
-        recovery: document.recovery,
-        address: document.address,
-        display_name: document.display_name,
-        version: document.version,
-        salt: moose_identity::member::salt(&people()[member].key).to_vec(),
-    }
-}
-
 pub fn people() -> &'static [Person; PEOPLE] {
     static PEOPLE_: OnceLock<[Person; PEOPLE]> = OnceLock::new();
     PEOPLE_.get_or_init(|| {

@@ -42,8 +42,6 @@ const channel = (id: number, name: string): Channel => ({
 
 const member: Member = {
   id: me,
-  identity: me,
-  memberKey: false,
   name: "Ada",
   address: "ada@here.example",
   nickname: "",
@@ -992,253 +990,41 @@ const pictured = async (page: Page, name: string) => {
   await page.screenshot({ path: `${dir}/${name}.png` });
 };
 
-test("people without a name yet are told apart in every list, and are someone unnamed in a sentence", async ({ page }) => {
-  const newcomer = (n: string, unnamed: string): Member => ({
-    ...member,
-    ...{ id: n.repeat(32), identity: n.repeat(32), memberKey: true, name: "someone unnamed", unnamed, address: `m_${unnamed}@here.example`, owner: false, unverified: true },
-  });
-  const [one, two] = [newcomer("02", "3pom62"), newcomer("03", "k2x9qa")];
-  const all = [member, one, two];
+test("a member's card says whether they were verified, and offers it", async ({ page }) => {
+  const [ben, cleo] = ["02", "03"].map((n, i): Member => ({ ...member, id: n.repeat(32), name: ["Ben", "Cleo"][i], nickname: i ? "Bee" : "", address: `m${n}@here.example`, owner: false }));
   const view = screen.view!;
-  const closed: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
-  const seen = { view: { ...view, community: { ...view.community!, channels: [closed], members: all, verification: "approval" as const } } };
-  await open(page, seen, { invites: [], recentOf: { hour: 0, day: 0, week: 0 } });
+  const members = [member, ben, cleo];
+  await open(page, { contacts: { verified: [ben.id], changed: [] }, view: { ...view, community: { ...view.community!, channels: [{ ...channel(1, "general"), viewers: members.map((m) => m.id) }], members } } });
   const list = page.getByRole("complementary", { name: "Members" });
-  await expect(list.getByRole("button", { name: "No name yet 3pom62" })).toBeVisible();
-  await expect(list.getByRole("button", { name: "No name yet k2x9qa" })).toBeVisible();
-  // Beneath the name, which leaves no room beside it.
-  const cut = (el: Element) => el.scrollWidth > el.clientWidth;
-  for (const mark of ["3pom62", "k2x9qa"]) expect(await list.getByText(mark).evaluate(cut)).toBe(false);
-  expect(await list.locator(".member-name").nth(1).evaluate(cut)).toBe(false);
-  await pictured(page, "unnamed-list");
-  await page.getByRole("button", { name: /waiting|new member/i }).first().click();
-  const waiting = page.getByRole("dialog", { name: "New members" });
-  await expect(waiting.getByRole("button", { name: "Approve No name yet (3pom62)" })).toBeVisible();
-  await expect(waiting.getByText("No name yet k2x9qa")).toBeVisible();
-  await pictured(page, "unnamed-waiting");
-  await page.setViewportSize({ width: 390, height: 844 });
-  await pictured(page, "unnamed-waiting-phone");
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await waiting.getByRole("button", { name: "Open profile of No name yet (k2x9qa)" }).click();
-  await expect(page.getByRole("dialog", { name: "No name yet (k2x9qa)" })).toBeVisible();
-  await pictured(page, "unnamed-card");
-  await page.getByRole("button", { name: "Remove…" }).click();
-  await expect(page.getByRole("dialog", { name: "Remove or ban someone unnamed (k2x9qa)" })).toBeVisible();
-  await pictured(page, "unnamed-remove");
-});
-
-/// Pictures of what is open, in light and dark, at a desktop's width and a
-/// phone's.
-async function inFourForms(page: Page, name: string) {
-  for (const [width, height, of] of [[1280, 720, ""], [390, 844, "-phone"]] as const) {
-    await page.setViewportSize({ width, height });
-    for (const colorScheme of ["light", "dark"] as const) {
-      await page.emulateMedia({ colorScheme });
-      await pictured(page, `${name}${of}${colorScheme === "dark" ? "-dark" : ""}`);
-    }
+  for (const [name, sure, button] of [["Ben", "You made sure it's really Ben you're writing to.", "Check…"], ["Bee", "Make sure it's really Bee you're writing to.", "Verify…"]]) {
+    await list.getByRole("button", { name: new RegExp(`^${name}`) }).click();
+    const card = page.getByRole("dialog", { name });
+    await expect(card.getByText(sure)).toBeVisible();
+    await expect(card.getByRole("button", { name: button })).toBeVisible();
+    await page.keyboard.press("Escape");
   }
-  await page.setViewportSize({ width: 1280, height: 720 });
-}
-
-test("a member whose keys changed, with nothing read of them since, is shown as that and not as someone unnamed", async ({ page }) => {
-  const id = "02".repeat(32);
-  const changed: Member = {
-    ...member,
-    ...{ id, identity: id, earlier: ["03".repeat(32)], memberKey: true, name: "Ada", keysChanged: "unread", unnamed: null, address: "m_3pom62@here.example", owner: false },
-  };
-  const named: Member = { ...changed, id: "04".repeat(32), identity: "04".repeat(32), nickname: "Bee" };
-  const all = [member, changed, named];
-  const view = screen.view!;
-  const open1: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
-  await open(page, { view: { ...view, community: { ...view.community!, channels: [open1], members: all } } });
-  const list = page.getByRole("complementary", { name: "Members" });
-  await expect(list.getByRole("button", { name: "Bee (keys changed)" })).toBeVisible();
-  await expect(list.getByText("no name yet")).toHaveCount(0);
-  await list.getByRole("button", { name: "Ada (keys changed)" }).click();
-  const card = page.getByRole("dialog", { name: "Ada (keys changed)" });
-  await expect(card.getByText("This member's keys changed. They were called Ada before")).toBeVisible();
-  await expect(card.getByLabel("Nickname")).toHaveAttribute("placeholder", "Ada");
-  await expect(card.getByRole("button", { name: "Verify…" })).toHaveCount(0);
-  // Said once in the list, for each of them.
-  const told = () => page.workers()[0].evaluate(() => (self as unknown as { whole: { op: string; member: string }[] }).whole.filter((r) => r.op === "keysShown").map((r) => r.member.slice(0, 2)));
-  await expect.poll(async () => (await told()).sort()).toEqual(["02", "04"]);
-  await inFourForms(page, "keys-changed-card");
-  await page.keyboard.press("Escape");
-  await list.getByRole("button", { name: "Bee (keys changed)" }).click();
-  // By the name of before, not one they were given here.
-  await expect(page.getByRole("dialog", { name: "Bee (keys changed)" }).getByText("They were called Ada before")).toBeVisible();
 });
 
-test("of someone whose keys changed as an earlier run of the app told, only their card says so", async ({ page }) => {
-  const id = "02".repeat(32);
-  const told: Member = { ...member, id, identity: id, memberKey: true, name: "Ada", keysChanged: "unread", keysTold: true, address: "m_3pom62@here.example", owner: false };
-  const view = screen.view!;
-  const open1: Channel = { ...channel(1, "general"), viewers: [member.id, id], overwrites: [] };
-  await open(page, { view: { ...view, community: { ...view.community!, channels: [open1], members: [{ ...member, name: "Cy" }, told] } } });
-  const list = page.getByRole("complementary", { name: "Members" });
-  await list.getByRole("button", { name: "Ada" }).click();
-  await expect(page.getByText("(keys changed)")).toHaveCount(0);
-  await expect(page.getByRole("dialog", { name: "Ada" }).getByText("This member's keys changed.")).toBeVisible();
-});
-
-test("where somebody else may be using a member's key, their card says so and what to do, and no check of them counts", async ({ page }) => {
-  const [id, ada, unsure] = ["02".repeat(32), "0a".repeat(32), "05".repeat(32)];
-  const status = { state: "online", stateUntil: 0, emoji: "", text: "at the sea", textUntil: 0, ownText: true } as const;
-  const more = { memberKey: true, keysChanged: "doubted", address: "ada@here.example", owner: false } as const;
-  const known: Member = { ...member, ...more, id, identity: ada, name: "Ada", nickname: "Bee", status };
-  const unknown: Member = { ...member, ...more, id: unsure, identity: unsure, name: "Someone", unnamed: "3pom62", address: "m_3pom62@here.example" };
-  const second: Member = { ...unknown, id: "06".repeat(32), identity: "06".repeat(32), unnamed: "q7xw4a", address: "m_q7xw4a@here.example" };
-  const all = [member, known, unknown, second];
-  const view = screen.view!;
-  const open1: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
-  await open(page, {
-    contacts: { verified: [ada], changed: [] },
-    view: { ...view, community: { ...view.community!, channels: [open1], members: all } },
-  });
-  const list = page.getByRole("complementary", { name: "Members" });
-  const row = list.getByRole("button", { name: "Bee (may be someone else)" });
-  await expect(row).toBeVisible();
-  await expect(row.getByLabel(/verified/i)).toHaveCount(0);
-  // The whole of it can be read in the list, under the name, and nothing they say of themselves stands there.
-  // Two whose names nobody knows are told apart by their keys.
-  for (const of of ["Bee", "Someone 3pom62", "Someone q7xw4a"]) {
-    const word = list.getByRole("button", { name: `${of} (may be someone else)` }).getByText("(may be someone else)");
-    expect(await word.evaluate((e) => e.scrollWidth <= e.clientWidth && (e as HTMLElement).offsetTop > 0), of).toBe(true);
-  }
-  await expect(list.getByText("at the sea")).toHaveCount(0);
-  for (const colorScheme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme });
-    await pictured(page, `doubted-list${colorScheme === "dark" ? "-dark" : ""}`);
-  }
-  await row.click();
-  const card = page.getByRole("dialog", { name: "Bee (may be someone else)" });
-  await expect(card.getByText("Somebody else may be using this member's key")).toContainText("Compare the number with them, in person or on a call.");
-  await expect(card.getByText("It ends when they change their keys or, where that leaves their key here as it is, when they leave and join again with a new invite.")).toBeVisible();
-  await expect(card.getByText("somebody you blocked")).toHaveCount(0);
-  await expect(card.getByRole("button", { name: "Verify…" })).toBeVisible();
-  await expect(card.getByText("Make sure it's really Bee you're writing to.")).toBeVisible();
-  await inFourForms(page, "doubted-card");
-  await page.keyboard.press("Escape");
-  await list.getByRole("button", { name: "Someone 3pom62 (may be someone else)" }).click();
-  const other = page.getByRole("dialog", { name: "Someone (3pom62, may be someone else)" });
-  await expect(other.getByText("Somebody else may be using this member's key")).toContainText("Ask them, in person or on a call.");
-  await expect(other.getByText("You can verify them once it's certain who they are.")).toBeVisible();
-  await expect(other.getByRole("button", { name: "Verify…" })).toHaveCount(0);
-});
-
-test("whoever is banned is named with the word beside it, and by their key where nothing gives a name", async ({ page }) => {
+test("whoever is banned is named, and by their key where nothing gives a name", async ({ page }) => {
   const id = (n: string) => n.repeat(32);
   const bans = [
-    { id: id("a1"), name: "Ada", keysChanged: null, reason: "spam" },
-    { id: id("b2"), name: "Bo", keysChanged: "unconfirmed" as const, reason: "" },
-    { id: id("c3"), name: null, keysChanged: "doubted" as const, reason: "" },
-    { id: id("d4"), name: null, keysChanged: null, reason: "" },
+    { id: id("a1"), name: "Ada", reason: "spam" },
+    { id: id("b2"), name: "Bo", reason: "" },
+    { id: id("d4"), name: null, reason: "" },
   ];
   const view = screen.view!;
   await open(page, { view: { ...view, community: { ...view.community!, bans, permissions: 2 ** 40 - 1 } } });
   await page.getByRole("button", { name: "Community settings" }).click();
   const list = page.getByRole("dialog");
   await list.getByText("Bans", { exact: true }).click();
-  const called = ["Ada", "Bo (not confirmed yet)", "Someone c3c3c3c3 (may be someone else)", "Someone d4d4d4d4"];
+  const called = ["Ada", "Bo", "Someone d4d4d4d4"];
   for (const name of called) {
     await expect(list.getByRole("button", { name: `Unban ${name}`, exact: true })).toBeVisible();
     await expect(list.getByRole("button", { name: `Clean up after ${name}`, exact: true })).toBeVisible();
   }
-  for (const row of ["Ada a1a1a1a1 — spam", "Bo (not confirmed yet) b2b2b2b2", "Someone (may be someone else) c3c3c3c3", "Someone d4d4d4d4"]) {
+  for (const row of ["Ada a1a1a1a1 — spam", "Bo b2b2b2b2", "Someone d4d4d4d4"]) {
     await expect(list.getByRole("listitem").filter({ hasText: row })).toHaveCount(1);
   }
-});
-
-test("on the first day after the update, those who haven't written since keep their names and nobody is warned of them", async ({ page }) => {
-  const names = ["Ada", "Ben", "Chloe", "Dev"];
-  const people: Member[] = names.map((name, i) => {
-    const id = `0${i + 2}`.repeat(32);
-    return { ...member, id, identity: id, memberKey: true, name, nickname: "", keysChanged: "unconfirmed", address: `m_3pom6${i}@here.example`, owner: false };
-  });
-  // Bound and seen to write since.
-  const eli: Member = { ...member, id: "09".repeat(32), identity: "0b".repeat(32), memberKey: true, name: "Eli", address: "eli@here.example", owner: false };
-  const all = [{ ...member, name: "Cy" }, ...people, eli];
-  const view = screen.view!;
-  const open1: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
-  const wrote = (id: number, by: Member, text: string) => ({ id, channel: 1, sender: by.id, text, sentAt: 1_700_000_000 + id * 600, serverTime: 1_700_000_000 + id * 600, attachments: [], ref: `r${id}` });
-  const messages = [wrote(1, people[0], "The kiln is free on Friday."), wrote(2, people[1], "I'll bring the glazes."), wrote(3, eli, "See you there!")] as unknown as Screen["messages"][number];
-  await open(page, {
-    contacts: { verified: [], changed: [] },
-    view: { ...view, community: { ...view.community!, channels: [open1], members: all } },
-    loaded: { 1: messages },
-    messages: { 1: messages },
-  });
-  const list = page.getByRole("complementary", { name: "Members" });
-  for (const name of names) {
-    const word = list.getByRole("button", { name: `${name} (not confirmed yet)` }).getByText("(not confirmed yet)");
-    const [colour, muted, warning] = await word.evaluate((e) => {
-      const as = (v: string) => {
-        const probe = document.body.appendChild(document.createElement("i"));
-        probe.style.color = `var(${v})`;
-        const is = getComputedStyle(probe).color;
-        probe.remove();
-        return is;
-      };
-      return [getComputedStyle(e).color, as("--muted"), as("--warning")];
-    });
-    expect([colour === muted, colour === warning], name).toEqual([true, false]);
-    expect(await word.evaluate((e) => e.scrollWidth <= e.clientWidth), name).toBe(true);
-  }
-  await expect(list.getByRole("button", { name: "Eli", exact: true })).toBeVisible();
-  await expect(page.getByText("may be someone else")).toHaveCount(0);
-  await inFourForms(page, "first-day-list");
-  await list.getByRole("button", { name: "Ada (not confirmed yet)" }).click();
-  const card = page.getByRole("dialog", { name: "Ada (not confirmed yet)" });
-  await expect(card.getByText("Nothing confirms this name yet. That comes by itself once their app has tied it to their key here and this device has read something they wrote with it.")).toBeVisible();
-  await expect(card.getByText("You can verify them once their name is confirmed.")).toBeVisible();
-  await expect(card.getByRole("button", { name: /Verify|friend/i })).toHaveCount(0);
-  await expect(card.getByText(/somebody else|friend/i)).toHaveCount(0);
-  await expect(card.locator(".notice")).toHaveCount(0);
-  await expect(card.getByText("somebody you blocked")).toHaveCount(0);
-  await inFourForms(page, "first-day-card");
-});
-
-test("whoever blocked somebody can block a member whose name isn't certain by their key here, and is told that nothing else finds them", async ({ page }) => {
-  const view = screen.view!;
-  const id = "02".repeat(32);
-  const ada: Member = { ...member, id, identity: id, memberKey: true, name: "Ada", nickname: "", keysChanged: "unconfirmed", address: "m_3pom62@here.example", owner: false };
-  const people = [{ identity: "0a".repeat(32), name: "Ada", address: "ada@here.example", since: 1 }];
-  const words = "If you think this is somebody you blocked, block them here as well.";
-  const cases = [
-    { is: "unconfirmed", keys: [people[0].identity], told: true },
-    { is: "doubted", keys: [people[0].identity], told: true },
-    { is: "unconfirmed", keys: [people[0].identity, id], told: false },
-    { is: null, keys: [people[0].identity], told: false },
-  ] as const;
-  for (const { is, keys, told } of cases) {
-    await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
-    const all = [{ ...member, name: "Cy" }, { ...ada, keysChanged: is }];
-    const open1: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
-    await open(page, { blocked: { keys: [...keys], people }, view: { ...view, community: { ...view.community!, channels: [open1], members: all } } });
-    await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /^Ada/ }).click();
-    const card = page.getByRole("dialog", { name: /^Ada/ });
-    await expect(card.getByRole("button", { name: keys.includes(id as never) ? "Unblock" : "Block…" })).toBeVisible();
-    await expect(card.getByText(words)).toHaveCount(told ? 1 : 0);
-  }
-});
-
-test("while the home of somebody in doubt is asked, nothing says they may be someone else, and no check of them counts", async ({ page }) => {
-  const [id, ada] = ["02".repeat(32), "0a".repeat(32)];
-  const asked: Member = { ...member, id, identity: ada, memberKey: true, keysChanged: "checking", name: "Ada", address: "ada@here.example", owner: false };
-  const unknown: Member = { ...asked, id: "05".repeat(32), identity: "05".repeat(32), name: "Someone", unnamed: "3pom62", address: "m_3pom62@here.example" };
-  const view = screen.view!;
-  const open1: Channel = { ...channel(1, "general"), viewers: [member.id, id, unknown.id], overwrites: [] };
-  await open(page, { contacts: { verified: [ada], changed: [] }, view: { ...view, community: { ...view.community!, channels: [open1], members: [{ ...member, name: "Cy" }, asked, unknown] } } });
-  // They may have been here for years.
-  await expect(page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: "Someone 3pom62", exact: true })).toBeVisible();
-  await expect(page.getByText("No name yet")).toHaveCount(0);
-  const row = page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: "Ada", exact: true });
-  await expect(row.getByLabel(/verified/i)).toHaveCount(0);
-  await row.click();
-  const card = page.getByRole("dialog", { name: "Ada", exact: true });
-  await expect(card.getByText("Asking their server whether they changed their keys…")).toBeVisible();
-  await expect(card.getByText("Somebody else may be using")).toHaveCount(0);
-  await expect(card.getByLabel(/verified/i)).toHaveCount(0);
 });
 
 test("the text of a message that wasn't sent can be copied, as it reads", async ({ page, context }) => {

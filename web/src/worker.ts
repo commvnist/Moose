@@ -138,7 +138,7 @@ import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayS
 import { dayOf } from "./shared/dates";
 import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
 import { judgeStarts, risen } from "./shared/starts";
-import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
+import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import type { OpenedVault, Vault, Wraps } from "./shared/pieces";
 import { indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultSeen } from "./shared/vault";
@@ -251,7 +251,7 @@ import { checkVerifying, keyChecks, nobodyElse, startKeyChecks } from "./worker/
 import { ASK_AGAIN_MS, blocked, FOLLOW_FOR_MS, strict, formerly, peopleOf, shownFriends, title, type Found } from "./worker/people";
 import { learnProfileKey, wantProfiles, readProfileAnew, ownProfileKey, setProfileKey, storeKeptProfile, storeProfile, profilesRead, startProfiles } from "./worker/profiles";
 import { block, blockedChanged, blockedIn, unblock } from "./worker/blocking";
-import { calledIn, nameOf, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey, keysShown } from "./worker/verifying";
+import { nameOf, setVerified, holdForKnownChanges, keyChangeSeen, contacts, keyChangeIn, contactKey } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { NO_MATCH, noteCode, ownCode, ownLogin, signInByPassword, type PasswordMade } from "./worker/password";
 import { isOpenedBy, isVaultOwn, openVault, ownVault, saveItem, sealItems, VAULT, vaultOf } from "./worker/vault";
@@ -661,7 +661,7 @@ const LOCK_OPEN_MS = 15_000;
 function homeLock(): Remote {
   const signedIn = () => {
     if (!saved?.token || saved.home !== location.host) {
-      throw new Problem("Remote wipe works only on your home server's own site, signed in.");
+      throw new Problem("Remote wipe works only on your server's own site, signed in.");
     }
     return saved.token;
   };
@@ -677,7 +677,7 @@ function homeLock(): Remote {
         });
       } catch {
         throw new Problem(
-          way.shutOut ? new ShutOut().message : `Your home server, ${location.host}, can't be reached, and this device needs it to unlock. Try again once you're online.`,
+          way.shutOut ? new ShutOut().message : `Your server, ${location.host}, can't be reached, and this device needs it to unlock. Try again once you're online.`,
           "UNREACHABLE",
         );
       }
@@ -690,10 +690,10 @@ function homeLock(): Remote {
         // 404 (a proxy, a route) mustn't offer only to erase.
         const body = (await response.json().catch(() => ({}))) as { code?: string };
         if (body.code === "NOT_FOUND") throw new LockGone();
-        throw new Problem(`Your home server, ${location.host}, couldn't open the lock. Try again.`);
+        throw new Problem(`Your server, ${location.host}, couldn't open the lock. Try again.`);
       }
       if (response.status === 429) throw new Problem("Too many tries from your network. Try again later.", "LIMITED");
-      if (!response.ok) throw new Problem(`Your home server, ${location.host}, couldn't open the lock. Try again.`);
+      if (!response.ok) throw new Problem(`Your server, ${location.host}, couldn't open the lock. Try again.`);
       const body = (await response.json()) as { share: string; failures: number };
       return { share: new Uint8Array(unb64(body.share)), failures: body.failures };
     },
@@ -708,12 +708,12 @@ function homeLock(): Remote {
       });
       if (!response.ok) {
         const body = (await response.json().catch(() => ({}))) as { message?: string };
-        throw new Problem(body.message ?? "Your home server didn't store the lock. Try again.");
+        throw new Problem(body.message ?? "Your server didn't store the lock. Try again.");
       }
     },
     async remove(id) {
       const response = await authed(signedIn(), "DELETE", `/v1/account/device-lock/${id}`);
-      if (!response.ok) throw new Problem("Your home server didn't delete an old share.");
+      if (!response.ok) throw new Problem("Your server didn't delete an old share.");
     },
   };
 }
@@ -2821,7 +2821,7 @@ function received(
 ): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
-    if (sender) void learnProfileKey(sender.address, sender.identity, event.profileKey);
+    if (sender) void learnProfileKey(sender.address, sender.id, event.profileKey);
   }
   if (event.deletion) {
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
@@ -6074,7 +6074,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         root,
         inviteCode: invite.code,
         kind: entry?.kind ?? "direct",
-        // A group's name stays out (the invitee's home server would read
+        // A group's name stays out (the invitee's server would read
         // it), as the placeholder every app takes: the invitee learns it
         // from the log once a message brings its key. A direct
         // conversation's is the same word for everyone.
@@ -6412,9 +6412,8 @@ function notePeople(s: Space) {
   const people = { ...kept.people };
   const log = JSON.parse(s.session.audit()) as AuditEntry[];
   for (const id of new Set(log.flatMap((e) => (e.target ? [e.author, e.target] : [e.author])))) {
-    // Kept for good, so only what is certain.
-    const called = calledIn(s.session, id);
-    if (called && !called.keysChanged) people[id] = { ...people[id], name: called.name };
+    const name = nameOf(s.session, id);
+    if (name !== null) people[id] = { ...people[id], name };
   }
   for (const { id, name, address } of members) people[id] = { name, address };
   if (JSON.stringify(people) === JSON.stringify(kept.people)) return;
@@ -6965,7 +6964,7 @@ function startDms(): Promise<void> {
           await startConversation("direct", [friend], "chat");
           if (homeNotice?.startsWith(`Messages with ${friend.name} `)) homeNotice = null;
         } catch (e) {
-          // Tried again each time the home server is reached.
+          // Tried again each time the server is reached.
           homeNotice = `Messages with ${friend.name} couldn't be set up yet: ${
             e instanceof Problem ? e.message : "your server didn't answer."
           }`;
@@ -8874,7 +8873,7 @@ async function signOutHere(anyway: boolean) {
     if (!anyway && saved && (!noted || (await takeBack(noted.of))) && saved) {
       signingOut = false;
       if (!noted) askedEnough();
-      const why = error instanceof Problem ? error.message : "Your home server can't be reached.";
+      const why = error instanceof Problem ? error.message : "Your server can't be reached.";
       throw new Problem(
         `${why} Signed out now, this device stays on your account's list until another one removes it in Settings › Privacy and security.`,
         "STILL_LISTED",
@@ -10187,12 +10186,8 @@ function listsMissing(older: string[]): string {
   // Without the index, or the document that says which devices count, any of
   // them may be.
   const devices = older.every((item) => item === "document");
-  const items = older.includes("index") || devices ? ["blocked", "members", "friends"] : older.filter((item) => item !== "document");
-  const risks = [
-    ...(items.includes("blocked") ? ["people you blocked may reach you here"] : []),
-    ...(items.includes("members") ? ["communities may learn which account is yours"] : []),
-  ];
-  const said = risks.length > 0 ? risks.join(", and ") : "they may be missing or out of date here";
+  const items = older.includes("index") || devices ? ["blocked", "friends"] : older.filter((item) => item !== "document");
+  const said = items.includes("blocked") ? "people you blocked may reach you here" : "they may be missing or out of date here";
   const what = devices
     ? "Your server didn't give your account's list of devices, or gave an older one, so this device can't tell whether your saved lists are all there."
     : `Your server didn't give all of your account's saved lists: ${itemNames(items)}.`;
@@ -11440,7 +11435,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = connAt(request.where);
       const s = c ? null : findSpace(request.where);
       const members = (c ?? s)?.screen.view?.community?.members ?? [];
-      return Object.fromEntries(members.map((m) => [m.id, { name: shownName(m), address: m.address, identity: checkedAs(m) }]));
+      return Object.fromEntries(members.map((m) => [m.id, { name: shownName(m), address: m.address }]));
     }
     case "init": {
       stepAsked = request.step;
@@ -12448,9 +12443,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return starts;
     }
-    case "keysShown":
-      keysShown(request.member);
-      return null;
     case "hostState":
       await askHost(request.wish);
       return null;

@@ -2866,14 +2866,6 @@ img.avatar {
   white-space: nowrap;
 }
 
-.member-status.mark {
-  display: block;
-}
-
-.member-status.doubt {
-  color: var(--warning);
-}
-
 /* Dimmed with the name already. */
 .member.offline .member-status {
   color: inherit;

@@ -197,7 +197,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     else if (what === "lists") orSay(useListsHere(home!.lacking!));
     else setOpen(what);
   };
-  const waits = <p className="muted">This shows once your home server can be reached.</p>;
+  const waits = <p className="muted">This shows once your server can be reached.</p>;
   return (
     <>
       <Standing screen={screen} onFix={fix} />

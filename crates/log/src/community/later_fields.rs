@@ -19,9 +19,8 @@ const EDIT_CHANNEL: u32 = 16;
 /// The fields added to the log since 0.9.2: the change they are in, or
 /// none for the entry's own, and their number. One added later belongs
 /// here from the release that first knows it.
-const LATER: [(Option<u32>, u32); 6] = [
+const LATER: [(Option<u32>, u32); 5] = [
     (None, 90),                 // names_key
-    (None, 91),                 // identity_commitment
     (Some(SET_COMMUNITY), 24),  // message_timer_seconds
     (Some(CREATE_CHANNEL), 60), // library
     (Some(EDIT_CHANNEL), 60),   // tags

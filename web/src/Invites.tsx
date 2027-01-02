@@ -17,7 +17,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { LongList } from "./ui/LongList";
 import { Notice, Told } from "./ui/Notice";
 import type { Invite, Screen } from "./shared/protocol";
-import { nameOf } from "./unnamed";
+import { shownName } from "./shared/names";
 
 /// The community's invites as they are now, newest first; null until read.
 function useInvites(client: Client, screen: Screen): Invite[] | null {
@@ -55,7 +55,7 @@ export function Invites({ client, screen, community }: { client: Client; screen:
   const open = shown.filter((i) => i.state === "open");
   const closed = shown.filter((i) => i.state !== "open");
   const members = useNamed(community.members);
-  const names = useMemo(() => new Map(members.map((m) => [m.id, nameOf(m)])), [members]);
+  const names = useMemo(() => new Map(members.map((m) => [m.id, shownName(m)])), [members]);
   const maker = useCallback((i: Invite) => (i.maker === me ? "you" : names.get(i.maker) || i.makerName || "someone who left"), [names, me]);
   const words = (i: Invite) => (i.maker === me ? "Your link" : `Link by ${maker(i)}`);
   const row = useCallback((i: Invite) => {

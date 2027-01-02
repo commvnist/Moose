@@ -81,7 +81,7 @@ impl Around<'_> {
     }
 
     /// Whether this device may send in a channel the slot carries, and so
-    /// move its group; a replica's it never moves, nor one whose followers
+    /// move its group; never one whose followers
     /// go by another log.
     pub(crate) fn may_commit(&self, slot: Id) -> bool {
         let may_send = |c| self.seen.may_send(c);

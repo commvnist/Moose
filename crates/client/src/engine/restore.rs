@@ -8,7 +8,6 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        let (member_profiles, behind_keys) = self.names.saved_behind();
         let channel_ids: BTreeSet<Id> = self
             .groups
             .known()
@@ -77,15 +76,12 @@ impl Engine {
                 .pinned_root()
                 .map(|r| r.to_vec())
                 .unwrap_or_default(),
-            member_profiles,
-            behind_keys,
             space: self.space(),
             replay_from,
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
             deletions_whole: true,
-            introduced: self.presence.statuses.introduced(),
             statuses_seen: self.presence.statuses.statuses_seen(),
             unanswered: self.out.requests.unanswered_saved(self.member()),
             changes_landed: self.out.requests.changes_landed_saved(),
@@ -182,19 +178,12 @@ impl Engine {
         engine
             .names
             .restore_waiting(&state.names_keys, &state.names_keys_from);
-        engine
-            .names
-            .restore_behind(&state.member_profiles, &state.behind_keys);
         engine.device.import_store(
             std::mem::take(&mut state.store)
                 .into_iter()
                 .map(|e| (e.key, e.value))
                 .collect(),
         );
-        engine
-            .presence
-            .statuses
-            .restore_introduced(state.introduced);
         engine.groups = groups;
         engine.history = history;
         engine.groups.replay_openings();

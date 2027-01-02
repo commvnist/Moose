@@ -309,7 +309,7 @@ export class NoticesService {
   /// are met.
   isMet(hex: string): boolean {
     const views = [conn?.screen.view, ...allSpaces().map((s) => s.screen.view)];
-    return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && (m.identity === hex || m.id === hex)));
+    return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && m.id === hex));
   }
 
   /// Whether no name may be kept for the service worker.

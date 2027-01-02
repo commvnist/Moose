@@ -8,7 +8,7 @@ decision-makers: project owner
 
 > **Parts removed since 0.19.0.** The statement is read at the person's home only where the device deals with that server anyway, no longer through one's own home. What follows on these is how it was.
 
-> **An account belongs to one server since 0.19.0.** Every friend is on the same server as the person, and nobody moves ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on other servers and moves is how it was.
+> **An account belongs to one server since 0.19.0.** Every friend is on the same server as the person, and nobody moves ([record 0025](0025-an-account-belongs-to-one-server.md)). No member has a key of their own for one community, and no message carries a profile ([record 0028](0028-a-member-is-who-the-log-names.md)). What follows on these, on other servers and on moves is how it was.
 
 ## Context and Problem Statement
 

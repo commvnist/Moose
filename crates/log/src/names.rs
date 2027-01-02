@@ -109,9 +109,6 @@ pub enum Field {
     BanReason,
     /// Why someone was removed or timed out.
     Reason,
-    /// A member's profile (identity document and binding) behind a member
-    /// key.
-    Profile,
     /// An older names key, under a newer one.
     OlderKey,
     /// A member's status ([`crate::status`]).
@@ -131,7 +128,6 @@ impl Field {
             Field::Nickname => b"moose.v1 name nickname",
             Field::BanReason => b"moose.v1 name ban-reason",
             Field::Reason => b"moose.v1 name reason",
-            Field::Profile => b"moose.v1 name profile",
             Field::OlderKey => b"moose.v1 name older-key",
             Field::Status => b"moose.v1 name status",
             Field::TagName => b"moose.v1 name tag",
@@ -139,7 +135,7 @@ impl Field {
     }
 
     /// The most characters a shown value of this field may hold, as the
-    /// log's limits for the plain field; none for profiles and keys, which
+    /// log's limits for the plain field; none for keys and statuses, which
     /// are bytes.
     pub fn max_chars(self) -> Option<usize> {
         match self {
@@ -149,12 +145,12 @@ impl Field {
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(32),
             Field::TagName => Some(30),
-            Field::Profile | Field::OlderKey | Field::Status => None,
+            Field::OlderKey | Field::Status => None,
         }
     }
 
     /// The most bytes [`seal`] makes of a value this field allows (four to
-    /// a character at most); none for profiles.
+    /// a character at most); none for those of no set size.
     pub fn max_sealed(self) -> Option<usize> {
         let bytes = match self {
             Field::OlderKey => 32,

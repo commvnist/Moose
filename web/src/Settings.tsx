@@ -31,7 +31,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
   if (at === undefined) return null;
   const { home } = screen;
   const ofHome = (body: (home: HomeScreen) => ReactNode) =>
-    home ? body(home) : <p className="muted">This shows once your home server can be reached.</p>;
+    home ? body(home) : <p className="muted">This shows once your server can be reached.</p>;
   const sections: Section[] = [
     {
       id: "profile",

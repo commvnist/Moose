@@ -6,11 +6,10 @@
 import { useEffect, useId, useState } from "react";
 import type { Client } from "./client";
 import { act, can, channelName, type Community } from "./community";
-import { CLOSED, isUnread, namesClosed } from "./shared/names";
+import { CLOSED, isUnread, namesClosed, shownName } from "./shared/names";
 import { P } from "./shared/permissions";
 import type { Action, ConversationScreen, Screen } from "./shared/protocol";
 import { full, sentence, when } from "./shared/dates";
-import { nameOf } from "./unnamed";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -164,7 +163,7 @@ export function NamedAnew({ community, former }: { community: Community; former?
   return (
     <p className="names-closed muted" title={full(namedAnew.at)}>
       <span>
-        {by ? <bdi>{nameOf(by)}</bdi> : "Someone who left"} {sentence(`started the names here anew ${when(namedAnew.at)}`)}
+        {by ? <bdi>{shownName(by)}</bdi> : "Someone who left"} {sentence(`started the names here anew ${when(namedAnew.at)}`)}
       </span>
     </p>
   );

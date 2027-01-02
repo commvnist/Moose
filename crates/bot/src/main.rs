@@ -295,22 +295,20 @@ fn plain(event: &Incoming) -> String {
         Incoming::Message {
             channel_name,
             sender_name,
-            sender_doubt,
             text,
             ..
         } => {
-            let from = sender_in_words(sender_name, *sender_doubt);
+            let from = sender_in_words(sender_name);
             format!("#{channel_name} {from}: {text}")
         }
         Incoming::Command {
             channel_name,
             sender_name,
-            sender_doubt,
             name,
             args,
             ..
         } => {
-            let from = sender_in_words(sender_name, *sender_doubt);
+            let from = sender_in_words(sender_name);
             format!("#{channel_name} {from} used /{name} {args}")
         }
         Incoming::Error { message } => message.clone(),
@@ -320,26 +318,20 @@ fn plain(event: &Incoming) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_bot::SenderDoubt;
 
     #[test]
-    fn a_sender_in_doubt_is_printed_as_such() {
-        let line = |sender_doubt| {
-            plain(&Incoming::Message {
+    fn a_message_is_printed_with_its_senders_name_or_someone() {
+        for (name, shown) in [("Ann", "Ann"), ("", "someone")] {
+            let line = plain(&Incoming::Message {
                 channel: 1,
                 channel_name: "general".into(),
                 id: 1,
                 sender: String::new(),
-                sender_name: "Ann".into(),
-                sender_doubt,
+                sender_name: name.into(),
                 text: "hello".into(),
                 bot: false,
-            })
-        };
-        assert_eq!(line(None), "#general Ann: hello");
-        assert_eq!(
-            line(Some(SenderDoubt::NotConfirmed)),
-            "#general Ann (not confirmed yet): hello"
-        );
+            });
+            assert_eq!(line, format!("#general {shown}: hello"));
+        }
     }
 }

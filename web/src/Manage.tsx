@@ -16,7 +16,7 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
-import { checkedAs, doubtOf, isDoubted, isUnread } from "./shared/names";
+import { isUnread, nameOfBan, shownName } from "./shared/names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, PERMISSIONS, rank, roleBelow } from "./shared/permissions";
@@ -43,7 +43,6 @@ import type {
   Screen,
   Verification,
 } from "./shared/protocol";
-import { nameInList, nameOf, nameOfBan } from "./unnamed";
 
 /// What a bot is granted in each channel picked for it: to read, answer
 /// and read back.
@@ -585,7 +584,7 @@ function Overview({
             name="Leave community"
             about={
               offered
-                ? `You can leave once ${nameOf(offered)} has taken it over from you.`
+                ? `You can leave once ${shownName(offered)} has taken it over from you.`
                 : "You own it. To leave, first hand it over to someone: choose them in the member list."
             }
           />
@@ -1020,7 +1019,7 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
     (b: Ban) => (
       <>
         <span>
-          <strong>{b.name || "Someone"}</strong> {doubtOf(b) && `(${doubtOf(b)}) `}
+          <strong>{b.name || "Someone"}</strong>{" "}
           <code className="muted" title={b.id}>{b.id.slice(0, 8)}</code>
           {b.reason && <span className="muted"> — {b.reason}</span>}
         </span>
@@ -1119,7 +1118,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
   const [channels, setChannels] = useState<number[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [editChannels, setEditChannels] = useState<number[]>([]);
-  const adding = useSent(screen.failures, (id) => bots.some((b) => b.id === id || b.identity === id));
+  const adding = useSent(screen.failures, (id) => bots.some((b) => b.id === id));
   const name = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
   return (
     <div className="stack">
@@ -1269,7 +1268,7 @@ function HandOverDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = screen.view?.me;
-  const name = nameOf(member);
+  const name = shownName(member);
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
   const holds = screen.recoveryState === "plain";
@@ -1291,18 +1290,6 @@ function HandOverDialog({
   return (
     <Dialog title={`Hand over ${community.name} to ${name}?`} onClose={onClose} start="dialog">
       <form className="stack" onSubmit={submit}>
-        {member.keysChanged === "unconfirmed" && (
-          <p className="muted">
-            Their name isn't confirmed yet. Whoever takes the offer gets the community, so ask them another way first, such as in person or on a
-            call.
-          </p>
-        )}
-        {member.keysChanged && member.keysChanged !== "unconfirmed" && (
-          <Notice kind="warning" still>
-            It isn't certain who has this member's keys now. Whoever has them gets the community: make sure of it another way first, such as in
-            person or on a call.
-          </Notice>
-        )}
         <p>
           {name} becomes its owner once they accept. Until then you can take the offer back; after that, only {name}{" "}
           can give it back to you.
@@ -1335,7 +1322,7 @@ function HandOverDialog({
 
 /// Asks whoever the owner offers the community to whether they take it.
 export async function takeOver(client: Client, community: Community, owner: Member) {
-  const name = nameOf(owner);
+  const name = shownName(owner);
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
     about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, everyone is asked before they write in private channels, unless two moderators were here.`,
@@ -1383,14 +1370,9 @@ export function MemberCard({
   const mayNick = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
-  const name = nameOf(member);
-  // What is compared is the key they have everywhere, not the one made for
-  // this community, which stands for them until their profile comes.
-  const { identity } = member;
-  const known = !member.memberKey || identity !== member.id;
-  const keyChange = screen.contacts.changed.find((c) => c.identity === identity);
-  const doubted = isDoubted(member);
-  const verified = screen.contacts.verified.includes(checkedAs(member));
+  const name = shownName(member);
+  const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
+  const verified = screen.contacts.verified.includes(member.id);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1399,67 +1381,33 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={nameInList(member)} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
+    <Dialog title={shownName(member)} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
           {member.address} · {STATE_NAMES[useStateOf(member, me)]}
-          <VerifiedBadge identity={checkedAs(member)} contacts={screen.contacts} />
+          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
-        {member.keysChanged === "unread" && (
-          <Notice kind="warning" still>
-            This member's keys changed. They were called {member.name} before, and nothing this device has read since says who has the new keys.
-            Don't take it for certain that it's the same person.
-          </Notice>
-        )}
-        {member.keysChanged === "unconfirmed" && (
-          <p className="muted">
-            Nothing confirms this name yet. That comes by itself once their app has tied it to their key here and this device has read something they
-            wrote with it.
-          </p>
-        )}
-        {member.keysChanged === "checking" && <p className="muted">Asking their server whether they changed their keys…</p>}
-        {member.keysChanged === "doubted" && (
-          <Notice kind="warning" still>
-            Somebody else may be using this member's key, or they changed their own: don't rely on what is written here as them.{" "}
-            {known ? "Compare the number with them" : "Ask them"}, in person or on a call. It ends when they change their keys or, where that leaves
-            their key here as it is, when they leave and join again with a new invite.
-          </Notice>
-        )}
-        {(member.keysChanged === "unconfirmed" || doubted) && screen.blocked.people.length > 0 && !screen.blocked.keys.includes(member.id) && (
-          <p className="muted">
-            If you think this is somebody you blocked, block them here as well. Blocking somebody finds them here by itself only once it's certain who
-            they are.
-          </p>
-        )}
         {!self && first}
         {!self && (
           <Setting
             name="Encryption"
             about={
-              doubted && !known
-                ? "You can verify them once it's certain who they are."
-                : !known && member.keysChanged === "unconfirmed"
-                  ? "You can verify them once their name is confirmed."
-                  : !known
-                    ? "You can verify them once this device has read something they wrote here and their name is confirmed."
-                    : verified
-                      ? `You made sure it's really ${member.nickname || member.name} you're writing to.`
-                      : `Make sure it's really ${member.nickname || member.name} you're writing to.`
+              verified
+                ? `You made sure it's really ${name} you're writing to.`
+                : `Make sure it's really ${name} you're writing to.`
             }
-            mark={verified && <VerifiedBadge identity={identity} contacts={screen.contacts} />}
+            mark={verified && <VerifiedBadge identity={member.id} contacts={screen.contacts} />}
           >
-            {known && (
-              <button type="button" onClick={() => setVerifying(true)}>
-                {verified ? "Check…" : "Verify…"}
-              </button>
-            )}
+            <button type="button" onClick={() => setVerifying(true)}>
+              {verified ? "Check…" : "Verify…"}
+            </button>
           </Setting>
         )}
         {!self && between}
         {verifying && (
-          <VerifyDialog client={client} identity={identity} name={member.nickname || member.name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
+          <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
         {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (

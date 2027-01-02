@@ -101,15 +101,7 @@ impl Read {
     ) -> Signed {
         let c = self.log();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_entry_with(
-            author,
-            next,
-            head,
-            self.e.now().max(T0),
-            change,
-            step,
-            Vec::new(),
-        )
+        sign_entry_with(author, next, head, self.e.now().max(T0), change, step)
     }
 
     pub(crate) fn write(
@@ -1592,86 +1584,15 @@ fn a_page_of_history_must_come_before_names_are_given_up() {
     assert!(r.e.names_lost());
 }
 
-/// `who`'s profile behind `member`, by a document of `version`.
-fn profile_of(who: &SigningKey, version: u64, member: &PublicKey) -> Vec<u8> {
-    let document = document_of(who, version);
-    let document = moose_core::identity::verify_document(&document).unwrap();
-    moose_core::member::profile(who, &document, member)
-}
-
-/// Who `text`, sent and taken as `id`, says stands behind its sender, whose
-/// profile `changes` while it is on its way.
-fn says(r: &mut Read, id: u64, text: Queued, changes: Option<Vec<u8>>) -> Option<PublicKey> {
-    *r.e.slots_mut().entry(r.channel).or_default().busy_mut() = true;
-    r.e.outbox_mut()
-        .queue_mut(r.channel)
-        .push_back(Outgoing::Text(text));
-    let head = r.log().head_sequence;
-    let (_, opened) = r.send_queued(head).expect("a message");
-    if let Some(changes) = changes {
-        r.e.set_member_profile(changes);
-    }
-    r.accept(id, T0);
-    let me = r.e.identity();
-    let behind = moose_core::member::open_profile(&opened.profile, &me);
-    behind.ok().map(|p| p.identity_key)
-}
-
-#[test]
-fn a_change_of_keys_while_a_text_is_on_its_way_goes_with_the_next() {
-    let mut r = Read::joined();
-    let me = r.e.identity();
-    let people = [SigningKey::generate(), SigningKey::generate()];
-    r.e.set_member_profile(profile_of(&people[0], 1, &me));
-    let next = profile_of(&people[1], 1, &me);
-    let first = says(&mut r, 1, Queued::text("a"), Some(next));
-    assert_eq!(first, Some(people[0].public()));
-    let second = says(&mut r, 2, Queued::text("b"), None);
-    assert_eq!(second, Some(people[1].public()));
-}
-
-/// An app that was closed reads some of a member's texts, not all: whichever
-/// it is, it tells who they are.
-#[test]
-fn every_text_of_a_member_tells_who_they_are() {
-    let mut r = Read::joined();
-    let me = r.e.identity();
-    let who = SigningKey::generate();
-    r.e.set_member_profile(profile_of(&who, 1, &me));
-    let timed = || {
-        let mut text = Queued::text("timed");
-        text.lasting = Lasting::text(86_400);
-        text
-    };
-    let reply = || {
-        let thread = ThreadRef {
-            id: 1,
-            hash: [1; 32],
-        };
-        let content = Queued::text("a reply").content;
-        Queued::placed(content, Some(thread))
-    };
-    let texts = [timed(), reply(), Queued::text("a"), Queued::text("b")];
-    for (id, text) in (1..).zip(texts) {
-        assert_eq!(says(&mut r, id, text, None), Some(who.public()), "{id}");
-    }
-}
-
 /// The server sees a text's size: it is the same whether or not its sender
-/// has a profile to tell.
+/// has a picture or a description.
 #[test]
-fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
+fn a_text_is_as_long_from_a_member_with_a_picture_as_from_one_without() {
     // How long a text of so many letters is, the tokens it asks for before it
     // is sealed, and those it takes.
-    let size = |with_profile: bool, letters: usize| {
+    let size = |with_picture: bool, letters: usize| {
         let mut r = Read::joined();
-        if with_profile {
-            let key = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-            r.e.set_member_profile(crate::names::behind::tests::says(
-                &SigningKey::generate(),
-                1,
-                &key,
-            ));
+        if with_picture {
             r.e.set_profile_key(vec![7; 32]);
         }
         let head = r.log().head_sequence;
@@ -1706,45 +1627,6 @@ fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
     };
     let (asks, takes) = (first(|s| s.1 == 2), first(|s| s.2 == 2));
     assert!(asks <= takes && takes < asks + 200, "{asks} {takes}");
-}
-
-/// What 0.17.2 saved and wrote: the profile holds the whole document, sealed
-/// under the names key in a text.
-#[test]
-fn who_a_member_is_is_read_from_what_was_there_before_every_text_told_it() {
-    let mut r = Read::joined();
-    let member = SigningKey::generate().public();
-    let people = [SigningKey::generate(), SigningKey::generate()];
-    let old = |who: &SigningKey| {
-        let binding = pb::MemberBinding {
-            identity_key: who.public().to_vec(),
-            member_key: member.to_vec(),
-            ..Default::default()
-        };
-        let purpose = moose_core::keys::Purpose::MemberBinding;
-        pb::MemberProfile {
-            identity_document: Some(document_of(who, 7)),
-            binding: Some(who.sign(purpose, binding.encode_to_vec())),
-        }
-        .encode_to_vec()
-    };
-    let saved = old(&people[0]);
-    let sealed = names::seal(&r.first, names::Field::Profile, &saved);
-    let now = Some(people[0].public());
-    let is = |e: &Engine| e.member_profile(&member).map(|p| p.identity_key);
-    let written = crate::names::behind::Written {
-        server_time: 1,
-        head: None,
-    };
-    r.e.offer_profile(&member, &[], &sealed, &written);
-    assert!(is(&r.e).is_none() && r.e.unconfirmed(&member));
-
-    let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
-    assert_eq!(state.member_profiles, [saved]);
-    let mut e = crate::names::behind::tests::from_before(&r.e);
-    assert!(is(&e) == now && !e.doubted(&member));
-    e.offer_profile(&member, &profile_of(&people[1], 1, &member), &[], &written);
-    assert!(is(&e).is_none() && e.doubted(&member));
 }
 
 #[test]

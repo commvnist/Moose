@@ -72,7 +72,7 @@ export function PersonName({ person, name }: { person: CallParticipant; name: st
 
 /// The mark of someone this account verified.
 export function Verified({ person }: { person: CallParticipant }) {
-  const identity = useNamed(person)?.identity;
+  const { identity } = person;
   const contacts = useSyncExternalStore(client.subscribeScreen, () => client.screen()?.contacts);
   return identity && contacts && !person.me ? <VerifiedBadge identity={identity} contacts={contacts} /> : null;
 }

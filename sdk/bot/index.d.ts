@@ -13,13 +13,6 @@ export interface BotOptions {
 
 export interface Ready { type: "ready"; member: boolean }
 
-/**
- * Why the name may not be that of whoever wrote: somebody else may be using
- * the member's key, nothing confirmed the name yet, or they have a new key and
- * the name is the one from before.
- */
-export type SenderDoubt = "maybeSomeoneElse" | "notConfirmed" | "keysChanged";
-
 export interface Message {
   type: "message";
   channel: number;
@@ -28,7 +21,6 @@ export interface Message {
   /** The sender's key in this community, hex: go by this, never by the name. */
   sender: string;
   senderName: string;
-  senderDoubt?: SenderDoubt;
   text: string;
   /** Whether the sender is a bot. */
   bot: boolean;
@@ -42,7 +34,6 @@ export interface Command {
   /** The sender's key in this community, hex: go by this, never by the name. */
   sender: string;
   senderName: string;
-  senderDoubt?: SenderDoubt;
   name: string;
   args: string;
 }

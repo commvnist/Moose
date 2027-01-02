@@ -164,12 +164,6 @@ impl Engine {
         self.presence.statuses.status_refused(now_ms, code);
     }
 
-    /// A text of this member's own was seen here.
-    pub(crate) fn seen_from(&mut self, sender: &PublicKey) {
-        let me = self.identity();
-        self.presence.statuses.seen_from(me, sender);
-    }
-
     /// When there is something to do next (ms).
     pub(crate) fn statuses_wakeup(&self) -> Option<u64> {
         let around = around(

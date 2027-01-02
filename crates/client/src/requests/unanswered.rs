@@ -264,9 +264,7 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::RevokeInvite(i) => vec![Invite(i.code_hash.clone())],
         Change::Join(_) | Change::Leave(_) => vec![member(author)],
         // Their devices, which nobody else's change is about.
-        Change::UpdateIdentity(_) | Change::ChangeRecovery(_) | Change::BindIdentity(_) => {
-            vec![]
-        }
+        Change::UpdateIdentity(_) | Change::ChangeRecovery(_) => vec![],
         // By the new key.
         Change::RotateIdentity(r) => {
             let old = moose_core::community::key_replaced(r);
@@ -425,8 +423,7 @@ impl Asked {
                 | Change::Join(_)
                 | Change::Leave(_)
                 | Change::RotateIdentity(_)
-                | Change::UpdateIdentity(_)
-                | Change::BindIdentity(_) => true,
+                | Change::UpdateIdentity(_) => true,
                 Change::CreateInvite(_) => c.is_conversation(),
                 // A community's first names key.
                 Change::SetCommunity(s) => s.names_key_id.is_some(),

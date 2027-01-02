@@ -154,7 +154,6 @@ async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
         now(),
         nickname,
         Some(step),
-        Vec::new(),
     );
     let mut log = log.clone();
     log.apply(&entry).unwrap();
