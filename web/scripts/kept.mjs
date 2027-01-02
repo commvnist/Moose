@@ -34,8 +34,7 @@ const PROTOCOL = [
 const KEPT = {
   // Between servers, and between app and server.
   "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "load", "network"]
-    .map((path) => `"/.well-known/moose/${path}"`)
-    .concat(`"moose:{}:{database}:"`),
+    .map((path) => `"/.well-known/moose/${path}"`),
   "crates/server/src/federation/peer.rs": [`"moose-peer"`, `"moose-grant"`],
   "crates/server/src/federation/servers.rs": [`"/.well-known/moose/server"`],
   "crates/server/src/operations/config.rs": [`"moose-network:"`],
