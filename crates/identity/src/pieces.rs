@@ -270,7 +270,7 @@ mod tests {
             sealed: blocked.sealed.clone(),
         };
         for piece in [changed, cut, swapped, others] {
-            let opened = opened(&key, &[piece.clone()]);
+            let opened = opened(&key, std::slice::from_ref(&piece));
             assert!(opened.items.is_empty());
             assert_eq!(opened.unopened, [piece.name]);
         }
@@ -312,7 +312,8 @@ mod tests {
 
     #[test]
     fn pieces_that_seal_never_makes_are_refused() {
-        let plain = |change: &dyn Fn(&mut Vec<u8>)| {
+        type Change<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let plain = |change: Change| {
             let mut plain = vec![0; PLAIN];
             plain[0] = FORM;
             plain[1] = 1;
@@ -322,7 +323,7 @@ mod tests {
             read(&plain).is_some()
         };
         assert!(plain(&|_| ()));
-        let wrong: [(&str, &dyn Fn(&mut Vec<u8>)); 8] = [
+        let wrong: [(&str, Change); 8] = [
             ("another form", &|p| p[0] = 2),
             ("no name", &|p| (p[1], p[HEAD]) = (0, 0)),
             ("a name too long", &|p| p[1] = 129),
