@@ -380,7 +380,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
     friends: members.slice(1).map((m, i) => ({ identity: m.id, hex: m.id, address: m.address, name: m.name, conversation: `here.example/${i + 2}`, waiting: false })),
     ...{ requests: [], asked: [], conversations: [tab(2), tab(3, { muted: true }), tab(4, { unread: true, count: 3 }), tab(5)], conversation: null },
     ...{ devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
-    ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+    ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
   },
   ...more,
 });

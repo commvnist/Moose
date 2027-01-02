@@ -37,7 +37,7 @@ const talk = (n: number, name: string) =>
   ({
     ...{ key: `c${n}`, name, kind: "direct", blocked: null, connection: "online", view: view(name, [channel(1, "chat")], [ada, member(n, name)]) },
     ...{ messages: { 1: [] }, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, replaced: false },
-    ...{ joining: null, invited: [], people: {}, host: "here.example", keyChange: null },
+    ...{ joining: null, invited: [], people: {}, host: "here.example" },
   }) as unknown as ConversationScreen;
 
 async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeof talk> | null = null, call: object | null = null) {
@@ -48,12 +48,12 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
     server: { host: "here.example", name: "Book club", connection: "online", unread: true, mentions: 0, member: true, out: null, confirmed: true, heard: true },
     view: view("Book club", [channel(1, "general", "What we read this month, and where we meet to talk about it")], [ada, ...friends, member(5, "Weather bot", { bot: { commands: [], grants: [], reads: [1] } })]),
     ready: [1],
-    contacts: { verified: [who(2), who(3)], changed: [] },
+    contacts: { verified: [who(2), who(3)] },
     home: {
       friends: friends.map((f, i) => ({ identity: f.id, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
       ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, devices: [] },
-      ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false },
-      ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+      ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+      ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
     } as unknown as Screen["home"],
     ...more,
   };

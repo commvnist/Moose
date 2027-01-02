@@ -6,7 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
 import { keyAskAt } from "../src/shared/keyAsk";
-import type { KeyStoreState, Screen, SignedIn } from "../src/shared/protocol";
+import type { KeyStoreState, LastUse, Screen } from "../src/shared/protocol";
 import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
@@ -18,16 +18,15 @@ test.use(NAMED);
 
 const shots = process.env.E2E_SHOTS;
 
-const me = { device: "d1", label: "Laptop", issuedAt: 1_700_000_000, current: true };
-const other = { device: "d2", label: "Phone", issuedAt: 1_700_000_000, current: false };
-const here: SignedIn = { id: 1, device: "d1", claims: null, current: true, created: 1, used: 1, linkedBy: null };
-const elsewhere: SignedIn = { id: 2, device: null, claims: null, current: false, created: 1, used: 1, linkedBy: null };
+const me = { device: "d1", label: "Laptop", addedAt: 1_700_000_000, letInBy: null, current: true };
+const other = { device: "d2", label: "Phone", addedAt: 1_700_000_000, letInBy: null, current: false };
+const here: LastUse = { device: "d1", used: 1 };
 
 const home = (devices: object[], lacking: object | null) =>
   ({
     friends: [], requests: [], asked: [], conversations: [], conversation: null, devices,
     address: "ada@here.example", displayName: "Ada", notice: null,
-    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, renewalDue: null, newCode: false,
+    passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking, renewalDue: false, newCode: false,
   }) as unknown as NonNullable<Screen["home"]>;
 
 const server = { host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, member: false, out: "never", confirmed: true, heard: true } as unknown as NonNullable<Screen["server"]>;
@@ -42,10 +41,9 @@ test("every combination of states gives the right line, unknowns included", () =
   let well = 0;
   // One `expect` for each of so many would take minutes.
   const wrong: string[] = [];
-  for (const vaultLocked of ["yes", "unknown", "signedOut"] as const)
   for (const recoveryState of ["held", "plain", "copy", "shut", "gone", "unknown"] as Screen["recoveryState"][])
     for (const devices of [[me], [me, other]])
-      for (const signIns of [null, [here], [here, elsewhere]])
+      for (const uses of [null, [here]])
         for (const connection of ["online", "offline"])
           for (const store of STORES)
             for (const forgets of [false, true])
@@ -54,8 +52,8 @@ test("every combination of states gives the right line, unknowns included", () =
                 for (const reached of [true, false])
                   for (const standing of [[], [notice("tip")], [notice("act")], [notice("ask"), notice("tip")]]) {
                     const facts = {
-                      screen: { recoveryState, vaultLocked, home: reached ? home(devices, lacking) : null, connection },
-                      signIns,
+                      screen: { recoveryState, home: reached ? home(devices, lacking) : null, connection },
+                      uses,
                       system: store === null ? null : store === "unknown" ? undefined : { kind: null, state: store },
                       asks,
                       forgets,
@@ -63,13 +61,11 @@ test("every combination of states gives the right line, unknowns included", () =
                     const line = headline(standing, checksOf(facts));
                     const first = standing.find((n) => n.level !== "tip");
                     const unknown =
-                      !reached || recoveryState === "unknown" || (recoveryState === "held" && vaultLocked === "unknown") || !signIns || connection !== "online" || store === "unknown" || store === "failed" || (store === "none" && asks === undefined);
+                      !reached || recoveryState === "unknown" || !uses || connection !== "online" || store === "unknown" || store === "failed" || (store === "none" && asks === undefined);
                     const todo =
                       reached &&
                       (["plain", "copy"].includes(recoveryState) ||
-                        (recoveryState === "held" && vaultLocked === "signedOut") ||
                         (["shut", "gone"].includes(recoveryState) && devices.length < 2) ||
-                        (connection === "online" && !!signIns && signIns.length > 1) ||
                         ["waits", "signedOut", "password", "room"].includes(store ?? "") ||
                         (store === "none" && asks === false) ||
                         forgets ||
@@ -82,7 +78,7 @@ test("every combination of states gives the right line, unknowns included", () =
                     if (line.is === "protected") well++;
                   }
   expect(wrong.slice(0, 3)).toEqual([]);
-  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 9 * 2 * 3 * 2 * 2 * 4);
+  expect(seen).toBe(6 * 2 * 2 * 2 * 9 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
 });
@@ -102,12 +98,12 @@ const lock = { pin: false, digits: false, asks: false, account: false, idle: nul
 
 async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
   const screen = {
-    ...baseScreen(), host: "here.example", atHome: true, vaultLocked: "yes", server, home: home([me, other], null), ...changed,
+    ...baseScreen(), host: "here.example", atHome: true, server, home: home([me, other], null), ...changed,
   };
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, signIns: ${JSON.stringify([here])}, ...${JSON.stringify(answers)} };
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, lastUses: ${JSON.stringify([here])}, ...${JSON.stringify(answers)} };
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);
@@ -162,7 +158,7 @@ const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example
 const full = home([me, other], null);
 for (const [name, says, changed, answers] of [
   ["new", "One thing to do", { recoveryState: "plain", home: home([me], null) }, link],
-  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true } as unknown as Screen["home"] }, link],
+  ["to-do", "One thing to do", { home: { ...home([me, other], null), renewalDue: true } as unknown as Screen["home"] }, link],
   ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000 } as unknown as Screen["home"] }, link],
   ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [mallory] }, home: full }, { ...link, lockState: locked }],
 ] as [string, string, Partial<Screen>, Record<string, unknown>][]) {
@@ -243,7 +239,7 @@ test("the page says that all is well once everything it goes by is", async ({ pa
 });
 
 test("the page names what couldn't be checked, and doesn't say that all is well", async ({ page }) => {
-  await open(page, {}, { signIns: null });
+  await open(page, {}, { lastUses: null });
   const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
   await expect(line).toContainText("Not everything could be checked");
   await expect(line).not.toContainText("You're protected");
@@ -251,13 +247,13 @@ test("the page names what couldn't be checked, and doesn't say that all is well"
 });
 
 test("the most serious notice shows alone over the app, and all of them on the page", async ({ page }) => {
-  const heard = { ...home([me, other], null), heardKeys: true, listsFrom: 1_700_000_000_000 } as unknown as Screen["home"];
+  const heard = { ...home([me, other], null), renewalDue: true, listsFrom: 1_700_000_000_000 } as unknown as Screen["home"];
   await open(page, { home: heard });
-  await expect(page.getByRole("region", { name: "Did you change your keys?" })).toHaveCount(1);
+  await expect(page.getByRole("region", { name: "A device signed out" })).toHaveCount(1);
   await look(page, "161-one-notice");
   const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
   await expect(line).toContainText("One thing to do");
-  await expect(line).toContainText("knows nothing of it. Nothing was deleted here. Did you change them?");
+  await expect(line).toContainText("A device signed out. Type your password to make new keys.");
   await expect(line.getByRole("list", { name: "Other notices" })).toContainText("Your saved lists last changed");
   await look(page, "161-notices");
 });

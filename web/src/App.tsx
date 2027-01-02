@@ -18,7 +18,7 @@ import { cameAnew, WorkerError } from "./client";
 import { client } from "./session";
 import { Centered, Logo } from "./ui/Card";
 import { quietly, say } from "./ui/Notice";
-import { FriendLinkHere } from "./KeyDoubts";
+import { FriendLinkHere } from "./friendLinks";
 import { store as storeDrafts } from "./drafts";
 import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, noteDamaged } from "./keep";
@@ -69,7 +69,7 @@ export function App() {
   const [screen, setScreen] = useState(going);
   useStartingAnew();
   const [failure, setFailure] = useState<Error | null>(null);
-  const [removed, setRemoved] = useState<{ keysChanged: boolean; copy: boolean } | null>(null);
+  const [removed, setRemoved] = useState<{ copy: boolean } | null>(null);
   const leaving = useLeaving();
   const stays = useStays();
   // It is said beside the page's own words while the app goes on with it.
@@ -129,9 +129,9 @@ export function App() {
       stirred();
       setScreen(screen);
     });
-    const stopRemoved = client.onRemoved((keysChanged, copy) => {
+    const stopRemoved = client.onRemoved((copy) => {
       void clearBrowser();
-      setRemoved({ keysChanged, copy });
+      setRemoved({ copy });
       setAccount(false);
       setScreen(null);
     });
@@ -171,28 +171,10 @@ export function App() {
     return (
       <SignedOut saysLeaving>
         <Logo />
-        {removed.keysChanged ? (
-          <>
-            <h1>Your account's keys were changed.</h1>
-            <p className="muted">
-              This device still had the old ones, so what was stored here {leaving ? "is to be deleted" : "is deleted"}: your messages on this device
-              {copyLeft || inPhoneApp || leaving ? "" : `, and any copy ${APP} kept of them after a damage`}.
-            </p>
-            <Leaving />
-            {copyLeft && !stays && <CopyLeft />}
-            <p className="muted">
-              To use your account here again, sign in with your new password and account code, or from a signed-in device. Your
-              communities, friends and conversations come back. Messages that were only on this device can't be brought back.
-            </p>
-          </>
-        ) : (
-          <>
-            <h1>This device was removed from your account.</h1>
-            <p className="muted">{leaving ? "What was stored here is to be deleted." : copyLeft ? "What was stored here is deleted." : "Nothing of your account is kept on it now."} To use it again, sign in.</p>
-            <Leaving />
-            {copyLeft && !stays && <CopyLeft />}
-          </>
-        )}
+        <h1>This device was removed from your account.</h1>
+        <p className="muted">{leaving ? "What was stored here is to be deleted." : copyLeft ? "What was stored here is deleted." : "Nothing of your account is kept on it now."} To use it again, sign in.</p>
+        <Leaving />
+        {copyLeft && !stays && <CopyLeft />}
         <button className="primary" disabled={stays} onClick={() => location.reload()}>
           Sign in
         </button>

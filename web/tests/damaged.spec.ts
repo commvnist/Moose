@@ -265,7 +265,7 @@ test("the question whether the copy is to go is in view and has the focus on a s
     }),
   );
   await page.goto("/");
-  await expect(page.getByText("Moose can't open that copy, but somebody with the skill may. It is deleted after Jan 26, " + year + ", and sooner if you sign out here or your account's keys are changed.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Moose can't open that copy, but somebody with the skill may. It is deleted after Jan 26, " + year + ", and sooner if you sign out here or this device is removed from your account.", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Delete that copy" }).click();
   await expect(page.getByText("Delete the copy?", { exact: false })).toBeFocused();
   await expect(page.getByText("Delete the copy?", { exact: false })).toBeInViewport({ ratio: 1 });

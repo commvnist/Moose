@@ -14,16 +14,12 @@ import { STANDS_MS } from "./ui/presses";
 /// Over the conversation `where` (a server or a conversation).
 export function WentOn({ where, view, group = false }: { where: string; view?: View | null; group?: boolean }) {
   const state = view?.wentOn;
-  if (view?.joinLost || view?.keysLost || view?.keysReplaced) {
+  if (view?.joinLost) {
     return (
-      <Region kind="warning" label={view.keysReplaced ? "Your keys were changed on this server" : undefined}>
+      <Region kind="warning">
         <span className="says">
-          {view.keysReplaced
-            ? "Your keys were changed on this server with a recovery key. If that was you, sign in on this device again. If it wasn't, somebody has your recovery key, or one that you replaced before the server was put back to an older state, and is there in your place: tell the others, and ask somebody who manages the members to remove them and to invite you again."
-            : view.keysLost
-            ? "This server was put back to an older state, from before you changed your keys. This app tells it of the change again. You're let in by itself after that, which can take a few minutes. If it takes longer, ask for a new invite."
-            : "This server was put back to an older state, from before you joined. You're let in again by itself once the app of somebody who saw you join has connected. If that takes longer than a few minutes, ask for a new invite."}{" "}
-          What this device has stays here.
+          This server was put back to an older state, from before you joined. You're let in again by itself once the app of somebody who saw you join has
+          connected. If that takes longer than a few minutes, ask for a new invite. What this device has stays here.
         </span>
       </Region>
     );
@@ -38,9 +34,9 @@ export function WentOn({ where, view, group = false }: { where: string; view?: V
   );
 }
 
-function Region({ kind, label = "The server went back to an older state", children }: { kind: "warning" | "info"; label?: string; children: ReactNode }) {
+function Region({ kind, children }: { kind: "warning" | "info"; children: ReactNode }) {
   return (
-    <section className="went-on" aria-label={label}>
+    <section className="went-on" aria-label="The server went back to an older state">
       <div className={`notice ${kind}`} role="status">
         {children}
       </div>

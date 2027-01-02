@@ -31,7 +31,7 @@ import { PeerStatus } from "../Status";
 import { PlaceBell, type Target } from "../PlaceMenu";
 import { deleting } from "../Moderate";
 import { DISAPPEARED, TimerLine } from "../Disappearing";
-import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "../Verify";
+import { VerifiedBadge, VerifyDialog } from "../Verify";
 import { type Shown } from "../shared/rich";
 import { serverLost } from "../shared/restored";
 import { byId } from "../shared/sorted";
@@ -70,7 +70,6 @@ import type {
   ConversationCall,
   CustomEmoji,
   Draft,
-  KeyChange,
   LinkPreview,
   Member,
   PendingMessage,
@@ -176,11 +175,10 @@ export function Conversation({
   onTimer?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
-  /// In a direct conversation: the other person (hex identity key), whom
-  /// it offers to verify, and the notice that their key changed, until
-  /// acknowledged.
+  /// In a direct conversation: the other person (hex account id), whom it
+  /// offers to verify.
   /// `known`: whether they are online can be told now.
-  peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null; member: Member; known: boolean } | null;
+  peer?: { identity: string; name: string; contacts: Contacts; member: Member; known: boolean } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
   /// place of the channel, `onThread` opens one (null: back to the channel),
   /// and `gone` says that its first message is known to be deleted.
@@ -365,10 +363,9 @@ export function Conversation({
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const pinnedHere = useMemo(() => (forum ? pinnedPosts(pins, all, shownAll) : []), [forum, pins, all, shownAll]);
   const counts = threaded && !root ? folding.counts : undefined;
-  const held = peer?.keyChange?.hold === true;
   // A thread whose first message isn't here yet, or can't be named, takes
   // nothing: it would go to the channel.
-  const writes = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
+  const writes = channel.canSend && !readOnly && (rootId === null || !!found?.hash);
   const maySend = writes && !shut;
   const mayAttach = maySend && channel.canAttach;
   // -- A library ------------------------------------------------------------------
@@ -1104,7 +1101,6 @@ export function Conversation({
           onClose={() => setPicture(null)}
         />
       )}
-      {peer?.keyChange && <KeyChangeNotice client={client} change={peer.keyChange} />}
       {verifying && peer && (
         <VerifyDialog
           client={client}
@@ -1170,9 +1166,7 @@ export function Conversation({
                   ? "You haven't joined this group"
                 : readOnly === "blocked"
                   ? `You blocked ${title}`
-                    : held
-                      ? "Paused: read the notice above"
-                      : threadGone
+                    : threadGone
                         ? "You can't reply here any more"
                         : rootId !== null && !found?.hash
                           ? THREAD_OPENS

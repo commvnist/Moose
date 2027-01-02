@@ -13,6 +13,7 @@ import { Leaving, useOnceLeft, useStays } from "./Leaving";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
 import { DeviceTicks } from "./renew";
+import { useWayIn } from "./WayIn";
 import { SaveRecoveryKey } from "./Setup";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -228,11 +229,9 @@ export function SignInRecovery({
   const [lost, setLost] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /// Why the server's word alone says that the account is theirs.
-  const [doubt, setDoubt] = useState<string | null>(null);
   const ready = name.trim() && recovery.trim();
   const look = async () => {
-    setDevices(await client.request<HomeScreen["devices"]>({ op: "signInRecovery", name, recovery, inviteCode, anyway: doubt ?? undefined }));
+    setDevices(await client.request<HomeScreen["devices"]>({ op: "signInRecovery", name, recovery, inviteCode }));
     setKeep([]);
   };
   async function open(event: FormEvent) {
@@ -244,9 +243,7 @@ export function SignInRecovery({
       await look();
     } catch (e) {
       if (onStopped(e)) return;
-      const { message } = e as Error;
-      if (e instanceof WorkerError && e.code === "UNCONFIRMED") setDoubt(message);
-      else setError(message);
+      setError((e as Error).message);
     }
     setBusy(false);
   }
@@ -304,10 +301,7 @@ export function SignInRecovery({
         <span>Your name here</span>
         <input
           value={name}
-          onChange={(e) => {
-            setName(e.target.value);
-            setDoubt(null);
-          }}
+          onChange={(e) => setName(e.target.value)}
           placeholder={`you@${location.hostname}`}
           autoComplete="username"
           readOnly={fixed}
@@ -318,19 +312,15 @@ export function SignInRecovery({
         <span>Recovery key</span>
         <input
           value={recovery}
-          onChange={(e) => {
-            setRecovery(e.target.value);
-            setDoubt(null);
-          }}
+          onChange={(e) => setRecovery(e.target.value)}
           autoComplete="off"
           spellCheck={false}
           disabled={busy}
         />
       </label>
-      {doubt && <Notice kind="warning">{doubt}</Notice>}
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
-        {busy ? "Looking…" : doubt ? "Go on anyway" : "Continue"}
+        {busy ? "Looking…" : "Continue"}
       </button>
       <button type="button" className="link" onClick={onBack} disabled={busy}>
         Sign in another way
@@ -339,10 +329,10 @@ export function SignInRecovery({
   );
 }
 
-/// Says what goes and what can't, and deletes the account by its recovery
-/// key.
+/// Says what goes and what can't, and deletes the account by its password or
+/// its recovery key.
 export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; keyHere: boolean; onClose: () => void }) {
-  const [recovery, setRecovery] = useState("");
+  const way = useWayIn();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const stays = useStays();
@@ -353,7 +343,7 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
     setBusy(true);
     setError(null);
     try {
-      setListing(await notingFirst(() => client.request<string[]>({ op: "deleteAccount", recovery })));
+      setListing(await notingFirst(() => client.request<string[]>({ op: "deleteAccount", way: way.way() })));
       await clearBrowser();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -382,20 +372,10 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
           again.
         </p>
         <p>What you sent stays with the people you sent it to.</p>
-        <label>
-          <span>Recovery key</span>
-          <input
-            value={recovery}
-            onChange={(e) => setRecovery(e.target.value)}
-            autoComplete="off"
-            spellCheck={false}
-            disabled={busy}
-            autoFocus data-autofocus
-          />
-          <small className="muted">{keyHere && `${KEY_HERE} `}Asked for so that nobody who only learned your password can do this.</small>
-        </label>
+        {way.fields(busy)}
+        {keyHere && way.byRecovery && <p className="fine">{KEY_HERE}</p>}
         {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action="Delete account" danger busy={busy && "Deleting…"} disabled={!recovery.trim()} onCancel={onClose} />
+        <FormEnd action="Delete account" danger busy={busy && "Deleting…"} disabled={!way.ready} onCancel={onClose} />
       </form>
     </Dialog>
   );

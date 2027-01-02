@@ -60,10 +60,7 @@ const PINNED = {
     [4, "singular uint64 rows_to"],
   ],
   "ClientState": [
-    [1, "singular bytes identity_seed"],
     [2, "singular bytes device_seed"],
-    [3, "singular Signed document"],
-    [4, "singular Signed certificate"],
     [5, "repeated Signed log"],
     [6, "repeated StoreEntry store"],
     [7, "repeated ChannelGroup groups"],
@@ -102,6 +99,7 @@ const PINNED = {
     [341, "repeated LastSent last_sent"],
     [342, "singular bytes secrets"],
     [343, "singular StartingOver starting_over"],
+    [350, "singular Account account"],
   ],
   "DeletedByAuthor": [
     [1, "singular uint64 channel"],
@@ -268,6 +266,7 @@ const PINNED = {
 /// Message types from other `.proto` files that fields of the saved-state
 /// messages reach, transitively: same shape as PINNED.
 const PINNED_IMPORTED = {
+  "Account": [[1, "singular bytes account"], [2, "repeated Signed steps"]],
   "AddBot": [[1, "singular Signed card"], [2, "repeated ChannelGrant grants"]],
   "Attachment": [
     [1, "singular bytes blob"],
@@ -289,7 +288,6 @@ const PINNED_IMPORTED = {
   ],
   "AutomodRules": [[1, "repeated AutomodRule rules"]],
   "Ban": [[1, "singular bytes member"], [2, "singular string reason"], [3, "singular bool suspend"], [30, "singular bytes sealed_reason"]],
-  "ChangeRecovery": [[1, "singular Signed statement"]],
   "ChannelGrant": [[1, "singular uint64 channel"], [2, "singular uint64 permissions"]],
   "Command": [[1, "singular bytes bot"], [2, "singular bytes sealed"]],
   "CommunityEntry": [
@@ -322,14 +320,12 @@ const PINNED_IMPORTED = {
     [31, "singular Timeout timeout"],
     [32, "singular SetNickname set_nickname"],
     [33, "singular DeleteMessage delete_message"],
-    [34, "singular RotateIdentity rotate_identity"],
-    [35, "singular ChangeRecovery change_recovery"],
-    [36, "singular UpdateIdentity update_identity"],
     [37, "singular HubMove hub_move"],
     [38, "singular ReplicaSet replica_set"],
     [39, "singular LostBranch lost_branch"],
     [40, "singular TakeOver take_over"],
     [42, "singular NewBeginning new_beginning"],
+    [43, "singular Account account"],
     [80, "singular AddBot add_bot"],
     [81, "singular EditBot edit_bot"],
     [82, "singular RemoveBot remove_bot"],
@@ -439,9 +435,9 @@ const PINNED_IMPORTED = {
   "ForumTags": [[1, "repeated ForumTag tags"]],
   "Found": [
     [1, "singular string name"],
-    [2, "singular Signed owner_document"],
     [3, "singular SpaceKind kind"],
     [4, "optional uint64 everyone"],
+    [5, "repeated Signed steps"],
     [30, "singular bytes names_key_id"],
     [31, "singular bytes sealed_name"],
   ],
@@ -454,7 +450,7 @@ const PINNED_IMPORTED = {
   ],
   "Join": [
     [1, "singular bytes invite_code"],
-    [2, "singular Signed identity_document"],
+    [3, "repeated Signed steps"],
     [10, "singular bytes code_proof"],
     [11, "singular bytes code_hash"],
   ],
@@ -529,7 +525,6 @@ const PINNED_IMPORTED = {
   "RemoveBot": [[1, "singular bytes bot"]],
   "ReplicaSet": [[1, "repeated string add"], [2, "repeated string remove"], [3, "singular ReplicaHomes homes"]],
   "RevokeInvite": [[1, "singular bytes code_hash"]],
-  "RotateIdentity": [[1, "singular Signed statement"], [2, "singular Signed new_document"]],
   "RotateWebhook": [[1, "singular uint64 webhook"], [2, "singular bytes token_hash"]],
   "SealedKeys": [[1, "singular bytes nonce"], [2, "repeated SealedStep steps"]],
   "SealedStep": [
@@ -595,7 +590,6 @@ const PINNED_IMPORTED = {
     [30, "singular bytes sealed_reason"],
   ],
   "Unban": [[1, "singular bytes member"]],
-  "UpdateIdentity": [[1, "singular Signed document"]],
 };
 
 /// Enum values of the enums those imported message fields reach.

@@ -4,9 +4,7 @@
 // member what is sent there; this account's apps then keep it out of sight.
 // Nothing is asked of any server, whose refusal would tell them.
 
-import { entriesOf, learnKeys } from "../blocked";
 import { hexOf } from "../shared/bytes";
-import type { View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { BlockedEntry, ConversationEntry } from "../shared/store";
 import { Problem } from "../problem";
@@ -15,7 +13,7 @@ import { account } from "./friends";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
 import { pushProfiles } from "./profiles";
-import { allSpaces, conn, findSpace, me, requests, saved, setRequests } from "./state";
+import { conn, findSpace, me, requests, saved, setRequests } from "./state";
 
 /// The key of the person blocked that direct conversation `entry` is with,
 /// hex, or null.
@@ -28,30 +26,13 @@ export function blockedIn(entry: ConversationEntry): string | null {
   return people.find((id) => blocked().has(id)) ?? null;
 }
 
-type BlockedFields = Pick<BlockedEntry, "name" | "address" | "also">;
+type BlockedFields = Pick<BlockedEntry, "name" | "address">;
 
-function markBlocked(identity: string, on: boolean, fields: BlockedFields | null, at = Date.now()) {
+function markBlocked(identity: string, on: boolean, fields: BlockedFields | null) {
   if (!saved) return;
   saved.blocked = JSON.parse(
-    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, at, JSON.stringify(fields ?? {})),
+    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, Date.now(), JSON.stringify(fields ?? {})),
   ) as BlockedEntry[];
-}
-
-/// Changes what is known of someone blocked, stamped just past their entry
-/// (`mark_entry` never stamps earlier): nobody chose anything now, so an
-/// unblock made on another device since they were blocked still stands.
-export function describeBlocked(identity: string, fields: BlockedFields) {
-  markBlocked(identity, true, fields, 0);
-}
-
-/// Keeps the keys `view` shows someone blocked to have besides those known.
-export function learnBlocked(view: View) {
-  if (blocked().size === 0 || !view.community) return;
-  const learnt = learnKeys(present(saved!.blocked), view.community.members);
-  if (learnt.length === 0) return;
-  for (const { identity, name, address, also } of learnt) describeBlocked(identity, { name, address, also });
-  void up.persist();
-  void up.syncVault("blocked");
 }
 
 /// After who is blocked changed from `before`: what they share shows or
@@ -59,8 +40,6 @@ export function learnBlocked(view: View) {
 export function blockedChanged(before: Set<string>) {
   const now = blocked();
   if (before.size === now.size && [...now].every((k) => before.has(k))) return;
-  for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
-  if (conn?.screen.view?.community) learnBlocked(conn.screen.view);
   pushProfiles();
   up.settleStatuses();
   for (const e of present(saved!.conversations)) {
@@ -75,8 +54,7 @@ export async function block(identity: string, name: string, address?: string) {
   const own = [me.hex, conn?.screen.view?.me];
   if (own.includes(identity)) throw new Problem("That's you.");
   const before = blocked();
-  const also = saved.blocked.find((e) => e.identity === identity)?.also;
-  markBlocked(identity, true, { name, address, ...(also ? { also } : {}) });
+  markBlocked(identity, true, { name, address });
   blockedChanged(before);
   // What was asked of them, or by them, is over: an answer of theirs that
   // comes later finds nothing asked.
@@ -95,7 +73,7 @@ export async function block(identity: string, name: string, address?: string) {
 export async function unblock(identity: string) {
   if (!saved) return;
   const before = blocked();
-  for (const e of entriesOf(present(saved.blocked), [identity])) markBlocked(e.identity, false, null);
+  markBlocked(identity, false, null);
   blockedChanged(before);
   const kept = up.keepChoice();
   up.push();

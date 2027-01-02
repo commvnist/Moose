@@ -10,9 +10,6 @@ type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reac
 export interface Hands {
   view(): View | null;
   invites(): Invite[];
-  /// Every key `member` has had, the one they have now first: what they
-  /// sent before a change of keys keeps the one it was sent under.
-  keysOf(member: string): string[];
   /// Signs `action` and queues it, or throws why it was refused here.
   act(action: Action): void;
   /// Settles once the server answered for all that was queued, or has gone
@@ -38,14 +35,13 @@ const MOST_READ = 20_000;
 /// times, which the sender doesn't write.
 async function sentBy(hands: Hands, member: string, since: number): Promise<Kept[]> {
   const found: Kept[] = [];
-  const keys = new Set(hands.keysOf(member));
   for (const c of hands.view()?.community?.channels ?? []) {
     if (c.kind !== "text" || !c.canView || !c.canManageMessages) continue;
     let before = Number.MAX_SAFE_INTEGER;
     for (let read = 0; read < MOST_READ; ) {
       const { messages, more } = await hands.page(c.id, before);
       const recent = messages.filter((m) => m.serverTime >= since);
-      found.push(...recent.filter((m) => keys.has(m.sender)));
+      found.push(...recent.filter((m) => m.sender === member));
       if (!more || recent.length < messages.length || messages.length === 0) break;
       read += messages.length;
       before = Math.min(...messages.map((m) => m.id));
@@ -68,20 +64,17 @@ const counted = (n: number, one: string, many: string) => (n === 0 ? [] : [`${n}
 /// What counts as done is what the log shows afterwards, so doing it again
 /// does what is left.
 export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
-  const { ban, reason } = removal;
+  const { ban, member, reason } = removal;
   const suspend = (ban && removal.suspend) || undefined;
   // What an earlier try left on its way lands first: sent twice, the second
   // would be refused, and what waits behind it dropped.
   if ((await hands.settled()).waiting) {
     throw new Error("The server hasn't answered for your last change. Try again once you're connected.");
   }
-  // They may have changed keys since the dialog opened.
-  const [member] = hands.keysOf(removal.member);
   const community = () => hands.view()?.community;
   const out = () => {
     const c = community();
-    // Or while this was being sent, which then took out a key nobody has.
-    return !!c && hands.keysOf(member)[0] === member && (ban ? c.bans.some((b) => b.id === member) : !c.members.some((m) => m.id === member));
+    return !!c && (ban ? c.bans.some((b) => b.id === member) : !c.members.some((m) => m.id === member));
   };
   const works = (i: Invite) => i.state === "open";
   const links = hands
@@ -95,10 +88,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
     const { refused, waiting } = await hands.settled();
     if (!out()) {
       throw new Error(
-        refused ??
-          (waiting
-            ? `The server hasn't answered, so they may not be ${ban ? "banned" : "removed"} yet. Try again once you're connected.`
-            : `They changed keys meanwhile, so they aren't ${ban ? "banned" : "removed"} yet. Try again.`),
+        refused ?? (waiting ? `The server hasn't answered, so they may not be ${ban ? "banned" : "removed"} yet. Try again once you're connected.` : `They aren't ${ban ? "banned" : "removed"} yet. Try again.`),
       );
     }
   }
@@ -112,7 +102,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
     }
   };
   const isBanned = (id: string) => !!community()?.bans.some((b) => b.id === id);
-  const brought = ban ? removal.brought.flatMap((id) => hands.keysOf(id).slice(0, 1)).filter((id) => !isBanned(id)) : [];
+  const brought = ban ? removal.brought.filter((id) => !isBanned(id)) : [];
   // First, as they could go on for the one who asked them in. Each by itself:
   // one who may not be banned keeps nobody else in.
   for (const id of brought) attempt([{ kind: "ban", member: id, reason, suspend }]);

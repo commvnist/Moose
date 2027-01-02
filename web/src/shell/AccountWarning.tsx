@@ -1,8 +1,6 @@
 // What is wrong with the account on this server, and a name changed there.
 
 import { useState } from "react";
-import { NewPassword } from "../NewPassword";
-import { WorkerError } from "../client";
 import { client } from "../session";
 import { Dialog } from "../ui/Dialog";
 import { FormEnd } from "../ui/FormEnd";
@@ -38,7 +36,7 @@ export function useRenamed(renamed: Screen["renamed"]) {
 /// doesn't know it is signed in to, or doesn't have any more, with the way
 /// out.
 export function AccountWarning({ screen }: { screen: Screen }) {
-  const [open, setOpen] = useState<"again" | "anew" | "renamed" | "fresh" | null>(null);
+  const [open, setOpen] = useState<"again" | "anew" | "fresh" | null>(null);
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
@@ -74,64 +72,26 @@ export function AccountWarning({ screen }: { screen: Screen }) {
           <SignIn own={address.slice(0, address.lastIndexOf("@"))} onDone={close} />
         </Dialog>
       )}
-      {open === "anew" && address && (
-        <SignUpAgain address={address} onClose={close} onRenamed={() => setOpen("renamed")} />
-      )}
-      {open === "renamed" && (
-        <Dialog title="Sign in again" onClose={close}>
-          <p>
-            Your account is on your server again, under another name, since its old one was taken. The device where you
-            made it again shows the new name.
-          </p>
-          <SignIn own="" onDone={close} />
-        </Dialog>
+      {open === "anew" && (
+        <SignUpAgain onClose={close} />
       )}
     </>
   );
 }
 
-function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose: () => void; onRenamed: () => void }) {
-  const [password, setPassword] = useState("");
-  // The address before and after, where the name was taken.
-  const [renamed, setRenamed] = useState<{ from: string; to: string } | null>(null);
+function SignUpAgain({ onClose }: { onClose: () => void }) {
   const { busy, error, run } = useRun();
-  const name = (of: string) => of.slice(0, of.lastIndexOf("@"));
-  if (renamed) {
-    return (
-      <Dialog title="Your account has a new name" onClose={onClose}>
-        <p>
-          The name {name(renamed.from)} is taken on your server now, so your address is <strong>{renamed.to}</strong>.
-          Sign in with the name {name(renamed.to)} from now on, also on your other devices.
-        </p>
-        <FormEnd action="Done" onAction={onClose} />
-      </Dialog>
-    );
-  }
-  const make = () =>
-    client.request<string | null>({ op: "signUpAgain", password }).then(
-      (to) => (to ? setRenamed({ from: address, to }) : onClose()),
-      (err: Error) => {
-        if (!(err instanceof WorkerError) || err.code !== "RENAMED") throw err;
-        onRenamed();
-      },
-    );
+  const make = () => client.request({ op: "signUpAgain" }).then(onClose);
   return (
     <Dialog title="Make your account again" onClose={onClose}>
-      <form
-        className="stack"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (password) void run(make);
-        }}
-      >
+      <div className="stack">
         <p>
-          It's the same account, with the friends, servers and conversations this device has. If you use other devices,
-          open the app there afterwards and sign in again with the password you choose here.
+          It's the same account, with the same password, and the friends, servers and conversations this device has. Your other devices sign in to it by
+          themselves.
         </p>
-        <NewPassword label="Choose a password" hint="again-password-hint" value={password} onChange={setPassword} names={[name(address)]} disabled={busy} autoFocus />
         {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
-      </form>
+        <FormEnd action="Make account" busy={busy && "Making it…"} onAction={() => void run(make)} onCancel={onClose} />
+      </div>
     </Dialog>
   );
 }

@@ -13,7 +13,7 @@ import type { KeptMessage, SearchHit, SearchPlace } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedIn } from "./blocking";
 import type { Keeper } from "./conn";
-import { devices } from "./document";
+import { devices } from "./account";
 import { blocked, conversationTitle, peopleOf } from "./people";
 import { connAt, findSpace, history, placeOf, saved } from "./state";
 import { nameOf } from "./verifying";

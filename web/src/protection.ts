@@ -3,7 +3,7 @@
 // never says the first while anything is left or unknown.
 
 import type { NoticeItem } from "./notices";
-import type { KeyStoreState, Screen, SignedIn, SystemState } from "./shared/protocol";
+import type { KeyStoreState, LastUse, Screen, SystemState } from "./shared/protocol";
 
 export type Fix = "save" | "check" | "link" | "devices" | "device" | "lists";
 
@@ -18,10 +18,10 @@ export interface Check {
 }
 
 export interface Facts {
-  screen: Pick<Screen, "recoveryState" | "vaultLocked" | "home" | "connection">;
-  /// Where the account is signed in, as its server said just now; null where
-  /// it didn't.
-  signIns: SignedIn[] | null;
+  screen: Pick<Screen, "recoveryState" | "home" | "connection">;
+  /// When the account's devices were last used, as its server said just now;
+  /// null where it didn't.
+  uses: LastUse[] | null;
   /// How the system's key store stands: undefined until it is known, null
   /// where there is none to use, as on the website.
   system: SystemState | null | undefined;
@@ -42,8 +42,8 @@ const STORE_TODO: Partial<Record<KeyStoreState, string>> = {
 
 const check = (id: string, state: Check["state"], text = "", fix?: Fix): Check => ({ id, state, text, ...(fix ? { fix } : {}) });
 
-export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Check[] {
-  const { home, recoveryState, vaultLocked } = screen;
+export function checksOf({ screen, uses, system, asks, forgets }: Facts): Check[] {
+  const { home, recoveryState } = screen;
   if (!home) return [check("account", "unknown", "Your server hasn't been reached yet, so nothing could be checked.")];
   // A second device is a way back in.
   const alone = home.devices.length < 2;
@@ -57,20 +57,7 @@ export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Che
           : alone
             ? check("recovery", "todo", "Your recovery key is gone. Link a second device, so you have another way in.", "link")
             : check("recovery", "ok");
-  const vault: Check =
-    recoveryState !== "held" || vaultLocked === "yes"
-      ? check("vault", "ok")
-      : vaultLocked === "signedOut"
-        ? check("vault", "todo", "Sign in again on this device, so your recovery key can open what your server keeps for you.")
-        : check("vault", "unknown", "Whether your recovery key opens what your server keeps for you couldn't be checked yet.");
-  const online = screen.connection === "online";
-  const strangers = signIns?.some((s) => s.device === null && !s.current);
-  const devices: Check =
-    !signIns || !online
-      ? check("devices", "unknown", "Your server can't be reached, so where you're signed in couldn't be checked.")
-      : strangers
-        ? check("devices", "todo", "Look at a sign-in that isn't one of your devices.", "devices")
-        : check("devices", "ok");
+  const devices = uses && screen.connection === "online" ? check("devices", "ok") : check("devices", "unknown", "Your server can't be reached, so your devices couldn't be checked.");
   const store =
     system === undefined
       ? check("store", "unknown", "Whether your system protects what's stored here isn't known yet.")
@@ -85,7 +72,6 @@ export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Che
           : check("store", "ok");
   return [
     recovery,
-    vault,
     devices,
     store,
     forgets

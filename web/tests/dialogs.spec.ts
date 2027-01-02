@@ -74,7 +74,7 @@ const screen: Screen = {
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [],
     address: "ada@here.example", displayName: "Ada", notice: null,
-    passwordChanged: null, newSignIns: null, heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false,
+    passwordChanged: null, newSignIns: null, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false,
   },
 };
 
@@ -550,7 +550,7 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
 
   await open(page);
   await keep();
-  await page.workers()[0].evaluate(() => postMessage({ type: "removed", keysChanged: false }));
+  await page.workers()[0].evaluate(() => postMessage({ type: "removed", copy: false }));
   await expect(page.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible();
   await gone("removed");
 
@@ -571,23 +571,21 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
 });
 
 test("a device that was shut out says what is left of a copy of what was damaged, and claims nothing it doesn't know", async ({ page }) => {
-  for (const keysChanged of [false, true]) {
-    for (const copy of [false, true]) {
-      await open(page);
-      await page.workers()[0].evaluate((said) => postMessage({ type: "removed", ...said }), { keysChanged, copy });
-      await expect(page.getByText("sign in", { exact: false }).first()).toBeVisible();
-      await expect(page.getByText("A copy Moose made of what was stored here may still be on this device. To be sure, quit Moose and delete the folder “Mended” where it keeps its data.")).toHaveCount(copy ? 1 : 0);
-      await expect(page.getByText(/Nothing of your account is kept on it now|and any copy Moose kept/)).toHaveCount(copy ? 0 : 1);
-    }
+  for (const copy of [false, true]) {
+    await open(page);
+    await page.workers()[0].evaluate((copy) => postMessage({ type: "removed", copy }), copy);
+    await expect(page.getByText("sign in", { exact: false }).first()).toBeVisible();
+    await expect(page.getByText("A copy Moose made of what was stored here may still be on this device. To be sure, quit Moose and delete the folder “Mended” where it keeps its data.")).toHaveCount(copy ? 1 : 0);
+    await expect(page.getByText("Nothing of your account is kept on it now")).toHaveCount(copy ? 0 : 1);
   }
 });
 
 test("a device that was shut out says that what is stored here isn't deleted yet, until it is", async ({ page }) => {
-  for (const [keysChanged, copy] of [[false, false], [true, false], [false, true], [true, true]]) {
+  for (const copy of [false, true]) {
     await open(page);
     const says = (said: object) => page.workers()[0].evaluate((said) => postMessage(said), said);
     await says({ type: "leaving", says: "It couldn't be deleted yet.", stay: true });
-    await says({ type: "removed", copy, keysChanged });
+    await says({ type: "removed", copy });
     await expect(page.getByRole("status").getByText("It couldn't be deleted yet.")).toBeVisible();
     await expect(page.getByText(/is to be deleted/)).toBeVisible();
     await expect(page.getByText(/Nothing of your account is kept on it now|stored here is deleted/)).toHaveCount(0);
@@ -994,7 +992,7 @@ test("a member's card says whether they were verified, and offers it", async ({ 
   const [ben, cleo] = ["02", "03"].map((n, i): Member => ({ ...member, id: n.repeat(32), name: ["Ben", "Cleo"][i], nickname: i ? "Bee" : "", address: `m${n}@here.example`, owner: false }));
   const view = screen.view!;
   const members = [member, ben, cleo];
-  await open(page, { contacts: { verified: [ben.id], changed: [] }, view: { ...view, community: { ...view.community!, channels: [{ ...channel(1, "general"), viewers: members.map((m) => m.id) }], members } } });
+  await open(page, { contacts: { verified: [ben.id] }, view: { ...view, community: { ...view.community!, channels: [{ ...channel(1, "general"), viewers: members.map((m) => m.id) }], members } } });
   const list = page.getByRole("complementary", { name: "Members" });
   for (const [name, sure, button] of [["Ben", "You made sure it's really Ben you're writing to.", "Check…"], ["Bee", "Make sure it's really Bee you're writing to.", "Verify…"]]) {
     await list.getByRole("button", { name: new RegExp(`^${name}`) }).click();
@@ -1047,19 +1045,17 @@ test("the text of a message that wasn't sent can be copied, as it reads", async 
   await pictured(page, "unsent-copy-phone");
 });
 
-/// The account of someone with three devices, on the phone: the old laptop was
-/// there before it, and signed the tablet in.
-const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
+/// The account of someone with three devices, on the phone: the old laptop let
+/// the tablet in.
+const device = (n: string, label: string, current: boolean, by?: string) => ({ device: n.repeat(32), label, addedAt: 0, letInBy: by ? by.repeat(32) : null, current });
 const threeDevices = {
   ...screen.home!,
-  devices: [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"],
+  devices: [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false, "bb")] as unknown as NonNullable<Screen["home"]>["devices"],
 };
 const ofThree = {
-  signIns: [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }],
-  erasable: ["cc".repeat(32)],
   ownNames: ["ben"],
   newRecoveryKey: "AAAA-BBBB-CCCC",
-  notMine: { ended: true, devices: ["cc".repeat(32)] },
+  notMine: ["cc".repeat(32)],
 };
 const PRIVACY = "Privacy and security";
 type Asked = { op: string; ask: NewAccess };
@@ -1106,13 +1102,7 @@ const WAYS: Record<string, { opens: (page: Page) => Promise<void>; changed?: Par
   },
   "a device signed out by itself": {
     opens: (page) => page.getByRole("region", { name: "A device signed out" }).getByRole("button", { name: "Make new keys…" }).click(),
-    changed: { renewalDue: "left" },
-    title: "Make new keys",
-    action: "Make new keys",
-  },
-  "the server was put back to a backup": {
-    opens: (page) => page.getByRole("region", { name: "Your server was put back" }).getByRole("button", { name: "Make new keys…" }).click(),
-    changed: { renewalDue: "back" },
+    changed: { renewalDue: true },
     title: "Make new keys",
     action: "Make new keys",
   },
@@ -1149,16 +1139,12 @@ for (const [when, way] of Object.entries(WAYS)) {
   });
 }
 
-test("a device that was here first keeps its messages by the password, and the recovery key needs a new one", async ({ page }) => {
+test("the recovery key in place of the password needs a new password", async ({ page }) => {
   await open(page, { home: threeDevices, recoveryState: "held" }, ofThree);
   await (await settings(page)).getByRole("button", { name: "Remove Old laptop" }).click();
   const dialog = page.getByRole("dialog", { name: "Remove a device" });
-  await expect(dialog).toContainText("Old laptop was on your account before this device, and keeps the messages it has.");
-  await dialog.getByRole("checkbox", { name: "Tablet" }).check();
-  await expect(dialog).not.toContainText("Tablet was on your account");
   await expect(dialog.getByLabel("New password", { exact: true })).toHaveCount(0);
   await dialog.getByRole("button", { name: "your recovery key" }).click();
-  await expect(dialog).not.toContainText("keeps the messages it has");
   await dialog.getByLabel("Recovery key").fill("the key");
   await dialog.getByLabel("New password", { exact: true }).fill("violet staple orbit seven");
   await dialog.getByRole("button", { name: "Remove", exact: true }).click();

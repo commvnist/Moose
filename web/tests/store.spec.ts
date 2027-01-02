@@ -1323,8 +1323,8 @@ test("an account that is written back with its key after a new sign-in isn't ope
 test("what is left of a device that signed out is a mark made of its secret alone", async ({ tab }) => {
   const left = await (await tab()).evaluate(async () => {
     const all: string[][] = [];
-    for (const [deviceSeed, document] of [["one", "ada"], ["two", "ada"], ["one", "bea"]]) {
-      await store.save({ servers: {}, home: "here.example", identity: JSON.stringify({ deviceSeed, document, certificate: "c" }) }, []);
+    for (const [deviceSeed, account] of [["one", "ada"], ["two", "ada"], ["one", "bea"]]) {
+      await store.save({ servers: {}, home: "here.example", identity: JSON.stringify({ deviceSeed, account, secrets: "1" }) }, []);
       await store.forget();
       all.push((await is.records("signedOut"))[0][1]);
       await store.begin();
@@ -1610,12 +1610,11 @@ test("after the browser closed the storage nothing is opened until there is room
       (error: DOMException) => error.name,
     );
     // The other databases share that log.
-    const tries = "/src/shared/moveTries.ts";
     const own = "/src/shared/store.ts";
-    const others = await Promise.allSettled([import(own).then((m) => m.changePushNames(() => {})), import(tries).then((m) => m.moveTries())]);
+    const others = await Promise.allSettled([import(own).then((m) => m.changePushNames(() => {}))]);
     return [said, others.map((o) => o.status), g.opened];
   });
-  expect(full).toEqual(["QuotaExceededError", ["rejected", "fulfilled"], []]);
+  expect(full).toEqual(["QuotaExceededError", ["rejected"], []]);
   expect(await well()).toBe(false);
   // The next start knows of it, and opens nothing either.
   const next = await page.context().newPage();
@@ -1732,7 +1731,7 @@ test("what a page hit the full disk with is mended before the worker opens anyth
     const next = () => new Promise((done) => (worker.onmessage = ({ data }) => done(data)));
     await next();
     // As a page's own write does that the disk had no room for.
-    const [path, typed] = ["/src/shared/disk.ts", "/src/shared/moveTries.ts"];
+    const [path, own] = ["/src/shared/disk.ts", "/src/shared/store.ts"];
     const { mayOpen } = await import(path);
     await mayOpen();
     const { objectStore } = IDBTransaction.prototype;
@@ -1743,8 +1742,8 @@ test("what a page hit the full disk with is mended before the worker opens anyth
       if (this.mode === "readwrite") queueMicrotask(() => this.abort());
       return store;
     };
-    const { noteTry } = await import(typed);
-    await noteTry("a", "b", "password").catch(() => undefined);
+    const { changePushNames } = await import(own);
+    await changePushNames(() => {}).catch(() => undefined);
     Object.assign(IDBTransaction.prototype, { objectStore });
     Object.defineProperty(IDBTransaction.prototype, "error", error!);
     const heard = next();
@@ -1818,12 +1817,11 @@ test("a locked device opens with next to no room, and nothing beside the account
   );
   await page.close();
   const next = await (await tab()).evaluate(async (place) => {
-    const [disk, own, tries] = ["/src/shared/disk.ts", "/src/shared/store.ts", "/src/shared/moveTries.ts"];
+    const [disk, own] = ["/src/shared/disk.ts", "/src/shared/store.ts"];
     const { setApp } = await import(disk);
     let free: number | null = 20e6;
     setApp(async () => free, async () => "done");
     const { Store, changePushNames } = await import(own);
-    const { noteTry, moveTries } = await import(tries);
     const at = await Store.open();
     await at.unlock({ kind: "pin", secret: is.secret }, true, null);
     const opened = await at.openHistory(() => {});
@@ -1833,19 +1831,16 @@ test("a locked device opens with next to no room, and nothing beside the account
     indexedDB.open = (name, version) => (names.push(name), open(name, version));
     const wrote = () => changePushNames(() => {}).then(() => "kept", (error: Error) => error.message);
     const said = [await wrote()];
-    await noteTry("me", "Ada", "device" as any);
     // No answer isn't one that there is room.
     free = null;
     said.push(await wrote());
     const until = [...names];
-    // Kept for as long as the page is open.
-    const tried = (await moveTries("me")).length;
     free = 3e9;
     said.push(await wrote());
-    return [shown, said, until, tried];
+    return [shown, said, until];
   }, place);
   const full = "The disk is full.";
-  expect(next).toEqual([["kept before"], [full, full, "kept"], [], 1]);
+  expect(next).toEqual([["kept before"], [full, full, "kept"], []]);
 });
 
 test("whether there is room is tried in small steps that stop at the first refused, and give all of it back", async ({ tab }) => {

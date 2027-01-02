@@ -1,13 +1,48 @@
 // Writing to a fellow member privately, or asking to: what of the two their
 // card offers, by how things stand between them and this account.
 
-import { useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 import { useBlocked } from "./Blocking";
-import { useBefriend } from "./KeyDoubts";
 import { Setting } from "./ui/Setting";
 import type { HomeScreen, Member } from "./shared/protocol";
 import { client } from "./session";
-import { Notice, orSay } from "./ui/Notice";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, orSay, wordsOf } from "./ui/Notice";
+
+type Asked = Extract<Parameters<typeof client.request>[0], { op: "addFriend" | "answerRequest" }>;
+
+/// Sends a friend request or accepts one, and asks first where their address is
+/// that of someone else known here. Resolves false where the
+/// person thought better of it.
+export function useBefriend(): { befriend: (request: Asked) => Promise<boolean>; asking: ReactNode } {
+  const [asking, setAsking] = useState<{ words: string; answer: (anyway: boolean) => void } | null>(null);
+  const befriend = useCallback(async (request: Asked) => {
+    try {
+      await client.request(request);
+      return true;
+    } catch (e) {
+      const { code, identity } = e as { code?: string; identity?: string };
+      if (code !== "OTHER_ACCOUNT") throw e;
+      const anyway = await new Promise<boolean>((answer) => setAsking({ words: wordsOf(e), answer }));
+      setAsking(null);
+      // For the account it was said of, and no other.
+      if (anyway) await client.request({ ...request, ...(request.op === "addFriend" && { identity }), anyway: true });
+      return anyway;
+    }
+  }, []);
+  return {
+    befriend,
+    asking: asking && (
+      <Dialog title="This may be someone else" onClose={() => asking.answer(false)}>
+        <div className="stack">
+          <p>{asking.words}</p>
+          <FormEnd action="Add anyway" danger onAction={() => asking.answer(true)} onCancel={() => asking.answer(false)} />
+        </div>
+      </Dialog>
+    ),
+  };
+}
 
 export function FriendSetting({ member, name, home, onClose }: { member: Member; name: string; home: HomeScreen; onClose: () => void }) {
   const blocked = useBlocked();

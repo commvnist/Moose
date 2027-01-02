@@ -6,7 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { CLOSED, hasUnread, namesClosed, readable } from "../src/shared/names";
 import { permissionsOf } from "./fake/permissions";
 import type { Channel, LockState, Member, Role, Screen, View } from "../src/shared/protocol";
-import { judgeStarts, risen, startedOlder, type Rises } from "../src/shared/starts";
+import { judgeStarts, risen, type Rises } from "../src/shared/starts";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
 
@@ -204,11 +204,11 @@ test("anyone in a group starts its name anew once nobody came for long", async (
       atHome: true,
       home: {
         ...{ friends: [], requests: [], asked: [], devices: [], address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardRemoval: false, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false },
+        ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false },
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
           ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false },
-          ...{ joining: null, invited: [], people: {}, host: "here.example", keyChange: null, blocked: null },
+          ...{ joining: null, invited: [], people: {}, host: "here.example", blocked: null },
         },
       },
     };
@@ -303,13 +303,12 @@ test("a device started from older lists only where newer ones had been seen well
   let rises: Rises | undefined;
   for (const [n, ago] of [[3, 300], [3, 200], [5, 100], [8, 2]]) rises = risen(rises, n, now - ago * minute);
   expect(rises).toEqual([[3, now - 300 * minute], [5, now - 100 * minute], [8, now - 2 * minute]]);
-  const added = (ago: number) => [{ device: "phone", issuedAt: (now - ago * minute) / 1000 }];
-  const older = (n: number, ago: number) => startedOlder({ phone: n }, added(ago), rises, now).length > 0;
+  const older = (n: number | null, ago: number, seen = rises) => judgeStarts([{ device: "phone", addedAt: (now - ago * minute) / 1000, startedFrom: n }], [], seen, now).older.length > 0;
   expect([older(4, 50), older(5, 50), older(3, 150), older(2, 150)]).toEqual([true, false, false, true]);
   // The newest rise is too near to tell by, also by a clock that is ahead.
   expect([older(5, 0), older(5, -600), older(4, -600)]).toEqual([false, false, true]);
   // One that says nothing, and nothing seen by then.
-  expect([startedOlder({}, added(50), rises, now), startedOlder({ phone: 0 }, added(400), rises, now), startedOlder({ phone: 0 }, added(50), undefined, now)]).toEqual([[], [], []]);
+  expect([older(null, 50), older(0, 400), older(0, 50, [])]).toEqual([false, false, false]);
   for (let n = 9; n < 200; n++) rises = risen(rises, n, now + n);
   expect(rises!.length).toBe(40);
 });
@@ -322,13 +321,13 @@ test("a device given the newest lists raises no alarm, however far the clocks ar
   const signIn = 1_700_000_000_000;
   const seen = (phoneAhead: number, laptopAhead: number, n = 5) => {
     const laptop = (after: number) => signIn + (after + laptopAhead) * minute;
-    const devices = [{ device: "phone", issuedAt: (signIn + phoneAhead * minute) / 1000 }];
+    const devices = [{ device: "phone", addedAt: (signIn + phoneAhead * minute) / 1000, startedFrom: n }];
     let rises = risen(risen(undefined, 4, laptop(-120)), 5, laptop(-60));
-    let judged: string[] = judgeStarts(() => ({}), [], [], rises, laptop(-60)).judged;
+    let judged: string[] = judgeStarts([], [], rises, laptop(-60)).judged;
     const older: string[] = [];
     for (const [after, counter] of [[0, 5], [5, 6], [30, 7], [90, 8], [24 * 60, 9]]) {
       rises = risen(rises, counter, laptop(after));
-      const now = judgeStarts(() => ({ phone: n }), devices, judged, rises, laptop(after));
+      const now = judgeStarts(devices, judged, rises, laptop(after));
       older.push(...now.older);
       judged = now.judged;
     }

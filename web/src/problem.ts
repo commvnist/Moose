@@ -12,6 +12,6 @@ export class Problem extends Error {
 
   /// Of a request refused for its rate: the seconds to wait, where said.
   wait?: number;
-  /// With `KEYS_DIFFER`: the key it is said of, hex.
+  /// With `OTHER_ACCOUNT`: the account it is said of, hex.
   identity?: string;
 }

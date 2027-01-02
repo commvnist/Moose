@@ -5,8 +5,8 @@ import { Problem } from "../problem";
 import { changedVault, readPieces, replaceItem, type GivenVault, type OpenedVault, type Piece, type PieceHome, type Vault, type VaultItem, type Wraps } from "../shared/pieces";
 import { refusalOf } from "../shared/refusal";
 import { counterOf } from "../shared/vault";
-import { account_code, open_as_device, vault_cut, vault_join } from "../wasm/moose_wasm.js";
-import { info, keysOf } from "./document";
+import { account_code, open_as_device, vault_cut, vault_id, vault_join } from "../wasm/moose_wasm.js";
+import { keysOf, ownInfo } from "./account";
 import { account } from "./friends";
 import { hub } from "./hub";
 import { saved } from "./state";
@@ -33,33 +33,36 @@ export function isOpenedBy({ password }: Wraps, vaultKey: string): boolean {
 }
 
 /// The vault key as it was sealed to this device, with the number of the
-/// account's secret that goes with it, and the device that sealed it.
+/// account's secret that goes with it.
 export interface OwnWrap {
   vaultKey: string;
   number: number;
-  by: string;
 }
 
-/// What `wraps` hold for this device; null for nothing that opens the vault
-/// they are of.
-export function ownWrap(wraps: Wraps): OwnWrap | null {
-  if (!saved || !wraps.device) return null;
+/// What `wraps` hold for the device of `deviceSeed`; null for nothing that
+/// opens the vault they are of.
+export function ownWrap(wraps: Wraps, deviceSeed: string): OwnWrap | null {
+  if (!wraps.device) return null;
   try {
-    const opened = JSON.parse(open_as_device(keysOf(saved).deviceSeed, wraps.device) ?? "null") as OwnWrap | null;
+    const opened = JSON.parse(open_as_device(deviceSeed, wraps.device) ?? "null") as OwnWrap | null;
     return opened && isOpenedBy(wraps, opened.vaultKey) ? opened : null;
   } catch {
     return null;
   }
 }
 
-/// The vault key that `wraps` seal, where this device has it: its own, one
-/// that a listed device sealed to it, or one from before a renewal, as a home
-/// put back to a backup may have.
+/// Whether `vaultKey` is the one that the account's last renewal made, as its
+/// steps say.
+export const isVaultKeyOf = ({ vaultId }: { vaultId: string | null }, vaultKey: string): boolean => vault_id(vaultKey) === vaultId;
+
+/// The vault key that `wraps` seal, where this device has it: its own, the
+/// account's newest as it was sealed to this device, or one from before a
+/// renewal, as a home put back to a backup may have.
 export function keyOf(wraps: Wraps): string | null {
   if (!saved?.vaultKey) return null;
-  const sealed = ownWrap(wraps);
-  const listed = sealed && info(keysOf(saved).document).devices.some(({ device }) => device === sealed.by);
-  const known = [saved.vaultKey, ...(listed ? [sealed.vaultKey] : []), ...Object.values(saved.pastKeys ?? {})];
+  const sealed = ownWrap(wraps, keysOf(saved).deviceSeed);
+  const newest = sealed && isVaultKeyOf(ownInfo(saved), sealed.vaultKey);
+  const known = [saved.vaultKey, ...(newest ? [sealed.vaultKey] : []), ...Object.values(saved.pastKeys ?? {})];
   return known.find((key) => isOpenedBy(wraps, key)) ?? null;
 }
 
@@ -90,7 +93,8 @@ export const isVaultOwn = () => !!saved?.vaultKey && held?.of === saved.vaultKey
 /// doesn't give it.
 export const ownVault = () => readOwn((path) => account("GET", path), async () => null);
 
-/// Reads the vault of the account that `token` is signed in to. `refused`:
+/// Reads the vault of the account that `token`, a sign-in's or one a way in
+/// gave, is for. `refused`:
 /// what an answer without one comes to; by default it is thrown.
 export async function vaultOf(token: string): Promise<Vault>;
 export async function vaultOf(token: string, refused: (answer: Response) => Promise<null>): Promise<Vault | null>;

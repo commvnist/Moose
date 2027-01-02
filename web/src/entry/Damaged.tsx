@@ -158,7 +158,7 @@ export function Lost({ copy, erased, onDone, onWithout }: { copy?: Opened["copy"
             ? "The copy of it is deleted."
             : `Messages that were only on this device may still be in the copy ${APP} kept in ${copy.at}. ${APP} can't open that copy, but somebody with the skill may. ${
                 copy.until ? `It is deleted after ${dayOf(copy.until / 1000)}` : "It is deleted once an account has been open here for 30 days"
-              }, and sooner if you sign out here or your account's keys are changed.`}
+              }, and sooner if you sign out here or this device is removed from your account.`}
         </p>
         <SignIn onDone={onDone} />
         <button type="button" className="link" onClick={onWithout}>

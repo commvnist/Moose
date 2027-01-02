@@ -61,11 +61,19 @@ export function noteCode(wrapped: string | undefined) {
   void hub.persist().catch((error: unknown) => console.warn("moose: the account code isn't kept yet:", error));
 }
 
-/// Signs in to the account `name` here by its password, for the device `of`
-/// gives, asked once the password is known to be right, or for none. `typed`:
-/// the account code; left empty, the one that a device signed out of its
-/// account still has.
-export async function signInByPassword<Device extends { deviceKey: string }>(name: string, password: string, typed: string, of?: (name: string) => Promise<Device>) {
+/// What a way into the account gives: for a few minutes its vault can be read
+/// and one step added, no more.
+export interface Ticket {
+  ticket: string;
+  name: string;
+  /// The account's id.
+  account: string;
+}
+
+/// Shows the home that the person has the password of the account `name`.
+/// `typed`: the account code; left empty, the one that a device signed out of
+/// its account still has.
+export async function ticketByPassword(name: string, password: string, typed: string): Promise<{ at: Ticket; exportKey: string }> {
   const code = typed.trim() || saved?.accountCode;
   if (!code) throw new Problem("Enter your account code too.", "CODE");
   if (!is_account_code(code)) throw new Problem("That isn't an account code. Check it for a missing or mistyped character.", "CODE");
@@ -83,13 +91,8 @@ export async function signInByPassword<Device extends { deviceKey: string }>(nam
         NO_MATCH,
       );
     }
-    const device = await of?.(name);
-    const session = await hub.api<{ token: string; name: string }>("/v1/account/password/login/finish", {
-      ceremony: started.ceremony,
-      finalization: finished.finalization,
-      ...(device ? { device_key: device.deviceKey } : {}),
-    });
-    return { session, exportKey: finished.exportKey, device };
+    const at = await hub.api<Ticket>("/v1/account/password/login/finish", { ceremony: started.ceremony, finalization: finished.finalization });
+    return { at, exportKey: finished.exportKey };
   } finally {
     login.free();
   }

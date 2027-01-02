@@ -1,6 +1,6 @@
 // Which page the address the app was opened at asks for.
 
-import { openedLink } from "../KeyDoubts";
+import { openedLink } from "../friendLinks";
 import { arrivedWith, openedAt } from "../arrive";
 import { behindDoor, parseFriendLink, serverName } from "../shared/links";
 

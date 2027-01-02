@@ -8,12 +8,12 @@ export interface Piece {
   sealed: string;
 }
 
-/// The vault key sealed for each way into the account, and the recovery key's
-/// word on whose it is.
+/// The vault key sealed for each way into the account.
 export interface Wraps {
   password?: string;
   recovery?: string;
-  said?: string;
+  /// For a recovery key that takes the place of the one there only later.
+  waiting?: string;
   /// For the device that asks: the vault key as the account's last renewal
   /// sealed it to that one. Only read.
   device?: string;
@@ -24,8 +24,6 @@ export interface Vault {
   version: number;
   pieces: Piece[];
   wraps: Wraps;
-  /// The recovery key that the account had as `wraps.recovery` was stored.
-  recovery_key?: string;
 }
 
 /// The same as the home answers it: without what the device has from a
@@ -110,4 +108,48 @@ export async function replaceItem(home: PieceHome, item: string, text: string, o
 export function changedVault(vault: Vault, { base, put, drop }: VaultChange, version: number): Vault | null {
   if (vault.version !== base || version !== base + 1) return null;
   return { ...vault, version, pieces: [...vault.pieces.filter((p) => !drop.includes(p.name)), ...put] };
+}
+
+/// The vault item `last-renewal`, which every device keeps: what the home
+/// holds of the account's password and the keys sealed for its ways in. A home
+/// that was put back to a backup gets it again from any of them.
+export interface LastRenewal {
+  record: string;
+  wraps: Wraps;
+}
+
+export interface AccountDevice {
+  readonly device: string;
+  readonly label: string;
+  /// The counter of the saved lists it started with, where it said so.
+  readonly startedFrom: number | null;
+  /// In seconds.
+  readonly addedAt: number;
+  readonly letInBy: string | null;
+  readonly gone: { readonly at: number; readonly by: string } | null;
+}
+
+/// What an account's steps say, as `read_account` has it. Shared by all who
+/// ask, so nobody changes it.
+export interface AccountInfo {
+  /// Who it is: this never changes.
+  readonly id: string;
+  readonly hex: string;
+  /// How many steps it has, and the hash of the last.
+  readonly number: number;
+  readonly head: string;
+  readonly loginName: string;
+  readonly displayName: string;
+  /// Every device it ever had.
+  readonly all: readonly AccountDevice[];
+  /// Those on it now, the oldest first.
+  readonly devices: readonly AccountDevice[];
+  /// The public keys of its password and its recovery key.
+  readonly ways: { readonly password: string | null; readonly recovery: string | null };
+  /// A device left it that knows its keys.
+  readonly owesRenewal: boolean;
+  /// What its last renewal says of the vault's key and of what the home keeps.
+  readonly vaultId: string | null;
+  readonly kept: string | null;
+  readonly ahead: boolean;
 }

@@ -193,8 +193,8 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   ready: [1],
   home: {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
-    ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null, heardRemoval: false },
-    ...{ heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: null, newCode: false, ...(hostState ? { hostState } : {}) },
+    ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false, ...(hostState ? { hostState } : {}) },
   },
   ...more,
 });
@@ -361,7 +361,7 @@ test("a sign-in that may not be the person's is asked about before a disk nearly
   await open(page, { ...first, home: { ...home, newSignIns: { ids: [1], at, device: "Chrome on Linux" } } });
   await only("New sign-in");
   await expect(region("New sign-in")).toContainText("Was this you?");
-  await show(page, { home: { ...home, renewalDue: "left" } });
+  await show(page, { home: { ...home, renewalDue: true } });
   await only("A device signed out");
   await region("A device signed out").getByRole("button", { name: "Later" }).click();
   await only("Your saved lists");

@@ -1,5 +1,5 @@
 // From which copy of the saved lists each of the account's devices started
-// (`device_starts`). A device new to the account holds nothing to compare
+// (`startedFrom`, which its step says). A device new to the account holds nothing to compare
 // with what its server gives it; one that was there before does, and tells
 // both where that was an older copy.
 
@@ -20,28 +20,27 @@ export function risen(rises: Rises | undefined, n: number, now: number): Rises {
 /// of them: `judged` has those it did. Later than that, what was saved since
 /// they were added would count, where their clock and this one's differ. The
 /// answer has which were given older lists, and what `judged` is now.
-export function judgeStarts(
-  starts: () => Record<string, number>,
-  devices: { device: string; issuedAt: number }[],
-  judged: string[],
-  rises: Rises | undefined,
-  now: number,
-): { older: string[]; judged: string[] } {
+export function judgeStarts(devices: Started[], judged: string[], rises: Rises | undefined, now: number): { older: string[]; judged: string[] } {
   const fresh = devices.filter(({ device }) => !judged.includes(device));
-  const older = fresh.length > 0 ? startedOlder(starts(), fresh, rises, now) : [];
-  return { older, judged: devices.map(({ device }) => device) };
+  return { older: startedOlder(fresh, rises, now), judged: devices.map(({ device }) => device) };
+}
+
+/// A device, when it was added, in seconds, and the counter of the lists it
+/// started with, where it says one.
+export interface Started {
+  device: string;
+  addedAt: number;
+  startedFrom: number | null;
 }
 
 /// The devices given older lists than there were when they were added, by
-/// what this one had seen by then. `starts` has the counter of each that
-/// says one, and `issuedAt` is in seconds.
-export function startedOlder(starts: Record<string, number>, devices: { device: string; issuedAt: number }[], rises: Rises | undefined, now: number): string[] {
+/// what this one had seen by then.
+function startedOlder(devices: Started[], rises: Rises | undefined, now: number): string[] {
   return devices
-    .filter(({ device, issuedAt }) => {
-      const start = starts[device];
-      const added = Math.min(issuedAt * 1000, now) - CLOCKS_MS;
+    .filter(({ addedAt, startedFrom }) => {
+      const added = Math.min(addedAt * 1000, now) - CLOCKS_MS;
       const before = (rises ?? []).filter(([, at]) => at <= added).at(-1);
-      return start !== undefined && before !== undefined && start < before[0];
+      return startedFrom !== null && before !== undefined && startedFrom < before[0];
     })
     .map(({ device }) => device);
 }

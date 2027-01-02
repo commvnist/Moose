@@ -18,10 +18,6 @@ const WORDS: Record<StrictChoice, { name: string; cost: string }> = {
     name: "Don't send while nobody in charge is around",
     cost: "When the owner hasn't been seen for a week, private channels and groups stop until they're back. You're warned after a day.",
   },
-  anyKeyChange: {
-    name: "Hold messages after any friend's key change",
-    cost: "More interruptions, and nearly all are harmless. Without this, only friends you verified are held.",
-  },
   password90: { name: "Ask for my password every 90 days", cost: "You sign in again on each device." },
   lockAway: { name: "Lock Moose when I'm away from it", cost: "After 5 minutes without use. Calls don't ring while it's locked." },
   remoteWipe: {

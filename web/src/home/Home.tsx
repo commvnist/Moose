@@ -20,7 +20,7 @@ import { Foot } from "../Status";
 import { stateOf, STATE_NAMES } from "../shared/status";
 import { MutedMark, placeRow } from "../PlaceMenu";
 import { SetupCard } from "../Setup";
-import { openedLink } from "../KeyDoubts";
+import { openedLink } from "../friendLinks";
 import type { ConversationTab, HomeScreen, Screen } from "../shared/protocol";
 import { StartGroup } from "../group/StartGroup";
 import { Count, plural } from "../counts";

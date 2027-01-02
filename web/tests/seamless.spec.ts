@@ -692,7 +692,7 @@ test("whoever is banned is still called by their name among the bans, the links 
   }
 });
 
-test("a server that gives another key for a friend is found out", async ({ browser }) => {
+test("a server that gives another account for a friend is found out", async ({ browser }) => {
   test.setTimeout(240_000);
   const world = new World(browser);
   // One that says it is that server, and has an Ada of its own.
@@ -714,11 +714,13 @@ test("a server that gives another key for a friend is found out", async ({ brows
     await opens(ben, /^Friends/);
     await ben.getByLabel("Add a friend by their address").fill(`ada@${a.host}`);
     await ben.getByRole("button", { name: "Send request" }).click();
-    await ben.getByRole("dialog", { name: "This may be someone else" }).getByRole("button", { name: "Cancel" }).click();
-    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("Your friend Ada is still the one you added, and nothing was changed.");
-    await shot(ben, "3-swaps-a-key");
-    await ben.setViewportSize({ width: 390, height: 844 });
-    await shot(ben, "3-swaps-a-key-phone");
+    const asks = ben.getByRole("dialog", { name: "This may be someone else" });
+    await expect(asks).toContainText(`Your server gives another account for ada@${a.host} than the one you know as Ada.`);
+    await shot(ben, "3-swaps-an-account");
+    await asks.getByRole("button", { name: "Cancel" }).click();
+    // The friend is still the one that was added.
+    await expect(ben.getByRole("region", { name: "Your friends" }).getByRole("listitem")).toHaveCount(1);
+    await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
   } finally {
     await posing.stop();
     await world.end();
