@@ -2728,7 +2728,7 @@ impl Session {
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles,
-    /// bans: [{id, name, keysChanged, reason}], `name` null where nothing gives one,
+    /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
     /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
