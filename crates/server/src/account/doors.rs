@@ -545,7 +545,7 @@ async fn round(
 ) -> Result<(), ServerError> {
     let unnoted = app.doors.unnoted.swap(false, Ordering::Relaxed);
     if unnoted || looked.is_none_or(|at| at.elapsed() >= DEALINGS) {
-        // Those only other processes have served so far among them.
+        // Those not loaded yet among them.
         let all = app.spaces.all_stored().await;
         let hosts = crate::servers::dealt_with(app).await?;
         note(app, &hosts).await?;
@@ -590,8 +590,7 @@ async fn round(
     let Some(ours) = ours else {
         return Ok(());
     };
-    // Each server is greeted by one of the processes. The first tries come
-    // soon: Caddy may take this server's new door a moment after it starts.
+    // The first tries come soon: Caddy may take this server's new door a moment after it starts.
     let room = AT_ONCE.saturating_sub(greeting.now.len());
     let under_way: Vec<String> = greeting.now.values().map(Host::to_string).collect();
     // Those that answered before first: they most likely do again.
@@ -1120,7 +1119,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     let domain = config.domain.to_string();
     let load = |space| {
         let (pool, here) = (pool.clone(), Some(config.domain.clone()));
-        CommunityService::load_space(pool, crate::bus::Events::local(1), space, None, here, None)
+        CommunityService::load_space(pool, crate::events::Events::new(1), space, None, here, None)
     };
     let community = load(0).await?;
     let barred = barred(&pool, &community).await?;

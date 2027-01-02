@@ -54,7 +54,7 @@ impl CommunityService {
         &self,
         state: &mut Option<Community>,
     ) -> Result<(), ServerError> {
-        if self.events.is_shared() || self.append_may_have_landed.load(Ordering::Relaxed) {
+        if self.append_may_have_landed.load(Ordering::Relaxed) {
             self.sync_locked(state).await?;
         }
         Ok(())

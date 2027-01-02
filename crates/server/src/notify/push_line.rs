@@ -96,36 +96,8 @@ pub(crate) fn of_stored(endpoint: &str) -> Option<Line> {
     Some(line)
 }
 
-/// What a line hears of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum News {
-    /// Something waits, or its subscription changed.
-    Look,
-    /// The phone opened another, of this number.
-    Newer([u8; 16]),
-}
-
-impl News {
-    pub(crate) fn encode(self, line: &Line) -> Vec<u8> {
-        let mut body = line.to_vec();
-        if let News::Newer(number) = self {
-            body.extend_from_slice(&number);
-        }
-        body
-    }
-
-    pub(crate) fn decode(body: &[u8]) -> Option<(Line, Self)> {
-        let (line, number) = body.split_at_checked(32)?;
-        let news = match number.len() {
-            0 => News::Look,
-            _ => News::Newer(number.try_into().ok()?),
-        };
-        Some((line.try_into().ok()?, news))
-    }
-}
-
-/// A line's own number, and the way to it.
-type Open = ([u8; 16], mpsc::Sender<News>);
+/// A line's own number, and the way to have it look for what waits.
+type Open = ([u8; 16], mpsc::Sender<()>);
 
 /// The lines open to this process.
 pub struct Lines {
@@ -145,31 +117,25 @@ impl Default for Lines {
 }
 
 impl Lines {
-    /// Passes `news` to `line`, if it is open here.
-    pub(crate) fn hear(&self, line: &Line, news: News) {
-        let mut open = self.open.lock().expect("lines lock");
-        let Some((number, to)) = open.get(line) else {
-            return;
-        };
-        match news {
+    /// Has `line`, if it is open, look for what waits.
+    pub(crate) fn look(&self, line: &Line) {
+        if let Some((_, to)) = self.open.lock().expect("lines lock").get(line) {
             // One that is full has a look to come.
-            News::Look => drop(to.try_send(news)),
-            News::Newer(newer) if newer == *number => {}
-            // Dropping its sender ends it.
-            News::Newer(_) => drop(open.remove(line)),
+            let _ = to.try_send(());
         }
     }
 
     /// Opens `line` under `number`, ending an older one; None where this
     /// process holds as many as it takes.
-    fn open(&self, line: Line, number: [u8; 16]) -> Option<mpsc::Receiver<News>> {
+    fn open(&self, line: Line, number: [u8; 16]) -> Option<mpsc::Receiver<()>> {
         let mut open = self.open.lock().expect("lines lock");
         if open.len() >= MOST && !open.contains_key(&line) {
             return None;
         }
-        let (to, news) = mpsc::channel(1);
+        let (to, looks) = mpsc::channel(1);
+        // Dropping an older one's sender ends it.
         open.insert(line, (number, to));
-        Some(news)
+        Some(looks)
     }
 
     fn close(&self, line: &Line, number: [u8; 16]) {
@@ -203,15 +169,10 @@ pub(crate) async fn keep(
     let (owner, line) = (app.peers.owner(), *line);
     told::commit_and_tell(&app.pool, tx, async move {
         if let Some(app) = owner {
-            tell(&app, &line, News::Look);
+            app.lines.look(&line);
         }
     })
     .await
-}
-
-pub(crate) fn tell(app: &App, line: &Line, news: News) {
-    app.events.line(line, news);
-    app.lines.hear(line, news);
 }
 
 /// Forgets what a phone didn't fetch within a day.
@@ -286,17 +247,16 @@ pub async fn listen(
         .take(&line, Instant::now())
         .map_err(Failure::limited)?;
     let number = random_bytes();
-    let news = app.lines.open(line, number).ok_or_else(|| {
+    let looks = app.lines.open(line, number).ok_or_else(|| {
         Failure::new(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::RateLimited,
             "The server is busy. Try again in a moment.",
         )
     })?;
-    app.events.line(&line, News::Newer(number));
     let every = Duration::from_secs(asked.every.unwrap_or(EVERY).clamp(EVERY_LEAST, EVERY));
     let (tx, rx) = mpsc::channel::<Bytes>(QUEUE);
-    tokio::spawn(run(app, line, number, every, news, tx));
+    tokio::spawn(run(app, line, number, every, looks, tx));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -315,7 +275,7 @@ async fn run(
     line: Line,
     number: [u8; 16],
     every: Duration,
-    mut news: mpsc::Receiver<News>,
+    mut looks: mpsc::Receiver<()>,
     tx: mpsc::Sender<Bytes>,
 ) {
     let mut stopping = app.stopping.subscribe();
@@ -343,7 +303,7 @@ async fn run(
             break;
         }
         tokio::select! {
-            heard = news.recv() => if heard.is_none() {
+            heard = looks.recv() => if heard.is_none() {
                 send(&tx, "event: replaced\n\n").await;
                 break;
             },
@@ -457,17 +417,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn news_between_processes_is_read_as_it_was_written() {
-        let line = [7; 32];
-        for news in [News::Look, News::Newer([9; 16])] {
-            assert_eq!(News::decode(&news.encode(&line)), Some((line, news)));
-        }
-        for wrong in [0, 31, 33, 47, 49] {
-            assert_eq!(News::decode(&vec![0; wrong]), None);
-        }
-    }
-
     #[tokio::test]
     async fn a_newer_line_ends_the_older_and_not_itself() {
         let lines = Lines::default();
@@ -476,10 +425,7 @@ mod tests {
         assert_eq!(old.recv().await, None);
         // The older one's own end doesn't take the newer one's place.
         lines.close(&[1; 32], [1; 16]);
-        lines.hear(&[1; 32], News::Newer([2; 16]));
-        lines.hear(&[1; 32], News::Look);
-        assert_eq!(new.recv().await, Some(News::Look));
-        lines.hear(&[1; 32], News::Newer([3; 16]));
-        assert_eq!(new.recv().await, None);
+        lines.look(&[1; 32]);
+        assert_eq!(new.recv().await, Some(()));
     }
 }

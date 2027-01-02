@@ -47,6 +47,7 @@ const DYNAMIC_TABLES = {
 /// Every SQL table and the one service that owns its writes.
 const OWNERS = {
   allowances: "operations",
+  sent_sums: "media",
   free_tokens: "delivery",
   slow_turns: "delivery",
   read_passes: "media",
@@ -245,7 +246,6 @@ const SHARED = {
   server_settings: {
     owner: "db",
     others: {
-      bus: "writes its own cross-process setting",
       community: "writes its own community setting",
     },
   },

@@ -145,9 +145,6 @@ pub struct Config {
     /// Defaults to `/usr/share/moose/web`, where the image puts it; a
     /// missing folder serves no app.
     pub web_dir: std::path::PathBuf,
-    /// Valkey, through which several processes serve one community
-    /// (`redis://host:6379`). Unset, one process serves it alone.
-    pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
     /// The secret first part of this server's addresses' path
@@ -381,7 +378,6 @@ impl Config {
         let web_dir = lookup("MOOSE_WEB_DIR")
             .unwrap_or_else(|| "/usr/share/moose/web".into())
             .into();
-        let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
         let (door, door_before, private) = private_mode(&lookup)?;
         let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
@@ -479,7 +475,6 @@ impl Config {
             peer_origins,
             push_any_endpoint: false,
             push_look_up: None,
-            valkey_url,
             web_origin,
             web_dir,
             domain,

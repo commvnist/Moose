@@ -976,7 +976,7 @@ async fn a_log_whose_deletions_name_no_message_deletes_nothing_in_a_copy() {
         .unwrap();
     }
     let hub = a.app.spaces.get(chat.space).await.unwrap().unwrap();
-    assert!(hub.catch_up().await.is_ok());
+    hub.sync().await.unwrap();
     until_stored_through(b, id, sequence).await;
     let left: Vec<Vec<u8>> = (stored(b, id).await.into_iter()).map(|(.., m)| m).collect();
     assert_eq!(left, [b"one", b"two"]);
@@ -1134,7 +1134,7 @@ async fn a_long_log_is_read_back_whole() {
 
 /// A process takes in more than a page of entries another one stored.
 #[tokio::test]
-async fn a_long_log_another_process_stored_is_taken_in_whole() {
+async fn a_long_log_stored_past_the_server_is_taken_in_whole() {
     let all = servers(&[A]).await;
     let a = &all[0];
     let mut chat = conversation(a, pb::SpaceKind::Group).await;

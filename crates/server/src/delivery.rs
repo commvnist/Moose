@@ -12,11 +12,9 @@
 //! and send their event under it, so every device connected to one process
 //! receives a space's commits and messages in the order they were stored,
 //! and a space's message ids are stored in order, which the copies that
-//! read them by id go by. Spaces don't wait for each other. Across
-//! processes the group's row lock keeps them stored in order, while their
-//! events may arrive out of it: a device waits for a commit before opening
-//! a message sealed past its epoch, and opens one sealed before a commit
-//! it has already taken in.
+//! read them by id go by. Spaces don't wait for each other. A device waits
+//! for a commit before opening a message sealed past its epoch, and opens
+//! one sealed before a commit it has already taken in.
 
 pub(crate) mod ended;
 #[doc(hidden)]
@@ -41,9 +39,9 @@ use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
 use crate::allowances::{Allowance, Wait, What};
-use crate::bus::Events;
 use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
+use crate::events::Events;
 use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
 use crate::told::{self, Stamp};
@@ -328,13 +326,6 @@ impl After {
         let Some(community) = self.community else {
             return;
         };
-        // A removal stored through another process meanwhile leaves the
-        // removed device out of the audience. The message is stored, so a
-        // failure here is logged rather than refused, which would make the
-        // client send it again.
-        if let Err(e) = community.catch_up().await {
-            tracing::warn!(error = %e, "catching up before announcing a message failed");
-        }
         if let Some(readers) = community.readers(self.message.channel) {
             let event = pb::event::Event::Message(self.message);
             self.events
@@ -2085,7 +2076,7 @@ impl Delivery {
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         // It names the group, which must hold the channel its sender sends in now.
         let Some(group) = named_group(community, c.channel, c.group) else {
             return Err(wrong_frame());
@@ -2352,7 +2343,7 @@ impl Delivery {
         session: &Session,
         a: &pb::AddAnew,
     ) -> Result<(), Failure> {
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         let Some(view) = community.group(a.group) else {
             return Err(not_found("group").into());
         };
@@ -2400,8 +2391,7 @@ impl Delivery {
         c: &pb::ClaimCommit,
         now: u64,
     ) -> Result<pb::CommitLease, Failure> {
-        // A head another process stored is known here before it is judged.
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         let Some(view) = community.group(c.group) else {
             return Err(not_found("group").into());
         };
@@ -2631,15 +2621,8 @@ impl Delivery {
         // ordered in between would else be missing from a page that names the
         // step behind it, as if the group had been given up.
         let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-        let mut state = group_state(community, &mut conn, group, "").await?;
+        let state = group_state(community, &mut conn, group, "").await?;
         drop(conn);
-        // Left behind, unless another process stored the entry that moved a
-        // channel on and this one hasn't heard yet.
-        if matches!(state, Some((_, 0, _))) && community.shares_groups() {
-            community.hear_others().await?;
-            let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-            state = group_state(community, &mut conn, group, "").await?;
-        }
         // The page is chosen by size before any commit is read, so a reply
         // never holds more than its 4 MiB (or its one commit) in memory.
         let sizes: Vec<(i64, i32)> = sqlx::query_as(
@@ -3021,7 +3004,7 @@ impl Delivery {
             return Err(ApiError::malformed().into());
         }
         let _gate = community.write_gate().await?;
-        community.catch_up().await?;
+        community.refuse_moved().await?;
         // A retry of a message stored before is answered before its tokens
         // and its sender's rights are looked at, which may have changed
         // since: it is stored once, and not called refused. Not a sealed one
@@ -3220,7 +3203,7 @@ impl Delivery {
         let files = &m.attachments;
         let marks = match sender {
             Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
-                Some(self.shares.uploaders.marks(&session.identity).await)
+                Some(self.shares.uploaders.marks(&session.identity))
             }
             _ => None,
         };
@@ -3935,10 +3918,10 @@ impl Delivery {
         }
         // A claim stands for 5 minutes, so a device that goes away after
         // claiming doesn't leave the request unanswered. It holds a mark made
-        // with a key in Valkey's memory alone, so that no copy of the
+        // with a key in the server's memory alone, so that no copy of the
         // database says who answers; once that key is gone, a claim is
         // nobody's until it ends.
-        let device = self.shares.uploaders.marks(&session.device).await;
+        let device = self.shares.uploaders.marks(&session.device);
         let claimed: Option<Vec<u8>> = sqlx::query_scalar(
             "INSERT INTO keyring_answers (space, message_id, device_key) VALUES ($4, $1, $2)
              ON CONFLICT (space, message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
@@ -4225,7 +4208,7 @@ async fn slow_mode(
 }
 
 /// Devices the sweep has connect again before it pauses: below the returns
-/// a connection may fall behind on (`REVOKED_QUEUE` in bus.rs).
+/// a connection may fall behind on (`REVOKED_QUEUE` in events.rs).
 const SWEPT_AT_ONCE: usize = 100;
 
 /// Deletes what delivery stored for `space`, in the caller's transaction.

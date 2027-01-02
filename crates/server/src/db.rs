@@ -1,6 +1,9 @@
 //! The database pool and its schema.
 
 pub mod line;
+mod only;
+
+pub use only::{LOOKED_EVERY, Only, SERVING, WAIT};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

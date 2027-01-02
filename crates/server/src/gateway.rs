@@ -405,18 +405,18 @@ impl Drop for AssemblySlot {
 /// The spaces a connection opened (the community from the start), each
 /// counted as connected for its device while the connection lasts.
 pub(crate) struct Opened {
-    events: Arc<crate::bus::Events>,
+    events: Arc<crate::events::Events>,
     device: PublicKey,
     spaces: std::collections::HashSet<u64>,
 }
 
 impl Opened {
-    fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+    fn new(events: Arc<crate::events::Events>, device: PublicKey) -> Self {
         Self::only(events, device, 0)
     }
 
     /// `space` alone open, for `device`: a relay's (relay.rs).
-    pub(crate) fn only(events: Arc<crate::bus::Events>, device: PublicKey, space: u64) -> Self {
+    pub(crate) fn only(events: Arc<crate::events::Events>, device: PublicKey, space: u64) -> Self {
         let mut opened = Opened {
             events,
             device,
@@ -584,16 +584,6 @@ pub async fn upgrade(
     headers: HeaderMap,
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    // Cut off from Valkey while another process reaches it, this one would
-    // hide its clients' events from theirs: they reconnect, through a proxy
-    // that checks /healthz, to another process.
-    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "This server process is reconnecting. Try again in a moment.",
-        )
-            .into_response();
-    }
     let way = crate::doors::way(&headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
@@ -690,27 +680,15 @@ impl Drop for LargeReply {
 }
 
 /// Sends `event` about `identity` to the members of each space it belongs
-/// to: the community and every conversation, on every process. Each
-/// process works out the audience from the spaces it has loaded, since it
-/// loads a conversation another made only once a client there opens it.
+/// to: the community and every conversation.
 async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
-    app.events.send_where_member(identity, &event);
-    announce_here_where_member(app, identity, event).await;
-}
-
-/// As [`announce_where_member`], to connections to this process only.
-pub(crate) async fn announce_here_where_member(
-    app: &App,
-    identity: PublicKey,
-    event: pb::event::Event,
-) {
     if app.community.is_member(&identity).await {
-        app.community.announce_here(event.clone()).await;
+        app.community.announce(event.clone()).await;
     }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
             app.events.room().await;
-            space.announce_here(event.clone()).await;
+            space.announce(event.clone()).await;
         }
     }
 }
@@ -1121,7 +1099,6 @@ async fn run(
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
     let mut events = Hearing::new(app.events.subscribe(), session.identity, session.device);
-    let mut resets = app.events.resets();
     let mut returns = app.events.returns();
     let greeted = async {
         let connected = Connected::new(&app, session.identity, said).await;
@@ -1261,7 +1238,7 @@ async fn run(
                         in_use.set(!set.idle);
                         // One that just came hears how it is, not only of
                         // changes.
-                        let used = crate::bus::is_used(&app, &session.identity).await;
+                        let used = crate::presence::is_used(&app, &session.identity);
                         let out = crate::presence::use_event(session.identity, used);
                         tx.send(WsMessage::Binary(out.frame.clone())).await?;
                     }
@@ -1471,10 +1448,6 @@ async fn run(
             }
             // Events from other processes were lost: the client reconnects
             // and catches up, as when it falls behind.
-            _ = resets.changed() => {
-                let _ = tx.send(WsMessage::Close(None)).await;
-                return Err("fan-out interrupted");
-            }
             response = held.due() => {
                 tx.send(response).await?;
             }
@@ -2051,10 +2024,7 @@ async fn handle(
         }
         Request::RemoveUpload(r) => match app
             .media
-            .remove(
-                &app.media.shares.uploaders.marks(&session.identity).await,
-                &r,
-            )
+            .remove(&app.media.shares.uploaders.marks(&session.identity), &r)
             .await
         {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),

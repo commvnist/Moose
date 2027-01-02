@@ -209,10 +209,6 @@ impl Kept {
         *hidden = Some(now);
     }
 
-    fn changes(&self) -> u64 {
-        self.digest.lock().expect("digest lock").0
-    }
-
     fn changed(&self) {
         let mut digest = self.digest.lock().expect("digest lock");
         *digest = (digest.0 + 1, None);
@@ -375,7 +371,6 @@ pub(crate) async fn hide(
         hidden
     };
     space.statuses.put(identity, Some(hidden));
-    app.events.status_stored(space.space(), identity, false);
     Ok(hidden)
 }
 
@@ -530,7 +525,6 @@ fn told_anew(
         let Some(app) = owner else { return };
         let here = online(&app, &identity).await;
         heard(&app, space, identity, here).await;
-        app.events.status_stored(space, &identity, here);
         if sealed && let Some(space) = loaded(&app, space).await {
             let _turn = space.statuses.turn.lock().await;
             type Said = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -562,7 +556,7 @@ fn told_anew(
 
 /// Takes in that `identity` appears offline in `space` or doesn't, and
 /// tells its members where they saw something else, `was` where nothing
-/// was known, here and on the other processes. Its turn is held.
+/// was known. Its turn is held.
 async fn turned(
     app: &App,
     space: &CommunityService,
@@ -574,7 +568,6 @@ async fn turned(
     // Asked once it is taken in: who is let on to be here from now on is
     // held back by it, and who was before hears that they went.
     let here = online(app, identity).await;
-    app.events.status_stored(space.space(), identity, here);
     let told = hidden && space.statuses.note_told(identity, false);
     if (here && before != hidden) || told {
         tell(space, identity, !hidden).await;
@@ -586,35 +579,18 @@ async fn turned(
 }
 
 async fn online(app: &App, identity: &PublicKey) -> bool {
-    crate::bus::is_connected(app, identity).await
+    crate::presence::is_shown(app, identity)
 }
 
 async fn tell(space: &CommunityService, identity: &PublicKey, online: bool) {
     space.statuses.note_told(identity, online);
     let event = crate::presence::event(*identity, online);
-    space.announce_here(event).await;
+    space.announce(event).await;
 }
 
-/// Sends what another process sent to those connected here too. Whom it
-/// shows them online is noted, and isn't shown them once hidden here, which
-/// that process may have to hear of yet.
-pub(crate) async fn pass_on(app: &App, out: std::sync::Arc<crate::Outgoing>) {
-    if let Some(pb::event::Event::Presence(p)) = &out.event.event
-        && let Ok(identity) = PublicKey::from_bytes(&p.identity)
-        && let Some(space) = loaded(app, out.space).await
-    {
-        if !p.online {
-            space.statuses.note_told(&identity, false);
-        } else if !space.statuses.listed(&identity, false) {
-            return;
-        }
-    }
-    app.events.send_here(out);
-}
-
-/// Another process stored `identity`'s in `space`, where they were `here`:
-/// told to the members connected to this one. Whoever they held for online
-/// goes offline once hidden, though that process didn't find them here yet;
+/// What is stored of `identity` in `space`, where they were `here`, as read
+/// again and told to the members connected. Whoever they held for online
+/// goes offline once hidden;
 /// nothing is told of anyone else, who would show that they hide.
 pub(crate) async fn heard(app: &App, space: u64, identity: PublicKey, here: bool) {
     let Some(space) = loaded(app, space).await else {
@@ -682,65 +658,11 @@ pub(crate) async fn settle(app: &App, space: &CommunityService) {
     }
 }
 
-/// [`read_again`] for `space` as another process copied it.
+/// [`read_again`] for `space` once a move copied into it.
 pub(crate) async fn heard_all(app: &App, space: u64) {
     if let Some(space) = loaded(app, space).await {
         read_again(&app.pool, &space).await;
     }
-}
-
-/// Reads again who appears offline in every space here: what other
-/// processes stored may have been missed.
-/// The connections here end, so nobody is held for online any more.
-pub(crate) async fn read_all_again(app: &App) {
-    let mut all = vec![Served::Community(&app.community)];
-    all.extend(app.spaces.all().await.into_iter().map(Served::Space));
-    for space in &all {
-        space.statuses.told.lock().expect("told lock").clear();
-    }
-    let changes: Vec<u64> = all.iter().map(|s| s.statuses.changes()).collect();
-    let mut stored = match all_stored(&app.pool, &all).await {
-        Ok(stored) => stored,
-        Err(e) => {
-            for space in &all {
-                space.statuses.changed();
-                space.statuses.unread();
-            }
-            tracing::warn!(error = %e, "reading who appears offline failed; nobody is shown online until it is read");
-            return;
-        }
-    };
-    for (space, changes) in all.iter().zip(changes) {
-        let turn = space.statuses.turn.lock().await;
-        if space.statuses.changes() == changes {
-            let now = stored.remove(&(space.space() as i64));
-            space.statuses.take_in(now.unwrap_or_default());
-        } else {
-            // Something was stored meanwhile, perhaps after the reading.
-            drop(turn);
-            read_again(&app.pool, space).await;
-        }
-    }
-}
-
-/// [`stored`] of each of `spaces` that has any, in one query.
-async fn all_stored(
-    pool: &PgPool,
-    spaces: &[Served<'_>],
-) -> Result<HashMap<i64, Hidden>, sqlx::Error> {
-    let ids: Vec<i64> = spaces.iter().map(|s| s.space() as i64).collect();
-    let rows: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT space, member, hidden FROM member_statuses WHERE space = ANY($1)")
-            .bind(&ids)
-            .fetch_all(pool)
-            .await?;
-    let mut all: HashMap<i64, Hidden> = HashMap::new();
-    for (space, member, hidden) in rows {
-        if let Ok(member) = PublicKey::from_bytes(&member) {
-            all.entry(space).or_default().insert(member, hidden);
-        }
-    }
-    Ok(all)
 }
 
 /// Deletes what is left of conversations that are gone, which a version

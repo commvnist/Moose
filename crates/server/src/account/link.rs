@@ -30,8 +30,8 @@ pub const LIFETIME: Duration = Duration::from_secs(5 * 60);
 pub const MAX_MESSAGE: usize = 4096;
 /// How long a GET waits for its message before answering 204.
 pub const WAIT: Duration = Duration::from_secs(30);
-/// How often a waiting GET looks again, for a message another process
-/// stored: one stored here wakes it at once.
+/// How often a waiting GET looks again, besides being woken as a message is
+/// stored.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// Waiting GETs per client network, per client site, and per process: a
 /// link has at most two devices waiting, each on its own message, and

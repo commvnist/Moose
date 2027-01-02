@@ -527,7 +527,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ("http_in", "webhook", &["post"]),
     ("peer", "grant", &["grant", "grant header"]),
     ("peer", "door", &["door"]),
-    ("peer", "status stored", &["notice", "notice of all"]),
     ("peer", "card", &["card", "list"]),
     ("client_frame", "parts", &["part"]),
     ("client_frame", "relayed", &["relayed"]),

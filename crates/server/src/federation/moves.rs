@@ -4345,7 +4345,6 @@ pub(crate) async fn pass_statuses(
     crate::status::replace(&mut tx, source.id, &statuses).await?;
     tx.commit().await?;
     crate::status::heard_all(app, source.id).await;
-    app.events.statuses_stored(source.id);
     Ok(held)
 }
 
@@ -4807,7 +4806,7 @@ pub async fn note_given(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
 /// Runs [`note_given`] shortly, once for all that asks for it until then. A
 /// server that stops before does it within its first hour.
-pub(crate) fn note_soon(pool: &sqlx::PgPool, events: &Arc<crate::bus::Events>) {
+pub(crate) fn note_soon(pool: &sqlx::PgPool, events: &Arc<crate::events::Events>) {
     use std::sync::atomic::Ordering::SeqCst;
     if events.noting.swap(true, SeqCst) {
         return;

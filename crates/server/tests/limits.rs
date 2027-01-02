@@ -179,18 +179,9 @@ struct Chat {
     epoch: u64,
 }
 
-/// A founded server with a cap of 1 GB, whose processes share a Valkey.
-async fn with_valkey() -> (TestServer, Person, Client) {
-    founded_with(|c| {
-        c.media_max_gb = 1;
-        c.valkey_url = Some(valkey());
-    })
-    .await
-}
-
-fn valkey() -> String {
-    std::env::var("MOOSE_TEST_VALKEY_URL")
-        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
+/// A founded server with a cap of 1 GB.
+async fn capped() -> (TestServer, Person, Client) {
+    founded_with(|c| c.media_max_gb = 1).await
 }
 
 /// A conversation of `host`'s that `guest`, whose client is `guests`, joined.
@@ -311,42 +302,16 @@ async fn sends(server: &TestServer, client: &mut Client, chat: Chat) -> usize {
     unreachable!()
 }
 
-/// Has the Valkey hold nothing of `server`'s, as after a restart, and
-/// returns what it held.
-async fn valkey_restarted(server: &TestServer) -> Vec<(String, String)> {
-    let mut valkey = redis::Client::open(valkey())
+/// Drops the sums of what was sent, as a restore from a backup does, which
+/// has none; returns the megabytes of each.
+async fn sums_dropped(server: &TestServer) -> Vec<i64> {
+    sqlx::query_scalar("DELETE FROM sent_sums RETURNING megabytes")
+        .fetch_all(&server.pool)
+        .await
         .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg(format!("moose:*:{database}:sent:*"))
-        .query_async(&mut valkey)
-        .await
-        .unwrap();
-    let _: () = redis::cmd("EVAL")
-        .arg("for _, k in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('DEL', k) end")
-        .arg(0)
-        .arg(format!("moose:*:{database}:upload-key"))
-        .query_async(&mut valkey)
-        .await
-        .unwrap();
-    let mut held = Vec::new();
-    for key in keys {
-        let sum = redis::cmd("GETDEL")
-            .arg(&key)
-            .query_async(&mut valkey)
-            .await;
-        held.push((key, sum.unwrap()));
-    }
-    held
 }
 
-/// Waits until what was sent has reached the Valkey, and counts nowhere else.
+/// Waits until what was sent is in the sums, and counts nowhere else.
 async fn settled(server: &TestServer, who: &Person, megabytes: u64) {
     let shares = &server.app.media.shares;
     until("what was sent to be counted", || async {
@@ -363,7 +328,7 @@ async fn settled(server: &TestServer, who: &Person, megabytes: u64) {
 #[tokio::test]
 async fn sent_files_count_against_who_sent_them_and_not_the_host() {
     for (held, sent) in [(0, 5), (6, 4), (23, 1)] {
-        let (server, owner, _community) = with_valkey().await;
+        let (server, owner, _community) = capped().await;
         let guest = Person::new();
         let (mut guests, _) = Client::login(&server, &guest).await;
         let (mut hosts, chat) = chat(&server, &owner, "owner", &guest, &mut guests).await;
@@ -378,7 +343,7 @@ async fn sent_files_count_against_who_sent_them_and_not_the_host() {
 
 #[tokio::test]
 async fn a_share_is_one_however_many_hosts_someone_sends_files_through() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let guest = Person::new();
     let (mut guests, _) = Client::login(&server, &guest).await;
     let mut sent = 0;
@@ -397,7 +362,7 @@ async fn a_share_is_one_however_many_hosts_someone_sends_files_through() {
 #[tokio::test]
 async fn a_member_sends_as_many_files_to_an_outsider_as_to_a_member() {
     for to_member in [true, false] {
-        let (server, owner, mut community) = with_valkey().await;
+        let (server, owner, mut community) = capped().await;
         let (person, mut client) = member(&server, &owner, &mut community).await;
         let host = if to_member { owner } else { Person::new() };
         let (_hosts, chat) = chat(&server, &host, "host", &person, &mut client).await;
@@ -409,7 +374,7 @@ async fn a_member_sends_as_many_files_to_an_outsider_as_to_a_member() {
 /// What others sent in a conversation leaves its host the share they have.
 #[tokio::test]
 async fn a_host_uploads_after_others_filled_their_conversation() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (mut hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -418,55 +383,53 @@ async fn a_host_uploads_after_others_filled_their_conversation() {
     assert_eq!(sends(&server, &mut hosts, chat).await, 4);
 }
 
-/// With no sums, a restart of the Valkey or none at all, files are taken as
-/// long as those of people outside the community leave the others theirs.
+/// With no sums, as after a restore, files are taken as long as those of
+/// people outside the community leave the others theirs.
 #[tokio::test]
 async fn files_go_on_without_the_sums_of_what_was_sent_within_the_parts() {
-    for restarts in [true, false] {
-        let (server, _, _community) = if restarts {
-            with_valkey().await
-        } else {
-            founded_with(|c| {
-                c.media_max_gb = 1;
-                // Nothing answers there.
-                c.valkey_url = Some("redis://127.0.0.1:1".into());
-            })
-            .await
-        };
-        let (host, guest) = (Person::new(), Person::new());
-        let (mut guests, _) = Client::login(&server, &guest).await;
-        let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
-        let mut sent = 0;
-        if restarts {
-            sent = sends(&server, &mut guests, chat).await as u64;
-            assert_eq!(sent, 5);
-            settled(&server, &guest, 100).await;
-            assert_eq!(valkey_restarted(&server).await.len(), 1);
-            // A quarter of the 462 MB left, counted from nothing.
-            assert_eq!(sends(&server, &mut guests, chat).await, 4);
-            sent += 4;
-            settled(&server, &guest, 80).await;
-            valkey_restarted(&server).await;
-        }
-        guests.open_space(chat.space).await.unwrap();
-        while send_file(&server, &mut guests, chat).await.is_ok() {
-            sent += 1;
-            if restarts {
-                settled(&server, &guest, 20).await;
-                valkey_restarted(&server).await;
-            }
-        }
-        // Not the 28 that would fit: the last is a quarter of what is free
-        // beside it, by itself.
-        assert_eq!(sent, 24, "restarts: {restarts}");
+    let (server, _, _community) = capped().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    let mut sent = sends(&server, &mut guests, chat).await as u64;
+    assert_eq!(sent, 5);
+    settled(&server, &guest, 100).await;
+    assert_eq!(sums_dropped(&server).await, [100]);
+    // A quarter of the 462 MB left, counted from nothing.
+    assert_eq!(sends(&server, &mut guests, chat).await, 4);
+    sent += 4;
+    settled(&server, &guest, 80).await;
+    sums_dropped(&server).await;
+    guests.open_space(chat.space).await.unwrap();
+    while send_file(&server, &mut guests, chat).await.is_ok() {
+        sent += 1;
+        settled(&server, &guest, 20).await;
+        sums_dropped(&server).await;
     }
+    // Not the 28 that would fit: the last is a quarter of what is free
+    // beside it, by itself.
+    assert_eq!(sent, 24);
+}
+
+/// A restart frees nothing of a share.
+#[tokio::test]
+async fn a_restart_gives_nobody_more_room() {
+    let (server, _, _community) = capped().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    assert_eq!(sends(&server, &mut guests, chat).await, 5);
+    settled(&server, &guest, 100).await;
+    let server = server.restart_with(|_| ()).await;
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    assert_eq!(sends(&server, &mut guests, chat).await, 0);
 }
 
 /// The log says that one person has used their share, and not who.
 #[tokio::test]
 async fn the_log_names_nobody_who_used_their_share() {
     let log = Log::of_all_threads();
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -477,47 +440,33 @@ async fn the_log_names_nobody_who_used_their_share() {
     assert!(!log.text().contains(&key), "the log names them");
 }
 
-/// Where Valkey can't count what was sent, files go on being sent, and the
-/// log says so once, and not whose.
+/// Where the database can't count what was sent, files go on being sent, and
+/// the log says so once, and not whose.
 #[tokio::test]
 async fn sums_that_fail_are_logged_once_and_name_nobody() {
     let log = Log::of_all_threads();
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let sent = &server.app.media.shares.sent;
     let who = Person::new().id();
     sent.add(&who, 5, None, now_seconds()).await;
-    let mut valkey = redis::Client::open(valkey())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
-    let id: String = who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg(format!("*sent:*:{id}"))
-        .query_async(&mut valkey)
-        .await
-        .unwrap();
-    // Not a number.
-    let _: () = redis::cmd("SET")
-        .arg(&keys[0])
-        .arg("x")
-        .query_async(&mut valkey)
+    sqlx::query("ALTER TABLE sent_sums RENAME TO sent_sums_away")
+        .execute(&server.pool)
         .await
         .unwrap();
     for _ in 0..3 {
         assert_eq!(sent.by(&who, now_seconds()).await, 0);
     }
-    let told = log.line("can't be counted in Valkey").await;
+    let told = log.line("can't be counted").await;
+    let id: String = who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     assert!(!told.contains(&id), "{told}");
-    let text = log.text();
-    assert_eq!(text.matches("can't be counted in Valkey").count(), 1);
+    assert_eq!(log.text().matches("can't be counted").count(), 1);
 }
 
 /// A file leaves what its sender hasn't sent before it is in the sum of what
 /// they did, and counts in between.
 #[tokio::test]
 async fn many_files_sent_at_once_stay_within_the_share() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -556,7 +505,7 @@ async fn many_files_sent_at_once_stay_within_the_share() {
 /// no longer as unsent, and not yet in the sum of what they sent.
 #[tokio::test]
 async fn files_on_their_way_count_against_who_sends_them() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -577,43 +526,11 @@ async fn files_on_their_way_count_against_who_sends_them() {
     uploaded(&server, &mut guests, chat).await.unwrap();
 }
 
-/// Another process reads what is held every 10 seconds, and until then may
-/// take a file more by what it last read; of what someone sent it hears at
-/// once.
-#[tokio::test]
-async fn processes_share_what_was_sent() {
-    let pool = fresh_database().await;
-    let configure = |c: &mut moose_server::config::Config| {
-        c.media_max_gb = 1;
-        c.valkey_url = Some(valkey());
-    };
-    let a = TestServer::start_configured(pool.clone(), configure).await;
-    let owner = Person::new();
-    let (mut community, _) = Client::login(&a, &owner).await;
-    let token = a.claim_token.clone().unwrap();
-    community
-        .submit_with_token(found(&owner), &token)
-        .await
-        .unwrap();
-    let b = TestServer::start_configured(pool, configure).await;
-    let (host, guest) = (Person::new(), Person::new());
-    let (mut on_a, _) = Client::login(&a, &guest).await;
-    let (_hosts, chat) = chat(&a, &host, "host", &guest, &mut on_a).await;
-    // Both have read the sums before anything was sent.
-    for server in [&a, &b] {
-        server.app.media.shares.read(Duration::ZERO).await.unwrap();
-    }
-    assert_eq!(sends(&a, &mut on_a, chat).await, 5);
-    settled(&a, &guest, 100).await;
-    let (mut on_b, _) = Client::login(&b, &guest).await;
-    assert!(sends(&b, &mut on_b, chat).await <= 1);
-}
-
 /// Deleting a message of one's own gives back the room its files took, and
 /// not to anyone else who deletes it, nor while a report keeps them.
 #[tokio::test]
 async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -663,7 +580,7 @@ async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
 /// report keeps, or its closing frees, no longer either.
 #[tokio::test]
 async fn files_that_disappear_count_only_while_they_stay() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -743,7 +660,7 @@ async fn files_that_disappear_count_only_while_they_stay() {
 /// Files others deleted go on counting, but never for more than there is.
 #[tokio::test]
 async fn files_that_are_gone_count_for_no_more_than_conversations_hold() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (mut hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -787,7 +704,7 @@ async fn room_at(server: &TestServer, who: &Person, now: u64) -> bool {
 /// counts, in the first month and after it.
 #[tokio::test]
 async fn an_upgraded_server_counts_what_is_sent_from_then_on() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -803,7 +720,7 @@ async fn an_upgraded_server_counts_what_is_sent_from_then_on() {
         .execute(&server.pool)
         .await
         .unwrap();
-    valkey_restarted(&server).await;
+    sums_dropped(&server).await;
     let server = server.restart_with(|_| ()).await;
     let (mut guests, _) = Client::login(&server, &guest).await;
     guests.open_space(chat.space).await.unwrap();
@@ -824,7 +741,7 @@ async fn an_upgraded_server_counts_what_is_sent_from_then_on() {
 #[tokio::test]
 async fn a_share_stays_used_as_one_period_follows_another() {
     use moose_server::sent::PERIOD_SECONDS;
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -871,10 +788,10 @@ async fn rows_naming(server: &TestServer, person: &Person) -> Vec<String> {
 }
 
 /// Nothing stored tells who sent a file in a conversation. Of that there is
-/// one number an account in the Valkey, which compose.yaml has save nothing.
+/// one number an account, under a mark.
 #[tokio::test]
 async fn nothing_stored_tells_who_sent_a_file() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -888,28 +805,14 @@ async fn nothing_stored_tells_who_sent_a_file() {
     assert_eq!(rows_naming(&server, &guest).await, before);
 
     settled(&server, &guest, 20).await;
-    let held = valkey_restarted(&server).await;
-    let [(key, sum)] = held.as_slice() else {
-        panic!("{held:?}")
-    };
-    let id: String = guest
-        .id()
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert!(key.ends_with(&format!(":{id}")), "{key}");
-    assert_eq!(sum, "20");
-    let compose = include_str!("../../../deploy/compose.yaml");
-    let command = r#"["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]"#;
-    assert!(compose.contains(command));
+    assert_eq!(sums_dropped(&server).await, [20]);
 }
 
-/// An upload is its uploader's alone in every process, and is still sent when
-/// the Valkey, with the key that marked it, restarts, and the server too.
+/// An upload is its uploader's alone, and is still sent when the server, and
+/// with it the key that marked it, restarts.
 #[tokio::test]
 async fn an_upload_is_sent_though_the_key_that_marks_it_is_lost() {
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let (host, guest) = (Person::new(), Person::new());
     let (mut guests, _) = Client::login(&server, &guest).await;
     let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
@@ -918,25 +821,20 @@ async fn an_upload_is_sent_though_the_key_that_marks_it_is_lost() {
     for _ in 0..3 {
         files.push(uploaded(&server, &mut guests, chat).await.unwrap());
     }
-    // A process that knows the key sees whose they are.
-    let server = server.restart_with(|_| ()).await;
     let (mut hosts, _) = Client::login(&server, &host).await;
     hosts.open_space(chat.space).await.unwrap();
     let hers = |file: &Vec<u8>| text(chat, [7; 32], vec![file.clone()]);
     let send = Request::SendMessage(hers(&files[0]));
     let refused = patient(&mut hosts, send).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotFound);
-    let (mut guests, _) = Client::login(&server, &guest).await;
-    guests.open_space(chat.space).await.unwrap();
     post(&mut guests, hers(&files[0])).await;
 
-    valkey_restarted(&server).await;
-    post(&mut guests, hers(&files[1])).await;
     let server = server.restart_with(|_| ()).await;
     let (mut guests, _) = Client::login(&server, &guest).await;
     guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, hers(&files[1])).await;
     post(&mut guests, hers(&files[2])).await;
-    settled(&server, &guest, 40).await;
+    settled(&server, &guest, 60).await;
 }
 
 /// The sum of the last 30 days, and that of the 30 before, count for what
@@ -944,7 +842,7 @@ async fn an_upload_is_sent_though_the_key_that_marks_it_is_lost() {
 #[tokio::test]
 async fn what_someone_sent_counts_for_30_to_60_days() {
     use moose_server::sent::PERIOD_SECONDS;
-    let (server, _, _community) = with_valkey().await;
+    let (server, _, _community) = capped().await;
     let sent = &server.app.media.shares.sent;
     let who = Person::new().id();
     let day = PERIOD_SECONDS / 30;
@@ -963,7 +861,18 @@ async fn what_someone_sent_counts_for_30_to_60_days() {
     assert_eq!(sent.by(&who, next).await, 40_000_000);
     sent.add(&who, -70, None, next).await;
     assert_eq!(sent.by(&who, next).await, 0);
-    assert!(valkey_restarted(&server).await.is_empty());
+    assert!(sums_dropped(&server).await.is_empty());
+    // What counts no more is dropped: a period two periods on, and what went.
+    sent.add(&who, 10, None, start).await;
+    sent.add(&who, 10, Some(start + day), start).await;
+    moose_server::sent::expire(&server.pool, next + day)
+        .await
+        .unwrap();
+    assert_eq!(sent.by(&who, next + day).await, 9_666_666);
+    moose_server::sent::expire(&server.pool, next + PERIOD_SECONDS)
+        .await
+        .unwrap();
+    assert!(sums_dropped(&server).await.is_empty());
 }
 
 #[tokio::test]
