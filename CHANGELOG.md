@@ -140,6 +140,13 @@ or before isn't carried over by it: install anew.
   installed at night) take the place of `MOOSE_BACKUP_TIME`, and
   `MOOSE_COPY_EVERY` says how often backups are copied to your other machine.
 
+- **Your list of devices says which are browsers,** and when a browser was last
+  signed in or given your password. Its page comes from your server, which could
+  have read there what you typed. Change your password in the app, and that is
+  over. A device signed in by one that has left since says so too, and the
+  desktop and Android apps name themselves in the list, not the browser inside
+  them.
+
 ### Changed
 
 - **The server can't read what people are called any more.** When you sign up you

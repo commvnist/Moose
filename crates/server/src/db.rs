@@ -9,6 +9,7 @@ pub use only::{LOOKED_EVERY, Only, SERVING, WAIT};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use moose_identity::chain::CLOCK_SLACK;
 use sqlx::migrate::{Migrate as _, MigrateError};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Connection as _, Executor as _};
@@ -537,6 +538,45 @@ pub(crate) async fn went_back_within(
     .bind(days)
     .fetch_one(db)
     .await
+}
+
+/// When the steps were made that a restore lost: after the backup, where it is
+/// known of when that is, and before the restore. Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Lost {
+    pub(crate) since: Option<u64>,
+    pub(crate) until: u64,
+}
+
+impl Lost {
+    pub(crate) fn has(&self, at: u64) -> bool {
+        let since = self.since.unwrap_or(0).saturating_sub(CLOCK_SLACK);
+        (since..=self.until.saturating_add(CLOCK_SLACK)).contains(&at)
+    }
+}
+
+/// As [`went_back_within`]: what that restore can have lost. When its backup
+/// was made isn't known where the mark was replaced since.
+pub(crate) async fn lost_within(
+    db: impl sqlx::PgExecutor<'_>,
+    days: i32,
+) -> Result<Option<Lost>, sqlx::Error> {
+    let lost: Option<(i64, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT at, (SELECT (r->>'backup')::bigint
+                     FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+                           FROM server_settings WHERE name = 'restored') AS mark
+                     WHERE (r->>'went_back')::boolean)
+         FROM (SELECT ({WENT_BACK}) AS at) AS back
+         WHERE to_timestamp(at) > now() - make_interval(days => $1)"
+    )))
+    .bind(days)
+    .fetch_optional(db)
+    .await?;
+    let seconds = |at: i64| u64::try_from(at).unwrap_or(0);
+    Ok(lost.map(|(at, backup)| Lost {
+        since: backup.map(seconds),
+        until: seconds(at),
+    }))
 }
 
 pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {

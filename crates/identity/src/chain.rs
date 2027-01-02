@@ -193,6 +193,7 @@ pub struct AccountState {
     /// The number of the last renewal; 0 where there was none.
     renewal: usize,
     owes_renewal: bool,
+    browser: Option<u64>,
 }
 
 pub fn step_hash(body: &[u8]) -> StepHash {
@@ -376,6 +377,7 @@ impl AccountState {
         }
         account.verify(Purpose::AccountStep, signed)?;
         brought.verify(&step, &account)?;
+        let browser = (device.kind == DeviceKind::Browser).then_some(step.made_at);
         let mut state = Self {
             account,
             steps: vec![],
@@ -397,6 +399,7 @@ impl AccountState {
             secrets: None,
             renewal: 0,
             owes_renewal: false,
+            browser,
         };
         state.used.extend(brought.recovery);
         state.keep(signed, &step, brought);
@@ -501,6 +504,11 @@ impl AccountState {
             }
         }
         let device = brought.device.as_ref().map(|(key, _)| *key);
+        let brings = brought.device.as_ref().map(|(_, device)| device.kind);
+        let signs = self.devices.get(&signer).map(|device| device.kind);
+        let (renewed, signs) = (brought.secrets.is_some(), signs.or(brings));
+        let in_browser = brings == Some(DeviceKind::Browser)
+            || (approver.is_some() && signs == Some(DeviceKind::Browser));
         let named = [device, brought.password, brought.recovery];
         if named.iter().flatten().any(|key| self.used.contains(key)) {
             return Err(StepError::UsedBefore);
@@ -555,7 +563,12 @@ impl AccountState {
         }
         (self.recovery, self.by_password) = (recovery, by_password);
         self.used.extend(brought.recovery);
-        if brought.secrets.is_some() {
+        if in_browser {
+            self.browser = Some(step.made_at);
+        } else if renewed {
+            self.browser = None;
+        }
+        if renewed {
             self.sealed_for = self.recovery.map(|counts| SealedFor {
                 counts,
                 waits: self.waiting(step.made_at).map(|w| w.key),
@@ -810,6 +823,15 @@ impl AccountState {
     /// Whether a device signed out that knows the newest secrets.
     pub fn owes_renewal(&self) -> bool {
         self.owes_renewal
+    }
+
+    /// When a browser last came onto the account or used one of its ways, Unix
+    /// seconds; None where an app renewed the account since. The page that a
+    /// browser runs comes from the server, which could read there what is
+    /// typed. Devices say of themselves what they are, so this is for the
+    /// account's own people to be told, and nothing else goes by it.
+    pub fn browser_at(&self) -> Option<u64> {
+        self.browser
     }
 
     pub fn is_bot(&self) -> bool {

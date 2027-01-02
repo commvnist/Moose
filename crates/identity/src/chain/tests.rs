@@ -1191,6 +1191,48 @@ fn chain_who_let_whom_in() {
     assert_eq!(state.device(&pk(9)).unwrap().let_in_by, Some(pk(8)));
 }
 
+/// What a browser was told, its server could read, until an app makes all of it
+/// anew.
+#[test]
+fn chain_a_browser_is_known_until_an_app_renews() {
+    let at = |state: &AccountState, later: u64, by, way, change: Change| {
+        let step = change(StepDraft::after(state, T0 + later)).by(by, way);
+        state.apply(&step).unwrap()
+    };
+    let browser = |n| change(move |d| d.with_kind(n, DeviceKind::Browser));
+    let in_browser = first_by(ID, |d| {
+        d.but(|s| s.add[0].kind = DeviceKind::Browser.into())
+    });
+    let made = AccountState::begin(&in_browser).unwrap();
+    assert_eq!(made.browser_at(), Some(T0), "made in one");
+
+    let state = first();
+    assert_eq!(state.browser_at(), None);
+    let state = at(&state, 1, P1, None, change(|d| d.with(P2)));
+    assert_eq!(state.browser_at(), None, "an app comes");
+    let state = at(&state, 2, P1, None, browser(T));
+    assert_eq!(state.browser_at(), Some(T0 + 2), "let in by an app");
+    let more = at(&state, 3, T, None, change(|d| d.with(T2)));
+    assert_eq!(more.browser_at(), Some(T0 + 2), "nothing is typed there");
+    let typed = at(&state, 4, T, Some(W), change(|d| d.renew(1)));
+    assert_eq!(
+        typed.browser_at(),
+        Some(T0 + 4),
+        "a renewal in it ends nothing"
+    );
+    let left = at(&state, 5, T, None, change(|d| d.remove(&pk(T))));
+    assert_eq!(left.browser_at(), Some(T0 + 2), "nor that it leaves");
+    for state in [&state, &typed, &left] {
+        let way = state.way(WayKind::Recovery, T0).map(|_| R);
+        let renewed = at(state, 6, P1, way, change(|d| d.renew(2)));
+        assert_eq!(renewed.browser_at(), None);
+        let again = at(&renewed, 7, T2, Some(W + 2), browser(T2));
+        assert_eq!(again.browser_at(), Some(T0 + 7), "by the password");
+    }
+    let app = at(&state, 8, T2, Some(R), change(|d| d.with(T2).renew(1)));
+    assert_eq!(app.browser_at(), None, "a new app that renews as it comes");
+}
+
 #[test]
 fn chain_a_bot_has_no_ways_and_no_people() {
     let bot = |change: fn(StepDraft) -> StepDraft| {
