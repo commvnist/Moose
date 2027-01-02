@@ -375,6 +375,17 @@ impl Community {
         time: u64,
     ) -> Result<Self, EntryError> {
         let mut after = self.clone();
+        after.make(author, change, time)?;
+        Ok(after)
+    }
+
+    /// Makes `change` as [`Self::with_change`] says, here.
+    pub(super) fn make(
+        &mut self,
+        author: &PublicKey,
+        change: &PbChange,
+        time: u64,
+    ) -> Result<(), EntryError> {
         let context = Context {
             author: *author,
             // Nobody signed it yet.
@@ -384,8 +395,8 @@ impl Community {
             approver: None,
             brings: self.brings(author, change, time)?,
         };
-        after.change(&context, change.clone())?;
-        Ok(after)
+        self.change(&context, change.clone())?;
+        Ok(())
     }
 
     /// Whether whoever made `invite` was removed or banned from this

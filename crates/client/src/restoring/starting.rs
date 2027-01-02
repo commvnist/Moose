@@ -522,7 +522,9 @@ impl Restoring {
         let change = host.with_names_held(change);
         let time = host.view().next_time(theirs);
         let way = { starting.approval.as_ref() }.and_then(|a| a.way(host.now_ms()));
-        let way = match theirs.needs_second(&me, &change, time) {
+        let needs = parted.onward.needs_second(&me, &change, time);
+        let theirs = parted.onward.there();
+        let way = match needs {
             true if way.is_none() => return self.stop_starting(host, NOT_APPROVED),
             true => way,
             false => None,

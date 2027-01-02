@@ -1454,8 +1454,8 @@ mod tests {
         }
 
         fn write(&mut self, by: &Person, change: Change) -> Signed {
-            let c = &self.state;
-            let entry = sign_on(c, by, c.head_time, change, None);
+            let at = self.state.head_time;
+            let entry = sign_on(&mut self.state, by, at, change, None);
             self.state.apply(&entry).unwrap();
             self.entries.push(entry.clone());
             entry
