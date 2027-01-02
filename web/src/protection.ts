@@ -5,7 +5,7 @@
 import type { NoticeItem } from "./notices";
 import type { KeyStoreState, LastUse, Screen, SystemState } from "./shared/protocol";
 
-export type Fix = "save" | "check" | "link" | "devices" | "device" | "lists";
+export type Fix = "save" | "check" | "recovery" | "devices" | "device" | "lists";
 
 /// One thing the line depends on.
 export interface Check {
@@ -45,8 +45,8 @@ const check = (id: string, state: Check["state"], text = "", fix?: Fix): Check =
 export function checksOf({ screen, uses, system, asks, forgets }: Facts): Check[] {
   const { home, recoveryState } = screen;
   if (!home) return [check("account", "unknown", "Your server hasn't been reached yet, so nothing could be checked.")];
-  // A second device is a way back in.
-  const alone = home.devices.length < 2;
+  // A second device is a way back in, and a new key that waits soon is.
+  const alone = home.devices.length < 2 && !(home.newKey && !home.newKey.counts);
   const recovery: Check =
     recoveryState === "held"
       ? check("recovery", "ok")
@@ -55,7 +55,7 @@ export function checksOf({ screen, uses, system, asks, forgets }: Facts): Check[
         : recoveryState === "unknown"
           ? check("recovery", "unknown", "This device doesn't know whether you saved your recovery key. Check it once.", "check")
           : alone
-            ? check("recovery", "todo", "Your recovery key is gone. Link a second device, so you have another way in.", "link")
+            ? check("recovery", "todo", "Your recovery key is gone. Make a new one: it's the way back in if you lose your password or this device.", "recovery")
             : check("recovery", "ok");
   const devices = uses && screen.connection === "online" ? check("devices", "ok") : check("devices", "unknown", "Your server can't be reached, so your devices couldn't be checked.");
   const store =
