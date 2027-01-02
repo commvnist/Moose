@@ -906,8 +906,9 @@ fn what_cannot_be_done_now_is_refused_and_changes_nothing() {
 fn a_file_that_an_editor_left_open_is_for_its_owner_alone_after_a_start() {
     let env_path = Places::default().env();
     let world = server(|w| {
+        w.disk.remove(&env_path, false).unwrap();
         w.disk
-            .set_with(&env_path, (env() + BOTS).as_bytes(), Access::OPEN)
+            .set_with(&env_path, (env() + BOTS).as_bytes(), Access::OPEN);
     });
     assert_ne!(world.with(|w| w.disk.look(&env_path).unwrap().mode), 0o600);
     let start = |machine: &Machine| change::start(machine, false);
