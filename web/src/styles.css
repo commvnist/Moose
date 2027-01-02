@@ -2701,7 +2701,7 @@ button.link.start {
   line-height: var(--line-xs);
 }
 
-/* Bots and webhooks */
+/* Bots */
 .meta .badge,
 .channel-bots .badge {
   margin-left: 0;
@@ -2756,12 +2756,6 @@ button.link.start {
   .command-hints button:hover {
     background: var(--chosen);
   }
-}
-
-.webhook-url {
-  font-family: var(--mono);
-  word-break: break-all;
-  user-select: all;
 }
 
 /* Room for one pane (a phone, upright or on its side): the list of

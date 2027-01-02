@@ -127,9 +127,9 @@ first="$(grep -Eo 'claim#[a-z2-9]+' "$WORK/out2")"
 
 # With the server and LiveKit away, Caddy logs each request it couldn't
 # hand on: the reason, but neither who asked nor the address they asked
-# for, which ends in a webhook's secret or carries a call's token.
+# for, which holds a private server's link or carries a call's token.
 (cd "$WORK/stack" && docker compose stop -t 1 moosed livekit >/dev/null 2>&1)
-curl -sk -o /dev/null -A secret-agent -d hello "https://$DOMAIN/v1/hooks/42/secret-hook" || true
+curl -sk -o /dev/null -A secret-agent -d hello "https://$DOMAIN/v1/secret-path" || true
 curl -sk -o /dev/null -A secret-agent "https://$DOMAIN/livekit/rtc/v1?access_token=secret-token" || true
 curl -sk -o /dev/null --http1.1 -A secret-agent -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$DOMAIN/livekit/rtc?access_token=secret-token" || true
 check "a browser gets a waiting page while the server is away, and an app the bare status" "[ \"\$(curl -sk -H 'Accept: text/html,*/*' -w '%{http_code}' https://$DOMAIN/ | grep -c -e 'Back in a moment</h1>' -e '</html>503')\" = 2 ] && [ \"\$(curl -sk -w '%{http_code}' https://$DOMAIN/v1/server)\" = 503 ]"

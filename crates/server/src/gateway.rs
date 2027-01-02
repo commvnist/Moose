@@ -916,7 +916,7 @@ async fn door_for(
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
-        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set MOOSE_BOTS=yes",
+        "This server doesn't take bots. Its owner can turn them on with: sudo moose set MOOSE_BOTS=yes",
     )
 }
 
@@ -1994,15 +1994,6 @@ async fn handle(
             Ok(commits) => to.reply(id, Reply::Commits(commits)),
             Err(f) => to.failure(id, f),
         },
-        Request::GetWebhookPosts(_) => {
-            if community.is_conversation() || !app.config.bots {
-                return to.reply(id, Reply::WebhookPosts(pb::WebhookPosts::default()));
-            }
-            match crate::webhooks::claim(app, community, &session.identity, &session.device).await {
-                Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
-                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
-            }
-        }
         Request::SendMessage(m) => {
             match app
                 .delivery

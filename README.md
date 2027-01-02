@@ -49,10 +49,10 @@ and Caddy (for HTTPS).
   moderators, limits on how much one member sends in an hour, and signed
   sending for a channel that is misused, all without the server reading
   messages.
-- **Bots and webhooks.** Bots are members with keys of their own, so they
-  read and post encrypted messages only in the channels they are granted;
-  other services post into a channel by webhook, and a member's app or a
-  bot encrypts each post. See [docs/bots.md](docs/bots.md).
+- **Bots.** Bots are members with keys of their own, so they read and post
+  encrypted messages only in the channels they are granted; a script or a
+  monitoring tool posts through one with `moose-bot post`. See
+  [docs/bots.md](docs/bots.md).
 - **Friends.** Add a friend on any server by their address
   (`name@chat.example`), then message them and call them. Group
   conversations hold up to 10 people, who can each rename the group, add
@@ -477,8 +477,7 @@ machines they can run at once.
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
   mode, of everything written in a library and every file published there
-  (kept with each), of a pin, of a
-  webhook's message that an app passes on, when an app
+  (kept with each), of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
@@ -493,7 +492,7 @@ machines they can run at once.
   the limit, and with signed sending on or not, the server keeps who sent it
   for 7 days and then forgets it. Copies on other servers never get it;
   backups made in those days hold it. Texts in channels with slow mode and in
-  libraries, pin lists, and what bots and webhooks post keep their sender as
+  libraries, pin lists, and what bots post keep their sender as
   before. Whoever runs the server can have noted it meanwhile, and what time
   and network address tell stays as above.
 

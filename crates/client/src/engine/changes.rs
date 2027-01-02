@@ -262,8 +262,6 @@ impl Engine {
             | Change::Ban(_)
             | Change::Timeout(_)
             | Change::RevokeInvite(_)
-            | Change::DeleteWebhook(_)
-            | Change::RotateWebhook(_)
             | Change::DeleteChannel(_)
             | Change::ReplicaSet(_) => made.is_none(),
             Change::SetCommunity(s) => made.is_none() && taken_over::only_closes(s),

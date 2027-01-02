@@ -283,7 +283,6 @@ impl Divergence {
         host.set_member(self, true);
         host.event(Event::SignedIn { member: true });
         host.ask_names(self);
-        host.set_posts_wait_for_log();
         host.entries(self, e);
     }
 

@@ -14,7 +14,7 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { blockedIn } from "./blocking";
 import { isGivenAgain, numbered, type Keeper } from "./conn";
 import { devices } from "./document";
-import { blocked, conversationTitle, peopleOf, relayedAs } from "./people";
+import { blocked, conversationTitle, peopleOf } from "./people";
 import { conns, findSpace, history, placeOf, saved, sessionIn } from "./state";
 import { nameOf } from "./verifying";
 
@@ -85,7 +85,6 @@ export class SearchService {
           name: member
             ? shownName(member)
             : ((conversation && peopleOf(where)[h.sender]?.name) || nameOf(session, h.sender) || "Someone"),
-          relayed: relayedAs(view, h),
         };
       },
     };

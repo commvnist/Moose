@@ -3491,98 +3491,27 @@ fn no_verification_level_holds_back_a_bot_an_admin_added() {
     }
 }
 
-// -- Webhooks ---------------------------------------------------------------
-
-fn create_webhook(channel: Id, relay_bot: Option<&BotKeys>) -> PbChange {
-    PbChange::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: [1; 32].to_vec(),
-        relay_bot: relay_bot
-            .map(|b| b.person.id().to_vec())
-            .unwrap_or_default(),
-    })
-}
-
 #[test]
-fn a_webhooks_named_bot_relays_it_while_it_may_send_and_people_otherwise() {
-    let (owner, bot, mut log, ops, general) = with_bot();
-    let alice = Person::new();
-    log.admit(&owner, &alice);
-    // A bot that may not send in #general can't be its relayer.
-    assert!(matches!(
-        log.try_by(&owner, create_webhook(general, Some(&bot))),
-        Err(EntryError::Invalid(_))
-    ));
-    let by_bot = log.by(&owner, create_webhook(ops, Some(&bot))).sequence;
-    let by_people = log.by(&owner, create_webhook(ops, None)).sequence;
-    let bot_id = bot.person.id();
-    assert_eq!(log.state.relayers(by_bot, 0), [bot_id].into());
-    // Only its relayer's text, in its own channel, shows as the webhook's.
-    assert!(log.state.relayed(ops, &bot_id, by_bot, 0));
-    assert!(!log.state.relayed(ops, &alice.id(), by_bot, 0));
-    assert!(!log.state.relayed(general, &bot_id, by_bot, 0));
-    // People relay a webhook naming no bot, and a bot never does.
-    assert_eq!(
-        log.state.relayers(by_people, 0),
-        [owner.id(), alice.id()].into()
-    );
-    // Once the bot may not send there, people relay its webhook.
-    log.by(
-        &owner,
-        PbChange::EditBot(pb::EditBot {
-            bot: bot_id.to_vec(),
-            grants: vec![grant(ops, VIEW)],
-            card: None,
-        }),
-    );
-    assert_eq!(
-        log.state.relayers(by_bot, 0),
-        [owner.id(), alice.id()].into()
-    );
-    // Deleting the channel ends its webhooks.
-    log.by(
-        &owner,
-        PbChange::DeleteChannel(pb::DeleteChannel { channel: ops }),
-    );
-    assert!(log.state.webhooks.is_empty());
-}
-
-#[test]
-fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
+fn an_old_logs_webhook_entries_replay_as_nothing_and_no_new_one_is_taken() {
     let owner = Person::new();
-    let alice = Person::new();
     let mut log = Log::found(&owner);
     let ops = log.by(&owner, channel("ops", 0)).sequence;
-    let managers = log
-        .by(&owner, role("managers", Permissions::MANAGE_CHANNELS))
-        .sequence;
-    log.admit(&owner, &alice);
-    assert_eq!(
-        log.try_by(&alice, create_webhook(ops, None)).unwrap_err(),
-        EntryError::NotPermitted
-    );
-    log.by(&owner, set_roles(&alice, &[managers]));
-    log.by(
-        &owner,
-        overwrite(
-            pb::set_overwrite::Target::Channel(ops),
-            Subject::Member(alice.id()),
-            Permissions::NONE,
-            SEND,
-        ),
-    );
-    assert_eq!(
-        log.try_by(&alice, create_webhook(ops, None)).unwrap_err(),
-        EntryError::NotPermitted
-    );
-    let hook = log.by(&owner, create_webhook(ops, None)).sequence;
-    // Alice may still delete it: deleting needs Manage Channels alone.
-    log.by(
-        &alice,
-        PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
-    );
-    assert!(log.state.webhooks.is_empty());
+    let create = PbChange::CreateWebhook(pb::CreateWebhook {
+        channel: ops,
+        name: "CI".into(),
+        token_hash: vec![1; 32],
+        ..Default::default()
+    });
+    let rotate = PbChange::RotateWebhook(pb::RotateWebhook {
+        webhook: ops + 1,
+        token_hash: vec![2; 32],
+    });
+    let delete = PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: ops + 1 });
+    for change in [create, rotate, delete] {
+        let entry = log.next(&owner.key, change.clone());
+        assert!(log.state.check_new(&entry).is_err(), "{change:?}");
+        log.by(&owner, change);
+    }
 }
 
 #[test]

@@ -48,7 +48,6 @@ fn question(pending: &Pending, request: &Request) -> Option<(Vec<u8>, u64)> {
         | Request::GetPresence(_)
         | Request::GetVoice(_)
         | Request::GetReportKeys(_)
-        | Request::GetWebhookPosts(_)
         | Request::GetStatuses(_)
         | Request::ClaimKeyPackage(_)
         | Request::ClaimKeyPackages(_)

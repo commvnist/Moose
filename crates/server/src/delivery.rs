@@ -25,7 +25,6 @@ pub mod expiry;
 pub mod fair_use;
 pub mod sealed;
 pub mod senders;
-pub mod webhooks;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -411,7 +410,7 @@ pub struct Delivery {
     add_anew_asks_by_member: Limiter<(u64, u64, PublicKey)>,
     /// Key packages claimed many at once.
     claims_of_many: Limiter<PublicKey>,
-    /// Messages each bot may still send.
+    /// Messages each bot may still send: 1 a second, 10 at once.
     bot_sends: Limiter<PublicKey>,
     /// Members told of in the log for storing too much while timed out.
     timed_out_refused: Episodes<PublicKey>,
@@ -421,8 +420,6 @@ pub struct Delivery {
     /// Told when a device claimed a keyring request ([`forget_claims`]).
     claimed: tokio::sync::Notify,
     pub clock: crate::expiry::Clock,
-    /// Webhook posts some devices may not relay for a while.
-    pub(crate) posts_kept_back: crate::webhooks::KeptBack,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -1317,12 +1314,11 @@ impl Delivery {
                 ADD_ANEW_ASKS_PER_MEMBER / 3600.0,
                 ADD_ANEW_ASKS_PER_MEMBER,
             ),
-            bot_sends: crate::webhooks::bot_send_limits(),
+            bot_sends: Limiter::new(1.0, 10.0),
             timed_out_refused: Episodes::default(),
             deleted: Arc::default(),
             claimed: tokio::sync::Notify::new(),
             clock,
-            posts_kept_back: Default::default(),
         }
     }
 
@@ -3000,7 +2996,7 @@ impl Delivery {
             // Only a person's text or edit changes what a list shows: as
             // anything else a headline would cost nothing.
             || (m.headline
-                && (m.thread == 0 || m.control || !m.deletes.is_empty() || m.webhook_post != 0))
+                && (m.thread == 0 || m.control || !m.deletes.is_empty()))
             // A release set is published by an ordinary message of a thread.
             || (!m.set.is_empty()
                 && (m.set.len() != 16
@@ -3008,13 +3004,12 @@ impl Delivery {
                     || m.control
                     || m.pins
                     || !m.deletes.is_empty()
-                    || m.webhook_post != 0
                     || !files.is_empty()))
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
             || (!m.deletes.is_empty()
-                && (m.control || m.pins || m.webhook_post != 0 || !files.is_empty()))
+                && (m.control || m.pins || !files.is_empty()))
         {
             return Err(ApiError::malformed().into());
         }
@@ -3052,7 +3047,6 @@ impl Delivery {
             Sender::Sealed(tokens) => {
                 // Signed sending takes sealed only deletions of one's own.
                 if m.pins
-                    || m.webhook_post != 0
                     || (!m.control
                         && (community.slowmode_on(m.channel).await
                             || community.is_library(m.channel).await))
@@ -3086,7 +3080,6 @@ impl Delivery {
             if !self
                 .may_send_signed(community, session, m, files, now)
                 .await
-                || (m.webhook_post != 0 && m.control)
             {
                 return Err(ApiError::not_permitted().into());
             }
@@ -3145,34 +3138,6 @@ impl Delivery {
             }
             paid => paid,
         }
-    }
-
-    /// Lets another relay webhook post `id`, which `device` holds and can't
-    /// post: it isn't given it again for a while, and the others are told.
-    async fn give_up_post(
-        &self,
-        community: &CommunityService,
-        device: &PublicKey,
-        id: u64,
-        now: u64,
-    ) -> Result<(), ServerError> {
-        let mut tx = self.pool.begin().await?;
-        let Some(webhook) =
-            crate::webhooks::give_up(&mut tx, community.space(), device, id).await?
-        else {
-            return Ok(());
-        };
-        self.posts_kept_back.add(id, device, now);
-        let relayers = community
-            .inspect(|c| c.relayers(webhook, now))
-            .await
-            .unwrap_or_default();
-        let (events, space) = (self.events.clone(), community.space());
-        told::commit_and_tell(&self.pool, tx, async move {
-            events.send(crate::webhooks::waiting(space, relayers));
-        })
-        .await?;
-        Ok(())
     }
 
     /// Whether `session` may send `m`, with `files`, in its channel now.
@@ -3279,11 +3244,9 @@ impl Delivery {
         {
             return Ok((accepted, MayMention::NoOne));
         }
-        // A relayed webhook post isn't the relaying member's own words.
         if let Sender::Signed(session) = sender
             && !m.control
             && !m.pins
-            && m.webhook_post == 0
             && m.deletes.is_empty()
         {
             slow_mode(&mut tx, community, session, m.channel, now).await?;
@@ -3306,32 +3269,6 @@ impl Delivery {
             .map_err(ServerError::from)?;
             if root.is_none() {
                 return Err(ApiError::new(ErrorCode::NotFound, "That thread is gone.").into());
-            }
-        }
-        if m.webhook_post != 0 {
-            use crate::webhooks::Relay;
-            let Sender::Signed(session) = sender else {
-                return Err(crate::sealed::signed_in_only().into());
-            };
-            match crate::webhooks::check(
-                &mut tx,
-                community,
-                &session.identity,
-                m.webhook_post,
-                m.channel,
-                now,
-            )
-            .await?
-            {
-                Relay::Ok => crate::webhooks::take(&mut tx, m.webhook_post).await?,
-                Relay::Gone => {
-                    return Err(ApiError::new(
-                        ErrorCode::AlreadyDone,
-                        "That webhook post was already posted, or it expired.",
-                    )
-                    .into());
-                }
-                Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
         let (mut freed, mut lost, mut takes_back) = (Vec::new(), false, false);
@@ -3392,12 +3329,6 @@ impl Delivery {
             && disappear_here(&mut tx, community, now).await?
         {
             drop(tx);
-            if m.webhook_post != 0
-                && let Sender::Signed(session) = sender
-            {
-                self.give_up_post(community, &session.device, m.webhook_post, now)
-                    .await?;
-            }
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "Messages here disappear. Update Moose to write here.",
@@ -3431,7 +3362,7 @@ impl Delivery {
         let sender_until = match sender {
             Sender::Signed(session)
                 if !community.is_conversation()
-                    && !(m.control || m.pins || m.webhook_post != 0)
+                    && !(m.control || m.pins)
                     && (m.delete_tag.len() == 32 || !m.deletes.is_empty())
                     && !community.is_bot(&session.identity).await
                     && !community.keeps_senders(m.channel).await =>
@@ -3523,7 +3454,7 @@ impl Delivery {
                         .await?;
                 }
                 // A deletion that takes nothing back is stored as a text is.
-                let counted = !(m.control || m.pins || takes_back || m.webhook_post != 0)
+                let counted = !(m.control || m.pins || takes_back)
                     && !community.is_conversation()
                     && !community.is_bot(&session.identity).await;
                 self.charge_text(&mut tx, community, session, m, counted, now)

@@ -417,7 +417,6 @@ impl Outbox {
     fn goes_by_consent(&self, around: &Around<'_>, channel: Id, text: &Queued) -> bool {
         !text.signed
             && text.saw_signed != Some(true)
-            && text.relay.is_none()
             && text.deletes.is_empty()
             && self.sealing.on
             && around

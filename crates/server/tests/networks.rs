@@ -1028,31 +1028,6 @@ fn member_key_admission(
     admission
 }
 
-fn create_webhook(channel: u64, token: &[u8]) -> Change {
-    use sha2::Digest;
-    Change::CreateWebhook(pb::CreateWebhook {
-        channel,
-        name: "CI".into(),
-        token_hash: sha2::Sha256::digest(token).to_vec(),
-        relay_bot: vec![],
-    })
-}
-
-/// Posts a text to webhook `id` with `token`; answers the status.
-async fn post_hook(server: &TestServer, id: u64, token: &[u8]) -> u16 {
-    use base64::Engine as _;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-    reqwest::Client::new()
-        .post(format!("http://{}/v1/hooks/{id}/{token}", server.addr))
-        .header("content-type", "application/json")
-        .body(r#"{"content":"build passed"}"#)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
 /// R3 for communities: an admin moves the community to the network peer
 /// keeping its copy, which serves it as its hub with its history and
 /// takes the next change; the founding server refuses its writes and
@@ -1064,11 +1039,6 @@ async fn post_hook(server: &TestServer, id: u64, token: &[u8]) -> u16 {
 async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_follow_it() {
     let mut all = network_with(|c| c.bots = true).await;
     let (owner, mut client) = community(&all[0]).await;
-    let entry = client
-        .entry(&owner.identity, create_webhook(5, b"hook"))
-        .await;
-    let webhook = client.submit(entry).await.unwrap().sequence;
-    assert_eq!(post_hook(&all[0], webhook, b"hook").await, 204);
     let entry = client.entry(&owner.identity, keyed_invite(b"old")).await;
     client.submit(entry).await.unwrap();
     let alice = Person::new();
@@ -1154,8 +1124,6 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     );
     // A number a browser reads exactly, as refusals name it in JSON.
     assert!(copy < 1 << 53, "{copy}");
-    // Its webhooks stop there rather than keep posts no one relays.
-    assert_eq!(post_hook(a, webhook, b"hook").await, 410);
     let carol = Person::new();
     let (mut at_a_carol, _) = Client::login(a, &carol).await;
     // A joiner signs on the head it is given, and its Join is sent on.

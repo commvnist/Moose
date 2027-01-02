@@ -182,7 +182,7 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
     community: {
       ...{ name: "Book club", root: "", namesKey: null, channels: [general], categories: [], members: [ada], roles: [], bans: [], invited: [] },
       ...{ replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0 },
-      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [] },
+      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1 },
     },
   },
   ready: [1],

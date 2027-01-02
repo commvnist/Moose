@@ -45,7 +45,7 @@ import { useIncomingSound, useViewing } from "./arrivals";
 import { type Pane, usePaneFocus, BackButton } from "../ui/pane";
 import { ConnectionBanner } from "../shell/ConnectionBanner";
 import { setOpenReport } from "./reporting";
-import { NO_WEBHOOKS, Conversation, NO_MESSAGES, type Focus } from "./Conversation";
+import { Conversation, NO_MESSAGES, type Focus } from "./Conversation";
 
 /// A channel's unread state in words, for its label.
 function unreadWords(b: Badge): string {
@@ -408,7 +408,6 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
               communityName={community.name}
               verification={screen.view?.community?.verification}
               verifyWait={screen.view?.community?.verifyWait}
-              webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
               onMembers={() => setOpen({ dialog: "members" })}
               onBack={() => setPane("list")}
               backLabel="Channels"

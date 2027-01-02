@@ -33,7 +33,6 @@ impl Client {
             wake: None,
             thread: 0,
             pins: false,
-            webhook_post: 0,
             ..Default::default()
         });
         self.request(request).await.map(|r| match r {

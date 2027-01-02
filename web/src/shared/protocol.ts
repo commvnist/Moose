@@ -808,11 +808,7 @@ export type Action =
   | { kind: "takeOver"; member: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
-  | { kind: "removeBot"; member: string }
-  /// `token`: 32 random bytes, base64url, the secret in the webhook's URL.
-  | { kind: "createWebhook"; channel: number; name: string; token: string; relayBot?: string }
-  | { kind: "rotateWebhook"; webhook: number; token: string }
-  | { kind: "deleteWebhook"; webhook: number };
+  | { kind: "removeBot"; member: string };
 
 /// What new members must pass before they may send or speak: nothing, a
 /// 10-minute wait from joining, or a moderator's approval.
@@ -881,8 +877,6 @@ export interface Removal {
   invites: boolean;
   /// Cancels the links they came in by.
   cameBy: boolean;
-  /// Deletes the webhooks whose URL they made.
-  webhooks: boolean;
   /// Deletes what they sent since then, Unix seconds.
   since: number | null;
 }
@@ -957,15 +951,13 @@ export interface BotCard {
 export interface LeftOpen {
   /// For `letBe` and `takeAgain`.
   id: string;
-  /// "webhook": a deleted one is there again; "webhookAddress": its old
-  /// address works again; "joining": anybody may join; "taken": a member's
+  /// "joining": anybody may join; "taken": a member's
   /// place or a right, taken away where that doesn't count at the server that
   /// took over: whoever did it had lost the right to, say; "given": the other
   /// way, somebody is out or without a role that they had been given back before
   /// an earlier server failed. `text` says why.
-  kind: "invite" | "webhook" | "webhookAddress" | "joining" | "taken" | "given";
+  kind: "invite" | "joining" | "taken" | "given";
   invite: string | null;
-  webhook: number | null;
   /// Who had closed it or taken it away, hex.
   by: string;
   /// The whole in words, ready to show.
@@ -1002,19 +994,6 @@ export interface StillThere {
   ref: string | null;
   /// Who had deleted it, hex, where known.
   by: string | null;
-}
-
-export interface Webhook {
-  /// Its entry's sequence, in its URL.
-  id: number;
-  channel: number;
-  name: string;
-  /// The bot that encrypts its posts (hex), or null: members' apps do.
-  relayBot: string | null;
-  /// SHA-256 of its URL's token, base64url.
-  tokenHash: string;
-  /// Who made its present URL, hex: they know it.
-  maker: string;
 }
 
 export type Reply =
@@ -1345,7 +1324,6 @@ export interface View {
     mayChangeTimer: boolean;
     /// This member's permissions across the community.
     permissions: number;
-    webhooks: Webhook[];
   } | null;
 }
 
@@ -1454,12 +1432,6 @@ export interface ChatMessage {
   unsaved?: { text: string; title?: string; tags?: number[]; why: string };
   /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
-  /// A webhook's post its sender relayed: shown under the webhook's name.
-  webhook?: number | null;
-  /// Its sender sent it as a webhook's post, but there is no such webhook, or
-  /// none they may relay: never shown as their own words. A `webhook` that is
-  /// on the community's list no more is shown the same.
-  webhookGone?: boolean;
   /// A command for this bot (hex), which only the bot can read.
   commandFor?: string | null;
   /// A conversation's call it stands for, from its sender: shown as a
@@ -1756,7 +1728,7 @@ export interface Screen {
   /// member who may manage it where the app writes them and its server
   /// keeps them; null otherwise.
   copies: CommunityCopies | null;
-  /// The community shown has moved, or moved back: its webhooks and bots
+  /// The community shown has moved, or moved back: its bots
   /// stayed with what it was on the server it began on.
   moved: boolean;
 }
@@ -2170,7 +2142,7 @@ export interface Draft {
   /// A forum post's.
   title?: string;
   tags?: number[];
-  replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook" | "webhookGone">;
+  replyTo?: Pick<ChatMessage, "id" | "sender" | "ref">;
   files?: number;
   /// Of an edit under way: `saying` (drafts.ts) of what the message said as
   /// it was begun.

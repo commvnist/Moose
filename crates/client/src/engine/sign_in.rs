@@ -218,11 +218,8 @@ impl Engine {
         });
         if ready.member {
             self.fetch_entries();
-            // A pause left from before the connection dropped would ask a
-            // second time.
             self.layout.signed_in();
             self.ask_names();
-            self.messages.posts.signed_in();
             return;
         }
         match self.session.intent().clone() {

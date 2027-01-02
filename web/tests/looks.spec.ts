@@ -27,7 +27,7 @@ const view = (name: string, channels: Channel[], members: Member[]): View => ({
   community: {
     ...{ name, root: "", namesKey: null, channels, categories: [], members, roles: [], bans: [], invited: [], replicasOnHomes: true, replicaServers: [] },
     ...{ verification: "none", automod: [], verifyWait: 0, moderates: true, revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null },
-    ...{ permissions: permissionsOf("manageServer"), webhooks: [] },
+    ...{ permissions: permissionsOf("manageServer") },
   },
 });
 const ada = member(1, "Ada");

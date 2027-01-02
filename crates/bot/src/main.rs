@@ -297,17 +297,10 @@ fn plain(event: &Incoming) -> String {
             sender_name,
             sender_doubt,
             text,
-            webhook,
-            webhook_gone,
             ..
         } => {
-            let of = match (webhook, webhook_gone) {
-                (Some(_), _) => " (relaying a webhook)",
-                (None, true) => " (relaying a removed webhook)",
-                (None, false) => "",
-            };
             let from = sender_in_words(sender_name, *sender_doubt);
-            format!("#{channel_name} {from}{of}: {text}")
+            format!("#{channel_name} {from}: {text}")
         }
         Incoming::Command {
             channel_name,
@@ -330,8 +323,8 @@ mod tests {
     use moose_bot::SenderDoubt;
 
     #[test]
-    fn a_webhooks_post_is_not_printed_as_the_members_own_words() {
-        let line = |webhook, webhook_gone, sender_doubt| {
+    fn a_sender_in_doubt_is_printed_as_such() {
+        let line = |sender_doubt| {
             plain(&Incoming::Message {
                 channel: 1,
                 channel_name: "general".into(),
@@ -341,22 +334,12 @@ mod tests {
                 sender_doubt,
                 text: "hello".into(),
                 bot: false,
-                webhook,
-                webhook_gone,
             })
         };
-        assert_eq!(line(None, false, None), "#general Ann: hello");
+        assert_eq!(line(None), "#general Ann: hello");
         assert_eq!(
-            line(None, false, Some(SenderDoubt::NotConfirmed)),
+            line(Some(SenderDoubt::NotConfirmed)),
             "#general Ann (not confirmed yet): hello"
-        );
-        assert_eq!(
-            line(Some(3), false, None),
-            "#general Ann (relaying a webhook): hello"
-        );
-        assert_eq!(
-            line(None, true, None),
-            "#general Ann (relaying a removed webhook): hello"
         );
     }
 }

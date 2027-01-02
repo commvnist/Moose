@@ -137,8 +137,6 @@ pub struct Events {
     /// Identities connected to this process that members aren't told of yet
     /// (presence.rs).
     withheld: std::sync::RwLock<std::collections::HashSet<PublicKey>>,
-    /// The webhooks of the spaces loaded in this process, by their tokens.
-    pub(crate) webhooks: crate::webhooks::ByToken,
     /// Whether conversations here are about to be told how far message numbers
     /// have gone (`moves::note_soon`).
     pub(crate) noting: std::sync::atomic::AtomicBool,
@@ -272,7 +270,6 @@ impl Events {
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             withheld: std::sync::RwLock::default(),
-            webhooks: crate::webhooks::ByToken::default(),
             noting: Default::default(),
             resets,
             memberships: std::sync::atomic::AtomicU64::new(0),

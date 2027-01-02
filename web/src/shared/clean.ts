@@ -106,7 +106,6 @@ export function cleaned(view: View): View {
   c.name = thingName(c.name);
   for (const named of [...c.channels, ...c.categories, ...c.roles]) named.name = thingName(named.name);
   for (const channel of c.channels) channel.topic = visible(channel.topic);
-  for (const hook of c.webhooks) hook.name = personName(hook.name);
   for (const ban of c.bans) if (ban.name) ban.name = personName(ban.name);
   const holders = new Map<string, number>();
   for (const m of c.members) {

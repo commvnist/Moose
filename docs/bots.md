@@ -1,14 +1,14 @@
-# Bots and webhooks
+# Bots
 
 A community can have **bots**, programs that read and post in the channels
-its admins pick, and **webhooks**, URLs other services post messages to.
-Both keep the community end-to-end encrypted: a bot is a member with keys
-of its own, kept on the machine that runs it, and a webhook's posts are
-encrypted by a member's app or a bot before anyone reads them in the app.
+its admins pick. The community stays end-to-end encrypted: a bot is a member
+with keys of its own, kept on the machine that runs it. For a script or a
+monitoring tool that only posts, see
+[Posting from a script](#posting-from-a-script-or-a-monitoring-tool).
 
-Your server's operator turns both on with `MOOSE_BOTS=true`
-([self-hosting.md](self-hosting.md#bots-and-webhooks)); until then the
-settings below are refused.
+Your server's operator turns bots on with `MOOSE_BOTS=true`
+([self-hosting.md](self-hosting.md#bots)); until then the settings below are
+refused.
 
 ## What a bot can and can't do
 
@@ -73,7 +73,7 @@ a second time.
 
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends
-there is refused, as the community's webhooks are (410, below).
+there is refused.
 
 ### From code
 
@@ -81,10 +81,7 @@ there is refused, as the community's webhooks are (410, below).
   and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
   send. Each line it prints is `{"type":"ready","member":true}`,
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
-  (with `"webhook":<id>` for a relayed webhook post, or
-  `"webhookGone":true` where that webhook was removed or can't be told:
-  neither is the sender's own words, and with `"senderDoubt"` where it isn't
-  certain who the sender is, below),
+  (with `"senderDoubt"` where it isn't certain who the sender is, below),
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
   or `{"type":"error","message":…}` for a notice such as a reconnect,
   that its state couldn't be saved, which it tries again, or that posts wait in
@@ -170,36 +167,3 @@ http.server.HTTPServer(("127.0.0.1", 8090), Hook).serve_forever()
 
 It posts the request's body as it comes; take the field you want out of it
 first where the service sends JSON. Put it behind a proxy that serves HTTPS.
-
-## Webhooks
-
-A member with Manage channels and Send messages in a channel opens
-**Community settings > Webhooks**, names the webhook and picks its channel,
-and copies its URL, which is shown only then. Anyone with the URL can
-post:
-
-```sh
-curl -X POST -H 'content-type: application/json' \
-  -d '{"content":"Deploy finished"}' https://chat.example.com/v1/hooks/12/<token>
-```
-
-Slack's `{"text": "..."}` works too. The server answers 204 when it took
-the post, 400 for an empty or malformed body or one over 4,000
-characters, 404 for an unknown webhook, a wrong token or a webhook whose
-maker is banned, 413 for a body over 16 KiB, 410 once the community moved
-to another server (webhooks don't follow a move; posts still waiting then
-are deleted after a day), and 429 (with `Retry-After`) past 10 posts in a
-burst or 30 a minute, while 100 posts wait, or after 60 posts a minute from
-one network that name no webhook (others there keep posting). In a community
-that isn't the server's own (one that moved there), a webhook that names a bot
-answers 503, since bots don't go there: make a new one that names none. The
-server also answers 503 while it can't read a community the webhook may be in.
-
-The post waits on the server, unencrypted, until a member's app that may
-send in the channel is online and encrypts it into the channel, shown
-under the webhook's name with "relayed by" that member. Name a bot as the
-webhook's encrypter instead, and only that bot relays it. A post nobody
-relays within a day is deleted. **New URL** replaces the URL (the old one
-stops working at once), and makes whoever chose it the webhook's maker, so
-it also starts one again that stopped with a ban; **Delete** ends the
-webhook, and its waiting posts are deleted within the hour.

@@ -562,27 +562,20 @@ message RemoveBot {
   bytes bot = 1;
 }
 
-// An incoming webhook: a secret URL that posts text into one text channel.
-// Its id is this entry's sequence. The server checks a post's token
-// against `token_hash` and queues the text until a relayer encrypts it into
-// the channel: `relay_bot` when it names a bot that may send there, else any
-// person's app that may send there. Signed by a member with Manage
-// Channels who may send in the channel. Communities only.
+// There are no webhooks: these three are in older logs alone, which replay
+// them as nothing, and no server takes a new one.
 message CreateWebhook {
   uint64 channel = 1;
-  string name = 2;       // 1 to 32 characters, shown on its posts
-  bytes token_hash = 3;  // SHA-256 of the 32-byte secret token in its URL
-  bytes relay_bot = 4;   // a bot's identity key, or empty: members relay
+  string name = 2;
+  bytes token_hash = 3;
+  bytes relay_bot = 4;
 }
 
-// Replaces a webhook's token, so its old URL stops working. Same rules as
-// CreateWebhook for its channel.
 message RotateWebhook {
   uint64 webhook = 1;
   bytes token_hash = 2;
 }
 
-// Ends a webhook. Needs Manage Channels.
 message DeleteWebhook {
   uint64 webhook = 1;
 }

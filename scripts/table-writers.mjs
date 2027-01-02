@@ -135,8 +135,6 @@ const OWNERS = {
   ticket_nonces: "calls",
   token_key: "delivery",
   vault_items: "account",
-  webhook_doors: "delivery",
-  webhook_posts: "delivery",
 };
 
 /// Tables written by more than one production service: owner, then each other

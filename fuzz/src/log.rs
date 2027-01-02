@@ -2,12 +2,12 @@
 
 use std::sync::OnceLock;
 
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
 use moose_log::community::{
     Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
     sign_entry, sign_entry_with,
 };
-use moose_crypto::keys::{PublicKey, Purpose};
-use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
 use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
@@ -104,7 +104,6 @@ pub struct Ids {
     pub voice: u64,
     pub in_category: u64,
     pub hidden: u64,
-    pub webhook: u64,
 }
 
 struct Fixed {
@@ -321,15 +320,6 @@ fn community() -> (Log, Ids) {
             }],
         }),
     );
-    let webhook = log.by(
-        0,
-        Change::CreateWebhook(pb::CreateWebhook {
-            channel: general,
-            name: "News".into(),
-            token_hash: vec![3; 32],
-            relay_bot: vec![],
-        }),
-    );
     let ids = Ids {
         managers,
         helpers,
@@ -340,7 +330,6 @@ fn community() -> (Log, Ids) {
         voice,
         in_category,
         hidden,
-        webhook,
     };
     (log, ids)
 }

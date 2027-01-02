@@ -26,7 +26,7 @@ commands:
   accounts        list the accounts here; with suspend, resume or delete and
                   a name, do that to one
   status          say how the server stands: database, calls, disk, counts
-  private-check   say how many devices, members, webhooks, invites and which
+  private-check   say how many devices, members, invites and which
                   servers wouldn't get in if only the server's door led here
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs

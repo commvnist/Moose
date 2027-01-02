@@ -11,6 +11,14 @@ doesn't exist.
 **If you run a server:** update the server and the apps together. An older app
 can't open the community's files with the new server.
 
+### Removed
+
+- **Webhooks are gone:** they were the one feature where the server read what
+  was posted. Their addresses answer no more, and posts still waiting are
+  dropped. Post with `moose-bot post` instead ([docs/bots.md](docs/bots.md)).
+  What they posted before shows as a message of the member whose app passed it
+  on.
+
 ### Added
 
 - `moose-bot post` sends one message, a line or a file's text, as a bot and

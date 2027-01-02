@@ -483,13 +483,6 @@ pub enum Incoming {
         text: String,
         /// Whether the sender is a bot.
         bot: bool,
-        /// A relayed webhook post's webhook.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        webhook: Option<Id>,
-        /// A post of a webhook that was removed, or that can't be told to be
-        /// one's: not the sender's own words.
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        webhook_gone: bool,
     },
     /// A command sealed to this bot, opened.
     #[serde(rename_all = "camelCase")]
@@ -1223,8 +1216,6 @@ impl Session<'_> {
                 sender_doubt,
                 text: m.text,
                 bot,
-                webhook: m.webhook,
-                webhook_gone: m.webhook_gone,
             }),
         }
     }
@@ -1357,8 +1348,6 @@ mod tests {
                 sender_doubt,
                 text: "hello".into(),
                 bot: false,
-                webhook: None,
-                webhook_gone: false,
             };
             let command = Incoming::Command {
                 channel: 1,
@@ -1515,8 +1504,6 @@ mod tests {
             last_reply_at: 0,
             last_reply: 0,
             held: None,
-            webhook: None,
-            webhook_gone: false,
             command: None,
             call: Default::default(),
             poll: None,

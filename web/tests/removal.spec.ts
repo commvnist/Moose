@@ -8,14 +8,13 @@ import { watchConsole } from "./console";
 
 watchConsole();
 
-/// A community with Zed ("z"), an invite link and a webhook Zed made and
+/// A community with Zed ("z"), an invite link Zed made and
 /// three messages, the first from before Zed changed keys, on a server that takes `takes` changes and then goes
 /// quiet.
 function community(takes: number) {
   const server = { takes, refuses: "", log: [] as string[], keys: ["z", "z before"] };
   const members = new Set(["me", "y", "z"]);
   const bans = new Set<string>();
-  const hooks = new Set([5]);
   const messages = new Set([1, 2, 3]);
   let cancelled = false;
   let queue: Action[] = [];
@@ -24,7 +23,6 @@ function community(takes: number) {
     if (a.kind === "ban" || a.kind === "kick") members.delete(a.member);
     if (a.kind === "ban") bans.add(a.member);
     if (a.kind === "revokeInvite") cancelled = true;
-    if (a.kind === "deleteWebhook") hooks.delete(a.webhook);
     if (a.kind === "deleteMessage") messages.delete(a.id);
   }
   const hands: Hands = {
@@ -33,7 +31,6 @@ function community(takes: number) {
         community: {
           members: [...members].map((id) => ({ id })),
           bans: [...bans].map((id) => ({ id })),
-          webhooks: [...hooks].map((id) => ({ id, maker: "z" })),
           channels: [{ id: 1, kind: "text", canView: true, canManageMessages: true }],
         },
       }) as unknown as View,
@@ -58,7 +55,7 @@ function community(takes: number) {
   return { server, hands };
 }
 
-const all = (ban: boolean): Removal => ({ member: "z", ban, suspend: true, brought: ["y"], invites: true, cameBy: true, webhooks: true, since: 0 });
+const all = (ban: boolean): Removal => ({ member: "z", ban, suspend: true, brought: ["y"], invites: true, cameBy: true, since: 0 });
 
 for (const ban of [true, false]) {
   const first = ban ? "ban" : "kick";
@@ -68,18 +65,18 @@ for (const ban of [true, false]) {
     await expect(remove(hands, all(ban))).rejects.toThrow("may not be");
     // While that still waits, nothing is sent behind it.
     await expect(remove(hands, all(ban))).rejects.toThrow("your last change");
-    // It lands, then, for a ban who came by their link, the webhook and a
+    // It lands, then, for a ban who came by their link and a
     // message go before the server is quiet. The link itself ended with it.
     server.takes = 1;
     await hands.settled();
-    server.takes = ban ? 3 : 2;
+    server.takes = ban ? 2 : 1;
     const cut = await remove(hands, all(ban));
     expect(cut.deleted).toBe(1);
     expect(cut.problem).toContain("Not done yet: 2 messages.");
     server.takes = 100;
     await hands.settled();
     expect(await remove(hands, all(ban))).toEqual({ deleted: 0, problem: null });
-    expect(server.log).toEqual([first, ...(ban ? ["ban"] : []), "deleteWebhook", "deleteMessage", "deleteMessage", "deleteMessage"]);
+    expect(server.log).toEqual([first, ...(ban ? ["ban"] : []), "deleteMessage", "deleteMessage", "deleteMessage"]);
   });
 }
 
@@ -92,7 +89,7 @@ test("only messages known to be deleted are counted when the server refuses", as
   };
   const { deleted, problem } = await remove(hands, all(true));
   expect(deleted).toBe(0);
-  expect(problem).toBe("Too many changes today. Not done yet: 1 other person, 1 webhook and 3 messages.");
+  expect(problem).toBe("Too many changes today. Not done yet: 1 other person and 3 messages.");
 });
 
 test("someone who changes keys while being banned isn't said to be banned", async () => {

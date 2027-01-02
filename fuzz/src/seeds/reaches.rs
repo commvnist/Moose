@@ -45,18 +45,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("log_entry", "invites", &["CreateInvite", "RevokeInvite"]),
-    (
-        "log_entry",
-        "bots",
-        &[
-            "AddBot",
-            "CreateWebhook",
-            "DeleteWebhook",
-            "EditBot",
-            "RemoveBot",
-            "RotateWebhook",
-        ],
-    ),
+    ("log_entry", "bots", &["AddBot", "EditBot", "RemoveBot"]),
     (
         "log_entry",
         "rotation",
@@ -398,7 +387,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
             "Segments",
             "Messages",
             "Attestations",
-            "WebhookPosts",
             "told SignedIn",
             "told ChannelReady",
             "told Message",
@@ -459,12 +447,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     (
         "engine",
         "more entries",
-        &[
-            "changed Entries",
-            "changed Ready",
-            "door",
-            "told Restored",
-        ],
+        &["changed Entries", "changed Ready", "door", "told Restored"],
     ),
     (
         "engine",
@@ -537,7 +520,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         "browser",
         &["bearer", "blob", "participant", "subscription"],
     ),
-    ("http_in", "webhook", &["post"]),
     ("peer", "grant", &["grant", "grant header"]),
     ("peer", "door", &["door"]),
     ("peer", "status stored", &["notice", "notice of all"]),

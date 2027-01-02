@@ -322,19 +322,6 @@ pub fn entries() -> Seeds {
                         description: "Rolls a die".into(),
                     }])),
                 })),
-                owner(Change::CreateWebhook(pb::CreateWebhook {
-                    channel: i.general,
-                    name: "Builds".into(),
-                    token_hash: vec![1; 32],
-                    relay_bot: id(BOT),
-                })),
-                owner(Change::RotateWebhook(pb::RotateWebhook {
-                    webhook: i.webhook,
-                    token_hash: vec![2; 32],
-                })),
-                owner(Change::DeleteWebhook(pb::DeleteWebhook {
-                    webhook: i.webhook,
-                })),
                 owner(Change::RemoveBot(pb::RemoveBot { bot: id(BOT) })),
                 owner(Change::AddBot(pb::AddBot {
                     card: Some(bot_card(vec![])),

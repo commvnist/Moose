@@ -60,7 +60,7 @@ does_private() { private "$@" || { hide "$WORK/outv"; echo "FAIL private $1"; ex
 # What the newest backup has of a setting.
 backed_up() { printf '%s\n' "$other_key" | "$WORK/stack/.age/age" -d -i - "$(newest)/env.age" | sed -n "s/^$1=//p"; }
 names_gone() { grep -q "^  gone.example.net isn't given the link" "$1" && ! grep -q 'To go on without\|friend.example.net' "$1"; }
-names_what_stops() { grep -q '^Webhooks, bots and open invites' "$1"; }
+names_what_stops() { grep -q '^Bots and open invites' "$1"; }
 as_seen_at() { # as_seen_at <address>: all a stranger gets there
     for how in '' '-I' '-X POST -d x=1' '-X PUT -d x=1' '-X DELETE' '-X OPTIONS -H Origin:https://a.example -H Access-Control-Request-Method:POST' '-H Accept:text/html' \
         '-H Range:bytes=0-1' '-H Range:bytes=0-1 -I' '-H If-None-Match:*' '-H If-None-Match:"x"' "-H If-None-Match:$etag" "-H If-Match:$etag" '-H If-Match:"x"' "-z $WORK/stack/page/index.html" '-z 20200101' '-H Accept-Encoding:gzip' '-X FOO' \

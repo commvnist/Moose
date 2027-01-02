@@ -449,8 +449,6 @@ pub struct Community {
     /// Every key that was a member's and is no longer: its holder went, or
     /// changed to another key.
     pub gone: BTreeMap<PublicKey, Gone>,
-    /// Incoming webhooks, by the sequence of the entry that created each.
-    pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
     /// the server it was founded on, which no entry names.
     pub hub: Option<Hub>,
@@ -823,7 +821,6 @@ impl Community {
             been_members: BTreeSet::from([author]),
             listings: Arc::default(),
             gone: BTreeMap::new(),
-            webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
             failed_over_at: None,
@@ -1390,6 +1387,16 @@ impl Community {
             && message_number(&c.message_id).is_none()
         {
             return Err(EntryError::Invalid("no message has this number"));
+        }
+        if matches!(
+            entry.change,
+            Some(
+                PbChange::CreateWebhook(_)
+                    | PbChange::RotateWebhook(_)
+                    | PbChange::DeleteWebhook(_)
+            )
+        ) {
+            return Err(EntryError::Invalid("there are no webhooks"));
         }
         self.check_settings(signed)?;
         self.check_commitment(signed)?;
@@ -2050,9 +2057,11 @@ impl Community {
             PbChange::AddBot(c) => self.add_bot(cx, c),
             PbChange::EditBot(c) => self.edit_bot(cx, c),
             PbChange::RemoveBot(c) => self.remove_bot(cx, c),
-            PbChange::CreateWebhook(c) => self.create_webhook(cx, c),
-            PbChange::RotateWebhook(c) => self.rotate_webhook(cx, c),
-            PbChange::DeleteWebhook(c) => self.delete_webhook(cx, c),
+            // Webhook entries, in older logs alone: replayed as
+            // nothing, and refused as new ones ([`Community::check_new`]).
+            PbChange::CreateWebhook(_)
+            | PbChange::RotateWebhook(_)
+            | PbChange::DeleteWebhook(_) => Ok(Effect::None),
             PbChange::SetCommunity(c) => {
                 self.require(&author, Permissions::MANAGE_SERVER)?;
                 if let Some(name) = &c.name {
@@ -3228,9 +3237,6 @@ impl Community {
         for invite in self.invites.values_mut().filter(|i| i.creator == old) {
             invite.creator = new;
         }
-        for webhook in self.webhooks.values_mut().filter(|w| w.maker == old) {
-            webhook.maker = new;
-        }
     }
 
     /// The member here who goes by `holder` since `changes` of their keys,
@@ -3419,18 +3425,12 @@ fn open_head(
     })
 }
 
-/// Whether an entry adds or widens a bot or makes or renews a webhook,
-/// which a server takes only with `MOOSE_BOTS` on; removing either is
-/// always taken.
+/// Whether an entry adds or widens a bot, which a server takes only with
+/// `MOOSE_BOTS` on; removing one is always taken.
 pub fn adds_bots(entry: &pb::CommunityEntry) -> bool {
     matches!(
         entry.change,
-        Some(
-            PbChange::AddBot(_)
-                | PbChange::EditBot(_)
-                | PbChange::CreateWebhook(_)
-                | PbChange::RotateWebhook(_)
-        )
+        Some(PbChange::AddBot(_) | PbChange::EditBot(_))
     )
 }
 
@@ -3890,8 +3890,8 @@ pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
 
 mod bots;
 pub use bots::{
-    Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, MAX_WEBHOOKS, MAX_WEBHOOKS_PER_CHANNEL,
-    Webhook, hash_token, open_card, sign_card, valid_bot_name, valid_command_name,
+    Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, open_card, sign_card, valid_bot_name,
+    valid_command_name,
 };
 
 #[cfg(test)]
