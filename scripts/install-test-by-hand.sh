@@ -9,10 +9,8 @@ cd "$(dirname "$0")/.."
 . scripts/install-test-setup-private.sh
 
 is_private
-cut="$cut --cut-off friend.example.net"
 app_is_open
-# shellcheck disable=SC2086 # its options
-does_private new-link --now --yes $cut
+does_private new-link --now --yes
 app_is_closed
 note_doors
 door3="$(of_env DOOR)"
@@ -48,9 +46,7 @@ made="$(of_env DOOR)"
 if moose_here rollback "$(basename "$early")" > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a rollback showed a private server"; exit 1; fi
 check "after a change was cut off, a rollback goes by what runs, and none shows a private server" "grep -q 'Back on .*, as a change was cut off half way' '$WORK/outv' && grep -q 'has no private mode, so strangers would see this server' '$WORK/outv' && looks_empty && as_it_says && [ \"\$(of_env DOOR)\" = '$door3' ] && by_door '$made'"
 rm -rf "$early"
-# shellcheck disable=SC2086 # its options
-does_private forget-old --yes $cut
-until_out "server: friend.example.net ok"
+does_private forget-old --yes
 
 # A change of private mode stays also where no backup can be made.
 cp "$WORK/stack/backup-recipient" "$WORK/recipient2"
@@ -59,9 +55,7 @@ kept="$(ls "$WORK/stack/backups")"
 does_private off
 check "a backup that fails takes nothing back, and is told of" "! looks_empty && by_door '$door3' && grep -q 'is damaged, so backups can.t be encrypted' '$WORK/outv' && grep -q 'The newest backup .*sudo .* backup\$' '$WORK/outv' && [ \"\$(ls '$WORK/stack/backups')\" = '$kept' ]"
 cp "$WORK/recipient2" "$WORK/stack/backup-recipient"
-until_out "server: friend.example.net ok"
-# shellcheck disable=SC2086 # its options
-does_private on --yes $cut
+does_private on --yes
 does_private off
 check "the newest backup knows that private mode is off" "[ \"\$(backed_up MOOSE_PRIVATE)\" = false ]"
 check "private mode off shows the server again, and the link goes on working" "! looks_empty && by_door '$door3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"

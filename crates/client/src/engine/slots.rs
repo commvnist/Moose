@@ -176,15 +176,6 @@ impl Engine {
         }
     }
 
-    /// What waits for the slot is offered again in a moment: the server is
-    /// still being given the conversation. Where that goes on, the person is
-    /// told what it waits for.
-    pub(crate) fn offer_later(&mut self, slot: Id) {
-        let (groups, around, out) = self.groups_parts();
-        groups.offer_later(&around, out, slot);
-        self.idle(slot);
-    }
-
     /// Marks each channel of the slot not ready: its group is gone.
     pub(crate) fn unready(&mut self, slot: Id) {
         for channel in self.slot_channels(slot) {

@@ -8,7 +8,6 @@ cd "$(dirname "$0")/.."
 . scripts/install-test-setup-private.sh
 
 is_private
-cut="$cut --cut-off friend.example.net"
 
 # On a full disk, with another program that takes what room there is: a small
 # one of its own under the server's folder.
@@ -62,8 +61,7 @@ fill
 wait "$changing" || true
 note_doors
 check "what a change that runs on a full disk leaves is whole, and it says what it couldn't keep" "same && whole && [ ! -e '$WORK/stack/.changing' ] && [ -e '$WORK/stack/good/late' ] && grep -q 'The new link works now' '$WORK/outv' && grep -q 'couldn.t be kept as what to go back to' '$WORK/outv' && by_door '$door3' && by_door '$made'"
-# shellcheck disable=SC2086 # its options
-no_private "another change meanwhile" "Couldn't write in .* whose disk has 0 MB free" forget-old --yes $cut
+no_private "another change meanwhile" "Couldn't write in .* whose disk has 0 MB free" forget-old --yes
 check "it leaves all as it was" "same && whole && by_door '$door3' && by_door '$made'"
 empty
 does_here start
@@ -91,17 +89,14 @@ does_here set MOOSE_BOTS=yes
 date > "$WORK/stack/.changing"
 does_here start
 check "settings aren't replaced by empty ones" "whole && [ ! -e '$WORK/stack/.changing' ]"
-# shellcheck disable=SC2086 # its options
-private forget-old --yes $cut || true
+private forget-old --yes || true
 check "and the next change keeps what runs again" "cmp -s '$WORK/stack/.env' '$WORK/stack/good/.env' && ! by_door '$door3' && by_door '$made'"
 door3="$made"
 (cd "$WORK/stack" && tar cf - .) | tar xf - -C "$WORK/roomy"
 umount "$WORK/stack" && rmdir "$WORK/stack" && mv "$WORK/roomy" "$WORK/stack"
 does_here start
 does_private off
-# shellcheck disable=SC2086 # its options
-does_private on --yes $cut
-until_out "server: friend.example.net ok"
+does_private on --yes
 
 # Nor does a full disk leave an empty file that would turn nightly backups off.
 if [ ! -d /run/systemd/system ]; then

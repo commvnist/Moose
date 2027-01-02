@@ -292,11 +292,6 @@ impl Names {
         self.names_keys_waiting = waiting;
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_own_profile(&mut self, profile: Vec<u8>) {
-        self.own_profile = profile;
-    }
-
     /// The names keys this device holds, for [`crate::names`] display.
     pub(crate) fn names_keys(&self) -> &NamesKeys {
         &self.names_keys

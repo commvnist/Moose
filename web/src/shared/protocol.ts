@@ -583,27 +583,6 @@ export type Request =
   /// conversation that was replaced, or a group whose server is gone or
   /// that this account is no longer in or hasn't got into.
   | { op: "removeConversation"; key: string }
-  /// Moves conversation `key` to `to`, a server one of its members calls
-  /// home: copied there, then followed by every member's app.
-  | { op: "moveConversation"; key: string; to: string }
-  /// Turns the copies of conversation `key` that its members' home servers
-  /// keep on or off, for every member.
-  | { op: "setReplicas"; key: string; on: boolean }
-  /// Turns copies of conversation `key` on the servers of its server's
-  /// network on (naming each of them in its log) or off (naming none).
-  | { op: "setNetworkCopies"; key: string; on: boolean }
-  /// Turns copies of the community shown on the servers of its server's
-  /// network that keep copies of communities on (naming each in its log)
-  /// or off (naming none).
-  | { op: "setCommunityCopies"; on: boolean }
-  /// Moves the community shown to `to`, a server keeping its copy.
-  | { op: "moveCommunity"; to: string }
-  /// Answers with a `CopyState` by server, for each its log names.
-  | { op: "copyStates" }
-  /// Revokes each live invite link of the community shown that is for
-  /// anyone and reveals its code when used: none may stand while servers
-  /// keep copies of it.
-  | { op: "revokeRevealingInvites" }
   /// Adds messages this device kept of `channel` to those shown, older or
   /// newer than the ones drawn, which `around` names by id.
   /// This and those below go by the open `thread`, by its root's id, where
@@ -785,9 +764,6 @@ export interface Invite {
   /// Whether someone can join by it, or why not: "banned" and "removed" are
   /// said of its maker.
   state: "open" | "cancelled" | "banned" | "removed" | "used" | "expired";
-  /// Made by an older version: who joined by it left its code in the log,
-  /// for every member to read.
-  revealing: boolean;
   /// The only person it is for, hex.
   invitee: string | null;
   /// Who came by it, oldest first.
@@ -1170,8 +1146,6 @@ export interface View {
   member: boolean;
   /// Was a member and was removed (or left).
   removed: boolean;
-  /// Read from a replica, read-only, while its hub can't be reached.
-  reading: boolean;
   /// Whether it is its server's own community: a ban from it can suspend the
   /// account on that server.
   ownServer?: boolean;
@@ -1243,18 +1217,12 @@ export interface View {
     bans: { id: string; name?: string | null; keysChanged?: Member["keysChanged"]; reason: string }[];
     /// Hex identities the log holds an invite bound to.
     invited: string[];
-    /// A conversation's members' home servers keep copies of it.
-    replicasOnHomes: boolean;
-    /// The servers its log names to keep copies of it besides members' homes.
-    replicaServers: string[];
     verification: Verification;
     automod: AutomodRule[];
     /// Seconds until the wait level stops holding this member back (0: it doesn't).
     verifyWait: number;
     /// This member holds Manage Messages in some channel: reports reach them.
     moderates: boolean;
-    /// Live invite links for anyone that reveal their code when used.
-    revealingInvites: number;
     /// The member the owner offers the community to, hex.
     offeredTo: string | null;
     /// How long messages stay that are sent from now on, in seconds; 0: for
@@ -1635,9 +1603,6 @@ export interface Screen {
   /// What to do where its server keeps this device out: it is private, and no
   /// door known here leads in.
   shutOut?: string;
-  /// Why each move under way isn't through yet, by the server it goes to,
-  /// while it is tried again.
-  moveWaits: Record<string, string>;
   /// How many failures were reported, so screens showing a change before
   /// it lands can drop it when one is refused.
   failures: number;
@@ -1659,13 +1624,6 @@ export interface Screen {
   /// What the person chose under "Make this stricter".
   strict: Strict;
   notify: NotifyState | null;
-  /// Copies of the community shown on its server's network, offered to a
-  /// member who may manage it where the app writes them and its server
-  /// keeps them; null otherwise.
-  copies: CommunityCopies | null;
-  /// The community shown has moved, or moved back: its bots
-  /// stayed with what it was on the server it began on.
-  moved: boolean;
 }
 
 export interface Contacts {
@@ -1725,10 +1683,6 @@ export interface HostState {
   /// When a nightly update last ended before the new version was started.
   updateStuck: number;
   undone: number;
-  /// Servers that are back and may go on with a community that was taken
-  /// over here. `name` is the community's as this device has it, never the
-  /// server's word.
-  goesOnAt: { domain: string; space: string; name?: string }[];
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
@@ -1766,25 +1720,25 @@ export interface HostState {
   askedNothing: number;
   /// When the certificate ends, once it should have been renewed and wasn't.
   certificateEnds: number;
-}
-
-/// How a server named to keep a copy of a community says its copy is;
-/// `unknown` where it doesn't answer.
-export type CopyState = "ready" | "copying" | "none" | "unknown";
-
-export interface CommunityCopies {
-  /// The server hosting it now.
-  hub: string;
-  /// The servers in a network with its server that keep copies of
-  /// communities, and are not yet named.
-  network: string[];
-  /// The servers its log names to keep copies of it, but the one it is on.
-  named: string[];
-  /// Live invite links for anyone that reveal their code: revoked first.
-  revealing: number;
-  /// The servers it may move to: those named that keep copies of
-  /// communities.
-  moveTo: string[];
+  /// Of a machine that looks after its server each minute: every how many hours
+  /// it backs up, how many lie between two where one takes very long, every how
+  /// many hours it copies them, and the time of day it installs versions at.
+  /// 0 and "" elsewhere, or where it doesn't.
+  backupEvery: number;
+  backupRests: number;
+  copyEvery: number;
+  updateAt: string;
+  /// The server went to another machine.
+  moved: boolean;
+  /// A change that is half done, a part that isn't well, and since when nothing
+  /// looks after the machine.
+  changing: { since: number; what: string } | null;
+  ill: { since: number; what: string } | null;
+  quietSince: number;
+  /// A release on offer that hides another from this server, and the one it runs
+  /// where that isn't among those everybody gets.
+  releaseHides: string;
+  releaseMissing: string;
 }
 
 export interface Friend {
@@ -1884,29 +1838,11 @@ export interface ConversationScreen {
   /// knew them: who it saw in it, this account, and every friend of this
   /// account, who may never have been in it.
   people: Record<string, { name: string; address?: string }>;
-  /// The server it is on now, by name, and the others it may move to:
-  /// its members' homes.
+  /// The server it is on, by name.
   host: string;
-  moveTo: string[];
-  /// Its members' homes but the server it is on: the servers that may
-  /// keep copies of it.
-  homes: string[];
-  /// This account's home keeps a copy of it, read while its server can't
-  /// be reached.
-  keptAtHome: boolean;
-  /// The servers in a network with the server it is on, which can keep
-  /// copies of it once its log names them.
-  network: string[];
-  /// While its server (this name) can't be reached: its history is read
-  /// from a copy, the one this account's home keeps unless `readFrom`
-  /// names another server, and nothing can be sent.
-  reading: string | null;
   /// In a direct conversation: the other person's key change, until
   /// acknowledged.
   keyChange: KeyChange | null;
-  /// With `reading`: the server keeping the copy read, where it isn't
-  /// this account's home.
-  readFrom: string | null;
 }
 
 /// A person's profile, as their app sealed it and their messages' key

@@ -2,7 +2,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use super::Seeds;
-use crate::releases::{NOTICE, SIGNATURE, SUMS};
+use crate::releases::{LIST, NOTICE, SIGNATURE, SUMS};
 
 pub fn releases() -> Seeds {
     let text = std::str::from_utf8(SIGNATURE).expect("a signature is text");
@@ -15,5 +15,6 @@ pub fn releases() -> Seeds {
         ),
         ("sums", SUMS.to_vec()),
         ("notice", NOTICE.to_vec()),
+        ("list", LIST.to_vec()),
     ]
 }

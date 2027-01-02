@@ -11,7 +11,6 @@ impl Engine {
         self.statuses_due();
         self.sealing_tick();
         self.start_uploads();
-        debug_assert_eq!(self.out.requests.reads_only(), self.is_reading());
         let now_ms = self.out.clock.now_ms;
         self.out.requests.refill(now_ms);
         // Sending one may change which reads the next turn puts first.

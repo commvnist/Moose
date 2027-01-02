@@ -1358,17 +1358,9 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
 fn names_are_not_given_up_while_this_device_may_be_behind() {
     type Case = (&'static str, bool, fn(&mut Read));
     // Each with whether the person may say that names go anew.
-    let cases: [Case; 4] = [
-        ("reading a replica", false, |r| {
-            r.e.set_reading(Some(("home.example".into(), 0)))
-        }),
+    let cases: [Case; 2] = [
         ("changes being given back", false, |r| {
             r.e.seem_giving_back()
-        }),
-        ("a side of a split on offer", false, |r| {
-            r.e.offered_lost_branch(pb::LostBranch {
-                entries: vec![Signed::default()],
-            })
         }),
         ("segments to come", true, |r| {
             let (slot, asked) = (r.channel, pb::GetSegments::default());
@@ -1394,7 +1386,7 @@ fn names_are_not_given_up_while_this_device_may_be_behind() {
 fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
     type Case = (&'static str, bool, fn(&mut Read));
     // Each with whether they still may.
-    let cases: [Case; 19] = [
+    let cases: [Case; 17] = [
         ("nothing", true, |_| {}),
         ("commits to come", true, |r| {
             let (slot, asked) = (r.channel, pb::GetCommits::default());
@@ -1438,9 +1430,6 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
         }),
         ("entries to come", false, |r| r.e.set_fetching_entries(true)),
         ("not signed in", false, |r| r.e.set_signed_in(false)),
-        ("reading a replica", false, |r| {
-            r.e.set_reading(Some(("home.example".into(), 0)))
-        }),
         ("a server that hides changes", false, |r| {
             r.e.set_hiding_changes(true)
         }),
@@ -1450,11 +1439,6 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
         }),
         ("a side of a split to carry", false, |r| {
             r.e.push_lost_branch(Signed::default());
-        }),
-        ("a side of a split on offer", false, |r| {
-            r.e.offered_lost_branch(pb::LostBranch {
-                entries: vec![Signed::default()],
-            })
         }),
         ("no member", false, |r| r.e.set_member(false)),
     ];

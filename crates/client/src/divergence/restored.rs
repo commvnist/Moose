@@ -137,8 +137,7 @@ impl Divergence {
         let Some(head) = head else {
             return;
         };
-        // A hub the log names elsewhere is followed there.
-        if host.moved_away() || head.root_hash != root_hash.to_vec() {
+        if head.root_hash != root_hash.to_vec() {
             return;
         }
         let ours = usize::try_from(head.sequence)
@@ -148,12 +147,7 @@ impl Divergence {
             return;
         };
         let same = entry_hash(ours).as_slice() == head.hash.as_slice();
-        // A replica lags by design.
-        if host.is_reading() {
-            if !same {
-                self.look_for_split(host);
-            }
-        } else if !same {
+        if !same {
             self.restoring.differs = true;
             self.look_for_split(host);
         } else if head.sequence < head_sequence {
@@ -207,7 +201,6 @@ impl Divergence {
                 after,
                 from_start: false,
                 limit: ENTRIES_PAGE,
-                reads_take_over: true,
             }),
         );
     }
@@ -536,8 +529,6 @@ impl Divergence {
         };
         let own = match (view.log().get(sequence), &e.change) {
             (Some(own), _) => entry_hash(own) != entry_hash(entry),
-            // A conversation's split is settled by its own rule.
-            (None, Some(Change::HubMove(_))) => false,
             (None, _) if sequence == view.log().len() => view
                 .log()
                 .last()
@@ -558,10 +549,6 @@ impl Divergence {
         slot: Id,
         page: &pb::Commits,
     ) -> bool {
-        // A replica is only behind its hub.
-        if view.is_reading() {
-            return false;
-        }
         let Some(group) = view.ordered_group(slot) else {
             return false;
         };
@@ -700,11 +687,7 @@ mod tests {
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         assert_eq!(kept.slots()[&r.channel].out_at(), Some(out));
         let entry = r.signed(&by, crate::names::names_keys::channel("theirs"), None);
-        let side = pb::Superseded {
-            entries: vec![entry],
-            ..Default::default()
-        };
-        assert!(r.e.give_way(side));
+        assert!(r.e.give_way(vec![entry]));
         assert!(r.e.slots().values().all(|s| s.out_at().is_none()));
     }
 

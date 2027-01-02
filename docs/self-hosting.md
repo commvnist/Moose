@@ -11,8 +11,6 @@
 - [Every setting](#every-setting)
 - [More](#more): checking what you run, building it yourself, calls on strict networks, privacy, bots
 
-How your server works with other servers is [on its own page](other-servers.md).
-
 ## Before you start
 
 **A machine.** Any Linux server, rented or at home, with a 64-bit Intel or
@@ -143,7 +141,7 @@ Some settings people look for (all are [below](#every-setting)):
   runs out.
 - **Libraries keep every version** until someone deletes it: neither
   disappearing messages nor the community's retention removes them, and
-  backups and other servers' copies hold their files too. Libraries may fill
+  backups hold their files too. Libraries may fill
   half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
   quarters of it, so that chat goes on. One library file is at most
   `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, and
@@ -161,9 +159,8 @@ leave; whoever takes over should look at which roles that is. If you hold no
 role, give yourself one first to keep more than what every member may do. If
 only you can see a channel, give them access before you hand over, or they
 can't read what is in it. This changes who runs the community,
-not who runs the machine: `sudo moose` and the settings stay with whoever can sign in there. A community that went to another server
-because its own was out of reach can change hands there once its old server
-has answered, or a week later.
+not who runs the machine: `sudo moose` and the settings stay with
+whoever can sign in there.
 
 Notifications need no setting up, unless members use an ntfy server of their
 own (see [Notifications](#notifications)).
@@ -204,7 +201,6 @@ needed, not why.
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
 | It can't be told which versions are out, for 3 days | `sudo moose update` tries and says why not. Until then no new version is installed at night |
-| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone) |
 | A new version is out | `sudo moose update --newest` installs it |
 
 To know of new versions, the server asks GitHub each night which one is the
@@ -272,21 +268,6 @@ iPhone's home screen takes it along from the browser from iOS 17.2.
 Invite links made before stop working, so make new ones. A bot needs the new
 address too: what stands after the `/` in your link goes right after the
 server's name (`https://chat.example.org/<the 32 characters>/v1/…`).
-
-**Other servers.** If your people share conversations with people on another
-server, that server has to get in too. The two tell each other by themselves,
-once both run a version that knows private mode. `private on` refuses while
-one can't get in yet, and names it: its members would see those conversations
-as abandoned, and could take them over. Ask its owner to update and try again
-a minute after, or go on without it by adding `--cut-off` and its name. Where
-it says that nobody here has opened the conversation since the update, have one
-of its people here open Moose once. If nobody here knows that server, leave it
-out with `--cut-off`: a stranger can have brought its conversation here.
-
-A server with which nobody of yours has opened a shared conversation may not be
-given the link at all. The command then names it and goes on: if its people
-have a conversation on your server, that will look abandoned to them, and they
-could take it over.
 
 **Friends on other servers.** A friend request or an answer from one of your
 people takes the link along, sealed so that only the friend's app can read
@@ -818,9 +799,8 @@ can show it to someone who helps.
 | "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
-| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none until it has run for an hour, nor messages past the community's limit, so that you can set the clock right; up-to-date apps still clear theirs. What else goes by its age (conversations that moved away, devices taken out) waits until it has run for three days, or until another server yours works with says the same time | `sudo timedatectl set-ntp true` |
+| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none until it has run for an hour, nor messages past the community's limit, so that you can set the clock right; up-to-date apps still clear theirs. What else goes by its age (such as devices taken out) waits until it has run for three days | `sudo timedatectl set-ntp true` |
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Go on with a device that is already signed in, which can also let a new one in: **Use a signed-in device** there. The recovery key signs in too. |
-| `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
 | You lost the owner's password and every signed-in device | Only the recovery key brings that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
@@ -829,8 +809,7 @@ can show it to someone who helps.
 with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
 in UTC. What Docker said during the last change is in
 `/opt/moose/last.log`. Lines about a conversation give its number (`space`).
-They name another server only where you may have to talk to its owner, and a
-member only by the first 8 characters of their key, when they fill a
+They name a member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
 that. It has no limit by age, so a quiet server's logs can go back months,
@@ -1019,9 +998,7 @@ change what it runs, and say so. A setting that only this machine reads, such as
 as `sudo moose start`.
 
 To people it is a server that is gone for a while: they read what is on their
-devices and can't send. If it stays away, other servers can
-[take over conversations](other-servers.md#when-a-server-is-gone) that people
-there take part in.
+devices and can't send. Nobody else can go on with its conversations.
 
 Don't stop it with `docker compose stop` or `docker stop`. Docker leaves it
 stopped then, but nothing here knows that you meant it. The backup at night
@@ -1063,18 +1040,10 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_UPDATE_DAYS` | `3` | How many days a new version waits before it is installed at night, 1 to 30 |
 | `MOOSE_NOTICE_URL` |  | An `https` address of yours that is [told of trouble](#word-to-an-address-of-yours) |
 | `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
-| `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
-| `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
-| `MOOSE_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
-| `MOOSE_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
-| `MOOSE_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
 | `MOOSE_CALLS_ON_443` | `no`; `yes` on servers installed since 0.16 | Whether [calls also work on networks that allow only web pages](#calls-on-restricted-networks) |
-| `MOOSE_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
-| `MOOSE_NETWORK` |  | The invite of a network this server joined |
 | `MOOSE_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
 
-On and off are `yes` and `no`. The ones about other servers are explained
-in [Your server and other servers](other-servers.md).
+On and off are `yes` and `no`.
 
 ## More
 
@@ -1278,10 +1247,6 @@ aren't taken from other members' apps either. Those apps keep offering them,
 so one may still go in after `resume`. The server goes by the date in the
 change, so take away the person's roles too if they manage a community here.
 
-Someone who made another server their home still gets new messages there: that
-server keeps its copy of a conversation up to date until they are removed from
-the conversation. Others in it may need that copy if this server fails.
-
 To take the person out of your community, remove or ban them there as well.
 Do so above all with someone who was a member before they made this server
 their home: they take part under a key of their own, made for this server.
@@ -1379,17 +1344,14 @@ deletions and conversations are not counted. This and the other hourly limits
 are counted in the database, so a restart gives nobody more. What is kept of
 each is only when it will be whole again, for an hour at most (a day for
 invites), under a hash that the database alone can't tie to a member, and
-backups leave it out. After a community has moved to another server,
-everybody in it without a role counts as new there for a day.
+backups leave it out.
 
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
-memory only, so a restart of the server drops it. A message from another server
-that comes just as yours restarts may wake nobody either; it is there once the
-app is opened.
+memory only, so a restart of the server drops it.
 
 **On Android** a proxy or load balancer in front of your server that ends
 quiet connections should allow at least five minutes: your server writes
@@ -1513,8 +1475,7 @@ large. The log says when requests start being ended.
 
 Changes to a community or group (who is in it, its channels, roles and
 invites, names, deleted messages) go in a log every member's app reads and
-which is never pruned. Past 64 MiB or 100,000 changes it can't move to
-another server. Limits make filling it take days, not minutes:
+which is never pruned. Limits make filling it take days, not minutes:
 
 - A member may write 200 changes or 128 KiB at once, which come back over
   12 hours; someone who manages the community, 5,000 or 4 MiB.
@@ -1546,9 +1507,7 @@ change, such as a nickname, an invite or a new or removed device, until you
 remove them and the room comes back. A flood that goes on without pause
 from both groups fills the log in about two days.
 
-"Joined" is when this server stored it. A community that moves to another
-server starts there with nothing spent and no newcomers; after restoring
-an old backup, people whose joining the backup didn't hold count as
+"Joined" is when this server stored it. After restoring an old backup, people whose joining the backup didn't hold count as
 newcomers for a day.
 
 ### More capacity

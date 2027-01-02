@@ -792,7 +792,6 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::JoinVoice(_), Answer::VoiceToken(_))
             | (Request::GetReports(_), Answer::Reports(_))
             | (Request::GetReportKeys(_), Answer::ReportKeys(_))
-            | (Request::GatherReports(_), Answer::GatheredReports(_))
             | (Request::GetSendTokens(_), Answer::SendTokens(_))
             | (Request::CreateUpload(_), Answer::UploadReady(_))
             | (Request::SetStatus(_), Answer::StatusKept(_))

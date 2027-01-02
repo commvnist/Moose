@@ -1,10 +1,10 @@
 # Releases: checking and rebuilding them
 
-Each release is signed, and anyone can rebuild its server and web app from
-their source to the same bytes. That lets you check that those files are the
-published source code and nothing else, and that the server and web app in
-your image are the release's. `install.sh` and `moose update` check the
-signature by themselves
+Each release is signed, and anyone can rebuild its server, its web app and
+its apps from their source to the same bytes. That lets you check that those
+files are the published source code and nothing else, and that the server and
+web app in your image are the release's. `install.sh` and `moose update` check
+the signature by themselves
 ([self-hosting.md](self-hosting.md#checking-what-you-run)).
 
 ## What a release holds
@@ -17,6 +17,7 @@ release of that tag and made by `scripts/release.sh`:
 | `RELEASE` | the version, the commit, the date, and the size of each file below |
 | `SHA256SUMS` | the SHA-256 of `RELEASE` and of each file below |
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
+| `RELEASES` | all releases before this one ([below](#the-list-of-all-releases)) |
 | `moose-image-linux-amd64.tar.gz` | the server image, for `docker load`: what a server downloads |
 | `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
 | `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
@@ -27,6 +28,7 @@ release of that tag and made by `scripts/release.sh`:
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
 | `moose-linux-x64.AppImage`, `moose-linux-amd64.deb` | the desktop app for Linux: for any distribution, and for Debian and Ubuntu |
 | `moose-android.apk` | the Android app, signed with its own key as well |
+| `moose-apps.tools` | which versions of the tools made the four apps ([below](#rebuilding-the-apps)) |
 
 A release may hold more files. Each has its line in
 `SHA256SUMS` and `RELEASE`, and a file without one isn't part of the release.
@@ -56,7 +58,8 @@ It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
 of the release as in the changelog; `previous`, the version of the release
-before it; `urgent yes` in one that servers should have sooner
+before it; `log`, the number and the SHA-256 of the last line in `RELEASES`;
+`urgent yes` in one that servers should have sooner
 ([below](#an-urgent-release-and-one-taken-back)); and one `size` for each file,
 in bytes, then the file's name, which has no space in it. Skip a line whose first word
 you don't know: later releases may add some.
@@ -71,7 +74,47 @@ Before using any of it, check in this order, and use nothing if one fails:
    hash in 64 hexadecimal digits, two spaces, and the file's name.
 3. The version is newer than yours. An old release is signed too, so whoever
    controls the page can offer it again.
-4. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
+4. It goes on from the releases you saw
+   ([the list of all releases](#the-list-of-all-releases)).
+5. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
+
+### The list of all releases
+
+Whoever holds the release key could sign a second release and give it to one
+server or one person alone. So each release names all before it, in
+`RELEASES`, which is also at the root of the repository:
+
+```
+Moose releases, oldest first: number, version, date, SHA-256 of its SHA256SUMS, SHA-256 of the line before
+1 1.2.0 2027-01-20 3f5a…64 hexadecimal digits… 6939…64 hexadecimal digits…
+2 1.2.1 2027-01-27 90be…64 hexadecimal digits… c41d…64 hexadecimal digits…
+```
+
+It is UTF-8 text, one line for each release, with one space between its words
+and a line feed at its end. The first line says what it is, and counts as
+number 0. The SHA-256 of a line is that of its bytes with the line feed:
+`tail -n 1 RELEASES | sha256sum`.
+
+A release can't name its own sum, so its list ends with the release before
+it, and its `RELEASE` says `log`, then the number and the SHA-256 of that last
+line. Its own line follows from that: the next number, its version, its date,
+the SHA-256 of its `SHA256SUMS`, and the SHA-256 that `log` gives. The next release
+brings it. So a changed line changes all after it, and every release signs the
+whole list before it.
+
+Servers run by `moose-host`, the desktop app and the Android app remember the
+last 20 lines they saw, and take a release only if its list goes on from those,
+or it is one of them: then the newest was taken back. Any other hides one that
+they saw. They also look whether the version they run is in the newest release's
+list, and say so if it is missing there for a week. `install.sh` doesn't look at the
+list.
+
+**Keep a copy of `RELEASES`, and compare it with other people's.** Of two
+copies, one has to be the beginning of the other. If they part, a release was made for
+someone alone: tell the others, and report it as
+[SECURITY.md](../SECURITY.md) says. On a server that `moose-host` runs,
+`sudo moose releases` prints the number and the
+SHA-256 of the newest line it saw, for the same purpose.
 
 ### What a server sends of the web app
 
@@ -115,7 +158,8 @@ scripts/verify-release.sh path/to/release-files
 ```
 
 It checks the signature on `SHA256SUMS` against `deploy/release-signers`
-and each file against `SHA256SUMS`, and says which commit the release was
+and each file against `SHA256SUMS`, compares its list of releases with
+`RELEASES` in your checkout, and says which commit the release was
 built from. It needs all of the release's files in the folder and no others.
 To check the tag:
 
@@ -164,15 +208,48 @@ it replaces ([android/README.md](../android/README.md#install-and-update)).
 scripts/verify-release.sh --rebuild path/to/release-files
 ```
 
-This also builds the commit `RELEASE` names, with Docker, and checks that
-the server, the web app and the server image come out as the same bytes,
-and that the files from `deploy/` are the commit's. The apps aren't rebuilt:
-their files differ from one build to the next. The build takes
-only the commit's files (`git archive`), pins every base image by digest
-(`deploy/Dockerfile`), installs locked dependencies, and takes every
-timestamp from the commit, so any machine makes the same files. It needs
-Docker with buildx, about 10 GB of disk and, on four cores, about half an
-hour.
+This also builds the commit `RELEASE` names and checks that the server, the
+web app, the server image and the apps come out as the same bytes, and that
+the files from `deploy/` are the commit's. It says so of each file, and ends
+with an error if one differs or wasn't compared. `--rebuild-server` leaves out
+the apps, which need more than Docker, and says that it did.
+
+The server's build takes only the commit's files (`git archive`), pins every
+base image by digest (`deploy/Dockerfile`), installs locked dependencies, and
+takes every timestamp from the commit, so any machine makes the same files. It
+needs Docker with buildx, about 10 GB of disk and, on four cores, about half
+an hour.
+
+### Rebuilding the apps
+
+| File | What is compared |
+| --- | --- |
+| `moose-linux-x64.AppImage`, `moose-linux-amd64.deb`, `moose-windows-x64.exe` | the whole file |
+| `moose-android.apk` | all but its signature, which only whoever has the Android key can make. That block is taken out of both files, and the rest has to be the same byte for byte. If the block holds anything besides signatures, the app doesn't count as the same |
+
+The apps aren't built in a container with fixed tools, as the server is, but
+with those of your machine: on Ubuntu 24.04, what `scripts/check.sh` needs for
+the apps, the Android SDK, and `wine` with `wine32:i386`. You need no key.
+Another version of a tool may make other bytes of the same source. So each release says in
+`moose-apps.tools` what made it, and the check names the tools in which your
+machine differs. If a file differs and the tools do too, install those versions
+and try again before you think ill of the release.
+
+It was tried on one machine: builds in folders of other names, one after
+another, with other numbers of processors, languages, time zones, home
+folders and users, gave the same files. Another machine is still to show it.
+
+To build and compare by hand:
+
+```sh
+scripts/release-apps.sh --to-compare vX.Y.Z my-build
+node scripts/same-apps.mjs path/to/release-files my-build
+```
+
+Releases up to 0.19.0 can't be compared so: their apps hold the time they were
+built, and the Android app a list of its libraries that only Google can read.
+
+### Checking a running server
 
 To check a running server against a release, compare the files inside
 its image:
@@ -278,9 +355,21 @@ fills up. The Android app goes by that rule (`Room.java`, and
    version. Apps and servers that may do so install it three days after they
    first see it. Until then it can be
    [taken back](#an-urgent-release-and-one-taken-back).
-6. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
-   before announcing it, so a release that doesn't reproduce is caught by
-   its maker.
+6. Once it is published, add its line to `RELEASES` on `main`, from the files
+   that were published:
+
+   ```sh
+   scripts/release-log.sh dist/release/vX.Y.Z
+   git commit -m "chore(release): list vX.Y.Z" RELEASES
+   ```
+
+   `release.sh` makes no other release before that. A version that was
+   tagged gets its line also where it was never published or was taken back,
+   and no line is ever changed or taken out: everybody who saw it would refuse
+   all later releases.
+7. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`,
+   with the tools `moose-apps.tools` names, before announcing it, so a
+   release that doesn't reproduce is caught by its maker.
 
 ### An urgent release, and one taken back
 
@@ -321,12 +410,65 @@ what it should be:
   `sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.17.2 moose update`.
   If it is refused too, don't go around it with an install script or a key
   from the same page.
+- **The release hides another.** Its list of all releases doesn't go on from
+  what was seen here. Don't install it. The message names the number of the line
+  that differs and both SHA-256 sums. Compare them with other people's copies
+  of `RELEASES`: what most have is the true one. If that is the one you saw first, a
+  false release is on the page now. If not, you were given a false one before:
+  on a server that `moose-host` runs, look into what it did, then run `sudo moose releases forget`, and
+  it goes by what it sees next. In an app, install the true version by hand.
+- **The version that runs isn't among the releases.** It was missing in the
+  newest release's list for a week. Either it was taken back, and a newer
+  version mends that, or it was made for you alone: compare as above.
 - **The release is older than one that has run here.** The page was changed,
   or a release was withdrawn. After a rollback that counts too: wait for a
   release newer than the one you went back from.
 
 Your server runs on as it was. If something on the page was changed, report
 it as [SECURITY.md](../SECURITY.md) says.
+
+## Asking for a second signature (maintainers)
+
+All that checks releases can ask for the signatures of two keys, so that one
+stolen key signs nothing. It is off: `# Needed: 1` in `deploy/release-signers`.
+`release.sh`, `verify-release.sh`, `install.sh`, `moose-host` and the apps
+each read that line, or the same one in `SIGNERS`, and take nothing without it.
+
+To switch it on, make one commit before a release:
+
+1. Add the second key's line below the first one's, in `deploy/release-signers`
+   and in `SIGNERS` in `deploy/install.sh`. The first line stays the key that
+   has signed until now.
+2. Change `# Needed: 1` to `# Needed: 2` in both.
+
+The release made from that commit is the first with two signatures. Who has the
+one before it checks `SHA256SUMS.sig` alone, by the first key; what it brings
+checks both. From then on a release is made in two steps:
+
+```sh
+scripts/release.sh vX.Y.Z path/to/first-key
+```
+
+builds it, signs it as `SHA256SUMS.sig` and stops. Take `SHA256SUMS` to where
+the second key is and sign it there:
+
+```sh
+ssh-keygen -Y sign -f path/to/second-key -n moose-release SHA256SUMS
+```
+
+Put the `SHA256SUMS.sig` this writes into `dist/release/vX.Y.Z/` as
+`SHA256SUMS.sig2`. Then
+
+```sh
+scripts/release.sh --second vX.Y.Z path/to/first-key
+```
+
+checks both and makes the tag. Publish both signatures. To check a file by
+hand, check each signature, and that the two name different keys.
+
+A release from before has one signature. `moose-host` still goes back to one that it
+knows from the list of all releases. `install.sh` refuses it where a `rollback`
+or a restore has to fetch it anew; a restore works with `--releases`.
 
 ## Replacing the release key (maintainers)
 

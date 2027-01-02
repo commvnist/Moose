@@ -4,7 +4,7 @@
 use moose_core::community::Id;
 
 use super::Groups;
-use crate::{KEYS_TRIES, LEFT_TRIES, MOVING_RETRY_MS, WELCOME_SEARCH};
+use crate::{KEYS_RETRY_MS, KEYS_TRIES, WELCOME_SEARCH};
 
 /// The commits a step of a slot goes on by.
 #[must_use]
@@ -105,7 +105,7 @@ impl Groups {
     /// The server took a message sealed in the slot's group.
     pub(crate) fn send_went(&mut self, slot: Id) {
         let s = self.slots.entry(slot).or_default();
-        (s.busy, s.left, s.moving) = (false, 0, 0);
+        (s.busy, s.left) = (false, 0);
     }
 
     /// The server held a message back, by slow mode or the allowance of
@@ -123,18 +123,7 @@ impl Groups {
             return false;
         }
         s.left += 1;
-        s.turn_at = Some(now + MOVING_RETRY_MS);
-        true
-    }
-
-    /// Whether a message is offered again though the server says that the
-    /// conversation left it.
-    pub(crate) fn tries_left_again(&mut self, slot: Id) -> bool {
-        let s = self.slots.entry(slot).or_default();
-        if s.left >= LEFT_TRIES {
-            return false;
-        }
-        s.left += 1;
+        s.turn_at = Some(now + KEYS_RETRY_MS);
         true
     }
 

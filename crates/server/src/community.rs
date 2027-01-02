@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
 use moose_identity::identity::KnownIdentity;
-use moose_log::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
+use moose_log::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
 use moose_log::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use moose_log::wait;
 use moose_proto::Message;
@@ -41,7 +41,6 @@ mod append;
 pub mod collecting;
 pub mod log_allowance;
 pub mod spaces;
-pub mod takeovers;
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
@@ -53,8 +52,6 @@ pub(crate) const REPLAY_PAGE: i64 = 500;
 /// own is refused unread, and how many of those are kept.
 const PUT_OFF_SECONDS: u64 = 60;
 const PUT_OFF: usize = 1024;
-/// Days a conversation that moved away keeps what it stored here.
-pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
 /// The most devices one `GroupBehind` ranks.
 const RANKED: usize = 8;
@@ -73,12 +70,10 @@ pub(crate) fn clock_off(made_at: u64, now: u64) -> ApiError {
     )
 }
 
-/// A log's readers and groups, and when it named each server in a role,
-/// as it replays.
+/// A log's readers and groups, as it replays.
 struct Views {
     tracker: ReaderTracker,
     groups: Assignment,
-    homes: HomeSpans,
     /// For each group, the devices entries here made its readers since the
     /// newest commit stored here, by the sequence that did: no commit has
     /// put them in the group yet, so they can't make the next one.
@@ -90,80 +85,11 @@ struct Views {
 
 const CHANGES_KEPT: usize = 100;
 
-/// When a space's log named each host in each role, a member's home
-/// apart from a server keeping copies: a member's home is served the
-/// entries it was named across, a server keeping copies only while it
-/// shares a network with this one.
-#[derive(Default)]
-struct HomeSpans {
-    member_homes: Spans,
-    keepers: Spans,
-}
-
-impl HomeSpans {
-    /// Takes in the state after one more entry.
-    fn observe(&mut self, state: &Community) {
-        let at = state.head_sequence;
-        // A community's members' homes keep no copies of it.
-        let homes = if state.is_conversation() {
-            state
-                .members
-                .values()
-                .map(|m| m.identity.document().address.host())
-                .collect()
-        } else {
-            Default::default()
-        };
-        let keepers = state.replica_servers.iter().collect();
-        self.member_homes.observe(at, homes);
-        self.keepers.observe(at, keepers);
-    }
-}
-
-/// For each host a log ever named in one role, the spans of entries that
-/// named it: from the entry that started naming it to the one that
-/// stopped (none while it still does), oldest first.
-#[derive(Default)]
-struct Spans(std::collections::BTreeMap<Host, Vec<(u64, Option<u64>)>>);
-
-impl Spans {
-    /// Takes in the hosts named after entry `at`.
-    fn observe(&mut self, at: u64, named: std::collections::BTreeSet<&Host>) {
-        for (host, spans) in &mut self.0 {
-            if let Some(last @ (_, None)) = spans.last_mut()
-                && !named.contains(host)
-            {
-                last.1 = Some(at);
-            }
-        }
-        for host in named {
-            let spans = self.0.entry(host.clone()).or_default();
-            if !matches!(spans.last(), Some((_, None))) {
-                spans.push((at, None));
-            }
-        }
-    }
-
-    /// The entry that stopped naming `host`, where entry `after` named it.
-    fn stopped_after(&self, host: &Host, after: u64) -> Option<u64> {
-        let spans = self.0.get(host)?;
-        // The last span started at or before `after`.
-        let i = spans
-            .partition_point(|&(from, _)| from <= after)
-            .checked_sub(1)?;
-        match spans[i] {
-            (_, Some(to)) if after < to => Some(to),
-            _ => None,
-        }
-    }
-}
-
 impl Views {
     fn new(mode: GroupMode) -> Self {
         Views {
             tracker: ReaderTracker::default(),
             groups: Assignment::new(mode),
-            homes: HomeSpans::default(),
             waiting: Default::default(),
             changed: Default::default(),
         }
@@ -202,7 +128,6 @@ impl Views {
                 .flat_map(|(&name, g)| g.channels.iter().map(move |&c| (c, name)))
                 .collect()
         };
-        self.homes.observe(state);
         let changed = self.tracker.observe(state, effect, &|_| None);
         let change = self.groups.update(state, &self.tracker, &changed);
         change
@@ -283,16 +208,12 @@ pub struct CommunityService {
     /// For a conversation, the home account's identity that made the
     /// space, the only one that may found it, and the kind it was made for.
     creator: Option<(PublicKey, pb::SpaceKind)>,
-    /// This server's domain, for a conversation: a hub its log names
-    /// other than this server and this space means it moved away.
+    /// This server's domain, kept with the community once it is founded.
     here: Option<Host>,
-    /// For a replica, the hub it follows while its log names none: the
-    /// server the conversation was founded on.
-    founded_at: Option<Hub>,
     state: RwLock<Option<Community>>,
     /// Counts each time the state is taken to be written, before it is let
-    /// go, and each time who is held out is worked out again: what was read
-    /// of membership before still holds while this is the same.
+    /// go: what was read of membership before still holds while this is the
+    /// same.
     written: std::sync::atomic::AtomicU64,
     /// Under the state write lock. After an unanswered commit, catch up
     /// before applying another append, even in a single-process server.
@@ -306,11 +227,6 @@ pub struct CommunityService {
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
-    /// Whether this server serves this space as its hub, or keeps a copy
-    /// for another: one whose log names this server already isn't written
-    /// until it holds the last of what its old hub stored, and message ids
-    /// given here come after its own (`moves::land`).
-    landed: std::sync::atomic::AtomicBool,
     /// Held shared by each write outside the log (key packages, commits,
     /// messages) from its access check to its insert, and exclusively by
     /// the sweep's delete, so no such write lands in a deleted space.
@@ -319,17 +235,6 @@ pub struct CommunityService {
     /// Held while a commit or message here is stored and its event sent
     /// (delivery.rs), so both go in one order.
     pub(crate) order: Mutex<()>,
-    /// The side of a split that won against this copy by a failover's
-    /// rule (failover.rs), if one did: writes here are refused, naming its
-    /// hub.
-    superseded: std::sync::RwLock<Option<pb::Superseded>>,
-    /// At the hub a failover moved this conversation to: the old hub's
-    /// side of the split (its entries after it), as it answered when it
-    /// gave way (failover.rs), checked to follow on from the split.
-    lost_side: std::sync::RwLock<Option<Vec<Signed>>>,
-    /// What that side narrows beyond what members carried here already,
-    /// which this server holds members to until they carry the rest.
-    held: std::sync::RwLock<Option<Held>>,
     /// When this server stored each join entry a verification wait has
     /// asked about, by sequence, in seconds since the epoch.
     stored_at: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
@@ -343,51 +248,6 @@ pub struct CommunityService {
     /// After a backup was put back: whether new changes wait for what
     /// members' apps give back (collecting.rs).
     collecting: Option<Collecting>,
-}
-
-/// The access a hub holds members to while the losing side of a failover's
-/// split is yet to be carried ([`CommunityService::keep_lost_side`]).
-struct Held {
-    /// The state with what that side narrows taken in.
-    access: Community,
-    /// The devices of members that side removed or banned, and those it
-    /// revoked by a newer identity document.
-    devices: std::collections::BTreeSet<PublicKey>,
-}
-
-/// Why a side isn't carried over now.
-enum Refusal {
-    TooLate,
-    /// What the old hub answered is still to be carried.
-    AnotherFirst,
-}
-
-impl Held {
-    /// What `lost_side` narrows in `state` and is yet to be carried, if
-    /// anything; logged and held to nothing where it doesn't replay.
-    fn of(space: u64, state: &Community, lost_side: &[Signed]) -> Option<Self> {
-        let access = match state.narrowed_by_lost(lost_side) {
-            Ok(access) => access?,
-            Err(e) => {
-                tracing::warn!(space, error = %e, "the losing side of a failover doesn't follow on from the split; members aren't held to it");
-                return None;
-            }
-        };
-        let devices = state
-            .members
-            .iter()
-            .flat_map(|(key, m)| {
-                let there = access.members.get(key).map(|m| m.identity.document());
-                m.identity
-                    .document()
-                    .devices
-                    .iter()
-                    .map(|d| d.device_key)
-                    .filter(move |d| there.is_none_or(|doc| doc.device(d).is_err()))
-            })
-            .collect();
-        Some(Self { access, devices })
-    }
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -494,29 +354,6 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
     }
 }
 
-/// Whether a stored entry is a `TakeOver`, or carries one from the losing
-/// side of a split: a release from before it refuses both.
-fn holds_take_over(entry: &Signed) -> bool {
-    match community::decode_entry(&entry.body).and_then(|e| e.change) {
-        Some(Change::TakeOver(_)) => true,
-        Some(Change::LostBranch(lost)) => lost.entries.iter().any(holds_take_over),
-        _ => false,
-    }
-}
-
-/// Whether `lost` holds an entry from after `carried_at`, when a member
-/// signed for carrying it over: what is carried was in the other log by then.
-/// The two devices' clocks may differ by as much as each may from a server's.
-/// The old hub may well have taken entries long after the failover, cut off
-/// from the others as it was, so they aren't held against that.
-fn dated_later(lost: &pb::LostBranch, carried_at: u64) -> bool {
-    let latest = carried_at.saturating_add(2 * MAX_CLOCK_SKEW_SECONDS);
-    let made_at = |signed: &Signed| community::open_entry(signed).map(|(e, _)| e.created_at);
-    lost.entries
-        .iter()
-        .any(|signed| made_at(signed).is_ok_and(|at| at > latest))
-}
-
 fn head_of(c: &Community) -> pb::Head {
     pb::Head {
         root_hash: c.root_hash.to_vec(),
@@ -526,68 +363,31 @@ fn head_of(c: &Community) -> pb::Head {
     }
 }
 
-/// The side of a split that won against this server's own community
-/// (space 0), encoded, if one did (failover.rs).
-async fn founding_superseded(pool: &PgPool) -> Result<Option<Vec<u8>>, ServerError> {
-    Ok(
-        sqlx::query_scalar("SELECT superseded FROM founding_superseded WHERE space = 0")
-            .fetch_optional(pool)
-            .await?,
-    )
-}
-
 impl CommunityService {
-    /// Replays the community's stored log (space 0) of this server,
-    /// `here`: once a move names another hub, it is read here, never
-    /// written.
+    /// Replays the community's stored log (space 0) of this server, `here`.
     pub async fn load(
         pool: PgPool,
         events: Arc<Events>,
         here: Host,
     ) -> Result<Arc<Self>, ServerError> {
-        Self::load_space(pool, events, 0, None, Some(here), None).await
+        Self::load_space(pool, events, 0, None, Some(here)).await
     }
 
     /// Replays a space's stored log; `creator` names who made a
     /// conversation's space and for which kind, `here` this server's
-    /// domain, and `founded_at`, for a replica, the server its
-    /// conversation was founded on.
+    /// domain.
     pub async fn load_space(
         pool: PgPool,
         events: Arc<Events>,
         space: u64,
         creator: Option<(PublicKey, pb::SpaceKind)>,
         here: Option<Host>,
-        founded_at: Option<Hub>,
     ) -> Result<Arc<Self>, ServerError> {
         let (state, views, allowance) = replay(&pool, space, events.group_mode()).await?;
-        type Stored = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
-        let (superseded, lost_side, landed): Stored = match space {
-            // A failover's server never takes the old hub's side as
-            // space 0, so it holds no lost side.
-            0 => (founding_superseded(&pool).await?, None, true),
-            _ => sqlx::query_as("SELECT superseded, lost_side, landed FROM spaces WHERE id = $1")
-                .bind(space as i64)
-                .fetch_optional(&pool)
-                .await?
-                .unwrap_or((None, None, true)),
-        };
-        let superseded = superseded
-            .map(|b| pb::Superseded::decode(b.as_slice()))
-            .transpose()
-            .map_err(|e| ServerError::Corrupt(format!("space {space}'s superseding side: {e}")))?;
-        let lost_side = lost_side
-            .map(|b| pb::LostBranch::decode(b.as_slice()).map(|l| l.entries))
-            .transpose()
-            .map_err(|e| ServerError::Corrupt(format!("space {space}'s lost side: {e}")))?;
-        let held = match (&state, &lost_side) {
-            (Some(c), Some(lost)) => Held::of(space, c, lost),
-            _ => None,
-        };
         let statuses = crate::status::Kept::load(&pool, space as i64, state.as_ref()).await?;
         let collecting = match &state {
-            Some(c) if landed => Collecting::load(&pool, space as i64, c.hub_moved_at).await?,
-            _ => None,
+            Some(_) => Collecting::load(&pool, space as i64).await?,
+            None => None,
         };
         Ok(Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -595,7 +395,6 @@ impl CommunityService {
             space,
             creator,
             here,
-            founded_at,
             state: RwLock::new(state),
             written: std::sync::atomic::AtomicU64::new(0),
             append_may_have_landed: AtomicBool::new(false),
@@ -603,16 +402,12 @@ impl CommunityService {
             events,
             statuses,
             deleted: std::sync::atomic::AtomicBool::new(false),
-            landed: std::sync::atomic::AtomicBool::new(landed),
             writes: RwLock::new(()),
             order: Mutex::new(()),
-            superseded: std::sync::RwLock::new(superseded),
-            lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
             refused_lately: Default::default(),
             collecting,
-            held: std::sync::RwLock::new(held),
         }))
     }
 
@@ -653,11 +448,9 @@ impl CommunityService {
         self.space
     }
 
-    /// Whether this is a direct or group conversation, not a community or
-    /// a copy of one.
+    /// Whether this is a direct or group conversation, not the community.
     pub fn is_conversation(&self) -> bool {
-        self.creator
-            .is_some_and(|(_, kind)| kind != pb::SpaceKind::Community)
+        self.space != 0
     }
 
     fn sql_space(&self) -> i64 {
@@ -677,193 +470,25 @@ impl CommunityService {
     /// Holds off the sweep's delete until dropped: take it before a
     /// write's access check and keep it through the insert. Refused once
     /// the space is deleted.
-    /// Refused too once the space moved to another server: a move is
-    /// stored holding the gate exclusively, so no write passes this check
-    /// and lands after the move.
     pub async fn write_gate(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
         let gate = self.writes.read().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone());
         }
-        if let Some(refusal) = self.moved_refusal().await {
-            return Err(refusal);
-        }
         Ok(gate)
     }
 
-    /// Where this conversation moved, once its log names a hub other than
-    /// this server and this space; for a replica, its hub.
-    pub async fn moved_to(&self) -> Option<Hub> {
-        self.state
-            .read()
-            .await
-            .as_ref()
-            .and_then(|c| self.moved_in(c))
-    }
-
-    /// The refusal of a write here, once this space moved away, or while it
-    /// is still moving here.
-    pub async fn moved_refusal(&self) -> Option<ApiError> {
-        let guard = self.state.read().await;
-        self.not_written_here(guard.as_ref()?)
-    }
-
-    fn not_written_here(&self, c: &Community) -> Option<ApiError> {
-        if let Some(hub) = self.moved_in(c) {
-            return Some(moved_from(c, &hub));
-        }
-        let landed = self.landed.load(std::sync::atomic::Ordering::Relaxed);
-        (!landed).then(ApiError::landing)
-    }
-
-    fn moved_in(&self, c: &Community) -> Option<Hub> {
-        self.superseded_by().or_else(|| self.moved_by_log(c))
-    }
-
-    fn moved_by_log(&self, c: &Community) -> Option<Hub> {
-        let hub = c.hub.as_ref().or(self.founded_at.as_ref())?;
-        let here = self.here.as_ref()?;
-        (hub.domain != *here || hub.space != self.space).then(|| hub.clone())
-    }
-
-    /// The hub of the side of a split that won against this copy, if one
-    /// did.
-    pub fn superseded_by(&self) -> Option<Hub> {
-        let s = self.superseded.read().expect("superseded lock");
-        let s = s.as_ref()?;
-        Some(Hub {
-            domain: Host::parse(&s.domain).ok()?,
-            space: s.space,
-        })
-    }
-
-    /// The side of a split this copy gave way to, a failover to `peer`'s space
-    /// `copy`, and the entry it begins with.
-    pub fn gave_way_to(&self, peer: &Host, copy: u64) -> Option<(u64, Vec<Signed>)> {
-        let side = self.superseded()?;
-        let named = side.space == copy && Host::parse(&side.domain).ok().as_ref() == Some(peer);
-        if !named || side.refused.is_some() {
-            return None;
-        }
-        let (first, _) = community::open_entry(side.entries.first()?).ok()?;
-        Some((first.sequence, side.entries))
-    }
-
-    /// The side of a split that won against this copy, for members.
-    pub fn superseded(&self) -> Option<pb::Superseded> {
-        self.superseded.read().expect("superseded lock").clone()
-    }
-
-    /// Gives way to `side`, stored as superseding this copy (failover.rs):
-    /// once every write past its check has landed, no other write lands,
-    /// and members connected here are told.
-    pub async fn supersede(&self, side: pb::Superseded) {
-        let _writes = self.writes.write().await;
-        *self.superseded.write().expect("superseded lock") = Some(side.clone());
-        self.announce_split(pb::event::Event::Superseded(side))
-            .await;
-    }
-
-    /// At the hub a failover moved this conversation to: keeps `entries`,
-    /// the old hub's side of the split as it answered when it gave way,
-    /// once they follow on from the split here, holds members to what
-    /// they narrow until carried, and offers them to members connected
-    /// here to carry. False, keeping nothing, where they don't follow on
-    /// or narrow nothing left to carry.
-    pub async fn keep_lost_side(&self, entries: Vec<Signed>) -> Result<bool, ServerError> {
-        let guard = self.write_state().await;
-        let Some(c) = guard.as_ref() else {
-            return Ok(false);
-        };
-        let Some(held) = Held::of(self.space, c, &entries) else {
-            return Ok(false);
-        };
-        let side = pb::LostBranch { entries };
-        sqlx::query("UPDATE spaces SET lost_side = $2 WHERE id = $1")
-            .bind(self.sql_space())
-            .bind(side.encode_to_vec())
-            .execute(&self.pool)
-            .await?;
-        *self.lost_side.write().expect("lost side lock") = Some(side.entries.clone());
-        *self.held.write().expect("held lock") = Some(held);
-        drop(guard);
-        self.announce_split(pb::event::Event::LostBranch(side))
-            .await;
-        Ok(true)
-    }
-
-    /// Sends `event`, a failover's split, to every member now but those
-    /// the kept lost side holds out: as `Ready` does, only members are
-    /// told of what the split's sides hold.
-    async fn announce_split(&self, event: pb::event::Event) {
-        self.tell_members(event, |out| self.events.send(out)).await;
-    }
-
-    /// Hands `send` the `event`, to every member now but those the kept lost
-    /// side holds out, before the next change of who they are.
+    /// Hands `send` the `event`, to every member now, before the next change
+    /// of who they are.
     pub(crate) async fn tell_members(
         &self,
         event: pb::event::Event,
         send: impl FnOnce(std::sync::Arc<Outgoing>),
     ) {
         let guard = self.state.read().await;
-        let members = {
-            let held = self.held.read().expect("held lock");
-            guard
-                .iter()
-                .flat_map(|c| c.members.keys())
-                .filter(|k| held.as_ref().is_none_or(|h| h.access.is_member(k)))
-                .copied()
-                .collect()
-        };
+        let members = guard.iter().flat_map(|c| c.members.keys());
+        let members = members.copied().collect();
         send(Outgoing::to_these(self.space, members, event));
-    }
-
-    /// Works out again, for `state`, what the kept lost side still holds
-    /// members to.
-    fn rehold(&self, state: &Community) {
-        let lost = self.lost_side.read().expect("lost side lock");
-        let held = lost.as_ref().and_then(|l| Held::of(self.space, state, l));
-        *self.held.write().expect("held lock") = held;
-        // Who is held out changed perhaps, with the state only read.
-        self.written
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// The kept lost side, offered to members while some of it is yet to
-    /// be carried.
-    pub fn lost_side_to_carry(&self) -> Option<pb::LostBranch> {
-        self.held.read().expect("held lock").as_ref()?;
-        let entries = self.lost_side.read().expect("lost side lock").clone()?;
-        Some(pb::LostBranch { entries })
-    }
-
-    /// Whether this server holds `identity` out of this conversation: a
-    /// member the kept lost side removed or banned, not yet carried.
-    fn held_out(&self, identity: &PublicKey) -> bool {
-        self.held
-            .read()
-            .expect("held lock")
-            .as_ref()
-            .is_some_and(|h| !h.access.is_member(identity))
-    }
-
-    /// Whether this server holds `device` out: one of such a member's.
-    fn held_device(&self, device: &PublicKey) -> bool {
-        self.held
-            .read()
-            .expect("held lock")
-            .as_ref()
-            .is_some_and(|h| h.devices.contains(device))
-    }
-
-    /// The sequence of the entry that moved this conversation away, if it
-    /// moved.
-    pub async fn moved_at(&self) -> Option<u64> {
-        let guard = self.state.read().await;
-        let c = guard.as_ref()?;
-        self.moved_by_log(c)?;
-        c.hub_moved_at
     }
 
     /// Whether `member` is timed out at `now`.
@@ -891,12 +516,6 @@ impl CommunityService {
     /// A copy of the state the log replays to, if founded.
     pub async fn state(&self) -> Option<Community> {
         self.state.read().await.clone()
-    }
-
-    /// The sequence of the latest entry that moved this conversation, to
-    /// or from here, if it ever moved.
-    pub async fn last_moved_at(&self) -> Option<u64> {
-        self.state.read().await.as_ref()?.hub_moved_at
     }
 
     pub async fn is_founded(&self) -> bool {
@@ -966,19 +585,12 @@ impl CommunityService {
     /// messages in its channels open, ranking who commits it.
     /// `gone`: who was a member before it, and isn't now.
     fn track(&self, state: &Community, effect: &Effect, gone: &[PublicKey]) {
-        if !matches!(
-            effect,
-            Effect::ChannelsChanged(_) | Effect::MessageDeleted { .. }
-        ) {
-            self.events.membership_changed();
-        }
         if let Effect::IdentityRotated { old, new } = effect {
             self.statuses.rotated(old, new);
         }
         for member in gone {
             self.statuses.removed(member);
         }
-        self.rehold(state);
         let mut views = self.views.write().expect("views lock");
         let views = &mut *views;
         let now = now_seconds();
@@ -1202,29 +814,18 @@ impl CommunityService {
     /// to the connections as if submitted just now. A conversation deleted
     /// meanwhile is marked deleted here.
     pub async fn sync(&self) -> Result<(), ServerError> {
-        if self.space == 0 {
-            // What a failover's split was settled as.
-            let side = founding_superseded(&self.pool)
-                .await?
-                .and_then(|b| pb::Superseded::decode(b.as_slice()).ok());
-            self.adopt_superseded(side);
-        }
-        let (stored, landed): (Option<i64>, Option<bool>) = sqlx::query_as(
+        let (stored, here): (Option<i64>, bool) = sqlx::query_as(
             "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
-                    $1 = 0 OR (SELECT landed FROM spaces WHERE id = $1)",
+                    $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
         )
         .bind(self.sql_space())
         .fetch_one(&self.pool)
         .await?;
-        let Some(landed) = landed else {
+        if !here {
             let _guard = self.write_state().await;
             self.deleted
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
-        };
-        if landed {
-            self.landed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
         if stored.map(|s| s as u64) == head {
@@ -1234,64 +835,9 @@ impl CommunityService {
         self.sync_locked(&mut guard).await
     }
 
-    /// Deletes what this conversation stored here besides its log, a week
-    /// after it moved to another server: its members have had that long to
-    /// follow it, and the log still tells any late one where it went. A
-    /// replica keeps its copy whatever its hub.
-    pub async fn purge_if_moved_long_ago(&self) -> Result<(), ServerError> {
-        let sequence = self.moved_at().await;
-        if sequence.is_none() && self.superseded_by().is_none() {
-            return Ok(());
-        }
-        // A copy a failover's split superseded goes the same way, a week
-        // after this server learned of it.
-        let long_ago: bool = sqlx::query_scalar(
-            "SELECT (EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2
-                       AND appended_at < now() - make_interval(days => $3))
-                     OR EXISTS (SELECT 1 FROM spaces WHERE id = $1
-                       AND superseded_at < now() - make_interval(days => $3)))
-               AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND replica)",
-        )
-        .bind(self.sql_space())
-        .bind(sequence.map(|s| s as i64))
-        .bind(MOVED_KEPT_DAYS)
-        .fetch_one(&self.pool)
-        .await?;
-        if !long_ago {
-            return Ok(());
-        }
-        let _writes = self.writes.write().await;
-        let mut tx = self.pool.begin().await?;
-        delivery::purge_space(&mut tx, self.sql_space()).await?;
-        sqlx::query("DELETE FROM member_presence WHERE space = $1")
-            .bind(self.sql_space())
-            .execute(&mut *tx)
-            .await?;
-        presence::purge_space(&mut tx, self.sql_space()).await?;
-        calls::purge_space(&mut tx, self.sql_space()).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Marks this space deleted once what was stored for it is gone (a
-    /// replica dropped), so a request still holding it finds it gone.
-    pub async fn forget(&self) {
-        let _guard = self.write_state().await;
-        self.deleted
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Whether the sweep deleted this space.
     pub fn is_deleted(&self) -> bool {
         self.deleted.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Refuses a write once the space has moved elsewhere.
-    pub async fn refuse_moved(&self) -> Result<(), Failure> {
-        if let Some(refusal) = self.moved_refusal().await {
-            return Err(refusal.into());
-        }
-        Ok(())
     }
 
     /// As [`Self::sync`], under the state's write lock.
@@ -1390,31 +936,15 @@ impl CommunityService {
 
     /// The devices that may read a channel now, if it exists.
     pub fn readers(&self, channel: Id) -> Option<Readers> {
-        let mut readers = self
-            .views
-            .read()
-            .expect("views lock")
-            .tracker
-            .readers
-            .get(&channel)
-            .cloned()?;
-        if let Some(h) = self.held.read().expect("held lock").as_ref() {
-            readers.devices.retain(|d, _| !h.devices.contains(d));
-        }
-        Some(readers)
+        let views = self.views.read().expect("views lock");
+        views.tracker.readers.get(&channel).cloned()
     }
 
     /// Whether `device` may read `channel` now.
     pub fn is_reader(&self, channel: Id, device: &PublicKey) -> bool {
-        !self.held_device(device)
-            && self
-                .views
-                .read()
-                .expect("views lock")
-                .tracker
-                .readers
-                .get(&channel)
-                .is_some_and(|r| r.devices.contains_key(device))
+        let views = self.views.read().expect("views lock");
+        let readers = views.tracker.readers.get(&channel);
+        readers.is_some_and(|r| r.devices.contains_key(device))
     }
 
     /// The sequence of the newest entry that changed who may read a
@@ -1517,8 +1047,7 @@ impl CommunityService {
     ) -> moose_log::permissions::Permissions {
         let (permissions, waits_from) = {
             let guard = self.state.read().await;
-            let held = self.held.read().expect("held lock");
-            match held.as_ref().map(|h| &h.access).or(guard.as_ref()) {
+            match guard.as_ref() {
                 Some(c) => (
                     c.channel_permissions(member, channel, now),
                     c.wait_counts_from(member),
@@ -1600,10 +1129,8 @@ impl CommunityService {
     /// is refused, since its sender's wait can't be judged.
     pub async fn slowmode_on(&self, channel: Id) -> bool {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        held.as_ref()
-            .map(|h| &h.access)
-            .or(guard.as_ref())
+        guard
+            .as_ref()
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|c| c.slowmode_seconds > 0)
     }
@@ -1611,10 +1138,8 @@ impl CommunityService {
     /// Whether `channel` is a library, whose files and messages are kept.
     pub async fn is_library(&self, channel: Id) -> bool {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        held.as_ref()
-            .map(|h| &h.access)
-            .or(guard.as_ref())
+        guard
+            .as_ref()
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|c| c.library)
     }
@@ -1643,8 +1168,7 @@ impl CommunityService {
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
         use moose_log::permissions::Permissions;
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+        let Some(c) = guard.as_ref() else {
             return false;
         };
         c.channels.keys().any(|&ch| {
@@ -1657,10 +1181,8 @@ impl CommunityService {
     /// mode; 0 where it is off, or never holds them back.
     pub async fn slow_interval(&self, member: &PublicKey, channel: Id, now: u64) -> u64 {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        held.as_ref()
-            .map(|h| &h.access)
-            .or(guard.as_ref())
+        guard
+            .as_ref()
             .map_or(0, |c| c.slowmode_wait(member, channel, now, now))
     }
 
@@ -1672,8 +1194,7 @@ impl CommunityService {
         now: u64,
     ) -> std::collections::BTreeMap<PublicKey, Vec<PublicKey>> {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+        let Some(c) = guard.as_ref() else {
             return Default::default();
         };
         if !c.channels.contains_key(&channel) {
@@ -1691,10 +1212,7 @@ impl CommunityService {
                     .devices
                     .iter()
                     .map(|x| x.device_key)
-                    .filter(|k| {
-                        !d.revoked.contains(k)
-                            && !held.as_ref().is_some_and(|h| h.devices.contains(k))
-                    })
+                    .filter(|k| !d.revoked.contains(k))
                     .collect();
                 (*id, devices)
             })
@@ -1704,8 +1222,7 @@ impl CommunityService {
     /// The channels where `member` holds Manage Messages now.
     pub async fn moderated_channels(&self, member: &PublicKey, now: u64) -> Vec<Id> {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+        let Some(c) = guard.as_ref() else {
             return Vec::new();
         };
         c.channels
@@ -1805,9 +1322,6 @@ impl CommunityService {
 
     /// Whether `device` is an unrevoked device of member `identity` now.
     pub async fn is_member_device_of(&self, identity: &PublicKey, device: &PublicKey) -> bool {
-        if self.held_device(device) {
-            return false;
-        }
         let guard = self.state.read().await;
         guard
             .as_ref()
@@ -1852,9 +1366,6 @@ impl CommunityService {
 
     /// Whether `device` belongs to a member now.
     pub async fn is_member_device(&self, device: &PublicKey) -> bool {
-        if self.held_device(device) {
-            return false;
-        }
         let guard = self.state.read().await;
         let Some(c) = guard.as_ref() else {
             return false;
@@ -1904,7 +1415,7 @@ impl CommunityService {
     }
 
     /// The retention in days (0: forever). A conversation has none, whatever
-    /// its log says: apps set none there, and another server wrote its copy.
+    /// its log says: apps set none there.
     pub async fn retention_days(&self) -> u32 {
         self.state
             .read()
@@ -1998,99 +1509,7 @@ impl CommunityService {
             let asked = identities.iter();
             asked.filter(|k| c.is_member(k)).copied().collect()
         };
-        among.into_iter().filter(|k| !self.held_out(k)).collect()
-    }
-
-    /// Whether this space is a conversation and `host` is the home of one
-    /// of its members, as the log's copy of their identity documents says.
-    pub async fn is_member_home(&self, host: &Host) -> bool {
-        self.state
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|c| names_member_home(c, host))
-    }
-
-    /// Adds the homes of this space's members to `hosts`.
-    pub async fn add_homes(&self, hosts: &mut std::collections::BTreeSet<Host>) {
-        if let Some(c) = self.state.read().await.as_ref() {
-            for member in c.members.values() {
-                let home = member.identity.document().address.host();
-                if !hosts.contains(home) {
-                    hosts.insert(home.clone());
-                }
-            }
-        }
-    }
-
-    /// The entry that stopped the log naming `host` as a member's home,
-    /// where entry `after` still named it so; `None` where it didn't, or no
-    /// entry since stopped naming it. Read from the spans kept as the log
-    /// applies, so a host never named costs a map lookup.
-    pub fn stopped_naming_home(&self, host: &Host, after: u64) -> Option<u64> {
-        self.views
-            .read()
-            .expect("views lock")
-            .homes
-            .member_homes
-            .stopped_after(host, after)
-    }
-
-    /// The server the log names as member `identity`'s home: its
-    /// identity document's, as the log knows it.
-    pub async fn home_of(&self, identity: &PublicKey) -> Option<Host> {
-        self.state
-            .read()
-            .await
-            .as_ref()?
-            .members
-            .get(identity)
-            .map(|m| m.identity.document().address.host().clone())
-    }
-
-    /// As `stopped_naming_home`, for `host` named among the servers keeping
-    /// copies.
-    pub fn stopped_naming_keeper(&self, host: &Host, after: u64) -> Option<u64> {
-        self.views
-            .read()
-            .expect("views lock")
-            .homes
-            .keepers
-            .stopped_after(host, after)
-    }
-
-    /// Whether the log names `host` as a member's home or among the servers
-    /// keeping copies, or ever did.
-    pub fn ever_named(&self, host: &Host) -> bool {
-        let views = self.views.read().expect("views lock");
-        let homes = &views.homes;
-        homes.member_homes.0.contains_key(host) || homes.keepers.0.contains_key(host)
-    }
-
-    /// The log's root, where it names `host` among the servers keeping
-    /// copies of it and is hosted here (no move named another hub, and no
-    /// failover's side won against it).
-    pub async fn root_naming_keeper(&self, host: &Host) -> Option<Hash> {
-        self.state
-            .read()
-            .await
-            .as_ref()
-            .filter(|c| {
-                c.hub.is_none()
-                    && self.superseded_by().is_none()
-                    && c.replica_servers.contains(host)
-            })
-            .map(|c| c.root_hash)
-    }
-
-    /// Whether this space's log names `host` among the servers keeping
-    /// copies of it.
-    pub async fn names_keeper(&self, host: &Host) -> bool {
-        self.state
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|c| c.replica_servers.contains(host))
+        among
     }
 
     /// The state, which no entry changes until this is dropped.
@@ -2107,16 +1526,15 @@ impl CommunityService {
     }
 
     /// How often the state was taken to be written: while it is the same,
-    /// [`Self::is_member`] answers as it did, also for a member held out.
+    /// [`Self::is_member`] answers as it did.
     pub fn written(&self) -> u64 {
         self.written.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether `identity` is a member, and not held out
-    /// ([`CommunityService::keep_lost_side`]).
+    /// Whether `identity` is a member.
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
+        guard.as_ref().is_some_and(|c| c.is_member(identity))
     }
 
     /// Whether a member's key took the place of `identity`.
@@ -2131,7 +1549,7 @@ impl CommunityService {
     /// Whether `identity` is the owner here and may act as one.
     pub async fn is_owner(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
-        guard.as_ref().is_some_and(|c| c.acts_as_owner(identity)) && !self.held_out(identity)
+        guard.as_ref().is_some_and(|c| c.acts_as_owner(identity))
     }
 
     /// Whether `identity` is a person here with the Administrator permission.
@@ -2140,39 +1558,21 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| {
             c.base_permissions(identity)
                 .contains(moose_log::permissions::Permissions::ADMINISTRATOR)
-        }) && !self.held_out(identity)
+        })
     }
 
     /// The keys banned, as [`Self::is_banned`] tells of each.
     pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;
-        let held = self.held.read().expect("held lock");
-        let held = held.iter().flat_map(|h| h.access.bans.keys());
         let bans = guard.iter().flat_map(|c| c.bans.keys());
-        held.chain(bans).map(PublicKey::to_vec).collect()
+        bans.map(PublicKey::to_vec).collect()
     }
 
     pub async fn is_banned(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
-        let held = self
-            .held
-            .read()
-            .expect("held lock")
-            .as_ref()
-            .is_some_and(|h| h.access.bans.contains_key(identity));
-        held || guard
+        guard
             .as_ref()
             .is_some_and(|c| c.bans.contains_key(identity))
-    }
-
-    /// Whether this server's community or a community whose hub this
-    /// server is (not a conversation, nor a copy kept for another hub).
-    pub async fn is_hosted_community(&self) -> bool {
-        self.state
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|c| !c.is_conversation() && self.moved_in(c).is_none())
     }
 
     /// What the log knows of a member's identity.
@@ -2186,31 +1586,8 @@ impl CommunityService {
             .map(|m| m.identity.clone())
     }
 
-    /// Once this community moved away: where to, for one who can't read
-    /// its log. None for a conversation, which only members follow.
-    pub async fn community_moved(&self) -> Option<ApiError> {
-        let guard = self.state.read().await;
-        let c = guard.as_ref().filter(|c| !c.is_conversation())?;
-        self.moved_in(c).map(|hub| moved_from(c, &hub))
-    }
-
-    /// The invite a code hash names, once usable here: one in a log that
-    /// moved away is answered with where it moved, whose hub takes it.
-    fn usable_invite<'a>(
-        &self,
-        c: &'a Community,
-        code_hash: &[u8],
-        now: u64,
-    ) -> Result<&'a Invite, ApiError> {
-        let invite = valid_invite(c, code_hash, now)?;
-        match self.moved_in(c) {
-            Some(hub) => Err(moved_from(c, &hub)),
-            None => Ok(invite),
-        }
-    }
-
-    /// As [`Self::usable_invite`], but nobody joins while the record is
-    /// incomplete: the invite may be among what is missing, or its end. Nor
+    /// The invite a code hash names, if it can be used. Nobody joins while
+    /// the record is incomplete: the invite may be among what is missing, or its end. Nor
     /// where too many came by its maker's, unless whoever asks is `counted`.
     async fn invite_now<'a>(
         &self,
@@ -2219,7 +1596,7 @@ impl CommunityService {
         counted: bool,
         now: u64,
     ) -> Result<&'a Invite, ApiError> {
-        let invite = self.usable_invite(c, code_hash, now);
+        let invite = valid_invite(c, code_hash, now);
         let unknown = |e: &ApiError| e.code == ErrorCode::NotFound;
         if invite.as_ref().err().is_none_or(unknown)
             && let Some(e) = self
@@ -2286,9 +1663,7 @@ impl CommunityService {
         }))
     }
 
-    /// Entries after `after` (or from the founding entry), for members,
-    /// but none the kept lost side holds out. An app that doesn't read a
-    /// `TakeOver` gets those up to it, then why it gets no more.
+    /// Entries after `after` (or from the founding entry), for members.
     pub async fn entries(
         &self,
         reader: &PublicKey,
@@ -2298,7 +1673,7 @@ impl CommunityService {
         let head = {
             let guard = self.state.read().await;
             let c = guard.as_ref().ok_or_else(not_founded)?;
-            if !c.is_member(reader) || self.held_out(reader) {
+            if !c.is_member(reader) {
                 return Err(ApiError::not_a_member().into());
             }
             head_of(c)
@@ -2328,71 +1703,14 @@ impl CommunityService {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let mut entries: Vec<Signed> = rows
+        let entries: Vec<Signed> = rows
             .iter()
             .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
             .collect::<Result<_, _>>()?;
-        if !asked.reads_take_over
-            && let Some(at) = entries.iter().position(holds_take_over)
-        {
-            if at == 0 {
-                return Err(ApiError::new(
-                    ErrorCode::NotPermitted,
-                    "This community has a new owner, and this app is too old to follow it from there. Update the app to go on.",
-                )
-                .into());
-            }
-            entries.truncate(at);
-        }
         Ok(pb::Entries {
             entries,
             head: Some(head),
         })
-    }
-
-    /// Up to `limit` stored entries from sequence `first`, as stored, and
-    /// the head; for a server this space's log names.
-    pub async fn stored_entries(
-        &self,
-        first: u64,
-        limit: i64,
-    ) -> Result<(Vec<Signed>, Option<pb::Head>), ServerError> {
-        let head = self.head().await;
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT entry FROM governance_log WHERE space = $3 AND sequence >= $1 ORDER BY sequence LIMIT $2",
-        )
-        .bind(i64::try_from(first).unwrap_or(i64::MAX))
-        .bind(limit)
-        .bind(self.sql_space())
-        .fetch_all(&self.pool)
-        .await?;
-        let entries = rows
-            .iter()
-            .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
-            .collect::<Result<_, _>>()?;
-        Ok((entries, head))
-    }
-
-    /// Every member's latest attestation, as stored; for a server this
-    /// space's log names.
-    pub async fn stored_attestations(&self) -> Result<Vec<pb::AttestationEvent>, ServerError> {
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-            "SELECT signer, attestation FROM attestations WHERE space = $1 ORDER BY signer",
-        )
-        .bind(self.sql_space())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|(signer, encoded)| {
-                Ok(pb::AttestationEvent {
-                    signer,
-                    attestation: Some(
-                        Signed::decode(encoded.as_slice())
-                            .map_err(|e| ServerError::Corrupt(e.to_string()))?,
-                    ),
-                })
-            })
-            .collect()
     }
 
     /// Checks an entry with the shared core and, if it replays, stores it.
@@ -2452,13 +1770,6 @@ impl CommunityService {
             community::check_lengths(&entry, signed.body.len())
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
-        if self.held_out(&signer) {
-            return Err(match relay {
-                Some(_) => self.put_off(signed, now).await,
-                None => ApiError::not_a_member(),
-            }
-            .into());
-        }
         // A new key brings nobody back in whose account here is suspended or
         // was deleted, and nobody hands the community to them.
         let concerned = match &entry.change {
@@ -2492,22 +1803,11 @@ impl CommunityService {
             hash: hash.to_vec(),
         };
 
-        // A move waits for every write past its check to land, and holds
-        // off the rest until it is stored: each then finds it moved.
-        let _moving = match entry.change {
-            Some(Change::HubMove(_)) => Some(self.writes.write().await),
-            _ => None,
-        };
         let mut guard = self.write_state().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
         self.sync_before_append(&mut guard).await?;
-        if let Some(c) = guard.as_ref()
-            && let Some(refusal) = self.not_written_here(c)
-        {
-            return Err(refusal.into());
-        }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
             return self
@@ -2523,27 +1823,15 @@ impl CommunityService {
             Some(v) if v.key != v.member => {
                 let known = c.members.get(&v.member).map(|m| &m.identity);
                 let keys = crate::operator::keys_of(&v.member, known);
-                let out = self.held_out(&v.member)
-                    || crate::operator::shut_out(&self.pool, &keys)
-                        .await?
-                        .is_some();
-                (!out).then_some(v)
+                let out = crate::operator::shut_out(&self.pool, &keys).await?;
+                out.is_none().then_some(v)
             }
             vouched => vouched,
         };
         let voucher = (!own).then(|| vouched.as_ref().map_or(*author, |v| v.member));
-        // What is given back completes the record. A move waits all the same:
-        // it takes everyone elsewhere, and what was lost may be that its
-        // signer was removed.
-        let moves = matches!(entry.change, Some(Change::HubMove(_)));
+        // What is given back completes the record.
         let collects = match relay {
-            Some(_) if !moves => None,
-            // One given back is never refused outright, which an app takes
-            // for this server hiding changes (put_off).
-            Some(_) => self
-                .collects(c, Some(&entry), now)
-                .await?
-                .map(|wait| ApiError::new(ErrorCode::RateLimited, wait.message)),
+            Some(_) => None,
             None => self.collects(c, Some(&entry), now).await?,
         };
         if entry.sequence <= c.head_sequence {
@@ -2630,59 +1918,6 @@ impl CommunityService {
             }
             return Err(refused(&e).into());
         }
-        // The hub a failover left can still take the community back, with
-        // the owner it had then, until it answered the notice of it.
-        if let Some(Change::TakeOver(_)) = &entry.change
-            && self.failover_open().await?
-        {
-            if !own {
-                self.remember_refused(hash, now);
-                return Err(ApiError::new(
-                    ErrorCode::RateLimited,
-                    "This server doesn't take this change yet. Try again later.",
-                )
-                .into());
-            }
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "This community came here because its server was out of reach, and could still go back there. You can become its owner once that server has answered, or a week after the move.",
-            )
-            .into());
-        }
-        if let Some(Change::LostBranch(lost)) = &entry.change
-            && dated_later(lost, entry.created_at)
-        {
-            if !own {
-                self.remember_refused(hash, now);
-                return Err(ApiError::new(
-                    ErrorCode::RateLimited,
-                    "This server doesn't take this change. Try again later.",
-                )
-                .into());
-            }
-            // No code for trying again: apps would at once, over and over, and
-            // send nothing else meanwhile, though its dates stay as they are.
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "Changes from the server this was on before are dated later than now, so they can't be brought here. Your app tries again the next time it connects.",
-            )
-            .into());
-        }
-        if let Some(Change::LostBranch(lost)) = &entry.change
-            && let Some(refusal) = self.refuses_lost(c, lost, !own).await?
-        {
-            let (code, why) = match refusal {
-                Refusal::TooLate if own => (
-                    ErrorCode::NotPermitted,
-                    "This moved here more than a week ago, so who was removed on the old server since isn't removed here. Remove them here too if you still want to.",
-                ),
-                _ => (
-                    ErrorCode::RateLimited,
-                    "This server doesn't take this change yet. Try again later.",
-                ),
-            };
-            return Err(ApiError::new(code, why).into());
-        }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2713,17 +1948,7 @@ impl CommunityService {
         )
         .await?;
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
-        // Kept all the same, for copies that still have the message.
-        let lost = match &applied.effect {
-            Effect::MessageDeleted { message_id, .. } if own => {
-                let named = Vec::from_iter(community::message_number(message_id));
-                let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-                let lost = crate::takeovers::lost(&mut conn, self.sql_space(), &named).await?;
-                !lost.is_empty()
-            }
-            _ => false,
-        };
-        let stored = match self
+        match self
             .commit_append(PendingAppend {
                 signed,
                 applied: &applied,
@@ -2757,11 +1982,7 @@ impl CommunityService {
                 Ok(accepted)
             }
             Err(Failure::Server(e)) => self.reconcile_append(&mut guard, accepted, e).await,
-        };
-        if lost && stored.is_ok() {
-            return Err(crate::takeovers::was_lost().into());
         }
-        stored
     }
 
     /// The refusal of a new change, or of an invite's use (`None`), while
@@ -2815,79 +2036,6 @@ impl CommunityService {
         refused.get(hash).is_some_and(|until| *until > now)
     }
 
-    /// Whether a server is still to be told of the failover that brought
-    /// this conversation here, and it isn't over a week old: one gone for
-    /// good must not keep a community with its owner.
-    async fn failover_open(&self) -> Result<bool, ServerError> {
-        let open = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM failover_notices
-             WHERE space = $1 AND NOT by_move AND created_at > now() - make_interval(days => $2))",
-        );
-        let open = open
-            .bind(self.sql_space())
-            .bind(crate::failover::TELL_FOR_DAYS);
-        Ok(open.fetch_one(&self.pool).await?)
-    }
-
-    /// Why `lost`, which a member would carry over from the hub a failover
-    /// left, comes too late for `state`; `None` where it doesn't. What that hub
-    /// answered itself as it gave way ([`Self::keep_lost_side`]) never does,
-    /// and the rest only a week after the failover: a member's word is all
-    /// there is for its being so old. One `given_back` is taken for a week
-    /// after this server was restored from a backup: its date is its signer's
-    /// word, and apps vouch by themselves. Whose entries count is no matter of
-    /// this server's (`Community::apply`). Nor does another go before what
-    /// that hub answered.
-    async fn refuses_lost(
-        &self,
-        state: &Community,
-        lost: &pb::LostBranch,
-        given_back: bool,
-    ) -> Result<Option<Refusal>, ServerError> {
-        let hashes = |entries: &[Signed]| -> HashSet<_> {
-            entries.iter().map(community::entry_hash).collect()
-        };
-        let mut side = {
-            let kept = self.lost_side.read().expect("lost side lock");
-            kept.clone().unwrap_or_default()
-        };
-        let mut handed = hashes(&side);
-        let all = hashes(&lost.entries);
-        if all.is_subset(&handed) {
-            return Ok(None);
-        }
-        // Another request may have been answered since.
-        let stored: Option<Option<Vec<u8>>> =
-            sqlx::query_scalar("SELECT lost_side FROM spaces WHERE id = $1")
-                .bind(self.sql_space())
-                .fetch_optional(&self.pool)
-                .await?;
-        if let Some(stored) = stored.flatten()
-            && let Ok(stored) = pb::LostBranch::decode(stored.as_slice())
-        {
-            handed.extend(hashes(&stored.entries));
-            side = stored.entries;
-        }
-        if all.is_subset(&handed) || (given_back && crate::db::went_back_lately(&self.pool).await?)
-        {
-            return Ok(None);
-        }
-        if let Some(at) = state.hub_moved_at
-            && crate::failover::week_old(&self.pool, self.space, at).await?
-        {
-            return Ok(Some(Refusal::TooLate));
-        }
-        let first = state.left_to_carry(&side);
-        let along = first
-            .iter()
-            .all(|e| all.contains(&community::entry_hash(e)));
-        // One that doesn't follow on nobody can carry.
-        if !along && state.narrowed_by_lost(&side).is_ok() {
-            return Ok(Some(Refusal::AnotherFirst));
-        }
-        Ok(None)
-    }
-
     fn remember_refused(&self, hash: [u8; 32], now: u64) {
         let mut refused = self.refused_lately.lock().expect("refused lock");
         refused.retain(|_, until| *until > now);
@@ -2897,8 +2045,8 @@ impl CommunityService {
     }
 
     /// The refusal of `signed`, an entry given back that replays but breaks
-    /// a rule of this server's own (its settings, where and how often a
-    /// conversation moves, who it holds out), which no app can know. Any
+    /// a rule of this server's own (whose account is suspended or was
+    /// deleted), which no app can know. Any
     /// member can have others' apps give such an entry back, and apps of
     /// 0.8.0 take any other refusal for a server hiding changes, and stop
     /// sending; told to slow down they carry on. Once the log holds another
@@ -3019,212 +2167,6 @@ impl CommunityService {
         Ok(())
     }
 
-    /// Takes `signed`, a failover move naming this replica, by `author`
-    /// (failover.rs): stored as the log's next entry in the transaction
-    /// that lands the copy as the conversation's hub, with a notice for
-    /// each server in `notify`, and announced to members connected here.
-    /// Refused, changing nothing, unless the copy is a complete replica
-    /// whose follower has found its hub out of reach for `after`, and the
-    /// log takes the entry.
-    pub async fn take_failover(
-        &self,
-        signed: &Signed,
-        author: &PublicKey,
-        after: std::time::Duration,
-        notify: &[Host],
-    ) -> Result<pb::EntryAccepted, Failure> {
-        // As for a move: every write past its check lands first.
-        let _moving = self.writes.write().await;
-        let mut guard = self.write_state().await;
-        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(gone().into());
-        }
-        let c = guard.as_mut().ok_or_else(not_founded)?;
-        community::open_entry(signed)
-            .and_then(|(entry, _)| community::check_lengths(&entry, signed.body.len()))
-            .map_err(|e| Failure::from(refused(&e)))?;
-        let mut next = c.clone();
-        let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
-        if applied.author != *author {
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "Changes must be signed by the identity you're signed in as.",
-            )
-            .into());
-        }
-        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let landed: Option<i32> = sqlx::query_scalar(
-            "UPDATE spaces SET landed = true, replica = false, copier = NULL, progress_at = NULL,
-                    hub_unreachable_since = NULL,
-                    failed_over_through = replica_checked
-             WHERE id = $1 AND replica AND NOT landed AND copied_at IS NOT NULL
-               AND hub_unreachable_since <= now() - make_interval(secs => $2)
-             RETURNING 1",
-        )
-        .bind(self.sql_space())
-        .bind(after.as_secs_f64())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
-        if landed.is_none() {
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "This server reached the conversation's server lately, so it doesn't take the conversation over yet.",
-            )
-            .into());
-        }
-        let stamp: String = sqlx::query_scalar(
-            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
-             RETURNING pg_current_xact_id()::text",
-        )
-        .bind(applied.sequence as i64)
-        .bind(applied.hash.as_slice())
-        .bind(signed.encode_to_vec())
-        .bind(self.sql_space())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
-        store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
-        crate::takeovers::vouch(&mut tx, self.space, false)
-            .await
-            .map_err(ServerError::from)?;
-        crate::aside::bring_back(&mut tx, self.sql_space()).await?;
-        crate::moves::settle_steps(&mut tx, self.sql_space())
-            .await
-            .map_err(ServerError::from)?;
-        // From here on every message sent to this server waits for the end.
-        let first = match crate::moves::leave_gap(&mut tx, self.space).await {
-            Ok(first) => first,
-            Err(e @ crate::moves::MessageIds::PastCeiling { .. }) => {
-                tracing::error!(error = %e, space = self.space, "a replica's message ids are past what this server gives out; it doesn't take the conversation over");
-                return Err(ApiError::new(
-                    ErrorCode::NotPermitted,
-                    "This server's copy of the conversation can't take it over.",
-                )
-                .into());
-            }
-            Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
-        };
-        // Lower than as it landed where something was brought back.
-        let copied: i64 = sqlx::query_scalar("SELECT replica_checked FROM spaces WHERE id = $1")
-            .bind(self.sql_space())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(ServerError::from)?;
-        let taken = pb::Takeover {
-            entry: applied.sequence,
-            copied: copied as u64,
-            first,
-        };
-        crate::takeovers::keep(&mut tx, self.space, &taken)
-            .await
-            .map_err(ServerError::from)?;
-        for domain in notify {
-            sqlx::query(
-                "INSERT INTO failover_notices (space, domain, server_key)
-                 VALUES ($1, $2, (SELECT server_key FROM peers WHERE domain = $2))",
-            )
-            .bind(self.sql_space())
-            .bind(domain.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(ServerError::from)?;
-        }
-        if let Err(lost) = tx.commit().await {
-            self.sync_once_stored(Stamp::given(stamp), None);
-            return Err(ServerError::from(lost).into());
-        }
-        self.landed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::moves::note_soon(&self.pool, &self.events);
-        self.count(c, signed, None, &applied.effect, now_seconds());
-        let event = Outgoing::to_members(
-            self.space,
-            [&*c, &next],
-            pb::event::Event::EntryAppended(signed.clone()),
-        );
-        let gone = gone_from(c, &next);
-        *c = next;
-        self.track(c, &applied.effect, &gone);
-        self.events.send(event);
-        Ok(pb::EntryAccepted {
-            sequence: applied.sequence,
-            hash: applied.hash.to_vec(),
-        })
-    }
-
-    /// The refusal to let the conversation go by a move of `author`'s that
-    /// another server tells of, while the author may have been removed: the
-    /// record still lacks something, or a lost side says so. The server
-    /// telling tries again.
-    pub async fn stays_for_now(&self, author: &PublicKey) -> Result<Option<ApiError>, ServerError> {
-        match self.state.read().await.as_ref() {
-            Some(c) => self.author_in_doubt(c, author).await,
-            None => Ok(None),
-        }
-    }
-
-    async fn author_in_doubt(
-        &self,
-        c: &Community,
-        author: &PublicKey,
-    ) -> Result<Option<ApiError>, ServerError> {
-        if self.held_out(author) {
-            return Ok(Some(ApiError::not_a_member()));
-        }
-        self.collects(c, None, now_seconds()).await
-    }
-
-    /// At a conversation's old hub: takes `signed`, a failover move
-    /// another server took that builds on this log's head, or a move by
-    /// hand lost here, as the log's next entry, so the conversation moved
-    /// there, as after any move. False, changing nothing, where it doesn't
-    /// build on the head now. Refused where its author couldn't write here
-    /// either: somebody the record this server lacks may have removed, or
-    /// where the conversation already is elsewhere.
-    pub async fn take_moved_away(&self, signed: &Signed) -> Result<bool, Failure> {
-        let _moving = self.writes.write().await;
-        let mut guard = self.write_state().await;
-        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(gone().into());
-        }
-        self.sync_before_append(&mut guard).await?;
-        let c = guard.as_mut().ok_or_else(not_founded)?;
-        if let Some(refusal) = self.not_written_here(c) {
-            return Err(refusal.into());
-        }
-        let mut next = c.clone();
-        let Ok(applied) = next.apply(signed) else {
-            return Ok(false);
-        };
-        if let Some(refusal) = self.author_in_doubt(c, &applied.author).await? {
-            return Err(refusal.into());
-        }
-        self.commit_append(PendingAppend {
-            signed,
-            applied: &applied,
-            before: c,
-            next: &next,
-            author: &applied.author,
-            signer: &applied.author,
-            voucher: None,
-            submitted: None,
-            ip: None,
-        })
-        .await?;
-        self.count(c, signed, None, &applied.effect, now_seconds());
-        let event = Outgoing::to_members(
-            self.space,
-            [&*c, &next],
-            pb::event::Event::EntryAppended(signed.clone()),
-        );
-        let gone = gone_from(c, &next);
-        *c = next;
-        self.track(c, &applied.effect, &gone);
-        self.events.send(event);
-        Ok(true)
-    }
-
     /// The refusal of `entry` while its writer, or everyone who manages
     /// nothing here together, has written as much as this server takes for
     /// now (log_allowance.rs).
@@ -3320,14 +2262,6 @@ impl CommunityService {
         let mut allowance = self.allowance.lock().expect("allowance lock");
         allowance.count(state, signed, voucher, now);
         allowance.follow(effect, now);
-    }
-
-    /// Takes a stored superseding side, if this state doesn't hold it yet.
-    pub fn adopt_superseded(&self, side: Option<pb::Superseded>) {
-        let mut held = self.superseded.write().expect("superseded lock");
-        if side.is_some() && *held != side {
-            *held = side;
-        }
     }
 
     /// Stores key packages sent with a repeat of an entry already stored,
@@ -3776,63 +2710,6 @@ fn replay_page(
     Ok(replayed)
 }
 
-/// Stores `servers` as those conversation `space` names to keep copies of
-/// it, for network peers asking which to copy.
-pub(crate) async fn store_replica_servers(
-    tx: &mut sqlx::PgConnection,
-    space: u64,
-    servers: &std::collections::BTreeSet<Host>,
-) -> Result<(), sqlx::Error> {
-    let domains: Vec<String> = servers.iter().map(Host::to_string).collect();
-    sqlx::query(
-        "INSERT INTO space_replicas (space, domain) SELECT $1, d FROM unnest($2::text[]) d
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(space as i64)
-    .bind(&domains)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-/// Whether `state` is a conversation that names `host` as the home of one
-/// of its members.
-pub(crate) fn names_member_home(state: &Community, host: &Host) -> bool {
-    state.is_conversation()
-        && state
-            .members
-            .values()
-            .any(|m| m.identity.document().address.host() == host)
-}
-
-/// The refusal of a write to `c`, a space that moved to `hub`.
-fn moved_from(c: &Community, hub: &Hub) -> ApiError {
-    moved_space(
-        hub,
-        if c.is_conversation() {
-            "conversation"
-        } else {
-            "community"
-        },
-    )
-}
-
-/// The refusal of a write to a space (`what`: "conversation" or
-/// "community") that moved to `hub`, naming it for one who can't read the
-/// log.
-pub fn moved_space(hub: &Hub, what: &str) -> ApiError {
-    ApiError {
-        moved_to: Some(Box::new(hub.clone())),
-        ..ApiError::new(
-            ErrorCode::SpaceMoved,
-            format!(
-                "This {what} moved to {}. The app will follow it there.",
-                hub.domain
-            ),
-        )
-    }
-}
-
 /// The members of `before` who are none in `next`, one entry later; none
 /// where a member only changed their key.
 fn gone_from(before: &Community, next: &Community) -> Vec<PublicKey> {
@@ -3934,33 +2811,6 @@ impl Voucher {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A field added since 0.9.2 that doesn't decode hides nothing.
-    #[test]
-    fn a_take_over_is_told_by_what_every_release_reads() {
-        // Field 90, a message, as a number.
-        const MALFORMED: [u8; 3] = [0xd0, 0x05, 7];
-        let entry = |change| {
-            let entry = pb::CommunityEntry {
-                change: Some(change),
-                ..Default::default()
-            };
-            Signed {
-                body: [entry.encode_to_vec(), MALFORMED.to_vec()].concat(),
-                signature: vec![],
-                second: Vec::new(),
-            }
-        };
-        let taken = entry(Change::TakeOver(Default::default()));
-        assert!(pb::CommunityEntry::decode(taken.body.as_slice()).is_err());
-        assert!(holds_take_over(&taken));
-        assert!(holds_take_over(&entry(Change::LostBranch(
-            pb::LostBranch {
-                entries: vec![taken],
-            }
-        ))));
-        assert!(!holds_take_over(&entry(Change::Leave(Default::default()))));
-    }
 
     #[test]
     fn a_prefix_is_the_ipv4_address_or_the_ipv6_slash_64() {

@@ -119,7 +119,7 @@ export function noTimerHere(place: Place): string | null {
 /// The same in a conversation.
 function noTimerIn(c: ConversationScreen): string | null {
   const community = c.view?.community;
-  if (!community || !c.view!.member || c.gone || c.replaced || c.joining || c.blocked || c.reading !== null) return "This can't be changed right now.";
+  if (!community || !c.view!.member || c.gone || c.replaced || c.joining || c.blocked) return "This can't be changed right now.";
   if (community.mayChangeTimer) return null;
   if (c.kind === "group") return "Only the group's owner can change this.";
   return `${c.name} has to update Moose before either of you can change this.`;

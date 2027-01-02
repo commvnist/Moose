@@ -57,12 +57,10 @@ impl Engine {
     /// group carries (the first such channel by id), if the group is
     /// ready.
     pub(crate) fn send_next(&mut self, slot: Id) -> Result<(), ClientError> {
-        if self.is_reading() || self.log_differs() {
-            // A replica takes no message: a send would go unanswered, and
-            // the slot would follow nothing while it waits. Texts stay
-            // queued for the hub. Nor does anything go to a server whose
-            // record is another, until the person says that it counts: it may
-            // know somebody as a member who was removed.
+        if self.log_differs() {
+            // Nothing goes to a server whose record is another, until the
+            // person says that it counts: it may know somebody as a member
+            // who was removed. Texts stay queued.
             self.idle(slot);
             return Ok(());
         }
@@ -149,9 +147,6 @@ impl Engine {
                 if !taken_back && text.stays(self.out.clock.now).is_none() =>
             {
                 Some(taken_over::TIME_LEFT.into())
-            }
-            Some(Outgoing::Text(text)) if !taken_back && self.deleted_unanswered(channel, text) => {
-                Some(taken_over::MAY_BE_DELETED.into())
             }
             Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term

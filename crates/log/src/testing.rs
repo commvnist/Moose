@@ -3,14 +3,13 @@
 //! changes those tests write into it.
 
 use moose_crypto::keys::{PublicKey, SigningKey};
-use moose_identity::address::{Address, Host};
+use moose_identity::address::Address;
 use moose_identity::identity::{DocumentContent, RecoveryKey, sign_document};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
 
 use crate::community::{
     Applied, Community, EntryError, Id, invite_code_hash, open_entry, sign_entry, sign_entry_with,
-    sign_reachability,
 };
 
 pub struct Person {
@@ -189,51 +188,6 @@ pub fn rotate(statement: Signed, new_document: Signed) -> PbChange {
         statement: Some(statement),
         new_document: Some(new_document),
     })
-}
-
-pub fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {
-    PbChange::ReplicaSet(pb::ReplicaSet {
-        add: add.iter().map(|d| d.to_string()).collect(),
-        remove: remove.iter().map(|d| d.to_string()).collect(),
-        homes: pb::ReplicaHomes::Off as i32,
-    })
-}
-
-pub fn community_kept_on_b() -> (Log, [Person; 4]) {
-    let people = [Person::new(), Person::new(), Person::new(), Person::new()];
-    let mut log = Log::found(&people[0]);
-    for (n, person) in people[1..].iter().enumerate() {
-        let code = [n as u8];
-        log.by(&people[0], invite_for(&code, person));
-        log.by(person, join(person, &code));
-    }
-    log.by(&people[0], community_copies(&["b.example"], &[]));
-    (log, people)
-}
-
-pub fn failover(to: &str, space: u64, base_sequence: u64, reports: Vec<Signed>) -> PbChange {
-    PbChange::HubMove(pb::HubMove {
-        space,
-        to_domain: to.into(),
-        reason: pb::MoveReason::Failover as i32,
-        base_sequence,
-        reachability: reports,
-    })
-}
-
-pub fn report(log: &Log, member: &Person, since_before: u64) -> Signed {
-    let at = log.time + 10;
-    sign_reachability(
-        &member.key,
-        &log.state,
-        &Host::parse("a.example").unwrap(),
-        at - since_before,
-        at,
-    )
-}
-
-pub fn after_fork(log: &Log, at_fork: &Log) -> Vec<Signed> {
-    log.entries[at_fork.entries.len()..].to_vec()
 }
 
 pub fn offer(log: &Log, owner: &Person, to: PublicKey) -> PbChange {

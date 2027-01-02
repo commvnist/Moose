@@ -159,7 +159,6 @@ async fn app_knows(server: &TestServer, person: &Person, known: Option<u64>) -> 
         after: known.unwrap_or(0),
         from_start: known.is_none(),
         limit: 500,
-        reads_take_over: true,
     };
     client.request(Request::GetEntries(asked)).await.unwrap();
     client
@@ -352,11 +351,10 @@ async fn a_new_change_sent_as_given_back_leaves_the_lost_one_its_place() {
     assert!(r.takes_back(&r.owner, &r.lost, lost, 0).await);
 }
 
-/// A move says where everyone goes from then on, so sending one as given back
-/// doesn't get it past the wait: what was lost may be that its author was
-/// removed.
+/// A conversation stays on its server: what was lost is no reason to take a
+/// move in.
 #[tokio::test]
-async fn a_move_sent_as_given_back_waits_as_a_new_one_does() {
+async fn a_move_sent_as_given_back_is_refused() {
     let r = restored(true).await;
     let away = Change::HubMove(pb::HubMove {
         space: 9,
@@ -365,12 +363,16 @@ async fn a_move_sent_as_given_back_waits_as_a_new_one_does() {
         base_sequence: r.at,
         ..Default::default()
     });
-    // Also dated long ago: never as a refusal, which an app takes for this
-    // server hiding changes.
     for made in [now(), now() - 3600] {
         let moves = r.made(&r.owner, away.clone(), made).await;
         let relay = r.vouched(&r.member, &moves);
-        assert!(!r.takes_back(&r.owner, &moves, relay, 0).await);
+        let (by, device) = (r.owner.id(), r.owner.device.public());
+        let log = &r.server.app.community;
+        for later in [0, NOBODY_CAME + 1] {
+            let at = now() + later;
+            let taken = log.submit(&by, &device, &moves, "", Some(&relay), None, None, at);
+            assert!(taken.await.is_err(), "made at {made}, {later} s later");
+        }
     }
 }
 

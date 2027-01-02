@@ -15,8 +15,8 @@ use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{
-    Event, LOOKED_AT_WAIT_MS, MAX_WHOLE_FRAME_BYTES, PARTS_REFUSED_MAX_WAIT_MS, Pending,
-    RATE_LIMITED_MAX_WAIT_MS, RATE_LIMITED_WAIT_MS, READING, READS_ONE_IN, REQUEST_BURST,
+    LOOKED_AT_WAIT_MS, MAX_WHOLE_FRAME_BYTES, PARTS_REFUSED_MAX_WAIT_MS, Pending,
+    RATE_LIMITED_MAX_WAIT_MS, RATE_LIMITED_WAIT_MS, READS_ONE_IN, REQUEST_BURST,
     REQUESTS_PER_SECOND,
 };
 use unanswered::{Asked, Unanswered};
@@ -30,9 +30,6 @@ pub(crate) mod unanswered;
 /// One engine's requests: what it asks the server, how often it may, what
 /// awaits an answer and the changes waiting to be submitted.
 pub(crate) struct Requests {
-    /// A replica is read from ([`Engine::is_reading`]): only reads are asked. The session sets it as
-    /// it changes.
-    reads_only: bool,
     /// Requests sent since the last read of a channel's messages.
     since_read: u32,
     next_id: u64,
@@ -90,7 +87,6 @@ pub(crate) struct Requests {
 impl Default for Requests {
     fn default() -> Self {
         Self {
-            reads_only: false,
             since_read: 0,
             next_id: 1,
             requests: BTreeMap::new(),
@@ -133,67 +129,14 @@ impl Requests {
     }
 
     /// Queues a request; [`Engine::pump`] sends it within the rate.
-    /// Returns what to tell the app where it isn't asked.
-    pub(crate) fn request(
-        &mut self,
-        now_ms: u64,
-        pending: Pending,
-        request: Request,
-    ) -> Option<Event> {
-        // A replica serves reads only, and is no place to write to, but
-        // for a failover to it and the reports one gathers.
-        let failover = matches!(&request, Request::SubmitEntry(s)
-            if s.entry.as_ref().is_some_and(crate::is_failover));
-        if self.reads_only
-            && !failover
-            && !matches!(
-                request,
-                Request::OpenSpace(_)
-                    | Request::GetHead(_)
-                    | Request::GetEntries(_)
-                    | Request::GetAttestations(_)
-                    | Request::GetCommits(_)
-                    | Request::GetWelcome(_)
-                    | Request::GetSegments(_)
-                    | Request::GetGroups(_)
-                    | Request::GetHistory(_)
-                    | Request::GetPresence(_)
-                    | Request::GetVoice(_)
-                    | Request::GetStatuses(_)
-                    | Request::GatherReports(_)
-                    | Request::LeaveReport(_)
-            )
-        {
-            if let Pending::Upload { handle, .. } = pending {
-                return Some(Event::UploadRefused {
-                    handle,
-                    message: READING.into(),
-                });
-            }
-            if let Pending::OpenSet { handle } = pending {
-                return Some(Event::SetRefused {
-                    handle,
-                    why: READING.into(),
-                });
-            }
-            return None;
-        }
+    pub(crate) fn request(&mut self, now_ms: u64, pending: Pending, request: Request) {
         let at = self.asks_at(now_ms, &pending, &request);
         self.queue_at(at, pending, request);
-        None
     }
 
     /// Queues a request to go no earlier than `at` (ms), asked as it is.
     pub(crate) fn queue_at(&mut self, at: u64, pending: Pending, request: Request) {
         self.queue.push_back((at, pending, request));
-    }
-
-    pub(crate) fn reads_only(&self) -> bool {
-        self.reads_only
-    }
-
-    pub(crate) fn set_reads_only(&mut self, reads_only: bool) {
-        self.reads_only = reads_only;
     }
 
     /// How long a request refused as too fast waits. What was refused with it
@@ -338,10 +281,7 @@ impl Requests {
         self.requests.values().any(|(pending, _)| {
             matches!(
                 pending,
-                Pending::MoveSpace { .. }
-                    | Pending::KeepReplica { .. }
-                    | Pending::GatherReports { .. }
-                    | Pending::Entries
+                Pending::Entries
                     | Pending::LogAhead
                     | Pending::Attestations
                     | Pending::Statuses { .. }
@@ -426,6 +366,7 @@ impl Requests {
         &self.requests
     }
 
+    #[cfg(test)]
     pub(crate) fn queued_requests(&self) -> &VecDeque<(u64, Pending, Request)> {
         &self.queue
     }
@@ -529,12 +470,6 @@ impl Requests {
     }
 
     pub(crate) fn clear_submitted(&mut self) {
-        self.submitted = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_changes_and_submitted(&mut self) {
-        self.changes.clear();
         self.submitted = None;
     }
 

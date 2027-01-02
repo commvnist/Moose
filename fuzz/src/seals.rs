@@ -8,14 +8,12 @@ use moose_e2ee::names::{self, Field, KeyId, NamesKey, NamesKeys};
 use moose_e2ee::status::Status;
 use moose_e2ee::{attachment, status};
 use moose_identity::account::VaultKey;
-use moose_identity::address::Address;
 use moose_identity::{device_lock, link, member, pieces};
 use moose_log::community::Community;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
 use crate::log::{COMMUNITY, complete_step, start};
-use crate::patch::patched;
 use crate::people::{self, PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;

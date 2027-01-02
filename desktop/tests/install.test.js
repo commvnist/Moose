@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { argsAgain, cutAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, triedOften, withoutRoom } from "../src/install.js";
-import { keys } from "./website.js";
+import { endOf, keys, listAfter, NO_RELEASES } from "./website.js";
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -68,12 +68,25 @@ test("a release is due once it was seen, unchanged, for three days", async () =>
   assert.equal(await looks(three, "1.0.0", /** @type {any} */ ("1.2.0")), "- - - -", "nor the one that failed, nor one below it");
 });
 
+/// The list a version of these tests brings: the ones below it, each as `offered` has it.
+/** @returns {string} */
+function listOf(/** @type {string} */ version) {
+  const before = ["1.1.0", "1.2.0", "1.3.0"].filter((one) => one < version).at(-1);
+  return before ? listAfter(papers(before)) : NO_RELEASES;
+}
+
 /// A release as its page holds it, with an installer of `body`.
-function offered(/** @type {string} */ version, body = `installer of ${version}`, more = "", key = "release") {
+/** @returns {Record<string, string>} */
+function offered(/** @type {string} */ version, body = `installer of ${version}`, more = "", key = "release", list = listOf(version)) {
+  const its = papers(version, body, more, list);
+  return { ...its, "SHA256SUMS.sig": signing.sign(its.SHA256SUMS, key) };
+}
+
+function papers(/** @type {string} */ version, body = `installer of ${version}`, more = "", list = listOf(version)) {
   const hash = (/** @type {string} */ text) => createHash("sha256").update(text).digest("hex");
-  const about = `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n${more}`;
-  const sums = `${hash(about)}  RELEASE\n${hash(body)}  app.exe\n`;
-  return /** @type {Record<string, string>} */ ({ RELEASE: about, "app.exe": body, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums, key) });
+  const about = `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\nlog ${endOf(list)}\n${more}`;
+  const sums = `${hash(about)}  RELEASE\n${hash(list)}  RELEASES\n${hash(body)}  app.exe\n`;
+  return /** @type {Record<string, string>} */ ({ RELEASE: about, RELEASES: list, "app.exe": body, SHA256SUMS: sums });
 }
 
 /// The app's updates over releases that `page` holds, the newest its first.
@@ -255,10 +268,129 @@ test("what is ready isn't put in place once taken back, changed here, or without
 
 test("kept notes that can't be read are left out", async () => {
   const dir = folder();
-  writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ auto: "yes", waiting: [{ version: "9.9.9", sums: "x", waited: 1e12 }], ready: { version: "9.9.9", file: "../x" } }));
+  writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ auto: "yes", waiting: [{ version: "9.9.9", sums: "x", waited: 1e12 }], ready: { version: "9.9.9", file: "../x" }, known: { number: 3, hashes: [] }, hides: { version: "1.1.0" }, ran: { version: 1 }, missing: {} }));
   const { installs } = app({}, dir);
   await installs.open();
-  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null, late: null });
+  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null, late: null, known: null, hides: null, ran: { version: "1.0.0", sums: null }, missing: null });
+});
+
+const now = { failed: null, asks: false };
+
+test("log_that_forks_is_refused: a version that hides another is never fetched, and is told of once", async () => {
+  const page = /** @type {Record<string, any>} */ ({ "1.1.0": offered("1.1.0") });
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look();
+  await installs.answered("asked", "1.1.0");
+  const { known } = installs.kept;
+  const other = offered("1.1.0", "another installer");
+  const bad = {
+    "other files under the same version": ["1.1.0", other],
+    "one that goes on from those": ["1.2.0", offered("1.2.0", undefined, "", "release", listAfter(other))],
+    "one that leaves it out": ["1.3.0", offered("1.3.0", undefined, "", "release", NO_RELEASES)],
+  };
+  for (const [what, [version, its]] of Object.entries(bad)) {
+    for (const one of Object.keys(page)) delete page[one];
+    page[/** @type {string} */ (version)] = its;
+    assert.equal(await installs.look(/** @type {string} */ (version)), false, what);
+    assert.deepEqual([installs.kept.waiting, files(dir), installs.kept.known], [[], [], known], what);
+    assert.deepEqual(toSay(installs.kept, now), { what: "hides", version }, what);
+    await installs.told("hides");
+    await installs.look();
+    assert.equal(toSay(installs.kept, now), null, what);
+  }
+  // Without an answer it is still so, and with the true one not.
+  const { kept } = installs;
+  page["1.3.0"] = undefined;
+  installs.io.get = async () => 503;
+  await installs.look();
+  assert.ok(kept.hides);
+  const genuine = app({ "1.2.0": offered("1.2.0") }, dir);
+  await genuine.installs.open();
+  assert.equal(await genuine.installs.look("1.2.0"), true);
+  assert.deepEqual([genuine.installs.kept.hides, genuine.installs.kept.known?.number], [null, 2]);
+});
+
+test("log_cut_short_is_refused: nor is one without the list, which every version has", async () => {
+  const { RELEASES: list, ...its } = offered("1.1.0");
+  const sums = its.SHA256SUMS.replace(/.*  RELEASES\n/, "");
+  for (const one of [its, { ...its, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums) }, { ...its, RELEASES: `${list}x` }]) {
+    const { installs } = app({ "1.1.0": one });
+    await installs.open();
+    assert.equal(await installs.look("1.1.0").catch(() => false), false);
+  }
+});
+
+test("release_missing_from_the_public_log_warns: after a week, once", async () => {
+  const genuine = { "1.2.0": offered("1.2.0") };
+  const one = offered("1.1.0", "made for one");
+  /** @type {[string, Record<string, any>, Record<string, any>, number | null][]} */
+  const table = [
+    ["it is there", { "1.1.0": offered("1.1.0") }, genuine, null],
+    ["it was made for this computer alone", { "1.1.0": one }, genuine, 7],
+    ["no answer", { "1.1.0": one }, { "1.2.0": {} }, null],
+  ];
+  for (const [what, first, later, expected] of table) {
+    const before = app(first);
+    await before.installs.open();
+    await before.installs.look("1.1.0");
+    assert.ok(await before.installs.take(() => false));
+    const { installs, at } = app(later, before.dir, "1.1.0");
+    await installs.open();
+    await installs.setAuto(true);
+    assert.equal(installs.kept.ran?.sums, before.installs.kept.ready?.sums);
+    let told = null;
+    for (let day = 0; day < 10; day++, at.now += DAY) {
+      await installs.look();
+      if (installs.kept.hides) await installs.told("hides");
+      if (toSay(installs.kept, now)?.what !== "missing") continue;
+      assert.equal(told, null, what);
+      told = day;
+      await installs.told("missing");
+    }
+    assert.equal(told, expected, what);
+  }
+});
+
+test("a version goes on waiting though many came since, as after a long time off", async () => {
+  const page = /** @type {Record<string, any>} */ ({ "1.1.0": offered("1.1.0") });
+  const { installs } = app(page);
+  await installs.open();
+  await installs.look();
+  let last = page["1.1.0"];
+  for (let n = 2; n < 40; n++) last = papers(`1.${n}.0`, undefined, "", listAfter(last));
+  const all = { "1.40.0": offered("1.40.0", undefined, "", "release", listAfter(last)), ...page };
+  installs.io.newest = async () => "1.40.0";
+  Object.assign(page, all);
+  for (let day = 0; day < 3; day++) {
+    await installs.look();
+    assert.deepEqual([installs.kept.waiting.map((one) => one.version), installs.kept.hides, installs.kept.known?.number], [["1.40.0", "1.1.0"], null, 40]);
+  }
+});
+
+test("installed by hand, the app begins anew with what it knows of the releases", async () => {
+  const alone = app({ "1.1.0": offered("1.1.0", "made for one") });
+  await alone.installs.open();
+  await alone.installs.look();
+  const page = { "1.2.0": offered("1.2.0") };
+  const shut = app(page, alone.dir);
+  await shut.installs.open();
+  assert.equal(await shut.installs.look("1.2.0"), false);
+  const { installs } = app({ "1.3.0": offered("1.3.0") }, alone.dir, "1.2.0");
+  await installs.open();
+  assert.deepEqual([installs.kept.known, installs.kept.hides], [null, null]);
+  assert.equal(await installs.look("1.3.0"), true);
+});
+
+test("one_signature_is_not_enough, where two are needed", async () => {
+  const its = offered("1.1.0");
+  const second = (/** @type {string} */ key) => ({ ...its, "SHA256SUMS.sig2": signing.sign(its.SHA256SUMS, key) });
+  for (const [one, taken] of /** @type {[any, boolean][]} */ ([[its, false], [second("second"), true], [second("stranger"), false], [second("release"), false]])) {
+    const { installs } = app({ "1.1.0": one });
+    installs.io.signers = async () => signing.both;
+    await installs.open();
+    assert.equal(await installs.look("1.1.0").catch(() => false), taken);
+  }
 });
 
 test("a folder that can't be written to never keeps the app from opening, and is emptied first", async () => {
@@ -319,7 +451,6 @@ test("opened by the person while it is put in place, the app comes back with its
 
 test("each thing about a version is said once", async () => {
   const { installs, at } = app({ "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") });
-  const now = { failed: null, asks: false };
   await installs.open();
   assert.equal(toSay(installs.kept, now), null);
   await installs.look();
@@ -385,7 +516,6 @@ test("how often a version came to nothing at the app's start is kept with it, an
   await installs.open();
   await installs.setAuto(true);
   await installs.look("1.1.0");
-  const now = { failed: null, asks: false };
   await installs.answered("offered", "1.1.0");
   const late = async (/** @type {Installs} */ one) => {
     assert.ok(await one.take(() => false));

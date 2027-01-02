@@ -71,11 +71,8 @@ pub(crate) struct Slot {
     pub(super) waiting: Option<(u64, u64)>,
     /// When this device next looks whether it is its turn to commit.
     pub(super) turn_at: Option<u64>,
-    /// How often in a row the server refused a text because the
-    /// conversation left it ([`crate::LEFT_TRIES`]).
+    /// How often in a row the server failed at keys ([`crate::KEYS_TRIES`]).
     pub(super) left: u8,
-    /// How often in a row it said that the conversation is still on its way.
-    pub(super) moving: u8,
     /// How long no group has held this device, and what comes of that.
     pub(super) outside: Outside,
     /// Whoever let it into the group that stands, while it may be nobody
@@ -182,10 +179,6 @@ impl Slot {
 
     pub(crate) fn ranked_mut(&mut self) -> &mut Option<(u64, Vec<PublicKey>)> {
         &mut self.ranked
-    }
-
-    pub(crate) fn outside(&self) -> &Outside {
-        &self.outside
     }
 
     pub(crate) fn previous_mut(&mut self) -> &mut Option<Group> {

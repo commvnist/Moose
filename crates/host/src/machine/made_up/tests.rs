@@ -308,6 +308,11 @@ fn what_is_dumped_and_encrypted_opens_and_loads_again() {
         .unwrap();
     machine.files.pour(file, &mut open).unwrap();
     open.finish().unwrap();
+    let server = machine.parts_of("moosed").unwrap();
+    machine
+        .docker
+        .stop(&[&server[0].id], Duration::from_secs(1))
+        .unwrap();
     machine
         .databases
         .rename(&[("moose", "moose_before"), ("moose_restore", "moose")])

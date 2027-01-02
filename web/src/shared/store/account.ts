@@ -103,28 +103,19 @@ export interface SavedServer {
   inheritNames?: string;
   /// While joining again a community this account left or was removed
   /// from: what was kept of it before, put back if the join is refused.
-  /// `at` is there where the join went on at another server (null: it was
-  /// at its own).
   /// `inherit` and `inheritNames` as they stood then.
-  before?: { snapshot: string | null; intent: string | null; at?: { host: string; space: string } | null; inherit?: string; inheritNames?: string };
+  before?: { snapshot: string | null; intent: string | null; inherit?: string; inheritNames?: string };
   /// The server refused this account as banned from the community, and it
   /// hasn't been in it since.
   banned?: boolean;
   /// The community was founded from this device and its owner hasn't yet
   /// checked that calls reach the server.
   callCheck?: boolean;
-  /// Where the join `intent` was sent on from, each server and space.
-  via?: { intent: string; places: string[] };
   /// The founding intent (`{"found": ...}`, without its spent claim token)
   /// of a community founded from this device, until its log holds the
   /// channels and invite that follow the founding: a session restored
   /// before then is given it again (`Session.resume_setup`).
   setup?: string;
-  /// Where the community is hosted now, once its log moved it from the
-  /// server its key names (space 0 there), or where it was joined, for a
-  /// key naming a hub and space (`{host}!{space}`): opened there by a
-  /// connection that only signs in, as a conversation hosted elsewhere is.
-  at?: { host: string; space: string };
 }
 
 /// An entry of the server list every device of the account shares (the
@@ -285,13 +276,6 @@ export interface SavedSpace {
   /// As in `SavedServer`.
   inherit?: string;
   inheritNames?: string;
-  via?: { intent: string; places: string[] };
-  /// Where the conversation is hosted now, once its log moved it from the
-  /// server and space its key names; its key stays as it was.
-  at?: { host: string; space: string };
-  /// The replica this account's home keeps of it, while it is hosted on
-  /// another server: read from there when that server can't be reached.
-  replica?: { host: string; space: string };
   /// How long its messages are to stay, in seconds, where this account wants
   /// every new direct conversation to have a timer: until one is set in it.
   timer?: number;

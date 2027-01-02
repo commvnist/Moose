@@ -1,0 +1,60 @@
+{
+  "now": 1798891230,
+  "written": 1798891200,
+  "backup": 1798844400,
+  "stale": true,
+  "backupFailed": {
+    "at": 1798848000,
+    "reason": "disk-full"
+  },
+  "copyFailed": {
+    "at": 1798761600,
+    "reason": "unreachable"
+  },
+  "runs": "1.0.0",
+  "newer": "1.2.0",
+  "updatesAtNight": true,
+  "updateFailed": {
+    "at": 1798774500,
+    "version": "1.1.0"
+  },
+  "updateStuck": 1798687800,
+  "undone": 1798704000,
+  "goesOnAt": [],
+  "gap": null,
+  "diskUsed": 93,
+  "libraryUsed": 0,
+  "libraryMost": 0,
+  "copied": 1798758000,
+  "away": false,
+  "nightly": true,
+  "encrypted": true,
+  "backupAt": "",
+  "backupWeeks": 8,
+  "calls": "",
+  "held": false,
+  "notice": false,
+  "blindSince": 1798515000,
+  "offer": "1.2.0",
+  "offerDue": 1799033400,
+  "updateDays": 3,
+  "callNights": 2,
+  "hears": true,
+  "backupAsked": false,
+  "updateAsked": false,
+  "askedNothing": 1798601400,
+  "certificateEnds": 1800417600,
+  "backupEvery": 1,
+  "backupRests": 5,
+  "copyEvery": 6,
+  "updateAt": "03:30",
+  "moved": false,
+  "changing": null,
+  "ill": {
+    "since": 1798880400,
+    "what": "https"
+  },
+  "quietSince": 0,
+  "releaseHides": "1.3.0",
+  "releaseMissing": "1.0.0"
+}

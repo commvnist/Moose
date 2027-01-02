@@ -4,106 +4,17 @@ use moose_e2ee::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 use moose_proto::v1::client_frame::Request;
-use moose_proto::v1::community_entry::Change;
 
 use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
-    ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FROM, GRANT, GRANT_HEADER, HEADER, HERE,
-    LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, ROOM, SPACE, SUBSCRIPTION, TOKEN,
-    status_tag,
+    ADDRESS, BEARER, BLOB, CLAIMS, DOOR, LIVEKIT, NOW, PART, PARTICIPANT, ROOM, SPACE,
+    SUBSCRIPTION, TOKEN, status_tag,
 };
 
 /// The key of a browser, from RFC 8291's example.
 const BROWSER_KEY: &str =
     "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
-
-pub fn peer() -> Seeds {
-    let signature = B64.encode([1; 64]);
-    let moved = pb::CommunityEntry {
-        sequence: 4,
-        previous_hash: vec![1; 32],
-        author: people()[0].id(),
-        created_at: NOW,
-        change: Some(pb::community_entry::Change::HubMove(pb::HubMove {
-            to_domain: "other.example".into(),
-            space: 5,
-            reason: pb::MoveReason::Failover as i32,
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    let grant = pb::CopyGrant {
-        hub: FROM.into(),
-        space: SPACE,
-        to: HERE.into(),
-        expires: 60,
-        member: people()[0].id(),
-    }
-    .encode_to_vec();
-    let signed_grant = pb::Signed {
-        body: grant.clone(),
-        signature: vec![1; 64],
-        second: Vec::new(),
-    }
-    .encode_to_vec();
-    let card = pb::ServerCard {
-        domain: FROM.into(),
-        server_key: people()[0].id(),
-        networks: vec![NETWORK.into()],
-        ..Default::default()
-    };
-    let list = pb::Network {
-        id: NETWORK.into(),
-        servers: vec![HERE.into(), FROM.into()],
-        version: 3,
-    };
-    vec![
-        (
-            "grant",
-            input(
-                &[],
-                &[
-                    (GRANT, grant.clone()),
-                    (GRANT_HEADER, B64.encode(signed_grant).into()),
-                ],
-            ),
-        ),
-        (
-            "door",
-            input(&[], &[(DOOR, b"0123456789abcdef0123456789abcdef")]),
-        ),
-        (
-            "card",
-            input(
-                &[],
-                &[(CARD, card.encode_to_vec()), (LIST, list.encode_to_vec())],
-            ),
-        ),
-        (
-            "header",
-            input(
-                &[],
-                &[(HEADER, format!("other.example:8443 now {signature}"))],
-            ),
-        ),
-        ("failover", input(&[], &[(FAILOVER, moved.encode_to_vec())])),
-        (
-            "addresses",
-            input(
-                &[],
-                &[
-                    (ADDRESS, vec![93, 184, 215, 14]),
-                    (ADDRESS, vec![100, 64, 0, 1]),
-                    (
-                        ADDRESS,
-                        vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                    ),
-                ],
-            ),
-        ),
-    ]
-}
 
 pub fn http_in() -> Seeds {
     let claims = serde_json::json!({
@@ -138,6 +49,21 @@ pub fn http_in() -> Seeds {
                     (BEARER, format!("Bearer {}", B64.encode([1; 32]))),
                     (PARTICIPANT, participant.to_string()),
                     (BLOB, "0123456789abcdef".repeat(2)),
+                    (DOOR, "0123456789abcdef".repeat(2)),
+                ],
+            ),
+        ),
+        (
+            "addresses",
+            input(
+                &[],
+                &[
+                    (ADDRESS, vec![93, 184, 215, 14]),
+                    (ADDRESS, vec![100, 64, 0, 1]),
+                    (
+                        ADDRESS,
+                        vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    ),
                 ],
             ),
         ),
@@ -195,28 +121,5 @@ pub fn client_frame() -> Seeds {
         ),
         // A last byte of `kept` that holds one bit.
         ("statuses", input(&[], &[(0, frame(get).encode_to_vec())])),
-    ]
-}
-
-pub fn copy() -> Seeds {
-    let change = |change| {
-        let entry = pb::CommunityEntry {
-            change: Some(change),
-            ..Default::default()
-        };
-        entry.encode_to_vec()
-    };
-    let moved = change(Change::HubMove(pb::HubMove {
-        to_domain: HERE.into(),
-        space: 9,
-        ..Default::default()
-    }));
-    let left = change(Change::Leave(pb::Leave {}));
-    vec![
-        (
-            "moved",
-            input(&[20], &[(0, moved.clone()), (2, left.clone())]),
-        ),
-        ("full", input(&[3], &[(1, left), (0, moved)])),
     ]
 }

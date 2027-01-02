@@ -567,17 +567,16 @@ async fn an_endless_answer_from_a_member_s_home_is_read_no_further_than_an_answe
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let home = format!("localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, answering).await.unwrap() });
     let (server, bea, mut at_bea) = founded_with(|c| {
         c.group_mode = GroupMode::PerChannel;
-        let home = moose_core::address::Host::parse("home.example").unwrap();
-        c.peer_origins.insert(home, origin.parse().unwrap());
+        c.push_any_endpoint = true;
     })
     .await;
     change(&mut at_bea, &bea, invite(b"welcome")).await;
     let erin = Person::new();
-    let document = erin.document_at("erin@home.example", 1);
+    let document = erin.document_at(&format!("erin@{home}"), 1);
     let (mut at_erin, _) = Client::login_with(&server, &erin, document.clone()).await;
     let joined = Change::Join(pb::Join {
         invite_code: b"welcome".to_vec(),

@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import { PEERS, PORT, originsOf } from "../playwright.config";
+import { PORT } from "../playwright.config";
 import { holdsVersion, itemsOf, mayDeleteReported, type LibraryNote, type NotedFile, type ReportedNote } from "../src/shared/library";
 import type { ChatMessage } from "../src/shared/protocol";
 import { fold } from "../src/shared/rich";
@@ -190,7 +190,6 @@ async function startServer(): Promise<ChildProcess> {
       MOOSE_WEB_ORIGIN: ORIGIN,
       MOOSE_WEB_DIR: "dist",
       MOOSE_MEDIA_DIR: media,
-      MOOSE_PEER_ORIGINS: `${PEERS},${originsOf([{ domain: "localhost", port: AT }])}`,
     },
     stdio: "ignore",
   });

@@ -6,7 +6,7 @@ import type { Badge, ChatMessage, HomeScreen } from "../shared/protocol";
 import { numberOf } from "../shared/rich";
 import { channelPlace, isMuted } from "../shared/levels";
 import type { ReadMarks } from "../shared/store";
-import { conns, findSpace, saved, sessionIn, active, atHome, selected, judged } from "./state";
+import { conns, findSpace, saved, active, atHome, selected, judged } from "./state";
 import { type Keeper, type Space, type Unsettled, serverNow } from "./conn";
 import { blocked } from "./people";
 import { hub } from "./hub";
@@ -118,7 +118,7 @@ export function badges(place: string, k: Keeper): { channels: Record<number, Bad
   const me = k.screen.view?.me;
   const marks = me ? marksOf(place, k) : null;
   if (!me || !marks) return out;
-  const session = k.screen.view?.community ? sessionIn(k) : null;
+  const session = k.screen.view?.community ? k.session : null;
   const now = Date.now();
   // A conversation's own mute is shown on its row (`conversationBadge`).
   const all = conns.has(place) && isMuted(doors.notices.placesNow().get(place), now);

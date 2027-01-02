@@ -165,21 +165,11 @@ const JOINS_AGAIN_MS: u64 = 11_000;
 const JOINS_AGAIN: usize = 3;
 /// How long at most a change of a group waits where the server says how long.
 const NOT_BEFORE_MOST_MS: u64 = 60_000;
-/// How long a member's grant to copy a conversation for a move runs: as
-/// long as a copy is kept waiting for its move, a day short of the most a
-/// server takes (`GRANT_FOR` there), for clocks that differ.
-const COPY_GRANT_SECONDS: u64 = 7 * 24 * 3600;
-/// How long to wait before opening again a conversation being moved here.
-const MOVING_RETRY_MS: u64 = 1_000;
-/// How often a text is offered in a row to a server that says that the
-/// conversation left it. The move is on its way to this device then, and
-/// takes the text along; one that never comes is no reason to wait. The
-/// first ten go within seconds, each other one a minute later (asking.rs).
-const LEFT_TRIES: u8 = 12;
+/// How long to wait before keys go again that the server failed at.
+const KEYS_RETRY_MS: u64 = 1_000;
 /// How often in a row keys, or a request for some, go again that the server
 /// failed at: the texts behind them wait meanwhile.
 const KEYS_TRIES: u8 = 3;
-const STILL_MOVING: &str = "The server is still taking this over from another one. What you do here waits, and goes once it is done.";
 /// The longest an upload in parts waits for a place before trying again.
 const PARTS_REFUSED_MAX_WAIT_MS: u64 = 60_000;
 /// A frame the server takes whole: 16 MiB, less room for framing. A
@@ -354,8 +344,6 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 /// carried such a part itself does.
 const LOST_ENTRY_BYTES: usize = moose_core::community::MAX_ENTRY_BYTES - 512;
 
-/// A text or change sent while reading a replica ([`Engine::read_at`]).
-const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 const BOT_NOT_IN: &str = "That bot can't read this channel yet. Try again in a moment. If it still can't, its program may not be running.";
 const REMOVED: &str = "You're no longer a member of this community.";
 /// Why what waits in a channel that went away isn't sent.
@@ -499,48 +487,9 @@ pub enum Event {
     SpaceCreated { space: u64 },
     /// The server refused [`Engine::create_space`]: the person sees why.
     SpaceRefused { message: String },
-    /// This conversation's log names another hub: `domain`, where it is
-    /// space `space`. Nothing more is taken from this server; follow it
-    /// with [`Engine::move_to`] and open it there.
-    Moved { domain: String, space: u64 },
-    /// The community this device is joining moved to another hub:
-    /// `domain`, where it is space `space`, which takes its invites.
-    /// Nothing more is sent here; join again there, with the same intent.
-    JoinMoved { domain: String, space: u64 },
-    /// The server this conversation was followed at gave way to the side
-    /// of a split a failover settled: the engine now follows `domain`,
-    /// where it is space `space`, with that side's log, and sends again
-    /// what the split dropped. Open it on that server's connection.
-    Superseded { domain: String, space: u64 },
-    /// How far this server's copy of the conversation `space` at `from`
-    /// has got ([`Engine::ask_move`]); `to` is its space here.
-    MoveProgress {
-        from: String,
-        space: u64,
-        stage: MoveStage,
-        to: u64,
-    },
-    /// How far this server's replica of the conversation `space` at
-    /// `from` has got ([`Engine::ask_replica`]); `to` is its space here.
-    /// `Moved` when the conversation is hosted here: nothing to keep.
-    ReplicaProgress {
-        from: String,
-        space: u64,
-        stage: MoveStage,
-        to: u64,
-    },
-    /// This server keeps no replica of the conversation `space` at
-    /// `from` ([`Engine::ask_replica`]): `message` says why.
-    ReplicaRefused {
-        from: String,
-        space: u64,
-        message: String,
-    },
-    /// A move was refused: by the server asked for a copy
-    /// ([`Engine::ask_move`]), or by the hub ([`Engine::move_hub`]).
-    /// `again` when asking again shortly may succeed (the copy wasn't
-    /// complete yet).
-    MoveRefused { message: String, again: bool },
+    /// The log goes on with its other side: the engine follows that now, and
+    /// sends again what was on this one alone.
+    Superseded,
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
@@ -731,9 +680,8 @@ pub enum Event {
         sets: Vec<pb::UnfinishedSet>,
     },
     /// The server refused this device's `SetWake`, saying why: it gives
-    /// this device no wakes until it connects again, or `again`, until the
-    /// space's move there has landed.
-    WakeRefused { message: String, again: bool },
+    /// this device no wakes until it connects again.
+    WakeRefused { message: String },
     /// The open reports this device holds, newest first, each opened and
     /// checked ([`Engine::fetch_reports`]).
     Reports(Vec<Report>),
@@ -745,16 +693,6 @@ pub enum Event {
         reached: usize,
         moderators: usize,
     },
-}
-
-/// How far a copy for a move has got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MoveStage {
-    Copying,
-    /// Complete: the move may be signed.
-    Ready,
-    /// The move landed: the server serves the conversation.
-    Moved,
 }
 
 /// What head gossip found.
@@ -1054,22 +992,6 @@ enum Pending {
         index: usize,
     },
     CreateSpace,
-    /// A copy of the conversation `space` at `from`, for a move here.
-    MoveSpace {
-        from: String,
-        space: u64,
-    },
-    /// A replica of the conversation `space` at `from`.
-    KeepReplica {
-        from: String,
-        space: u64,
-    },
-    /// Other members' reachability reports, for a failover reporting the
-    /// hub out of reach since `since` (Unix seconds).
-    GatherReports {
-        since: u64,
-    },
-    LeaveReport,
     /// Asked only so the connection isn't closed as idle; its answer
     /// changes nothing.
     KeepOpen,
@@ -1091,11 +1013,6 @@ enum Pending {
     OwnKeys,
     /// The server's log, back to where it parts from this one ([`split`]).
     Split,
-    /// Where the copy's log ends, to fail over to it with these reports.
-    CopyHead {
-        since: u64,
-        reports: Vec<Signed>,
-    },
     Attestations,
     Attest(Signed),
     Presence,
@@ -1777,16 +1694,6 @@ fn may_lack_key(group: &Group, channel: Id, m: &pb::StoredMessage) -> bool {
         && !group.holds_confirmed_key(channel, m.epoch)
 }
 
-/// Where a log splits whose other side starts with the entry `sequence`:
-/// the index of the last entry both sides have, and the one this log has to
-/// reach to be judged, which is one more where it must hold what was
-/// `refused`. None for a sequence no log on this device could reach.
-fn split_at<N: TryFrom<u64>>(sequence: u64, refused: bool) -> Option<(N, N)> {
-    let base = sequence.checked_sub(1)?;
-    let reaches = base + u64::from(refused);
-    Some((N::try_from(base).ok()?, N::try_from(reaches).ok()?))
-}
-
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
     if early.len() == MAX_EARLY {
         early.remove(0);
@@ -1943,11 +1850,6 @@ pub fn benchmark_join(
     })
 }
 
-/// How long after the hub was lost a refused failover is tried again by
-/// itself, and how often ([`Engine::fail_over_again`]).
-const FAILOVER_SOON_SECONDS: u64 = moose_core::community::FAILOVER_AFTER_SECONDS + 10 * 60;
-const FAILOVER_RETRY_MS: u64 = 60_000;
-
 /// A server's frame. Every number the engine takes from a server comes in one,
 /// so none is so high that counting on from it goes wrong.
 fn server_frame(bytes: &[u8]) -> Result<pb::ServerFrame, ClientError> {
@@ -1956,27 +1858,10 @@ fn server_frame(bytes: &[u8]) -> Result<pb::ServerFrame, ClientError> {
     within.then_some(frame).ok_or(ClientError::Malformed)
 }
 
-/// Whether `entry` is a failover move ([`Engine::fail_over`]).
+/// Whether `entry` is a failover move.
 fn is_failover(entry: &Signed) -> bool {
     matches!(decode_entry(entry).and_then(|e| e.change),
         Some(Change::HubMove(m)) if m.reason == pb::MoveReason::Failover as i32)
-}
-
-/// The hub a failover move, `entry`, left, as its signer's own report
-/// names it.
-fn left_by_failover(entry: &Signed) -> Option<String> {
-    let (e, author) = moose_core::community::open_entry(entry).ok()?;
-    let Some(Change::HubMove(m)) = e.change else {
-        return None;
-    };
-    if m.reason != pb::MoveReason::Failover as i32 {
-        return None;
-    }
-    m.reachability.iter().find_map(|r| {
-        let report = pb::Reachability::decode(r.body.as_slice()).ok()?;
-        let hub = moose_core::address::Host::parse(&report.hub).ok()?;
-        (report.member == author.to_vec()).then(|| hub.to_string())
-    })
 }
 
 /// An entry's content, decoded without checking its signature: only for

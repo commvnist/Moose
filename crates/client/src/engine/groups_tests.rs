@@ -294,15 +294,11 @@ fn a_text_of_the_epoch_before_is_read_after_the_group_moved_on() {
 }
 
 #[test]
-fn a_replica_waits_and_a_commit_not_looked_through_is_looked_at() {
+fn a_commit_not_looked_through_is_looked_at() {
     let (mut r, _) = four();
     let slot = r.channel;
     r.e.slots_mut().entry(slot).or_default();
     said(&mut r);
-    r.e.set_reading(Some(("hub.example".into(), 1)));
-    r.e.outside(slot);
-    assert_eq!(said(&mut r), <[String; 0]>::default());
-    r.e.set_reading(None);
     let hash = [1; 32];
     *r.e.slots_mut().get_mut(&slot).unwrap().out_at_mut() = Some(OutAt { epoch: 3, hash });
     r.e.outside(slot);

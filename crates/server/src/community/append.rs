@@ -20,7 +20,7 @@ use crate::allowances::{Allowance, Wait, What};
 
 use super::{
     ApiError, CommunityService, Failure, PendingAppend, ServerError, Stamp, gone_from, own_devices,
-    record_presence, refused, store_key_packages, store_replica_servers,
+    record_presence, refused, store_key_packages,
 };
 
 const BAN_PREFIX_DAYS: i32 = 30;
@@ -365,19 +365,6 @@ impl CommunityService {
                 }
                 if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
                     record_presence(tx, self.space, author, ip).await?;
-                }
-            }
-            // The servers named to keep copies, as an index for network
-            // peers asking which to copy: none once it moved away. This
-            // server's community (space 0) has no row to index; peers are
-            // answered from its state (network.rs).
-            Effect::ReplicasChanged | Effect::HubMoved(_) if self.space != 0 => {
-                sqlx::query("DELETE FROM space_replicas WHERE space = $1")
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                if matches!(applied.effect, Effect::ReplicasChanged) {
-                    store_replica_servers(tx, self.space, &next.replica_servers).await?;
                 }
             }
             Effect::MessageDeleted {

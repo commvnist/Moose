@@ -22,7 +22,6 @@ import { MutedMark, placeRow } from "../PlaceMenu";
 import { SetupCard } from "../Setup";
 import { openedLink } from "../KeyDoubts";
 import type { ConversationTab, HomeScreen, Screen } from "../shared/protocol";
-import { ConversationServer } from "../conversation/MoveConversation";
 import { StartGroup } from "../group/StartGroup";
 import { Count, plural } from "../counts";
 import { outOf, ConversationPane } from "../conversation/ConversationPane";
@@ -149,14 +148,6 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       )}
       {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} />}
       {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
-      {open?.reading && !open.gone && (
-        <div className="banner" role="status">
-          {open.reading} can't be reached, so this is the history{" "}
-          {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
-          {open.reading} is back.
-        </div>
-      )}
-      {open && <ConversationServer key={open.key} conversation={open} waits={screen.moveWaits} over />}
     </>
   );
   return (
@@ -266,7 +257,6 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
               contacts={screen.contacts}
               friends={home.friends}
               banners={banners}
-              moveWaits={screen.moveWaits}
             />
           ) : (
             <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />

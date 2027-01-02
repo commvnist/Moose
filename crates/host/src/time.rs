@@ -120,6 +120,14 @@ impl Moment {
             time.next()??,
         )
     }
+    /// "Fri, 01 Jan 2027 14:03:12 GMT", as web servers have it.
+    pub fn from_http(text: &str) -> Option<Moment> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let [_, date, month, year, time, "GMT"] = words[..] else {
+            return None;
+        };
+        Moment::from_certificate(&format!("{month} {date} {time} {year} GMT"))
+    }
     /// For people: 1 Jan 2027 at 14:03 UTC
     pub fn words(self) -> String {
         let (year, month, date, hour, minute, _) = self.parts();
@@ -179,6 +187,10 @@ mod tests {
         );
         assert_eq!(
             Moment::from_certificate("Jan  1 14:03:12 2027 GMT"),
+            Some(Moment(1_798_812_192))
+        );
+        assert_eq!(
+            Moment::from_http("Fri, 01 Jan 2027 14:03:12 GMT"),
             Some(Moment(1_798_812_192))
         );
     }

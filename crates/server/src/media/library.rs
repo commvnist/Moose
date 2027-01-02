@@ -41,18 +41,13 @@ impl Libraries {
         low
     }
 
-    /// The bytes that the files of the library `channels` of `space` count
-    /// against the cap.
-    pub async fn used(
-        tx: &mut PgConnection,
-        space: i64,
-        channels: &[i64],
-    ) -> Result<u64, ServerError> {
+    /// The bytes that the files of the library `channels` count against the
+    /// cap.
+    pub async fn used(tx: &mut PgConnection, channels: &[i64]) -> Result<u64, ServerError> {
         let used: i64 = sqlx::query_scalar(
             "SELECT coalesce(sum(size), 0)::bigint FROM blobs
-             WHERE space = $1 AND channel = ANY($2) AND NOT removed AND NOT doomed",
+             WHERE space = 0 AND channel = ANY($1) AND NOT removed AND NOT doomed",
         )
-        .bind(space)
         .bind(channels)
         .fetch_one(tx)
         .await?;
@@ -60,29 +55,17 @@ impl Libraries {
     }
 }
 
-/// The library channels of every community that lives here, by space.
-pub(super) async fn places(app: &App) -> Result<Vec<(i64, Vec<i64>)>, ServerError> {
-    app.spaces.load_communities().await?;
-    let mut places = Vec::new();
-    let beside = app.spaces.communities().await;
-    for community in std::iter::once(&app.community).chain(&beside) {
-        let channels = community.library_ids().await;
-        if !channels.is_empty() {
-            let channels = channels.into_iter().map(|c| c as i64).collect();
-            places.push((community.space() as i64, channels));
-        }
-    }
-    Ok(places)
+/// The library channels of the community.
+pub(super) async fn channels(app: &App) -> Vec<i64> {
+    let channels = app.community.library_ids().await;
+    channels.into_iter().map(|c| c as i64).collect()
 }
 
 /// What libraries here hold, and may hold, in bytes.
 pub(crate) async fn usage(app: &App) -> Result<(u64, u64), ServerError> {
-    let places = places(app).await?;
+    let channels = channels(app).await;
     let mut conn = app.pool.acquire().await?;
-    let mut used = 0;
-    for (space, channels) in places {
-        used += Libraries::used(&mut conn, space, &channels).await?;
-    }
+    let used = Libraries::used(&mut conn, &channels).await?;
     Ok((used, Libraries::most(app.media.cap)))
 }
 

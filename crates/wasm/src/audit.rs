@@ -785,15 +785,10 @@ fn describe(
             "devices",
             vec![say("got their key here tied to an account")],
         ),
-        Change::HubMove(c) => line(
-            "community",
-            vec![say("moved this to the server "), Name(c.to_domain)],
-        ),
-        Change::ReplicaSet(_) => line("community", vec![say("changed which servers keep copies")]),
-        Change::LostBranch(_) => line(
-            "community",
-            vec![say("carried over what changed during a split")],
-        ),
+        // No log takes one.
+        Change::HubMove(_) | Change::ReplicaSet(_) | Change::LostBranch(_) => {
+            line("community", vec![say("changed the community's server")])
+        }
     }
 }
 

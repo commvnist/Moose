@@ -155,10 +155,10 @@ export function Conversation({
   title?: string;
   /// A conversation's call under way.
   call?: ConversationCall | null;
-  /// Its server is gone, or can't be reached (its history is read from a
-  /// copy), another conversation replaced it, this account is no longer
-  /// or not yet in it, or blocked the other person: nothing can be sent.
-  readOnly?: "gone" | "reading" | "replaced" | "removed" | "waiting" | "refused" | "blocked" | null;
+  /// Its server is gone, another conversation replaced it, this account is
+  /// no longer or not yet in it, or blocked the other person: nothing can be
+  /// sent.
+  readOnly?: "gone" | "replaced" | "removed" | "waiting" | "refused" | "blocked" | null;
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
@@ -1173,8 +1173,6 @@ export function Conversation({
                   ? `You blocked ${title}`
                 : readOnly === "gone"
                   ? "Its server is gone"
-                  : readOnly === "reading"
-                    ? "Its server can't be reached"
                     : held
                       ? "Paused: read the notice above"
                       : threadGone

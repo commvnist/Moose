@@ -18,9 +18,8 @@ import type {
 } from "../shared/protocol";
 import type { LibraryNote } from "../shared/library";
 import type { FileInfo } from "../shared/protocol/files";
-import { serverName } from "../shared/links";
 import { numberOf } from "../shared/rich";
-import type { KeptMessage, SavedServer, SavedSpace, SearchHit } from "../shared/store";
+import type { KeptMessage, SearchHit } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Answer as PostsAnswer } from "../forum";
 import type { ThreadAnswer, ThreadReading } from "../thread";
@@ -38,8 +37,6 @@ export interface Wakeful {
   wakeAsked?: "due" | WakeLevel | "failed";
   /// What the latest ask told: the level, and the chosen places as JSON.
   wakeTold?: { level: string; places: string };
-  /// How often it was refused there for a move that hadn't landed yet.
-  wakeTries?: number;
   /// The name last kept for its pushes.
   wakeName?: string;
 }
@@ -111,8 +108,6 @@ export interface Conn extends Wakeful {
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
   creating: { resolve: (space: string) => void; reject: (e: Problem) => void }[];
-  /// Copies asked for, for a move here, answered in order.
-  moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   marked?: boolean;
   keptShown?: Promise<void>;
@@ -120,25 +115,8 @@ export interface Conn extends Wakeful {
   /// Signed in with a member key (its community's), so it hosts no
   /// conversations: those go on a connection signed in with the identity.
   member: boolean;
-  /// For a connection to another server than its community's own, signed
-  /// in with that community's member key (`memberConns`): the community's
-  /// key. Null otherwise.
-  via: string | null;
-  /// This server's community, where its log moved it to another server
-  /// or it was joined at one (`SavedServer.at`): its session runs on that
-  /// server's connection, and `session` (if any) only signs in, for the
-  /// conversations hosted here.
-  community: Space | null;
-  /// Where this server was asked where its copy of a community is, for a
-  /// move there, answered in order.
-  keeping: { from: string; space: string; done: (answer: ReplicaAnswer) => void }[];
-  /// Moves to this server under way: it stays open for them, also between
-  /// two questions.
-  movesHere: number;
   /// The thread the page shows, by its first message.
   thread: OpenThread | null;
-  /// A move of this community signed and not yet landed or refused.
-  moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
 }
 
 export interface OpenThread {
@@ -151,10 +129,6 @@ export interface OpenThread {
   /// Its server, asked for it, had it no more.
   missing?: boolean;
 }
-
-export type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: "replicaRefused" }>;
-
-export type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
 
 /// A conversation's session, on its host's connection.
 export interface Space extends Wakeful {
@@ -174,13 +148,7 @@ export interface Space extends Wakeful {
     | "gone"
     | "replaced"
     | "host"
-    | "moveTo"
-    | "homes"
-    | "keptAtHome"
-    | "network"
-    | "reading"
     | "keyChange"
-    | "readFrom"
     | "joining"
     | "invited"
     | "people"
@@ -223,15 +191,6 @@ export interface Space extends Wakeful {
   renamable: boolean;
   /// Its timer was asked for in this session (`setTimerOnce`).
   timing: boolean;
-  /// A move of this conversation signed and not yet landed or refused.
-  moving: ((refused: { message: string; again: boolean } | null) => void) | null;
-  /// For a community's session hosted at another server than its key's
-  /// (`Conn.community`): that key, whose tab shows it; null for a
-  /// conversation.
-  of: string | null;
-  /// Read from the replica at `host` (its connection's) while its hub,
-  /// this host and space, can't be reached.
-  reading: { host: string; space: string } | null;
 }
 
 /// A community's or conversation's session, as its kept messages need it.
@@ -337,14 +296,9 @@ export type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
-  | { type: "wakeRefused"; message: string; again: boolean }
-  | { type: "moved"; domain: string; space: string }
-  | { type: "joinMoved"; domain: string; space: string }
-  | { type: "superseded"; domain: string; space: string }
-  | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
-  | { type: "moveRefused"; message: string; again: boolean }
-  | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
-  | { type: "replicaRefused"; from: string; space: string; message: string }
+  | { type: "wakeRefused"; message: string }
+  /// The log goes on with its other side, which this session follows now.
+  | { type: "superseded" }
   | ({ type: "hostState"; needsOwner?: boolean } & HostState)
   | { type: "inboxChanged" }
   | { type: "changed" }
@@ -447,12 +401,6 @@ export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "
   deletion: NonNullable<ChatMessage["deletion"]> | null;
 };
 
-/// Where conversation `s`'s hub is: the server and space of its
-/// connection, unless it is read from a replica.
-export function hubOf(s: Space): { host: string; space: string } {
-  return s.reading ?? { host: s.host, space: s.space };
-}
-
 /// The server's time (Unix seconds), by which messages are stamped: this
 /// device's clock may be wrong.
 export const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
@@ -476,50 +424,9 @@ export function numbered(k: Keeper, h: SearchHit, m: KeptMessage): true {
   return true;
 }
 
-/// Whether conversation `s` is read from a replica, and sends nothing.
-export function readOnly(s: Space): boolean {
-  return s.reading !== null;
-}
-
-/// Whether `s` is `c`'s own community, handed over to be read from a copy
-/// (`readCommunityFromCopy`) with none read yet. Its session signs in by
-/// itself, so it can do nothing on `c`, which is signed in already.
-export function onItsOwn(c: Conn, s: Space): boolean {
-  return c.community === s && s.host === c.host && s.space === "0";
-}
-
-/// The session following `c`'s community: where it is hosted elsewhere
-/// (`Conn.community`), that one's; else `c`'s own.
-export function engineOf(c: Conn): Session | null {
-  return c.community ? c.community.session : c.session;
-}
-
-/// The engines on `c`: its own, and its conversations'. Its own community,
-/// handed over to be read from a copy with none read yet (`onItsOwn`), is
-/// left out: it is in the same space as `c`'s own engine, so it would
-/// answer the server's sign-in a second time, and it signs in again once
-/// handed back (`returnCommunity`).
+/// The engines on `c`: its own, and its conversations'.
 export function sessionsOf(c: Conn): Session[] {
-  const spaces = [...c.spaces.values()].filter((s) => !onItsOwn(c, s));
-  return [c.session, ...spaces.map((s) => s.session)].filter((s) => s !== null);
+  return [c.session, ...[...c.spaces.values()].map((s) => s.session)].filter((s) => s !== null);
 }
-
-/// The place `s` is known by in what is saved: a community's is its host.
-export const keptAs = (s: Space) => s.of ?? s.key;
 
 export const awaitsMuch = (c: Conn) => sessionsOf(c).some((session) => session.awaits_much());
-
-/// Notes that the server `here` sent the join of `kept` on to `there`. False,
-/// with nothing noted any more, where it was at `there` before: two servers
-/// that name each other would have it go to and fro without end.
-export function sentOn(kept: SavedServer | SavedSpace, here: { host: string; space: string }, there: { host: string; space: string }): boolean {
-  const intent = kept.intent ?? "";
-  const places = [...(kept.via?.intent === intent ? kept.via.places : []), `${here.host}/${here.space}`];
-  delete kept.via;
-  if (places.includes(`${there.host}/${there.space}`)) return false;
-  kept.via = { intent, places };
-  return true;
-}
-
-export const eachSaysTheOther = (one: string, other: string, what: string) =>
-  `${serverName(one)} and ${serverName(other)} each say that this ${what} is at the other one, so it can't be joined now. One of them may have been put back to an older state. Try again in a few minutes, and if it stays like this, tell somebody who is in it.`;

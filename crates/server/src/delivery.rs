@@ -11,10 +11,9 @@
 //! Writes that order a group (a commit, a message) take their space's lock
 //! and send their event under it, so every device connected to one process
 //! receives a space's commits and messages in the order they were stored,
-//! and a space's message ids are stored in order, which the copies that
-//! read them by id go by. Spaces don't wait for each other. A device waits
-//! for a commit before opening a message sealed past its epoch, and opens
-//! one sealed before a commit it has already taken in.
+//! and a space's message ids are stored in order. Spaces don't wait for each
+//! other. A device waits for a commit before opening a message sealed past
+//! its epoch, and opens one sealed before a commit it has already taken in.
 
 pub(crate) mod ended;
 #[doc(hidden)]
@@ -31,7 +30,6 @@ use moose_log::wait;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
@@ -474,24 +472,10 @@ fn not_found(what: &str) -> ApiError {
     ApiError::new(ErrorCode::NotFound, format!("No {what} is available."))
 }
 
-/// Whether message `m`, deleted here, may be one sent again after a failover of
-/// the last half year, which a copy that hasn't read it yet has, or has set
-/// aside, under the id the hub before gave it (aside.rs): its place stays that
-/// long, as [`DELETED_SENDS_DAYS`] has it, for its send id tells such a copy
-/// that it is gone.
-macro_rules! may_be_aside {
-    () => {
-        "(m.send_id IS NOT NULL AND EXISTS (
-             SELECT 1 FROM takeovers k
-             WHERE k.space = m.space AND k.first <= m.id AND k.at > now() - interval '180 days'))"
-    };
-}
-const _: () = assert!(DELETED_SENDS_DAYS == 180);
-
 /// Deletes message `id` of `channel` in `space`, and the replies in the
 /// thread it roots: what a DeleteMessage entry deletes, live or replayed.
-/// Those whose places stay, as [`clear_deleted`] has it, are in no channel any
-/// more: nobody replies to them, and a copy knows that a moderator deleted them.
+/// The space's newest keeps its place, as [`clear_deleted`] has it, in no
+/// channel any more: nobody replies to it.
 /// An entry that names no message deletes nothing: messages in no thread have
 /// thread 0, and what is in no channel, channel 0.
 pub(crate) async fn delete_message(
@@ -504,7 +488,6 @@ pub(crate) async fn delete_message(
     let Some(id) = moose_log::community::message_number(message_id).filter(|_| channel > 0) else {
         return Ok(());
     };
-    crate::aside::delete_thread(&mut *conn, space, channel, id).await?;
     // Locking the root first makes a reply being stored under it (which
     // holds it FOR SHARE) commit before the DELETE, whose statement then
     // sees it; a reply after that finds no root.
@@ -517,13 +500,11 @@ pub(crate) async fn delete_message(
     // A version goes with the files added to it later. Read after it is
     // locked, which one being added waits for.
     let additions = crate::media::sets::additions(&mut *conn, space, channel, id).await?;
-    sqlx::query(concat!(
+    sqlx::query(
         "WITH stays AS MATERIALIZED (
-             SELECT id FROM messages m
+             SELECT id FROM messages
              WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3 OR id = ANY($4))
-               AND (id = (SELECT max(id) FROM messages WHERE space = $1) OR ",
-        may_be_aside!(),
-        ")),
+               AND id = (SELECT max(id) FROM messages WHERE space = $1)),
          kept AS (
              UPDATE messages SET deleted_hash = coalesce(deleted_hash, sha256(envelope)), envelope = '',
                     channel = 0
@@ -541,8 +522,8 @@ pub(crate) async fn delete_message(
          INSERT INTO deleted_sends (space, mark, message, server_time)
          SELECT $1, sha256(int8send($2) || send_id || coalesce(delete_tag, '')), id, server_time
          FROM (SELECT * FROM gone UNION ALL SELECT * FROM kept) WHERE send_id IS NOT NULL
-         ON CONFLICT DO NOTHING"
-    ))
+         ON CONFLICT DO NOTHING",
+    )
     .bind(space)
     .bind(channel)
     .bind(id)
@@ -558,9 +539,7 @@ pub(crate) async fn delete_message(
 /// asker's, signed in). Only that message goes: the replies in a thread it
 /// roots are others'. A message the server knows the sending device of is
 /// deleted by that device's member alone, secret or not. Refused, in words
-/// for them, when one isn't shown to be the sender's. One a failover lost
-/// ([`crate::takeovers::lost`]) goes where it was sent again or a copy set it
-/// aside, which its tag shows, and doesn't come if it is sent again yet.
+/// for them, when one isn't shown to be the sender's.
 pub(crate) async fn delete_own(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -569,85 +548,15 @@ pub(crate) async fn delete_own(
     own: Own<'_>,
 ) -> Result<Gone, Failure> {
     let mut gone = Gone::default();
-    let (named, mut lost) = (deletions.len(), 0);
-    let db = |e: sqlx::Error| Failure::from(ServerError::from(e));
     // In one order, so two at once wait for each other rather than lock up.
-    // No message is 0, which `clear_deleted` takes for all of them: another
-    // server may pass it on.
+    // No message is 0, which `clear_deleted` takes for all of them.
     let mut deletions: Vec<&pb::Deletion> = deletions.iter().filter(|d| d.id != 0).collect();
     deletions.sort_by_key(|d| d.id);
     let deletions: Vec<(&pb::Deletion, [u8; 32])> = (deletions.into_iter())
         .map(|d| (d, moose_log::deletion::tag(&d.secret)))
         .collect();
-    let ids: Vec<i64> = deletions.iter().map(|(d, _)| i(d.id)).collect();
-    let not_here = crate::takeovers::lost(&mut *conn, space, &ids).await?;
-    let (ids, tags): (Vec<i64>, Vec<Vec<u8>>) = (deletions.iter())
-        .filter(|(d, _)| not_here.contains(&i(d.id)))
-        .map(|(d, tag)| (i(d.id), tag.to_vec()))
-        .unzip();
-    // Where each was sent again, by its number. A tag is its sender's to
-    // choose, so one on very many messages is looked for no further.
-    let again: HashMap<i64, i64> = match ids.is_empty() {
-        true => HashMap::new(),
-        false => sqlx::query_as(
-            "SELECT n.id, min(m.id)
-             FROM (SELECT id, tag, coalesce((SELECT min(first) FROM takeovers
-                       WHERE space = $1 AND copied < l.id AND first > l.id), 0) AS since
-                   FROM unnest($3::bigint[], $4::bytea[]) AS l (id, tag)) n
-             CROSS JOIN LATERAL (
-                 SELECT id, space, channel, control OR pins OR deletes IS NOT NULL AS other
-                 FROM messages WHERE delete_tag = n.tag LIMIT 1000) m
-             WHERE m.space = $1 AND m.channel = $2 AND m.id >= n.since AND NOT m.other
-             GROUP BY n.id",
-        )
-        .bind(space)
-        .bind(channel)
-        .bind(&ids)
-        .bind(&tags)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db)?
-        .into_iter()
-        .collect(),
-    };
-    // Those nobody sent again don't come if they are yet.
-    let (gone_ids, gone_tags): (Vec<i64>, Vec<Vec<u8>>) = (ids.into_iter().zip(tags))
-        .filter(|(id, _)| !again.contains_key(id))
-        .unzip();
-    let aside = match own {
-        Own::Copy => deletions.iter().map(|(_, tag)| tag.to_vec()).collect(),
-        _ => gone_tags.clone(),
-    };
-    crate::aside::delete_own(&mut *conn, space, &aside)
-        .await
-        .map_err(db)?;
-    if !gone_ids.is_empty() {
-        sqlx::query(concat!(
-            "INSERT INTO deleted_sends (space, mark, message, server_time)
-             SELECT $1, ",
-            crate::aside::lost_mark!("$2::bigint", "n.tag"),
-            ", n.id, $5 FROM unnest($3::bigint[], $4::bytea[]) AS n (id, tag)
-             ON CONFLICT DO NOTHING"
-        ))
-        .bind(space)
-        .bind(channel)
-        .bind(&gone_ids)
-        .bind(&gone_tags)
-        .bind(i(crate::gateway::now_seconds()))
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
-    }
     for (d, tag) in deletions {
-        let mut id = i(d.id);
-        if not_here.contains(&id) {
-            gone.ids.push(d.id);
-            let Some(again) = again.get(&id) else {
-                lost += 1;
-                continue;
-            };
-            id = *again;
-        }
+        let id = i(d.id);
         // Locked first, as in `delete_message`: a reply being stored under
         // it is then seen below.
         type Found = (Vec<u8>, Option<Vec<u8>>, bool, i64, Option<i64>);
@@ -669,7 +578,6 @@ pub(crate) async fn delete_own(
             Some((device, Some(stored), ..)) => {
                 let shown = stored == tag;
                 match own {
-                    Own::Copy if !shown => continue,
                     _ if !shown => return Err(not_yours().into()),
                     Own::Sealed if !device.is_empty() => {
                         return Err(crate::sealed::signed_in_only().into());
@@ -687,7 +595,6 @@ pub(crate) async fn delete_own(
                 // Sent sealed by an app that gave no tag: nobody can show
                 // it to be theirs.
                 _ if device.is_empty() => continue,
-                Own::Copy => continue,
                 Own::Sealed => return Err(crate::sealed::signed_in_only().into()),
                 Own::Devices { .. } => return Err(not_yours().into()),
             },
@@ -714,8 +621,7 @@ pub(crate) async fn delete_own(
             .map_err(ServerError::from)?;
         let files: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT id FROM blobs
-             WHERE space = $1 AND message = $2 AND uploader = '' AND token_expires <> 0
-               AND space IN (SELECT id FROM spaces WHERE kind <> 0)",
+             WHERE space = $1 AND message = $2 AND uploader = '' AND space <> 0",
         )
         .bind(space)
         .bind(id)
@@ -761,7 +667,6 @@ pub(crate) async fn delete_own(
             });
         }
     }
-    gone.lost = lost > 0 && lost == named;
     Ok(gone)
 }
 
@@ -774,7 +679,7 @@ pub(crate) async fn mark_deleted(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO deleted_sends (space, mark, message, server_time)
-         SELECT space, sha256(int8send(abs(channel)) || send_id || coalesce(delete_tag, '')), abs(id), server_time
+         SELECT space, sha256(int8send(channel) || send_id || coalesce(delete_tag, '')), id, server_time
          FROM messages
          WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
          ON CONFLICT DO NOTHING",
@@ -923,14 +828,12 @@ async fn deleted_before(
     let Some(sealed) = stored_send_id(&[], m) else {
         return Ok(None);
     };
-    let found: Option<(i64, i64)> = sqlx::query_as(concat!(
+    let found: Option<(i64, i64)> = sqlx::query_as(
         "SELECT message, server_time FROM deleted_sends
          WHERE space = $1
-           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4), ",
-        crate::aside::lost_mark!("$2", "nullif($4, '')"),
-        ")
-         LIMIT 1"
-    ))
+           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4))
+         LIMIT 1",
+    )
     .bind(space)
     .bind(i(m.channel))
     .bind(m.send_id.as_slice())
@@ -978,9 +881,6 @@ pub(crate) struct Gone {
     pub ids: Vec<u64>,
     /// How many this very deletion took away.
     pub now: u64,
-    /// Whether a failover lost all of them: nothing is here to take away, but
-    /// copies may hold some, so the deletion is kept for them.
-    pub lost: bool,
     /// The files of the asker's own that went with them, where the file no
     /// longer named them.
     pub files: Vec<crate::shares::Freed>,
@@ -999,9 +899,6 @@ pub(crate) enum Own<'a> {
     },
     /// Sent sealed, by nobody the server knows.
     Sealed,
-    /// Read from the hub a copy is made of, whose word deletes nothing:
-    /// what its secrets don't show stays.
-    Copy,
 }
 
 /// A sealed deletion found nothing to take back.
@@ -1023,12 +920,9 @@ fn not_yours() -> ApiError {
 /// or whose time is over: message `id`, or every one for 0. The envelope and
 /// files go, except while a report of the message is open, whose evidence
 /// they are; the row goes too, unless it roots a thread with replies, or is
-/// the space's newest: wherever the space moves, ids go on from there, and
-/// none is given twice. Closed reports of such a message go first: they
+/// the space's newest: its ids go on from there. Closed reports of such a message go first: they
 /// would list it with nothing left to show. A reply being stored holds its
-/// root, so they are held first: what is deleted next sees that reply. For
-/// long after a failover the place of one sent since stays too
-/// (`may_be_aside`).
+/// root, so they are held first: what is deleted next sees that reply.
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -1050,10 +944,9 @@ pub(crate) async fn clear_deleted(
          WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL
            AND NOT HELD
            AND m.id <> (SELECT max(id) FROM messages WHERE space = $1)
-           AND NOT ASIDE
            AND NOT EXISTS (SELECT 1 FROM messages t
-                           WHERE t.space = m.space AND t.channel IN (m.channel, -m.channel)
-                           AND t.thread = abs(m.id) AND t.thread <> 0
+                           WHERE t.space = m.space AND t.channel = m.channel
+                           AND t.thread = m.id AND t.thread <> 0
                            AND t.deletes IS NULL AND t.deleted_hash IS NULL
                            OFFSET 0)",
         "WITH cleared AS (
@@ -1064,7 +957,6 @@ pub(crate) async fn clear_deleted(
          UPDATE blobs SET message = NULL WHERE space = $1 AND message IN (SELECT id FROM cleared)",
     ] {
         let sql = sql.replace("HELD", crate::reports::HELD);
-        let sql = sql.replace("ASIDE", may_be_aside!());
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(space)
             .bind(id)
@@ -1090,7 +982,7 @@ where
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE messages m SET deleted_hash = sha256(m.envelope)
          WHERE m.space = $1 AND m.id = (SELECT max(id) FROM messages WHERE space = $1)
-           AND m.deleted_hash IS NULL AND abs(m.channel) <> ALL($3) AND {goes}"
+           AND m.deleted_hash IS NULL AND m.channel <> ALL($3) AND {goes}"
     )))
     .bind(space)
     .bind(by)
@@ -1190,12 +1082,12 @@ async fn group_state(
         {
             return Ok(Some((epoch + EPOCHS_APART, 0, start)));
         }
-        return begun_since(community, conn, held).await;
+        return begun_since(conn, held).await;
     }
     let Some((channel_start, of, group_start)) =
         current_segment(conn, sp(community), group).await?
     else {
-        return begun_since(community, conn, held).await;
+        return begun_since(conn, held).await;
     };
     let (epoch, _, start) = held.unwrap_or_default();
     let apart = held.map_or(0, |(epoch, ..)| epoch + EPOCHS_APART);
@@ -1222,14 +1114,13 @@ async fn group_state(
 /// After a backup was put back it may be one that began since the backup: it
 /// begins again past the steps it had then, which devices still hold.
 async fn begun_since(
-    community: &CommunityService,
     conn: &mut sqlx::PgConnection,
     held: Option<(u64, u64, u64)>,
 ) -> Result<Option<(u64, u64, u64)>, ServerError> {
     if held.is_some() {
         return Ok(held);
     }
-    let further = crate::db::steps_lost(conn, sp(community)).await?;
+    let further = crate::db::steps_lost(conn).await?;
     Ok(further.map(|further| (further, 0, 0)))
 }
 
@@ -2072,7 +1963,6 @@ impl Delivery {
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
-        community.refuse_moved().await?;
         // It names the group, which must hold the channel its sender sends in now.
         let Some(group) = named_group(community, c.channel, c.group) else {
             return Err(wrong_frame());
@@ -2339,7 +2229,6 @@ impl Delivery {
         session: &Session,
         a: &pb::AddAnew,
     ) -> Result<(), Failure> {
-        community.refuse_moved().await?;
         let Some(view) = community.group(a.group) else {
             return Err(not_found("group").into());
         };
@@ -2387,7 +2276,6 @@ impl Delivery {
         c: &pb::ClaimCommit,
         now: u64,
     ) -> Result<pb::CommitLease, Failure> {
-        community.refuse_moved().await?;
         let Some(view) = community.group(c.group) else {
             return Err(not_found("group").into());
         };
@@ -2999,7 +2887,6 @@ impl Delivery {
             return Err(ApiError::malformed().into());
         }
         let _gate = community.write_gate().await?;
-        community.refuse_moved().await?;
         // A retry of a message stored before is answered before its tokens
         // and its sender's rights are looked at, which may have changed
         // since: it is stored once, and not called refused. Not a sealed one
@@ -3255,7 +3142,7 @@ impl Delivery {
                 return Err(ApiError::new(ErrorCode::NotFound, "That thread is gone.").into());
             }
         }
-        let (mut freed, mut lost, mut takes_back) = (Vec::new(), false, false);
+        let (mut freed, mut takes_back) = (Vec::new(), false);
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -3280,11 +3167,8 @@ impl Delivery {
                 Sender::Sealed(_) => Own::Sealed,
             };
             let gone = delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?;
-            lost = gone.lost;
-            takes_back = gone.now > 0 || lost;
-            // One of what a failover lost shows as little as a control
-            // message, for which reading is enough too.
-            if gone.now == 0 && !lost {
+            takes_back = gone.now > 0;
+            if !takes_back {
                 match (sender, &paid) {
                     (Sender::Signed(session), _) => {
                         if !self.may_send(community, session, m.channel, now).await {
@@ -3363,7 +3247,8 @@ impl Delivery {
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
-        .bind(stored_deletes(&m.deletes))
+        // Of a deletion, only that it is one.
+        .bind((!m.deletes.is_empty()).then_some(&b""[..]))
         .bind(expires_at)
         .bind(m.headline)
         .fetch_optional(&mut *tx)
@@ -3421,7 +3306,7 @@ impl Delivery {
         }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
-                if (m.control || lost) && community.timed_out(&session.identity, now).await {
+                if m.control && community.timed_out(&session.identity, now).await {
                     self.charge_timed_out(&mut tx, session, m.envelope.len())
                         .await?;
                 }
@@ -3477,9 +3362,6 @@ impl Delivery {
         let committed = tx.commit().await;
         self.once_stored(committed, Stamp::given(stamp), there, after.told())
             .await?;
-        if lost {
-            return Err(crate::takeovers::was_lost().into());
-        }
         let accepted = pb::MessageAccepted {
             id: u(id),
             server_time: now,
@@ -3588,26 +3470,6 @@ impl Delivery {
                 .filter(|id| !left.contains(id))
                 .map(u)
                 .collect();
-            // Refused the first time too, though it was stored.
-            let tags = m.deletes.iter();
-            let tags: Vec<Vec<u8>> = tags
-                .map(|d| moose_log::deletion::tag(&d.secret).to_vec())
-                .collect();
-            let lost: i64 = sqlx::query_scalar(concat!(
-                "SELECT count(*) FROM unnest($3::bytea[]) AS t(tag)
-                 WHERE EXISTS (SELECT 1 FROM deleted_sends WHERE space = $1 AND mark = ",
-                crate::aside::lost_mark!("$2::bigint", "t.tag"),
-                ")"
-            ))
-            .bind(sp(community))
-            .bind(i(m.channel))
-            .bind(&tags)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
-            if lost == tags.len() as i64 {
-                return Err(crate::takeovers::was_lost().into());
-            }
         }
         Ok(Some(pb::MessageAccepted {
             id: u(row.get(0)),
@@ -3941,12 +3803,12 @@ impl Delivery {
             sqlx::query(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
                  AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
-                 AND abs(m.channel) <> ALL($3)
+                 AND m.channel <> ALL($3)
                  AND NOT m.headline
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
                      WHERE r.space = m.space AND r.channel = m.channel
-                       AND r.thread = abs(m.id) AND r.thread <> 0 AND NOT r.headline
+                       AND r.thread = m.id AND r.thread <> 0 AND NOT r.headline
                        AND r.server_time >= $1))",
             )
             .bind(i(cutoff))
@@ -3954,15 +3816,13 @@ impl Delivery {
             .bind(&libraries)
             .execute(&mut *conn)
             .await?;
-            // A headline stays as long as its root, so it goes after it. A
-            // copy may hold either of the two set aside, under the negated
-            // channel (aside.rs).
+            // A headline stays as long as its root, so it goes after it.
             macro_rules! root_gone {
                 () => {
                     "m.headline AND NOT EXISTS (
                          SELECT 1 FROM messages r
-                         WHERE r.space = m.space AND r.id IN (m.thread, -m.thread)
-                           AND r.channel IN (m.channel, -m.channel))"
+                         WHERE r.space = m.space AND r.id = m.thread
+                           AND r.channel = m.channel)"
                 };
             }
             let goes = concat!("m.server_time < $2 AND ", root_gone!());
@@ -3970,22 +3830,12 @@ impl Delivery {
             sqlx::query(concat!(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
                  AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
-                 AND abs(m.channel) <> ALL($3) AND ",
+                 AND m.channel <> ALL($3) AND ",
                 root_gone!()
             ))
             .bind(i(cutoff))
             .bind(sp(community))
             .bind(&libraries)
-            .execute(&mut *conn)
-            .await?;
-        }
-        if sure {
-            sqlx::query(
-                "DELETE FROM messages WHERE space = $1 AND id < 0
-                   AND aside_at < now() - make_interval(days => $2)",
-            )
-            .bind(sp(community))
-            .bind(crate::aside::KEPT_DAYS)
             .execute(&mut *conn)
             .await?;
         }
@@ -4004,7 +3854,7 @@ impl Delivery {
             keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone, &[]).await?;
             for delete in [
                 "DELETE FROM messages
-                 WHERE space = $2 AND (channel = ANY($1) OR (id < 0 AND -channel = ANY($1)))
+                 WHERE space = $2 AND channel = ANY($1)
                    AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
                 "DELETE FROM file_sets WHERE space = $2 AND channel = ANY($1)",
@@ -4098,18 +3948,6 @@ impl Delivery {
         }
         Ok(())
     }
-}
-
-/// `deletes` as a deletion message keeps it, for the copies made of it;
-/// None for any other message.
-pub(crate) fn stored_deletes(deletes: &[pb::Deletion]) -> Option<Vec<u8>> {
-    use moose_proto::Message as _;
-    (!deletes.is_empty()).then(|| {
-        pb::Deletions {
-            deletions: deletes.to_vec(),
-        }
-        .encode_to_vec()
-    })
 }
 
 /// Takes the sender's turn in a channel with slow mode, or refuses what they

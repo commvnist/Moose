@@ -390,6 +390,7 @@ mod tests {
                 s.backup.failed = Some(Failure {
                     since: Moment(1),
                     why: "x".repeat(100_000),
+                    word: Default::default(),
                 });
                 s.change = Some(Change {
                     what: What::Update,
@@ -398,6 +399,7 @@ mod tests {
                     step: Step::Placed,
                     began: Moment(5),
                     databases: None,
+                    https: false,
                     tries: None,
                 });
             })

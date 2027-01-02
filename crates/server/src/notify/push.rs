@@ -56,7 +56,6 @@ use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::notify::places::{Places, stored_level};
 use crate::public_only::{Names, PublicOnly};
-use crate::servers::body_within;
 use crate::{App, push_line, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -941,7 +940,11 @@ pub async fn set_wake(
     let device = session.device.as_bytes().as_slice();
     match keep {
         true => {
-            let Some(home) = community.home_of(&session.identity).await else {
+            let home = community.inspect(|c| {
+                let member = c.members.get(&session.identity)?;
+                Some(member.identity.document().address.host().to_string())
+            });
+            let Some(home) = home.await.flatten() else {
                 return Err(ApiError::not_permitted().into());
             };
             sqlx::query(
@@ -952,7 +955,7 @@ pub async fn set_wake(
             )
             .bind(space)
             .bind(device)
-            .bind(home.to_string())
+            .bind(home)
             .bind(&w.token)
             .bind(level)
             .bind(Places::kept(w))
@@ -1152,7 +1155,6 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
         tracing::warn!("a stored wake names no valid home; skipped");
         return;
     };
-    let path = "/v1/push/wake";
     let body = Wakes {
         wakes: batch
             .iter()
@@ -1162,9 +1164,15 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             })
             .collect(),
     };
-    let request =
-        |client: &reqwest::Client, url| client.post(url).timeout(WAKE_TIMEOUT).json(&body);
-    let answer = app.peers.ask(&host, path, request).await;
+    let scheme = match app.push.any_endpoint {
+        true => "http",
+        false => "https",
+    };
+    let request = app
+        .push
+        .client
+        .post(format!("{scheme}://{host}/v1/push/wake"));
+    let answer = request.timeout(WAKE_TIMEOUT).json(&body).send().await;
     let answer = match body_within(answer, WAKES_ANSWER_BYTES).await {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
@@ -1182,6 +1190,48 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             tracing::warn!(error = %e, "a home's answer to wakes didn't parse");
         }
     }
+}
+
+/// The most the refusal of a server a wake goes to may take.
+const REFUSAL_BYTES: usize = 4096;
+
+/// What a server a wake went to answered.
+pub struct Answer {
+    pub status: reqwest::StatusCode,
+    pub body: Vec<u8>,
+}
+
+/// What went wrong with a request to a server, without the address it
+/// was sent to: a private server's has its secret in it, a path may name a
+/// person, and where people are at home isn't for the log.
+pub(crate) fn said(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
+/// What `answer`, to a request to a server, says, failing past
+/// `max_bytes` of body.
+pub(crate) async fn body_within(
+    answer: reqwest::Result<reqwest::Response>,
+    max_bytes: usize,
+) -> Result<Answer, String> {
+    let mut response = answer.map_err(said)?;
+    // Why it refuses may take more than the small file asked for.
+    let max_bytes = if response.status().is_success() {
+        max_bytes
+    } else {
+        max_bytes.max(REFUSAL_BYTES)
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(said)? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(format!("it answered more than {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Answer {
+        status: response.status(),
+        body,
+    })
 }
 
 /// Forgets the wakes at the places `gone` of `batch`.

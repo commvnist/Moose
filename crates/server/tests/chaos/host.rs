@@ -1,5 +1,5 @@
 //! A server that can be killed and started again on the same files and
-//! database, and the gates its connections go through.
+//! database, and the gate through which it reaches that.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -115,8 +115,6 @@ pub struct Host {
     pub pool: PgPool,
     pub claim_token: Option<String>,
     pub database: Gate,
-    /// The ways from here to the other servers.
-    pub ways: Vec<(String, Gate)>,
     through: PgConnectOptions,
     media: std::path::PathBuf,
     mode: GroupMode,
@@ -129,12 +127,7 @@ struct Running {
 }
 
 impl Host {
-    pub async fn new(
-        domain: &str,
-        addr: SocketAddr,
-        ways: Vec<(String, Gate)>,
-        mode: GroupMode,
-    ) -> Self {
+    pub async fn new(domain: &str, addr: SocketAddr, mode: GroupMode) -> Self {
         let pool = common::fresh_database().await;
         give_clock(&pool).await;
         let options = (*pool.connect_options()).clone();
@@ -148,7 +141,6 @@ impl Host {
             claim_token: None,
             through: options.host("127.0.0.1").port(database.addr.port()),
             database,
-            ways,
             media: common::media_dir(),
             mode,
             running: None,
@@ -227,15 +219,6 @@ impl Host {
             .collect()
     }
 
-    pub async fn has_untold(&self) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.failover_notices WHERE back_at IS NULL AND NOT by_move)",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap()
-    }
-
     pub async fn holds_both(&self, space: u64, one: u64, other: u64) -> bool {
         let held: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM public.messages WHERE space = $1 AND id IN ($2, $3)",
@@ -306,9 +289,9 @@ impl Host {
         self.running.as_ref().map(|r| &r.server)
     }
 
-    /// Whether it waits for its database or another server.
+    /// Whether it waits for its database.
     pub fn is_busy(&self) -> bool {
-        self.database.is_busy() || self.ways.iter().any(|(_, way)| way.is_busy())
+        self.database.is_busy()
     }
 
     pub fn is_up(&self) -> bool {
@@ -326,7 +309,7 @@ impl Host {
             .unwrap();
         let handle = runtime.handle().clone();
         let (domain, addr, media) = (self.domain.clone(), self.addr, self.media.clone());
-        let (through, mode, ways) = (self.through.clone(), self.mode, self.ways.clone());
+        let (through, mode) = (self.through.clone(), self.mode);
         let server = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 // As a server connects (db.rs).
@@ -358,10 +341,6 @@ impl Host {
                         api_key: "moose".into(),
                         api_secret: "a-test-secret-of-at-least-32-chars".into(),
                     });
-                    for (to, way) in ways {
-                        let origin = format!("http://{}", way.addr).parse().unwrap();
-                        c.peer_origins.insert(Domain::parse(&to).unwrap(), origin);
-                    }
                 })
                 .await
             })

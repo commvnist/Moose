@@ -34,6 +34,9 @@ impl Clock for MadeUp {
             })
         })
     }
+    fn ahead(&self) -> Done<i64> {
+        Ok(0)
+    }
     fn sleep(&self, how_long: Duration) -> Done {
         self.long("sleep", |w| {
             w.pass(how_long);
@@ -98,6 +101,9 @@ impl Terminal for MadeUp {
         let data = self.long("stdin", |w| Ok(std::mem::take(&mut w.terminal.stdin)))?;
         out.write_all(&data)?;
         Ok(data.len() as u64)
+    }
+    fn is_screen(&self) -> bool {
+        false
     }
     fn output(&self) -> Box<dyn Out> {
         Box::new(Stdout(self.clone()))
@@ -206,14 +212,16 @@ fn no_answer() -> Fault {
 impl Net for MadeUp {
     fn ask(&self, ask: &Ask) -> Done<Answer> {
         self.long("ask a page", |w| {
-            let page = w.pages.get(ask.url).ok_or_else(no_answer)?;
+            let page = w.pages.get(ask.url).cloned();
+            let page = page.or_else(|| (w.web.clone())(w, ask.url));
+            let page = page.ok_or_else(no_answer)?;
             if page.body.len() > ask.most {
                 return Err(too_big(ask.most as u64));
             }
             Ok(Answer {
                 code: page.code,
-                headers: page.headers.clone(),
-                body: page.body.clone(),
+                headers: page.headers,
+                body: page.body,
             })
         })
     }

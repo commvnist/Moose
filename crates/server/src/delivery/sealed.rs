@@ -345,7 +345,6 @@ pub async fn issue(
         }
         asked.push(class);
     }
-    community.refuse_moved().await?;
     // Read before judging entitlement: an entry that narrows rights after
     // this read makes these tokens stale, never ones judged before it.
     let rights = community.rights().await;
@@ -616,15 +615,11 @@ pub async fn post(
     };
     let id = frame.request_id;
     to = To(frame.space);
-    let community = match app.spaces.community(&app, frame.space).await {
-        Ok(Some(community)) => community,
-        // Nobody signed in asks: whether a conversation is here isn't told.
-        Ok(None) => {
-            return answer(to.error(id, &ApiError::malformed(), "sealed outside a community"));
-        }
-        Err(e) => return answer(to.error(id, &ApiError::failed(&e), &e.to_string())),
-    };
-    let community = &*community;
+    // Nobody signed in asks: whether a conversation is here isn't told.
+    if frame.space != 0 {
+        return answer(to.error(id, &ApiError::malformed(), "sealed outside the community"));
+    }
+    let community = &*app.community;
     let now = now_seconds();
     use pb::client_frame::Request;
     let reply = match frame.request {

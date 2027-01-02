@@ -59,8 +59,10 @@ IMAGE="${MOOSE_IMAGE:-}"
 # than the one checked. Only ensure_env writes IMAGE down, once it's allowed.
 unset MOOSE_IMAGE COMPOSE_FILE COMPOSE_PROJECT_NAME
 RELEASES=https://github.com/commvnist/Moose/releases
-# The keys a release may be signed with: the lines of deploy/release-signers.
+# The keys a release may be signed with, and how many of them it takes: the
+# lines of deploy/release-signers.
 SIGNERS='
+# Needed: 1
 releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8+Jg/CYpprK1fN+DpYk7j0f6tQ25aHpBWLiE3JAdbv Moose releases
 '
 # The server image among a release's files.
@@ -416,14 +418,7 @@ MOOSE_BACKUP_WEEKS|4|How many weeks back one backup of each week is kept, 1 to 1
 MOOSE_UPDATE_DAYS|3|How many days a new version waits before it is installed at night, 1 to 30
 MOOSE_NOTICE_URL||An https address of yours that is told when something is wrong with the server
 MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
-MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
-MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
-MOOSE_FAILOVER|true|Whether a conversation may go on here when its own server is gone
-MOOSE_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
-MOOSE_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
 MOOSE_CALLS_ON_443||Whether calls also work on networks that allow only web pages (yes or no)
-MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
-MOOSE_NETWORK||The invite of a network this server joined
 MOOSE_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
 EOF
 }
@@ -893,7 +888,7 @@ download() { # download <name> <to> <most bytes>
 # Fills next/ with what a release says of itself, checked. Sets VERSION and
 # FROM, where its other files are.
 get_release() { # get_release <newest | its version>
-    local said f
+    local said f signatures by=""
     case "$1" in newest) FROM="$RELEASES/latest/download" ;; *) FROM="$RELEASES/download/v$1" ;; esac
     FROM="${MOOSE_RELEASE:-$FROM}"
     command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen isn't installed, and it checks who signed a release. Install it (the package openssh-client on Debian and Ubuntu), then run this again. $SAFE"
@@ -901,12 +896,23 @@ get_release() { # get_release <newest | its version>
     case "$(ssh-keygen -Y verify 2>&1 < /dev/null || :)" in
         *'unknown option'* | *'illegal option'*) fail "This machine's ssh-keygen is too old to check who signed a release: it takes OpenSSH 8.1 or later$(ssh -V 2>&1 | sed -n 's/^\(OpenSSH_[^ ,]*\).*/, and this is \1/p'). Update the system, then run this again. $SAFE" ;;
     esac
+    case "$(printf '%s' "$SIGNERS" | grep '^# Needed: ')" in
+        '# Needed: 1') signatures=SHA256SUMS.sig ;;
+        '# Needed: 2') signatures="SHA256SUMS.sig SHA256SUMS.sig2" ;;
+        *) fail "This script doesn't say how many keys have to sign a release, so it can't check one. $SAFE" ;;
+    esac
     make_next
-    for f in SHA256SUMS SHA256SUMS.sig; do download "$f" "$NEXT/$f" 1000000; done
+    for f in SHA256SUMS $signatures; do download "$f" "$NEXT/$f" 1000000; done
     : > "$NEXT/.answered"
     printf '%s' "$SIGNERS" > "$NEXT/.signers" || fail "$(no_room) $SAFE"
-    said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/SHA256SUMS.sig" < "$NEXT/SHA256SUMS" 2>&1)" \
-        || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
+    for f in $signatures; do
+        said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/$f" < "$NEXT/SHA256SUMS" 2>&1)" \
+            || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
+        by="$by $(printf '%s\n' "$said" | sed -n 's/.* key \(SHA256:[^ ]*\)$/\1/p')"
+    done
+    # shellcheck disable=SC2086 # Each is a word.
+    [ "$signatures" = SHA256SUMS.sig ] || [ "$(printf '%s\n' $by | sort -u | grep -c .)" = 2 ] \
+        || fail "The release at $FROM is signed twice by one key, and it takes two, so none of it was used. Someone may have changed it. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. $SAFE"
     rm -f "${NEXT:?}/RELEASE"
     fetch RELEASE
     read_release
@@ -4522,9 +4528,8 @@ change_settings() {
         say "Settings of $(setting MOOSE_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
         settings_list | while IFS='|' read -r name value what; do
             now="$(setting "$name")"
-            # An invite lets in whoever holds it, so it isn't shown.
-            # Nor is an address that whoever knows it can write to.
-            case "$name" in MOOSE_NETWORK | MOOSE_NOTICE_URL) now="${now:+(set)}" ;; esac
+            # An address that whoever knows it can write to isn't shown.
+            case "$name" in MOOSE_NOTICE_URL) now="${now:+(set)}" ;; esac
             say ""
             say "  $name=${now:-$value}$([ -n "$now" ] || printf '   (not set)')"
             say "      $what"
@@ -4546,7 +4551,6 @@ change_settings() {
         case "$name" in MOOSE_PRIVATE | MOOSE_DOOR | MOOSE_DOOR_BEFORE) fail "Private mode has its own command, which says first who would be shut out: sudo $MOOSE private. $SAFE" ;; esac
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
-            MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
             MOOSE_NOTICE_URL=?* | NOTICE_URL=?*) fail "Whoever knows that address can read what is sent there, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NOTICE_URL, which asks for it. $SAFE" ;;
             *=*) ;;
             *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
@@ -4732,14 +4736,13 @@ start
 # private: whether strangers get an empty page. on, off; link: the address
 # that lets people in; new-link: another one, beside the one there is;
 # forget-old: ends that one.
-private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] [--cut-off <server>]...
-    local what yes now cut domain half were new
-    yes="" now="" cut="" what=""
+private() { # private [on | off | link | new-link [--now] | forget-old] [--yes]
+    local what yes now domain half were new
+    yes="" now="" what=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
             --now) now=1 ;;
-            --cut-off) [ "$#" -gt 1 ] || fail "--cut-off takes the name of a server after it. Nothing was changed."; cut="$cut $2"; shift ;;
             *) what="$what$1" ;;
         esac
         shift
@@ -4782,11 +4785,9 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say "empty page."
             say ""
             ask_who_is_out
-            refuse_cut_off_servers "private on"
             say_who_is_out devices "Signed-in device%s that won't get in until the link is opened there"
             say_who_is_out elsewhere "Member%s whose app hasn't come through the link yet$(some_above)"
             say_who_is_out invites "Invite link%s made before now that stop working"
-            say_who_is_not_told
             if shares "$DIR"; then
                 say "One packet to port 443 or 7881 still shows that calls are served here. Against"
                 say "that: sudo $MOOSE set MOOSE_CALLS_ON_443=no, and close port 7881."
@@ -4827,7 +4828,6 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
                 say_what_stops old new
                 if ask_server; then
                     say_who_is_out banned "Banned account%s that won't get the new link, and can use the old one until it ends"
-                    say_who_is_not_told
                 fi
             fi
             back_up_change
@@ -4836,7 +4836,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             unlock
             let_interrupt
             SAFE="Both links work. To try again: sudo $MOOSE private forget-old"
-            doing "Telling the other servers, and letting apps that are open change over"
+            doing "Letting apps that are open change over"
             forget_old
             ;;
         forget-old)
@@ -4855,19 +4855,17 @@ forget_old() {
     local i undone
     i=0 undone=""
     ! is_undone || undone=1
-    # After a change, a minute for servers to answer and apps to come back.
-    while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && { [ -n "$(servers_out)" ] || [ "$(who_is_out devices)" != 0 ]; }; do
+    # After a change, a minute for apps to come back.
+    while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && [ "$(who_is_out devices)" != 0 ]; do
         i=$((i + 1))
         sleep 3
     done
     clear_line
-    refuse_cut_off_servers "private forget-old"
     if [ -n "$undone" ]; then warn "This ends the new link, which was undone. The one from before stays, for whoever has it"
     else say "The link that stays is the one that sudo $MOOSE private link shows."; fi
     say_who_is_out devices "Signed-in device%s yet to use that link, which has to be opened there"
     say_who_is_out elsewhere "Member%s whose app hasn't come through that link yet$(some_above)"
     say_who_is_out banned "Banned account%s that won't get that link"
-    say_who_is_not_told
     say_what_stops other right
     agree "End the other link?"
     change_private "Ending the other link" MOOSE_DOOR_BEFORE "" MOOSE_DOOR_UNDONE ""
@@ -4960,46 +4958,6 @@ say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
 
 # Someone who is signed in here may be counted as a member too.
 some_above() { [ "$(who_is_out devices)" = 0 ] || printf ' (some may be on the devices above)'; }
-
-# The servers this one deals with that wouldn't get in, but for those the owner
-# leaves out: "<name> <old, unopened or waiting>", a line each. One that isn't to get in
-# (untold) holds nothing up.
-servers_out() {
-    local name state
-    printf '%s\n' "$OUT" | sed -n 's/^server: //p' | while read -r name state; do
-        case "$state" in ok | untold) continue ;; esac
-        case " $cut " in *" $name "*) ;; *) printf '%s %s\n' "$name" "$state" ;; esac
-    done
-}
-# The servers that aren't given the link, and hold nothing up.
-say_who_is_not_told() {
-    local name
-    printf '%s\n' "$OUT" | sed -n 's/^server: \([^ ]*\) untold$/\1/p' | while read -r name; do
-        say "  $name isn't given the link: nobody on this server has opened a"
-        say "  conversation shared with it. If its people have one here, that will look"
-        say "  abandoned to them, and they could take it over"
-    done
-}
-refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
-    local name state out
-    for name in $cut; do
-        printf '%s\n' "$OUT" | grep -qF "server: $name " || fail "This server doesn't deal with $name, so there's nothing to cut off. $SAFE"
-    done
-    out="$(servers_out)"
-    [ -n "$out" ] || return 0
-    cut="$cut $(printf '%s\n' "$out" | cut -d ' ' -f 1 | tr '\n' ' ')"
-    say "Conversations shared with a server that can't get in would look abandoned there,"
-    say "and its members could take them over. These can't:"
-    printf '%s\n' "$out" | while read -r name state; do
-        if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update, and try again a minute after"
-        elif [ "$state" = unopened ]; then
-            say "  Nobody here has opened the conversation shared with $name since the update."
-            say "  Have them open Moose once, or go on with --cut-off. If nobody here knows"
-            say "  $name, leave it out with --cut-off $name"
-        else say "  $name hasn't answered through the link yet. It is asked again each hour"; fi
-    done
-    fail "To go on without $([ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && echo it || echo them): sudo $MOOSE $1$(for name in $cut; do printf ' --cut-off %s' "$name"; done). $SAFE"
-}
 
 # Whether someone without the door gets more than an empty page: asks as one.
 stranger_sees() { # stranger_sees <domain>
@@ -5186,7 +5144,7 @@ look_at_server() {
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database conversations calls servers clock indexes; do
+    for name in database conversations calls clock indexes; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
@@ -5198,9 +5156,6 @@ look_at_server() {
             calls/ok) ok "The call server answers" ;;
             calls/off) attention "Calls aren't set up" "To add them: sudo $MOOSE update" ;;
             calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo $MOOSE logs livekit" ;;
-            servers/[1-9]*)
-                attention "Other servers yours works with: $value" \
-                    "Which, and what to ask their owners: sudo $MOOSE logs | grep 'changed its key'" ;;
             clock/jumped*) attention "The server's clock $value" "If this machine was off for so long and its time is right (to see it: date), there is nothing to do. If not, to have it set itself: sudo timedatectl set-ntp true" ;;
             indexes/[1-9]*) attention "The server is slower than it could be: indexes of its database: $value" "To have them built: sudo $MOOSE stop, then sudo $MOOSE start. If the disk is nearly full, free some space first." ;;
         esac

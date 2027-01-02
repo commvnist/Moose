@@ -51,12 +51,11 @@ impl Groups {
     /// Takes in a page for a slot with no group here. Returns whether the
     /// place this device came to be out at is gone from the server.
     #[must_use]
-    pub(crate) fn out_of_group(&mut self, slot: Id, page: &pb::Commits, reading: bool) -> bool {
+    pub(crate) fn out_of_group(&mut self, slot: Id, page: &pb::Commits) -> bool {
         let s = self.slots.entry(slot).or_default();
         s.outside.group_head = Some(page.head_sequence);
-        // A replica is only behind its hub.
         let was_out = s.out_at.is_some();
-        s.out_at = s.out_at.filter(|at| reading || at.stands(page));
+        s.out_at = s.out_at.filter(|at| at.stands(page));
         was_out && s.out_at.is_none()
     }
 

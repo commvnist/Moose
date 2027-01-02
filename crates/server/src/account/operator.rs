@@ -139,19 +139,8 @@ pub(crate) async fn suspend_banned(
     tx: &mut sqlx::PgConnection,
     keys: &[Vec<u8>],
 ) -> Result<(), ServerError> {
-    let mut any = false;
     for name in named_by(&mut *tx, keys).await? {
-        any |= shut(&mut *tx, &name, true).await?;
-    }
-    // Here the ban itself ends their tokens. A community that only lives
-    // here knows nothing of it.
-    let elsewhere: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spaces WHERE landed AND kind = $1)")
-            .bind(pb::SpaceKind::Community as i32 as i16)
-            .fetch_one(&mut *tx)
-            .await?;
-    if any && elsewhere {
-        crate::delivery::ended::raise(tx, By::Operator).await?;
+        shut(&mut *tx, &name, true).await?;
     }
     Ok(())
 }
@@ -192,10 +181,10 @@ pub async fn resume(pool: &PgPool, name: &str) -> Result<(), Refusal> {
 }
 
 /// Deletes `name` and what only it had here; its devices keep what they
-/// have, and go on opening it. One that owns a community here, at `domain`, goes only with
+/// have, and go on opening it. One that owns the community here, at `domain`, goes only with
 /// `owner` ([`owns`]): nobody could manage that community afterwards.
 pub async fn delete(pool: &PgPool, domain: &Host, name: &str, owner: bool) -> Result<(), Refusal> {
-    if !owner && owns_a_community(pool, domain, name).await? {
+    if !owner && owns_the_community(pool, domain, name).await? {
         return Err(Refusal::Owner(name.into()));
     }
     let mut tx = pool.begin().await?;
@@ -206,43 +195,23 @@ pub async fn delete(pool: &PgPool, domain: &Host, name: &str, owner: bool) -> Re
     Ok(())
 }
 
-/// Whether `name` owns this server's community or one it hosts, as their
-/// logs in the database say.
-async fn owns_a_community(pool: &PgPool, domain: &Host, name: &str) -> Result<bool, Refusal> {
+/// Whether `name` owns this server's community, as its log in the database
+/// says.
+async fn owns_the_community(pool: &PgPool, domain: &Host, name: &str) -> Result<bool, Refusal> {
     let keys = keys_here(&mut *pool.acquire().await?, name).await?;
     if keys.is_empty() {
         return Err(Refusal::Unknown(name.into()));
     }
-    let hosted: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM spaces WHERE landed AND kind = $1 ORDER BY id")
-            .bind(pb::SpaceKind::Community as i32 as i16)
-            .fetch_all(pool)
-            .await?;
-    for space in std::iter::once(0).chain(hosted) {
-        let (events, here) = (crate::events::Events::new(1), Some(domain.clone()));
-        let community =
-            CommunityService::load_space(pool.clone(), events, space as u64, None, here, None)
-                .await?;
-        if owns(&community, &keys).await {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let (events, here) = (crate::events::Events::new(1), domain.clone());
+    let community = CommunityService::load(pool.clone(), events, here).await?;
+    Ok(owns(&community, &keys).await)
 }
 
-/// Whether the holder of `keys` owns `community`, which this server serves,
-/// so that others would miss them: this server's own, or one that has other
-/// members.
+/// Whether the holder of `keys` owns `community`, this server's own, so that
+/// others would miss them.
 pub(crate) async fn owns(community: &CommunityService, keys: &[Vec<u8>]) -> bool {
-    let own = community.space() == 0;
-    community.is_hosted_community().await
-        && community
-            .inspect(|c| {
-                (own || c.members.len() > 1)
-                    && keys.iter().any(|k| c.owner.as_bytes().as_slice() == k)
-            })
-            .await
-            == Some(true)
+    let owner = community.inspect(|c| keys.iter().any(|k| c.owner.as_bytes().as_slice() == k));
+    owner.await == Some(true)
 }
 
 /// How long what was said to a deleted account's devices can still be heard:
@@ -658,7 +627,6 @@ pub(crate) async fn watch(app: &App) {
                 .ok()
                 .and_then(|k| PublicKey::from_bytes(&k).ok());
             if let Some(ended) = identity {
-                app.doors.changed();
                 app.events.shut_out(ended);
                 for (identity, keys) in connected(app).await {
                     if identity != ended && keys.contains(&ended) {

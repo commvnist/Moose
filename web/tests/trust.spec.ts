@@ -21,7 +21,7 @@ class Server {
   readonly origin: string;
   readonly host: string;
   private readonly db: string;
-  /// Every server started for a test, so that each reaches the others.
+  /// Every server started for a test, whose pages a browser finds at their names.
   others: Server[] = [this];
 
   constructor(
@@ -47,7 +47,6 @@ class Server {
       MOOSE_WEB_ORIGIN: this.origin,
       MOOSE_WEB_DIR: "dist",
       MOOSE_MEDIA_DIR: media,
-      MOOSE_PEER_ORIGINS: this.others.map((s) => `${s.host}=http://127.0.0.1:${s.port}`).join(","),
     };
   }
 

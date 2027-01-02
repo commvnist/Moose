@@ -56,8 +56,15 @@ android {
             }
         }
     }
+    // So that a release can be built anew to the same bytes: no list of the
+    // libraries that only Google can read, and not whether git was there.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     buildTypes {
         release {
+            vcsInfo.include = false
             signingConfig signingConfigs.release
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

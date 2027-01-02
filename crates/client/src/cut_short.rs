@@ -49,61 +49,6 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
     assert_eq!(sends(&mut r), 0);
 }
 
-/// The move itself reaches the device a moment later, and takes the text to
-/// the new server.
-#[test]
-fn a_text_the_server_refuses_while_the_conversation_moves_isnt_given_back() {
-    for code in [ErrorCode::SpaceMoving, ErrorCode::SpaceMoved] {
-        let mut r = Read::owned();
-        let (slot, now) = (r.channel, r.e.now_ms());
-        let group =
-            r.e.device()
-                .create_group(slot, 0, Head::of(r.log()))
-                .unwrap();
-        let s = r.e.slots_mut().entry(slot).or_default();
-        *s.group_mut() = Some(group);
-        *s.busy_mut() = false;
-        *s.again_mut() = false;
-        r.e.channels_mut().entry(slot).or_default().set_ready(true);
-        r.e.clear_queued_requests();
-        r.e.clear_inflight_requests();
-        r.e.events_mut().clear();
-        r.e.send_text(slot, "one", now);
-        let (mut tries, mut given_back) = (0, 0);
-        for second in 0..400 {
-            r.e.tick(now + second * 1_000);
-            let mut asked = r.requests();
-            if asked
-                .iter()
-                .any(|(_, q)| matches!(q, Request::GetCommits(_)))
-            {
-                // The group went on nowhere.
-                let none = Reply::Commits(pb::Commits::default());
-                r.answer(|p| matches!(p, Pending::Commits { .. }), none);
-                r.e.pump();
-                asked = r.requests();
-            }
-            let sent = asked
-                .iter()
-                .filter(|(_, q)| matches!(q, Request::SendMessage(_)))
-                .count();
-            assert!(sent <= 1);
-            tries += sent;
-            if sent == 1 {
-                r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
-                let told = told(&mut r).into_iter();
-                given_back += told.filter(|(text, _)| text.is_some()).count();
-            }
-            if second == 10 {
-                assert!(tries > 5, "{code:?}: {tries} tries");
-                assert_eq!(given_back, 0, "{code:?}");
-            }
-        }
-        // One that never comes would leave it waiting unseen.
-        assert_eq!(given_back, usize::from(code == ErrorCode::SpaceMoved));
-    }
-}
-
 /// Asked for again, the same page would come again, as fast as the server
 /// answers.
 #[test]

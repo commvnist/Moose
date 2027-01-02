@@ -50,7 +50,7 @@ export function webFiles(/** @type {string} */ version, build = version.replaceA
 export function keys() {
   const dir = mkdtempSync(path.join(tmpdir(), "moose-website-"));
   const at = (/** @type {string} */ name) => path.join(dir, name);
-  for (const name of ["release", "stranger"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", at(name)]);
+  for (const name of ["release", "second", "stranger"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", at(name)]);
   execFileSync(
     "openssl",
     ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=localhost"].concat(
@@ -58,8 +58,11 @@ export function keys() {
     ),
     { stdio: "ignore" },
   );
+  const line = (/** @type {string} */ name) => `releases@moose namespaces="git,moose-release" ${readFileSync(at(`${name}.pub`), "utf8").trim()} Moose releases\n`;
   return {
-    signers: `# A comment.\nreleases@moose namespaces="git,moose-release" ${readFileSync(at("release.pub"), "utf8").trim()} Moose releases\n`,
+    signers: `# A comment.\n# Needed: 1\n${line("release")}`,
+    /// As it is once two keys have to sign.
+    both: `# Needed: 2\n${line("release")}${line("second")}`,
     ca: at("tls.pem"),
     tls: { key: readFileSync(at("tls.key")), cert: readFileSync(at("tls.pem")) },
     sign(/** @type {string} */ sums, key = "release", namespace = "moose-release") {
@@ -76,13 +79,14 @@ export function keys() {
 /** @returns {Record<string, string>} */
 export function release(
   /** @type {ReturnType<typeof keys>} */ signing,
-  /** @type {{ version: string, web: Record<string, Buffer>, previous?: string, key?: string, namespace?: string, lines?: string[], headers?: string }} */
-  { version, web, previous, key, namespace, lines = [], headers },
+  /** @type {{ version: string, web: Record<string, Buffer>, previous?: string, key?: string, namespace?: string, lines?: string[], headers?: string, list?: string, second?: string }} */
+  { version, web, previous, key, namespace, lines = [], headers, list, second },
 ) {
   const paths = Object.keys(web).filter((f) => !f.endsWith(".gz"));
   /** @type {Record<string, string>} */
   const files = {
-    RELEASE: `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n${previous ? `previous ${previous}\n` : ""}later word\n`,
+    RELEASE: `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n${previous ? `previous ${previous}\n` : ""}later word\n${list === undefined ? "" : `log ${endOf(list)}\n`}`,
+    ...(list === undefined ? {} : { RELEASES: list }),
     "moose-web.files": [...Object.entries(web).map(([name, bytes]) => `${sha256(bytes)}  ${name}`), ...lines].map((l) => `${l}\n`).join(""),
     "moose-web.headers":
       headers ??
@@ -95,7 +99,19 @@ export function release(
         .join(""),
   };
   const sums = Object.entries(files).map(([name, text]) => `${sha256(text)}  ${name}\n`).join("");
-  return { ...files, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums, key, namespace) };
+  return { ...files, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums, key, namespace), ...(second ? { "SHA256SUMS.sig2": signing.sign(sums, second) } : {}) };
+}
+
+/// The list of all releases before there was one that has it.
+export const NO_RELEASES = "Moose releases, oldest first: number, version, date, SHA-256 of its SHA256SUMS, SHA-256 of the line before\n";
+/// The number of a list's last line, and its SHA-256.
+export const endOf = (/** @type {string} */ list) => `${list.split("\n").length - 2} ${sha256(`${list.split("\n").at(-2)}\n`)}`;
+/// The list that the release after this one brings.
+export function listAfter(/** @type {Record<string, string>} */ its) {
+  const [number, last] = endOf(its.RELEASES).split(" ");
+  const [, version] = /^Moose v(.*)/.exec(its.RELEASE) ?? [];
+  const [, day] = /^date (.*)/m.exec(its.RELEASE) ?? [];
+  return `${its.RELEASES}${Number(number) + 1} ${version} ${day} ${sha256(its.SHA256SUMS)} ${last}\n`;
 }
 
 /// Serves `web` as a server does, and `releases` under /releases/<version>/.

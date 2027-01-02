@@ -47,8 +47,7 @@ such as your network address and who sends each message signed in.
   clock jumped, some deletions wait until it has run for up to three days.
 - "With the account" means until the account is deleted, and "with the space"
   until the community or conversation is. A conversation is deleted once all
-  its members have left. Where a moved conversation is named, its messages go
-  a week after the move, and its log stays until then.
+  its members have left.
 
 ## Accounts and sign-in
 
@@ -109,21 +108,17 @@ are: founding, joining and leaving, kicks, bans and time-outs; each member's
 signed document, with their address and display name unless they joined under a
 member key; members' roles, and what each role may do; each channel's kind,
 place and settings; invites, as hashes, with their limits; the numbers of
-messages that moderators deleted; which servers keep copies and where the
-conversation moved; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
+messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
 name of the server's own community. Other names, topics and reasons are sealed.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. A conversation that moved to another server keeps its log here until all its members have left. |
+| `governance_log` | `space`, `sequence`, `hash`, `entry`, `appended_at` | The log: every change, as described above, and when it was stored. | With the space. An entry is never deleted alone. |
 | `attestations` | `space`, `signer`, `head_sequence`, `created_at`, `attestation` | How far into the log each member's app last said it was, and when. | A newer one takes its place, the member leaves or changes their keys, or with the space. |
 | `member_statuses` | `space`, `member`, `joined`, `hidden`, `sealed`, `tag` | Whether a member appears offline, and the status they set, sealed. | It is changed, the member leaves, or with the space. |
 | `member_presence` | `space`, `identity_key`, `prefix`, `last_seen` | Only where `MOOSE_NETWORK_BANS` is on: from which network each member last signed in or joined, as an IPv4 address or the first half of an IPv6 one, and when. Else the table is empty. | The network for 30 days. The member's key and the time stay after that, also when they have left, until their account here or the space is deleted. All of it goes when the setting is turned off and the server starts. |
 | `ban_prefixes` | `space`, `id`, `prefix`, `ban_sequence`, `expires_at` | Only where that setting is on: the network of a banned person, and which entry banned them. | 30 days. |
-| `spaces` | `id`, `kind`, `creator`, `created_at`, `opened_by` | Each conversation, and each copy of another server's: direct, group or community, who started it or for whom it was copied, when, and who here opened it. | With the space. |
-| `spaces` | `landed`, `moved_from`, `moved_space`, `moved_root`, `moved_grant`, `copied_at`, `progress_at`, `copier`, `ready_at` | For one that came from another server: which server, its number there, the member's signed wish to have it copied, and how far the copying is. | With the space. A copy that is never finished goes after about an hour, or up to 90 days while its old server can't be reached. |
-| `spaces` | `replica`, `replica_checked`, `hub_unreachable_since`, `hub_silent_days`, `hub_silent_from`, `hub_silent_on` | For a copy kept in case another server fails: how far it goes, and since when that server hasn't answered. | With the copy, which goes when its members turn it off or nobody here is in it any more. |
-| `spaces` | `failed_over_through`, `superseded`, `superseded_at`, `lost_side`, `hub_through`, `given_through` | For one that went on at another server while its own was gone: which messages and changes each side had. The changes are signed by those who made them. | With the space. |
+| `spaces` | `id`, `kind`, `creator`, `created_at` | Each conversation: direct, group or community, who started it and when. | With the space. |
 
 ## Messages
 
@@ -139,10 +134,10 @@ is stored apart from it, and only for some:
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `messages` | `space`, `channel`, `id`, `thread`, `server_time`, `epoch`, `envelope` | Each message: where, in which thread, when, to the second, and its content, sealed and padded, so that its rough length shows. | It is deleted, its own time or the community's limit is over, its channel is deleted, or with the space. In a conversation that moved away, 7 days after. A deleted one can leave its place without the content, as while it has replies or an open report. |
+| `messages` | `space`, `channel`, `id`, `thread`, `server_time`, `epoch`, `envelope` | Each message: where, in which thread, when, to the second, and its content, sealed and padded, so that its rough length shows. | It is deleted, its own time or the community's limit is over, its channel is deleted, or with the space. A deleted one can leave its place without the content, as while it has replies or an open report. |
 | `messages` | `sender_device` | Which device sent it, which tells who did. Empty where it isn't stored, as listed above. | With the message. |
-| `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at`, `aside_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Which messages it deletes, a hash of what a deleted one held, when it disappears, and since when it is set aside because the conversation's new server lacks it. | With the message. One set aside goes after 7 days. |
-| `messages` | `control`, `pins`, `headline`, `release`, `unlisted`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
+| `messages` | `send_id`, `delete_tag`, `deletes`, `deleted_hash`, `expires_at` | Random numbers and hashes by which a message sent twice is stored once and its sender can delete it. Whether it deletes others, though not which, a hash of what a deleted one held, and when it disappears. | With the message. |
+| `messages` | `control`, `pins`, `headline`, `release`, `adds_files` | What kind it is: one that apps send each other about keys, a list of pinned messages, one that changes how a post or item is listed, or a release of files, and whether it adds files to one. | With the message. |
 | `deleted_sends` | `space`, `mark`, `message`, `server_time`, `deleted_at` | That a message was deleted, when it was sent and when it was deleted. Not who sent or deleted it. | 180 days, or with the space. |
 | `keyring_answers` | `space`, `message_id`, `device_key`, `claimed_at` | That a device is answering a request for keys to older messages. The device is a mark that only the server's memory can tie to it. | 5 minutes. |
 
@@ -222,22 +217,6 @@ nobody more.
 | `read_passes` | `hash`, `period`, `used` | How much was fetched with a pass for files, and from which hour it is. Nothing ties it to who got it. | Its hour and the next are over. |
 | `tokens_ended` | `id`, `number`, `raised_at`, `raised_by_members_at`, `owed_since`, `owed_by_members` | How often all sending tokens were ended at once because somebody lost the right to send, and when lately. Not who it was. | The number for ever. Times older than about an hour go at the next one. |
 
-## Other servers
-
-| Table | Columns | What it tells | Until |
-|---|---|---|---|
-| `peers` | `domain`, `server_key`, `read_at`, `changed_at` | The servers that this one deals with, as those of its members and of people in its conversations, with each one's public key, and when it last changed. | 90 days after its key was last read, once this server has nothing to do with it. |
-| `doors` | `domain`, `door`, `told`, `old`, `tries`, `next_at`, `kept_from`, `asked_at`, `unopened` | How those servers are reached and when they are asked again: for one in private mode also its private link, readable. Whether one is here only through people who are banned. | This server has nothing to do with it any more. |
-| `network_lists` | `id`, `signed`, `version`, `read_at` | The servers in the network that this one joined or keeps. | A newer list takes its place. That of a network the server has left stays. |
-| `space_replicas` | `space`, `domain` | Which servers were named to keep a copy of a conversation. | Its members change that, or it moves away, or with the space. |
-| `peer_contact` | `space`, `domain`, `started_at`, `last_at` | From when to when each server asked about a conversation, to about 10 seconds. | 15 days, or with the space. |
-| `founding_contact` | `space`, `domain`, `started_at`, `last_at` | The same for the server's own community. | 15 days. |
-| `founding_superseded` | `space`, `superseded` | That the server's own community went on at another server, with the signed changes that say so. | For ever. |
-| `failover_notices` | `space`, `domain`, `tries`, `next_at`, `created_at`, `server_key`, `back_at`, `by_move` | Which servers are still to be told that a conversation went on here, and whether its old one is back. | They were told, or a week. The old server's row can stay as long as the conversation is here. |
-| `takeovers` | `space`, `entry`, `copied`, `first`, `compared`, `trust`, `at` | When a conversation went on at another server because its own was gone, and up to which message that one had it. | With the space. |
-| `reach_reports` | `space`, `member`, `report`, `made_at`, `until` | That a member's devices couldn't reach a conversation's server, and from when to when. | An hour. |
-| `move_refusals` | `moved_from`, `moved_space`, `reason`, `refused_at`, `kept_seconds` | Which conversation of another server this one wouldn't copy, and why. | An hour or a week. |
-
 ## The server itself
 
 | Table | Columns | What it tells | Until |
@@ -255,10 +234,10 @@ nobody more.
 ### The server's log lines
 
 The server's own log is for errors and for what the owner should look at. Its
-lines give a conversation's number, and the names of other servers and of push
-services that very many people use. They name a member only when that person
-fills a community's log, by the first 8 characters of their key. They hold no
-account names and no network addresses.
+lines give a conversation's number, and the names of push services that very
+many people use. They name a member only when that person fills a community's
+log, by the first 8 characters of their key. They hold no account names and no
+network addresses.
 
 The web server, Caddy, keeps no log of visits. It notes a request that failed:
 when, its method and the reason, but not who asked or the address asked for.

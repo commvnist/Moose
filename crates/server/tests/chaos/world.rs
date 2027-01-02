@@ -1,11 +1,11 @@
-//! People, their devices, the servers and the conversations of one story,
+//! People, their devices, the server and the conversations of one story,
 //! and what makes time go by in it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use moose_client::{Engine, Event, Intent, Keys, MoveStage, Signing, ThreadRef, rich};
+use moose_client::{Engine, Event, Intent, Keys, Signing, ThreadRef, rich};
 use moose_core::address::Address;
 use moose_core::encryption::GroupMode;
 use moose_core::identity::{
@@ -39,7 +39,6 @@ pub struct Human {
     pub recovery: RecoveryKey,
     /// Every key they had, the newest last.
     pub keys: Vec<PublicKey>,
-    pub home: usize,
     pub document: pb::Signed,
     pub version: u64,
     pub revoked: Vec<PublicKey>,
@@ -52,23 +51,11 @@ type Upload = (usize, u64, Vec<u8>, [u8; 32], [u8; 32], String);
 /// The community, or a conversation.
 pub struct Place {
     pub kind: pb::SpaceKind,
-    pub host: usize,
     pub space: u64,
     /// The invites made for people, by who they are for.
     pub codes: BTreeMap<usize, Vec<u8>>,
-    /// When it came to its server.
-    pub since: u64,
     /// Nothing is promised for it any more (restore.rs).
     pub gone: bool,
-}
-
-impl Place {
-    pub fn is_at(&mut self, host: usize, space: u64) {
-        if self.host != host {
-            self.since = clock::now_ms();
-        }
-        (self.host, self.space) = (host, space);
-    }
 }
 
 /// A message somebody wrote.
@@ -84,37 +71,12 @@ pub struct Sent {
     pub head: u64,
     /// The person was told it couldn't be sent.
     pub refused: Option<String>,
-    /// When it was written (Unix ms).
-    at: u64,
-    /// It was lost with a server that failed, and no longer goes again by
-    /// itself: its device slept through the week in which it would have, and
-    /// told its author within minutes of being awake.
-    pub slept_through: bool,
     /// Nobody promised that it arrives (restore.rs).
     pub unpromised: bool,
 }
 
-/// A conversation on its way to another server.
-#[derive(Clone, Copy)]
-struct Moving {
-    to: usize,
-    /// When the copy there is asked for again.
-    again_at: u64,
-    until: u64,
-}
-
-/// How long a text goes again by itself after a takeover (taken_over.rs).
-const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-const TOLD_WITHIN_MS: u64 = 10 * 60 * 1000;
-
-/// As worker.ts has them.
-const REPLICA_ASK_MS: u64 = 10 * 60 * 1000;
-const READ_REPLICA_AFTER_MS: u64 = 5_000;
-const FAILOVER_AFTER_MS: u64 = 15 * 60 * 1000;
-const FAILOVER_AGAIN_MS: u64 = 5 * 60 * 1000;
-
 pub struct World {
-    pub hosts: Vec<Host>,
+    pub host: Host,
     pub net: Net,
     posted: mpsc::UnboundedReceiver<Posted>,
     pub people: Vec<Human>,
@@ -130,28 +92,21 @@ pub struct World {
     uploads: BTreeMap<(u64, u64), Upload>,
     /// What any device showed at any time.
     pub seen: BTreeSet<Reference>,
-    /// Where the join of a device to a place was sent on from.
-    sent_on: BTreeMap<(u64, usize), BTreeSet<(usize, u64)>>,
     pub told: Vec<String>,
     /// Faults of the product found as things happen.
     pub wrong: Vec<String>,
-    moves: BTreeMap<(u64, usize), Moving>,
-    /// People whose account at home has still to get their new keys.
+    /// People whose account has still to get their new keys.
     pub new_keys: BTreeSet<usize>,
     began: u64,
     /// How much time may be skipped at once (ms).
     pub leap: u64,
     /// Copies made of devices, to be put back later.
-    pub copies: BTreeMap<u64, BTreeMap<Option<usize>, Disk>>,
-    /// The last backup of each server that has one.
-    pub backups: BTreeMap<usize, Backup>,
-    /// The messages (place, channel, number) that a server lost, or got
-    /// back, as it was put back.
+    pub copies: BTreeMap<u64, BTreeMap<usize, Disk>>,
+    /// The server's last backup.
+    pub backup: Option<Backup>,
+    /// The messages (place, channel, number) that the server lost, or
+    /// got back, as it was put back.
     pub lost: BTreeSet<(usize, u64, u64)>,
-    /// For how long everything slept so far (ms).
-    slept_ms: u64,
-    /// When each device last followed each place, less what was slept.
-    followed: BTreeMap<(u64, usize), u64>,
     /// The places of those who lost all their devices at once, and those
     /// where nobody else had the names' keys then.
     pub lost_all: BTreeSet<usize>,
@@ -174,26 +129,16 @@ pub struct World {
 }
 
 impl World {
-    pub async fn new(domains: &[&str], people: usize, mode: GroupMode) -> Self {
-        let mut addrs = Vec::new();
-        for _ in domains {
-            let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            addrs.push(taken.local_addr().unwrap());
-        }
-        let mut hosts = Vec::new();
-        for (i, domain) in domains.iter().enumerate() {
-            let mut ways = Vec::new();
-            for (to, other) in domains.iter().enumerate().filter(|(to, _)| *to != i) {
-                ways.push(((*other).to_owned(), super::host::Gate::to(addrs[to]).await));
-            }
-            let mut host = Host::new(domain, addrs[i], ways, mode).await;
-            host.start().await;
-            hosts.push(host);
-        }
+    pub async fn new(people: usize, mode: GroupMode) -> Self {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap();
+        drop(taken);
+        let mut host = Host::new("a.example", addr, mode).await;
+        host.start().await;
         let (posting, posted) = mpsc::unbounded_channel();
         let mut world = World {
             net: Net {
-                hosts: addrs,
+                host: addr,
                 wake: Arc::new(Notify::new()),
                 posted: posting,
                 http: reqwest::Client::builder()
@@ -202,16 +147,14 @@ impl World {
                     .build()
                     .unwrap(),
             },
-            hosts,
+            host,
             posted,
             people: Vec::new(),
             devices: Vec::new(),
             places: vec![Place {
                 kind: pb::SpaceKind::Community,
-                host: 0,
                 space: 0,
                 codes: BTreeMap::new(),
-                since: clock::now_ms(),
                 gone: false,
             }],
             sent: Vec::new(),
@@ -219,19 +162,15 @@ impl World {
             starting: BTreeMap::new(),
             written: BTreeMap::new(),
             uploads: BTreeMap::new(),
-            sent_on: BTreeMap::new(),
             seen: BTreeSet::new(),
             told: Vec::new(),
             wrong: Vec::new(),
-            moves: BTreeMap::new(),
             new_keys: BTreeSet::new(),
             began: clock::now_ms(),
             leap: 2_000,
             copies: BTreeMap::new(),
-            backups: BTreeMap::new(),
+            backup: None,
             lost: BTreeSet::new(),
-            slept_ms: 0,
-            followed: BTreeMap::new(),
             lost_all: BTreeSet::new(),
             names_lost: BTreeSet::new(),
             not_for: Vec::new(),
@@ -242,8 +181,8 @@ impl World {
             shown: Vec::new(),
             recovery_new: None,
         };
-        for i in 0..people {
-            world.meet(i % domains.len());
+        for _ in 0..people {
+            world.meet();
         }
         world
     }
@@ -257,8 +196,8 @@ impl World {
         self.told.push(line);
     }
 
-    /// A new person whose account will be at `home`, and a first device.
-    fn meet(&mut self, home: usize) {
+    /// A new person, and a first device.
+    fn meet(&mut self) {
         const NAMES: [&str; 6] = ["ann", "bob", "cat", "dan", "eve", "fay"];
         let i = self.people.len();
         let (identity, recovery) = (SigningKey::generate(), RecoveryKey::generate());
@@ -267,7 +206,6 @@ impl World {
             keys: vec![identity.public()],
             identity,
             recovery,
-            home,
             document: pb::Signed::default(),
             version: 0,
             revoked: Vec::new(),
@@ -277,10 +215,6 @@ impl World {
         self.written.insert(human.identity.public(), i);
         self.people.push(human);
         self.add_device(i);
-    }
-
-    pub fn domain(&self, host: usize) -> String {
-        self.hosts[host].domain.clone()
     }
 
     pub fn devices_of(&self, person: usize) -> Vec<usize> {
@@ -301,7 +235,7 @@ impl World {
             .filter(|d| d.person == person)
             .map(|d| d.certificate.clone())
             .collect();
-        let domain = self.domain(self.people[person].home);
+        let domain = self.host.domain.clone();
         let human = &mut self.people[person];
         human.document = sign_document(
             &human.identity,
@@ -332,30 +266,17 @@ impl World {
 
     /// An engine of `device` for `place`, which gets in by `intent`.
     fn sit(&mut self, device: usize, place: usize, intent: Intent) {
-        let (host, space) = (self.places[place].host, self.places[place].space);
-        let engine = Engine::in_space(self.keys(device), &self.domain(host), space, intent.clone());
+        let space = self.places[place].space;
+        let engine = Engine::in_space(self.keys(device), &self.host.domain, space, intent.clone());
         let mut engine = engine.unwrap();
         engine.set_sealed_sending(true);
-        let mut seat = Seat::new(Some(place), host, space, engine, Some(intent));
-        self.base_at(device, host);
+        let mut seat = Seat::new(place, space, engine, Some(intent));
         let d = &mut self.devices[device];
-        if d.lines[host].signed_in && space != 0 {
+        if d.line.signed_in && space != 0 {
             seat.engine.open_space(clock::now_ms());
         }
         seat.save();
         d.seats.push(seat);
-    }
-
-    /// Makes sure `device` signs in at `host`, whose community it need not
-    /// be in.
-    fn base_at(&mut self, device: usize, host: usize) {
-        if host == 0 || self.devices[device].base(host).is_some() {
-            return;
-        }
-        let engine = Engine::new(self.keys(device), &self.domain(host), Intent::SignIn);
-        let mut seat = Seat::new(None, host, 0, engine.unwrap(), Some(Intent::SignIn));
-        seat.save();
-        self.devices[device].seats.insert(0, seat);
     }
 
     /// One more device of `person`, which the others list.
@@ -382,7 +303,7 @@ impl World {
             certificate,
             document: pb::Signed::default(),
             seats: Vec::new(),
-            lines: self.hosts.iter().map(|_| Line::new()).collect(),
+            line: Line::new(),
             away: false,
             run: 0,
             posts: 0,
@@ -400,12 +321,9 @@ impl World {
             .devices_of(person)
             .iter()
             .filter(|&&d| d != at)
-            .flat_map(|&d| self.devices[d].seats.iter().filter_map(|s| s.place))
+            .flat_map(|&d| self.devices[d].seats.iter().map(|s| s.place))
             .collect();
-        // Everyone signs in at the community's server.
         self.sit(at, 0, Intent::SignIn);
-        let home = self.people[person].home;
-        self.base_at(at, home);
         for place in others.into_iter().filter(|&p| p != 0) {
             self.sit(at, place, Intent::SignIn);
         }
@@ -429,10 +347,8 @@ impl World {
     }
 
     pub fn remove_device(&mut self, device: usize) {
-        let gone = self.devices.remove(device);
-        for mut line in gone.lines {
-            line.close();
-        }
+        let mut gone = self.devices.remove(device);
+        gone.line.close();
         let human = &mut self.people[gone.person];
         human.version += 1;
         human.revoked.push(gone.key.public());
@@ -449,14 +365,14 @@ impl World {
             .iter()
             .flat_map(|&d| self.devices[d].seats.iter())
             .filter(|s| s.engine.is_member())
-            .filter_map(|s| s.place)
+            .map(|s| s.place)
             .collect();
         if device.is_none() {
             self.lost_all.extend(&places);
             let left = self.devices.iter().filter(|d| d.person != person);
             let seats: Vec<&Seat> = left.flat_map(|d| &d.seats).collect();
             let has = |place: &&usize| {
-                let mut there = seats.iter().filter(|s| s.place == Some(**place));
+                let mut there = seats.iter().filter(|s| s.place == **place);
                 there.any(|s| s.is_member() && !super::truth::unnamed(s))
             };
             let lost: Vec<usize> = places.iter().filter(|p| !has(p)).copied().collect();
@@ -464,14 +380,10 @@ impl World {
         }
         let mut held = BTreeMap::new();
         for seat in device.map(|d| &self.devices[d].seats).into_iter().flatten() {
-            if let Some(place) = seat.place {
-                held.insert(place, seat.engine.snapshot());
-            }
+            held.insert(seat.place, seat.engine.snapshot());
         }
-        for d in self.devices.extract_if(.., |d| d.person == person) {
-            for mut line in d.lines {
-                line.close();
-            }
+        for mut d in self.devices.extract_if(.., |d| d.person == person) {
+            d.line.close();
         }
         let human = &mut self.people[person];
         human.devices_made += 1;
@@ -502,7 +414,7 @@ impl World {
             certificate,
             document: self.people[person].document.clone(),
             seats: Vec::new(),
-            lines: self.hosts.iter().map(|_| Line::new()).collect(),
+            line: Line::new(),
             away: false,
             run: 0,
             posts: 0,
@@ -520,14 +432,12 @@ impl World {
             false => Intent::SignIn,
         };
         self.sit(at, 0, intent(0));
-        let home = self.people[person].home;
-        self.base_at(at, home);
         for &place in places.iter().filter(|&&p| p != 0) {
             self.sit(at, place, intent(place));
         }
         for seat in &mut self.devices[at].seats {
-            if let Some(kept) = seat.place.and_then(|p| held.remove(&p)) {
-                let before = Engine::restore(&kept, &self.hosts[seat.host].domain).unwrap();
+            if let Some(kept) = held.remove(&seat.place) {
+                let before = Engine::restore(&kept, &self.host.domain).unwrap();
                 seat.engine.takes_keys_along(&before);
                 seat.save();
             }
@@ -540,17 +450,17 @@ impl World {
     /// others in.
     pub async fn found(&mut self, channels: usize) {
         let intent = Intent::Found {
-            claim_token: self.hosts[0].claim_token.clone().unwrap(),
+            claim_token: self.host.claim_token.clone().unwrap(),
             name: "The House".into(),
             invite_code: COMMUNITY_CODE.to_vec(),
         };
-        self.devices[0].seats.retain(|s| s.place != Some(0));
+        self.devices[0].seats.retain(|s| s.place != 0);
         self.sit(0, 0, intent);
         self.until("the community is there", |w| {
             w.devices[0]
                 .seats
                 .iter()
-                .any(|s| s.place == Some(0) && s.intent.is_none())
+                .any(|s| s.place == 0 && s.intent.is_none())
         })
         .await;
         for i in 1..self.devices.len() {
@@ -571,7 +481,7 @@ impl World {
             w.devices.iter().all(|d| {
                 d.seats
                     .iter()
-                    .filter(|s| s.place == Some(0))
+                    .filter(|s| s.place == 0)
                     .all(|s| s.is_member() && s.engine.text_channels().len() == channels + 1)
             })
         })
@@ -581,7 +491,7 @@ impl World {
             sqlx::query("INSERT INTO home_accounts (name, identity_key) VALUES ($1, $2)")
                 .bind(&human.name)
                 .bind(human.identity.public().as_bytes().as_slice())
-                .execute(&self.hosts[human.home].pool)
+                .execute(&self.host.pool)
                 .await
                 .unwrap();
         }
@@ -598,12 +508,11 @@ impl World {
                 None => return,
             },
         };
-        self.sent_on.remove(&(self.devices[device].number, place));
         let d = &mut self.devices[device];
-        let before: Vec<Seat> = d.seats.extract_if(.., |s| s.place == Some(place)).collect();
+        let before: Vec<Seat> = d.seats.extract_if(.., |s| s.place == place).collect();
         // Space 0's engine is the connection's: with another one, another.
         if place == 0 {
-            d.hang_up(0);
+            d.hang_up();
         }
         self.sit(device, place, Intent::Join { invite_code: code });
         let seat = self.devices[device].seats.last_mut().unwrap();
@@ -655,8 +564,6 @@ impl World {
             device: number,
             head,
             refused: None,
-            at: clock::now_ms(),
-            slept_through: false,
             unpromised: false,
         });
         Some(reference)
@@ -714,17 +621,16 @@ impl World {
 
     /// `device` makes a conversation with `others`.
     pub fn start(&mut self, device: usize, others: Vec<usize>, name: String) {
-        let home = self.people[self.devices[device].person].home;
         let kind = if others.len() == 1 {
             pb::SpaceKind::Direct
         } else {
             pb::SpaceKind::Group
         };
         let number = self.devices[device].number;
-        if self.starting.contains_key(&number) || !self.devices[device].lines[home].signed_in {
+        if self.starting.contains_key(&number) || !self.devices[device].line.signed_in {
             return;
         }
-        let Some(base) = self.devices[device].base(home) else {
+        let Some(base) = self.devices[device].base() else {
             return;
         };
         self.starting.insert(number, (kind, others, name));
@@ -733,7 +639,7 @@ impl World {
             .create_space(kind, clock::now_ms());
     }
 
-    fn started(&mut self, device: usize, host: usize, space: u64) {
+    fn started(&mut self, device: usize, space: u64) {
         let (number, person) = (self.devices[device].number, self.devices[device].person);
         let Some((kind, others, name)) = self.starting.remove(&number) else {
             return;
@@ -743,13 +649,11 @@ impl World {
             .map(|&p| (p, format!("{name}-for-{p}").into_bytes()))
             .collect();
         let place = self.places.len();
-        self.tell(format!("{name} is place {place}, space {space} at {host}"));
+        self.tell(format!("{name} is place {place}, space {space}"));
         self.places.push(Place {
             kind,
-            host,
             space,
             codes: codes.clone(),
-            since: clock::now_ms(),
             gone: false,
         });
         let invitees = codes
@@ -781,19 +685,17 @@ impl World {
     // -- What goes wrong ----------------------------------------------------
 
     /// The app of `device` ends, and starts from what it saved.
-    pub fn crash(&mut self, device: usize, from: Option<BTreeMap<Option<usize>, Disk>>) {
+    pub fn crash(&mut self, device: usize, from: Option<BTreeMap<usize, Disk>>) {
         let newest = self.people[self.devices[device].person].document.clone();
         let fresh: Vec<Keys> = self.devices[device]
             .seats
             .iter()
             .map(|_| self.keys(device))
             .collect();
-        let domains: Vec<String> = self.hosts.iter().map(|h| h.domain.clone()).collect();
+        let domain = self.host.domain.clone();
         let d = &mut self.devices[device];
         let older = from.is_some();
-        for host in 0..d.lines.len() {
-            d.hang_up(host);
-        }
+        d.hang_up();
         d.run += 1;
         d.posts = 0;
         for (seat, keys) in d.seats.iter_mut().zip(fresh) {
@@ -802,12 +704,11 @@ impl World {
                 None => seat.disk.clone(),
             };
             let Some(disk) = disk else { continue };
-            let domain = &domains[disk.host];
-            let mut engine = Engine::restore(&disk.state, domain).unwrap();
+            let mut engine = Engine::restore(&disk.state, &domain).unwrap();
             if !engine.is_member()
                 && let Some(intent) = &seat.intent
             {
-                engine = Engine::in_space(keys, domain, disk.space, intent.clone()).unwrap();
+                engine = Engine::in_space(keys, &domain, disk.space, intent.clone()).unwrap();
             } else if let Some(intent) = &seat.intent {
                 engine.resume_setup(intent.clone());
             }
@@ -816,13 +717,7 @@ impl World {
             }
             engine.set_sealed_sending(true);
             engine.set_document(newest.clone(), clock::now_ms());
-            let mut again = Seat::new(
-                seat.place,
-                disk.host,
-                disk.space,
-                engine,
-                seat.intent.take(),
-            );
+            let mut again = Seat::new(seat.place, disk.space, engine, seat.intent.take());
             again.disk = Some(disk);
             again.taken_from_older = older || seat.taken_from_older;
             again.joined_after = seat.joined_after;
@@ -832,9 +727,7 @@ impl World {
 
     pub fn go_away(&mut self, device: usize) {
         let d = &mut self.devices[device];
-        for host in 0..d.lines.len() {
-            d.hang_up(host);
-        }
+        d.hang_up();
         d.away = true;
     }
 
@@ -842,16 +735,14 @@ impl World {
         let document = self.people[self.devices[device].person].document.clone();
         let d = &mut self.devices[device];
         d.away = false;
-        for line in &mut d.lines {
-            line.retry_at = 0;
-        }
+        d.line.retry_at = 0;
         for seat in &mut d.seats {
             seat.engine.set_document(document.clone(), clock::now_ms());
         }
     }
 
-    pub fn cut(&mut self, device: usize, host: usize, how: Cut) {
-        self.devices[device].lines[host].cut = Some(how);
+    pub fn cut(&mut self, device: usize, how: Cut) {
+        self.devices[device].line.cut = Some(how);
     }
 
     // -- Time ---------------------------------------------------------------
@@ -877,22 +768,20 @@ impl World {
                 i += 1;
                 continue;
             }
-            for host in 0..d.lines.len() {
-                if !d.lines[host].is_up() && d.lines[host].retry_at <= now && d.base(host).is_some()
-                {
-                    moved |= d.connect(host, &self.net).await;
-                }
+            if !d.line.is_up() && d.line.retry_at <= now && d.base().is_some() {
+                moved |= d.connect(&self.net).await;
             }
             for seat in &mut d.seats {
                 if seat.again_at.is_some_and(|at| at <= now) {
                     seat.again_at = None;
                     let tries = seat.tries;
-                    let (Some(place), Some(intent)) = (seat.place, seat.intent.clone()) else {
+                    let place = seat.place;
+                    let Some(intent) = seat.intent.clone() else {
                         continue;
                     };
-                    d.seats.retain(|s| s.place != Some(place));
+                    d.seats.retain(|s| s.place != place);
                     if place == 0 {
-                        d.hang_up(0);
+                        d.hang_up();
                     }
                     self.sit(i, place, intent);
                     let d = &mut self.devices[i];
@@ -904,8 +793,6 @@ impl World {
             let d = &mut self.devices[i];
             moved |= d.receive().await;
             d.keep_open();
-            self.tend(i);
-            let d = &mut self.devices[i];
             let number = d.number;
             for _ in 0..8 {
                 let told = self.devices[i].give(&self.net).await;
@@ -952,9 +839,7 @@ impl World {
             if !quiet {
                 continue;
             }
-            if self.hosts.iter().any(Host::is_busy)
-                || self.devices.iter().any(|d| !d.away && d.is_waiting())
-            {
+            if self.host.is_busy() || self.devices.iter().any(|d| !d.away && d.is_waiting()) {
                 let since = *waiting_since.get_or_insert_with(clock::real);
                 if clock::real() - since < STUCK {
                     continue;
@@ -1010,9 +895,7 @@ impl World {
     }
 
     async fn set_clocks(&mut self) {
-        for host in &self.hosts {
-            host.set_clock().await;
-        }
+        self.host.set_clock().await;
         for person in self.new_keys.clone() {
             // Once the server has seen them.
             let human = &self.people[person];
@@ -1022,7 +905,7 @@ impl World {
             )
             .bind(&human.name)
             .bind(human.identity.public().as_bytes().as_slice())
-            .execute(&self.hosts[human.home].pool)
+            .execute(&self.host.pool)
             .await
             .unwrap();
             if moved.rows_affected() > 0 {
@@ -1031,195 +914,14 @@ impl World {
         }
     }
 
-    /// Whether a server still has to tell another that it took over a
-    /// conversation from it.
-    pub async fn takeovers_untold(&self) -> bool {
-        for host in &self.hosts {
-            if host.has_untold().await {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// `by` goes by while every machine sleeps, the servers' among them.
+    /// `by` goes by while every machine sleeps, the server's among them.
     pub async fn sleep(&mut self, by: Duration) {
-        self.slept_ms += by.as_millis() as u64;
         let awake = Duration::from_secs(3660);
         clock::sleep_through(by.saturating_sub(awake));
         clock::pass(awake.min(by));
         self.set_clocks().await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         self.run(1_000).await;
-    }
-
-    // -- Conversations on other servers ------------------------------------
-
-    /// What the app does by itself for conversations hosted elsewhere
-    /// (worker.ts: `askReplica`, `readReplica`, `failOver`).
-    fn tend(&mut self, device: usize) {
-        if self.hosts.len() == 1 {
-            return;
-        }
-        let now = clock::now_ms();
-        let home = self.people[self.devices[device].person].home;
-        let domains: Vec<String> = self.hosts.iter().map(|h| h.domain.clone()).collect();
-        let d = &mut self.devices[device];
-        let unreachable = |d: &Device, host: usize, ms: u64| {
-            d.lines[host].lost_at.is_some_and(|at| now >= at + ms)
-        };
-        for i in 0..d.seats.len() {
-            let s = &d.seats[i];
-            if s.place.is_none_or(|p| p == 0)
-                || !s.is_member()
-                || self.moves.contains_key(&(d.number, s.place.unwrap()))
-            {
-                continue;
-            }
-            let (hub, hub_space) = s.hub();
-            if s.reading.is_none() && hub != home && d.lines[home].signed_in {
-                let copies = s.engine.community().is_some_and(|c| c.replicas_on_homes);
-                if copies && now >= s.replica_asked + REPLICA_ASK_MS {
-                    let root = s.engine.root_hash().unwrap();
-                    d.seats[i].replica_asked = now;
-                    let base = d.base(home).unwrap();
-                    d.seats[base]
-                        .engine
-                        .ask_replica(&domains[hub], hub_space, root, now);
-                }
-            }
-            let s = &d.seats[i];
-            if s.reading.is_none() && hub != home && unreachable(d, hub, READ_REPLICA_AFTER_MS) {
-                if let Some(copy) = s.replica
-                    && d.lines[home].lost_at.is_none()
-                    && d.seats[i].engine.read_at(&domains[home], copy).is_ok()
-                {
-                    d.seats[i].reading = Some((hub, hub_space));
-                    d.move_seat(i, home, copy);
-                }
-            } else if s.is_read_only() && d.lines[hub].signed_in {
-                if d.seats[i].engine.back_to_hub() {
-                    d.seats[i].reading = None;
-                    d.move_seat(i, hub, hub_space);
-                }
-            } else if s.is_read_only()
-                && d.lines[s.host].signed_in
-                && unreachable(d, hub, FAILOVER_AFTER_MS)
-            {
-                let since = d.lines[hub].lost_at.unwrap();
-                let s = &mut d.seats[i];
-                if now >= s.reported_at + FAILOVER_AGAIN_MS && s.engine.leave_report(since, now) {
-                    s.reported_at = now;
-                }
-                if now >= s.failed_over_at + FAILOVER_AGAIN_MS && s.engine.fail_over(since, now) {
-                    s.failed_over_at = now;
-                }
-            }
-        }
-        for ((number, place), at) in self.moves.clone() {
-            if number == self.devices[device].number && at.again_at <= now {
-                self.ask_move(device, place, at);
-            }
-        }
-    }
-
-    /// Has `device` move `place` to `to`.
-    pub fn move_place(&mut self, device: usize, place: usize, to: usize) {
-        let now = clock::now_ms();
-        self.base_at(device, to);
-        self.ask_move(
-            device,
-            place,
-            Moving {
-                to,
-                again_at: now,
-                until: now + 120_000,
-            },
-        );
-    }
-
-    fn ask_move(&mut self, device: usize, place: usize, moving: Moving) {
-        let now = clock::now_ms();
-        let key = (self.devices[device].number, place);
-        let from = self.devices[device]
-            .seat_of(place)
-            .map(|s| &self.devices[device].seats[s]);
-        let Some((from, root)) = from
-            .filter(|s| !s.is_read_only())
-            .and_then(|s| Some((s.hub(), s.engine.root_hash()?)))
-        else {
-            self.moves.remove(&key);
-            return;
-        };
-        if now >= moving.until || from.0 == moving.to {
-            self.tell(format!(
-                "{} gives up moving {place}",
-                self.devices[device].name
-            ));
-            self.moves.remove(&key);
-            return;
-        }
-        self.moves.insert(
-            key,
-            Moving {
-                again_at: now + 15_000,
-                ..moving
-            },
-        );
-        let name = self.domain(from.0);
-        let d = &mut self.devices[device];
-        if d.lines[moving.to].signed_in
-            && let Some(base) = d.base(moving.to)
-        {
-            d.seats[base].engine.ask_move(&name, from.1, root, now);
-        }
-    }
-
-    /// The conversation of `device` that is `space` at `from`.
-    fn known_as(&self, device: usize, from: &str, space: u64) -> Option<usize> {
-        let from = self.hosts.iter().position(|h| h.domain == from)?;
-        self.devices[device]
-            .seats
-            .iter()
-            .position(|s| s.place.is_some() && s.hub() == (from, space))
-    }
-
-    /// `seat` follows its conversation to `space` at `domain`.
-    fn follow(&mut self, device: usize, seat: usize, domain: &str, space: u64, won: bool) {
-        let to = self.hosts.iter().position(|h| h.domain == domain).unwrap();
-        let name = self.devices[device].name.clone();
-        let place = self.devices[device].seats[seat].place.unwrap();
-        let number = self.devices[device].seats[seat].number;
-        self.moves.remove(&(self.devices[device].number, place));
-        self.base_at(device, to);
-        let d = &mut self.devices[device];
-        let seat = d.seats.iter().position(|s| s.number == number).unwrap();
-        if won {
-            d.seats[seat].rows.clear();
-            d.seats[seat].shown.clear();
-            d.seats[seat].gone.clear();
-        } else {
-            if let Err(e) = d.seats[seat].engine.move_to(domain, space) {
-                self.tell(format!("{name} can't follow {place} to {domain}: {e:?}"));
-                return;
-            }
-        }
-        let s = &mut d.seats[seat];
-        (s.reading, s.replica, s.replica_asked) = (None, None, 0);
-        d.move_seat(seat, to, space);
-        if won && space == 0 {
-            // The app starts it anew there (web/src/worker.ts, `start`).
-            d.hang_up(to);
-        }
-        d.seats[seat].save();
-        self.places[place].is_at(to, space);
-        let number = self.devices[device].number;
-        let awake = clock::now_ms().saturating_sub(self.slept_ms);
-        self.followed.insert((number, place), awake);
-        self.tell(format!(
-            "{name} follows {place} to {domain}{}",
-            if won { ", which won" } else { "" }
-        ));
     }
 
     // -- What the engines say -----------------------------------------------
@@ -1245,13 +947,8 @@ impl World {
         }
         match event {
             Event::SignedIn { .. } if s.space == 0 => {
-                let host = s.host;
-                d.signed_in(host);
-                for other in d
-                    .seats
-                    .iter_mut()
-                    .filter(|s| s.host == host && s.space != 0)
-                {
+                d.signed_in();
+                for other in d.seats.iter_mut().filter(|s| s.space != 0) {
                     other.engine.open_space(now);
                 }
             }
@@ -1263,7 +960,7 @@ impl World {
                 // first in the app (web/src/worker.ts).
                 if let Some(before) = s.shown.insert(key, m.id)
                     && before != m.id
-                    && self.hosts[s.host].holds_both(s.space, before, m.id).await
+                    && self.host.holds_both(s.space, before, m.id).await
                 {
                     self.wrong.push(format!(
                         "{name} shows one message twice in {place:?}, as {before} and {}: {:?}",
@@ -1291,7 +988,6 @@ impl World {
                 unsent,
                 channel,
             } => {
-                let mut late = String::new();
                 if let Some(unsent) = &unsent {
                     let refused = self
                         .sent
@@ -1299,14 +995,6 @@ impl World {
                         .find(|t| t.reference == unsent.reference);
                     if let Some(sent) = refused {
                         sent.refused = Some(message.clone());
-                        let followed = self.followed.get(&(number, sent.place));
-                        if message.contains("the one that took over doesn't have it")
-                            && let Some(at) = followed
-                        {
-                            let awake = now.saturating_sub(self.slept_ms).saturating_sub(*at);
-                            sent.slept_through = now - sent.at > WEEK_MS && awake < TOLD_WITHIN_MS;
-                            late = format!(", awake for {awake} ms since it followed");
-                        }
                     }
                 }
                 // Of a reaction it says no more than why: the oldest one that
@@ -1316,7 +1004,7 @@ impl World {
                     && message == "You're no longer a member of this community."
                     && let Some(waited) = self.sent.iter_mut().find(|t| {
                         t.device == number
-                            && Some(t.place) == place
+                            && t.place == place
                             && t.channel == channel
                             && t.refused.is_none()
                             && t.text.starts_with("(reaction to ")
@@ -1335,7 +1023,7 @@ impl World {
                     }
                 }
                 self.tell(format!(
-                    "{name} is told in {place:?} {channel:?}: {message}{late}"
+                    "{name} is told in {place:?} {channel:?}: {message}"
                 ));
             }
             Event::EditRefused { edit, message } => {
@@ -1358,7 +1046,7 @@ impl World {
             Event::AdmissionRefused { message } => {
                 let again = message.starts_with("Many changes reached this server")
                     || message.ends_with(": already a member.")
-                    || (place != Some(0) && message.starts_with("This invite doesn't exist"));
+                    || (place != 0 && message.starts_with("This invite doesn't exist"));
                 self.tell(format!("{name} isn't let into {place:?}: {message}"));
                 let s = &mut self.devices[i].seats[seat];
                 if message.contains("put back to a backup") {
@@ -1376,92 +1064,11 @@ impl World {
                 self.tell(format!("{name} is told it no longer counts"));
             }
             Event::SpaceCreated { space } => {
-                let host = s.host;
-                self.started(i, host, space);
+                self.started(i, space);
             }
             Event::SpaceRefused { message } => {
                 self.starting.remove(&number);
                 self.tell(format!("{name} can't start a conversation: {message}"));
-            }
-            Event::ReplicaProgress {
-                from,
-                space,
-                stage,
-                to,
-            } => {
-                if let Some(seat) = self.known_as(i, &from, space) {
-                    let s = &mut self.devices[i].seats[seat];
-                    match stage {
-                        MoveStage::Copying => {
-                            s.replica_asked = (now + 2_000).saturating_sub(REPLICA_ASK_MS)
-                        }
-                        MoveStage::Ready => s.replica = Some(to),
-                        MoveStage::Moved => s.replica = None,
-                    }
-                }
-            }
-            Event::ReplicaRefused {
-                from,
-                space,
-                message,
-            } => {
-                self.tell(format!("{name}'s home keeps no copy: {message}"));
-                if let Some(seat) = self.known_as(i, &from, space) {
-                    self.devices[i].seats[seat].replica = None;
-                }
-            }
-            Event::MoveProgress {
-                from,
-                space,
-                stage,
-                to,
-            } => {
-                if let Some(seat) = self.known_as(i, &from, space) {
-                    let place = self.devices[i].seats[seat].place.unwrap();
-                    let Some(moving) = self.moves.get_mut(&(number, place)) else {
-                        return;
-                    };
-                    match stage {
-                        MoveStage::Copying => moving.again_at = now + 1_000,
-                        MoveStage::Ready => {
-                            moving.again_at = u64::MAX;
-                            let domain = self.hosts[moving.to].domain.clone();
-                            let engine = &mut self.devices[i].seats[seat].engine;
-                            if !engine.move_hub(&domain, to, now) {
-                                self.moves.remove(&(number, place));
-                            }
-                        }
-                        MoveStage::Moved => {
-                            self.moves.remove(&(number, place));
-                        }
-                    }
-                }
-            }
-            Event::MoveRefused { message, .. } => {
-                self.tell(format!("{name} can't move {place:?}: {message}"));
-                self.moves
-                    .retain(|(n, p), _| *n != number || place.is_some_and(|q| q != *p));
-            }
-            Event::Moved { domain, space } => self.follow(i, seat, &domain, space, false),
-            Event::Superseded { domain, space } => self.follow(i, seat, &domain, space, true),
-            Event::JoinMoved { domain, space } => {
-                let (Some(place), Some(to)) =
-                    (place, self.hosts.iter().position(|h| h.domain == domain))
-                else {
-                    return;
-                };
-                let from = (s.host, s.space);
-                let mut been = self.sent_on.remove(&(number, place)).unwrap_or_default();
-                been.insert(from);
-                // As in the app (web/src/worker.ts, `sentOn`).
-                if been.contains(&(to, space)) {
-                    self.tell(format!("{name} is told that {place} is at neither server"));
-                    return;
-                }
-                self.places[place].is_at(to, space);
-                self.tell(format!("{name} joins {place} at {domain} instead"));
-                self.join(i, place);
-                self.sent_on.insert((number, place), been);
             }
             Event::UploadReady {
                 handle,
@@ -1469,8 +1076,7 @@ impl World {
                 token,
                 ..
             } => {
-                let host = s.host;
-                self.upload(i, host, handle, blob, token).await;
+                self.upload(i, handle, blob, token).await;
             }
             Event::UploadRefused { handle, message } => {
                 self.uploads.remove(&(number, handle));
@@ -1517,7 +1123,7 @@ impl World {
         }
     }
 
-    async fn upload(&mut self, i: usize, host: usize, handle: u64, blob: Vec<u8>, token: String) {
+    async fn upload(&mut self, i: usize, handle: u64, blob: Vec<u8>, token: String) {
         let number = self.devices[i].number;
         let Some((place, channel, sealed, key, secret, text)) =
             self.uploads.remove(&(number, handle))
@@ -1528,7 +1134,7 @@ impl World {
         let put = self
             .net
             .http
-            .put(format!("http://{}/v1/media/{name}", self.net.hosts[host]))
+            .put(format!("http://{}/v1/media/{name}", self.net.host))
             .bearer_auth(&token)
             .body(sealed)
             .send();
@@ -1577,14 +1183,13 @@ impl World {
                         .map(|i| format!("{i:?}").chars().take(6).collect::<String>()),
                 );
             }
-            for (host, l) in d.lines.iter().enumerate() {
-                out += &format!(
-                    " line{host} up {} in {} unanswered {:?}",
-                    l.is_up(),
-                    l.signed_in,
-                    l.unanswered
-                );
-            }
+            let l = &d.line;
+            out += &format!(
+                " line up {} in {} unanswered {:?}",
+                l.is_up(),
+                l.signed_in,
+                l.unanswered
+            );
             out += &format!(" refused {:?}\n", d.refused);
         }
         out

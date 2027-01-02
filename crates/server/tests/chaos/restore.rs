@@ -2,7 +2,7 @@
 //! disk, of which it knows nothing until its owner says so.
 //!
 //! What holds then is what docs/self-hosting.md ("Putting a backup back")
-//! and docs/other-servers.md ("The same happens in these cases") promise:
+//! promises:
 //!
 //! - Messages the server took since the backup are gone from it. Whoever had
 //!   received one keeps it; nobody else gets it. Every other message, and
@@ -10,18 +10,14 @@
 //! - Who joined, left or was removed, and what became of channels and roles,
 //!   comes back by itself from people's apps, and then everyone reads and
 //!   writes again. Whoever joined unseen by any other app is invited again.
-//! - Conversations made since the backup are gone. One that another server
-//!   took over by then goes on there, without those who hadn't followed it.
-//! - A conversation that went to another server since goes on there, if it
-//!   went within the last week. One the server took over since the backup is
-//!   only a copy there again: nothing is promised for it.
+//! - Conversations made since the backup are gone.
 //! - Someone who changed their keys since makes their account again.
 //! - Until the owner says that a disk was put back, nothing written in the
 //!   meantime is promised to arrive. Afterwards all of the above holds.
 //! - Whoever joins or changes something before the record is back waits, and
 //!   gets in or has it done afterwards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use moose_client::Restored;
 use moose_client::rich::Kind as Shown;
@@ -36,11 +32,10 @@ use super::device::Seat;
 use super::world::{COMMUNITY_CODE, World};
 
 const LOST_CODE: &[u8] = b"a way that is closed later";
-const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Where each conversation was when a server was backed up.
+/// How many places there were when the server was backed up.
 pub struct Backup {
-    hubs: BTreeMap<usize, usize>,
+    places: usize,
 }
 
 /// What somebody lost since the backup.
@@ -82,10 +77,6 @@ impl World {
     /// back at that and has nobody who knows.
     pub async fn use_a_lost_right(&mut self, kind: usize, leaves: bool, by: u64) -> Option<()> {
         let kind = kind % FOUL.len();
-        self.find_places();
-        if self.places[0].gone {
-            return None;
-        }
         self.let_everyone_in().await;
         let here = |w: &World, d: usize| {
             let seat = w.devices[d].seat_of(0).map(|s| &w.devices[d].seats[s]);
@@ -151,7 +142,7 @@ impl World {
         let first = if kind == RECOVERY { eves } else { mallory };
         self.change(owner, 0, before);
         self.run(20_000).await;
-        self.back_up(0).await;
+        self.back_up().await;
         for d in self.devices_of(self.devices[first].person) {
             self.go_away(d);
         }
@@ -198,7 +189,7 @@ impl World {
             let new = moose_core::identity::RecoveryKey::generate();
             let mut own = Breaker::new(format!("own{}", self.told.len()));
             let person = &self.people[self.devices[mallory].person];
-            let server = self.hosts[0].door().unwrap();
+            let server = self.host.door().unwrap();
             own.takes_the_place(server, person, new.public()).await;
             own.close();
         } else {
@@ -219,7 +210,7 @@ impl World {
             role: made[1],
         };
         self.all_may = kind == NOTHING;
-        self.put_back(0, true, 3_000, 0, true, Some(&foul)).await;
+        self.put_back(true, 3_000, 0, true, Some(&foul)).await;
         // Everybody is back, reads what the server lacks and has, and goes on;
         // what was done wrongly is undone.
         for (d, _) in &there {
@@ -241,7 +232,7 @@ impl World {
                 self.shown
             ));
         }
-        let c = self.hosts[0].community(self.places[0].space).await?;
+        let c = self.host.community(self.places[0].space).await?;
         let wrong = self.wrong.len();
         let gives = kind < 3 || kind == FLOOD;
         if gives && c.is_member(&eve) && c.members[&eve].roles.contains(&foul.role) {
@@ -261,10 +252,7 @@ impl World {
                 .push(format!("{new:?} is still in by a way that was closed"));
         }
         if self.wrong.len() > wrong {
-            let log = self.devices[owner]
-                .seats
-                .iter()
-                .find(|s| s.place == Some(0));
+            let log = self.devices[owner].seats.iter().find(|s| s.place == 0);
             let log = log.map(|s| s.engine.log().to_vec()).unwrap_or_default();
             for signed in log.iter().rev().take(10).rev() {
                 let (entry, author) = moose_core::community::open_entry(signed).unwrap();
@@ -290,12 +278,11 @@ impl World {
             let mut new = Breaker::new(format!("foul{}", self.told.len()));
             let code = if foul.kind == 3 { LOST_CODE } else { b"" };
             for _ in 0..30 {
-                let server = self.hosts[0].door().unwrap();
-                new.open(server, &self.hosts[0].domain).await;
+                let server = self.host.door().unwrap();
+                new.open(server, &self.host.domain).await;
                 new.join(code).await;
                 self.run(5_000).await;
-                new.open(self.hosts[0].door().unwrap(), &self.hosts[0].domain)
-                    .await;
+                new.open(self.host.door().unwrap(), &self.host.domain).await;
                 if new.channels().await.is_some() {
                     break;
                 }
@@ -329,7 +316,7 @@ impl World {
             let from = self.key_of(foul.owner).to_vec();
             self.change(foul.mallory, 0, Change::TakeOver(pb::TakeOver { from }));
             self.run(20_000).await;
-            let c = self.hosts[0].community(self.places[0].space).await;
+            let c = self.host.community(self.places[0].space).await;
             if c.is_none_or(|c| c.owner != self.key_of(foul.mallory)) {
                 self.wrong
                     .push("a story of a lost right came to nothing: nobody took over".into());
@@ -343,11 +330,11 @@ impl World {
             // Until the server takes changes again.
             for _ in 0..30 {
                 let old = &self.people[self.devices[foul.mallory].person];
-                let server = self.hosts[0].door().unwrap();
+                let server = self.host.door().unwrap();
                 thief.takes_the_place(server, old, new.clone()).await;
                 thief.close();
                 self.run(5_000).await;
-                let c = self.hosts[0].community(self.places[0].space).await;
+                let c = self.host.community(self.places[0].space).await;
                 is_in = c.is_some_and(|c| c.is_member(&thief.identity()));
                 if is_in {
                     break;
@@ -363,7 +350,7 @@ impl World {
         if foul.kind == KEYS {
             self.change(foul.mallory, 0, Change::Leave(pb::Leave::default()));
             self.run(20_000).await;
-            let c = self.hosts[0].community(self.places[0].space).await;
+            let c = self.host.community(self.places[0].space).await;
             if c.is_none_or(|c| c.is_member(&self.key_of(foul.mallory))) {
                 self.wrong
                     .push("a story of a lost right came to nothing: nobody left".into());
@@ -376,7 +363,7 @@ impl World {
         });
         self.change(foul.mallory, 0, gives);
         self.run(20_000).await;
-        let c = self.hosts[0].community(self.places[0].space).await;
+        let c = self.host.community(self.places[0].space).await;
         let has = c.and_then(|c| Some(c.members.get(&foul.eve)?.roles.contains(&foul.role)));
         if has != Some(true) {
             self.wrong
@@ -388,18 +375,17 @@ impl World {
         }
     }
 
-    pub async fn back_up(&mut self, host: usize) {
-        self.find_places();
-        self.hosts[host].back_up().await;
-        let hubs = self.places.iter().map(|p| p.host).enumerate().collect();
-        self.backups.insert(host, Backup { hubs });
+    pub async fn back_up(&mut self) {
+        self.host.back_up().await;
+        let places = self.places.len();
+        self.backup = Some(Backup { places });
     }
 
     /// Whoever is on their way into a conversation gets there, if they can
     /// within two minutes.
     pub async fn let_everyone_in(&mut self) {
         for _ in 0..24 {
-            let coming = |s: &Seat| s.place.is_some_and(|p| p > 0) && s.is_on_its_way();
+            let coming = |s: &Seat| s.place > 0 && s.is_on_its_way();
             if !self
                 .devices
                 .iter()
@@ -411,14 +397,13 @@ impl World {
         }
     }
 
-    /// `host` is what it was when it was backed up, and its owner says so at
+    /// The server is what it was when it was backed up, and its owner says so at
     /// once if `declared`, or after people went on for `meanwhile` ms.
     ///
     /// Whoever knows of changes that the backup lacks comes back `late`: once
     /// somebody joined without them.
     pub async fn put_back(
         &mut self,
-        host: usize,
         declared: bool,
         down: u64,
         meanwhile: u64,
@@ -426,44 +411,42 @@ impl World {
         foul: Option<&Foul>,
     ) {
         self.let_everyone_in().await;
-        self.find_places();
         if declared {
-            self.hosts[host].stop().await;
+            self.host.stop().await;
         } else {
-            self.hosts[host].kill();
+            self.host.kill();
         }
         self.run(down).await;
-        let numbered = self.hosts[host].last_number().await;
-        self.forget_since(host);
-        self.note_lost(host).await;
-        self.hosts[host].put_back().await;
+        let numbered = self.host.last_number().await;
+        self.forget_since();
+        self.note_lost().await;
+        self.host.put_back().await;
         if declared {
-            self.hosts[host].say_it_went_back(Some(numbered)).await;
+            self.host.say_it_went_back(Some(numbered)).await;
         }
-        self.hosts[host].start().await;
-        self.tell(format!("server {host} is what it was at its backup"));
+        self.host.start().await;
+        self.tell("the server is what it was at its backup");
         if !declared {
             let written = self.sent.len();
-            self.everyone_writes(host, "before the owner says so").await;
+            self.everyone_writes("before the owner says so").await;
             self.run(meanwhile).await;
-            self.everyone_writes(host, "before the owner says so").await;
+            self.everyone_writes("before the owner says so").await;
             self.run(3_000).await;
-            self.hosts[host].stop().await;
-            self.note_lost(host).await;
-            self.promise_nothing(host, written);
-            self.hosts[host].say_it_went_back(None).await;
-            self.hosts[host].start().await;
-            self.tell(format!("the owner says that server {host} went back"));
+            self.host.stop().await;
+            self.note_lost().await;
+            self.promise_nothing(written);
+            self.host.say_it_went_back(None).await;
+            self.host.start().await;
+            self.tell("the owner says that the server went back");
         }
         // They make their accounts again.
-        let homes = (0..self.people.len()).filter(|&p| self.people[p].home == host);
-        self.new_keys.extend(homes.collect::<Vec<_>>());
+        self.new_keys.extend(0..self.people.len());
         let knew = self.who_knows_the_record().await;
         if late {
             let more = self.who_knows_more().await;
             more.into_iter().for_each(|d| self.go_away(d));
         }
-        let stranger = self.a_stranger_is_first(host).await;
+        let stranger = self.a_stranger_is_first().await;
         if let Some(foul) = foul {
             self.come_back(foul.first);
         }
@@ -473,33 +456,28 @@ impl World {
         if let Some(foul) = foul {
             self.does(foul).await;
         }
-        self.get_the_record_back(host).await;
-        if let Some(stranger) = stranger {
-            self.the_stranger_gets_in(stranger, &knew).await;
-        }
+        self.get_the_record_back().await;
+        self.the_stranger_gets_in(stranger, &knew).await;
     }
 
     /// Somebody opens an invite to the community before any member's app is
     /// back. Whatever the server answers, no change may be lost by it.
-    async fn a_stranger_is_first(&mut self, host: usize) -> Option<Breaker> {
-        if host != 0 || self.places[0].gone {
-            return None;
-        }
+    async fn a_stranger_is_first(&mut self) -> Breaker {
         let mut stranger = Breaker::new(format!("new{}", self.told.len()));
         for _ in 0..3 {
-            let server = self.hosts[0].door().unwrap();
-            stranger.open(server, &self.hosts[0].domain).await;
+            let server = self.host.door().unwrap();
+            stranger.open(server, &self.host.domain).await;
             stranger.join(COMMUNITY_CODE).await;
             self.run(300).await;
         }
-        Some(stranger)
+        stranger
     }
 
     /// The devices whose record of the community goes as far as the server's.
     async fn who_knows_the_record(&self) -> Vec<usize> {
-        let has = self.hosts[0].record(0).await;
+        let has = self.host.record(0).await;
         let knows = |s: &Seat| {
-            s.place == Some(0)
+            s.place == 0
                 && s.is_member()
                 && (s.engine.community()).is_some_and(|c| c.head_sequence >= has)
         };
@@ -511,10 +489,9 @@ impl World {
     /// The devices whose record of the community goes further than the
     /// server's.
     async fn who_knows_more(&self) -> Vec<usize> {
-        let has = self.hosts[0].record(0).await;
-        let knows = |s: &Seat| {
-            s.place == Some(0) && s.engine.community().is_some_and(|c| c.head_sequence > has)
-        };
+        let has = self.host.record(0).await;
+        let knows =
+            |s: &Seat| s.place == 0 && s.engine.community().is_some_and(|c| c.head_sequence > has);
         let all = 0..self.devices.len();
         all.filter(|&d| self.devices[d].seats.iter().any(knows))
             .collect()
@@ -523,20 +500,20 @@ impl World {
     /// Somebody joins as soon as the server takes that, and those who are
     /// here write.
     async fn goes_on_without(&mut self) {
-        let had = self.hosts[0].record(0).await;
+        let had = self.host.record(0).await;
         for _ in 0..80 {
             let mut new = Breaker::new(format!("late{}", self.told.len()));
-            let server = self.hosts[0].door().unwrap();
-            new.open(server, &self.hosts[0].domain).await;
+            let server = self.host.door().unwrap();
+            new.open(server, &self.host.domain).await;
             new.join(COMMUNITY_CODE).await;
             new.close();
             self.run(10_000).await;
-            if self.hosts[0].record(0).await > had {
-                self.tell("server 0 went on without what others know");
+            if self.host.record(0).await > had {
+                self.tell("the server went on without what others know");
                 break;
             }
         }
-        self.everyone_writes(0, "after the server went on").await;
+        self.everyone_writes("after the server went on").await;
     }
 
     /// Whoever had to wait is let in a few minutes later, or the next day
@@ -545,8 +522,8 @@ impl World {
     async fn the_stranger_gets_in(&mut self, mut stranger: Breaker, knew: &[usize]) {
         let until = clock::now_ms() + 12 * 60_000;
         loop {
-            let server = self.hosts[0].door().unwrap();
-            stranger.open(server, &self.hosts[0].domain).await;
+            let server = self.host.door().unwrap();
+            stranger.open(server, &self.host.domain).await;
             if stranger.channels().await.is_some() {
                 break;
             }
@@ -575,44 +552,25 @@ impl World {
     }
 
     /// Notes which conversations nothing is promised for any more.
-    fn forget_since(&mut self, host: usize) {
-        let backup = &self.backups[&host];
-        let now = clock::now_ms();
-        let mut told = Vec::new();
-        // Those whose apps didn't follow it from that server yet.
-        let seats = self.devices.iter().flat_map(|d| &d.seats);
-        let there = seats.filter(|s| s.is_member() && s.hub().0 == host);
-        let left_at: BTreeSet<usize> = there.filter_map(|s| s.place).collect();
-        for (i, place) in self.places.iter_mut().enumerate() {
-            let was = backup.hubs.get(&i);
-            let why = if was.is_none() && left_at.contains(&i) {
-                "was made since, and not everyone followed it from there"
-            } else if place.host == host && was.is_none() {
-                "was made since"
-            } else if place.host == host && was != Some(&host) {
-                "came to that server since"
-            } else if place.host != host && was == Some(&host) && place.since + WEEK_MS < now {
-                "left that server more than a week ago"
-            } else {
-                continue;
-            };
-            place.gone = true;
-            told.push(format!("nothing is promised for {i}, which {why}"));
-        }
-        for line in told {
-            self.tell(line);
+    fn forget_since(&mut self) {
+        let had = self.backup.as_ref().unwrap().places;
+        for place in had..self.places.len() {
+            self.places[place].gone = true;
+            self.tell(format!(
+                "nothing is promised for {place}, which was made since"
+            ));
         }
     }
 
     /// Notes the messages that the server and the backup don't both have.
-    async fn note_lost(&mut self, host: usize) {
-        for (space, channel, id) in self.hosts[host].changed_since().await {
-            let here = |p: &super::world::Place| p.host == host && p.space == space;
+    async fn note_lost(&mut self) {
+        for (space, channel, id) in self.host.changed_since().await {
+            let here = |p: &super::world::Place| p.space == space;
             if let Some(place) = self.places.iter().position(here) {
                 self.lost.insert((place, channel, id));
                 // With a deletion goes what it had taken away.
                 let seats = self.devices.iter().flat_map(|d| &d.seats);
-                let seats = seats.filter(|s| s.place == Some(place));
+                let seats = seats.filter(|s| s.place == place);
                 let rows = seats.flat_map(|s| s.rows.values());
                 let taken = rows.filter_map(|r| match r.kind {
                     Shown::Deletion { target } if r.id == id => Some((place, channel, target)),
@@ -623,17 +581,16 @@ impl World {
         }
     }
 
-    /// What the server at `host` took since the message numbered `from` was
+    /// What the server took since the message numbered `from` was
     /// written may never have arrived; what still waits to go must.
-    fn promise_nothing(&mut self, host: usize, from: usize) {
+    fn promise_nothing(&mut self, from: usize) {
         let mut waiting = Vec::new();
         for seat in self.devices.iter().flat_map(|d| &d.seats) {
             waiting.extend(seat.engine.queued().iter().map(|u| u.reference));
         }
         let mut before = Vec::new();
         for (n, sent) in self.sent.iter_mut().enumerate() {
-            let here = self.places[sent.place].host == host;
-            if here && !self.seen.contains(&sent.reference) && !waiting.contains(&sent.reference) {
+            if !self.seen.contains(&sent.reference) && !waiting.contains(&sent.reference) {
                 sent.unpromised = true;
                 if n < from {
                     before.push(sent.text.clone());
@@ -653,7 +610,7 @@ impl World {
             .filter(|d| d.away == away)
             .flat_map(|d| &d.seats);
         seats
-            .filter(|s| s.place == Some(place) && s.is_member())
+            .filter(|s| s.place == place && s.is_member())
             .filter_map(|s| s.engine.community())
             .map(|c| c.head_sequence)
             .max()
@@ -661,9 +618,9 @@ impl World {
     }
 
     /// People open their apps, and wait until the server has what those know.
-    async fn get_the_record_back(&mut self, host: usize) {
+    async fn get_the_record_back(&mut self) {
         let here: Vec<usize> = (0..self.places.len())
-            .filter(|&p| self.places[p].host == host && !self.places[p].gone)
+            .filter(|&p| !self.places[p].gone)
             .collect();
         // Whoever alone knows of something has to be there.
         if here
@@ -681,11 +638,11 @@ impl World {
             self.run(10_000).await;
             short.clear();
             for &place in &here {
-                let has = self.hosts[host].record(self.places[place].space).await;
+                let has = self.host.record(self.places[place].space).await;
                 let known = self.record(place, false);
                 if has < known {
                     short.push(format!(
-                        "server {host} lacks changes to {place} that apps know of: it has {has} of {known}"
+                        "the server lacks changes to {place} that apps know of: it has {has} of {known}"
                     ));
                 }
             }
@@ -698,7 +655,7 @@ impl World {
             }
         }
         self.wrong.extend(short);
-        self.tell(format!("server {host} has its record again"));
+        self.tell("the server has its record again");
     }
 
     fn is_setting_up(&self, places: &[usize]) -> bool {
@@ -708,7 +665,7 @@ impl World {
             .filter(|d| !d.away)
             .flat_map(|d| &d.seats);
         seats
-            .filter(|s| s.place.is_some_and(|p| places.contains(&p)))
+            .filter(|s| places.contains(&s.place))
             .any(|s| s.restored != Restored::Over && !s.engine.is_removed())
     }
 
@@ -719,9 +676,10 @@ impl World {
         for d in 0..self.devices.len() {
             for s in 0..self.devices[d].seats.len() {
                 let seat = &self.devices[d].seats[s];
-                let Some(place) = seat.place.filter(|p| places.contains(p)) else {
+                let place = seat.place;
+                if !places.contains(&place) {
                     continue;
-                };
+                }
                 let Some(lacks) = seat.engine.went_on() else {
                     continue;
                 };
@@ -730,8 +688,8 @@ impl World {
                     self.tell(format!("{name} can't go on yet: {lacks:?}"));
                     continue;
                 }
-                let (host, space) = (self.places[place].host, self.places[place].space);
-                let Some(theirs) = self.hosts[host].community(space).await else {
+                let space = self.places[place].space;
+                let Some(theirs) = self.host.community(space).await else {
                     continue;
                 };
                 let seat = &self.devices[d].seats[s];
@@ -768,7 +726,7 @@ impl World {
                 (self.shown).extend(lacks.missing.iter().map(|m| m.text.clone()));
                 if let Some(mallory) = self.floods {
                     // As they read that, there is more by the time they press.
-                    let had = self.hosts[host].record(space).await;
+                    let had = self.host.record(space).await;
                     for n in 0..3_u8 {
                         let mut code = LOST_CODE.to_vec();
                         code.extend([n, u8::try_from(had % 251).unwrap()]);
@@ -779,7 +737,7 @@ impl World {
                         self.change(mallory, 0, invite);
                         self.run(5_000).await;
                     }
-                    let more = self.hosts[host].record(space).await > had;
+                    let more = self.host.record(space).await > had;
                     self.tell(format!("while {name} reads it, more is done there: {more}"));
                 }
                 let seat = &mut self.devices[d].seats[s];

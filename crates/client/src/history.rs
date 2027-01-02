@@ -82,11 +82,6 @@ impl<'a> Around<'a> {
     fn community(&self) -> Option<&'a Community> {
         self.replay.community.as_ref()
     }
-
-    /// Whether the log names another hub than the one followed.
-    fn moved_away(&self) -> bool {
-        self.session.moved_away(self.community()).is_some()
-    }
 }
 
 /// What a step of catching up leaves for the engine to do.
@@ -178,7 +173,6 @@ impl History {
                 after,
                 from_start,
                 limit: ENTRIES_PAGE,
-                reads_take_over: true,
             }),
         );
     }
@@ -207,11 +201,6 @@ impl History {
     #[cfg(test)]
     pub(crate) fn set_hiding(&mut self, hiding: bool) {
         self.gossip.hiding = hiding;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn strict_away(&self) -> bool {
-        self.away.never
     }
 }
 

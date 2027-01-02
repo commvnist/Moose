@@ -10,13 +10,12 @@ import type { Session } from "../wasm/moose_wasm.js";
 import { ShutOut, afterFailing, asksFirst, doorOf, enter, fetch, shutOut, socketAt } from "../shared/ways";
 import { originOf, serverName } from "../shared/links";
 import { StaleKey, storageFailed } from "../shared/store";
-import { awaitsMuch, keptAs, sessionsOf, type Conn } from "./conn";
-import { copyUnreached } from "./copies";
+import { awaitsMuch, sessionsOf, type Conn } from "./conn";
 import { hub } from "./hub";
 import { saved } from "./state";
 
 /// How long a server has to give its card, or to list its network.
-export const CARD_TIMEOUT_MS = 3_000;
+const CARD_TIMEOUT_MS = 3_000;
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
 /// How long after joining that is, so that what joining sends is through.
@@ -56,7 +55,6 @@ export interface TransportHost {
   noticeMessage(c: Conn, frame: Uint8Array): void;
   connectionEnded(c: Conn, wasSignedIn: boolean): void;
   endWaits(c: Conn): void;
-  readReplicasLater(c: Conn): void;
   fail(c: Conn, message: string, code?: string): void;
 }
 
@@ -121,7 +119,7 @@ export class TransportService {
   /// private. The home says its own (`askHomesDoor`).
   hearDoorSoon(c: Conn) {
     const { socket } = c;
-    if (!socket || c.community || c.host === (saved?.home ?? null) || doorOf(c.host)) return;
+    if (!socket || c.host === (saved?.home ?? null) || doorOf(c.host)) return;
     setTimeout(() => {
       if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
       this.closedForDoor.add(socket);
@@ -214,9 +212,7 @@ export class TransportService {
       }
       c.failedAt = Date.now();
       this.unreachable(c, () => this.setConnection(c, "offline"));
-      if (!wasSignedIn) copyUnreached(c);
       if (c.closed || c.halted) return;
-      this.host.readReplicasLater(c);
       // Back off, with jitter, so a restarted server isn't met by every
       // client at once; at least as long as a server that turned this
       // sign-in away asked (close 1013, its reason starting with the whole
@@ -301,6 +297,6 @@ export class TransportService {
 
   /// Tells the conversations' engines on `c` that the connection ended.
   spacesOffline(c: Conn) {
-    for (const s of c.spaces.values()) if (s.session) this.host.apart(keptAs(s), s.session, (session) => session.disconnected());
+    for (const s of c.spaces.values()) if (s.session) this.host.apart(s.key, s.session, (session) => session.disconnected());
   }
 }

@@ -14,40 +14,22 @@ export function parseHost(text: string): string | null {
   }
 }
 
-/// The origin of the server `host` names; a community key
-/// (`communityKey`) names its hub's.
+/// The origin of the server `host` names.
 export function originOf(host: string): string {
-  return `${location.protocol}//${host.split("!")[0]}`;
+  return `${location.protocol}//${host}`;
 }
 
 /// The server's name, which identity documents and sign-in challenges
-/// carry: its host without a port (of a community key, its hub's).
+/// carry: its host without a port.
 export function serverName(host: string): string {
   return new URL(originOf(host)).hostname;
 }
 
 /// The first of `hosts` that names server `domain` itself (at a port,
-/// perhaps), or undefined: never a community key, which names a community
-/// hosted there.
+/// perhaps), or undefined.
 export function hostNaming(hosts: Iterable<string>, domain: string): string | undefined {
-  for (const h of hosts) if (!h.includes("!") && serverName(h) === domain) return h;
+  for (const h of hosts) if (serverName(h) === domain) return h;
   return undefined;
-}
-
-/// The key the app keeps a community under:the host of the server that
-/// founded it (space 0 there), or, for one first joined at a hub it moved
-/// to, that hub's host and the community's space there, `{host}!{space}`.
-export function communityKey(host: string, space: string | null): string {
-  return space === null || space === "0" ? host : `${host}!${space}`;
-}
-
-/// The server and space a community key names, or null when `key` is
-/// none.
-export function parseCommunityKey(key: string): { host: string; space: string } | null {
-  const [host, space, ...rest] = key.split("!");
-  if (rest.length > 0 || parseHost(host) !== host) return null;
-  if (space === undefined) return { host, space: "0" };
-  return /^[1-9]\d{0,18}$/.test(space) ? { host, space } : null;
 }
 
 /// A private server's door, a secret its addresses have as the first part of
@@ -193,13 +175,6 @@ function parseLink(text: string): { url: URL; host: string; door: string | null 
   if (url.protocol !== location.protocol || url.username || url.password) return null;
   const host = parseHost(url.host);
   return host ? { url, host, door } : null;
-}
-
-/// The key the app keeps the community under that the invite `code` of the
-/// server at `host` is for.
-export function invitedTo(host: string, code: string): string {
-  const space = code.split(".")[2];
-  return communityKey(host, space !== undefined && /^[1-9]\d{0,18}$/.test(space) ? space : null);
 }
 
 /// Where an account homed on `domain` joins `host` with `code`: its own

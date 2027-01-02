@@ -1,10 +1,11 @@
 //! From the words typed to what is done and the number the program ends with.
 
 use crate::{
-    backup, copies, key,
+    accounts, backup, change, copies, doctor, export, key, logs,
     machine::Machine,
+    notice,
     output::{Exit, Talk, Trouble},
-    release,
+    private, release, restore, rollback, tick, update,
     words::{self, Command, Work},
 };
 
@@ -27,7 +28,27 @@ pub fn main(machine: &Machine, typed: &[String]) -> Exit {
         Command::BackupCopy(what) => return copies::command(machine, &what),
         Command::Work(Work::Backup) => return backup::work(machine),
         Command::Work(Work::Copies) => return copies::work(machine),
+        Command::Work(Work::Update) => return update::work(machine, typed),
+        Command::Update { newest } => return update::command(machine, typed, newest),
+        Command::Set(what) => return change::set(machine, what.as_ref()),
+        Command::Private(what) => return private::command(machine, &what),
+        Command::Start { though_moved } => return change::start(machine, though_moved),
+        Command::Stop => return change::stop(machine),
+        Command::Restore { from, key_file } => {
+            return restore::command(machine, &from, key_file.as_ref());
+        }
+        Command::Rollback { with_data } => return rollback::command(machine, with_data.as_ref()),
+        Command::Export { to, keep_running } => return export::command(machine, &to, keep_running),
+        Command::Import { from, key_file } => {
+            return export::import(machine, &from, key_file.as_ref());
+        }
+        Command::Tick => return tick::tick(machine),
         Command::AutoUpdate { on } => return release::auto_update(machine, on),
+        Command::Releases { forget } => return release::command(machine, forget),
+        Command::Doctor => return doctor::command(machine),
+        Command::Logs { of, follow } => return logs::command(machine, of.as_deref(), follow),
+        Command::Accounts(what) => return accounts::command(machine, &what),
+        Command::Notice => return notice::command(machine),
         _ => {
             return talk.trouble(&Trouble::as_before(
                 "This program can't do that yet: sudo moose does",

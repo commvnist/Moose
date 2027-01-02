@@ -1,9 +1,8 @@
 //! How fast one person, and many together, may grow a space's log.
 //!
 //! A log is never pruned: every member's app and this server read and check
-//! all of it, and past 64 MiB or 100,000 entries it can't be copied or moved
-//! (moves.rs). So each person has an allowance of entries and bytes per
-//! space. New identities cost nothing to make where an invite or an open
+//! all of it. So each person has an allowance of entries and bytes per space.
+//! New identities cost nothing to make where an invite or an open
 //! community admits them, so those who manage nothing also share one, and
 //! whoever holds it spent holds up the others it is shared with. Who shares
 //! one is drawn so that this reaches as few as it can:
@@ -24,9 +23,7 @@
 //! restart refills nothing, and entries read back later are counted as they
 //! are taken in. Both go by when this server stored an entry, never by the
 //! time written in it, which its author and a second account that vouches
-//! for it may set back. For the log of a space that moved here, or that this
-//! server took over from one that went away, that says nothing: what was
-//! written before counts for nothing, and whoever was in it is no newcomer.
+//! for it may set back.
 //! Entries members give back to a server restored from a backup count as
 //! written when they are given back, joins too.
 
@@ -586,9 +583,6 @@ impl LogAllowance {
                 self.joined.rename(old, *new);
                 self.recovered.rename(old, *new);
             }
-            // It came here, where its entries before were stored all at
-            // once; or it left, and this server takes no more.
-            Effect::HubMoved(_) => *self = Self::default(),
             _ => {}
         }
     }
@@ -656,19 +650,14 @@ mod tests {
     }
 
     /// How long Bob waits at `now` for one more entry, his log read back
-    /// with every entry stored at `stored`, then moved here if `moved`.
-    fn waits(made: u64, stored: u64, now: u64, moved: bool) -> Option<u64> {
+    /// with every entry stored at `stored`.
+    fn waits(made: u64, stored: u64, now: u64) -> Option<u64> {
         let (bob, log, state) = busy(made);
         let mut allowance = LogAllowance::default();
         let (mut replayed, _) = Community::found(&log[0]).unwrap();
         for entry in &log[1..] {
             allowance.count_stored(&replayed, entry, stored, now);
             allowance.follow(&replayed.apply(entry).unwrap().effect, stored);
-        }
-        if moved {
-            let domain = moose_identity::address::Host::parse("new.example").unwrap();
-            let hub = moose_log::community::Hub { domain, space: 1 };
-            allowance.follow(&Effect::HubMoved(hub), stored);
         }
         let entry = CommunityEntry::decode(log.last().unwrap().body.as_slice()).unwrap();
         let bytes = log.last().unwrap().encoded_len();
@@ -679,14 +668,12 @@ mod tests {
     #[test]
     fn a_log_read_back_counts_its_entries_from_when_they_were_stored_here() {
         let now = 100 * DAY;
-        assert_eq!(waits(now, now, now, false), Some(216));
+        assert_eq!(waits(now, now, now), Some(216));
         // However much more than it allows a log holds already, the wait
         // is no longer.
-        assert_eq!(waits(now - 216, now - 216, now, false), None);
+        assert_eq!(waits(now - 216, now - 216, now), None);
         // Dating one back by a vouch gains nothing.
-        assert_eq!(waits(now - 30 * DAY, now, now, false), Some(216));
-        // Years of entries a move just stored hold no one up.
-        assert_eq!(waits(now - 30 * DAY, now, now, true), None);
+        assert_eq!(waits(now - 30 * DAY, now, now), Some(216));
     }
 
     /// Nobody writes past what they may by a field that doesn't decode.

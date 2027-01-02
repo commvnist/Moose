@@ -3,7 +3,8 @@
 //! of Docker, curl and the like.
 
 use super::{
-    databases::{plain, rename_sql},
+    ahead_of,
+    databases::{copy_sql, plain, rename_sql},
     docker::{compose_args, errand_args, hide, part_of, plan_of, up_args},
     files::{HANDED, RealFiles},
     net::{answer_of, ssh_words, url_line},
@@ -295,6 +296,18 @@ fn a_program_gets_only_its_own_environment_and_gives_what_it_says() {
             .unwrap_err()
             .is(Kind::Gone)
     );
+    // Both of what it says, where both are wanted.
+    let mut both = Bucket::new(1_000);
+    let ending = Program::new("ls", ["/", "/nothing/there"])
+        .all_to_stdout()
+        .pour(&stop, &mut both)
+        .unwrap();
+    let said = String::from_utf8_lossy(&both.take()).into_owned();
+    assert!(!ending.status.success() && ending.said.is_empty());
+    assert!(
+        said.contains("tmp") && said.contains("/nothing/there"),
+        "{said}"
+    );
     // It is no shell: this is one word.
     assert_eq!(
         Program::new("echo", ["$HOME; `id`"])
@@ -506,6 +519,16 @@ fn docker_is_asked_by_a_list_of_words_and_understood() {
 }
 
 #[test]
+fn a_time_zone_is_read_in_seconds() {
+    for (said, seconds) in [("+0000\n", 0), ("+0530", 19_800), ("-0330", -12_600)] {
+        assert_eq!(ahead_of(said), Some(seconds), "{said}");
+    }
+    for wrong in ["", "UTC", "+5", "+05:30", "é530"] {
+        assert_eq!(ahead_of(wrong), None, "{wrong}");
+    }
+}
+
+#[test]
 fn names_that_mean_more_go_nowhere() {
     assert!(plain("moose_before").is_ok());
     for name in ["", "a b", "a;b", "A", "a'b", "-d", "a\"b"] {
@@ -513,6 +536,9 @@ fn names_that_mean_more_go_nowhere() {
     }
     let sql = rename_sql(&[("moose", "moose_before"), ("moose_restore", "moose")]).unwrap();
     assert!(sql.ends_with("BEGIN;\nALTER DATABASE moose RENAME TO moose_before;\nALTER DATABASE moose_restore RENAME TO moose;\nCOMMIT;\n"));
+    let sql = copy_sql("moose", "moose_copy").unwrap();
+    assert!(sql.ends_with(";\nCREATE DATABASE moose_copy TEMPLATE moose STRATEGY FILE_COPY;\n"));
+    assert!(copy_sql("moose", "a;b").is_err());
     assert!(is_public("age1pq1abc") && !is_public("-i/etc/shadow") && !is_public("age1 x"));
     assert_eq!(
         url_line("https://x/\"a\\").unwrap(),

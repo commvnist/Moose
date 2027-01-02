@@ -256,8 +256,8 @@ struct Server {
     one_time: BTreeMap<(usize, Vec<u8>), Left>,
     /// Who made the last change.
     by_breaker: bool,
-    /// Until when it takes no key packages: it takes the conversation over.
-    moving: u64,
+    /// Until when it fails at key packages.
+    fails_until: u64,
 }
 
 struct World {
@@ -890,8 +890,8 @@ impl World {
                     packages: all.collect(),
                 })
             }
-            Request::PublishKeyPackages(_) if self.now < self.server.moving => {
-                refuse(ErrorCode::SpaceMoving)
+            Request::PublishKeyPackages(_) if self.now < self.server.fails_until => {
+                refuse(ErrorCode::Unavailable)
             }
             Request::PublishKeyPackages(p) => {
                 let key = self.apps[n].device().device_key().to_vec();
@@ -1792,8 +1792,8 @@ fn two_come_late() {
     // And never comes back.
     w.what.insert(w.count, What::Tick(2));
     // Each leaves the others the first minute to add it.
-    let moves_ms = 180_000;
-    w.server.moving = w.now + moves_ms;
+    let fails_ms = 180_000;
+    w.server.fails_until = w.now + fails_ms;
     for n in 0..2 {
         w.away.remove(&n);
         w.apps[n].set_time(w.now);
@@ -1803,7 +1803,7 @@ fn two_come_late() {
         w.apps[n].pump();
         w.after(n);
     }
-    w.run(moves_ms);
+    w.run(fails_ms);
     let apart = w.starts.len();
     assert!(apart > 2, "each took the other's place");
     let waited = w.now;
@@ -2120,7 +2120,7 @@ impl World {
     fn opens(&mut self, n: usize, closed: bool) {
         if closed {
             let e = &mut self.apps[n];
-            let mut restored = Engine::restore(&e.snapshot(), e.hub_name()).unwrap();
+            let mut restored = Engine::restore(&e.snapshot(), e.server_name()).unwrap();
             restored.online_mut().clone_from(e.online());
             restored.hear_server_clock(self.now / 1000, self.now / 1000);
             *e = restored;

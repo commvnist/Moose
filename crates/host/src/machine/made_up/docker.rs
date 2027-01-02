@@ -22,8 +22,15 @@ use std::{
 
 /// Whether a container gets well.
 pub type Healthy = Arc<dyn Fn(&Container) -> bool + Send + Sync>;
+/// What a container does to the databases as it starts, such as bringing them
+/// up to its own version.
+pub type Starts = Arc<dyn Fn(&Container, &mut BTreeMap<String, Vec<u8>>) + Send + Sync>;
 /// What a program in a container answers; None lets the next one try.
 pub type Answers = Arc<dyn Fn(&[&str], &[u8]) -> Option<Done<String>> + Send + Sync>;
+/// The same for one that reads or changes the databases. Asked first.
+pub type Works = Arc<
+    dyn Fn(&[&str], &[u8], &mut BTreeMap<String, Vec<u8>>) -> Option<Done<String>> + Send + Sync,
+>;
 
 #[derive(Clone)]
 pub struct Container {
@@ -62,7 +69,9 @@ pub struct Dockers {
     /// By name: what is in each.
     pub databases: BTreeMap<String, Vec<u8>>,
     pub healthy: Healthy,
+    pub starts: Starts,
     pub answers: Vec<Answers>,
+    pub works: Vec<Works>,
     pub(super) made: u64,
 }
 
@@ -82,7 +91,9 @@ impl Dockers {
             folder: FOLDER.into(),
             databases: BTreeMap::new(),
             healthy: Arc::new(|_| true),
+            starts: Arc::new(|_, _| {}),
             answers: Vec::new(),
+            works: Vec::new(),
             made: 0,
         }
     }
@@ -129,6 +140,7 @@ impl Dockers {
             .map(|(id, _)| id.clone())
     }
     fn run(&mut self, at: usize, now: Moment) {
+        (self.starts)(&self.containers[at], &mut self.databases);
         let well = (self.healthy)(&self.containers[at]);
         let part = &mut self.containers[at].part;
         (part.running, part.started) = (true, Some(now));
@@ -620,8 +632,11 @@ fn shown(id: &str, image: &Stored) -> Image {
 }
 
 impl Dockers {
-    fn answer(&self, args: &[&str], input: &[u8], most: usize) -> Done<String> {
-        let answer = self.answers.iter().find_map(|answers| answers(args, input));
+    fn answer(&mut self, args: &[&str], input: &[u8], most: usize) -> Done<String> {
+        let (works, databases) = (&self.works, &mut self.databases);
+        let worked = works.iter().find_map(|works| works(args, input, databases));
+        let answer =
+            worked.or_else(|| self.answers.iter().find_map(|answers| answers(args, input)));
         let answer = answer.unwrap_or_else(|| {
             Err(Fault::failed(format!(
                 "Nothing made up answers to: {}",
@@ -705,6 +720,24 @@ impl Databases for MadeUp {
             Ok(())
         })
     }
+    fn copy(&self, from: &str, to: &str) -> Done {
+        self.database(&format!("copy {from} to {to}"), |w| {
+            no_server(w);
+            if w.disk.full {
+                return Err(Fault::new(Kind::Full, "No space left on the disk"));
+            }
+            let content = w.docker.databases.get(from).cloned();
+            let content = content.ok_or_else(|| no_database(from))?;
+            if w.docker.databases.contains_key(to) {
+                return Err(Fault::new(
+                    Kind::There,
+                    format!("The database {to} is there already"),
+                ));
+            }
+            w.docker.databases.insert(to.to_string(), content);
+            Ok(())
+        })
+    }
     fn load(&self, name: &str) -> Done<Box<dyn Out>> {
         self.database(&format!("load {name}"), |w| {
             match w.docker.databases.contains_key(name) {
@@ -718,7 +751,7 @@ impl Databases for MadeUp {
             name: Some(name.to_string()),
         }))
     }
-    fn drop(&self, name: &str) -> Done {
+    fn remove(&self, name: &str) -> Done {
         self.database(&format!("drop {name}"), |w| {
             w.docker.databases.remove(name);
             Ok(())
@@ -730,6 +763,7 @@ impl Databases for MadeUp {
             .map(|(from, to)| format!("{from} to {to}"))
             .collect();
         self.database(&format!("rename {}", names.join(", ")), |w| {
+            no_server(w);
             let mut after = w.docker.databases.clone();
             for (from, to) in pairs {
                 let content = after.remove(*from).ok_or_else(|| no_database(from))?;
@@ -753,6 +787,18 @@ impl Databases for MadeUp {
 
 fn no_database(name: &str) -> Fault {
     Fault::new(Kind::Gone, format!("There is no database {name}"))
+}
+
+/// A server that runs while its database becomes another one writes into
+/// whichever it finds.
+fn no_server(w: &mut World) {
+    if w.docker
+        .of_service("moosed")
+        .is_some_and(|c| c.part.running)
+    {
+        w.leaks
+            .push("a server ran while its database changed".into());
+    }
 }
 
 impl MadeUp {

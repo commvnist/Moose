@@ -72,7 +72,7 @@ Someone else's notes can't be edited, as no one's messages can. A former publish
 
 Approaches considered:
 
-1. **A flag on text channels, as forums have (chosen).** An item is a top-level message and each version is a message in its thread. Encryption, history for new members, paging, copies on other servers and deletion then work as they do for forums.
+1. **A flag on text channels, as forums have (chosen).** An item is a top-level message and each version is a message in its thread. Encryption, history for new members, paging and deletion then work as they do for forums.
 2. **Entries in the community's signed log.** One agreed order, but the server could read names and versions unless each were sealed, and every release would lengthen the log that every member's app replays.
 3. **A file store with its own encryption.** The freest design, and a second key system to write, review and recover. Not justified by what is asked for.
 
@@ -97,7 +97,7 @@ The list of files, with names and keys, is sealed in the message, or where it is
 
 Considered instead: several hidden messages of 10 files each before the version's. That needs nothing new of the server, but the server then can't know what belongs together: it can't keep a limit, and apps have to piece together what was cut off or half deleted.
 
-What this tells the server: exactly which files are one version's, and how many. It could mostly guess that from who published, when and in which thread. Servers that keep copies learn it too. Names, notes, version names and contents stay sealed.
+What this tells the server: exactly which files are one version's, and how many. It could mostly guess that from who published, when and in which thread. Names, notes, version names and contents stay sealed.
 
 **How many files.** `MOOSE_MAX_RELEASE_FILES`, 100 by default, set by the server's owner, kept by the server, and told to apps so that they say so before anything is uploaded. Files added later count too. Lowering it hides nothing already published. It bounds one release: who may publish can open another, which shows as another. What protects the server is its space, the libraries' share of it and the upload allowance. Apps also show 1,000 at most whatever a server lets through, so that a dishonest one can't have them gather files without end.
 
@@ -184,7 +184,7 @@ Each step is one reviewable change with its tests.
 2. **Server: uploads in pieces,** the new limit and allowance. Tests: cut off and resumed, two writers at once, wrong offset, expiry, sweep.
 3. **App: uploads in pieces and downloads to disk,** for large files in any channel. Tests: a broken connection, an altered chunk, a full disk, a file that changed, and memory staying flat on a large file.
 4. **Server: large files between servers.** Tests: a copy interrupted and resumed, a slow server.
-5. **Server: release sets.** Tests: published whole or not at all, one file over the limit, two at once, left alone, deleted as one, copied to another server.
+5. **Server: release sets.** Tests: published whole or not at all, one file over the limit, two at once, left alone, deleted as one.
 6. **Log and server: library channels,** kept from retention and timers, with their share of the space. Tests: an old version survives retention, while chat beside it expires.
 7. **Engine: items, versions, additions and edits.** Tests: files added by someone else are refused, a list too long for a message, deleting a version frees its files.
 8. **Web: the library,** for desktop and phone widths, by keyboard, and in search. Browser test: two members publish, update, withdraw and download, byte for byte.

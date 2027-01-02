@@ -627,14 +627,13 @@ impl Engine {
                 }
                 if let Some(content) = self.outbox.take_telling(channel) {
                     // Made anew for each try.
-                    let moving = matches!(code, ErrorCode::SpaceMoving | ErrorCode::SpaceMoved);
                     let behind = matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind);
-                    self.unsaid(channel, &content, moving || behind);
+                    self.unsaid(channel, &content, behind);
                     self.groups.step_over(slot);
-                    match () {
-                        () if behind => self.refused_as_behind(slot),
-                        () if moving => self.offer_later(slot),
-                        () => self.sync_slot(slot),
+                    if behind {
+                        self.refused_as_behind(slot);
+                    } else {
+                        self.sync_slot(slot);
                     }
                     return Ok(());
                 }
@@ -680,16 +679,11 @@ impl Engine {
                     ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
                         self.refused_as_behind(slot);
                     }
-                    // Still on its way here.
-                    ErrorCode::SpaceMoving => self.offer_later(slot),
                     // Somebody waits for these keys, or to be given them.
                     ErrorCode::Internal | ErrorCode::Unavailable
                         if keys && self.groups.tries_keys_again(slot, now) =>
                     {
                         self.idle(slot);
-                    }
-                    ErrorCode::SpaceMoved if self.groups.tries_left_again(slot) => {
-                        self.offer_later(slot);
                     }
                     // Refused for this device alone, which the log doesn't
                     // list for now: it goes once the log does.

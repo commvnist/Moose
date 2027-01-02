@@ -461,15 +461,14 @@ impl Docker for RealDocker {
         );
         args.extend(follow.then(|| "-f".to_string()));
         args.push(id.to_string());
-        // A container's stderr is its log too, and only its end is kept here.
-        let program = Program::new("docker", args);
+        // A container's stderr is its log too, line by line with the other.
+        let program = Program::new("docker", args).all_to_stdout();
         let ending = if follow {
             program.pour(&self.stop, out)
         } else {
             program.limit(LONG).pour(&self.stop, out)
         }?;
-        judge("Docker", &ending, None)?;
-        Ok(out.write_all(ending.said.as_bytes())?)
+        judge("Docker", &ending, None)
     }
     fn run_service(
         &self,

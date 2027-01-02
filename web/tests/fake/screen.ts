@@ -44,7 +44,7 @@ export function baseScreen(): Screen {
     halted: null,
     joinWaits: null,
     joinsAgain: false,
-    moveWaits: {},
+
     failures: 0,
     reports: [],
     closedReports: [],
@@ -55,7 +55,5 @@ export function baseScreen(): Screen {
     home: null,
     status: null,
     notify: null,
-    copies: null,
-    moved: false,
   };
 }

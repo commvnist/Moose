@@ -149,8 +149,12 @@ impl Releases<'_> {
         let machine = self.machine;
         let next = machine.places.next();
         let place = self.place(Which::Version(self.own))?;
-        let release = self.checked(place, |_, name| {
-            machine.files.read(&next.join(name), super::SMALL)
+        let release = self.checked(place, None, |place, name| {
+            match machine.files.read(&next.join(name), super::SMALL) {
+                // The program before this one didn't know that it is needed.
+                Err(fault) if fault.is(Kind::Gone) => self.read(place, name, super::SMALL),
+                read => read,
+            }
         })?;
         if release.version() != self.own {
             return Err(Fault::new(

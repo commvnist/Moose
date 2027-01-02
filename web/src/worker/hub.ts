@@ -5,7 +5,7 @@
 import type { Vault } from "../shared/pieces";
 import type { View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
-import type { Conn, Keeper, Space } from "./conn";
+import type { Conn, Space } from "./conn";
 
 export interface Hub {
   tellFriends: () => Promise<unknown>;
@@ -22,15 +22,6 @@ export interface Hub {
   push: () => void;
   after: (c: Conn) => void;
   afterSpace: (c: Conn, s: Space) => void;
-  flush: (c: Conn) => void;
-  lookAnew: (where: string, k: Keeper) => unknown;
-  startSpace: (c: Conn, s: Space, restored: Session | null, intent: string | null) => void;
-  callHolds: (view: View | null) => boolean;
-  connAt: (s: Space, host: string) => Conn;
-  connFor: (host: string) => Conn;
-  close: (c: Conn) => void;
-  returnCommunity: (c: Conn, s: Space) => void;
-  readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
   authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
   published: (domain: string, what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response | null>;
 }
@@ -45,15 +36,6 @@ export const hub: Hub = {
   push: early("push"),
   after: early("after"),
   afterSpace: early("afterSpace"),
-  flush: early("flush"),
-  lookAnew: early("lookAnew"),
-  startSpace: early("startSpace"),
-  callHolds: early("callHolds"),
-  connAt: early("connAt"),
-  connFor: early("connFor"),
-  close: early("close"),
-  returnCommunity: early("returnCommunity"),
-  readFrom: early("readFrom"),
   published: early("published"),
   authed: early("authed"),
   api: early("api"),

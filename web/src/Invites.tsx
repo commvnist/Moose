@@ -96,9 +96,6 @@ export function Invites({ client, screen, community }: { client: Client; screen:
             </button>
           )}
         </div>
-        {i.state === "open" && i.revealing && (
-          <Notice kind="warning" still>Members can read this link. Cancel it and make a new one.</Notice>
-        )}
         {i.state === "open" && i.link && <CopyLink link={i.link} label={`Link by ${by}`} />}
       </>
     );
@@ -160,7 +157,7 @@ async function offered(client: Client, view: Screen["view"]): Promise<{ link: st
   const names = view?.community?.namesKey ?? "";
   const has = invites.find(
     (i) =>
-      i.link?.includes(names) && i.maker === view?.me && i.state === "open" && !i.revealing && !i.invitee && !i.maxUses &&
+      i.link?.includes(names) && i.maker === view?.me && i.state === "open" && !i.invitee && !i.maxUses &&
       i.expiresAt > now + STILL_NEW_SECONDS && i.expiresAt <= now + OFFERED_HOURS * 3600,
   );
   if (has) return { link: has.link!, until: has.expiresAt };

@@ -177,9 +177,6 @@ impl Names {
     /// Has `telling_tick` look in `after` ms, or sooner where it
     /// will already, where a key is still to be told.
     pub(crate) fn plan_telling(&mut self, around: &Around<'_>, after: u64) {
-        if around.session.is_reading() {
-            return;
-        }
         let Some(id) = self.names_key_to_tell(around) else {
             self.names_key_telling = None;
             return;

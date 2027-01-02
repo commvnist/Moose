@@ -71,10 +71,6 @@ Where the server was put back to a backup, a message may be stored again
 under another `id`. The bot knows it for the same one and doesn't hand it on
 a second time.
 
-A bot runs at the server it was started with and doesn't follow a
-community that moves to another server: once it moved, what the bot sends
-there is refused.
-
 ### From code
 
 - **JSON lines:** `moose-bot run --json` prints one JSON object per line

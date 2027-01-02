@@ -10,15 +10,13 @@ pub use account::{device_lock, doors, link, operator, places};
 pub mod calls;
 pub mod community;
 pub mod events;
-pub use community::{collecting, log_allowance, spaces, takeovers};
+pub use community::{collecting, log_allowance, spaces};
 pub mod db;
 pub mod delivery;
 pub use delivery::{expiry, sealed, senders};
 pub mod directory;
 pub use directory::{identity, inbox, profile};
 pub mod error;
-pub mod federation;
-pub use federation::{aside, failover, moves, network, peer, replicas, servers};
 pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -36,7 +34,7 @@ pub mod operations;
 pub(crate) use operations::allowances;
 #[doc(hidden)]
 pub use operations::allowances::mark as counted_as;
-pub use operations::{asks, budget, config, health, host, limits, trouble, upkeep};
+pub use operations::{asks, budget, card, config, health, host, limits, trouble, upkeep};
 pub mod presence;
 pub use presence::status;
 pub mod reports;
@@ -64,7 +62,7 @@ use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::limits::{Limiter, Places};
+use crate::limits::Limiter;
 use crate::upkeep::{keep_running, step};
 
 /// Bytes from the operating system's random source.
@@ -232,16 +230,13 @@ fn framed(space: u64, event: pb::Event) -> axum::body::Bytes {
 
 /// Events a connection may fall behind by before it is closed to catch up.
 const EVENTS: usize = 1024;
-/// The server setting holding the secret that files kept beside another
-/// conversation's get their ids from ([`media::Media`]).
-const FILES_BESIDE: &str = "files_beside";
-
 /// Large replies one member may have waiting or in flight, so no member
 /// holds the server's whole allowance.
 pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
 
 /// Everything a request handler reaches.
 pub struct App {
+    own: std::sync::Weak<App>,
     pub config: Config,
     pub pool: PgPool,
     pub community: Arc<CommunityService>,
@@ -250,9 +245,6 @@ pub struct App {
     pub delivery: crate::delivery::Delivery,
     /// Places for large replies, and for commits sent in parts.
     pub replies: gateway::Replies,
-    /// Moves whose new server is being asked whether its copy is ready, by
-    /// that server: it may take half a minute to answer.
-    pub move_checks: Arc<Places<moose_identity::address::Host>>,
     pub events: Arc<events::Events>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
@@ -274,18 +266,6 @@ pub struct App {
     pub signing_in: Arc<gateway::SigningIn>,
     /// Signed-in gateway sockets per identity, client network and site.
     pub sockets: gateway::SocketPlaces,
-    /// Who asks for this server's network, per client network: 2 a second,
-    /// 60 at once.
-    pub network_limits: Limiter<String>,
-    /// Files asked for that aren't here, per client network: 2 a second,
-    /// 60 at once. Each is looked for in every copied conversation.
-    pub missing_files: Limiter<String>,
-    /// Other servers' requests per sending network, before their
-    /// signature is checked (which may read the sender's card).
-    pub peer_ip_limits: Limiter<String>,
-    /// Other servers' requests per sending server, once verified.
-    pub peer_limits: Limiter<moose_identity::address::Host>,
-
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
     /// Set once the server stops, so that what waits for that hears of it.
@@ -304,15 +284,7 @@ pub struct App {
     /// Reports of messages to moderators.
     pub reports: reports::Reports,
     /// This server's key and card.
-    pub server: servers::ServerIdentity,
-    /// Other servers' keys, from their cards.
-    pub peers: servers::Peers,
-    /// Places for copying from other servers, and what is known of them.
-    pub copies: moves::Copies,
-    /// The server network this server is in, if any.
-    pub network: network::Network,
-    /// Who was told this server's door, and who may ask for others'.
-    pub doors: doors::Doors,
+    pub server: card::ServerIdentity,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
     /// Phones' own lines for them.
@@ -322,11 +294,16 @@ pub struct App {
     pub missed: missed::Missed,
     /// The token key and free batches for sealed sending.
     pub tokens: sealed::Tokens,
-    /// Reports other servers gave for each replica here, shared by the
-    /// members gathering there (failover.rs).
-    pub gathered: failover::Gathered,
     /// Whether the last health check found that this process can't serve.
     unable: health::Outage,
+}
+
+impl App {
+    /// Itself, for work that goes on beside a request; none once the server
+    /// is stopping.
+    pub(crate) fn owned(&self) -> Option<Arc<App>> {
+        self.own.upgrade()
+    }
 }
 
 /// A started server and, if no community was founded yet and none was made
@@ -386,24 +363,15 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone());
-    let server = servers::ServerIdentity::load(&pool, &config).await?;
-    let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
-    let network = network::Network::load(&pool, &config, &server).await?;
+    let server = card::ServerIdentity::load(&pool, &config).await?;
     let push = push::Push::load(&pool, &config).await?;
     let tokens = sealed::Tokens::load(&pool).await?;
-    // Kept from its first use on, so files stay found after the server's
-    // key changes; 0.6.1 made their ids from this same value.
-    let beside = db::settled(&pool, FILES_BESIDE, &server.secret(b"files beside")).await?;
-    let beside = beside
-        .try_into()
-        .map_err(|_| ServerError::Corrupt(format!("the setting {FILES_BESIDE} isn't 32 bytes")))?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
         config.max_file_mb,
         config.max_library_file_mb,
         config.media_max_gb,
-        beside,
     )
     .await?;
     let places = places::Places::load(&config.media_dir)?;
@@ -411,14 +379,14 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let shares = media.shares.clone();
     let clock = expiry::Clock::start(&pool, gateway::now_seconds()).await?;
     let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares, clock);
-    let app = Arc::new(App {
+    let app = Arc::new_cyclic(|own| App {
+        own: own.clone(),
         config,
         pool,
         community,
         spaces,
         delivery,
         replies: gateway::Replies::default(),
-        move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
         statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
@@ -427,11 +395,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
-        network_limits: Limiter::new(2.0, 60.0),
-        missing_files: Limiter::new(2.0, 60.0),
-        peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-
         newcomers: identity::Newcomers::default(),
         stopping: tokio::sync::watch::channel(false).0,
         swept: tokio::sync::watch::channel(false).0,
@@ -442,18 +405,12 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         places,
         reports,
         server,
-        peers,
-        copies: moves::Copies::default(),
-        network,
-        doors: doors::Doors::default(),
         push,
         lines: push_line::Lines::default(),
         missed: missed::Missed::default(),
         tokens,
-        gathered: failover::Gathered::default(),
         unable: health::Outage::default(),
     });
-    app.peers.belong_to(&app);
     Ok(Started { app, claim_token })
 }
 
@@ -501,7 +458,6 @@ pub fn router(app: Arc<App>) -> Router {
             put(account::quiet).delete(account::quiet_over),
         )
         .route("/v1/account/door", get(doors::own).post(doors::entered))
-        .route("/v1/account/doors", post(doors::others))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
@@ -599,15 +555,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route(
             "/.well-known/moose/server",
-            get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
-        )
-        .route(
-            "/.well-known/moose/network",
-            get(network::list).layer(axum::middleware::map_response(account::any_origin)),
-        )
-        .route(
-            "/v1/network",
-            get(network::servers).layer(axum::middleware::map_response(account::any_origin)),
+            get(card::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         // Sealed sending: community requests paid with tokens, no session,
         // from the app at any origin.
@@ -618,8 +566,6 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
-        // Other servers, each request signed with its server key.
-        .merge(peer_routes(&app.config))
         // Push: devices' subscriptions and tokens (account session), and
         // wakes from other servers (the token is the capability).
         .route("/v1/push/key", get(push::key))
@@ -651,51 +597,6 @@ pub fn router(app: Arc<App>) -> Router {
 
 /// How long a request's body may go without a byte arriving.
 const BODY_IDLE: Duration = Duration::from_secs(30);
-
-/// What other servers may ask of this one: nothing but a hello, by which a
-/// server tells its door, while both hub moves and replicas are off
-/// (`MOOSE_HUB_MOVES`, `MOOSE_REPLICAS`), so the other paths are unknown
-/// here; whether a copy is ready for a move only while moves are on.
-fn peer_routes(config: &Config) -> Router<Arc<App>> {
-    let hello = Router::new().route(doors::HELLO, get(doors::hello));
-    if !config.hub_moves && !config.replicas {
-        return hello;
-    }
-    let routes = Router::new()
-        .route("/v1/peer/spaces/{space}/log", get(peer::log))
-        .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
-        .route("/v1/peer/spaces/{space}/events", get(peer::events))
-        .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
-        .route(
-            "/v1/peer/spaces/{space}/releases/{message}",
-            get(peer::release_files),
-        )
-        .route("/v1/peer/spaces/{space}/statuses", get(peer::statuses))
-        .route(
-            "/v1/peer/spaces/{space}/message-ids",
-            get(peer::message_ids),
-        )
-        .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
-        .route("/v1/peer/heads", get(peer::heads))
-        .route("/v1/peer/replicas", get(network::replicas))
-        .merge(hello);
-    let routes = if config.hub_moves && config.replicas {
-        // Told by every server that held a copy, whether this server's
-        // own failover setting is on or not: the split settles either way.
-        // Asked by a member's home taking a failover whether the replica
-        // here reaches its hub.
-        routes
-            .route("/v1/peer/failover", post(failover::told))
-            .route("/v1/peer/reach", get(failover::reach))
-    } else {
-        routes
-    };
-    if config.hub_moves {
-        routes.route("/v1/peer/moves/{space}", get(moves::ready))
-    } else {
-        routes
-    }
-}
 
 /// Whether this process can serve, and nothing more: Docker and Caddy act on
 /// it, and anyone can ask. What the owner should know is in health.rs.
@@ -793,7 +694,7 @@ pub async fn serve(
                 let likely = expiring.delivery.clock.is_likely(gateway::now_seconds());
                 step(
                     "ending waits set by a clock that was ahead",
-                    upkeep::pull_back(&expiring.pool),
+                    spaces::pull_back(&expiring.pool),
                 )
                 .await;
                 if sure {
@@ -808,11 +709,6 @@ pub async fn serve(
                         account::expire_others(&expiring.pool),
                     )
                     .await;
-                    step(
-                        "forgetting servers not met any more",
-                        servers::expire(&expiring),
-                    )
-                    .await;
                     step("expiring link relays", link::expire(&expiring.pool)).await;
                 }
                 step(
@@ -824,11 +720,6 @@ pub async fn serve(
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
                 if sure {
-                    step(
-                        "expiring servers' spans of contact and members' reachability reports",
-                        failover::expire(&expiring.pool),
-                    )
-                    .await;
                     step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
                     step(
                         "forgetting pushes no phone fetched",
@@ -857,11 +748,6 @@ pub async fn serve(
                     )
                     .await;
                 }
-                step(
-                    "noting how far message numbers have gone",
-                    moves::note_given(&expiring.pool),
-                )
-                .await;
                 step(
                     "expiring commits and messages",
                     expiring.delivery.expire(&expiring.community),
@@ -955,46 +841,6 @@ pub async fn serve(
             }
         }
     });
-    // Copies of moving conversations whose copier stopped, resumed here
-    // at start and then as soon as their lease lapses.
-    let copying = app.clone();
-    let copies = keep_running("resuming copies of moving conversations", move || {
-        let copying = copying.clone();
-        async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(moves::LEASE_SECONDS as u64));
-            loop {
-                tick.tick().await;
-                if let Err(e) = moves::sweep(&copying).await {
-                    tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
-                }
-            }
-        }
-    });
-    // Apart from the hourly upkeep, which no slow old hub may hold up.
-    let fetching = app.clone();
-    let lacking = keep_running("fetching files conversations here lack", move || {
-        let fetching = fetching.clone();
-        async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(3600));
-            loop {
-                tick.tick().await;
-                if let Err(e) = moves::fetch_lacking(&fetching).await {
-                    tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
-                }
-            }
-        }
-    });
-    // Replicas kept here.
-    let replicas = kept("following replicas", |app| Box::pin(replicas::follow(app)));
-    // The servers each failover that landed here names, told until each
-    // answers.
-    let telling = kept("telling servers of failovers", |app| {
-        Box::pin(failover::tell(app))
-    });
-    // The network's list, and the conversations network peers ask to copy.
-    let networking = kept("following the network's list", |app| {
-        Box::pin(network::follow(app))
-    });
     // Pushes to this server's accounts' devices.
     let pushing = tokio::spawn(push::run(app.clone()));
     let waking = tokio::spawn(push::run_wakes(app.clone()));
@@ -1009,10 +855,6 @@ pub async fn serve(
         Box::pin(health::watch(app))
     });
     let troubled = kept("watching for trouble", |app| Box::pin(trouble::watch(app)));
-    let reading = kept("reading other servers' keys", |app| {
-        Box::pin(servers::read_keys(app))
-    });
-    let greeting = kept("greeting other servers", |app| Box::pin(doors::follow(app)));
     let stopping = app.clone();
     let shutdown = async move {
         shutdown.await;
@@ -1048,15 +890,8 @@ pub async fn serve(
     ended.abort();
     tokens_ended.abort();
     emptied.abort();
-    copies.abort();
-    lacking.abort();
-    replicas.abort();
-    telling.abort();
-    networking.abort();
     watching.abort();
     troubled.abort();
-    reading.abort();
-    greeting.abort();
     pushing.abort();
     waking.abort();
     missing.abort();

@@ -18,6 +18,10 @@ pub enum Command {
     AutoUpdate {
         on: bool,
     },
+    /// What was seen of the list of all releases.
+    Releases {
+        forget: bool,
+    },
     /// With the data of a backup, or with today's.
     Rollback {
         with_data: Option<Which>,
@@ -37,8 +41,8 @@ pub enum Command {
         from: Source,
         key_file: Option<Source>,
     },
-    /// None: lists the settings.
-    Set(Option<(String, String)>),
+    /// None: lists the settings. One without a value is asked for.
+    Set(Option<(String, Option<String>)>),
     Private(Private),
     Start {
         though_moved: bool,
@@ -108,7 +112,11 @@ pub enum Accounts {
     List,
     Suspend(String),
     Resume(String),
-    Delete(String),
+    /// `owner`: also one whose account owns a community here.
+    Delete {
+        name: String,
+        owner: bool,
+    },
 }
 
 /// Long work that the timer starts, in a unit of its own.
@@ -126,6 +134,8 @@ sudo moose <command>
   update                      back up, then update; goes back by itself if it fails
   update --newest             the same, after a rollback
   auto-update on|off          have new versions installed at night by themselves
+  releases                    the newest release seen here, to compare with other servers
+  releases forget             go by it no longer, once you know that it was false
   rollback                    go back to the version before, with messages as they are
   rollback --with-data [<backup>]
                               the same, with what a backup holds
@@ -147,6 +157,7 @@ sudo moose <command>
   accounts                    list the accounts on this server
   accounts suspend|resume|delete <name>
                               shut one out, let it back in, or delete it for good
+                              (--owner: also one that owns a community here)
   notice                      send a test to the address that hears of trouble
   uninstall [--delete-data]   stop the server; its data stays, or goes for good
   version                     which version this program is";
@@ -172,6 +183,9 @@ pub fn parse(typed: &[String]) -> Result<Command, String> {
         },
         "auto-update" => Command::AutoUpdate {
             on: words.one_of(&[("on", true), ("off", false)])?,
+        },
+        "releases" => Command::Releases {
+            forget: words.one_or(false, &[("forget", true)])?,
         },
         "rollback" => {
             let with_data = words.flag("--with-data");
@@ -261,7 +275,10 @@ fn which(word: Option<String>) -> Which {
 }
 
 /// The value may be secret, so no error repeats it.
-fn setting(word: String) -> Result<(String, String), String> {
+fn setting(word: String) -> Result<(String, Option<String>), String> {
+    if word == crate::settings::NOTICE_URL {
+        return Ok((word, None));
+    }
     let wrong = "A setting is given as NAME=value";
     let (name, value) = word.split_once('=').ok_or(wrong)?;
     let plain = name
@@ -275,7 +292,7 @@ fn setting(word: String) -> Result<(String, String), String> {
     if value.contains(char::is_control) {
         return Err(format!("The value of {name} has to be one line"));
     }
-    Ok((name.to_string(), value.to_string()))
+    Ok((name.to_string(), Some(value.to_string())))
 }
 
 fn copy(words: &mut Words) -> Result<Copy, String> {
@@ -327,19 +344,24 @@ fn accounts(words: &mut Words) -> Result<Accounts, String> {
     let Some(what) = words.next() else {
         return Ok(Accounts::List);
     };
+    let owner = what == "delete" && words.flag("--owner");
     let make = match what.as_str() {
         "suspend" => Accounts::Suspend,
         "resume" => Accounts::Resume,
-        "delete" => Accounts::Delete,
+        "delete" => |name| Accounts::Delete { name, owner: false },
         _ => {
             return Err(format!(
                 "accounts doesn't know {what}, only suspend, resume and delete"
             ));
         }
     };
-    Ok(make(words.next().ok_or(format!(
-        "accounts {what} needs the account's name"
-    ))?))
+    let name = words
+        .next()
+        .ok_or(format!("accounts {what} needs the account's name"))?;
+    Ok(match make(name) {
+        Accounts::Delete { name, .. } => Accounts::Delete { name, owner },
+        other => other,
+    })
 }
 
 /// The words after the command, taken one after another. What is left at the
@@ -437,6 +459,8 @@ mod tests {
             ("update", Update { newest: false }),
             ("update --newest", Update { newest: true }),
             ("auto-update off", AutoUpdate { on: false }),
+            ("releases", Releases { forget: false }),
+            ("releases forget", Releases { forget: true }),
             ("rollback", Rollback { with_data: None }),
             (
                 "rollback --with-data",
@@ -491,7 +515,7 @@ mod tests {
             ("set", Set(None)),
             (
                 "set MOOSE_BOTS=a=b",
-                Set(Some(("MOOSE_BOTS".into(), "a=b".into()))),
+                Set(Some(("MOOSE_BOTS".into(), Some("a=b".into())))),
             ),
             ("private new-link", Private(super::Private::NewLink)),
             ("start --not-moved", Start { though_moved: true }),
@@ -504,7 +528,17 @@ mod tests {
             ),
             (
                 "accounts delete ann",
-                Accounts(super::Accounts::Delete("ann".into())),
+                Accounts(super::Accounts::Delete {
+                    name: "ann".into(),
+                    owner: false,
+                }),
+            ),
+            (
+                "accounts delete ann --owner",
+                Accounts(super::Accounts::Delete {
+                    name: "ann".into(),
+                    owner: true,
+                }),
             ),
             ("work backup", Work(super::Work::Backup)),
         ] {

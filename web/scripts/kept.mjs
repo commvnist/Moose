@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/crypto/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,call-ask,call-setup,peer-request,copy-grant,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,call-ask,call-setup,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
     // An account's steps, its ways and its vault's id (crates/identity/src/chain.rs, ways.rs).
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
@@ -37,12 +37,8 @@ const PROTOCOL = [
 /// holds it: the text must stand there as it is.
 const KEPT = {
   // Between servers, and between app and server.
-  "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "network"]
+  "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server"]
     .map((path) => `"/.well-known/moose/${path}"`),
-  "crates/server/src/federation/peer.rs": [`"moose-peer"`, `"moose-grant"`],
-  "crates/server/src/federation/servers.rs": [`"/.well-known/moose/server"`],
-  "crates/server/src/operations/config.rs": [`"moose-network:"`],
-  "crates/server/src/federation/network.rs": [`"/.well-known/moose/network"`],
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],

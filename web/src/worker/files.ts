@@ -25,7 +25,7 @@ import { Problem } from "../problem";
 import type { ArrivedFile } from "./conn";
 import { hub } from "./hub";
 import { strict } from "./people";
-import { conns, history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
+import { history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
 
 /// Where the list of a version's files is kept among a message's secrets.
 export const LIST = -1;
@@ -42,14 +42,10 @@ export interface FilesHost {
   askSystem(call: KeyStoreCall): Promise<KeyStoreAnswer>;
 }
 
-/// Where a conversation's or community's files live now: its host, and the
-/// space there when it is a conversation hosted elsewhere.
+/// Where a conversation's or community's files are: its host, and the space
+/// there for a conversation.
 function mediaAt(where: string): { host: string; space: string | null } {
-  const moved = where.includes("/") ? null : conns.get(where)?.community;
-  return {
-    host: where.includes("/") ? hostOf(where) : (moved?.host ?? where),
-    space: where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null,
-  };
+  return where.includes("/") ? { host: hostOf(where), space: spaceOf(where) } : { host: where, space: null };
 }
 
 /// A file in a composer: `where` is the server's host or the
@@ -680,13 +676,11 @@ export class FilesService {
   /// message said of it.
   private sourceOf(where: string, channel: number, message: number, index: number): Source {
     const f = this.fileSecrets.get(where, channel, message, index);
-    // A community that moved has its files at the server it is at now.
     const { host, space } = mediaAt(where);
     // Its server may keep another conversation's file of the same id too.
     const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);
-    const own = space === null && !where.includes("/");
-    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, ...(own ? { passes: this.passesOf(where) } : {}) };
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, ...(space === null ? { passes: this.passesOf(where) } : {}) };
   }
 
   /// The passes of the community at `where`, which its session gets.

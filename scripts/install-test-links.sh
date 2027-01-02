@@ -1,6 +1,6 @@
 #!/bin/sh
 # A part of install-test.sh, on its own or among the others: the links of a
-# private server: another one, who is told it, and the end of the old one.
+# private server: another one, and the end of the old one.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -30,7 +30,6 @@ community 0 && community 1
 until_out "banned: 1"
 eve() { curl -sk -K "$WORK/eve" "$@"; }
 does_private new-link
-check "it names a server that isn't given the link" "names_gone '$WORK/outv'"
 check "it says that who is banned won't get the new link" "grep -q 'Banned account that won.t get the new link, .*: 1\$' '$WORK/outv'"
 door2="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door2" >> "$WORK/doors"
@@ -39,7 +38,6 @@ check "it says what will stop with the old one, and is in the newest backup" "na
 
 # Which door a request came through, the server hears from Caddy alone. In its
 # place, and LiveKit's, is one that answers with what it was told.
-until_out "server: friend.example.net ok"
 echoes "$door2"
 for given in "$door" "$door2"; do
     want="$given"
@@ -55,34 +53,19 @@ curl -sk -o /dev/null -H 'Moose-Way: forged' -b "__Host-way=$door2" "https://$DO
 check "a log of requests that failed has nothing of it" "(cd '$WORK/stack' && docker compose logs --no-color caddy) > '$WORK/caddy.log' 2>&1 && [ \"\$(tail -n 5 '$WORK/caddy.log' | grep -c '\"level\":\"debug\"\|\"level\":\"error\"')\" -ge 2 ] && ! grep -qi -e moose-way -e forged '$WORK/caddy.log' && ! grep -qFf '$WORK/doors' '$WORK/caddy.log'"
 does_here start
 no_private "a third link" "there can't be three" new-link
-no_private "ending the old link before each server has the new one" "To go on without them: sudo .* private forget-old --cut-off off.example.net --cut-off old.example.net" forget-old --yes
-check "it names those that don't, and why" "grep -q 'old.example.net runs a version' '$WORK/outv' && grep -q \"off.example.net hasn't answered\" '$WORK/outv' && ! grep -q friend '$WORK/outv'"
-# A copy of a conversation that the community's owner is in, which a stranger
-# brought here and nobody opened.
-query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000001, '\\x$stranger', 0, 'far.example.net', 1);
-    INSERT INTO governance_log (space, sequence, hash, entry) SELECT 1000001, 0, hash, entry FROM governance_log WHERE space = 0 AND sequence = 0" >/dev/null
-(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
-until_out "server: far.example.net unopened"
-no_private "ending the old link while nobody here has opened what a server shares" "To go on without them: sudo .* --cut-off far.example.net --cut-off off.example.net --cut-off old.example.net" forget-old --yes
-check "it says who can help" "grep -q 'Nobody here has opened the conversation shared with far.example.net since the update' '$WORK/outv' && grep -q 'far.example.net, leave it out with --cut-off far.example.net\$' '$WORK/outv'"
-query "DELETE FROM governance_log WHERE space = 1000001; DELETE FROM spaces WHERE id = 1000001" >/dev/null
-(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
 (export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
 check "both still work after an update" "by_door '$door' && by_door '$door2'"
-until_out "server: friend.example.net ok"
-at_terminal "private forget-old $cut"
+at_terminal "private forget-old"
 types "End the other link? Type yes:" no
 if ends; then echo "FAIL a link was ended without a yes"; exit 1; fi
 sed '/End the other link/,$d' "$WORK/screen" > "$WORK/outv"
 check "what stops with the old link is said before the question" "names_what_stops '$WORK/outv' && grep -q 'Signed-in device yet to use that link.*: 1' '$WORK/outv' && by_door '$door'"
 check "a signed-in device learns of the new link by the one it has" "device_opens '$door' && says_out 'devices: 0'"
 check "someone banned doesn't, and gets in by the old one until it ends" "[ \"\$(eve https://$DOMAIN/$door/v1/account/door)\" = '{\"door\":null,\"private\":true}' ]"
-# shellcheck disable=SC2086 # its options
-does_private forget-old --yes $cut
-check "it names a server that isn't given the link, which holds nothing up" "names_gone '$WORK/outv'"
+does_private forget-old --yes
 check "forget-old says so of who is banned too, and of a member who hasn't come through the new link" "grep -q 'Banned account that won.t get that link: 1\$' '$WORK/outv' && grep -q 'Member whose app hasn.t come through that link yet: 1\$' '$WORK/outv'"
 check "the old link ends when its owner says so" "! by_door '$door' && by_door '$door2' && looks_empty"
-check "the device and the other server get in by the new one" "device_opens '$door2' && friend_has '$door2' && friend_gets_in"
+check "the device gets in by the new one" "device_opens '$door2'"
 check "who is banned gets nothing then" "[ -z \"\$(eve https://$DOMAIN/$door/v1/account/door)\" ]"
 community 2
 (cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
@@ -91,31 +74,13 @@ check "once the ban is lifted, they are told the new link again" "[ \"\$(eve htt
 query "DELETE FROM account_sessions WHERE name = 'eve'"
 check "the newest backup has only the new one" "[ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 no_private "ending a link at once without an answer" "answer typed at a terminal, or --yes" new-link --now
-# With the other server off, it stays until that is back or its owner goes on
-# without it.
-docker stop -t 5 test-friend >/dev/null
-# shellcheck disable=SC2086 # its options
-if private new-link --now --yes $cut; then echo "FAIL a link was ended that a server needs"; exit 1; fi
-newer="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
-printf '%s\n' "$newer" >> "$WORK/doors"
-check "a link isn't ended at once while a server is off, which is named" "grep -q \"friend.example.net hasn't answered\" '$WORK/outv' && grep -q 'private forget-old .*--cut-off friend.example.net. Both links work' '$WORK/outv' && by_door '$door2' && by_door '$newer'"
-docker start test-friend >/dev/null
-until_out "server: friend.example.net ok"
-# shellcheck disable=SC2086 # its options
-does_private forget-old --yes $cut
-check "back again, it learns the new link and gets in once the old one ended" "! by_door '$door2' && friend_has '$newer' && friend_gets_in"
-docker stop -t 5 test-friend >/dev/null
-# shellcheck disable=SC2086 # its options
-does_private new-link --now --yes $cut --cut-off friend.example.net
+does_private new-link --now --yes
 door3="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door3" >> "$WORK/doors"
 # The app on the signed-in device never came back, and held nothing up.
-check "a link can be replaced at once" "grep -q 'Signed-in device yet to use that link.*: 1' '$WORK/outv' && ! by_door '$newer' && by_door '$door3'"
-docker start test-friend >/dev/null
-until_out "server: friend.example.net ok"
-check "a server that was off meanwhile and left out is told of the new link too" "friend_has '$door3' && friend_gets_in"
+check "a link can be replaced at once" "grep -q 'Signed-in device yet to use that link.*: 1' '$WORK/outv' && ! by_door '$door2' && by_door '$door3'"
 check "that says what stops too, and is in the newest backup" "names_what_stops '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door3' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 
 door_never_showed
 
-ends_well links 35
+ends_well links 26

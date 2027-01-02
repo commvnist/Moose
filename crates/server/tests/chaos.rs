@@ -1,6 +1,6 @@
 //! Weeks of use under bad conditions, in minutes: people with several
 //! devices write, come, go and change what they may do while connections
-//! break, apps crash and servers die, as a seed draws it. Once everyone is
+//! break, apps crash and the server dies, as a seed draws it. Once everyone is
 //! back, all must agree and nothing be lost.
 //!
 //! A failure names its seed and a story made as short as it still fails
@@ -39,8 +39,8 @@ use moose_core::encryption::GroupMode;
 use story::{Dice, Step};
 use world::World;
 
-const ONE_SERVER: u64 = 12;
-const TWO_SERVERS: u64 = 14;
+/// The seed every run tells.
+const SEED: u64 = 12;
 
 /// What a story ended with.
 struct Ended {
@@ -55,7 +55,6 @@ static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Debug)]
 struct Cast {
     mode: GroupMode,
-    servers: usize,
     /// For each person, whether they have a second device.
     people: Vec<bool>,
 }
@@ -68,13 +67,8 @@ fn cast(seed: u64) -> Cast {
         GroupMode::Shared
     };
     let people = 3 + dice.below(2);
-    let servers = 1 + dice.below(2) as usize;
     let people = (0..people).map(|_| dice.below(2) == 0).collect();
-    Cast {
-        mode,
-        servers,
-        people,
-    }
+    Cast { mode, people }
 }
 
 /// Tells one story from another: a seed means another one once the acts
@@ -102,8 +96,7 @@ async fn told(seed: u64, steps: &[Step]) -> Ended {
     let log = common::Log::of_all_threads();
     log.clear();
     let cast = cast(seed);
-    let domains = &["a.example", "b.example"][..cast.servers];
-    let mut world = World::new(domains, cast.people.len(), cast.mode).await;
+    let mut world = World::new(cast.people.len(), cast.mode).await;
     world.found(2).await;
     for person in (0..cast.people.len()).filter(|&p| cast.people[p]) {
         world.add_device(person);
@@ -138,15 +131,13 @@ async fn told(seed: u64, steps: &[Step]) -> Ended {
             .collect();
         let from = warned.len().saturating_sub(150);
         world.tell(format!(
-            "the servers logged {}:\n{}",
+            "the server logged {}:\n{}",
             warned.len(),
             warned[from..].join("\n")
         ));
     }
     let told = std::mem::take(&mut world.told);
-    for host in world.hosts {
-        host.end().await;
-    }
+    world.host.end().await;
     Ended { wrong, told }
 }
 
@@ -302,20 +293,11 @@ async fn seed_holds(seed: u64, count: usize) {
     panic!("{said}");
 }
 
-/// The seed is one whose people share one server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_short_life_under_bad_conditions_loses_nothing() {
     let _turn = TURN.lock().await;
     clock_moves();
-    seed_holds(ONE_SERVER, 12).await;
-}
-
-/// The same with people at home on two servers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_short_life_on_two_servers_loses_nothing() {
-    let _turn = TURN.lock().await;
-    clock_moves();
-    seed_holds(TWO_SERVERS, 12).await;
+    seed_holds(SEED, 12).await;
 }
 
 /// Started by name, with the seeds asked for.
@@ -335,31 +317,7 @@ async fn many_seeds() {
     }
 }
 
-/// A hundred conversations fail over while both sides go on: started by
-/// name, for fewer or other ones with MOOSE_CHAOS_SEEDS.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "takes most of an hour: run it by name"]
-async fn a_hundred_conversations_outlive_a_split() {
-    let _turn = TURN.lock().await;
-    clock_moves();
-    let two = seeds("1..201").filter(|&s| cast(s).servers == 2);
-    all_hold(two.map(|seed| {
-        let mut dice = Dice(seed);
-        let split = format!(
-            "talk:{}:{}:1:60000 split:{}:0:{}:4000",
-            dice.below(1000),
-            dice.below(1000),
-            dice.below(1000),
-            dice.below(20)
-        );
-        let mut steps = story::read(&split);
-        steps.extend(story::draw(seed, 5));
-        (seed, steps)
-    }))
-    .await;
-}
-
-/// Servers put back to a backup, by `moose restore` and as a copy of the
+/// A server put back to a backup, by `moose restore` and as a copy of the
 /// disk, after people went on: started by name, for fewer or other ones with
 /// MOOSE_CHAOS_SEEDS. What is promised then stands in chaos/restore.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -379,13 +337,12 @@ async fn people_go_on_with_a_server_put_back_to_a_backup() {
                   burst:2:0:0:3000 burst:3:0:0:3000 burst:1:0:0:3000 restore:0:0:0:1000";
     let drawn = seeds("1..41").map(|seed| {
         let mut dice = Dice(seed);
-        let host = dice.below(2);
         let mut steps = story::read("talk:0:0:1:60000");
         steps.extend(story::draw(seed, 6));
-        steps.extend(story::read(&format!("backup:0:{host}:0:1000")));
+        steps.extend(story::read("backup:0:0:0:1000"));
         steps.extend(story::draw(seed + 1000, 12));
         steps.extend(story::read(&format!(
-            "restore:{}:{host}:{}:1000",
+            "restore:{}:0:{}:1000",
             dice.below(1000),
             dice.below(1000)
         )));

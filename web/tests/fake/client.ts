@@ -223,7 +223,7 @@ const screen: Screen = {
     me: ME,
     member: true,
     removed: false,
-    reading: false, hubClears: true, serverAhead: 0, newestSent: 0,
+    hubClears: true, serverAhead: 0, newestSent: 0,
     community: {
       name: "Perf",
       root: "root",
@@ -234,13 +234,13 @@ const screen: Screen = {
       roles: [{ id: 1, name: "everyone", color: 0, permissions: 0x70060, everyone: true, hoist: false, mentionable: true }],
       bans: [],
       invited: [],
-      replicasOnHomes: true,
-      replicaServers: [],
+
+
       verification: "none",
       automod: [],
       verifyWait: 0,
       moderates: false,
-      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false,
+      messageTimer: 0, mayChangeTimer: false,
       offeredTo: null,
       permissions: 0x70060,
     },
@@ -280,7 +280,7 @@ const screen: Screen = {
   halted: null,
   joinWaits: null,
     joinsAgain: false,
-  moveWaits: {},
+
   failures: 0,
   reports: null,
   closedReports: [],
@@ -288,8 +288,6 @@ const screen: Screen = {
   contacts: { verified: [], changed: [] },
   home: null,
   notify: null,
-  copies: null,
-  moved: false,
 };
 
 /// What the server says of a forum's posts from `before` on; null while it

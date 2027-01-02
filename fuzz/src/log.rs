@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use moose_crypto::keys::{PublicKey, Purpose};
+use moose_crypto::keys::PublicKey;
 use moose_e2ee::names::{self, Field, NamesKey, NamesKeys};
 use moose_log::community::{
     Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
@@ -65,7 +65,7 @@ impl Log {
     /// Adds a change that must stand and gives its entry's sequence.
     pub fn by(&mut self, who: usize, mut change: Change) -> u64 {
         self.time += 10;
-        complete(&self.state, &mut change, self.time);
+        complete(&self.state, &mut change);
         let signed = self.sign(&people()[who], change, None);
         if let Err(e) = self.state.apply(&signed) {
             panic!("the change is refused: {e}");
@@ -81,7 +81,7 @@ impl Log {
         let (mut change, mut step) = (entry.change?, entry.names_key);
         step.iter_mut().for_each(complete_step);
         self.time += LATER[usize::from(tag) / PEOPLE % LATER.len()];
-        complete(&self.state, &mut change, self.time);
+        complete(&self.state, &mut change);
         Some(self.sign(&people()[usize::from(tag) % PEOPLE], change, step))
     }
 }
@@ -89,9 +89,6 @@ impl Log {
 /// The logs inputs go on from, by an input's first byte.
 pub const COMMUNITY: u8 = 0;
 pub const GROUP: u8 = 1;
-/// A group moved to another hub by a failover.
-pub const SPLIT: u8 = 2;
-
 /// What the fixed community holds, by the sequence of its entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Ids {
@@ -109,7 +106,6 @@ pub struct Ids {
 struct Fixed {
     community: Log,
     group: Log,
-    split: Log,
     ids: Ids,
 }
 
@@ -119,10 +115,9 @@ pub fn ids() -> Ids {
 
 /// The fixed log an input whose first byte is `which` goes on from.
 pub fn start(which: u8) -> &'static Log {
-    match which % 3 {
+    match which % 2 {
         COMMUNITY => &fixed().community,
-        GROUP => &fixed().group,
-        _ => &fixed().split,
+        _ => &fixed().group,
     }
 }
 
@@ -133,37 +128,11 @@ fn fixed() -> &'static Fixed {
         let mut group = Log::found(pb::SpaceKind::Group);
         channel(&mut group, "general", 0, pb::ChannelKind::Text);
         admit_all(&mut group);
-        let mut split = group.clone();
-        split.time += 2_000;
-        let at = split.time;
-        let change = failover(&split.state, &[0, 1, 2], at);
-        split.by(0, change);
         Fixed {
             community,
             group,
-            split,
             ids,
         }
-    })
-}
-
-/// A failover to another hub with a report by each of `reporters`.
-pub fn failover(state: &Community, reporters: &[usize], at: u64) -> Change {
-    let report = |&n: &usize| {
-        people::unsigned(&pb::Reachability {
-            member: people()[n].id(),
-            root_hash: state.root_hash.to_vec(),
-            hub: "home.example".into(),
-            since: at - 1_000,
-            at,
-        })
-    };
-    Change::HubMove(pb::HubMove {
-        space: 7,
-        to_domain: "other.example".into(),
-        reason: pb::MoveReason::Failover as i32,
-        base_sequence: state.head_sequence,
-        reachability: reporters.iter().map(report).collect(),
     })
 }
 
@@ -359,8 +328,8 @@ pub fn complete_step(step: &mut pb::NamesKeyStep) {
 }
 
 /// Fills in what no input could hold: signatures, proofs, and the hashes
-/// they stand on. `time` is the entry's.
-fn complete(state: &Community, change: &mut Change, time: u64) {
+/// they stand on.
+fn complete(state: &Community, change: &mut Change) {
     match change {
         Change::Found(c) => c.owner_document.iter_mut().for_each(people::document),
         Change::UpdateIdentity(c) => c.document.iter_mut().for_each(people::document),
@@ -399,51 +368,6 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
                 } else {
                     people::hand_over(order);
                 }
-            }
-        }
-        Change::HubMove(c) => {
-            if c.base_sequence == 0 {
-                c.base_sequence = state.head_sequence;
-            }
-            for report in &mut c.reachability {
-                people::by_identity(report, Purpose::Reachability, |r: &pb::Reachability| {
-                    &r.member
-                });
-            }
-        }
-        Change::LostBranch(c) => {
-            let carried = state.carried.as_deref().and_then(|c| c.end());
-            let base = carried.or(state.failover_base.as_deref());
-            let Some(mut lost) = base.cloned() else {
-                return;
-            };
-            for signed in c.entries.iter_mut().take(MOST) {
-                if signed.signature.is_empty() {
-                    let Ok(entry) = pb::CommunityEntry::decode(signed.body.as_slice()) else {
-                        continue;
-                    };
-                    let (Some(author), Some(mut change)) =
-                        (people::person(&entry.author), entry.change)
-                    else {
-                        continue;
-                    };
-                    let mut step = entry.names_key;
-                    step.iter_mut().for_each(complete_step);
-                    let time = lost.head_time.max(entry.created_at.min(time));
-                    if !matches!(change, Change::LostBranch(_)) {
-                        complete(&lost, &mut change, time);
-                    }
-                    *signed = sign_entry_with(
-                        &author.key,
-                        lost.head_sequence + 1,
-                        Some(lost.head_hash),
-                        time,
-                        change,
-                        step,
-                        Vec::new(),
-                    );
-                }
-                let _ = lost.apply(signed);
             }
         }
         _ => {}

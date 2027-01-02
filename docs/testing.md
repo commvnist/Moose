@@ -19,12 +19,13 @@ in seconds, *can this be merged?* in minutes and without gaps.
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
 | what reads other people's data (`crates/proto`, `crates/crypto`, `crates/identity`, `crates/log`, `crates/mls-wire`, `crates/e2ee`, `crates/host/src/release`) | `scripts/check.sh fuzz` |
 | a lock file | `scripts/check.sh advisories` |
+| what builds the apps (`scripts/release-apps.sh`, `desktop/electron-builder.yml`, `build.gradle`), or a new Electron, electron-builder or Android Gradle plugin | `scripts/apps-twice.sh <commit>`: builds them twice and compares, some ten minutes |
 
 ## The Rust tests
 
 `scripts/rust-tests.mjs` builds all test programs and runs each test in a
 process of its own, many at once: a server's test mostly waits, for a
-heartbeat, a time limit or another server. It runs only what the build just
+heartbeat or a time limit. It runs only what the build just
 named, so a test never speaks for older code. Failures come with the lines
 that say why and the command that runs the one test again. `--repeat 20` with
 a test's name shows whether it fails now and then.

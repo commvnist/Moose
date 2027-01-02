@@ -78,11 +78,7 @@ impl Engine {
                 .unwrap_or_default(),
             member_profiles,
             behind_keys,
-            // Never a replica's: a reload follows the hub again.
-            space: self
-                .session
-                .reading()
-                .map_or(self.space(), |(_, space)| *space),
+            space: self.space(),
             replay_from,
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },

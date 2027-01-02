@@ -94,8 +94,6 @@ L confirms every box it opens, and the newest one again whenever G says an old o
 
 *A restart of the server.* The server holds nothing of this but its counts, which start full. Whatever it had accepted and not passed on is lost, and said again since it isn't confirmed.
 
-*Failover.* Only conversations fail over, after their server was out of reach for 15 minutes (design 0002, S6). By then the keys of a call there have lapsed. The next call is in another LiveKit's room, with new stays and no key of the old one, and asks follow the log that won: whoever still follows the other side names an entry that isn't in it and is given nothing until their log is put right.
-
 *LiveKit on another server.* A conversation or community held elsewhere has its calls there too; the messages then go through the connection to that server, and all of this is the same. `community` is that community's log, `channel` its channel.
 
 ## Why these fail

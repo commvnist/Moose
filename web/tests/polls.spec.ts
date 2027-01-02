@@ -178,8 +178,8 @@ test("a poll works in a channel, a thread and a conversation", async ({ page }) 
     const conversation: ConversationScreen = {
       ...{ key: "here/1", name: "Ana", kind: "direct", blocked: null, connection: "online", view: fake.screen.view },
       ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null },
-      ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here", moveTo: [], homes: [], keptAtHome: false },
-      ...{ network: [], reading: null, keyChange: null, readFrom: null },
+      ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here" },
+      ...{ keyChange: null },
     };
     fake.set({
       atHome: true,
