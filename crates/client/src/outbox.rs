@@ -73,8 +73,11 @@ pub(crate) struct Outbox {
     uploads: u64,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
-    /// The pass this device reads the community's files with.
+    /// The pass this device reads files with.
     pass: Option<pb::TokenPayment>,
+    /// When that of a conversation is fetched next, Unix ms, while it is due,
+    /// and after which change of who its members are.
+    pass_at: Option<(u64, u64)>,
     /// When this identity's last text in each channel was stored, Unix
     /// seconds, by what this device saw.
     last_sent: BTreeMap<Id, u64>,

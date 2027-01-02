@@ -725,6 +725,39 @@ test("a server that gives another key for a friend is found out", async ({ brows
   }
 });
 
+test("files of a conversation open with the one pass that both people there have", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("fa", 355);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    const ben = await a.joined(await inviteOf(ada), "Book club", "Ben");
+    await befriend(ada, `ben@${a.host}`, ben, "Ada", "Ben");
+    const shown: (string | undefined)[] = [];
+    for (const page of [ada, ben]) {
+      page.context().on("request", (r) => r.method() === "GET" && r.url().includes("/v1/media/") && shown.push(r.headers()["moose-pass"]));
+    }
+    await ada.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click();
+    await says(ada, "here you are", "Ben");
+    await opens(ben, /^Ada/);
+    await expect(said(ben, "here you are")).toBeVisible({ timeout: 60_000 });
+    const minutes = Buffer.from("all agreed");
+    for (const [from, to, whom] of [[ada, ben, "Ben"], [ben, ada, "Ada"]] as const) {
+      await from.locator('form input[type="file"]').setInputFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: minutes });
+      await says(from, `for ${whom}`, whom);
+      const kept = to.waitForEvent("download");
+      await said(to, `for ${whom}`).getByRole("button", { name: /^Download/ }).click({ timeout: 60_000 });
+      expect(readFileSync((await (await kept).path())!).equals(minutes)).toBe(true);
+    }
+    expect(shown.length).toBeGreaterThan(1);
+    expect(shown[0]).toBeTruthy();
+    expect(new Set(shown).size).toBe(1);
+  } finally {
+    await world.end();
+  }
+});
+
 test("a server that returns older saved lists is found out, and gets the newer ones back", async ({ browser }) => {
   test.setTimeout(180_000);
   const world = new World(browser);

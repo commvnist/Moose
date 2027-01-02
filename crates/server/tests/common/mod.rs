@@ -25,6 +25,7 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
+pub mod files;
 pub mod kept;
 pub mod sets;
 pub mod tokens;

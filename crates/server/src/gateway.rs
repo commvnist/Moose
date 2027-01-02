@@ -773,7 +773,7 @@ async fn opened_ready(
         // Those of the community alone.
         max_library_file: 0,
         max_release_files: 0,
-        tokens_ended: 0,
+        tokens_ended: tokens_ended(app).await,
         numbers_lost: numbers_lost(app, member),
         lost_given: member && community.holds_lost().await,
     }

@@ -11,13 +11,12 @@ import { FileHash, attachment_chunk, attachment_fetch_len, attachment_open_chunk
 export interface Source {
   url: string;
   file: FileSecret;
-  /// What its server wants beside them: a pass, where it is its own
-  /// community's.
-  passes?: Passes;
+  /// What its server wants beside them.
+  passes: Passes;
 }
 
-/// The passes that a server's community's files are read with. They name
-/// nobody, and end with a ban.
+/// The passes that the files of a community or conversation are read with.
+/// They name nobody, and end as somebody is banned or removed.
 export interface Passes {
   /// The one to show now.
   get(): Promise<string>;
@@ -32,19 +31,19 @@ const MOST_PASSES = 3;
 /// Asks for the file `from` a byte on.
 export async function askFor({ url, file, passes }: Source, from: number, signal?: AbortSignal): Promise<Response> {
   for (let tries = 1; ; tries++) {
-    const pass = await passes?.get();
+    const pass = await passes.get();
     const response = await fetch(url, {
       headers: {
         authorization: `Bearer ${file.readSecret}`,
-        ...(pass ? { "moose-pass": pass } : {}),
+        "moose-pass": pass,
         ...(from > 0 ? { range: `bytes=${from}-` } : {}),
       },
       cache: "no-store",
       signal,
     });
-    if (response.status !== 401 || !pass || tries === MOST_PASSES) return response;
+    if (response.status !== 401 || tries === MOST_PASSES) return response;
     letGo(response);
-    passes!.over(pass);
+    passes.over(pass);
   }
 }
 

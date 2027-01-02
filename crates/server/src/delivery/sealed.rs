@@ -289,7 +289,6 @@ async fn entitled(
         // Each file's secret says that they could read its message.
         Class::Read => {
             channel == 0
-                && community.space() == 0
                 && community
                     .is_member_device_of(&session.identity, &session.device)
                     .await
@@ -314,9 +313,11 @@ async fn entitled(
     }
 }
 
-/// Answers `GetSendTokens` for a signed-in member of the community: each
-/// batch evaluated where the member is entitled and its charge, beyond the
-/// free tokens, is allowed; empty otherwise.
+/// Answers `GetSendTokens` for a signed-in member: each batch evaluated where
+/// the member is entitled and its charge, beyond the free tokens, is allowed;
+/// empty otherwise. In a conversation, where everything is sent signed in, only
+/// the one pass that all its members share is given ([`crate::media::passes`]):
+/// it costs nothing, and that somebody asked is noted nowhere.
 pub async fn issue(
     app: &App,
     community: &CommunityService,
@@ -324,10 +325,13 @@ pub async fn issue(
     g: &pb::GetSendTokens,
     now: u64,
 ) -> Result<pb::SendTokens, Failure> {
-    if community.is_conversation() {
+    let space = community.space();
+    let shared = community.is_conversation();
+    if shared
+        && !matches!(&g.batches[..], [b] if b.class == Class::Read.to_u32() && b.blinded.len() == 1)
+    {
         return Err(ApiError::malformed().into());
     }
-    let space = community.space();
     if g.batches.len() > MAX_BATCHES
         || g.batches
             .iter()
@@ -360,8 +364,12 @@ pub async fn issue(
         let is = entitled(app, community, session, class, b.channel, now).await;
         entitled_to.push(is.then_some((class, b.channel, b.blinded.len() as u32)));
     }
-    let new = community.is_new(&session.identity, now).await;
-    let paid = pay(app, &session.identity, (space, period, new), &entitled_to).await?;
+    let paid = if shared {
+        vec![true; entitled_to.len()]
+    } else {
+        let new = community.is_new(&session.identity, now).await;
+        pay(app, &session.identity, (space, period, new), &entitled_to).await?
+    };
     let evaluate: Vec<_> = entitled_to
         .iter()
         .zip(paid)
