@@ -7,14 +7,16 @@ the real database and fails when a column is missing here.
 
 The server never has what people write, nor what is in their files: both are
 encrypted on their devices, and it has no key to them. Nor does it have the
-names of channels, categories, roles and tags, channel topics, nicknames, the
-reasons of bans, kicks and time-outs, or the names of conversations: apps seal
-these before they send them. It has no password, only a record that can check
+names that people go by, those of channels, categories, roles, tags and
+conversations, channel topics, the reasons of bans, kicks and time-outs, or the
+words and links that automatic moderation looks for: apps seal these before
+they send them. It has no password, only a record that can check
 one. It has no private key of any person or device.
 
 It does know a lot about who does what, and when:
 
-- who has an account here, on which devices, and when each signed in;
+- who has an account here, by the name they chose to sign in with, on which
+  devices, and when each signed in;
 - who is a member of each community and conversation, who may do what there,
   who let in, removed or banned whom, and when;
 - when each message was sent, in which channel and thread, and roughly how long
@@ -23,8 +25,18 @@ It does know a lot about who does what, and when:
 - who is friends with whom, for the accounts here;
 - who is in which call;
 - in readable text: the name of the server's own community, the names of its
-  bots, a bot's commands, and the words and links that its automatic
-  moderation looks for.
+  bots, and a bot's commands.
+
+The name somebody signs in with is known to the server and to their own
+devices. No other member is shown it, and nobody can look it up or find a
+person by it; who signs up is only told when a name is taken. The name they go
+by is the other way round: members of each place and their friends read it, and
+the server doesn't.
+
+The key to a community's names is in each of its invite links, after the `#`,
+which browsers send to no server, so that who joins can read the names and seal
+their own. Somebody who runs the server and gets hold of such a link, as where
+it is posted in public, can open the names with it.
 
 Someone who controls the server while you use it can see more than is stored,
 such as your network address and who sends each message signed in.
@@ -50,7 +62,7 @@ such as your network address and who sends each message signed in.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
-| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
+| `home_accounts` | `name`, `identity_key`, `created_at`, `open_signup` | Who has an account here: the name they sign in with, the person's public key, when it was made, and whether by open sign-up. | The account is deleted. |
 | `home_accounts` | `opaque_record` | A record that checks the password. It isn't the password. Whoever has it and the server's secret can test guesses only of the password and the account code together, and the code can't be guessed. | The account is renewed, as with each new password or recovery key and each removal of a device, or with the account. |
 | `home_accounts` | `suspended_at`, `suspended_by_ban` | Since when the account is suspended, and whether that came from a ban in the server's community. | The suspension ends, or with the account. |
 | `home_accounts` | `quiet_until` | Until when the person wants no notifications. | That time is over or the person ends it, or with the account. |
@@ -78,7 +90,7 @@ such as your network address and who sends each message signed in.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `account_chains` | `account`, `seen_at`, `door_known` | Each account whose steps are here, and each bot's: its key, the day it last changed or signed in, and a hash of the private link its app last came in by. | For people with an account or a place in a space here, as long as that lasts. For others 90 days after that day. |
-| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, when the password or recovery key was changed, and the name people see. The names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
+| `account_steps` | `account`, `number`, `signed` | What was done to the account, step by step: which device was let in or taken off, by which and when, and when the password or recovery key was changed. It holds no name of the person, and the names of devices are sealed in it. Anybody may read it, as it is how everybody checks which devices are somebody's. | With the row above. |
 | `device_locks` | `id`, `name`, `device_key`, `share`, `auth_hashes`, `failures` | For each device with remote wipe on: the part it needs from the server to open what it keeps, hashes of what it shows to get it, and the wrong tries so far. | The device is removed, its lock changed or turned off, the account renewed, or after 10 wrong tries. After the account is deleted a row can stay for good, without the name and the device's key. |
 
 ## Friends and invitations
@@ -86,7 +98,7 @@ such as your network address and who sends each message signed in.
 | Table | Columns | What it tells | Until |
 |---|---|---|---|
 | `inbox_contacts` | `name`, `identity`, `until` | Who the account's friends are and whom it asked to be one, by public key. | Friends: they are removed, or with the account. People asked: 44 days. |
-| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, and what it says. The server can read them, with the sender's name. An invitation can hold the name of the conversation. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
+| `inbox_items` | `id`, `recipient`, `sender`, `item_id`, `item`, `received_at`, `deleted` | Friend requests, answers and invitations that wait for the account: who sent each, when, of which kind it is, and to which conversation an invitation is, with its code. What the sender is called, the conversation's name and the key to its names are sealed for the recipient, and all items of a kind are of one size. | 30 days. Once the person deletes one, its content and sender are gone, and only its id, its recipient and the date stay till then. |
 
 ## Members and the log
 
@@ -96,11 +108,15 @@ also holds who was a member once.
 
 Each entry says who made the change, on which of their devices, when, and what
 it was. Readable in it
-are: founding, joining and leaving, kicks, bans and time-outs; each member's
-signed document, with their address and display name; members' roles, and what
+are: founding, joining and leaving, kicks, bans and time-outs; the steps of each
+member's account, which hold no name; that a member got another name, when, and
+from whom; members' roles, and what
 each role may do; each channel's kind, place and settings; invites, as hashes, with their limits; the numbers of
-messages that moderators deleted; bots with their names and commands; the rules of automatic moderation, with their words and links; and the
+messages that moderators deleted; bots with their names and commands; and the
 name of the server's own community. Other names, topics and reasons are sealed.
+What each person is called takes the same room for everybody. The rules of
+automatic moderation are sealed as one piece: that they were changed, when and
+by whom can be seen, and roughly how long they are.
 
 | Table | Columns | What it tells | Until |
 |---|---|---|---|

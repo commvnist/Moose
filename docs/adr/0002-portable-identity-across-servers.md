@@ -8,6 +8,8 @@ decision-makers: Nick (project owner; chose this option on 2026-12-09; record te
 
 > **Accounts are chains of steps since 0.19.0.** There is no identity key that an account's devices share, no identity document and no device certificate. An account is a chain of signed steps with an id that never changes, kept by the server and in each community's log. Each device has only its own key, one that was taken off is never listed again, and the password or the recovery key signs every removal and every change of a way in (design 0001, "Accounts, devices and steps"). Nobody's keys change any more, so nothing is disputed. What follows on identity keys, documents, certificates, statements and disputes is how it was.
 
+> **No addresses since 0.19.0.** Nobody is found by `name@home`. What people sign in with is between them and the server, and what they are called is sealed in each place ([record 0006](0006-reducing-what-servers-can-see.md)).
+
 > **Passkeys removed since 0.19.0.** No passkey signs in or opens the vault any more: the password with the account code does, or the recovery key. What follows on passkeys is how it was.
 
 > **Renewals since 0.19.0.** A removed device is answered by a new vault key, password record and account code in the same request, with the identity key as it is (design 0001, "Renewing an account"). "Change keys", which made a new identity key too, is gone from the apps. Logs still take the statements of changes made before.

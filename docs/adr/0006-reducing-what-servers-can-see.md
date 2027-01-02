@@ -14,6 +14,8 @@ decision-makers: Nick (project owner; approved the four changes on 2026-12-15, c
 
 > **An account belongs to one server since 0.19.0.** Nobody takes part on a server without an account there, so nobody joins under a member key any more ([record 0025](0025-an-account-belongs-to-one-server.md)): a server knows who of its accounts is in its community. Nothing of member keys is left, and no log or message that has one is read ([record 0028](0028-a-member-is-who-the-log-names.md)). What follows on member keys, profiles in messages and commitments is how it was.
 
+> **Everybody's name is sealed since 0.19.0.** An account's steps name nobody. Each place has one name for each member, sealed at one size, from the entry they join with on, and there is no second name beside it. Automod's rules are sealed too. Invite links carry the names key. The server alone knows what people sign in with, and answers nobody who asks for it (design 0001, "Sealed names"). What follows on addresses, display names, nicknames beside them and plain automod terms is how it was.
+
 ## Context and Problem Statement
 
 Message content, call media and attachments are end-to-end encrypted, but every server still learns a great deal around them. Before this record, a community's server:

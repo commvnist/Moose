@@ -69,10 +69,10 @@ server sees is under [Security model](README.md#security-model).
   ([record 0017](docs/adr/0017-asking-while-nobody-in-charge-is-seen.md)).
 - **A server that gives a false key for someone** is found out by the
   apps of those who share a community or conversation with that person, knew
-  them as a friend before or have their friend link. It isn't found out where
-  it lies to one person about somebody they share no place with, or lied to
-  everyone from the start and the person is known by lookups there alone.
-  Compare safety numbers, or use a friend link
+  them as a friend before or have their friend link. A person is asked for by
+  the id of their account, which the answer has to prove. It isn't found out
+  where it lied to everyone from the start about whose id it is. Compare
+  safety numbers, or use a friend link they gave you
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
 - **While somebody appears offline,** their app still writes some things into
   the community's log, with the time: changed devices or a changed name,

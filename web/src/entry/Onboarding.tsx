@@ -203,8 +203,10 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
           </label>
         )}
         <label>
-          <span>What should people call you?</span>
+          <span id="called-label">What should people call you?</span>
           <input
+            aria-labelledby="called-label"
+            aria-describedby="called-hint"
             value={called}
             onChange={(e) => setCalled(e.target.value)}
             placeholder="Your name"
@@ -213,11 +215,13 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             autoFocus={!founding}
             autoComplete="nickname"
           />
-          <small className="muted">Members and your friends see this name. The server can't read it. You can change it later.</small>
+          <small id="called-hint" className="muted">Members and your friends see this name. The server can't read it. You can change it later.</small>
         </label>
         <label>
-          <span>Choose a sign-in name</span>
+          <span id="sign-in-name-label">Choose a sign-in name</span>
           <input
+            aria-labelledby="sign-in-name-label"
+            aria-describedby="sign-in-name-hint"
             name="username"
             value={loginName}
             onChange={(e) => setLoginName(e.target.value.toLowerCase())}
@@ -228,7 +232,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             autoCapitalize="none"
             spellCheck={false}
           />
-          <small className="muted">
+          <small id="sign-in-name-hint" className="muted">
             You type it with your password to sign in. Only you and whoever runs the server see it, so it needn't be
             the name people call you. It can't be changed later.
           </small>
