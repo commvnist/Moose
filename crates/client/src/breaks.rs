@@ -6,9 +6,11 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use moose_core::community::{Community, first_device, invite_code_hash};
+use moose_core::chain::AccountState;
+use moose_core::community::{Community, invite_code_hash};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
+use moose_core::testing::Person;
 use moose_e2ee::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
@@ -16,10 +18,10 @@ use moose_proto::v1::event::Event as E;
 use moose_proto::v1::server_frame::Frame;
 use moose_proto::v1::{self as pb, ErrorCode};
 
-use crate::engine::tests::engine;
+use crate::engine::tests::engine_of;
 use crate::names::names_keys::Read;
 use crate::random_below;
-use crate::signing::{first_certificate, sign_entry};
+use crate::signing::{goes_to, me_of, sign_entry, steps_for};
 use crate::{Assignment, Engine, Event, GroupMode, Reply, Request};
 
 /// A frame's way to the server or back.
@@ -77,15 +79,15 @@ enum Trick {
     Unreadable,
     /// A group without somebody, after such a change or not.
     LeaveOut,
-    /// A change nobody can read, and another identity key after each.
-    Rename,
+    /// A change nobody can read, and another device after each.
+    Moves,
 }
 
 const TRICKS: [Trick; 4] = [
     Trick::Mislead,
     Trick::Unreadable,
     Trick::LeaveOut,
-    Trick::Rename,
+    Trick::Moves,
 ];
 /// How long a breaker waits between two.
 const TRICK_MS: u64 = 25_000;
@@ -302,44 +304,19 @@ struct World {
     honest_refused: usize,
     /// The apps that told their person that the group keeps breaking.
     told: BTreeSet<usize>,
-    /// The recovery keys of those breakers that change theirs.
-    recovery: BTreeMap<usize, moose_core::identity::RecoveryKey>,
+    /// The device that each breaker lets in and takes off in turn.
+    beside: BTreeMap<usize, SigningKey>,
+    /// The breakers that come back on another device, with their ways.
+    moving: BTreeMap<usize, Person>,
     /// Each key that a group gave some app, and the entry it was under.
     made: BTreeMap<(u64, [u8; 32]), u64>,
     /// Under which entry the group was as each control message was sent.
     said_at: BTreeMap<u64, u64>,
 }
 
-/// The document of whoever has `keys`, which `recovery` recovers.
-fn document_of(keys: &crate::Keys, recovery: &moose_core::identity::RecoveryKey) -> pb::Signed {
-    use moose_core::identity::{DocumentContent, sign_document};
-    let content = DocumentContent {
-        recovery: recovery.public(),
-        address: moose_core::address::Address::parse("someone@home.example").unwrap(),
-        display_name: "Someone".into(),
-        devices: vec![keys.certificate.clone()],
-        revoked: vec![],
-        version: 1,
-    };
-    sign_document(&keys.identity, &content)
-}
-
-/// `e`'s person lists `more` devices that nobody has beside its own.
-fn listing(e: &Engine, version: u64, more: usize) -> (SigningKey, Change) {
-    use moose_core::identity::{issue_device_certificate, next_document};
-    let who = SigningKey::from_seed(&e.keys().identity.to_seed());
-    let nobodys = |_| {
-        let device = SigningKey::generate().public();
-        issue_device_certificate(&who, device, "Phone", 1)
-    };
-    let document = next_document(&who, &e.keys().document, |content| {
-        content.devices.extend((0..more).map(nobodys));
-        content.version = version;
-    });
-    let document = Some(document.unwrap());
-    let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
-    (who, change)
-}
+/// As many devices as an account may have, beside the one it has and one more
+/// ([`World::feed`]).
+const MOST_MORE: usize = moose_core::chain::MAX_DEVICES - 2;
 
 impl World {
     fn new(s: Setting) -> Self {
@@ -359,29 +336,30 @@ impl World {
             });
             r.write(&by, from_now_on, None);
         }
-        let mut others: Vec<Engine> = (1..s.members).map(|_| engine()).collect();
-        let mut recovery = BTreeMap::new();
+        let people: Vec<Person> = (1..s.members).map(|_| Person::new()).collect();
+        let mut others: Vec<Engine> = people.iter().map(engine_of).collect();
+        let mut moving = BTreeMap::new();
         if s.how == Break::Tricks {
             for n in s.online - s.breakers..s.online {
-                let key = moose_core::identity::RecoveryKey::generate();
-                let e = &mut others[n - 1];
-                e.keys_mut().document = document_of(e.keys(), &key);
-                recovery.insert(n, key);
+                moving.insert(n, people[n - 1].clone());
             }
         }
         for other in &others {
-            let who = SigningKey::from_seed(&other.keys().identity.to_seed());
+            let who = me_of(other);
             let join = pb::Join {
                 invite_code: b"welcome".to_vec(),
-                identity_document: Some(other.keys().document.clone()),
+                steps: other.keys().account.signed(),
                 ..Default::default()
             };
             r.write(&who, Change::Join(join), None);
         }
         if s.listing {
             for breaker in &others[s.online - s.breakers - 1..s.online - 1] {
-                let (who, change) = listing(breaker, 2, 30);
-                r.write(&who, change, None);
+                let mut who = me_of(breaker);
+                for _ in 0..MOST_MORE {
+                    who.add_device();
+                }
+                r.write(&who, steps_for(r.log(), &who), None);
             }
         }
         let counted = r.e.current_readers(r.channel).unwrap().counted();
@@ -450,7 +428,8 @@ impl World {
             followed: vec![],
             honest_refused: 0,
             told: BTreeSet::new(),
-            recovery,
+            beside: BTreeMap::new(),
+            moving,
             made: BTreeMap::new(),
             said_at: BTreeMap::new(),
             trace: std::env::var("TRACE").is_ok(),
@@ -1126,7 +1105,8 @@ impl World {
         fits
     }
 
-    /// `n` lists one more device, or one less.
+    /// `n` has one more device, or one less, or else another name: one at this
+    /// place once their account takes no more steps of a device alone.
     fn feed(&mut self, n: usize) {
         let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
@@ -1135,12 +1115,43 @@ impl World {
             return;
         }
         let more = sequence as usize % 2;
-        let (who, change) = listing(&self.apps[n], sequence, more);
+        let server = self.server.community.as_ref().unwrap();
+        let mut who = me_of(&self.apps[n]);
+        who.state = AccountState::clone(server.account(&who.id()).unwrap());
+        let held = self.beside.get(&n);
+        let same = held.map(|key| SigningKey::from_seed(&key.to_seed()));
+        let full = who.state.steps().len() >= moose_core::chain::WAYS_ONLY_FROM;
+        let beside = match held {
+            _ if full => same,
+            None if more == 1 => Some(who.add_device()),
+            Some(one) if more == 0 => {
+                let step = who.draft(one, None, |draft| draft.remove(&one.public()));
+                who.take(step);
+                None
+            }
+            _ => {
+                who.rename(&format!("The {sequence}th"));
+                same
+            }
+        };
+        let more = usize::from(beside.is_some());
+        let change = match full {
+            true => Change::SetNickname(pb::SetNickname {
+                member: who.id().to_vec(),
+                nickname: format!("The {sequence}th"),
+                ..Default::default()
+            }),
+            false => steps_for(server, &who),
+        };
         let at = self.now / 1000;
         let entry = sign_entry(&who, sequence, Some(head), at, change);
         if !self.may_write(n, entry.encoded_len()) {
             return;
         }
+        match beside {
+            Some(beside) => self.beside.insert(n, beside),
+            None => self.beside.remove(&n),
+        };
         (self.server.unfollowed).push((sequence, self.now, more == 0));
         if self.server.listed.insert(n, more).unwrap_or(0) == more {
             self.server.idle.insert(sequence);
@@ -1156,13 +1167,13 @@ impl World {
         if self.server.entry.0 >= sequence {
             return;
         }
-        let new = engine();
+        let who = Person::new();
+        let new = engine_of(&who);
         let join = pb::Join {
             invite_code: b"welcome".to_vec(),
-            identity_document: Some(new.keys().document.clone()),
+            steps: new.keys().account.signed(),
             ..Default::default()
         };
-        let who = SigningKey::from_seed(&new.keys().identity.to_seed());
         let (at, change) = (self.now / 1000, Change::Join(join));
         let entry = sign_entry(&who, sequence, Some(head), at, change);
         (self.server.unfollowed).push((sequence, self.now, false));
@@ -1243,7 +1254,7 @@ impl World {
         let whom = self.apps[whom].device().device_key();
         let (epoch, start) = (self.server.epoch, self.server.start);
         let ordered = match trick(n) {
-            Trick::Unreadable | Trick::Rename => {
+            Trick::Unreadable | Trick::Moves => {
                 let submit = self.unreadable(start);
                 self.order(n, &submit).map(|_| ())
             }
@@ -1270,7 +1281,7 @@ impl World {
                     self.put(self.now + 1, What::Breaks(next));
                 }
             }
-            Trick::Rename => self.rename(n),
+            Trick::Moves => self.moves(n),
             // The others change the group next, which whoever was misled
             // can't read.
             Trick::Mislead => self.feed(n),
@@ -1326,43 +1337,33 @@ impl World {
         Ok(())
     }
 
-    /// The breaker `n` goes by another identity key from now on, with another
-    /// device, as the new document takes off those before.
-    fn rename(&mut self, n: usize) {
-        use moose_core::identity::rotate_identity;
+    /// The breaker `n` comes back on another device, which takes off those
+    /// before.
+    fn moves(&mut self, n: usize) {
         let log = self.apps[0].community().unwrap();
         let (sequence, head) = (log.head_sequence + 1, log.head_hash);
         if self.server.entry.0 >= sequence {
             // The apps haven't heard of the last one yet.
             return;
         }
-        let (at, new) = (self.now / 1000, SigningKey::generate());
-        let (device, certificate) = (first_device(&new), first_certificate(&new));
-        let keys = self.apps[n].keys_mut();
-        let rotated = rotate_identity(&self.recovery[&n], &keys.document, &new, &certificate, at);
-        let (statement, document) = rotated.unwrap();
-        let change = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(statement),
-            new_document: Some(document.clone()),
-        });
-        let entry = sign_entry(&new, sequence, Some(head), at, change);
-        let (old, renamed) = (keys.identity.public(), new.public());
-        (keys.identity, keys.document) = (new, document);
-        keys.certificate = certificate.clone();
-        let before = std::mem::replace(&mut keys.device, device).public();
-        let device = SigningKey::from_seed(&keys.device.to_seed());
-        let device = crate::Device::new(device, certificate).unwrap();
+        let at = self.now / 1000;
+        let server = self.server.community.as_ref().unwrap();
+        let who = self.moving.get_mut(&n).unwrap();
+        who.state = AccountState::clone(server.account(&who.id()).unwrap());
+        who.come_back();
+        let entry = sign_entry(who, sequence, Some(head), at, steps_for(server, who));
+        let app = &mut self.apps[n];
+        goes_to(app, who);
+        self.beside.remove(&n);
+        let again = || SigningKey::from_seed(&who.device.to_seed());
+        let before = std::mem::replace(&mut app.keys_mut().device, again()).public();
+        let device = crate::Device::new(again(), who.id()).unwrap();
         let some = (0..10).map(|_| device.key_package().unwrap()).collect();
         let last = device.last_resort_key_package().unwrap();
         let packages = &mut self.server.packages;
         packages.remove(before.as_bytes().as_slice());
         packages.insert(device.device_key().to_vec(), (some, last));
-        *self.apps[n].device_mut() = device;
-        for commit in &mut self.server.commits {
-            if commit.sent_by == old.to_vec() {
-                commit.sent_by = renamed.to_vec();
-            }
-        }
+        *app.device_mut() = device;
         self.server.entry = (sequence, n);
         self.appended(entry);
     }
@@ -2151,7 +2152,7 @@ impl World {
         let epoch = self.server.epoch;
         while self.server.epoch == epoch {
             // Nothing may follow an entry that adds no device.
-            self.feed(0);
+            self.somebody_joins();
             let until = self.now + 180_000;
             while self.server.epoch == epoch && self.now < until {
                 self.run(100);
@@ -2288,7 +2289,7 @@ fn what_was_written_apart_is_read_by_all_once_they_are_together() {
         // somebody lists.
         let epoch = w.server.epoch;
         while w.server.epoch == epoch {
-            w.feed(0);
+            w.somebody_joins();
             w.run(180_000);
         }
         w.unread().iter().for_each(|(_, n)| assert_eq!(n, &[away]));

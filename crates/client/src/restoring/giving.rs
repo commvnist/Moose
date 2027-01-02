@@ -5,15 +5,15 @@
 //! back, and takes its groups for lost, so that the slot's group is
 //! started again ([`Engine::outside`]).
 
-use moose_core::community::{Hash, entry_hash, key_replaced, sign_vouch};
+use moose_core::community::{Hash, entry_hash, sign_vouch};
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use super::Restoring;
 use super::host::{RestoringHost, RestoringView};
 use crate::random_below;
 use crate::{
-    Change, ClientError, ENTRIES_PAGE, Event, Id, Pending, commit_frame, decode_entry,
-    parse_group_id, replaces,
+    ClientError, ENTRIES_PAGE, Event, Id, Pending, commit_frame, decode_entry, parse_group_id,
+    replaces,
 };
 
 /// The changes are given back after up to this long, at random, so that of
@@ -44,14 +44,6 @@ pub enum Restored {
     /// The server doesn't know this member joined: another member's app has
     /// to give the join back, as nobody vouches for their own.
     JoinLost,
-    /// The same, or it knows them by the keys they had before: this app hands
-    /// in the change of them again.
-    KeysLost,
-    /// It knows them by keys that took the place of theirs, restored or not:
-    /// by their own doing on another device, or that of whoever has a recovery
-    /// key they replaced after the backup. Which of these it is, this app
-    /// can't tell where the server says no more to somebody who is no member.
-    Replaced,
     /// The server has taken other changes than this log holds. Nothing is
     /// given back or started here, as following the server could undo a
     /// removal: the owner decides ([`Engine::went_on`]).
@@ -115,8 +107,8 @@ impl Restoring {
         }
     }
 
-    /// Whether the server went back to before this member joined, or knows
-    /// them by the key they had then, rather than them being removed since.
+    /// Whether the server went back to before this member joined, rather
+    /// than them being removed since.
     /// Gives it the changes all the same: what a member it knows wrote it
     /// takes from anybody, and more once it knows who this is. Looks again
     /// later where it went on without them.
@@ -171,64 +163,9 @@ impl Restoring {
         self.join_at = Some(host.now_ms() + wait);
     }
 
-    /// The change by which this member got the key they have.
-    pub(super) fn own_key_change(&self, view: &RestoringView<'_>) -> Option<pb::RotateIdentity> {
-        let me = view.identity();
-        let entries = view.log().iter().rev().filter_map(decode_entry);
-        let changes = entries.filter_map(|entry| match entry.change {
-            Some(Change::RotateIdentity(change)) => Some(change),
-            _ => None,
-        });
-        { changes }.find(|change| {
-            let named = change.new_document.as_ref();
-            let named = named.and_then(|d| moose_core::identity::verify_document(d).ok());
-            named.is_some_and(|d| d.identity_key == me)
-        })
-    }
-
-    /// The server went on where it knows this member by the key they had
-    /// before: their recovery key said that it is another now, and that says
-    /// it again. Nobody but them can put it into a log that went on.
-    pub(super) fn asks_where_to_give_own_keys(&mut self, host: &mut RestoringHost<'_>) -> bool {
-        let gives = self.differs && self.own_key_change(&host.view()).is_some();
-        if gives {
-            let head = Request::GetHead(pb::GetHead::default());
-            host.request(self, Pending::OwnKeysHead, head);
-        }
-        gives
-    }
-
-    pub(crate) fn give_own_keys(&mut self, host: &mut RestoringHost<'_>, head: &pb::Head) {
-        let previous = head.hash.as_slice().try_into().ok();
-        let (Some(mut change), Some(previous)) = (self.own_key_change(&host.view()), previous)
-        else {
-            return self.look_for_join(host);
-        };
-        // This device signs it, which the document of then may not list.
-        change.new_document = Some(host.keys().document.clone());
-        let entry = moose_core::community::sign_entry(
-            host.keys().signer(),
-            head.sequence + 1,
-            Some(previous),
-            host.now(),
-            Change::RotateIdentity(change),
-        );
-        host.request(
-            self,
-            Pending::OwnKeys,
-            Request::SubmitEntry(pb::SubmitEntry {
-                entry: Some(entry),
-                claim_token: String::new(),
-                relay: None,
-                key_packages: None,
-            }),
-        );
-    }
-
     /// The server knows this member again.
     pub(crate) fn join_found(&mut self, host: &mut RestoringHost<'_>, e: pb::Entries) {
         self.join_looks = 0;
-        self.replaced = false;
         self.compare_heads(host, e.head.as_ref());
         host.set_member(self, true);
         host.event(Event::SignedIn { member: true });
@@ -286,9 +223,7 @@ impl Restoring {
         }
         if self.join_at.is_some_and(|at| now >= at) {
             self.join_at = None;
-            if !self.asks_where_to_give_own_keys(host) {
-                self.look_for_join(host);
-            }
+            self.look_for_join(host);
         }
         if self.split_at.is_some_and(|at| now >= at) {
             self.split_at = None;
@@ -332,7 +267,6 @@ impl Restoring {
         let signer = host.keys().signer();
         let vouch = sign_vouch(signer, &community, sequence, hash, host.now());
         let attester = host.identity().to_vec();
-        let replaced = self.own_keys_replaced(&host.view(), sequence);
         host.request(
             self,
             Pending::GiveBack,
@@ -342,38 +276,10 @@ impl Restoring {
                 relay: Some(pb::Relay {
                     attester,
                     attestation: Some(vouch),
-                    replaced,
                 }),
                 key_packages: None,
             }),
         );
-    }
-
-    /// The changes of this member's keys from entry `from` on, oldest first,
-    /// by which a server whose log ends before them knows who this is.
-    pub(super) fn own_keys_replaced(
-        &self,
-        view: &RestoringView<'_>,
-        from: u64,
-    ) -> Vec<pb::RotateIdentity> {
-        let from = usize::try_from(from).unwrap_or(usize::MAX);
-        let mut key = view.identity();
-        let mut replaced = Vec::new();
-        for entry in view.log().iter().skip(from).rev().filter_map(decode_entry) {
-            let Some(Change::RotateIdentity(change)) = entry.change else {
-                continue;
-            };
-            let named = change.new_document.as_ref();
-            let named = named.and_then(|d| moose_core::identity::verify_document(d).ok());
-            if named.is_some_and(|d| d.identity_key == key)
-                && let Some(old) = key_replaced(&change)
-            {
-                key = old;
-                replaced.push(change);
-            }
-        }
-        replaced.reverse();
-        replaced
     }
 
     /// Asks where the server's log ends by now: as a member, or whether it
@@ -562,13 +468,8 @@ impl Restoring {
         let state = if r.differs && looks {
             // Told once it is known which side counts, or that takes long.
             r.told
-        } else if !host.member() && r.replaced {
-            Restored::Replaced
         } else if out && (r.join_at.is_some() || r.join_looks > 0) {
-            match self.own_key_change(&host.view()) {
-                Some(_) => Restored::KeysLost,
-                None => Restored::JoinLost,
-            }
+            Restored::JoinLost
         } else if r.differs {
             Restored::Differs
         } else if r.giving.is_some() || !r.lost.is_empty() {

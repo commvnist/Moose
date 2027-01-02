@@ -1,17 +1,18 @@
 //! What the engine and the groups do together, each step with all that is
 //! asked of the server and told to the app, in order.
 
-use moose_core::community::{Id, first_device, invite_code_hash};
-use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use moose_core::community::Id;
 use moose_core::keys::{PublicKey, SigningKey};
-use moose_e2ee::encryption::{Group, HeldKey};
+use moose_core::testing::Person;
+use moose_e2ee::encryption::{Group, HeldKey, Readers};
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
 
+use crate::engine::tests::engine;
 use crate::groups::place::OutAt;
 use crate::groups::place::tests::{asked_by_a_reader, four, hand_out, package_of};
 use crate::names::names_keys::{Read, channel};
-use crate::signing::first_certificate;
+use crate::signing::{me_of, steps_for};
 use crate::*;
 
 /// What was asked of the server and then told to the app since the last call.
@@ -90,41 +91,8 @@ fn in_step(r: &mut Read, slot: Id) {
 /// `n` more members, each with a device.
 fn crowd(r: &mut Read, n: usize) {
     for _ in 0..n {
-        let who = SigningKey::generate();
-        admit_with_device(r, &who, first_device(&who).public());
+        r.admit(&Person::new());
     }
-}
-
-/// Lets `who` in, who lists `device` as theirs beside their first.
-fn admit_with_device(r: &mut Read, who: &SigningKey, device: PublicKey) {
-    let by = r.owner_key();
-    let code = who.public().to_vec();
-    let invite = pb::CreateInvite {
-        code_hash: invite_code_hash(&code).to_vec(),
-        ..Default::default()
-    };
-    r.write(&by, Change::CreateInvite(invite), None);
-    let mut devices = vec![first_certificate(who)];
-    if device != first_device(who).public() {
-        devices.push(issue_device_certificate(who, device, "Phone", 1));
-    }
-    let document = sign_document(
-        who,
-        &DocumentContent {
-            recovery: RecoveryKey::generate().public(),
-            address: moose_core::address::Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices,
-            revoked: vec![],
-            version: 1,
-        },
-    );
-    let join = pb::Join {
-        invite_code: code,
-        identity_document: Some(document),
-        ..Default::default()
-    };
-    r.write(who, Change::Join(join), None);
 }
 
 /// Puts `r` and `them` into a new group at `slot` that carries `channels`,
@@ -194,12 +162,85 @@ fn sealed(r: &Read, other: &Engine, group: &Group, channel: Id, id: u64) -> pb::
     }
 }
 
+/// By the log, or by steps that only the server told of so far.
+#[test]
+fn removed_device_or_made_up_account_writes_nothing() {
+    for by_log in [true, false] {
+        let (mut r, them) = four();
+        let slot = r.channel;
+        let theirs = grouped(&mut r, slot, &[slot], &them);
+        let shown = |r: &mut Read, by: &Engine, id: u64| {
+            let m = sealed(r, by, &theirs, slot, id);
+            r.e.events_mut().clear();
+            r.e.arrived(m, false);
+            let events = std::mem::take(r.e.events_mut());
+            events.iter().any(|e| matches!(e, Event::Message(_)))
+        };
+        // Their device says that it is the owner's.
+        let liar = {
+            let mut liar = engine();
+            let key = SigningKey::from_seed(&them[1].keys().device.to_seed());
+            *liar.device_mut() = Device::new(key, r.e.identity()).unwrap();
+            liar
+        };
+        assert!(!shown(&mut r, &liar, 1), "{by_log}");
+        assert!(shown(&mut r, &them[1], 2), "{by_log}");
+        let mut who = me_of(&them[1]);
+        let out = who.draft(&who.device, None, |d| d.remove(&who.device.public()));
+        who.take(out);
+        if by_log {
+            let (by, steps) = (r.owner_key(), steps_for(r.log(), &who));
+            r.write(&by, steps, None);
+        } else {
+            r.e.account_steps_came(&who.state.to_proto(1));
+        }
+        assert!(!shown(&mut r, &them[1], 3), "{by_log}");
+    }
+}
+
+/// A group's leaf says whose it is, and only the log lists it: a group whose
+/// leaf is a device taken off is no group to be in.
+#[test]
+fn removed_device_has_no_place_in_a_group() {
+    let (mut r, them) = four();
+    let slot = r.channel;
+    let gone = them[0].device().device_key();
+    let before = r.e.current_readers(slot).unwrap();
+    assert!(before.devices.contains_key(&gone));
+    let mut who = me_of(&them[0]);
+    let out = who.draft(&who.device, None, |d| d.remove(&gone));
+    who.take(out);
+    let (by, steps) = (r.owner_key(), steps_for(r.log(), &who));
+    r.write(&by, steps, None);
+    let readers = r.e.current_readers(slot).unwrap();
+    assert!(!readers.devices.contains_key(&gone));
+    // Another member's app lets the device in all the same.
+    let other = them[1].device();
+    let mut group = other.create_group(slot, 0, before.head).unwrap();
+    let packages = [&r.e, &them[0]].map(|e| e.device());
+    let packages = packages.map(|d| (d.device_key(), d.key_package().unwrap()));
+    let packages = BTreeMap::from(packages);
+    let commit = other
+        .reconcile(&mut group, &before, &|d| packages.get(d).cloned(), true)
+        .unwrap()
+        .unwrap();
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    let join = |readers: &Readers| {
+        let readers = readers.clone();
+        let hint = moose_e2ee::encryption::commit_head_hint(&commit.commit);
+        r.e.device()
+            .join_at(&welcome, &tree, hint, move |_| Ok(readers.clone()))
+    };
+    assert!(join(&readers).is_err());
+    assert!(join(&before).is_ok());
+}
+
 #[test]
 fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
     let (mut r, them) = four();
     let slot = r.channel;
     let (mut theirs, _) = asked_by_a_reader(&mut r, &them);
-    let who = SigningKey::generate();
+    let who = Person::new();
     r.admit(&who);
     let head = r.e.current_readers(slot).unwrap().head.sequence;
     let me = r.e.device().device_key();
@@ -221,7 +262,7 @@ fn of_two_changes_at_once_the_refused_one_is_dropped_and_the_other_followed() {
     let other = them[1].device();
     let readers = r.e.current_readers(slot).unwrap();
     let epoch = theirs.epoch();
-    let new = first_device(&who).public();
+    let new = who.device.public();
     let package = |d: &PublicKey| (*d == new).then(|| package_of(&who));
     let commit = other
         .reconcile(&mut theirs, &readers, &package, false)
@@ -270,7 +311,7 @@ fn a_text_of_the_epoch_before_is_read_after_the_group_moved_on() {
     let (mut theirs, _) = asked_by_a_reader(&mut r, &them);
     r.e.channels_mut().entry(slot).or_default().set_ready(true);
     let text = sealed(&r, &them[1], &theirs, slot, 7);
-    r.admit(&SigningKey::generate());
+    r.admit(&Person::new());
     let readers = r.e.current_readers(slot).unwrap();
     let epoch = theirs.epoch();
     let commit = them[1]
@@ -448,26 +489,6 @@ fn a_group_of_a_small_channel_is_started_and_replaced_in_turn() {
         said(&mut r),
         ["ClaimKeyPackage", "ClaimKeyPackage", "ClaimKeyPackage"]
     );
-}
-
-#[test]
-fn a_device_another_member_lists_replaces_no_group() {
-    let (mut r, them) = four();
-    let slot = r.channel;
-    let _ = asked_by_a_reader(&mut r, &them);
-    let me = r.e.device().device_key();
-    let other = SigningKey::generate();
-    admit_with_device(&mut r, &other, me);
-    said(&mut r);
-    r.e.replace_in_turn(slot, 1).unwrap();
-    assert_eq!(said(&mut r), <[String; 0]>::default());
-    // Out of it, it says who else lists the device once that has taken long.
-    *r.e.slots_mut().get_mut(&slot).unwrap().group_mut() = None;
-    pass(&mut r, 11_000);
-    r.e.outside(slot);
-    let by = other.public();
-    let place = format!("Place {{ channel: 1, place: Contested {{ by: [{by:?}] }} }}");
-    assert_eq!(said(&mut r), [place]);
 }
 
 #[test]

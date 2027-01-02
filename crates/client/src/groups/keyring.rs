@@ -67,7 +67,7 @@ impl Groups {
                     let among = readers.devices.values().filter(reading).count();
                     kept.groups.late_answers_keep(id, opened, among);
                     let (asker, now) = (opened.identity, around.clock.now_ms);
-                    if asker != around.keys.identity.public()
+                    if asker != around.keys.id()
                         && let Err(at) = self.answered.count(asker, channel, now)
                     {
                         kept.groups.late_answers_put_off(id, at);

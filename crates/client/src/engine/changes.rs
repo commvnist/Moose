@@ -59,8 +59,8 @@ impl Engine {
         }
         let asked = self.made_now(change);
         self.changes_mut().push_back(asked);
-        if !self.log_lists_this_device() {
-            self.queue_document();
+        if self.log_needs_steps() {
+            self.queue_steps();
         }
         self.keep(Keep::Soon);
         self.submit_next();
@@ -78,21 +78,21 @@ impl Engine {
         self.out.clock.next_time(c)
     }
 
+    /// Key packages for the entry that makes this device a reader.
+    fn packages_go_along(&mut self) -> Option<pb::PublishKeyPackages> {
+        self.session.set_published(true);
+        let offered = self.key_packages();
+        self.out.requests.set_offered(offered);
+        self.out.requests.offered().cloned()
+    }
+
     /// Submits an entry, carrying this device's key packages when the
     /// entry is what makes the device a reader.
     pub(crate) fn submit(&mut self, entry: Signed, claim_token: String) {
         let key_packages = match open_change(&entry) {
-            Some(
-                Change::Found(_)
-                | Change::Join(_)
-                | Change::UpdateIdentity(_)
-                | Change::RotateIdentity(_),
-            ) => {
-                self.session.set_published(true);
-                let offered = self.key_packages();
-                self.out.requests.set_offered(offered);
-                self.out.requests.offered().cloned()
-            }
+            Some(Change::Found(_) | Change::Join(_)) => self.packages_go_along(),
+            // Where the log lists the device, the server has its packages.
+            Some(Change::Account(_)) if !self.log_lists_this_device() => self.packages_go_along(),
             _ => None,
         };
         self.out.requests.set_submitting(true);
@@ -119,25 +119,27 @@ impl Engine {
             return;
         }
         self.look_at_changes();
-        if !self.log_lists_this_device() {
-            // Nothing else this device signs counts before that.
-            self.out.requests.identity_update_first();
-        }
         let Some(Asked { change, made }) = self.changes_mut().pop_front() else {
             self.out.requests.clear_changes_landed();
             return;
         };
-        if matches!(change, Change::UpdateIdentity(_)) && !self.log_needs_document() {
-            // Another of this identity's devices carried the document into
-            // the log first: sent again, it would be refused as changing
-            // nothing. Its key packages, which that entry would have
-            // carried, go on their own. Its retry is over, so the next
-            // change gets one of its own.
+        let brings_steps = matches!(change, Change::Account(_));
+        // What the log lacks by now, which may be less or more.
+        let change = match &self.replay.community {
+            Some(c) if brings_steps => self.keys.steps_for(c),
+            _ => Some(change),
+        };
+        let Some(change) = change else {
+            // Another device of this account, or anybody else, brought them
+            // first: sent again, they would be refused as changing nothing.
+            // The key packages, which that entry would have carried, go on
+            // their own. Its retry is over, so the next change gets one of its
+            // own.
             self.set_retried(false);
             self.out.requests.set_races(0);
             self.publish_once_listed();
             return self.submit_next();
-        }
+        };
         let Some(c) = &self.replay.community else {
             self.changes_mut().push_front(Asked { change, made });
             return;

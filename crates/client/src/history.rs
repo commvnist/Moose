@@ -19,7 +19,7 @@ use crate::groups::Groups;
 use crate::out::{Clock, Out};
 use crate::outbox::Outbox;
 use crate::session::Session;
-use crate::{ENTRIES_PAGE, Keys, Outgoing, Pending};
+use crate::{Accounts, ENTRIES_PAGE, Keys, Outgoing, Pending, Whose};
 use catch_up::Gossip;
 use trust::{Attestations, AwayAnswers};
 
@@ -52,6 +52,7 @@ pub(crate) struct Around<'a> {
     signer: Signer<'a>,
     session: &'a Session,
     replay: &'a Replay,
+    accounts: &'a Accounts,
     groups: &'a Groups,
     outbox: &'a Outbox,
     /// The time as last given.
@@ -62,17 +63,18 @@ impl<'a> Around<'a> {
     pub(crate) fn new(
         keys: &'a Keys,
         session: &'a Session,
-        replay: &'a Replay,
+        (replay, accounts): (&'a Replay, &'a Accounts),
         groups: &'a Groups,
         outbox: &'a Outbox,
         clock: Clock,
     ) -> Self {
         Self {
-            me: keys.identity.public(),
+            me: keys.id(),
             device: keys.device.public(),
             signer: keys.signer(),
             session,
             replay,
+            accounts,
             groups,
             outbox,
             clock,
@@ -81,6 +83,14 @@ impl<'a> Around<'a> {
 
     fn community(&self) -> Option<&'a Community> {
         self.replay.community.as_ref()
+    }
+
+    /// Who signed what came, by the log and by what is known beside it.
+    fn whose(&self) -> Whose<'a> {
+        Whose {
+            log: self.community(),
+            accounts: self.accounts,
+        }
     }
 
     /// Whether the log lists this device.
@@ -214,26 +224,19 @@ impl History {
 mod tests {
     use moose_core::community::{BenchmarkLog, benchmark_log};
     use moose_core::keys::SigningKey;
-    use moose_core::secrets::Secrets;
     use moose_e2ee::encryption::ReaderTracker;
     use moose_proto::v1::community_entry::Change;
 
     use super::catch_up::MEMBER_ANSWER_WAIT_MS;
     use super::*;
-    use crate::signing::sign_entry;
+    use crate::signing::{keys_of, sign_entry};
     use crate::{Event, Intent, Notice};
 
     const NOW: u64 = 1_800_000_000;
 
     /// The keys, session and log of a member of a community of a few entries.
     fn member(built: &BenchmarkLog) -> (Keys, Session, Replay) {
-        let keys = Keys {
-            secrets: Secrets::first(built.newcomer.to_seed()),
-            identity: SigningKey::from_seed(&built.newcomer.to_seed()),
-            device: SigningKey::from_seed(&built.newcomer_device.to_seed()),
-            document: built.newcomer_document.clone(),
-            certificate: built.newcomer_certificate.clone(),
-        };
+        let keys = keys_of(&built.newcomer);
         let mut session = Session::new("chat.example", Intent::SignIn);
         session.set_member(true);
         let replay = Replay {
@@ -250,9 +253,13 @@ mod tests {
         let built = benchmark_log(3, 10).unwrap();
         let (keys, session, replay) = member(&built);
         let (groups, outbox) = (Groups::default(), Outbox::default());
+        let accounts = Accounts::default();
         let mut out = Out::default();
         (out.clock.now, out.clock.now_ms) = (NOW, NOW * 1000);
-        let around = |clock| Around::new(&keys, &session, &replay, &groups, &outbox, clock);
+        let around = |clock| {
+            let known = (&replay, &accounts);
+            Around::new(&keys, &session, known, &groups, &outbox, clock)
+        };
         let head = built.state.head_sequence;
         let change = Change::CreateChannel(pb::CreateChannel {
             name: "more".into(),

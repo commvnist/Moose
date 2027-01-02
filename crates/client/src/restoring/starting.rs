@@ -418,8 +418,7 @@ impl Restoring {
         let keys = host.keys();
         let change = if !theirs.lists_device(&me, &keys.device.public()) {
             // Else the log takes nothing that this device signs.
-            let document = Some(keys.document.clone());
-            Some(Change::UpdateIdentity(pb::UpdateIdentity { document }))
+            keys.steps_for(theirs)
         } else if theirs.may_begin_anew(&me) {
             let mut next = None;
             while let Some(change) = parted.lacking.again.pop_front() {

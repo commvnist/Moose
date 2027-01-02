@@ -12,8 +12,6 @@ impl Engine {
             (Pending::Split, Reply::Entries(e)) => self.split_read(Some(e)),
             (Pending::GiveBack, Reply::EntryAccepted(_)) => self.given_back(),
             (Pending::LostJoin, Reply::Entries(e)) => self.join_found(e),
-            (Pending::OwnKeysHead, Reply::Head(head)) => self.give_own_keys(&head),
-            (Pending::OwnKeys, Reply::EntryAccepted(_)) => self.look_for_join(),
             (Pending::StartOver, Reply::EntryAccepted(_)) => {
                 self.with_restoring(|restoring, host| restoring.start_accepted(host));
             }
@@ -41,7 +39,6 @@ impl Engine {
             Pending::Split => self.split_read(None),
             Pending::GiveBack => self.give_back_refused(code),
             Pending::LostJoin => self.join_still_lost(),
-            Pending::OwnKeysHead | Pending::OwnKeys => self.look_for_join(),
             Pending::StartOver => {
                 self.with_restoring(|restoring, host| restoring.start_refused(host, code));
             }

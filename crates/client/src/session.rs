@@ -2,19 +2,20 @@
 //!
 //! The connection's server name and space, what signing in leads to
 //! and whether this device is signed in or a member, the server's ready state
-//! and key packages, and the documents offered to the app are private here.
+//! and key packages, and what the next sign-in hands in are private here.
 //! What the session asks and tells goes to [`Out`]. Where what was asked is
 //! sent in the middle, a method stops there. The engine's part is in
 //! `engine/session.rs`.
 
+use moose_core::chain::AccountState;
 use moose_core::community::{Community, Id};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::ReaderTracker;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use crate::ServerClock;
 use crate::out::{Clock, Out};
-use crate::{Event, Intent, LATEST_SECONDS, Pending};
+use crate::{Intent, LATEST_SECONDS, Pending};
 
 /// One engine's session: sign-in and the server and space it follows.
 pub(crate) struct Session {
@@ -55,13 +56,9 @@ pub(crate) struct Session {
     /// The server holds the newest set of key packages, and older ones
     /// weren't deleted since ([`Engine::forget_old_packages`]).
     old_packages: bool,
-    /// The highest version of this identity's document read from the log
-    /// and raised as [`Event::OwnDocument`].
-    offered_version: u64,
-    /// The digest of the last document of this identity read from the log
-    /// at this device's own version but differing from its own (a fork),
-    /// raised as [`Event::OwnDocument`] for the app to merge.
-    offered_fork: Option<[u8; 32]>,
+    /// Steps of this account the next sign-in hands in, which the server
+    /// turned this device away for lack of.
+    hands_in: HandsIn,
     /// This account's profile key, sent with each text; empty for none.
     profile_key: Vec<u8>,
     /// When the person is told that what they wrote waits for the log to list
@@ -102,13 +99,22 @@ impl Default for Session {
             packages_held: (Vec::new(), 0),
             packages_dated: None,
             old_packages: false,
-            offered_version: 0,
-            offered_fork: None,
+            hands_in: HandsIn::Nothing,
             profile_key: Vec::new(),
             unlisted_at: None,
             server_clock: ServerClock::default(),
         }
     }
+}
+
+/// What a sign-in hands in of this account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandsIn {
+    Nothing,
+    /// The steps after the first so many.
+    After(usize),
+    /// It did, and the server hasn't taken this device in since.
+    Done,
 }
 
 /// Something was asked, and is to be sent now.
@@ -339,32 +345,25 @@ impl Session {
         }
     }
 
-    /// Raises [`Event::OwnDocument`] for `document` where it is this
-    /// identity's and newer than `own`, this device's, once per version; or at
-    /// `own`'s version and different from it, once per such document.
-    pub(crate) fn offer_document(
-        &mut self,
-        identity: &SigningKey,
-        own: &Signed,
-        document: Signed,
-        out: &mut Out,
-    ) {
-        let Ok(d) = moose_core::identity::verify_document(&document) else {
-            return;
-        };
-        if d.identity_key != identity.public() {
-            return;
+    /// The next sign-in hands in the account's steps after the first `skip`.
+    /// Not twice in a row: returns whether it does.
+    #[must_use]
+    pub(crate) fn hands_in_after(&mut self, skip: usize) -> bool {
+        let first = self.hands_in != HandsIn::Done;
+        if first {
+            self.hands_in = HandsIn::After(skip);
         }
-        let own_version = moose_core::identity::verify_document(own).map_or(0, |held| held.version);
-        if d.version > own_version && d.version > self.offered_version {
-            self.offered_version = d.version;
-            out.tell(Event::OwnDocument { document });
-        } else if d.version == own_version
-            && document != *own
-            && self.offered_fork != Some(d.digest)
-        {
-            self.offered_fork = Some(d.digest);
-            out.tell(Event::OwnDocument { document });
+        first
+    }
+
+    /// What this sign-in hands in of `account`.
+    pub(crate) fn steps_to_hand_in(&mut self, account: &AccountState) -> Vec<Signed> {
+        match self.hands_in {
+            HandsIn::After(skip) => {
+                self.hands_in = HandsIn::Done;
+                account.signed_after(skip)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -402,6 +401,9 @@ impl Session {
 
     pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
         self.signed_in = signed_in;
+        if signed_in {
+            self.hands_in = HandsIn::Nothing;
+        }
     }
 
     pub(crate) fn set_member(&mut self, member: bool) {
@@ -489,35 +491,13 @@ pub(crate) struct ToTell;
 
 #[cfg(test)]
 mod tests {
-    use moose_core::address::Address;
-    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
-
-    use moose_proto::v1::community_entry::Change;
+    use moose_core::testing::{Log, Person};
 
     use super::*;
-    use crate::signing::{first_certificate, sign_entry};
 
     /// A log of its founding entry alone.
     fn founded() -> Community {
-        let owner = SigningKey::generate();
-        let document = sign_document(
-            &owner,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![first_certificate(&owner)],
-                revoked: vec![],
-                version: 1,
-            },
-        );
-        let found = pb::Found {
-            name: "Friends".into(),
-            owner_document: Some(document),
-            ..Default::default()
-        };
-        let first = sign_entry(&owner, 0, None, 1000, Change::Found(found));
-        Community::replay(&[first]).unwrap()
+        Log::found(&Person::new()).state
     }
 
     #[test]

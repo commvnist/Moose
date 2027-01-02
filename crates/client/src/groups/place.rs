@@ -104,10 +104,6 @@ pub enum Place {
     /// Nor has it got one in minutes: somebody in the channel has to be
     /// online to let it in.
     Waiting,
-    /// The members `by` list the device as theirs too, and apps hold it for
-    /// whoever listed it first. Where that is one of `by`, it is let in once
-    /// they are out.
-    Contested { by: Vec<PublicKey> },
 }
 
 /// What a device waits for that has no place in a channel's group yet
@@ -466,9 +462,6 @@ impl Groups {
         at: u64,
         writes: bool,
     ) -> Start {
-        if self.contested(around) {
-            return Start::Now;
-        }
         let bounded = self.is_bounded(around, slot);
         let (waits, turn) = match bounded {
             // What the server lets this member do is wait enough for a text.
@@ -773,86 +766,6 @@ impl Groups {
         readers.devices.get(&around.device.device_key()) == Some(&around.seen.me)
     }
 
-    /// Whether another member lists this device as theirs. Apps hold it for
-    /// whoever listed it first (`Community::lists_before`), so where that is
-    /// the other one they would replace a group this device started, again
-    /// and again. It starts none while its place is in question.
-    pub(crate) fn contested(&self, around: &Around<'_>) -> bool {
-        around
-            .seen
-            .replay
-            .community
-            .as_ref()
-            .is_some_and(|c| self.contenders(around, c).next().is_some())
-    }
-
-    /// The other members of `c` who list this device as theirs.
-    fn contenders<'a>(
-        &self,
-        around: &Around<'_>,
-        c: &'a Community,
-    ) -> impl Iterator<Item = PublicKey> + use<'a> {
-        let (me, device) = (around.seen.me, around.device.device_key());
-        c.members.iter().filter_map(move |(who, member)| {
-            let listed = &member.identity.document().devices;
-            (*who != me && listed.iter().any(|d| d.device_key == device)).then_some(*who)
-        })
-    }
-
-    /// Whether another member listed this device as theirs at the log entry
-    /// `sequence` or has since.
-    fn contested_since(&self, around: &Around<'_>, sequence: u64) -> bool {
-        let device = around.device.device_key();
-        // Its key in any other field, which a member can write into a name
-        // or a topic, lists nothing.
-        let lists = |entry: &Signed| {
-            entry.body.windows(32).any(|w| w == device.as_bytes())
-                && carried_document(entry).is_some_and(|d| {
-                    d.devices.iter().any(|d| d.device_key == device)
-                        && !self.is_or_was_mine(around, d.identity_key)
-                })
-        };
-        let after = usize::try_from(sequence).map_or(usize::MAX, |s| s.saturating_add(1));
-        let (until, since) = around
-            .seen
-            .replay
-            .log
-            .split_at(after.min(around.seen.replay.log.len()));
-        since.iter().any(lists)
-            || (until.iter().any(lists)
-                && Community::replay(until)
-                    .is_ok_and(|c| self.contenders(around, &c).next().is_some()))
-    }
-
-    /// Whether `key` is this member's identity key, or one the log replaced
-    /// by it. A rotation into a key the community holds as disputed replaced
-    /// nobody's: the log keeps one that only disputed an identity, and it
-    /// may name this member's key.
-    fn is_or_was_mine(&self, around: &Around<'_>, mut key: PublicKey) -> bool {
-        let me = around.seen.me;
-        for entry in &around.seen.replay.log {
-            if key == me {
-                break;
-            }
-            if let Some(Change::RotateIdentity(r)) = decode_entry(entry).and_then(|e| e.change)
-                && let Some(named) = r
-                    .statement
-                    .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok())
-                && named.old_identity_key == key.to_vec()
-                && let Ok(new) = PublicKey::from_bytes(&named.new_identity_key)
-                && !around
-                    .seen
-                    .replay
-                    .community
-                    .as_ref()
-                    .is_some_and(|c| c.disputed.contains_key(&new))
-            {
-                key = new;
-            }
-        }
-        key == me
-    }
-
     /// The connection to the server ended: the time until the next doesn't
     /// count as waited.
     pub(crate) fn outside_paused(&mut self, around: &Around<'_>, out: &mut Out) {
@@ -985,7 +898,7 @@ impl Groups {
             .as_ref()
             .and_then(|c| c.members.get(&me))
             .is_none_or(|m| m.joined_sequence > before);
-        by == me || returned || self.contested_since(around, before)
+        by == me || returned
     }
 
     /// This device couldn't go on with the slot's group, which stood at the
@@ -1096,21 +1009,6 @@ impl Groups {
         }
     }
 
-    /// A member has another key from now on: what was noted of them stays.
-    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
-        let rename = |who: &mut PublicKey| {
-            if *who == old {
-                *who = new;
-            }
-        };
-        for s in self.slots.values_mut() {
-            let out = &mut s.outside;
-            out.taken.iter_mut().for_each(|(who, ..)| rename(who));
-            out.untold.iter_mut().for_each(|(who, _)| rename(who));
-            out.started_by.iter_mut().for_each(|s| rename(&mut s.by));
-        }
-    }
-
     /// How far the server's clock is ahead of this device's, in seconds.
     pub(crate) fn server_ahead(&self, around: &Around<'_>) -> Option<i64> {
         around.session.server_clock().ahead
@@ -1169,8 +1067,7 @@ impl Groups {
                 })
     }
 
-    /// Whether the log gives this device to its own member in the slot's
-    /// channels, whoever else lists it.
+    /// Whether the log has this device read the slot's channels.
     fn held_as_mine(&self, around: &Around<'_>, slot: Id) -> bool {
         around
             .seen
@@ -1182,14 +1079,6 @@ impl Groups {
     /// what keeps it out of the channels, if that changed, and sets when to
     /// look again.
     fn still_outside(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
-        let by: Vec<PublicKey> = around
-            .seen
-            .replay
-            .community
-            .as_ref()
-            .into_iter()
-            .flat_map(|c| self.contenders(around, c))
-            .collect();
         let now = around.clock.now_ms;
         self.slots
             .entry(slot)
@@ -1218,12 +1107,7 @@ impl Groups {
             let s = self.slots.entry(slot).or_default();
             s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
         }
-        // Where the log holds it for its own member, apps let it in as any
-        // other: only where that takes long does the other one matter.
-        let mine = self.held_as_mine(around, slot);
-        let place = if !by.is_empty() && (!mine || out_ms >= TOLD_AFTER_MS) {
-            Place::Contested { by }
-        } else if out_ms < TOLD_AFTER_MS {
+        let place = if out_ms < TOLD_AFTER_MS {
             Place::In
         } else if out_ms < WAITING_AFTER_MS {
             Place::Out
@@ -1239,7 +1123,7 @@ impl Groups {
     /// Tells the app what the slot's channels wait for, if that changed.
     fn tell_awaits(&mut self, around: &Around<'_>, out: &mut Out, slot: Id) {
         let wait = self.slots.get(&slot).and_then(|s| s.outside.start_at);
-        let long = self.out_ms(around, slot) >= AWAITS_AFTER_MS && !self.contested(around);
+        let long = self.out_ms(around, slot) >= AWAITS_AFTER_MS;
         let what = match wait.filter(|_| long) {
             Some((WaitFor::Own, _)) => Some(Awaits::OwnDevice),
             Some((WaitFor::Turns, _)) => Some(Awaits::Others),
@@ -1295,66 +1179,6 @@ impl Groups {
             .collect();
         for slot in slots {
             self.still_outside(around, out, slot);
-        }
-    }
-
-    /// The log moved: who lists this device may have changed.
-    pub(crate) fn tell_contested(&mut self, around: &Around<'_>, out: &mut Out) {
-        let listed = {
-            let community = around.seen.replay.community.as_ref();
-            community.is_some_and(|c| self.contenders(around, c).next().is_some())
-        };
-        let slots: Vec<Id> = {
-            let told = |c: &Id| {
-                self.channels
-                    .get(c)
-                    .is_some_and(|ch| matches!(ch.groups.place, Place::Contested { .. }))
-            };
-            self.slots
-                .iter()
-                .filter(|(slot, s)| {
-                    (listed && s.group.is_none())
-                        || around.seen.slot_channels(**slot).iter().any(told)
-                })
-                .map(|(&slot, _)| slot)
-                .collect()
-        };
-        for slot in slots {
-            let channels = around.seen.slot_channels(slot);
-            if channels.iter().any(|&c| around.seen.can_read(c)) {
-                self.still_outside(around, out, slot);
-            } else {
-                self.tell_unlisted(around, out, &channels);
-            }
-        }
-    }
-
-    /// The log gives this device no place in `channels`. Where this member
-    /// may view one and lists the device, that is because another member
-    /// listed it first: once they are out, it is this member's.
-    pub(crate) fn tell_unlisted(&mut self, around: &Around<'_>, out: &mut Out, channels: &[Id]) {
-        if !around.seen.lists_this_device() {
-            return;
-        }
-        let me = around.seen.me;
-        let by: Vec<PublicKey> = around
-            .seen
-            .replay
-            .community
-            .as_ref()
-            .into_iter()
-            .flat_map(|c| self.contenders(around, c))
-            .collect();
-        let now = around.clock.now;
-        for &channel in channels {
-            let known = around.seen.current_readers(channel).is_some();
-            let views = around.seen.replay.community.as_ref().is_some_and(|c| {
-                c.channel_permissions(&me, channel, now)
-                    .contains(Permissions::VIEW_CHANNEL)
-            });
-            if known && views {
-                self.set_place(out, channel, &Place::Contested { by: by.clone() });
-            }
         }
     }
 
@@ -1420,7 +1244,7 @@ impl Groups {
             let started_by = &mut self.slots.entry(slot).or_default().outside.started_by;
             started_by.retain(|s| s.logged > log);
         }
-        let may = around.may_commit(slot) && !self.contested(around);
+        let may = around.may_commit(slot);
         let readers = around
             .seen
             .readers_with_me(around.seen.lead(slot))
@@ -1431,9 +1255,8 @@ impl Groups {
             self.ask_to_add_anew(around, out, slot);
             return Then::Idle;
         };
-        // No other device may read here, so none will ever add this one: an
-        // identity that was the channel's only reader moved to new keys,
-        // say.
+        // No other device may read here, so none will ever add this one: the
+        // channel's only reader took their other devices off, say.
         let alone = devices == 1;
         let wait = if self.left_behind(around, slot) {
             WaitFor::WayBack
@@ -1585,9 +1408,6 @@ impl Groups {
         at: u64,
         writes: bool,
     ) -> Turn {
-        if self.contested(around) {
-            return Turn::Later;
-        }
         let Some(readers) = around.seen.readers_with_me(around.seen.lead(slot)) else {
             return Turn::Later;
         };
@@ -1652,9 +1472,6 @@ impl Groups {
     /// Whether this device may start the slot's group again now; if only
     /// later, it looks again then.
     pub(crate) fn may_restart(&mut self, around: &Around<'_>, slot: Id, writes: bool) -> bool {
-        if self.contested(around) {
-            return false;
-        }
         let (now, out_ms) = (around.clock.now_ms, self.out_ms(around, slot));
         let waits = self.restart_waits(around, slot, writes);
         let s = self.slots.entry(slot).or_default();
@@ -1672,24 +1489,6 @@ impl Groups {
     }
 }
 
-/// The identity document a log entry brings into the log, if any: a
-/// founder's, a joiner's, a member's newer one or a bot's.
-fn carried_document(entry: &Signed) -> Option<Document> {
-    let document = match decode_entry(entry)?.change? {
-        Change::Found(c) => c.owner_document,
-        Change::Join(c) => c.identity_document,
-        Change::UpdateIdentity(c) => c.document,
-        Change::RotateIdentity(c) => c.new_document,
-        Change::AddBot(pb::AddBot { card, .. }) | Change::EditBot(pb::EditBot { card, .. }) => {
-            pb::BotCard::decode(card?.body.as_slice())
-                .ok()?
-                .identity_document
-        }
-        _ => None,
-    };
-    moose_core::identity::verify_document(&document?).ok()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1700,12 +1499,9 @@ pub(crate) mod tests {
     use crate::names::names_keys::Read;
     use crate::out::Clock;
     use crate::session::Session;
-    use crate::signing::{first_certificate, sign_entry};
-    use moose_core::address::Address;
-    use moose_core::community::{first_device, invite_code_hash};
-    use moose_core::identity::{
-        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-    };
+    use crate::signing::{keys_of, me_of};
+    use moose_core::community::invite_code_hash;
+    use moose_core::testing::Person;
 
     /// What the groups see, made without an engine: for tests of their
     /// rules alone.
@@ -1720,30 +1516,11 @@ pub(crate) mod tests {
 
     impl Bare {
         fn new() -> Self {
-            let identity = SigningKey::generate();
-            let device = moose_core::community::first_device(&identity);
-            let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-            let document = sign_document(
-                &identity,
-                &DocumentContent {
-                    recovery: RecoveryKey::generate().public(),
-                    address: Address::parse("someone@home.example").unwrap(),
-                    display_name: "Someone".into(),
-                    devices: vec![certificate.clone()],
-                    revoked: vec![],
-                    version: 1,
-                },
-            );
-            let seed = device.to_seed();
+            let keys = keys_of(&Person::new());
+            let device = SigningKey::from_seed(&keys.device.to_seed());
             Self {
-                device: Device::new(SigningKey::from_seed(&seed), certificate.clone()).unwrap(),
-                keys: Keys {
-                    secrets: Secrets::first(identity.to_seed()),
-                    identity,
-                    device,
-                    document,
-                    certificate,
-                },
+                device: Device::new(device, keys.id()).unwrap(),
+                keys,
                 session: Session::default(),
                 layout: Layout::new(GroupMode::PerChannel),
                 replay: Replay {
@@ -1765,7 +1542,7 @@ pub(crate) mod tests {
                 seen: Seen {
                     layout: &self.layout,
                     replay: &self.replay,
-                    me: self.keys.identity.public(),
+                    me: self.keys.id(),
                     device: self.keys.device.public(),
                     now,
                 },
@@ -1783,102 +1560,6 @@ pub(crate) mod tests {
                 log_differs: false,
             }
         }
-    }
-
-    #[test]
-    fn only_another_members_document_lists_a_device() {
-        let mut bare = Bare::new();
-        let device = bare.keys.device.public();
-        let other = SigningKey::generate();
-        let theirs = sign_document(
-            &other,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("other@home.example").unwrap(),
-                display_name: "Other".into(),
-                devices: vec![issue_device_certificate(&other, device, "Theirs", 1)],
-                revoked: vec![],
-                version: 1,
-            },
-        );
-        let update = |document: &Signed| {
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(document.clone()),
-            })
-        };
-        let nickname = Change::SetNickname(pb::SetNickname {
-            member: other.public().to_vec(),
-            nickname: "\u{2026}".into(),
-            sealed_nickname: device.to_vec(),
-        });
-        // Another member's app may post this member's newer document.
-        let own = update(&bare.keys.document);
-        for (change, listed) in [(nickname, false), (own, false), (update(&theirs), true)] {
-            let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-            bare.replay.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
-            assert_eq!(
-                Groups::default().contested_since(&bare.around(0), 0),
-                listed,
-                "{:?}",
-                bare.replay.log[1]
-            );
-        }
-    }
-
-    #[test]
-    fn a_rotation_that_only_disputed_an_identity_makes_nobody_else_this_member() {
-        let mut bare = Bare::new();
-        let (me, device) = (bare.keys.identity.public(), bare.keys.device.public());
-        let other = SigningKey::generate();
-        let theirs = sign_document(
-            &other,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("other@home.example").unwrap(),
-                display_name: "Other".into(),
-                devices: vec![issue_device_certificate(&other, device, "Theirs", 1)],
-                revoked: vec![],
-                version: 1,
-            },
-        );
-        // A rotation from the other member's key naming this member's.
-        let statement = pb::RotationStatement {
-            old_identity_key: other.public().to_vec(),
-            new_identity_key: me.to_vec(),
-            ..Default::default()
-        };
-        let rotation = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(Signed {
-                body: statement.encode_to_vec(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-        bare.replay.log = vec![
-            entry(0, rotation),
-            entry(
-                1,
-                Change::UpdateIdentity(pb::UpdateIdentity {
-                    document: Some(theirs),
-                }),
-            ),
-        ];
-        let found = Change::Found(pb::Found {
-            name: "Friends".into(),
-            owner_document: Some(bare.keys.document.clone()),
-            kind: pb::SpaceKind::Community.into(),
-            ..Default::default()
-        });
-        let mine = SigningKey::from_seed(&bare.keys.identity.to_seed());
-        let (mut community, _) = Community::found(&sign_entry(&mine, 0, None, 1, found)).unwrap();
-        // Applied, the rotation made the other member's document this one's.
-        bare.replay.community = Some(community.clone());
-        assert!(!Groups::default().contested_since(&bare.around(0), 0));
-        // Kept only as a dispute, it made nobody this member.
-        community.disputed.insert(me, 0);
-        bare.replay.community = Some(community);
-        assert!(Groups::default().contested_since(&bare.around(0), 0));
     }
 
     /// Puts something nothing can be sealed to in place of every key above
@@ -1970,15 +1651,15 @@ pub(crate) mod tests {
         let by = r.owner_key();
         let them = [engine(), engine(), engine()];
         for other in &them {
-            let who = SigningKey::from_seed(&other.keys().identity.to_seed());
+            let who = me_of(other);
             let invite = pb::CreateInvite {
-                code_hash: invite_code_hash(who.public().as_bytes()).to_vec(),
+                code_hash: invite_code_hash(who.id().as_bytes()).to_vec(),
                 ..Default::default()
             };
             r.write(&by, Change::CreateInvite(invite), None);
             let join = pb::Join {
-                invite_code: who.public().to_vec(),
-                identity_document: Some(other.keys().document.clone()),
+                invite_code: who.id().to_vec(),
+                steps: other.keys().account.signed(),
                 ..Default::default()
             };
             r.write(&who, Change::Join(join), None);
@@ -1987,21 +1668,21 @@ pub(crate) mod tests {
     }
 
     /// Somebody new comes in, with a device that the log lists.
-    fn newcomer(r: &mut Read) -> SigningKey {
-        let who = SigningKey::generate();
+    fn newcomer(r: &mut Read) -> Person {
+        let who = Person::new();
         r.admit(&who);
         who
     }
 
-    /// A key package of `who`'s first device.
-    pub(crate) fn package_of(who: &SigningKey) -> Vec<u8> {
-        let device = Device::new(first_device(who), first_certificate(who)).unwrap();
+    /// A key package of `who`'s device.
+    pub(crate) fn package_of(who: &Person) -> Vec<u8> {
+        let device = Device::new(SigningKey::from_seed(&who.device.to_seed()), who.id()).unwrap();
         device.key_package().unwrap()
     }
 
-    /// Gives `r` each key package it claims, all of them of `whose` first
+    /// Gives `r` each key package it claims, all of them of `whose`
     /// devices.
-    pub(crate) fn hand_out(r: &mut Read, whose: &[&SigningKey]) {
+    pub(crate) fn hand_out(r: &mut Read, whose: &[&Person]) {
         r.e.pump();
         let claimed = |r: &Read| {
             let mut asked = r.e.inflight_requests().values();
@@ -2012,7 +1693,7 @@ pub(crate) mod tests {
         };
         while let Some(device) = claimed(r) {
             let mut whose = whose.iter();
-            let who = whose.find(|who| first_device(who).public() == device);
+            let who = whose.find(|who| who.device.public() == device);
             let package = package_of(who.expect("one of those who came in"));
             r.answer(
                 |p| matches!(p, Pending::Claim { device: d, .. } if *d == device),
@@ -2022,7 +1703,7 @@ pub(crate) mod tests {
     }
 
     /// As [`stands`], and the server has packages of `whose` devices.
-    fn stands_with(r: &mut Read, whose: &[&SigningKey]) -> Vec<Request> {
+    fn stands_with(r: &mut Read, whose: &[&Person]) -> Vec<Request> {
         let mut asked = stands(r);
         hand_out(r, whose);
         asked.extend(r.requests().into_iter().map(|(_, asked)| asked));
@@ -2037,10 +1718,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Whether `r`'s group holds the first device of `who`.
-    fn is_in(r: &Read, who: &SigningKey) -> bool {
+    /// Whether `r`'s group holds the device of `who`.
+    fn is_in(r: &Read, who: &Person) -> bool {
         let group = r.e.slots()[&r.channel].group.as_ref().unwrap();
-        let device = first_device(who).public();
+        let device = who.device.public();
         group.members().into_iter().any(|(_, d)| d == device)
     }
 
@@ -2218,7 +1899,7 @@ pub(crate) mod tests {
     fn a_claim_that_another_holds_is_tried_for_again_within_seconds() {
         let (mut r, them) = four();
         let _ = asked_by_a_reader(&mut r, &them);
-        r.admit(&SigningKey::generate());
+        r.admit(&Person::new());
         let head = is_first(&mut r);
         assert_eq!(claimed(&looks(&mut r)), [head]);
         let held = pb::Error {
@@ -2244,7 +1925,7 @@ pub(crate) mod tests {
         let asked = stands_with(&mut r, &[&first, &second]);
         assert_eq!((claimed(&asked), changed(&asked)), (vec![], 1));
         // The next change is anybody's again.
-        r.admit(&SigningKey::generate());
+        r.admit(&Person::new());
         let head = is_first(&mut r);
         change_taken(&mut r);
         assert!(is_in(&r, &first) && is_in(&r, &second));
@@ -2283,7 +1964,7 @@ pub(crate) mod tests {
             let (mut r, them) = with_three(Read::joined());
             let (channel, by) = (r.channel, r.owner_key());
             let _ = asked_by_a_reader(&mut r, &them);
-            r.admit(&SigningKey::generate());
+            r.admit(&Person::new());
             let head = is_first(&mut r);
             assert_eq!(claimed(&looks(&mut r)), [head]);
             let shut_out = if removed {
@@ -2900,14 +2581,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Also where the app was closed before, between and after, and a member
-    /// has another key since.
+    /// Also where the app was closed before, between and after.
     #[test]
     fn each_break_is_noted_and_kept_for_a_day() {
         for reopens in [false, true] {
             let (mut r, them) = four();
-            let new = SigningKey::generate().public();
-            let old = them[0].identity();
             let mut told = vec![];
             broken_and_left_out(&mut r, &them, true, |r| {
                 told.extend(told_broken(&r.e));
@@ -2915,7 +2593,6 @@ pub(crate) mod tests {
                 if reopens {
                     reopened(r);
                 }
-                r.e.renamed(old, new);
             });
             // Each time is two: a change, and a group.
             assert_eq!(told, [2, 4]);
@@ -3266,7 +2943,7 @@ pub(crate) mod tests {
         let epoch = group.epoch();
 
         // One of them leaves, which only a new group follows.
-        let gone = SigningKey::from_seed(&them[0].keys().identity.to_seed());
+        let gone = me_of(&them[0]);
         r.write(&gone, Change::Leave(pb::Leave {}), None);
         let now = r.e.now_ms();
         let slot = r.e.slots_mut().entry(channel).or_default();

@@ -28,8 +28,8 @@
 //! device ever gets, and after a while each goes on as if it weren't there:
 //! `newest_never_came`.
 
+use moose_core::chain::AccountState;
 use moose_core::community::Community;
-use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
 use moose_core::names::{self, KeyId, NamesKeys};
 use moose_core::permissions::Permissions;
@@ -528,24 +528,13 @@ impl Names {
     /// the engine found the same of every text channel's group.
     fn is_alone(around: &Around<'_>, c: &Community, standing: Standing) -> bool {
         let me = around.me();
-        let log = c.members.keys().eq([&me])
-            && c.members[&me].identity.document().is_only(around.device());
+        let device = around.device();
+        let only = |account: &AccountState| account.devices().keys().eq([&device]);
         // One listed since, which the log doesn't hold yet, counts too.
-        let own = identity::verify_document(around.document);
-        log && own.is_ok_and(|d| d.is_only(around.device())) && standing.alone
-    }
-}
-
-trait Only {
-    /// Whether `device` is the only one listed.
-    fn is_only(&self, device: PublicKey) -> bool;
-}
-
-impl Only for Document {
-    fn is_only(&self, device: PublicKey) -> bool {
-        let listed = self.devices.iter().map(|d| d.device_key);
-        let mut listed = listed.filter(|d| !self.revoked.contains(d));
-        listed.next() == Some(device) && listed.next().is_none()
+        c.members.keys().eq([&me])
+            && only(&c.members[&me].account)
+            && only(around.account)
+            && standing.alone
     }
 }
 

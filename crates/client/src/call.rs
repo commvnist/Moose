@@ -26,7 +26,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use crate::groups::Groups;
 use crate::out::{Clock, Out};
 use crate::session::Session;
-use crate::{Event, Pending, Readers};
+use crate::{Accounts, Event, Pending, Readers, Whose};
 use keys::CallKeys;
 
 pub(crate) mod keys;
@@ -66,11 +66,12 @@ pub(crate) struct Around<'a> {
     pub(crate) device: &'a SigningKey,
     pub(crate) session: &'a Session,
     pub(crate) community: Option<&'a Community>,
+    pub(crate) accounts: &'a Accounts,
     pub(crate) log: &'a [Signed],
     pub(crate) groups: &'a Groups,
     /// Signed in, with a log as new as the server's.
     pub(crate) current: bool,
-    /// The log's document of this identity lists this device.
+    /// The log's record of this account lists this device.
     pub(crate) listed: bool,
     /// The time as last given.
     pub(crate) clock: Clock,
@@ -104,14 +105,26 @@ impl Around<'_> {
         })
     }
 
+    /// Who signed what came, by the log and by what is known beside it.
+    fn whose(&self) -> Whose<'_> {
+        Whose {
+            log: self.community,
+            accounts: self.accounts,
+        }
+    }
+
     /// Who may be in `channel`'s call at the log's head, if this device
-    /// may, but for those let in against the rules.
+    /// may, but for those let in against the rules, and a device known to be
+    /// taken off its account since.
     pub(crate) fn call_readers_with_me(&self, channel: Id) -> Option<Readers> {
         let c = self.community?;
         let mut readers = Readers::of_call(c, channel, &|_| None, self.clock.now);
         let me = self.me;
         let devices = &mut readers.devices;
-        devices.retain(|_, who| *who == me || !self.groups.let_in(channel, who));
+        let whose = self.whose();
+        devices.retain(|device, who| {
+            whose.lists(who, device) && (*who == me || !self.groups.let_in(channel, who))
+        });
         readers
             .devices
             .contains_key(&self.device.public())
@@ -133,8 +146,7 @@ impl Around<'_> {
     fn whose_device(&self, device: &PublicKey) -> Option<PublicKey> {
         let members = &self.community?.members;
         let of = |m: &moose_core::community::Member| {
-            let mut devices = m.identity.document().devices.iter();
-            devices.any(|d| d.device_key == *device)
+            m.account.device(device).is_some() || m.account.was_device(device)
         };
         members.iter().find(|(_, m)| of(m)).map(|(id, _)| *id)
     }

@@ -36,6 +36,7 @@ fn name(pending: &Pending) -> &'static str {
         Pending::Entries { .. } => "Entries",
         Pending::GetLost { .. } => "GetLost",
         Pending::GiveBack { .. } => "GiveBack",
+        Pending::GiveSteps { .. } => "GiveSteps",
         Pending::GiveLost { .. } => "GiveLost",
         Pending::Groups { .. } => "Groups",
         Pending::Head { .. } => "Head",
@@ -50,13 +51,11 @@ fn name(pending: &Pending) -> &'static str {
         Pending::LogAhead { .. } => "LogAhead",
         Pending::LostJoin { .. } => "LostJoin",
         Pending::OpenSet { .. } => "OpenSet",
-        Pending::OwnKeys { .. } => "OwnKeys",
-        Pending::OwnKeysHead { .. } => "OwnKeysHead",
+        Pending::OwnSteps { .. } => "OwnSteps",
         Pending::PinLists { .. } => "PinLists",
         Pending::Posts { .. } => "Posts",
         Pending::Presence { .. } => "Presence",
         Pending::Publish { .. } => "Publish",
-        Pending::PublishIdentity { .. } => "PublishIdentity",
         Pending::Relay { .. } => "Relay",
         Pending::RemoveUpload { .. } => "RemoveUpload",
         Pending::Report { .. } => "Report",
@@ -163,13 +162,13 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::OwnKeysHead,
-            Some(Reply::Head(Default::default())),
+            || Pending::OwnSteps { skip: 0 },
+            Some(Reply::Account(Default::default())),
             false,
         ),
         (
-            || Pending::OwnKeys,
-            Some(Reply::EntryAccepted(Default::default())),
+            || Pending::GiveSteps { skip: 0 },
+            Some(Reply::Account(Default::default())),
             false,
         ),
         (
@@ -242,11 +241,6 @@ fn cases() -> Vec<Case> {
         ),
         (
             || Pending::Publish,
-            Some(Reply::Ok(Default::default())),
-            false,
-        ),
-        (
-            || Pending::PublishIdentity,
             Some(Reply::Ok(Default::default())),
             false,
         ),
@@ -537,5 +531,5 @@ fn every_request_has_its_answer_and_refusal_taken() {
             assert!(taken.is_ok(), "{of} refused: {taken:?}");
         }
     }
-    assert_eq!(seen.len(), 63, "a variant has no case: {seen:?}");
+    assert_eq!(seen.len(), 62, "a variant has no case: {seen:?}");
 }

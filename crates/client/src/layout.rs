@@ -291,32 +291,20 @@ impl Seen<'_> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use moose_core::address::Address;
-    use moose_core::community::{Effect, first_device};
-    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
+    use moose_core::community::Effect;
     use moose_core::keys::SigningKey;
+    use moose_core::testing::Person;
     use moose_proto::v1::community_entry::Change;
 
     use super::*;
-    use crate::signing::{first_certificate, sign_entry};
+    use crate::signing::sign_entry;
 
     /// A community of one with two text channels, replayed by a tracker that
     /// starts at its head, as one that skips a long log does.
-    fn started_part_way(owner: &SigningKey, mode: GroupMode) -> (Layout, Replay, [Id; 2]) {
-        let document = sign_document(
-            owner,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![first_certificate(owner)],
-                revoked: vec![],
-                version: 1,
-            },
-        );
+    fn started_part_way(owner: &Person, mode: GroupMode) -> (Layout, Replay, [Id; 2]) {
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(document),
+            steps: owner.state.signed(),
             ..Default::default()
         });
         let mut log = vec![sign_entry(owner, 0, None, 1_000, found)];
@@ -361,8 +349,8 @@ mod tests {
 
     #[test]
     fn a_channel_is_in_no_shared_group_until_the_groups_have_their_names() {
-        let owner = SigningKey::generate();
-        let (me, device) = (owner.public(), first_device(&owner).public());
+        let owner = Person::new();
+        let (me, device) = (owner.id(), owner.device.public());
         let (mut layout, replay, [first, second]) = started_part_way(&owner, GroupMode::Shared);
         let sequence = replay.community.as_ref().unwrap().head_sequence;
         let here = seen(&layout, &replay, me, device);
@@ -400,8 +388,8 @@ mod tests {
 
     #[test]
     fn without_shared_groups_each_channel_is_its_own() {
-        let owner = SigningKey::generate();
-        let (me, device) = (owner.public(), first_device(&owner).public());
+        let owner = Person::new();
+        let (me, device) = (owner.id(), owner.device.public());
         let (layout, replay, [first, second]) = started_part_way(&owner, GroupMode::PerChannel);
         let here = seen(&layout, &replay, me, device);
         assert_eq!(here.slot_of(second), Some(second));

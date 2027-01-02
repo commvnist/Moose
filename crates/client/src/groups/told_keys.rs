@@ -1211,10 +1211,10 @@ mod tests {
         r.write(&by, Change::CreateInvite(invite), None);
         let join = pb::Join {
             invite_code: code,
-            identity_document: Some(new.keys().document.clone()),
+            steps: new.keys().account.signed(),
             ..Default::default()
         };
-        let who = SigningKey::from_seed(&new.keys().identity.to_seed());
+        let who = crate::signing::me_of(&new);
         r.write(&who, Change::Join(join), None);
         new
     }

@@ -94,13 +94,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::TokensEnded(t)) => self.tokens_ended(t.number),
-            Some(E::IdentityUpdated(document)) => {
-                let own = moose_core::identity::verify_document(&document)
-                    .is_ok_and(|d| d.identity_key == self.keys.identity.public());
-                if own {
-                    self.out.tell(Event::OwnDocument { document });
-                }
-            }
+            Some(E::AccountSteps(account)) => self.account_steps_came(&account),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
                     (PublicKey::from_bytes(&a.signer), a.attestation)
@@ -153,6 +147,10 @@ impl Engine {
         // at its epoch others still seal in the group it is to replace.
         let (again, standing) = slot.map_or((false, None), |s| self.groups.standing(s));
         let group = standing.and_then(|g| Some((g, g.channel_epoch(channel)?)));
+        let whose = Whose {
+            log: self.replay.community.as_ref(),
+            accounts: &self.accounts,
+        };
         let mut ch = self.messages.reading(channel);
         if ch.seen(m.id) {
             return;
@@ -210,21 +208,10 @@ impl Engine {
             // ordered after it has since moved this device on. Whoever is
             // gone sends nothing new.
             Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
-                Ok(o)
-                    if self.replay.community.as_ref().is_some_and(|c| {
-                        c.is_member(&o.identity)
-                            && c.sender_known(&o.identity, &o.device, m.server_time)
-                    }) =>
-                {
-                    Ok(o)
-                }
+                Ok(o) if whose.lists(&o.identity, &o.device) => Ok(o),
                 // Unless they wrote it before they went, and this device
                 // was behind as it came: the server's history shows that.
-                Ok(o)
-                    if !m.control
-                        && o.channel == channel
-                        && sent_by_member(self.replay.community.as_ref(), &o, m.server_time) =>
-                {
+                Ok(o) if !m.control && o.channel == channel && whose.wrote(&o, m.server_time) => {
                     ch.read_late(m.id);
                     return;
                 }
@@ -237,8 +224,10 @@ impl Engine {
             Err(_) => Err(false),
         }
         // Sealed in another channel of the same group: the server moved it.
+        // Or by a device that isn't the account's it names, or no longer: the
+        // group has it until somebody takes it out.
         .and_then(|opened| {
-            if opened.channel == channel {
+            if opened.channel == channel && whose.lists(&opened.identity, &opened.device) {
                 Ok(opened)
             } else {
                 Err(false)

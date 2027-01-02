@@ -22,7 +22,7 @@ use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use crate::out::Out;
-use crate::{Event, Keep, Notice, Outgoing, Pending, Queued};
+use crate::{Event, Keep, Notice, Outgoing, Pending, Queued, Whose};
 
 use super::{Around, History, Waiting};
 
@@ -226,10 +226,10 @@ impl Attestations {
         }
     }
 
-    /// Counts each early one whose time has come and each whose device `c` lists
-    /// by now, and drops those by a device that is no longer its member's.
-    fn settle(&mut self, c: &Community, now: u64) {
-        let listed = |who: &PublicKey, a: &Attested| c.lists_device(who, &a.device);
+    /// Counts each early one whose time has come and each whose device its member
+    /// has by now, and drops those by a device that is no longer its member's.
+    fn settle(&mut self, whose: Whose<'_>, now: u64) {
+        let listed = |who: &PublicKey, a: &Attested| whose.lists(who, &a.device);
         self.latest.retain(|who, a| listed(who, a));
         self.early.retain(|who, a| listed(who, a));
         let known: Vec<_> = (self.unlisted)
@@ -463,8 +463,8 @@ impl History {
             self.fetch(Some(c), out);
         }
         let now = around.clock.now;
-        if c.lists_device(&signer, &a.device) {
-            self.attestations.settle(c, now);
+        if around.whose().lists(&signer, &a.device) {
+            self.attestations.settle(around.whose(), now);
             self.attestations.take(signer, a, now);
         } else if ahead {
             self.attestations.unlisted.insert(signer, a);
@@ -525,8 +525,8 @@ impl History {
 
     /// Shows the trust when it changes.
     pub(crate) fn update_trust(&mut self, around: &Around<'_>, out: &mut Out) -> Waiting {
-        if let Some(c) = around.community() {
-            self.attestations.settle(c, around.clock.now);
+        if around.community().is_some() {
+            self.attestations.settle(around.whose(), around.clock.now);
         }
         if !self.attestations.loaded {
             return Waiting::Stays;
@@ -745,39 +745,40 @@ fn own_texts<'a>(around: &Around<'a>, channel: Id) -> impl Iterator<Item = &'a Q
 
 #[cfg(test)]
 mod tests {
-    use moose_core::keys::{Signer, SigningKey};
+    use moose_core::keys::SigningKey;
 
     use super::*;
+    use crate::accounts::Accounts;
     use crate::names::names_keys::Read;
-    use crate::signing::{listing, updates};
+    use crate::signing::steps_for;
 
     /// Each counts while the log lists the device that signed it.
     #[test]
     fn an_attestation_counts_only_while_the_log_lists_its_device() {
         let mut r = Read::owned();
-        let (me, mine) = (r.owner_key(), r.e.keys().device.public());
+        let mut me = r.owner_key();
         let phone = SigningKey::generate();
-        let both = [mine, phone.public()];
-        let signer = Signer {
-            account: me.public(),
-            device: &phone,
-        };
         let now = r.e.now();
-        let signed = sign_attestation(signer, r.log(), now);
-        let attested = verify_attestation(r.log(), &me.public(), &signed).unwrap();
+        let signed = sign_attestation(me.by(&phone), r.log(), now);
+        let attested = verify_attestation(r.log(), &me.id(), &signed).unwrap();
+        let accounts = Accounts::default();
+        fn whose<'a>(r: &'a Read, accounts: &'a Accounts) -> Whose<'a> {
+            let log = Some(r.log());
+            Whose { log, accounts }
+        }
         let mut heard = Attestations::default();
-        heard.unlisted.insert(me.public(), attested);
-        heard.settle(r.log(), now);
+        heard.unlisted.insert(me.id(), attested);
+        heard.settle(whose(&r, &accounts), now);
         assert!(heard.heard().is_empty(), "the log doesn't list it yet");
 
-        let with = listing(&r.e, 2, &both, &[]);
-        r.write(&me, updates(with), None);
-        heard.settle(r.log(), now);
+        me.let_in(&phone);
+        r.write(&me, steps_for(r.log(), &me), None);
+        heard.settle(whose(&r, &accounts), now);
         assert_eq!(heard.heard().len(), 1);
 
-        let without = listing(&r.e, 3, &both, &both[1..]);
-        r.write(&me, updates(without), None);
-        heard.settle(r.log(), now);
+        me.remove(&phone.public());
+        r.write(&me, steps_for(r.log(), &me), None);
+        heard.settle(whose(&r, &accounts), now);
         assert!(heard.heard().is_empty(), "the phone left the account");
         assert!(heard.unlisted.is_empty() && heard.early.is_empty());
     }

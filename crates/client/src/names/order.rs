@@ -2,6 +2,7 @@
 //! write and tell, and in what order.
 
 use moose_core::community::open_entry;
+use moose_core::testing::Person;
 
 use crate::names::names_keys::{Read, lost_in_a_group};
 use crate::*;
@@ -37,17 +38,13 @@ fn taken(r: &mut Read) -> (Vec<String>, Vec<Event>) {
 }
 
 /// Bob, who is admitted, names a key that opens nothing before it.
-fn bob_names_a_key(r: &mut Read) -> (SigningKey, names::NamesKey) {
-    let bob = SigningKey::generate();
+fn bob_names_a_key(r: &mut Read) -> (Person, names::NamesKey) {
+    let bob = Person::new();
     r.admit(&bob);
     r.e.after_entry(vec![]);
-    let (key, step) = names::next_step(
-        Secrets::first(bob.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+    let (key, step) = names::next_step(bob.secrets.newest(), r.log(), &NamesKeys::default());
     let change = Change::SetNickname(pb::SetNickname {
-        member: bob.public().to_vec(),
+        member: bob.id().to_vec(),
         nickname: "Bobby".into(),
         ..Default::default()
     });
@@ -67,8 +64,8 @@ fn accept(r: &mut Read) {
 
 /// `other`'s member comes in, on the device it runs.
 fn join_with(r: &mut Read, other: &Engine) {
-    let who = SigningKey::from_seed(&other.keys().identity.to_seed());
-    let (by, code) = (r.owner_key(), who.public().to_vec());
+    let who = crate::signing::me_of(other);
+    let (by, code) = (r.owner_key(), who.id().to_vec());
     let invite = pb::CreateInvite {
         code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
         ..Default::default()
@@ -76,7 +73,7 @@ fn join_with(r: &mut Read, other: &Engine) {
     r.write(&by, Change::CreateInvite(invite), None);
     let join = pb::Join {
         invite_code: code,
-        identity_document: Some(other.keys().document.clone()),
+        steps: other.keys().account.signed(),
         ..Default::default()
     };
     r.write(&who, Change::Join(join), None);
@@ -104,7 +101,7 @@ fn a_key_that_comes_late_is_kept_told_and_then_joined_with_the_one_held() {
     r.e.take_keep();
 
     let heard = CarriedNamesKeys {
-        from: bob.public(),
+        from: bob.id(),
         first: Some(r.first),
         newest: Some(key),
     };
@@ -129,7 +126,7 @@ fn a_key_that_comes_late_is_kept_told_and_then_joined_with_the_one_held() {
 #[test]
 fn a_new_key_after_someone_left_is_written_once_and_told_by_the_log() {
     let mut r = Read::owned();
-    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    let (bob, carol) = (Person::new(), Person::new());
     r.admit(&bob);
     r.admit(&carol);
     r.e.after_entry(vec![]);

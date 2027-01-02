@@ -88,10 +88,6 @@ impl Engine {
         self.presence.statuses.hidden_said()
     }
 
-    pub(crate) fn published(&self) -> bool {
-        self.session.published()
-    }
-
     pub(crate) fn set_signed_in(&mut self, signed_in: bool) {
         self.session.set_signed_in(signed_in);
     }

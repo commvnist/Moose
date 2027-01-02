@@ -19,7 +19,6 @@ use std::collections::{BTreeSet, VecDeque};
 use moose_core::community::{Hash, Id, adds_bots, check_lengths, open_entry, sign_vouch};
 use moose_core::gossip::{self, Heard, MemberChain, Need};
 use moose_core::keys::PublicKey;
-use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::out::Out;
@@ -500,7 +499,6 @@ impl History {
                 entry: Some(entry),
                 claim_token: String::new(),
                 relay: Some(pb::Relay {
-                    replaced: vec![],
                     attester: around.me.to_vec(),
                     attestation: Some(vouch),
                 }),
@@ -525,8 +523,6 @@ impl History {
     ///
     /// - whether it moves conversations and communities, where to and how
     ///   often, and whether it takes bots, are its own settings and records;
-    /// - this member's vouch counts for nothing where the entry gives them
-    ///   another key, which no member has yet;
     /// - it holds this member's own entries to the lengths of new ones;
     ///
     /// A removal by another member, this member's own too, is never among
@@ -537,13 +533,7 @@ impl History {
         };
         let me = around.me;
         let too_long = author == me && check_lengths(&opened, entry.body.len()).is_err();
-        let ends_vouch = match &opened.change {
-            Some(Change::RotateIdentity(change)) => {
-                moose_core::community::key_replaced(change) == Some(me)
-            }
-            _ => false,
-        };
-        adds_bots(&opened) || too_long || ends_vouch
+        adds_bots(&opened) || too_long
     }
 
     /// Whether `request` gives back an entry whose refusal is final here

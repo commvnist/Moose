@@ -8,6 +8,7 @@ use crate::*;
 use moose_core::call_keys::{self, Party, Place};
 use moose_core::community::invite_code_hash;
 use moose_core::keys::SigningKey;
+use moose_core::testing::Person as Member;
 
 fn voice(r: &mut crate::names::names_keys::Read) -> Id {
     let by = r.owner_key();
@@ -99,17 +100,17 @@ fn sign_in(r: &mut crate::names::names_keys::Read, now: u64) -> Vec<(u64, Reques
     made
 }
 
-fn add_caller(r: &mut crate::names::names_keys::Read) -> (SigningKey, PublicKey) {
+fn add_caller(r: &mut crate::names::names_keys::Read) -> (Member, PublicKey) {
     let other = engine();
     let who = add_member(r, &other);
     (who, other.device().device_key())
 }
 
 /// Makes `other`'s identity a member, and returns its key.
-fn add_member(r: &mut crate::names::names_keys::Read, other: &Engine) -> SigningKey {
-    let who = SigningKey::from_seed(&other.keys().identity.to_seed());
+fn add_member(r: &mut crate::names::names_keys::Read, other: &Engine) -> Member {
+    let who = crate::signing::me_of(other);
     let by = r.owner_key();
-    let code = who.public().to_vec();
+    let code = who.id().to_vec();
     r.write(
         &by,
         Change::CreateInvite(pb::CreateInvite {
@@ -122,7 +123,7 @@ fn add_member(r: &mut crate::names::names_keys::Read, other: &Engine) -> Signing
         &who,
         Change::Join(pb::Join {
             invite_code: code,
-            identity_document: Some(other.keys().document.clone()),
+            steps: other.keys().account.signed(),
             ..Default::default()
         }),
         None,
@@ -160,7 +161,7 @@ fn a_step_tells_the_app_then_fetches_the_log_then_sends_keys() {
         channel,
     };
     let asker = Party {
-        identity: who.public(),
+        identity: who.id(),
         device: second,
     };
     let head = (r.log().head_sequence + 1, [1; 32]);
@@ -204,7 +205,7 @@ fn a_step_tells_the_app_then_fetches_the_log_then_sends_keys() {
     assert_eq!(slots, scrubbed);
     let person = keys::Person {
         device: second,
-        identity: Some(who.public()),
+        identity: Some(who.id()),
         shut_out: false,
         unheard: false,
         unhearing: false,
@@ -387,7 +388,7 @@ fn removed_member_gets_no_later_call_keys() {
     let entry = r.signed(
         &by,
         Change::Kick(pb::Kick {
-            member: who.public().to_vec(),
+            member: who.id().to_vec(),
             ..Default::default()
         }),
         None,
@@ -399,7 +400,7 @@ fn removed_member_gets_no_later_call_keys() {
         }),
         now,
     );
-    assert!(!r.log().is_member(&who.public()));
+    assert!(!r.log().is_member(&who.id()));
     let mut made = r.requests();
     for at in [now + 2_000, now + 5_000, now + 20_000] {
         r.e.call_room(channel, &room, at);
@@ -479,7 +480,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     let (mut r, by, mallory) = private();
     let channel = r.channel;
     let them = engine();
-    let eve = SigningKey::from_seed(&them.keys().identity.to_seed());
+    let eve = crate::signing::me_of(&them);
     let invite = pb::CreateInvite {
         code_hash: invite_code_hash(b"eve").to_vec(),
         ..Default::default()
@@ -487,7 +488,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     r.write(&by, Change::CreateInvite(invite), None);
     let join = pb::Join {
         invite_code: b"eve".to_vec(),
-        identity_document: Some(them.keys().document.clone()),
+        steps: them.keys().account.signed(),
         ..Default::default()
     };
     r.write(&eve, Change::Join(join), None);
@@ -513,7 +514,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
         panic!("{told:?}");
     };
     assert!(eve_there.shut_out && eve_there.device == device);
-    assert_eq!(eve_there.identity, Some(eve.public()));
+    assert_eq!(eve_there.identity, Some(eve.id()));
     let left = |e: &Event| matches!(e, Event::CallLeft { .. });
     assert!(!told.iter().any(left) && r.e.calls().calls.contains_key(&channel));
     assert!(!(called(&r.e).iter()).any(|p| matches!(p, Pending::Call(PendingCall::Keys { .. }))));
@@ -632,18 +633,45 @@ fn asked(out: &mut Out) -> Vec<Request> {
     queued.into_iter().map(|(_, _, request)| request).collect()
 }
 
+/// Though the log hasn't got the step that took it off, and its account is
+/// still in.
+#[test]
+fn removed_device_gets_no_key_of_a_call() {
+    for gone in [false, true] {
+        let mut r = crate::names::names_keys::Read::owned();
+        let channel = voice(&mut r);
+        let other = engine();
+        let mut who = add_member(&mut r, &other);
+        let device = other.device().device_key();
+        if gone {
+            let out = who.draft(&who.device, None, |d| d.remove(&device));
+            who.take(out);
+            r.e.account_steps_came(&who.state.to_proto(1));
+        }
+        assert!(r.log().lists_device(&who.id(), &device));
+        let readers = r.e.call_readers_with_me(channel).unwrap();
+        assert_eq!(readers.devices.contains_key(&device), !gone);
+        let (me, now) = (r.e.device().device_key(), r.e.now_ms());
+        r.e.join_call(channel, now);
+        r.e.call_room(channel, &[me, device], now);
+        let sends = |p: &&Pending| matches!(p, Pending::Call(PendingCall::Keys { .. }));
+        assert_eq!(called(&r.e).iter().any(sends), !gone, "{gone}");
+    }
+}
+
 #[test]
 fn calls_ask_and_tell_by_what_they_are_lent_alone() {
-    let (me, device) = (SigningKey::generate(), SigningKey::generate());
+    let (me, device) = (Member::new(), SigningKey::generate());
     let mut session = Session::new("here.example", Intent::SignIn);
     session.seem_signed_in();
-    let groups = Groups::default();
+    let (groups, accounts) = (Groups::default(), Accounts::default());
     let now_ms = 1_000_000;
     let around = Around {
-        me: me.public(),
+        me: me.id(),
         device: &device,
         session: &session,
         community: None,
+        accounts: &accounts,
         log: &[],
         groups: &groups,
         current: true,

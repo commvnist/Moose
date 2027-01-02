@@ -46,8 +46,6 @@ pub(crate) struct Restoring {
     /// How often it was looked for.
     join_looks: usize,
     differs: bool,
-    /// Other keys took the place of this member's there.
-    pub(crate) replaced: bool,
     /// The server's log, being read back to where it parts from this one,
     /// and whether it was on this connection.
     pub(crate) split: Option<split::Split>,
@@ -101,10 +99,6 @@ impl Engine {
     pub(crate) fn seem_giving_back(&mut self) {
         self.restoring.seem_giving();
     }
-
-    pub(crate) fn set_restoring_replaced(&mut self, replaced: bool) {
-        self.restoring.replaced = replaced;
-    }
 }
 
 impl Engine {
@@ -150,16 +144,8 @@ impl Engine {
         self.restoring.restores_no_more();
     }
 
-    pub(crate) fn look_for_join(&mut self) {
-        self.with_restoring(|restoring, host| restoring.look_for_join(host));
-    }
-
     pub(crate) fn join_still_lost(&mut self) {
         self.with_restoring(|restoring, host| restoring.join_still_lost(host));
-    }
-
-    pub(crate) fn give_own_keys(&mut self, head: &pb::Head) {
-        self.with_restoring(|restoring, host| restoring.give_own_keys(host, head));
     }
 
     pub(crate) fn join_found(&mut self, e: pb::Entries) {

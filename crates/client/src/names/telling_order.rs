@@ -1,5 +1,6 @@
 //! Which groups a key is told in, in which order, and what goes out for it.
 
+use moose_core::testing::Person;
 use std::collections::BTreeSet;
 
 use moose_core::encryption::Head;
@@ -39,12 +40,12 @@ fn asked(channels: &[Id]) -> (Vec<String>, Vec<Event>) {
 }
 
 /// Denies each of `who` the view of `channel`.
-fn hide(r: &mut Read, channel: Id, who: &[&SigningKey]) {
+fn hide(r: &mut Read, channel: Id, who: &[&Person]) {
     let by = r.owner_key();
     for who in who {
         let change = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(channel)),
-            subject: Some(pb::set_overwrite::Subject::Member(who.public().to_vec())),
+            subject: Some(pb::set_overwrite::Subject::Member(who.id().to_vec())),
             allow: 0,
             deny: Permissions::VIEW_CHANNEL.0,
         });
@@ -106,7 +107,7 @@ struct Four {
 
 fn four() -> Four {
     let mut r = Read::owned();
-    let [bob, carol, dave] = [(); 3].map(|()| SigningKey::generate());
+    let [bob, carol, dave] = [(); 3].map(|()| Person::new());
     for who in [&bob, &carol, &dave] {
         r.admit(who);
     }
@@ -181,15 +182,12 @@ fn a_refused_message_leaves_its_group_for_the_next_connection() {
 #[test]
 fn a_heard_key_takes_its_turn_in_the_groups_that_could_not_take_it() {
     let Four { mut r, x, y, .. } = four();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
-    let (key, step) = moose_core::names::next_step(
-        Secrets::first(bob.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+    let (key, step) =
+        moose_core::names::next_step(bob.secrets.newest(), r.log(), &NamesKeys::default());
     let change = Change::SetNickname(pb::SetNickname {
-        member: bob.public().to_vec(),
+        member: bob.id().to_vec(),
         nickname: "Bobby".into(),
         ..Default::default()
     });
@@ -229,7 +227,7 @@ fn a_heard_key_takes_its_turn_in_the_groups_that_could_not_take_it() {
 #[test]
 fn a_key_everyone_has_is_done_with_and_the_next_goes_out_in_the_same_call() {
     let mut r = Read::owned();
-    r.admit(&SigningKey::generate());
+    r.admit(&Person::new());
     r.step("one");
     let older = r.log().names_key_newest.unwrap();
     let one = r.log().head_sequence;
@@ -264,7 +262,7 @@ fn a_key_everyone_has_is_done_with_and_the_next_goes_out_in_the_same_call() {
 #[test]
 fn looking_is_planned_for_the_sooner_time_and_for_the_key_to_tell() {
     let mut r = Read::owned();
-    r.admit(&SigningKey::generate());
+    r.admit(&Person::new());
     r.step("one");
     let id = r.log().names_key_newest.unwrap();
     r.e.set_names_key_telling(None);
@@ -297,15 +295,12 @@ fn looking_is_planned_for_the_sooner_time_and_for_the_key_to_tell() {
 #[test]
 fn a_heard_key_is_told_on_only_where_it_is_another_members_new_and_untold() {
     let mut r = Read::joined();
-    let bob = SigningKey::generate();
+    let bob = Person::new();
     r.admit(&bob);
-    let (key, step) = moose_core::names::next_step(
-        Secrets::first(bob.to_seed()).newest(),
-        r.log(),
-        &NamesKeys::default(),
-    );
+    let (key, step) =
+        moose_core::names::next_step(bob.secrets.newest(), r.log(), &NamesKeys::default());
     let change = Change::SetNickname(pb::SetNickname {
-        member: bob.public().to_vec(),
+        member: bob.id().to_vec(),
         nickname: "Bobby".into(),
         ..Default::default()
     });

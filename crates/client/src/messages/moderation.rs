@@ -16,19 +16,17 @@ use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
 use moose_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
 use moose_e2ee::encryption::Opened;
-use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
 use super::library::ReportedNote;
 use super::{Around, Messages};
 use crate::out::Out;
-use crate::{Event, Pending};
+use crate::{Event, Pending, Whose};
 
-/// The member who wrote the sealed message `sealed`, by the key they hold
-/// now: they may have changed it since.
-fn author_now(c: &Community, sealed: &[u8]) -> Option<PublicKey> {
+/// The member who wrote the sealed message `sealed`.
+fn author_of(c: &Community, sealed: &[u8]) -> Option<PublicKey> {
     let written = verify_sealed(sealed).ok()?;
-    c.member_with_key(&written.identity).ok()
+    c.is_member(&written.identity).then_some(written.identity)
 }
 
 /// Moderation state of one engine.
@@ -167,21 +165,21 @@ impl Around<'_> {
         keys: Vec<pb::Signed>,
     ) {
         let Some(c) = self.community() else { return };
-        let author = author_now(c, &sealed);
+        let author = author_of(c, &sealed);
+        let whose = Whose {
+            log: Some(c),
+            accounts: self.accounts,
+        };
         let mut by_moderator: BTreeMap<PublicKey, Vec<(u64, PublicKey, [u8; 32])>> =
             BTreeMap::new();
         for signed in &keys {
             let Ok((device, seal)) = report::verify_report_key(signed) else {
                 continue;
             };
-            let owner = c.members.iter().find_map(|(id, m)| {
-                let d = m.identity.document();
-                d.devices
-                    .iter()
-                    .find(|x| x.device_key == device && !d.revoked.contains(&device))
-                    .map(|x| (*id, x.issued_at))
-            });
-            let Some((member, issued)) = owner else {
+            let owner = (c.members.iter())
+                .find_map(|(id, m)| m.account.device(&device).map(|d| (*id, d.added_at)))
+                .filter(|(id, _)| whose.lists(id, &device));
+            let Some((member, added)) = owner else {
                 continue;
             };
             if Some(member) != author
@@ -191,7 +189,7 @@ impl Around<'_> {
                 by_moderator
                     .entry(member)
                     .or_default()
-                    .push((issued, device, seal));
+                    .push((added, device, seal));
             }
         }
         if by_moderator.is_empty() {
@@ -266,38 +264,6 @@ impl Around<'_> {
         );
     }
 
-    /// Whether this community's log shows `identity` holding `device`, now
-    /// or while they were a member: a report outlives a ban. The log was
-    /// checked as it was applied, so its entries are only decoded here.
-    fn ever_held(&self, identity: &PublicKey, device: &PublicKey) -> bool {
-        use moose_proto::v1::community_entry::Change;
-        let Some(c) = self.community() else {
-            return false;
-        };
-        if let Some(m) = c.members.get(identity) {
-            let d = m.identity.document();
-            return d.devices.iter().any(|x| x.device_key == *device) || d.revoked.contains(device);
-        }
-        self.seen.replay.log.iter().any(|signed| {
-            let document = crate::decode_entry(signed)
-                .and_then(|e| match e.change? {
-                    Change::Found(f) => f.owner_document,
-                    Change::Join(j) => j.identity_document,
-                    Change::UpdateIdentity(u) => u.document,
-                    Change::RotateIdentity(r) => r.new_document,
-                    _ => None,
-                })
-                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok());
-            document.is_some_and(|d| {
-                d.identity_key == identity.as_bytes()
-                    && d.devices.iter().any(|x| {
-                        pb::DeviceCertificate::decode(x.body.as_slice())
-                            .is_ok_and(|x| x.device_key == device.as_bytes())
-                    })
-            })
-        })
-    }
-
     /// The open reports came: each is opened with this device's key and
     /// checked against the server's record of the message it names. One of
     /// this member's own message is left out: an older app may have sealed
@@ -333,7 +299,14 @@ impl Around<'_> {
                     }
                 };
                 let c = self.community();
-                if c.and_then(|c| author_now(c, &body.sealed_message)) == Some(me) {
+                let copy = verify_sealed(&body.sealed_message).ok();
+                // Whoever reports it could name another author: it is theirs
+                // only where the log shows them with that device, now or
+                // while they were a member, as a report outlives a ban.
+                let strange = copy.as_ref().is_some_and(|copy| {
+                    !c.is_some_and(|c| c.ever_listed(&copy.identity, &copy.device))
+                });
+                if !strange && copy.is_some_and(|copy| copy.identity == me) {
                     return None;
                 }
                 report.reason = body.reason();
@@ -349,16 +322,12 @@ impl Around<'_> {
                 let verified = if r.sender_device.is_empty() {
                     self.verify_sealed_report(&body, &r, &opens)
                 } else {
-                    report::verify(&body, &listed).map_err(|e| e.to_string())
+                    c.ok_or(report::ReportError::Mismatch)
+                        .and_then(|c| report::verify(c, &body, &listed))
+                        .map_err(|e| e.to_string())
                 };
                 match verified {
-                    // The certificate needs only its own identity's
-                    // signature, so the author is the one this community's
-                    // log shows holding that device, never the certificate's
-                    // word alone.
-                    Ok(checked)
-                        if !self.ever_held(&checked.identity, &checked.device) =>
-                    {
+                    _ if strange => {
                         report.problem = Some(
                             "Who sent this can't be confirmed: nobody who is or was a member here holds the device that signed it."
                                 .into(),

@@ -1,5 +1,5 @@
 //! This device and its account in the community: founding and joining,
-//! key packages and the account's document.
+//! key packages and the account's secrets.
 
 use crate::groups::keys::Inherited;
 use crate::*;
@@ -18,15 +18,15 @@ impl Engine {
     }
 
     /// Every epoch key this device holds, by channel, each with who
-    /// vouched for it: what a key change hands to the engine of this
-    /// browser's new device with [`Engine::inherit_keys`], so history it
-    /// could read stays readable. Secret: the caller sends it nowhere.
+    /// vouched for it: what is handed to the engine of this browser's next
+    /// device with [`Engine::inherit_keys`], so history it could read stays
+    /// readable. Secret: the caller sends it nowhere.
     pub fn epoch_keys(&self) -> BTreeMap<Id, Vec<HeldKey>> {
         self.groups.epoch_keys()
     }
 
-    /// Keeps `keys` (from [`Engine::epoch_keys`] of this browser's engine
-    /// under the account's previous keys) for channels no group this
+    /// Keeps `keys` (from [`Engine::epoch_keys`] of the engine this
+    /// browser had before) for channels no group this
     /// engine holds carries yet: once a member adds this device, or it
     /// starts the group as the channel's only reader, they open the
     /// history they sealed.
@@ -103,15 +103,11 @@ impl Engine {
         std::mem::take(&mut self.replay.log_moved)
     }
 
-    /// Signs the Join, or the RotateIdentity, on top of the head the
-    /// server gave.
+    /// Signs the Join on top of the head the server gave.
     pub(crate) fn admit_at(&mut self, head: pb::Head) {
-        if !matches!(
-            self.session.intent(),
-            Intent::Join { .. } | Intent::Rotate { .. }
-        ) {
+        let Intent::Join { invite_code } = self.session.intent().clone() else {
             return;
-        }
+        };
         if self.session.wrong_root(&head.root_hash) {
             self.history.mark_wrong_community();
             return self.out.tell(Event::AdmissionRefused {
@@ -124,33 +120,26 @@ impl Engine {
         ) else {
             return self.fail(None, "The server sent an invalid log head.");
         };
-        let change = match self.session.intent().clone() {
-            // The code of an invite with a code key, as the server's head
-            // says, is proven, so the log never holds it; any other is
-            // shown, as apps before 0.3.0 need (they read no proof).
-            Intent::Join { invite_code } if head.invite_keyed && !invite_code.is_empty() => {
-                Change::Join(pb::Join {
-                    code_proof: moose_core::community::invite_proof(
-                        &invite_code,
-                        &root,
-                        &self.keys.identity.public(),
-                        &previous,
-                    ),
-                    code_hash: moose_core::community::invite_code_hash(&invite_code).to_vec(),
-                    identity_document: Some(self.keys.document.clone()),
-                    ..Default::default()
-                })
-            }
-            Intent::Join { invite_code } => Change::Join(pb::Join {
-                invite_code,
-                identity_document: Some(self.keys.document.clone()),
+        // The code of an invite with a code key, as the server's head says, is
+        // proven, so the log never holds it; any other is shown.
+        let steps = self.keys.account.signed();
+        let change = match head.invite_keyed && !invite_code.is_empty() {
+            true => pb::Join {
+                code_proof: moose_core::community::invite_proof(
+                    &invite_code,
+                    &root,
+                    &self.identity(),
+                    &previous,
+                ),
+                code_hash: moose_core::community::invite_code_hash(&invite_code).to_vec(),
+                steps,
                 ..Default::default()
-            }),
-            Intent::Rotate { statement } => Change::RotateIdentity(pb::RotateIdentity {
-                statement: Some(statement),
-                new_document: Some(self.keys.document.clone()),
-            }),
-            _ => return,
+            },
+            false => pb::Join {
+                invite_code,
+                steps,
+                ..Default::default()
+            },
         };
         let entry = sign_entry_with(
             self.keys.signer(),
@@ -158,7 +147,7 @@ impl Engine {
             Some(previous),
             self.session
                 .joins_at(self.out.clock, self.out.requests.joins_late()),
-            change,
+            Change::Join(change),
             None,
         );
         self.submit(entry, String::new());
@@ -342,39 +331,9 @@ impl Engine {
         }
     }
 
-    /// The log's document of this identity lists this device.
+    /// The log's record of this account lists this device.
     pub fn log_lists_this_device(&self) -> bool {
         self.seen().lists_this_device()
-    }
-
-    /// The log should take this device's document: it doesn't list this
-    /// device, or holds an older document of this identity.
-    pub(super) fn log_needs_document(&self) -> bool {
-        let logged = self
-            .replay
-            .community
-            .as_ref()
-            .and_then(|c| c.members.get(&self.identity()))
-            .map(|m| m.identity.document().version);
-        match logged {
-            Some(version) => !self.log_lists_this_device() || version < self.document_version(),
-            None => false,
-        }
-    }
-
-    /// Queues this device's own document ahead of every other change, unless
-    /// it waits already.
-    pub(super) fn queue_document(&mut self) {
-        if !self.out.requests.queued_identity_update() {
-            let document = Some(self.keys.document.clone());
-            let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
-            self.changes_mut().push_front(Asked::from(change));
-        }
-    }
-
-    /// The version of this device's own document.
-    pub(super) fn document_version(&self) -> u64 {
-        moose_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
     }
 
     /// Sets the profile key sent with each text from now on: 32 bytes, or
@@ -383,53 +342,6 @@ impl Engine {
         if key.is_empty() || key.len() == 32 {
             self.session.set_profile_key(key);
         }
-    }
-
-    /// Takes a newer document of this identity, one the app stored at the
-    /// home or read from it: sends it for the server to push to everyone
-    /// who shares a space with this identity, and carries it into the log
-    /// once caught up. An older or foreign document, or one that no longer
-    /// lists this device, is ignored.
-    pub fn set_document(&mut self, document: Signed, now_ms: u64) {
-        self.set_time(now_ms);
-        let newer = moose_core::identity::verify_document(&document).is_ok_and(|d| {
-            d.identity_key == self.keys.identity.public()
-                && d.version > self.document_version()
-                && !moose_core::identity::version_leaps(d.version, self.out.clock.now)
-                && d.device(&self.keys.device.public()).is_ok()
-        });
-        if !newer {
-            return;
-        }
-        self.keys.document = document.clone();
-        if self.keys.renew_certificate() {
-            let certificate = &self.keys.certificate;
-            // Of this device, or `renew_certificate` had left it.
-            let _ = self.device.set_certificate(certificate.clone());
-            // The key packages the server holds show the one before.
-            self.session.clear_published();
-            self.session.set_packages_dated(None);
-            self.out.requests.clear_offered();
-        }
-        // A queued entry carries the newest document, not the one it was
-        // queued with.
-        for asked in self.changes_mut() {
-            if let Change::UpdateIdentity(u) = &mut asked.change {
-                u.document = Some(document.clone());
-            }
-        }
-        if self.signed_in() {
-            self.request(
-                Pending::PublishIdentity,
-                Request::PublishIdentity(pb::PublishIdentity {
-                    identity_document: Some(document),
-                }),
-            );
-            if self.member() {
-                self.caught_up();
-            }
-        }
-        self.pump();
     }
 
     /// The account's `secrets` now, as one of its devices renewed them. Where
@@ -444,27 +356,5 @@ impl Engine {
         self.learn_names_keys();
         self.out.keep(Keep::State);
         self.pump();
-    }
-
-    /// Raises [`Event::OwnDocument`] for an applied entry carrying a newer
-    /// document of this identity than this device's, which another of its
-    /// devices put in the log (a device added, say), once per version; and
-    /// for one at this device's own version that differs from its own (two
-    /// devices changed it apart, as a move and a removal at an old home),
-    /// once per such document, for the app to merge by the tie rule.
-    pub(super) fn offer_logged_document(&mut self, entry: &pb::CommunityEntry) {
-        let Some(Change::UpdateIdentity(u)) = &entry.change else {
-            return;
-        };
-        if let Some(document) = u.document.clone() {
-            self.offer_document(document);
-        }
-    }
-
-    /// [`Self::offer_logged_document`], for a document from anywhere.
-    pub(crate) fn offer_document(&mut self, document: Signed) {
-        let (identity, own) = (&self.keys.identity, &self.keys.document);
-        self.session
-            .offer_document(identity, own, document, &mut self.out);
     }
 }

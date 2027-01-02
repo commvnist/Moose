@@ -8,6 +8,14 @@ pub use moose_e2ee::{
     attachment, bot_commands, call_keys, encryption, names, report, status, told,
 };
 pub use moose_identity::{
-    account, address, device_lock, identity, inbox, link, pieces, qr, secrets,
+    account, address, chain, details, device_lock, inbox, link, pieces, qr, recovery, secrets, ways,
 };
 pub use moose_log::{automod, community, deletion, gossip, permissions, wait};
+
+/// People with accounts and the logs they are in, for tests.
+#[doc(hidden)]
+pub mod testing {
+    pub use moose_identity::testing::*;
+    #[cfg(feature = "test-fixtures")]
+    pub use moose_log::testing::*;
+}

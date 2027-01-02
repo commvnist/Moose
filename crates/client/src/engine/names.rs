@@ -24,12 +24,12 @@ fn around<'a>(
 ) -> Around<'a> {
     Around {
         secrets: &keys.secrets,
-        document: &keys.document,
+        account: &keys.account,
         session,
         seen: Seen {
             layout,
             replay,
-            me: keys.identity.public(),
+            me: keys.id(),
             device,
             now: clock.now,
         },
@@ -639,6 +639,6 @@ impl Engine {
     /// Entries that this log doesn't hold: whom only they know has a name all
     /// the same.
     pub(crate) fn names_in_lost<'a>(&self, entries: impl IntoIterator<Item = &'a Signed>) {
-        self.names.names_in_lost(entries);
+        self.names.names_in_lost(&self.names_around(), entries);
     }
 }

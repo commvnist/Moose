@@ -19,7 +19,7 @@ use moose_proto::v1 as pb;
 use crate::layout::Seen;
 use crate::out::Out;
 use crate::session::Session;
-use crate::{Event, Id, SENT_KEPT, SentText, keep_early};
+use crate::{Accounts, Event, Id, SENT_KEPT, SentText, keep_early};
 use channel::ChannelMessages;
 use channel::first_opening;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT};
@@ -44,6 +44,7 @@ pub mod timer;
 pub(crate) struct Around<'a> {
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
+    pub(crate) accounts: &'a Accounts,
 }
 
 /// The messages work that spans several of the engine's states: what this

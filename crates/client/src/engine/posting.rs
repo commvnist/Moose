@@ -300,7 +300,7 @@ impl Engine {
         let (delete_tag, deletes) = match next {
             // Nothing deletes a deletion.
             Outgoing::Text(text) if text.deletes.is_empty() => {
-                let me = self.keys.identity.public();
+                let me = self.keys.id();
                 let own = moose_e2ee::encryption::message_ref(&me, &text.send_id);
                 let secret = deletion::secret(account, &own);
                 (deletion::tag(&secret).to_vec(), vec![])

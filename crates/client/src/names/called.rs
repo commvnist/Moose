@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 
+use moose_core::chain::{AccountState, Offer};
 use moose_core::community::{Community, open_card, open_entry};
-use moose_core::identity::{Document, verify_document};
 use moose_core::keys::PublicKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
@@ -23,16 +23,17 @@ use crate::decode_entry;
 #[derive(Clone, Debug, Default)]
 pub struct Last {
     name: String,
-    pub address: String,
+    pub login_name: String,
     /// The nickname they had, plain or sealed under the names key.
     pub nickname: String,
     pub sealed_nickname: Vec<u8>,
 }
 
 impl Last {
-    fn says(&mut self, document: Document, name: Option<String>) {
-        self.address = document.address.to_string();
-        self.name = name.unwrap_or(document.display_name);
+    fn says(&mut self, account: &AccountState, name: Option<&str>) {
+        account.login_name().clone_into(&mut self.login_name);
+        name.unwrap_or(account.display_name())
+            .clone_into(&mut self.name);
     }
 }
 
@@ -44,28 +45,27 @@ pub(crate) struct LogNames {
     last: Vec<u8>,
     of: HashMap<PublicKey, Last>,
     /// The same of entries the log doesn't hold.
-    lost: HashMap<PublicKey, Last>,
+    lost: HashMap<PublicKey, (AccountState, Last)>,
 }
 
-/// The document that `change` brings, and the name beside it.
-fn brings(change: Change) -> Option<(Document, Option<String>)> {
-    let document = match change {
-        Change::Found(f) => f.owner_document,
-        Change::Join(j) => j.identity_document,
-        Change::UpdateIdentity(u) => u.document,
-        Change::RotateIdentity(r) => r.new_document,
+/// The steps that `change` brings of an account, and the name beside them.
+fn brings(change: Change, author: &PublicKey) -> Option<(PublicKey, Vec<Signed>, Option<String>)> {
+    Some(match change {
+        Change::Found(f) => (*author, f.steps, None),
+        Change::Join(j) => (*author, j.steps, None),
+        Change::Account(a) => (PublicKey::from_bytes(&a.account).ok()?, a.steps, None),
         Change::AddBot(a) => {
             // Nobody but the bot signs what it is called.
             let card = open_card(&a.card?).ok()?;
-            return Some((card.identity.document().clone(), Some(card.name)));
+            let account = card.account;
+            (*account.account(), account.signed(), Some(card.name))
         }
         _ => return None,
-    };
-    Some((verify_document(&document?).ok()?, None))
+    })
 }
 
 impl LogNames {
-    fn read_on(&mut self, log: &[Signed]) {
+    fn read_on(&mut self, c: Option<&Community>, log: &[Signed]) {
         let there = self.read.checked_sub(1).map(|at| log.get(at));
         if there.is_some_and(|signed| signed.is_none_or(|s| s.signature != self.last)) {
             // Another log took the place of the one read.
@@ -73,6 +73,16 @@ impl LogNames {
         }
         for signed in &log[self.read..] {
             self.entry(signed);
+        }
+        if self.read < log.len()
+            && let Some(c) = c
+        {
+            for (who, last) in &mut self.of {
+                // A bot is called what its card says.
+                if let Some(account) = c.account(who).filter(|a| !a.is_bot()) {
+                    last.says(account, None);
+                }
+            }
         }
         self.read = log.len();
         self.last = log.last().map_or_else(Vec::new, |s| s.signature.clone());
@@ -98,42 +108,59 @@ impl LogNames {
                     last.name = card.name;
                 }
             }
-            Some(change) => {
-                if matches!(change, Change::Join(_)) {
-                    // Nobody keeps a nickname over leaving and joining again.
-                    if let Some(last) = known(&entry.author).and_then(|who| self.of.get_mut(&who)) {
-                        (last.nickname, last.sealed_nickname) = Default::default();
-                    }
-                }
-                if let Some((document, name)) = brings(change) {
-                    let last = self.of.entry(document.identity_key).or_default();
-                    last.says(document, name);
+            Some(Change::AddBot(a)) => {
+                if let Some(card) = a.card.and_then(|c| open_card(&c).ok()) {
+                    let last = self.of.entry(*card.account.account()).or_default();
+                    last.says(&card.account, Some(&card.name));
                 }
             }
+            Some(Change::Found(_) | Change::Join(_)) => {
+                if let Some(who) = known(&entry.author) {
+                    // Nobody keeps a nickname over leaving and joining again.
+                    self.of.insert(who, Last::default());
+                }
+            }
+            Some(_) => {}
             None => {}
         }
     }
 
-    /// Entries that no log verified.
-    fn lost<'a>(&mut self, entries: impl IntoIterator<Item = &'a Signed>) {
+    /// Entries that no log verified. `held` are the accounts the log knows:
+    /// steps may go on from theirs.
+    fn lost<'a>(
+        &mut self,
+        held: Option<&Community>,
+        entries: impl IntoIterator<Item = &'a Signed>,
+    ) {
         for signed in entries {
-            let Ok((entry, _)) = open_entry(signed) else {
+            let Ok((entry, author)) = open_entry(signed) else {
                 continue;
             };
-            let Some(change) = entry.change else {
+            let Some((who, steps, name)) = entry.change.and_then(|c| brings(c, &author)) else {
                 continue;
             };
-            if let Some((document, name)) = brings(change) {
-                let last = self.lost.entry(document.identity_key).or_default();
-                last.says(document, name);
+            let before = self.lost.get(&who).map(|(account, _)| account);
+            let before = before.or_else(|| held.and_then(|c| c.account(&who)).map(|a| &**a));
+            let account = match before.map(|a| a.offer(&steps)) {
+                Some(Ok(Offer::Newer(next) | Offer::Replaces(next))) => next,
+                Some(_) => continue,
+                None => match AccountState::replay(&steps) {
+                    Ok(account) => account,
+                    Err(_) => continue,
+                },
+            };
+            if *account.account() != who {
+                continue;
             }
+            let mut last = Last::default();
+            last.says(&account, name.as_deref());
+            self.lost.insert(who, (account, last));
         }
     }
 }
 
 impl Names {
-    /// What `member` is called, wherever they are: here, gone, or under another
-    /// key since. None where nothing here gives them a name.
+    /// What `member` is called, here or gone. None where nothing here gives them a name.
     pub(crate) fn called(&self, around: &Around<'_>, member: &PublicKey) -> Option<String> {
         self.called_in(around, around.community(), member)
     }
@@ -147,8 +174,8 @@ impl Names {
     ) -> Option<String> {
         let name = match c.and_then(|c| c.members.get(member)) {
             Some(m) => {
-                let name = &m.identity.document().display_name;
-                m.bot.as_ref().map_or(name, |b| &b.name).clone()
+                let bot = m.bot.as_ref().map(|b| b.name.as_str());
+                bot.unwrap_or(m.account.display_name()).to_owned()
             }
             None => self.last_said(around, member)?.name,
         };
@@ -159,18 +186,20 @@ impl Names {
     /// entries it lost said where it never knew them.
     pub(crate) fn last_said(&self, around: &Around<'_>, member: &PublicKey) -> Option<Last> {
         let mut names = self.log_names.borrow_mut();
-        names.read_on(around.log());
-        names
-            .of
-            .get(member)
-            .or_else(|| names.lost.get(member))
-            .cloned()
+        names.read_on(around.community(), around.log());
+        let lost = || names.lost.get(member).map(|(_, last)| last);
+        names.of.get(member).or_else(lost).cloned()
     }
 
     /// Entries that this log doesn't hold: whom only they know has a name all
     /// the same.
-    pub(crate) fn names_in_lost<'a>(&self, entries: impl IntoIterator<Item = &'a Signed>) {
-        self.log_names.borrow_mut().lost(entries);
+    pub(crate) fn names_in_lost<'a>(
+        &self,
+        around: &Around<'_>,
+        entries: impl IntoIterator<Item = &'a Signed>,
+    ) {
+        let mut names = self.log_names.borrow_mut();
+        names.lost(around.community(), entries);
     }
 }
 #[cfg(test)]

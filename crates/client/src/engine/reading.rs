@@ -258,7 +258,11 @@ impl Engine {
             };
         };
         let community = self.replay.community.as_ref();
-        let own = self.keys.identity.public();
+        let whose = Whose {
+            log: community,
+            accounts: &self.accounts,
+        };
+        let own = self.keys.id();
         let clock = self.session.server_clock().at(self.out.clock.now);
         let now_epoch = group.channel_epoch(channel);
         let reads = community.is_some_and(|c| {
@@ -322,7 +326,7 @@ impl Engine {
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
                     && o.channel == channel
-                    && sent_by_member(community, &o, m.server_time)
+                    && whose.wrote(&o, m.server_time)
                 {
                     carried_keys.push(CarriedNamesKeys::of(&o));
                     match &o.content.kind {
@@ -356,9 +360,10 @@ impl Engine {
             }
             let over = |t: &&mut apart::Unopened| now_epoch.is_some_and(|now| t.epoch < now);
             let told = marked.as_mut().filter(over).map(|t| &mut t.key);
+            let known = |o: &Opened| whose.wrote(o, m.server_time);
             let opened = match told {
                 Some(told @ &mut apart::TextKey::Told(key, from)) => {
-                    let opened = group.open_told(&m.envelope, m.epoch, &key, from);
+                    let opened = group.open_told(&m.envelope, m.epoch, (&key, from), known);
                     if opened.is_ok() && group.holds_key(channel, m.epoch, &key) {
                         notes.told_done_with(m.epoch, &key);
                     }
@@ -368,7 +373,7 @@ impl Engine {
                     }
                     opened
                 }
-                _ => group.open_history(&m.envelope, m.epoch),
+                _ => group.open_history(&m.envelope, m.epoch, known),
             };
             // One kept for a key is counted once that key is given up.
             let kept = match marked {
@@ -382,7 +387,7 @@ impl Engine {
             let o = match opened {
                 // Sealed in another channel of the same group: the server
                 // moved it.
-                Ok(o) if o.channel != channel || !sent_by_member(community, &o, m.server_time) => {
+                Ok(o) if o.channel != channel || !whose.wrote(&o, m.server_time) => {
                     notes.missing_done_with(m.id);
                     if counts {
                         self.out.tell(told_unopened(channel, &m));

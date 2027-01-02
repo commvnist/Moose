@@ -26,7 +26,7 @@ impl Engine {
         Seen {
             layout: &self.layout,
             replay: &self.replay,
-            me: self.keys.identity.public(),
+            me: self.keys.id(),
             device: self.device.device_key(),
             now: self.out.clock.now,
         }
@@ -129,7 +129,6 @@ impl Engine {
             // Its group is kept: a later entry may give the view back
             // before any member's commit removes this device.
             self.outside_ended(slot);
-            self.tell_unlisted(&channels);
             return;
         }
         let now = self.out.clock.now_ms;

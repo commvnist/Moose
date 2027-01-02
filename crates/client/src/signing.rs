@@ -1,24 +1,21 @@
-//! For tests: who a key is signs with their first device, whose key is found
-//! from theirs, and their documents list it.
+//! For tests: what people sign with their own device, and an engine's own
+//! account as a person who can go on with it.
 
-use moose_core::community::{self, Hash, first_device};
-use moose_core::identity::issue_device_certificate;
-use moose_core::keys::{PublicKey, Purpose, Signer, SigningKey};
-use moose_proto::Message as _;
+use std::sync::Arc;
+
+use moose_core::chain::AccountState;
+use moose_core::community::{self, Community, Hash};
+use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::testing::Person;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, NamesKeyStep, Signed};
 
 use crate::names::names_keys::{Read, channel};
-use crate::{Engine, Pending, Reply, decode_entry};
-
-/// The certificate by which `who`'s document lists their first device.
-pub(crate) fn first_certificate(who: &SigningKey) -> Signed {
-    issue_device_certificate(who, first_device(who).public(), "Laptop", 1)
-}
+use crate::{Engine, Keys, Pending, Reply, decode_entry};
 
 pub(crate) fn sign_entry(
-    who: &SigningKey,
+    who: &Person,
     sequence: u64,
     previous: Option<Hash>,
     at: u64,
@@ -28,45 +25,73 @@ pub(crate) fn sign_entry(
 }
 
 pub(crate) fn sign_entry_with(
-    who: &SigningKey,
+    who: &Person,
     sequence: u64,
     previous: Option<Hash>,
     at: u64,
     change: Change,
     step: Option<NamesKeyStep>,
 ) -> Signed {
-    let signer = Signer {
-        account: who.public(),
-        device: &first_device(who),
-    };
-    community::sign_entry_with(signer, sequence, previous, at, change, step)
+    community::sign_entry_with(who.signer(), sequence, previous, at, change, step)
 }
 
-pub(crate) fn sign_card(bot: &SigningKey, document: Signed) -> Signed {
-    community::sign_card(&first_device(bot), document, "Weather", [7; 32], &[])
+pub(crate) fn sign_card(bot: &Person) -> Signed {
+    let steps = bot.state.signed();
+    community::sign_card(&bot.device, steps, "Weather", [7; 32], &[])
 }
 
-/// The document of `e`'s person at `version`, listing `devices` and with
-/// `revoked` taken off.
-pub(crate) fn listing(
-    e: &Engine,
-    version: u64,
-    devices: &[PublicKey],
-    revoked: &[PublicKey],
-) -> Signed {
-    let who = &e.keys().identity;
-    let mut body = pb::IdentityDocument::decode(e.keys().document.body.as_slice()).unwrap();
-    let certificate = |d: &PublicKey| issue_device_certificate(who, *d, "Device", 1);
-    body.devices = devices.iter().map(certificate).collect();
-    body.revoked_devices = revoked.iter().map(|d| d.to_vec()).collect();
-    body.version = version;
-    who.sign(Purpose::IdentityDocument, body.encode_to_vec())
+/// What an app on `who`'s device holds.
+pub(crate) fn keys_of(who: &Person) -> Keys {
+    let who = who.clone();
+    Keys {
+        secrets: who.secrets,
+        device: who.device,
+        account: Arc::new(who.state),
+    }
 }
 
-pub(crate) fn updates(document: Signed) -> Change {
-    Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document),
-    })
+/// The saved state of an app on `who`'s device that holds `log`.
+pub(crate) fn saved(who: &Person, log: Vec<Signed>) -> pb::ClientState {
+    pb::ClientState {
+        secrets: who.secrets.to_bytes().to_vec(),
+        device_seed: who.device.to_seed().to_vec(),
+        account: Some(who.state.to_proto(0)),
+        log,
+        ..Default::default()
+    }
+}
+
+/// Whoever `e` is the app of. Their password and recovery key are made up: a
+/// test that renews the account keeps the person it made the engine of.
+pub(crate) fn me_of(e: &Engine) -> Person {
+    let mut me = Person::new();
+    me.device = SigningKey::from_seed(&e.keys().device.to_seed());
+    me.secrets = e.keys().secrets.clone();
+    me.state = AccountState::clone(e.account());
+    me.at = me.state.made_at();
+    me
+}
+
+/// `e`'s own account goes as far as `who` took it, unknown to any log.
+pub(crate) fn goes_to(e: &mut Engine, who: &Person) {
+    e.keys_mut().account = Arc::new(who.state.clone());
+}
+
+/// `e`'s device lets in another, which no log knows of.
+pub(crate) fn lets_in(e: &mut Engine) -> PublicKey {
+    let mut me = me_of(e);
+    let phone = me.add_device().public();
+    goes_to(e, &me);
+    phone
+}
+
+/// The entry by which `c` learns what it lacks of `who`'s account.
+pub(crate) fn steps_for(c: &Community, who: &Person) -> Change {
+    let there = c.account(&who.id()).expect("they were here");
+    Change::Account(
+        who.state
+            .to_proto(crate::accounts::common(there, &who.state)),
+    )
 }
 
 fn submitted(r: &mut Read) -> Option<pb::CommunityEntry> {
@@ -84,25 +109,33 @@ fn submitted(r: &mut Read) -> Option<pb::CommunityEntry> {
     entry
 }
 
-/// What a device signs counts from where the log lists it.
+/// What a device signs counts from where the log lists it. A phone let it in,
+/// and nobody told this log.
 #[test]
-fn a_device_the_log_doesnt_list_yet_puts_its_document_there_before_its_changes() {
+fn a_device_the_log_doesnt_list_yet_puts_its_steps_there_before_its_changes() {
     let mut r = Read::owned();
-    let (me, mine) = (r.owner_key(), r.e.keys().device.public());
-    let phone = SigningKey::generate().public();
-    let others = listing(&r.e, 2, &[phone], &[]);
-    r.e.keys_mut().document = listing(&r.e, 3, &[phone, mine], &[]);
-    r.write(&me, updates(others), None);
+    let mut me = r.owner_key();
+    let new = me.add_device();
+    let mut keys = keys_of(&me);
+    keys.device = SigningKey::from_seed(&new.to_seed());
+    let state = pb::ClientState {
+        device_seed: new.to_seed().to_vec(),
+        ..saved(&me, r.e.log().to_vec())
+    };
+    let (first_key, now) = (r.first, r.e.now_ms());
+    r.e = crate::engine::tests::restored(&state);
+    r.e.offer_names_key(first_key);
+    r.e.set_time(now);
     r.requests();
-    let (now, before) = (r.e.now_ms(), r.log().channels.len());
+    let before = r.log().channels.len();
     assert!(r.e.change(channel("plans"), now));
-    let first = submitted(&mut r).expect("its document goes");
-    assert!(matches!(first.change, Some(Change::UpdateIdentity(_))));
+    let first = submitted(&mut r).expect("its steps go");
+    assert!(matches!(first.change, Some(Change::Account(_))));
     let then = submitted(&mut r).expect("its change goes");
     assert!(matches!(then.change, Some(Change::CreateChannel(_))));
     for entry in [first, then] {
-        assert_eq!(entry.author, me.public().to_vec());
-        assert_eq!(entry.device, mine.to_vec());
+        assert_eq!(entry.author, me.id().to_vec());
+        assert_eq!(entry.device, new.public().to_vec());
     }
     assert_eq!(r.log().channels.len(), before + 1);
 }
@@ -111,26 +144,24 @@ fn a_device_the_log_doesnt_list_yet_puts_its_document_there_before_its_changes()
 #[test]
 fn a_change_by_a_device_its_account_took_off_is_passed_over() {
     let mut r = Read::owned();
-    let (me, mine) = (r.owner_key(), r.e.keys().device.public());
+    let mut me = r.owner_key();
     let phone = SigningKey::generate();
-    let both = [mine, phone.public()];
     let by_phone = |r: &Read, name: &str| {
-        let signer = Signer {
-            account: me.public(),
-            device: &phone,
-        };
         let c = r.log();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        community::sign_entry(signer, next, head, c.head_time, channel(name))
+        let signer = r.owner_key();
+        community::sign_entry(signer.by(&phone), next, head, c.head_time, channel(name))
     };
     let early = by_phone(&r, "early");
     r.e.take_entry(&early);
-    let with = listing(&r.e, 2, &both, &[]);
-    r.write(&me, updates(with), None);
+    me.let_in(&phone);
+    let change = steps_for(r.log(), &me);
+    r.write(&me, change, None);
     let entry = by_phone(&r, "listed");
     r.e.take_entry(&entry);
-    let without = listing(&r.e, 3, &both, &both[1..]);
-    r.write(&me, updates(without), None);
+    me.remove(&phone.public());
+    let change = steps_for(r.log(), &me);
+    r.write(&me, change, None);
     let (late, head) = (by_phone(&r, "late"), r.log().head_sequence);
     r.e.events_mut().clear();
     r.e.take_entry(&late);
