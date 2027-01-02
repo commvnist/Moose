@@ -17401,6 +17401,7 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
         channel: library,
         id: version.id,
     };
+    owner_peer.until(|e| *e == gone).await;
     alongside(&mut owner_peer, bob_peer.until(|e| *e == gone)).await;
     assert_eq!(
         owner_peer.engine.community().unwrap().head_sequence,

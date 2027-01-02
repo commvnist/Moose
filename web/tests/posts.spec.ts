@@ -582,7 +582,7 @@ test("few posts in a long forum are listed before all of it was looked through, 
     await until(() => w.r.span().posts.total !== null);
     return { early, late: [w.posts().length, w.posts()[0], w.r.span().posts] };
   });
-  expect(seen).toEqual({ early: [39, null], late: [40, [40, 7960], { until: null, total: 40, given: [{ from: 0, to: Number.MAX_SAFE_INTEGER, since: 0 }], asking: null }] });
+  expect(seen).toEqual({ early: [39, null], late: [40, [40, 7960], { until: null, total: 40, given: [{ from: 0, to: Number.MAX_SAFE_INTEGER, since: 0 }], asking: null, sort: "activity", headlined: false }] });
 });
 
 test("an index that isn't of what is kept is made anew at the next start", async ({ tab }) => {
