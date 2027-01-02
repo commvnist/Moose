@@ -62,6 +62,14 @@ do nothing any more, and the update removes the Valkey container.
   another, as one made for you alone would. They also tell you if the version
   you run isn't among those everybody gets. Keep a copy of the list and compare it
   with others: [docs/releases.md](docs/releases.md#the-list-of-all-releases).
+- **Anybody can check the apps against the source:** built again with the same
+  tools, the Windows, Linux and Android apps come out as the same files,
+  Android's but for its signature. `scripts/verify-release.sh --rebuild` now
+  builds and compares them too, and `--rebuild-server` only the server and web
+  app, as `--rebuild` did
+  ([docs/releases.md](docs/releases.md#rebuilding-the-apps)).
+- The Android app no longer holds a list of its libraries that only Google
+  could read.
 
 ### Removed
 
