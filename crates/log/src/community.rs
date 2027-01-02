@@ -3600,10 +3600,12 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
 /// size: `members` members with three devices each joining (an invite and
 /// a join each) while 200 channels are made among them, 50 roles, 100
 /// channel permission changes, and role changes up to `entries` entries
-/// in all. It times the replay alone, and the replay as a joining device
-/// does it, tracking each channel's readers and what each entry changed
-/// in them, from the start, from a joining device's listing, and from the
-/// head (a restored device).
+/// in all. Beyond the first year's 4,000 a usual mix follows: people who
+/// come and go again, new devices, time-outs, topics and roles. It times
+/// the replay alone, and the replay as a joining device does it, tracking
+/// each channel's readers and what each entry changed in them, from the
+/// start, from a joining device's listing, and from the head (a restored
+/// device).
 #[doc(hidden)]
 pub fn benchmark_replay(
     members: usize,
@@ -3693,28 +3695,32 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     };
     const DEVICES: usize = 3;
     const CHANNELS: usize = 200;
+    const FIRST_YEAR: usize = 4_000;
+    let document_by =
+        |key: &SigningKey, recovery: pb::RecoveryPublic, version: u64, devices: Vec<Signed>| {
+            sign_document(
+                key,
+                &DocumentContent {
+                    recovery,
+                    address: Address::parse("someone@home.example").expect("a valid address"),
+                    display_name: "Someone".into(),
+                    devices,
+                    revoked: vec![],
+                    version,
+                },
+            )
+        };
     let document_listing = |key: &SigningKey, devices: Vec<Signed>| {
-        sign_document(
-            key,
-            &DocumentContent {
-                recovery: RecoveryKey::generate().public(),
-                address: Address::parse("someone@home.example").expect("a valid address"),
-                display_name: "Someone".into(),
-                devices,
-                revoked: vec![],
-                version: 1,
-            },
-        )
+        document_by(key, RecoveryKey::generate().public(), 1, devices)
     };
-    let document = |key: &SigningKey| {
-        let devices = (0..DEVICES)
-            .map(|n| {
-                let device = SigningKey::generate().public();
-                issue_device_certificate(key, device, "Device", n as u64)
-            })
-            .collect();
-        document_listing(key, devices)
+    let certificates = |key: &SigningKey, count: usize| {
+        let certificate = |n: usize| {
+            let device = SigningKey::generate().public();
+            issue_device_certificate(key, device, "Device", n as u64)
+        };
+        (0..count).map(certificate).collect::<Vec<_>>()
     };
+    let document = |key: &SigningKey| document_listing(key, certificates(key, DEVICES));
     let owner = SigningKey::generate();
     let first = sign_entry(
         &owner,
@@ -3744,6 +3750,19 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         log.push(signed);
         applied.map(|_| state.head_sequence)
     };
+    let invite = |person: &SigningKey| {
+        PbChange::CreateInvite(pb::CreateInvite {
+            code_hash: invite_code_hash(&person.public().to_vec()).to_vec(),
+            ..Default::default()
+        })
+    };
+    let join = |person: &SigningKey, document: Signed| {
+        PbChange::Join(pb::Join {
+            invite_code: person.public().to_vec(),
+            identity_document: Some(document),
+            ..Default::default()
+        })
+    };
     let mut roles = Vec::with_capacity(50);
     for n in 0..50 {
         let role = PbChange::CreateRole(pb::CreateRole {
@@ -3770,18 +3789,8 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
             continue;
         }
         let person = SigningKey::generate();
-        let code = person.public().to_vec();
-        let invite = PbChange::CreateInvite(pb::CreateInvite {
-            code_hash: invite_code_hash(&code).to_vec(),
-            ..Default::default()
-        });
-        add(&mut state, &owner, invite)?;
-        let join = PbChange::Join(pb::Join {
-            invite_code: code,
-            identity_document: Some(document(&person)),
-            ..Default::default()
-        });
-        add(&mut state, &person, join)?;
+        add(&mut state, &owner, invite(&person))?;
+        add(&mut state, &person, join(&person, document(&person)))?;
         people.push(person);
     }
     for n in 0..100 {
@@ -3808,6 +3817,62 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         });
         add(&mut state, &owner, change)?;
         n += 1;
+        if state.head_sequence as usize >= FIRST_YEAR {
+            break;
+        }
+    }
+    let mut guest = SigningKey::generate();
+    for n in 0..entries.saturating_sub(state.head_sequence as usize + 1) {
+        // Another person each round of ten.
+        let person = &people[n / 10 % people.len()];
+        let (author, change) = match n % 10 {
+            0 => {
+                guest = SigningKey::generate();
+                (&owner, invite(&guest))
+            }
+            1 => (&guest, join(&guest, document(&guest))),
+            2 => (&guest, PbChange::Leave(pb::Leave {})),
+            3 => {
+                let known = state.members[&person.public()].identity.document();
+                let version = known.version + 1;
+                let recovery = pb::RecoveryPublic {
+                    sign_key: known.recovery.sign_key.to_vec(),
+                    seal_key: known.recovery.seal_key.to_vec(),
+                };
+                let devices = certificates(person, DEVICES);
+                let document = document_by(person, recovery, version, devices);
+                let document = Some(document);
+                (
+                    person,
+                    PbChange::UpdateIdentity(pb::UpdateIdentity { document }),
+                )
+            }
+            4 => {
+                let timeout = pb::Timeout {
+                    member: person.public().to_vec(),
+                    until: state.head_time + 600,
+                    ..Default::default()
+                };
+                (&owner, PbChange::Timeout(timeout))
+            }
+            5 => {
+                let topic = pb::EditChannel {
+                    channel: channels[n / 10 % channels.len()],
+                    topic: Some(format!("What {n} is about")),
+                    ..Default::default()
+                };
+                (&owner, PbChange::EditChannel(topic))
+            }
+            _ => {
+                let other = n + 1 + n / 50 % (roles.len() - 1);
+                let given = pb::SetMemberRoles {
+                    member: people[n % people.len()].public().to_vec(),
+                    roles: vec![roles[n % roles.len()], roles[other % roles.len()]],
+                };
+                (&owner, PbChange::SetMemberRoles(given))
+            }
+        };
+        add(&mut state, author, change)?;
     }
     // And one more person joins at the end, with one device.
     let newcomer = SigningKey::generate();
@@ -3815,18 +3880,12 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     let newcomer_certificate =
         issue_device_certificate(&newcomer, newcomer_device.public(), "Laptop", 0);
     let newcomer_document = document_listing(&newcomer, vec![newcomer_certificate.clone()]);
-    let code = newcomer.public().to_vec();
-    let invite = PbChange::CreateInvite(pb::CreateInvite {
-        code_hash: invite_code_hash(&code).to_vec(),
-        ..Default::default()
-    });
-    add(&mut state, &owner, invite)?;
-    let join = PbChange::Join(pb::Join {
-        invite_code: code,
-        identity_document: Some(newcomer_document.clone()),
-        ..Default::default()
-    });
-    add(&mut state, &newcomer, join)?;
+    add(&mut state, &owner, invite(&newcomer))?;
+    add(
+        &mut state,
+        &newcomer,
+        join(&newcomer, newcomer_document.clone()),
+    )?;
     Ok(BenchmarkLog {
         log,
         state,
