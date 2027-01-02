@@ -238,6 +238,7 @@ test.beforeAll(async () => {
   await page.getByRole("button", { name: "Continue" }).click();
   await page.getByLabel("Community name").fill("Book club");
   await page.getByLabel("What should people call you?").fill("Ada");
+  await page.getByLabel("Choose a sign-in name").fill("ada");
   await page.getByLabel("Choose a password").fill("correct horse battery");
   await page.getByRole("button", { name: "Create community" }).click();
   await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
@@ -260,6 +261,7 @@ test.beforeAll(async () => {
   await erin.page.getByLabel("Server address or link").fill(invite);
   await erin.page.getByRole("button", { name: "Continue" }).click();
   await erin.page.getByLabel("What should people call you?").fill("Erin");
+  await erin.page.getByLabel("Choose a sign-in name").fill("erin");
   await erin.page.getByLabel("Choose a password").fill("battery staple horse");
   await erin.page.getByRole("button", { name: "Join Book club" }).click();
   await send(erin.page, "Erin is here");

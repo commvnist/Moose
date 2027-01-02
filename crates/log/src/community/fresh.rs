@@ -17,6 +17,18 @@ pub(super) fn only_names(c: &pb::SetCommunity) -> bool {
     *c == naming
 }
 
+const NOT_SEALED: EntryError =
+    EntryError::Invalid("a person's name is sealed, so that members alone read it");
+
+/// A person's sealed name is there, and of the one size they all have.
+fn check_own_name(sealed: &[u8]) -> Result<(), EntryError> {
+    if sealed.len() == SEALED_OWN_NAME {
+        Ok(())
+    } else {
+        Err(NOT_SEALED)
+    }
+}
+
 impl Community {
     /// Checks an entry's moderation fields against their limits, and that
     /// a conversation's settings change only its name. These are judged
@@ -26,8 +38,41 @@ impl Community {
     /// conversation's other settings, as every release does, so every
     /// version agrees on which entries stand, whichever version stored
     /// them. A names key that breaks its rules is refused here alone for the
-    /// same reason. Everything else about the entry is [`Community::apply`]'s.
+    /// same reason. So is a name of a person or a rule of automod that isn't
+    /// sealed. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
+        self.check_meant(signed)?;
+        let (entry, _) = open_entry(signed)?;
+        match &entry.change {
+            // A mask's proof holds the name, and the replay takes none beside it.
+            Some(PbChange::Join(_)) if self.masks.is_some() => Ok(()),
+            Some(PbChange::Join(c)) => check_own_name(&c.sealed_name),
+            Some(PbChange::SetNickname(c)) => {
+                if c.nickname != PLACEHOLDER && c.nickname != OTHER_PLACEHOLDER {
+                    return Err(NOT_SEALED);
+                }
+                check_own_name(&c.sealed_nickname)
+            }
+            Some(PbChange::SetCommunity(c)) if c.automod.is_some() => Err(EntryError::Invalid(
+                "automod's rules are sealed, so that members alone read them",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks a founding entry made now, besides [`Community::found`]: its
+    /// author's name is sealed. Who founds by a mask has it in the proof.
+    pub fn check_founding(signed: &Signed) -> Result<(), EntryError> {
+        match open_entry(signed)?.0.change {
+            Some(PbChange::Found(c)) if !c.root.is_empty() => Ok(()),
+            Some(PbChange::Found(c)) => check_own_name(&c.sealed_own_name),
+            _ => Err(EntryError::NotFounding),
+        }
+    }
+
+    /// [`Community::check_new`] of what an app is about to seal: names and
+    /// rules are still as their member wrote them.
+    pub fn check_meant(&self, signed: &Signed) -> Result<(), EntryError> {
         // Every field, those too that replay would pass over. A founding
         // entry, which is not checked here, may hold one.
         let entry =
@@ -112,11 +157,6 @@ impl Community {
                     if !to.is_empty() && !self.may_own(&key(to)?, entry.created_at) {
                         return Err(EntryError::Invalid(
                             "only a member who isn't a bot or timed out can own the community",
-                        ));
-                    }
-                    if !self.offer_stands(&author, to, c.offer_order.as_ref(), entry.created_at) {
-                        return Err(EntryError::Invalid(
-                            "the owner's recovery key must sign the offer as it stands now",
                         ));
                     }
                     if self.offered_to == key(to).ok() {
@@ -327,13 +367,15 @@ impl Community {
     }
 
     /// Whether `author` may make `change` next, at `time`, and isn't timed
-    /// out.
+    /// out. Whether it takes their second signature, [`Self::needs_second`]
+    /// says.
     pub fn takes_from(&self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
         self.with_change(author, change, time).is_ok()
             && self.check_timeout(author, time, Some(change)).is_ok()
     }
 
-    /// This state after `change` by `author`, made next at `time`.
+    /// This state after `change` by `author`, made next at `time`, whatever
+    /// signatures it takes.
     pub(super) fn with_change(
         &self,
         author: &PublicKey,
@@ -347,6 +389,7 @@ impl Community {
             device: *author,
             sequence: self.head_sequence + 1,
             time,
+            approver: None,
             brings: self.brings(author, change, time)?,
         };
         after.change(&context, change.clone())?;

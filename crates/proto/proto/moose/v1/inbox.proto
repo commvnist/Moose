@@ -2,7 +2,7 @@ syntax = "proto3";
 
 // A person's inbox: friend requests, their answers and invitations to
 // conversations, posted by other people's apps to the server
-// (POST /v1/inbox/{name}) and fetched by the recipient's devices.
+// (POST /v1/inbox/{id}) and fetched by the recipient's devices.
 package moose.v1;
 
 import "moose/v1/community.proto";
@@ -33,10 +33,12 @@ message InboxItem {
 
 message FriendRequest {
   reserved 1;
+  bytes sealed = 2; // a `ForRecipient`
 }
 
 message FriendAccept {
   reserved 1;
+  bytes sealed = 2; // a `ForRecipient`
 }
 
 // An invite, bound to the recipient, to a conversation.
@@ -47,5 +49,18 @@ message ConversationInvite {
   bytes root = 3;
   bytes invite_code = 4;
   SpaceKind kind = 5;
-  string name = 6;
+  reserved 6;
+  reserved "name";
+  bytes sealed = 7; // a `ForRecipient`
+}
+
+// What an item says to its recipient alone, sealed to the key that the newest
+// secrets of their account give (crates/identity/src/inbox.rs), always of one
+// size.
+message ForRecipient {
+  string name = 1;  // what the sender is called
+  // Of an invite: the key that opens the conversation's names and seals the
+  // name of who joins, 32 bytes, and what the conversation is called.
+  bytes names_key = 2;
+  string title = 3;
 }

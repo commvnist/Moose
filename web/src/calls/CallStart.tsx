@@ -5,7 +5,6 @@ import { createContext, memo, useContext } from "react";
 import type { CallPlace } from "../callState";
 import { PhoneIcon, PhoneMissedIcon, PhoneOffIcon, SpeakerIcon } from "../icons/index";
 import type { CallNote, Channel, ConversationCall, Member } from "../shared/protocol";
-import { shownName } from "../shared/names";
 import { NameHere } from "../NamesAnew";
 import { Avatar } from "../ui/Avatar";
 import { CallPeople } from "./CallPerson";
@@ -83,10 +82,10 @@ export function VoiceChannel({ channel, host, members }: { channel: Channel; hos
           <ul className="voice-people" aria-label={`In ${channel.name}`}>
             {channel.voice.map((p) => {
               const member = members.get(p.identity);
-              const name = member ? shownName(member) : "Someone";
+              const name = member ? member.name : "Someone";
               return (
                 <li key={p.device}>
-                  <Avatar name={name} of={member?.address} size="small" />
+                  <Avatar name={name} of={p.identity} size="small" />
                   <span className="person-plain">{name}</span>
                 </li>
               );

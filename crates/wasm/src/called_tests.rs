@@ -2,6 +2,7 @@
 //! a name.
 
 use moose_core::community::{Community, invite_code_hash, sign_entry};
+use moose_core::names::{self, NamesKey};
 use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change;
 
@@ -12,19 +13,28 @@ const NOW: u64 = 1_800_000_000;
 
 struct Log {
     owner: Somebody,
+    names: NamesKey,
     entries: Vec<Signed>,
 }
 
 impl Log {
     fn founded() -> Self {
-        let owner = Somebody::new("olga", "Olga");
+        let owner = Somebody::new();
+        let secrets = secrets_of(&owner.secrets).ok().unwrap();
+        let (names, id) = names::new_key(secrets.newest());
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
             steps: owner.steps(),
+            names_key_id: id.to_vec(),
+            sealed_own_name: names::seal_own_name(&names, "Olga"),
             ..Default::default()
         });
         let entries = vec![sign_entry(owner.signer(), 0, None, NOW, found)];
-        Self { owner, entries }
+        Self {
+            owner,
+            names,
+            entries,
+        }
     }
 
     fn write(&mut self, by: &Somebody, change: Change) {
@@ -48,10 +58,11 @@ impl Log {
 
 /// What the page is given by an app that holds `log`.
 fn session(log: &Log) -> Session {
-    let session = Session::new(&Somebody::new("me", "Me").keys(), "chat.example", "{}");
+    let session = Session::new(&Somebody::new().keys(), "chat.example", "{}");
     let saved = session.ok().unwrap().engine.snapshot();
     let mut state = pb::ClientState::decode(saved.as_slice()).unwrap();
     state.log = log.entries.clone();
+    state.names_keys = vec![log.names.to_vec()];
     Session::restore(&state.encode_to_vec(), "chat.example")
         .ok()
         .unwrap()
@@ -72,7 +83,7 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
     for is in [Is::Here, Is::Left, Is::Banned] {
         for name in ["Alice", ""] {
             let what = format!("{is:?}, called {name:?}");
-            let (mut log, key) = (Log::founded(), Somebody::new("al", name));
+            let (mut log, key) = (Log::founded(), Somebody::new());
             let code = key.key().to_vec();
             log.by_owner(Change::CreateInvite(pb::CreateInvite {
                 code_hash: invite_code_hash(&code).to_vec(),
@@ -81,6 +92,7 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
             let join = Change::Join(pb::Join {
                 invite_code: code,
                 steps: key.steps(),
+                sealed_name: names::seal_own_name(&log.names, name),
                 ..Default::default()
             });
             log.write(&key, join);
@@ -107,7 +119,7 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
             assert_eq!(member.is_some(), is == Is::Here, "{what}");
             if let Some(m) = member {
                 assert_eq!(m["name"], json!(shown), "{what}");
-                assert_eq!(m["loginName"], json!("al"), "{what}");
+                assert_eq!(m["named"], json!(known.is_some()), "{what}");
             }
             let ban = of("bans");
             assert_eq!(ban.is_some(), is == Is::Banned, "{what}");
@@ -116,9 +128,7 @@ fn everybody_is_called_the_same_at_every_place_that_names_them() {
             }
 
             let former = session.former(&json!([id]).to_string()).ok().unwrap();
-            let former = &read(&former)[&id];
-            assert_eq!(former["name"], json!(shown), "{what}");
-            assert_eq!(former["loginName"], json!("al"), "{what}");
+            assert_eq!(read(&former)[&id], json!(known), "{what}");
         }
     }
 }

@@ -64,7 +64,7 @@ impl StepDraft {
 fn first_by(id: u8, change: impl FnOnce(StepDraft) -> StepDraft) -> Signed {
     StepDraft::begin_by(&sk(id), T0, |draft| {
         let draft = draft.with(P1).renew(0).recovery(&sk(R));
-        change(draft.login_name("ana").display_name("Ana"))
+        change(draft)
     })
 }
 
@@ -116,7 +116,6 @@ fn chain_begins_with_one_device_and_both_ways() {
     let state = first();
     assert_eq!(*state.account(), pk(ID));
     assert_eq!((state.number(), state.made_at()), (0, T0));
-    assert_eq!((state.login_name(), state.display_name()), ("ana", "Ana"));
     assert_eq!(listed(&state), keys(&[P1]));
     assert_eq!(state.device(&pk(P1)).unwrap().let_in_by, None);
     assert_eq!(state.which_way(&pk(W), T0), Some(WayKind::Password));
@@ -210,21 +209,6 @@ fn chain_begins_with_one_device_and_both_ways() {
             "a date beyond all",
             change(|d| d.but(|s| s.made_at = u64::MAX)),
             StepError::Date,
-        ),
-        (
-            "a long name",
-            change(|d| d.display_name(&"a".repeat(65))),
-            StepError::Malformed,
-        ),
-        (
-            "a name of two lines",
-            change(|d| d.display_name("a\nb")),
-            StepError::Malformed,
-        ),
-        (
-            "a long login name",
-            change(|d| d.login_name(&"a".repeat(65))),
-            StepError::TooLong,
         ),
         (
             "much sealed",
@@ -340,13 +324,6 @@ fn chain_a_device_alone_does_what_harms_nobody() {
             ),
             ("signs out", T, None, change(|d| d.remove(&pk(T))), Ok(())),
             (
-                "changes the name",
-                P2,
-                None,
-                change(|d| d.display_name("Anna")),
-                Ok(()),
-            ),
-            (
                 "does nothing",
                 P1,
                 None,
@@ -410,20 +387,6 @@ fn chain_a_device_alone_does_what_harms_nobody() {
                 Err(StepError::Contradiction),
             ),
             (
-                "signs out with a new name",
-                T,
-                None,
-                change(|d| d.remove(&pk(T)).display_name("Gone")),
-                Err(StepError::Contradiction),
-            ),
-            (
-                "a device that isn't listed",
-                T2,
-                None,
-                change(|d| d.display_name("Me")),
-                Err(StepError::UnknownDevice),
-            ),
-            (
                 "one that isn't listed adds another",
                 T2,
                 None,
@@ -441,22 +404,15 @@ fn chain_a_device_alone_does_what_harms_nobody() {
                 "the account's own key",
                 ID,
                 None,
-                change(|d| d.display_name("Me")),
+                change(|d| d.with(9)),
                 Err(StepError::UnknownDevice),
             ),
             (
                 "a way in a device's place",
                 W,
                 None,
-                change(|d| d.display_name("Me")),
+                change(|d| d.with(9)),
                 Err(StepError::UnknownDevice),
-            ),
-            (
-                "another login name",
-                P1,
-                None,
-                change(|d| d.display_name("a").login_name("b")),
-                Err(StepError::Contradiction),
             ),
         ],
     );
@@ -777,9 +733,7 @@ fn chain_consents_and_proofs_stand_for_one_place() {
     let other = AccountState::begin(&first_by(9, |d| d)).unwrap();
     // The same account, where another step came third.
     let two = AccountState::replay(&chain(&state)[..2]).unwrap();
-    let apart = two
-        .apply(&next(&two, P1, None, |d| d.display_name("Else")))
-        .unwrap();
+    let apart = two.apply(&next(&two, P1, None, |d| d.with(9))).unwrap();
     let proofs = |from: &AccountState| {
         let draft = StepDraft::after(from, T0).renew(1).recovery(&sk(R + 1));
         (draft.step.password.unwrap(), draft.step.recovery.unwrap())
@@ -841,7 +795,7 @@ fn chain_both_signatures_have_to_be_good() {
         (
             "an approval nobody is named for",
             {
-                let plain = StepDraft::after(&state, T0).display_name("x").by(P1, None);
+                let plain = StepDraft::after(&state, T0).with(9).by(P1, None);
                 sk(W).sign_second(Purpose::AccountStep, plain).unwrap()
             },
             second(),
@@ -883,7 +837,7 @@ fn chain_both_signatures_have_to_be_good() {
 #[test]
 fn chain_steps_follow_on_in_number_and_date() {
     let state = three();
-    let named = |d: StepDraft| d.display_name("x");
+    let more = |d: StepDraft| d.with(9);
     let order = || Err(StepError::Order);
     judge(
         &state,
@@ -892,59 +846,59 @@ fn chain_steps_follow_on_in_number_and_date() {
                 "a number twice",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.number = 2)),
+                change(move |d| more(d).but(|s| s.number = 2)),
                 order(),
             ),
             (
                 "a number left out",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.number = 4)),
+                change(move |d| more(d).but(|s| s.number = 4)),
                 order(),
             ),
             (
                 "the highest number",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.number = u32::MAX)),
+                change(move |d| more(d).but(|s| s.number = u32::MAX)),
                 order(),
             ),
             (
                 "another one before",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.previous[0] ^= 1)),
+                change(move |d| more(d).but(|s| s.previous[0] ^= 1)),
                 order(),
             ),
             (
                 "none before",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.previous.clear())),
+                change(move |d| more(d).but(|s| s.previous.clear())),
                 order(),
             ),
             (
                 "another account",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.account = pk(9).to_vec())),
+                change(move |d| more(d).but(|s| s.account = pk(9).to_vec())),
                 Err(StepError::OtherAccount),
             ),
             (
                 "an earlier date",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.made_at = T0 - 1)),
+                change(move |d| more(d).but(|s| s.made_at = T0 - 1)),
                 Err(StepError::Date),
             ),
             (
                 "the highest date",
                 P1,
                 None,
-                change(move |d| named(d).but(|s| s.made_at = u64::MAX)),
+                change(move |d| more(d).but(|s| s.made_at = u64::MAX)),
                 Err(StepError::Date),
             ),
-            ("the same date", P1, None, change(named), Ok(())),
+            ("the same date", P1, None, change(more), Ok(())),
         ],
     );
     // The last date there is can't turn the seven days over.
@@ -1097,10 +1051,10 @@ fn chain_a_recovery_key_by_the_password_waits_seven_days() {
             false,
         ),
         (
-            "another name",
+            "another device comes",
             P1,
             None,
-            change(|d| d.display_name("x")),
+            change(|d| d.with(9)),
             false,
         ),
     ] {
@@ -1225,7 +1179,6 @@ fn chain_ends_and_devices_are_counted() {
     let taking_all_off = |d: StepDraft| {
         let devices: Vec<_> = state.devices().keys().copied().collect();
         let d = d.with(T2).renew(1).recovery(&sk(R + 1));
-        let d = d.display_name(&"\u{1F98C}".repeat(MAX_DISPLAY_NAME));
         let d = d.but(|s| s.add[0].sealed = vec![1; MAX_SEALED]);
         devices.iter().fold(d, |d, device| d.remove(device))
     };
@@ -1242,9 +1195,19 @@ fn chain_ends_and_devices_are_counted() {
     };
     assert_eq!(state.apply(&padded), Err(StepError::TooLong));
 
-    let renamed = |d: StepDraft| d.display_name("x");
+    // A device goes, another comes, and so on.
+    let mut fresh = (30..=200).filter(|n| ![W, W + 1, R, R + 1].contains(n));
+    let mut last = 9 + MAX_DEVICES as u8 - 1;
+    let mut another = |state: &AccountState, way: Option<u8>| {
+        if state.device(&pk(last)).is_some() {
+            next(state, last, way, |d| d.remove(&pk(last)))
+        } else {
+            last = fresh.next().unwrap();
+            next(state, P1, way, |d| d.with(last))
+        }
+    };
     while state.steps().len() < WAYS_ONLY_FROM {
-        let step = next(&state, P1, None, renamed);
+        let step = another(&state, None);
         state.advance(&step).unwrap();
     }
     judge(
@@ -1254,7 +1217,7 @@ fn chain_ends_and_devices_are_counted() {
                 "a device alone",
                 P1,
                 None,
-                change(renamed),
+                change(|d| d.with(250)),
                 Err(StepError::NeedsWay),
             ),
             (
@@ -1274,10 +1237,10 @@ fn chain_ends_and_devices_are_counted() {
         ],
     );
     while state.steps().len() < MAX_STEPS {
-        let step = next(&state, P1, Some(W), renamed);
+        let step = another(&state, Some(W));
         state.advance(&step).unwrap();
     }
-    let more = next(&state, P1, Some(W), renamed);
+    let more = another(&state, Some(W));
     assert_eq!(state.apply(&more), Err(StepError::TooLong));
     let all = chain(&state);
     assert_eq!(AccountState::replay(&all), Ok(state.clone()));
@@ -1328,7 +1291,7 @@ fn chain_offer_that_shares_nothing_is_refused() {
     let other = first_by(9, |d| d);
     assert_eq!(state.offer(&[other]), Err(StepError::OtherAccount));
     // A second beginning under the same id, though it is signed well.
-    let again = AccountState::begin(&first_by(ID, |d| d.display_name("Else"))).unwrap();
+    let again = AccountState::begin(&first_by(ID, |d| d.but(|s| s.made_at += 1))).unwrap();
     let renewed = after(again, vec![(0, P1, Some(W), change(|d| d.renew(1)))]);
     assert_eq!(state.offer(&chain(&renewed)), Err(StepError::Order));
     assert_eq!(renewed.offer(&chain(&state)), Err(StepError::Order));
@@ -1348,7 +1311,7 @@ fn chain_offer_prefers_a_renewal_once() {
         base.clone(),
         vec![
             (1, T, None, change(|d| d.with(T2))),
-            (2, T2, None, change(|d| d.display_name("Mine"))),
+            (2, T2, None, change(|d| d.with(9))),
         ],
     );
     let taken = replaces(slipped_in.offer(&chain(&removed)));
@@ -1365,7 +1328,7 @@ fn chain_offer_prefers_a_renewal_once() {
         base.clone(),
         vec![(1, P2, Some(W), change(|d| d.remove(&pk(P1)).renew(2)))],
     );
-    let named = after(base, vec![(1, P1, None, change(|d| d.display_name("x")))]);
+    let named = after(base, vec![(1, P1, None, change(|d| d.with(9)))]);
     for (held, offered) in [(&removed, &too), (&slipped_in, &named)] {
         assert_eq!(held.offer(&chain(offered)), Ok(Offer::Parted));
         assert_eq!(offered.offer(&chain(held)), Ok(Offer::Parted));
@@ -1385,7 +1348,7 @@ fn chain_offer_finds_the_renewal_wherever_it_stands() {
         vec![
             (1, P1, None, change(|d| d.with(P2))),
             (2, P1, Some(W), change(|d| d.remove(&pk(T)).renew(1))),
-            (3, P2, None, change(|d| d.display_name("x"))),
+            (3, P2, None, change(|d| d.with(9))),
         ],
     );
     let restored = after(base.clone(), vec![(9, T, None, change(|d| d.with(T2)))]);
@@ -1445,10 +1408,7 @@ fn chain_takes_no_changed_step() {
         three(),
         vec![(0, T, Some(W), change(|d| d.recovery(&sk(R + 1)).renew(1)))],
     );
-    let good = next(&state, P1, Some(R), |d| {
-        let d = d.remove(&pk(T)).renew(2).with(T2);
-        d.display_name("x")
-    });
+    let good = next(&state, P1, Some(R), |d| d.remove(&pk(T)).renew(2).with(T2));
     assert!(state.apply(&good).is_ok());
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     for round in 0..1_500 {

@@ -54,4 +54,4 @@ How it works:
 
 - `crates/server/tests/spaces.rs`: somebody removed from a group, suspended, or deleted in a conversation of two; that all members show the same pass, and that nothing is stored.
 - `crates/server/tests/hostile.rs`: the same for somebody banned from the community.
-- `crates/client/src/outbox/reading.rs`: when an app asks.
+- `crates/client/src/outbox/passes.rs`: when an app asks.

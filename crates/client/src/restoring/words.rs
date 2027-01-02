@@ -2,7 +2,6 @@
 
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
-use moose_core::names::{OTHER_PLACEHOLDER, PLACEHOLDER};
 use moose_proto::v1::community_entry::Change;
 
 use super::Restoring;
@@ -25,7 +24,9 @@ pub(crate) fn first(who: &str) -> String {
 }
 
 impl Restoring {
-    /// Whether `c` takes `change` by this member next, which it then holds.
+    /// Whether `c` takes `change` by this member next, which it then holds. Where
+    /// that takes their password or recovery key, they are asked for it as they
+    /// start over.
     pub(crate) fn takes(
         &self,
         view: &RestoringView<'_>,
@@ -40,8 +41,8 @@ impl Restoring {
             view.next_time(c),
             change.clone(),
         );
-        let taken = c.check_new(&entry);
-        taken.and_then(|()| c.apply(&entry).map(|_| ())).is_ok()
+        let taken = c.check_meant(&entry);
+        taken.and_then(|()| c.foresee(&entry).map(|_| ())).is_ok()
     }
 
     /// [`Restoring::who_in`] the record shown now.
@@ -54,24 +55,19 @@ impl Restoring {
         }
     }
 
-    /// What people call `member` in the record `shown`, its names opened: a
-    /// nickname, or else what they are called ([`crate::Engine::called`]).
+    /// What `member` is called by the record `c` ([`crate::Engine::called`]).
     pub(crate) fn who_in(
         &self,
         view: &RestoringView<'_>,
-        shown: &Community,
+        c: &Community,
         member: &PublicKey,
     ) -> String {
         if *member == view.identity() {
             return "You".to_owned();
         }
-        let here = shown.members.get(member);
-        let nickname = here.map(|m| m.nickname.as_str());
-        let nickname = nickname.filter(|n| !matches!(*n, "" | PLACEHOLDER | OTHER_PLACEHOLDER));
-        let called = || view.called_in(Some(shown), member);
-        match nickname.map(str::to_owned).or_else(called) {
+        match view.called_in(Some(c), member) {
             Some(name) => name,
-            None if here.is_some() => UNNAMED.to_owned(),
+            None if c.is_member(member) => UNNAMED.to_owned(),
             None => GONE.to_owned(),
         }
     }

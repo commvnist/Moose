@@ -4,8 +4,8 @@
 // composer shows "@Name" and sends the token; a message shows the name.
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { shownName } from "./shared/names";
 import type { Member, Role } from "./shared/protocol";
+import { markOf } from "./shared/names";
 
 /// `text` in small letters, for two spellings of one name to be the same: an
 /// accent may be part of its letter or stand behind it, and a Greek word ends
@@ -28,7 +28,7 @@ export function mentionNames(text: string, members: Map<string, Member>, roles: 
     }
     if (m[2] !== undefined) {
       const member = members.get(m[2]);
-      return member ? `@${shownName(member)}` : "@someone";
+      return member ? `@${member.name}` : "@someone";
     }
     return m[0];
   });
@@ -105,7 +105,7 @@ export interface MentionOption {
 }
 
 /// A name that says of whom it is, as the app itself does.
-const POSES = /\([^()]*@[^()]*\)|\(\s*role\s*\)/i;
+const POSES = /\(\s*(?:[0-9a-f]{4}\s*){3}\)|\(\s*role\s*\)/i;
 
 /// What may be mentioned here: members by name, roles that are
 /// mentionable (all of them for one who may mention everyone), and
@@ -116,7 +116,7 @@ export function mentionOptions(
   me: string | undefined,
   mayEveryone: boolean,
 ): MentionOption[] {
-  const named = members.filter((m) => m.id !== me).map((m) => ({ m, name: m.nickname || m.name }));
+  const named = members.filter((m) => m.id !== me).map((m) => ({ m, name: m.name }));
   const theirs = roles.filter((r) => !r.everyone && (r.mentionable || mayEveryone));
   const times = new Map<string, number>();
   for (const { name } of [...named, ...theirs]) times.set(small(name), (times.get(small(name)) ?? 0) + 1);
@@ -125,9 +125,9 @@ export function mentionOptions(
   const which = (name: string, is: string, alike = false) =>
     is && (alike || times.get(small(name))! > 1 || POSES.test(name.normalize("NFKC"))) ? { shown: `@${name} (${is})`, bare: `@${name}` } : { shown: `@${name}` };
   const options: MentionOption[] = named.map(({ m, name }) => ({
-    ...which(name, m.address, m.alike),
+    ...which(name, markOf(m.id), m.alike),
     token: `<@${m.id}>`,
-    detail: m.address,
+    detail: markOf(m.id),
   }));
   for (const r of theirs) options.push({ ...which(r.name, "role"), token: `<@&${r.id}>`, detail: "Role" });
   if (mayEveryone) {

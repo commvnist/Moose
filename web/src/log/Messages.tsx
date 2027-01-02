@@ -37,7 +37,6 @@ import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { countVotes } from "../shared/polls";
 import { useToday } from "../ui/today";
-import { shownName } from "../shared/names";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
@@ -190,7 +189,7 @@ export interface Common {
 
 const nameIn = (members: Map<string, Member>, id: string) => {
   const m = members.get(id);
-  return m ? shownName(m) : "Someone";
+  return m ? m.name : "Someone";
 };
 
 /// What a message's row shows of it, whatever list it is in.
@@ -226,7 +225,6 @@ export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
     online: common.online,
     saving,
     name,
-    address: sender?.address,
     alike: sender?.alike === true,
     mark: sender?.bot ? ("bot" as const) : sender?.former ? ("former" as const) : undefined,
     commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,

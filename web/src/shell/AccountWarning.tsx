@@ -1,4 +1,4 @@
-// What is wrong with the account on this server, and a name changed there.
+// What is wrong with the account on this server.
 
 import { useState } from "react";
 import { client } from "../session";
@@ -12,24 +12,6 @@ import { useRun } from "../settingsState";
 import type { Screen } from "../shared/protocol";
 import { SignIn } from "../entry/SignInForms";
 import { StartFresh } from "../entry/StartedOver";
-
-/// Where the account's name was taken as it was made: the name it has instead, which the person types to sign in.
-export function useRenamed(renamed: Screen["renamed"]) {
-  useNotice(
-    renamed && {
-      id: "renamed",
-      level: "ask",
-      name: "The name you sign in with",
-      text: (
-        <>
-          You sign in here as <strong>{renamed.address.split("@")[0]}</strong>, because someone already has the name “
-          {renamed.from}”.
-        </>
-      ),
-      actions: [{ label: "Got it", run: () => client.request({ op: "renamedRead" }) }],
-    },
-  );
-}
 
 /// The account's standing problem, which the app hears of once it was on
 /// screen. On a device that keeps an account its home

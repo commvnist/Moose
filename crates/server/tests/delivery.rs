@@ -151,7 +151,6 @@ impl Client {
     async fn welcome(&mut self, channel: u64, epoch: u64) -> Result<pb::Welcome, pb::Error> {
         let request = Request::GetWelcome(pb::GetWelcome {
             group: 0,
-            open: false,
             channel,
             epoch,
         });
@@ -911,7 +910,6 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     let welcome = || {
         Request::GetWelcome(pb::GetWelcome {
             group: 0,
-            open: false,
             channel,
             epoch: 1,
         })
@@ -959,7 +957,6 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
     let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome {
         group: 0,
-        open: false,
         channel,
         epoch: 0,
     }));
@@ -4181,21 +4178,17 @@ async fn a_change_is_ranked_to_devices_in_the_group_before_those_still_waiting_f
 }
 
 #[tokio::test]
-async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait() {
+async fn a_welcome_waits_while_every_large_reply_is_in_use() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, ..) = channel_with_group(&owner, &mut owner_client).await;
-    let (bob, mut first) = joined(&server, &owner, &mut owner_client, b"bob").await;
-    let (mut second, _) = Client::login(&server, &bob).await;
+    let (_, mut first) = joined(&server, &owner, &mut owner_client, b"bob").await;
     // Every large reply in use.
     let held = server.app.replies.hold_large_replies(16).await;
-    let ask = |open| {
-        Request::GetWelcome(pb::GetWelcome {
-            channel,
-            epoch: 99,
-            group: 0,
-            open,
-        })
-    };
+    let ask = Request::GetWelcome(pb::GetWelcome {
+        channel,
+        epoch: 99,
+        group: 0,
+    });
     // Events still arrive meanwhile; only the reply waits.
     async fn response(client: &mut Client) -> pb::Response {
         loop {
@@ -4204,15 +4197,13 @@ async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait()
             }
         }
     }
-    send_only(&mut first, ask(false)).await;
+    send_only(&mut first, ask).await;
     let waiting =
         tokio::time::timeout(std::time::Duration::from_millis(500), response(&mut first)).await;
     assert!(
         waiting.is_err(),
         "answered while every slot was held: {waiting:?}"
     );
-    let shown = second.request(ask(true)).await.unwrap_err();
-    assert_eq!(code(&shown), ErrorCode::NotFound);
     drop(held);
     let answered = response(&mut first).await;
     assert_eq!(answered.request_id, 9_999);
@@ -5810,7 +5801,8 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
         vec![(4, channel, 1)],
         vec![(1, 0, 1)],
         vec![(9, channel, 1)],
-        vec![(1, channel, 1); 9],
+        vec![(1, channel, 1); 257],
+        vec![(1, channel, 64); 33],
         vec![(1, channel, 65)],
         vec![(1, channel, 0)],
     ] {
@@ -7391,7 +7383,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
     let lost: Vec<_> = (0..4).map(|_| who.add_device().public()).collect();
     let mut changes = vec![who.steps()];
     // Only their name is another: nobody lost anything.
-    who.rename("Someone else");
+    who.step();
     changes.push(who.steps());
     for device in &lost {
         who.remove(device);
@@ -7452,7 +7444,7 @@ async fn a_message_whose_sender_hangs_up_while_it_is_stored_still_reaches_everyo
     let paid = payment(&answer, &tokens[0][..1]);
     let request = sealed_text(channel, group.epoch(), vec![7; 64], vec![1; 16], paid);
     let frame = pb::ClientFrame {
-        request_id: 5,
+        request_id: 0,
         space: 0,
         request: Some(request),
     };

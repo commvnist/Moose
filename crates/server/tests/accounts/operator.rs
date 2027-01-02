@@ -3,7 +3,7 @@
 
 use super::device_lock::{lock_open, lock_put, put_share};
 use super::*;
-use moose_core::community::Community;
+use moose_core::community::offer_to;
 use moose_core::ways::WayOrder;
 use moose_server::operator;
 
@@ -26,7 +26,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     assert_eq!(reads(&ticket).await, 401);
     let refused = [
         password_login(&http, "ada", "pw").await,
-        recovery_login(&http, "ada", &ada.id(), &ada.recovery).await,
+        recovery_login(&http, "ada", &ada.recovery).await,
         home::sign_in(&http, &ada).await,
     ];
     for refused in refused {
@@ -326,19 +326,16 @@ async fn a_suspended_account_is_not_offered_the_community_and_does_not_take_it()
     joins(&server, &ada, b"code").await;
     let log = client.entries().await.unwrap();
     let root = entry_hash(&log[0]).to_vec();
-    let offer = |log: &[Signed]| {
-        let log = Community::replay(log).unwrap();
-        Change::SetCommunity(log.offer(&owner.recovery, &ada.id(), now()).unwrap())
-    };
+    let offer = || offer_to(&ada.id());
 
     operator::suspend(&server.pool, "ada").await.unwrap();
-    let entry = client.entry(owner.signer(), offer(&log)).await;
+    let entry = client.approved(&owner, offer()).await;
     let refused = client.submit(entry).await.unwrap_err();
     assert!(refused.message.starts_with("Their account"), "{refused:?}");
 
     // Offered before, and accepted after, by way of a member.
     operator::resume(&server.pool, "ada").await.unwrap();
-    let entry = client.entry(owner.signer(), offer(&log)).await;
+    let entry = client.approved(&owner, offer()).await;
     client.submit(entry).await.unwrap();
     operator::suspend(&server.pool, "ada").await.unwrap();
     let from = owner.id().to_vec();

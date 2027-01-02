@@ -12,6 +12,8 @@ decision-makers: Nick (project owner; delegated open choices to the recommended 
 
 > **An account belongs to one server since 0.19.0** ([record 0025](0025-an-account-belongs-to-one-server.md)). What follows on other servers is how it was.
 
+> **Automod's rules are sealed since 0.19.0** under the key of the community's names. The server no longer sees them; who breaks them is still caught by every honest receiver.
+
 ## Context and Problem Statement
 
 Communities need automatic filters, slow mode, a gate on new members and a way to report messages to moderators. The server stores only sealed envelopes and must gain no power the signed community log doesn't give it, so each tool has to be enforced by whoever can see what it needs: devices for message text, the server for who sent when, and the log for who may change what.

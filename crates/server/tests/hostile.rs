@@ -285,7 +285,7 @@ async fn nothing_kept_from_before_a_ban_is_worth_anything_after_it() {
     let (mallory, theirs) = &mut scene.others[0];
     make_home_account(server, mallory, "mallory").await;
     let (answer, tokens) = fetch_tokens(theirs, &[(Class::Send, channel, 2)]).await;
-    let pass = own_pass(theirs).await.unwrap();
+    let pass = own_pass(theirs, channel).await.unwrap();
     assert!(pays(server, channel, &answer, &tokens[0][0]).await);
     assert_eq!(
         read(server, &blob, Some(&pass), 0).await,
@@ -432,7 +432,8 @@ async fn a_pass_gives_no_more_than_it_is_good_for() {
     let mut scene = scene(1).await;
     let blob = stored(&scene.server, 0, b"a long film").await;
     let (_, theirs) = &mut scene.others[0];
-    let pass = own_pass(theirs).await.unwrap();
+    let channel = scene.channel;
+    let pass = own_pass(theirs, channel).await.unwrap();
     assert_eq!(read(&scene.server, &blob, Some(&pass), 0).await.0, 200);
     assert_eq!(
         read(&scene.server, &blob, Some(&pass), 7).await,
@@ -452,7 +453,7 @@ async fn a_pass_gives_no_more_than_it_is_good_for() {
     let got = futures_util::future::join_all(at_once).await;
     assert_eq!(got.iter().filter(|(status, _)| *status == 200).count(), 1);
     assert_eq!(read(&scene.server, &blob, Some(&pass), 7).await.0, 401);
-    let next = own_pass(theirs).await.unwrap();
+    let next = own_pass(theirs, channel).await.unwrap();
     assert_eq!(
         read(&scene.server, &blob, Some(&next), 7).await,
         (206, b"film".to_vec())
@@ -467,14 +468,15 @@ async fn nobody_gets_passes_without_end() {
     let all = async |server: &TestServer| {
         let (mut client, _) = Client::login(server, mallory).await;
         let mut got = 0;
-        for count in [64, 64, 64, 16, 4, 1, 1] {
-            let (_, tokens) = fetch_tokens(&mut client, &[(Class::Read, 0, count)]).await;
+        for count in [64, 64, 64, 16, 16, 4, 1, 1] {
+            let (_, tokens) =
+                fetch_tokens(&mut client, &[(Class::Read, scene.channel, count)]).await;
             got += tokens[0].len();
         }
         got
     };
     let got = all(&scene.server).await;
-    assert!((196..=220).contains(&got), "{got}");
+    assert!((216..=232).contains(&got), "{got}");
     let server = scene.server.restart().await;
     let more = all(&server).await;
     assert!(more <= 20, "{more} more after a restart");

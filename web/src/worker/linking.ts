@@ -195,16 +195,15 @@ export async function linkFinish(): Promise<{ address: string }> {
   const link = linking;
   if (link?.role !== "new" || !link.signedIn) throw new Problem("Start linking again.");
   const sealed = await relayGet(link, 3);
-  let said: Omit<Offer, "name" | "signedIn" | "public">;
+  let said: Omit<Offer, "signedIn" | "public">;
   try {
     said = JSON.parse(link_open_as_new_device(link.secret, sealed)) as typeof said;
   } catch {
     throw new Problem(LINK_GONE);
   }
   linking = null;
-  // The name shown is the account's own.
-  const { loginName } = infoOf(await stepsIn(said));
-  const offer: Offer = { ...said, name: loginName, signedIn: link.signedIn, public: link.public };
+  await stepsIn(said);
+  const offer: Offer = { ...said, signedIn: link.signedIn, public: link.public };
   if (saved) {
     if (ownInfo(saved).id !== offer.account) throw new Problem("That's another account than the one on this device.");
     offeredAgain = offer;
@@ -344,8 +343,9 @@ export async function linkConfirm(code: string) {
   await lookAtHome();
   const seen = await hands.seen();
   const { id } = await newRelay();
-  const { id: account, number, head } = ownInfo(here());
-  await relayPut(link, 3, link_seal_to_new_device(peer, JSON.stringify({ account, number, head, seen: { ...seen, of: "" }, answer: id })));
+  const state = here();
+  const { id: account, number, head } = ownInfo(state);
+  await relayPut(link, 3, link_seal_to_new_device(peer, JSON.stringify({ name: homeName(state), account, number, head, seen: { ...seen, of: "" }, answer: id })));
   linking = null;
   void letIn({ id, ended: false }, link, seen.n).catch((error: unknown) => console.warn("moose: a new device wasn't let in:", error));
 }

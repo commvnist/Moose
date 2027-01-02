@@ -12,6 +12,7 @@ import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
 import { CALLS as NO_CALLS, CHROMIUM, started, WEBKIT } from "./engine";
 import { accountCode, signInCode } from "./settings";
+import { friendLinkOf, signInName } from "./people";
 
 const ONE_ADDRESS = "Firefox and WebKit find every name below localhost at 127.0.0.1, and two servers here share a port";
 
@@ -171,6 +172,7 @@ async function found(page: Page, link: string, name: string, who: string) {
   await page.goto(link);
   await page.getByLabel("Community name").fill(name);
   await page.getByLabel("What should people call you?").fill(who);
+  await page.getByLabel("Choose a sign-in name").fill(signInName(who));
   await page.getByLabel("Choose a password").fill("correct horse battery");
   await page.getByRole("button", { name: "Create community" }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible({ timeout: 30_000 });
@@ -240,6 +242,7 @@ test("people of a private server sign up, link a device, share files and calls, 
   // In the app it needs the way in as well, which this page has from its visitor.
   await expect(bea.getByRole("link", { name: "Open this invite in the app" })).toHaveAttribute("href", invite.replace("https:", "moose:"));
   await bea.getByLabel("What should people call you?").fill("Bea");
+  await bea.getByLabel("Choose a sign-in name").fill("bea");
   await bea.getByLabel("Choose a password").fill("correct horse battery");
   await bea.getByRole("button", { name: /^Join/ }).last().click();
   await expect(bea.getByRole("heading", { name: "Night owls", exact: true })).toBeVisible({ timeout: 60_000 });
@@ -338,9 +341,10 @@ test("people of a private server sign up, link a device, share files and calls, 
 const toHome = (page: Page) =>
   page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
 const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
-async function befriend(from: Page, to: Page, address: string, name: string) {
+async function befriend(from: Page, to: Page, name: string) {
+  const link = await friendLinkOf(to);
   await toHome(from);
-  await from.getByLabel("Add a friend by their address").fill(address);
+  await from.getByLabel("Add a friend by their friend link").fill(link);
   await from.getByRole("button", { name: "Send request" }).click();
   await toHome(to);
   await chats(to).getByRole("button", { name: /^Friends/ }).click();
@@ -396,11 +400,12 @@ test("a server that isn't private shows no door, and its members and friends sti
   const eve = await eves.newPage();
   await eve.goto(invite);
   await eve.getByLabel("What should people call you?").fill("Eve");
+  await eve.getByLabel("Choose a sign-in name").fill("eve");
   await eve.getByLabel("Choose a password").fill("correct horse battery");
   await eve.getByRole("button", { name: /^Join/ }).last().click();
   await send(eve, "from the open");
   await expect(log(owner).getByText("from the open")).toBeVisible({ timeout: 30_000 });
-  await befriend(eve, owner, "ada@hidden.localhost", "Eve");
+  await befriend(eve, owner, "Eve");
   await direct([eve, "Eve"], [owner, "Ada"], "between us");
   // As a member Eve is told the door, before it is needed.
   await expect.poll(() => ownDoor(eve), { timeout: 30_000 }).toBe(FIRST);
@@ -482,6 +487,7 @@ test("with the app closed, a push from a private server shows, and a click on it
   const ada = await context.newPage();
   await ada.goto(await inviteFrom(eve));
   await ada.getByLabel("What should people call you?").fill("Ada");
+  await ada.getByLabel("Choose a sign-in name").fill("ada");
   await ada.getByLabel("Choose a password").fill("correct horse battery");
   await ada.getByRole("button", { name: /^Join/ }).last().click();
   await expect(box(ada)).toBeVisible({ timeout: 60_000 });
@@ -623,7 +629,7 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
   const code = await accountCode(page);
   const other = await (await browserOf(browser)).newPage();
   await other.goto(`${hidden.origin}/${FIRST}/`);
-  await other.getByLabel("Your name here").fill("ada");
+  await other.getByLabel("Sign-in name", { exact: true }).fill("ada");
   await other.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
   await signInCode(other, code);
   const from = Date.now();

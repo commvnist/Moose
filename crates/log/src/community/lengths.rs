@@ -15,9 +15,8 @@ const UNKNOWN_BYTES: usize = 1024;
 const KEY_ID_BYTES: usize = 16;
 /// An invite's code: apps make 17 bytes.
 const INVITE_CODE_BYTES: usize = 64;
-/// A signed statement of fixed fields: keys, hashes, times and a domain.
-const STATEMENT_BYTES: usize = 1024;
-/// An entry that offers the community to somebody, with the order for it.
+/// An entry that offers the community to somebody, takes it over or names a
+/// deputy.
 const OFFER_BYTES: usize = 2048;
 
 /// Checks that a new entry, whose signed body is `body_bytes` long, holds
@@ -58,8 +57,10 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             sealed_name,
             root: _,
             devices: _,
+            sealed_own_name,
         }) => {
             at_most(names_key_id, KEY_ID_BYTES, "names key id")?;
+            sealed(sealed_own_name, Field::Nickname)?;
             sealed(sealed_name, Field::CommunityName)
         }
         C::SetCommunity(pb::SetCommunity {
@@ -70,13 +71,13 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             verification_level: _,
             automod: _,
             offer_to,
-            offer_order,
             message_timer_seconds: _,
             names_key_id,
             sealed_name,
+            sealed_automod,
         }) => {
+            sealed(given(sealed_automod), Field::Automod)?;
             at_most(given(offer_to), 32, "member's key")?;
-            statements(offer_order)?;
             at_most(given(names_key_id), KEY_ID_BYTES, "names key id")?;
             sealed(given(sealed_name), Field::CommunityName)
         }
@@ -159,7 +160,9 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             code_hash,
             root: _,
             devices: _,
+            sealed_name,
         }) => {
+            sealed(sealed_name, Field::Nickname)?;
             at_most(invite_code, INVITE_CODE_BYTES, "invite code")?;
             at_most(code_hash, 32, "invite code hash")
         }
@@ -196,6 +199,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::ReplicaSet(_)
         | C::LostBranch(_)
         | C::TakeOver(_)
+        | C::Deputy(_)
         | C::AddBot(_)
         | C::EditBot(_)
         | C::RemoveBot(_)
@@ -228,12 +232,6 @@ fn at_most(value: &[u8], most: usize, what: &'static str) -> Result<(), EntryErr
 }
 
 fn sealed(value: &[u8], field: Field) -> Result<(), EntryError> {
-    let most = field.max_sealed().expect("a name's characters are limited");
+    let most = field.max_sealed().expect("the field is limited");
     at_most(value, most, "sealed name")
-}
-
-fn statements<'a>(signed: impl IntoIterator<Item = &'a pb::Signed>) -> Result<(), EntryError> {
-    signed
-        .into_iter()
-        .try_for_each(|s| at_most(&s.body, STATEMENT_BYTES, "signed statement"))
 }

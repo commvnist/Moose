@@ -24,7 +24,7 @@ use voprf::{BlindedElement, PoprfServer, Ristretto255};
 
 const CHANNELS: usize = 50;
 /// Batches one request may ask for.
-const BATCHES: usize = 8;
+const BATCHES: usize = 256;
 /// Devices that do something at the same time where as much as possible is to
 /// be done, and where the processors are to have room.
 const MANY: usize = 64;
@@ -36,11 +36,17 @@ type Batch = (Class, u64, usize);
 
 /// An hour's tokens of one device: class, channel and how many.
 fn hour(channels: &[u64]) -> Vec<Batch> {
-    let each = [(Class::Send, 4), (Class::Control, 1), (Class::SendFiles, 1)];
+    let each = [
+        (Class::Send, 4),
+        (Class::Control, 1),
+        (Class::SendFiles, 1),
+        (Class::Read, 1),
+        (Class::ReadOlder, 1),
+    ];
     let of_channels = each
         .iter()
         .flat_map(|&(class, n)| channels.iter().map(move |&c| (class, c, n)));
-    let of_space = [(Class::Mention, 3), (Class::Upload, 8), (Class::Read, 4)];
+    let of_space = [(Class::Mention, 3), (Class::Upload, 8)];
     of_channels
         .chain(of_space.map(|(class, n)| (class, 0, n)))
         .collect()

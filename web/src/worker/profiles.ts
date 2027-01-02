@@ -1,7 +1,7 @@
 // Profiles: sealing, reading and keeping them, and the keys that open them.
-// A name changed with this account's own is a step of the account, and is worker.ts's.
+// What the account's person is called is called.ts's.
 
-import { b64, b64OfHex, unb64 } from "../shared/bytes";
+import { b64, b64OfHex, hexOf, unb64 } from "../shared/bytes";
 import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX, PROFILE_PICTURE_TYPES, PROFILE_STATUS_MAX, type Profile, type Push, type View } from "../shared/protocol";
 import { refusalOf } from "../shared/refusal";
 import { present } from "../shared/standing";
@@ -9,14 +9,12 @@ import { olderIn, type VaultSync } from "../shared/vault";
 import { fetch } from "../shared/ways";
 import { Problem } from "../problem";
 import { vault_key, vault_open, vault_seal } from "../wasm/moose_wasm.js";
-import { addressOf, homeName } from "./account";
 import { hub as up } from "./hub";
 import { blocked } from "./people";
-import { allSpaces, conn, findSpace, saved } from "./state";
+import { allSpaces, conn, findSpace, me, saved } from "./state";
 
 /// What reading and storing profiles asks of worker.ts.
 interface Doors {
-  verified: (address: string, identity: string) => Promise<boolean>;
   vault: Pick<VaultSync<string>, "list" | "make">;
   authed: (token: string, method: string, path: string, body?: unknown) => Promise<Response>;
 }
@@ -43,20 +41,22 @@ const PROFILES_TOGETHER_MS = 100;
 /// People whose profile keys are kept at most; past it, the oldest go.
 const PROFILE_KEYS_KEPT = 5000;
 
-/// Profiles read and opened (null: none, or it didn't open), by address.
+/// Profiles read and opened (null: none, or it didn't open), by account, hex.
 const profiles = new Map<string, { at: number; profile: Profile | null }>();
 /// What has been read, for who only looks.
 export const profilesRead: ReadonlyMap<string, { at: number; profile: Profile | null }> = profiles;
 
 const profileReads = new Set<string>();
 
-/// What a profile is sealed for: the address it belongs to, so one
+/// What a profile is sealed for: the account it belongs to, so one
 /// account's sealed profile never opens as another's.
-function profileLabel(address: string): string {
-  return `profile ${address}`;
+function profileLabel(id: string): string {
+  return `profile ${id}`;
 }
 
-function sealProfile(key: string, address: string, profile: Profile): Uint8Array {
+const isOwn = (id: string) => id === me?.hex;
+
+function sealProfile(key: string, id: string, profile: Profile): Uint8Array {
   const body = new TextEncoder().encode(
     JSON.stringify({
       status: profile.status,
@@ -68,15 +68,15 @@ function sealProfile(key: string, address: string, profile: Profile): Uint8Array
   if (body.length > PROFILE_PADDED) throw new Problem("This profile is too large. Use a smaller picture.");
   const padded = new Uint8Array(PROFILE_PADDED);
   padded.set(body);
-  return unb64(vault_seal(key, profileLabel(address), padded));
+  return unb64(vault_seal(key, profileLabel(id), padded));
 }
 
 /// A sealed profile opened with `key`, keeping only what the app shows:
 /// text within its limits and a picture of an allowed type and size.
-function openProfile(key: string, address: string, sealed: Uint8Array): Profile | null {
+function openProfile(key: string, id: string, sealed: Uint8Array): Profile | null {
   let opened: Uint8Array;
   try {
-    opened = vault_open(key, profileLabel(address), b64(sealed));
+    opened = vault_open(key, profileLabel(id), b64(sealed));
   } catch {
     return null;
   }
@@ -110,75 +110,72 @@ function openProfile(key: string, address: string, sealed: Uint8Array): Profile 
   };
 }
 
-/// The key that opens `address`'s profile: this account's own, or one
-/// their messages carried.
-function profileKeyOf(address: string): string | null {
+/// The key that opens the profile of the account `id`: this account's own, or
+/// one their messages carried.
+function profileKeyOf(id: string): string | null {
   if (!saved) return null;
-  if (address === addressOf(saved)) return saved.profileKey ?? null;
-  return saved.profileKeys?.[address] ?? null;
+  if (isOwn(id)) return saved.profileKey ?? null;
+  return saved.profileKeys?.[id] ?? null;
 }
 
-/// Keeps the profile key a message from `identity` (hex), who says to have
-/// `address`, carried, once that address's home says so too: anyone may claim
-/// another's. Their profile is read again when the key is new, though not
-/// for each of many keys in a row.
-export async function learnProfileKey(address: string, identity: string, key: string) {
-  const news = () => saved && address !== addressOf(saved) && saved.profileKeys?.[address] !== key;
-  const who = b64OfHex(identity);
-  if (!who || !news() || !(await doors.verified(address, who)) || !saved || !news()) return;
+/// Keeps the profile key that a message from the account `id` (hex) carried.
+/// Their profile is read again when the key is new, though not for each of many
+/// keys in a row.
+export function learnProfileKey(id: string, key: string) {
+  if (!saved || isOwn(id) || saved.profileKeys?.[id] === key) return;
   const keys = (saved.profileKeys ??= {});
-  delete keys[address];
-  keys[address] = key;
-  const addresses = Object.keys(keys);
-  for (const old of addresses.slice(0, Math.max(0, addresses.length - PROFILE_KEYS_KEPT))) delete keys[old];
+  delete keys[id];
+  keys[id] = key;
+  const ids = Object.keys(keys);
+  for (const old of ids.slice(0, Math.max(0, ids.length - PROFILE_KEYS_KEPT))) delete keys[old];
   void up.persist();
-  const read = profiles.get(address);
+  const read = profiles.get(id);
   if (read && Date.now() - read.at < PROFILE_AGAIN_MS) {
     // Due once that long has passed.
-    profiles.set(address, { at: read.at - PROFILE_FRESH_MS + PROFILE_AGAIN_MS, profile: null });
+    profiles.set(id, { at: read.at - PROFILE_FRESH_MS + PROFILE_AGAIN_MS, profile: null });
     return;
   }
-  profiles.delete(address);
-  void readProfile(address);
+  profiles.delete(id);
+  void readProfile(id);
 }
 
 /// Reads the profiles of the people shown (this account, friends, the
 /// members of `view` and of the open conversation) that aren't fresh.
 export function wantProfiles(view: View | null, selected: string | null) {
-  if (!saved) return;
-  const wanted = new Set<string>([addressOf(saved)]);
-  for (const f of present(saved.friends)) wanted.add(f.address);
-  for (const m of view?.community?.members ?? []) wanted.add(m.address);
+  if (!saved || !me) return;
+  const wanted = new Set<string>([me.hex]);
+  for (const f of present(saved.friends)) wanted.add(hexOf(f.identity));
+  for (const m of view?.community?.members ?? []) wanted.add(m.id);
   const open = selected ? findSpace(selected) : null;
-  for (const m of open?.screen.view?.community?.members ?? []) wanted.add(m.address);
+  for (const m of open?.screen.view?.community?.members ?? []) wanted.add(m.id);
   const now = Date.now();
-  for (const address of wanted) {
-    const known = profiles.get(address);
+  for (const id of wanted) {
+    const known = profiles.get(id);
     if (known && now - known.at < PROFILE_FRESH_MS) continue;
-    if (profileKeyOf(address)) void readProfile(address);
+    if (profileKeyOf(id)) void readProfile(id);
   }
 }
 
-export async function readProfile(address: string) {
-  const key = profileKeyOf(address);
-  if (!key || profileReads.has(address)) return;
-  const at = address.lastIndexOf("@");
-  if (at <= 0) return;
-  profileReads.add(address);
-  const before = profiles.get(address);
+export async function readProfile(id: string) {
+  const key = profileKeyOf(id);
+  if (!key || profileReads.has(id)) return;
+  const account = b64OfHex(id);
+  if (!account) return;
+  profileReads.add(id);
+  const before = profiles.get(id);
   try {
-    const response = await up.published("profile", address.slice(0, at));
+    const response = await up.published("profile", account);
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
-      response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;
+      response.status === 200 ? openProfile(key, id, new Uint8Array(await response.arrayBuffer())) : null;
     // Saved, or its key replaced, since this was asked: the answer is older.
-    if (profiles.get(address) !== before) return;
-    profiles.set(address, { at: Date.now(), profile });
+    if (profiles.get(id) !== before) return;
+    profiles.set(id, { at: Date.now(), profile });
     profilesCome();
   } catch {
     // Unreachable for now: asked again when next wanted.
   } finally {
-    profileReads.delete(address);
+    profileReads.delete(id);
   }
 }
 
@@ -196,18 +193,8 @@ function profilesCome() {
 
 export function pushProfiles() {
   const shown: Record<string, Profile> = {};
-  const hidden = new Set(
-    blocked().size === 0
-      ? []
-      : [
-          ...present(saved!.blocked).map((e) => e.address),
-          ...[...(conn ? [conn] : []), ...allSpaces()]
-            .flatMap((k) => k.screen.view?.community?.members ?? [])
-            .filter((m) => blocked().has(m.id))
-            .map((m) => m.address),
-        ],
-  );
-  for (const [address, { profile }] of profiles) if (profile && !hidden.has(address)) shown[address] = profile;
+  const hidden = blocked();
+  for (const [id, { profile }] of profiles) if (profile && !hidden.has(id)) shown[id] = profile;
   postMessage({ type: "profiles", profiles: shown } satisfies Push);
 }
 
@@ -248,11 +235,11 @@ export function setProfileKey(key: string) {
 /// Stores again the profile the account had before it was made again here.
 export async function storeKeptProfile() {
   const kept = saved?.profileToStore;
-  if (!kept || !saved) return;
+  if (!kept || !saved || !me) return;
   try {
     // One the server already holds (saved on another device since) is
     // newer: the kept one goes.
-    const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(homeName(saved))}`, {
+    const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(me.identity)}`, {
       cache: "no-store",
     });
     if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
@@ -269,20 +256,20 @@ export async function storeKeptProfile() {
   }
 }
 
-/// Seals `profile` for this account's address and stores it at its home.
+/// Seals `profile` for this account and stores it at its home.
 export async function storeProfile(profile: Profile) {
   const key = await ownProfileKey(true);
-  if (!key || !saved?.token) throw new Problem("Sign in again on this device to change your profile.");
-  const address = addressOf(saved);
-  const response = await doors.authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, address, profile));
+  if (!key || !saved?.token || !me) throw new Problem("Sign in again on this device to change your profile.");
+  const id = me.hex;
+  const response = await doors.authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, id, profile));
   if (!response.ok) throw new Problem(await refusalOf(response, "Your server"));
-  profiles.set(address, { at: Date.now(), profile });
+  profiles.set(id, { at: Date.now(), profile });
   pushProfiles();
 }
 
-/// Reads `address`'s profile again now, keeping what was read meanwhile.
-export async function readProfileAnew(address: string) {
-  const before = profiles.get(address);
-  profiles.set(address, { at: 0, profile: before?.profile ?? null });
-  await readProfile(address);
+/// Reads the profile of the account `id` again now, keeping what was read meanwhile.
+export async function readProfileAnew(id: string) {
+  const before = profiles.get(id);
+  profiles.set(id, { at: 0, profile: before?.profile ?? null });
+  await readProfile(id);
 }

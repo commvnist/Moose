@@ -244,15 +244,16 @@ impl Community {
                     }
                     self.verification = level;
                 }
-                if let Some(rules) = c.automod
-                    && self.check_automod(&rules).is_ok()
+                if let Some(rules) = c.sealed_automod
+                    && !self.is_conversation()
                 {
-                    self.automod = rules.rules;
+                    self.sealed_automod = rules;
                 }
                 if let Some(to) = c.offer_to
-                    && self.offer_stands(&author, &to, c.offer_order.as_ref(), cx.time)
+                    && self.offer_stands(&author, &to, cx.time)
                 {
                     self.offered_to = key(&to).ok();
+                    self.offered_by = self.offered_to.and(cx.approver);
                     self.offer_changed = cx.sequence;
                 }
                 Ok(Effect::None)
@@ -756,7 +757,7 @@ impl Community {
                     Member {
                         roles: BTreeSet::new(),
                         nickname: String::new(),
-                        sealed_nickname: Vec::new(),
+                        sealed_nickname: c.sealed_name,
                         joined_at: cx.time,
                         joined_sequence: cx.sequence,
                         timeout_until: 0,
@@ -850,7 +851,7 @@ impl Community {
             PbChange::SetNickname(c) => {
                 let member = key(&c.member)?;
                 self.require_member(&member)?;
-                check_text(&c.nickname, 0, MAX_NICKNAME, "nickname")?;
+                check_text(&c.nickname, 0, MAX_OWN_NAME, "name")?;
                 if member == author {
                     self.require(&author, Permissions::CHANGE_NICKNAME)?;
                 } else {
@@ -858,11 +859,11 @@ impl Community {
                     self.require_above(&author, &member)?;
                 }
                 let target = self.members.get_mut(&member).expect("checked");
-                // The plain value alone decides, as in replays from before
-                // sealed names: a writer gives a sealed nickname the other
+                // One written again under the same seal has the other
                 // placeholder (`names::other_placeholder`).
-                if target.nickname == c.nickname {
-                    return Err(EntryError::Invalid("the nickname changes nothing"));
+                if (&target.nickname, &target.sealed_nickname) == (&c.nickname, &c.sealed_nickname)
+                {
+                    return Err(EntryError::Invalid("the name changes nothing"));
                 }
                 target.nickname = c.nickname;
                 target.sealed_nickname = c.sealed_nickname;
@@ -891,12 +892,8 @@ impl Community {
                 let member = self.members.get_mut(&who);
                 let member = member.ok_or(EntryError::NotFound("member"))?;
                 let was = std::mem::replace(&mut member.account, account);
-                // The recovery key that signed an offer signs for it no more.
-                let recovery = |who: &Behind| {
-                    who.known()
-                        .and_then(|account| account.way(WayKind::Recovery, cx.time))
-                };
-                if who == self.owner && recovery(&was) != recovery(&self.members[&who].account) {
+                // What approved an offer is their way no more.
+                if who == self.owner && self.offered_to.is_some() && !self.offer_holds(cx.time) {
                     self.offered_to = None;
                     self.offer_changed = cx.sequence;
                 }
@@ -909,7 +906,10 @@ impl Community {
             ),
             PbChange::TakeOver(c) => {
                 self.require_member(&author)?;
-                if self.offered_to != Some(author) || key(&c.from)? != self.owner {
+                if self.offered_to != Some(author)
+                    || key(&c.from)? != self.owner
+                    || !self.offer_holds(cx.time)
+                {
                     return Err(EntryError::Invalid(
                         "the owner doesn't offer you the community, or not any more",
                     ));
@@ -921,6 +921,29 @@ impl Community {
                 }
                 self.owner_is(&author, cx.time);
                 Ok(Effect::AccessChanged)
+            }
+            PbChange::Deputy(c) => {
+                if self.is_conversation() {
+                    return Err(EntryError::Invalid("only a community has a deputy"));
+                }
+                if !self.acts_as_owner(&author) {
+                    return Err(EntryError::NotPermitted);
+                }
+                let deputy = match c.member.is_empty() {
+                    true => None,
+                    false => Some(key(&c.member)?),
+                };
+                if deputy == self.deputy {
+                    return Err(EntryError::Invalid("the deputy is the same"));
+                }
+                if deputy.is_some_and(|who| !self.may_own(&who, cx.time)) {
+                    return Err(EntryError::Invalid(
+                        "only a member who isn't the owner, a bot or timed out can be the deputy",
+                    ));
+                }
+                self.deputy = deputy;
+                self.deputy_changed = cx.sequence;
+                Ok(Effect::None)
             }
             PbChange::NewBeginning(c) => self.begin_anew(cx, c),
         }

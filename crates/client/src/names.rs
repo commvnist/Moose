@@ -23,6 +23,7 @@ mod telling_order;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use moose_core::chain::AccountState;
 use moose_core::community::Community;
@@ -140,6 +141,10 @@ pub(crate) struct Names {
     naming_sent: bool,
     /// What logs say everybody is called, read on as it is asked for.
     log_names: RefCell<called::LogNames>,
+    /// Automod's rules as the log last had them, sealed and opened.
+    automod: RefCell<(Vec<u8>, Arc<Vec<pb::AutomodRule>>)>,
+    /// This person's own name was written again, on this connection.
+    own_name_written: bool,
     /// A names key came since `take_names_moved`.
     names_moved: bool,
     /// What the last `take` told of `names_lost` and `may_name_anew`.
@@ -167,6 +172,8 @@ impl Default for Names {
             names_key_looked: false,
             naming_sent: false,
             log_names: Default::default(),
+            automod: Default::default(),
+            own_name_written: false,
             names_moved: false,
             names_told: (false, false, None),
         }
@@ -283,6 +290,48 @@ impl Names {
 
     pub(crate) fn newest_names_key_held(&self, c: Option<&Community>) -> Option<NamesKey> {
         self.names_keys.newest(c?)
+    }
+
+    /// The key that whoever joins seals their name under: the one that the
+    /// link or invite brought, or the newest held of a community they were in
+    /// before.
+    pub(crate) fn key_to_join_by(&self, c: Option<&Community>) -> Option<NamesKey> {
+        let brought = self.names_keys_waiting.iter().rev();
+        let brought = brought.filter(|(_, from)| from.is_none());
+        let brought = brought.map(|(key, _)| *key).next();
+        brought.or_else(|| self.newest_names_key_held(c))
+    }
+
+    /// Automod's rules as this device reads them, none where it can't.
+    pub(crate) fn automod(&self, c: &Community) -> Arc<Vec<pb::AutomodRule>> {
+        let mut opened = self.automod.borrow_mut();
+        if opened.0 != c.sealed_automod {
+            let rules = moose_core::names::open_automod(&self.names_keys, &c.sealed_automod);
+            let Some(rules) = rules else {
+                return Arc::default();
+            };
+            *opened = (c.sealed_automod.clone(), Arc::new(rules));
+        }
+        opened.1.clone()
+    }
+
+    /// Whether the name of `me` in the log `c` is one that this device can't
+    /// open though it holds the newest key, so nobody reads it who came with
+    /// that: they joined without a key, or the names were written anew.
+    pub(crate) fn own_name_is_closed(&self, c: &Community, me: &PublicKey) -> bool {
+        self.names_key(Some(c)).is_some()
+            && c.members.get(me).is_some_and(|m| {
+                let opened = self
+                    .names_keys
+                    .open(moose_core::names::Field::Nickname, &m.sealed_nickname);
+                opened.is_none()
+            })
+    }
+
+    /// Whether it was written again on this connection already: true once.
+    #[must_use = "it has to be written"]
+    pub(crate) fn writes_own_name(&mut self) -> bool {
+        !std::mem::replace(&mut self.own_name_written, true)
     }
 
     pub(crate) fn names_key_for(
@@ -570,6 +619,7 @@ impl Names {
     pub(crate) fn names_disconnected(&mut self, now_ms: u64) {
         self.names_away.get_or_insert(now_ms);
         self.names_key_looked = false;
+        self.own_name_written = false;
         self.names_ask = None;
     }
 }

@@ -19,6 +19,7 @@ import init, {
   inbox_item,
   mark_entry,
   merge_entries,
+  login_name,
   new_account,
   new_invite_code,
   invite_id,
@@ -29,7 +30,6 @@ import init, {
   contact_check,
   secrets_number,
   server_card,
-  user_name,
   vault_key,
   way_public,
   unwrap_for_recovery,
@@ -39,7 +39,7 @@ import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
 import { changeOf } from "./worker/changes";
 import { FilesGone, FilesService, TIDY_AFTER_MS, type Upload } from "./worker/files";
-import { thingName, visible } from "./shared/clean";
+import { personName, thingName, visible } from "./shared/clean";
 import { createPrivate, keepClosed } from "./shared/privateChannel";
 import { recentOf, remove, type Hands } from "./shared/removal";
 import type {
@@ -58,6 +58,7 @@ import type {
   Draft,
   ConversationScreen,
   Envelope,
+  GraveKind,
   HomeScreen,
   Opened,
   Remembered as Desk,
@@ -105,13 +106,13 @@ import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayS
 import { dayOf } from "./shared/dates";
 import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
 import { judgeStarts, risen } from "./shared/starts";
-import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, shownName, withNames } from "./shared/names";
+import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import type { AccountInfo, OpenedVault, Vault, Wraps } from "./shared/pieces";
 import { indexOf, listingOf, lostFrom, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultSeen } from "./shared/vault";
 import { blockedPeople } from "./blocked";
 import { nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
-import { type FriendLink, domainOf, friendLink, originOf, parseFriendLink, serverName, typedUrl } from "./shared/links";
+import { friendLink, originOf, parseFriendLink, serverName, typedUrl } from "./shared/links";
 import {
   AuthMissing,
   History,
@@ -139,6 +140,7 @@ import {
   type FriendEntry,
   type KeptMessage,
   type ListEntry,
+  type OutboxItem,
   type DeviceKey,
   type LockInfo,
   type NewWay,
@@ -229,23 +231,22 @@ import {
   enter,
   heard,
   homeName,
-  infoOf,
   isListed,
   keysOf,
   leaveAccount,
   lookAtHome,
-  named,
   NOT_REACHED,
   ownDevice,
   ownInfo,
+  ownName,
   ownNames,
-  rename,
   type AtHome,
   type Keys,
 } from "./worker/account";
-import { authed, enterHere, namesHere, signInGoOn, signInPassword, signInRecovery, signInRenew, signInsHere, signInStop, startSignIns, underItsName, unsigned } from "./worker/signIn";
+import { authed, enterHere, nameTyped, signInGoOn, signInPassword, signInRecovery, signInRenew, signInsHere, signInStop, startSignIns, unsigned } from "./worker/signIn";
 import { linkAccept, linkCancel, linkCode, linkConfirm, linkDecline, linkFinish, linkKept, linkStart, linkUse, startLinking } from "./worker/linking";
 import { accountChange, deletionBy, homeAnswered, lastUses, noticesAreDue, noticesSeen, notMine, readNotices } from "./worker/devices";
+import { wayAnswered, withWay, type Opens } from "./worker/grave";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -262,6 +263,8 @@ import {
 } from "./worker/storage";
 import { type Presence, type StatusEntry } from "./shared/status";
 import { keyAskAt, type KeyAskEntry } from "./shared/keyAsk";
+import { asName, type CalledEntry } from "./shared/ownName";
+import { nameFriend, ownNameCame, sayName, sayNames, setOwnName, tellsOfOwn } from "./worker/called";
 import { STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { unsentWords } from "./shared/unsentWords";
@@ -276,7 +279,7 @@ import { P } from "./shared/permissions";
 import { noAnswer } from "./shared/refusal";
 import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, fetch, way } from "./shared/ways";
-import { account, lookUp, answerOf, nobodyElse, sentBy, verified, HOME_TIMEOUT_MS, ACCOUNT_TIMEOUT_MS, limitOf, allow, refusal, forgetContact, setFriend } from "./worker/friends";
+import { account, isBySender, HOME_TIMEOUT_MS, ACCOUNT_TIMEOUT_MS, limitOf, allow, refusal, forgetContact, newestOf, setFriend } from "./worker/friends";
 import { within } from "./worker/waits";
 import { viewing, readTimer, marksOf, markSeen, badges, conversationBadge, startReading, setViewing, setReadTimer } from "./worker/reading";
 
@@ -934,7 +937,7 @@ async function unlockByAccount(asTyped: string, password: string, code: string):
   const at = globalStore();
   const way = at.way("account");
   if (!at.locked() || !way) throw new Problem("This device isn't locked.");
-  const { at: ticket, exportKey } = await underItsName(asTyped, (name) => ticketByPassword(name, password, code));
+  const { at: ticket, exportKey } = await ticketByPassword(nameTyped(asTyped), password, code);
   const secret = deviceSecretIn(await vaultOf(ticket.ticket), way.item, exportKey);
   const proof: Proof = { kind: "account", secret };
   const { failures, total } = await unlockWith(proof).catch((error: unknown) => {
@@ -1430,7 +1433,6 @@ function emptyScreen(host: string): Screen {
     recovery: null,
     recoveryState: "unknown",
     wrote: true,
-    renamed: null,
     warning: null,
     warningEnds: false,
     repairable: null,
@@ -1519,7 +1521,6 @@ function serverTab(): ServerTab | null {
   };
 }
 
-const MANAGE_SERVER = 1n << 1n;
 /// Tells the page what changed, once for all that happens in one go.
 function push() {
   viewsSvc.push();
@@ -1603,7 +1604,6 @@ function screenNow(): Screen {
     recoveryTyped: recoverySays() === "typed",
     wrote: saved?.wrote !== false,
     recoveryLost: copyEndUntold(),
-    renamed: saved?.nameTaken ? { from: saved.nameTaken, address: addressOf(saved) } : null,
     warning: accountWarning(),
     signIn: signInAgain(),
     storageFails: storageSvc.warning === null ? null : storageSvc.warning.startsWith(FULL) ? "full" : "other",
@@ -1620,10 +1620,9 @@ function screenNow(): Screen {
     strict: strictOf(saved?.strict),
     blocked: {
       keys: [...blocked()],
-      people: blockedPeople(present(saved?.blocked ?? [])).map(({ identity, name, address, addedAt }) => ({
+      people: blockedPeople(present(saved?.blocked ?? [])).map(({ identity, name, addedAt }) => ({
         identity,
         name,
-        address,
         since: Math.floor(addedAt / 1000),
       })),
     },
@@ -1808,15 +1807,15 @@ const READ_AGAIN_MS = 10 * 60_000;
 type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
 
 /// Posts a sealed request to the connection's server with nothing that
-/// names this device or account (no cookie, no referrer), and gives the
-/// answer to the engine as any frame; one that couldn't be posted goes
-/// again later.
+/// names this device or account (no cookie, no session, no referrer and no
+/// number of its own), and gives the answer to the engine, which knows what it
+/// answers; one that couldn't be posted goes again later.
 /// `goesOn` answers what to do once `session` has the answer, or false where
 /// it is no longer the one in use.
 async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: () => false | (() => void)) {
   let answer: Uint8Array | null = null;
   // Not found: a server without sealed sending (older, or rolled back to
-  // one) stored nothing, so the text goes signed in at once.
+  // one) stored nothing, so a text goes signed in at once.
   let notServed = false;
   try {
     const response = await fetch(`${originOf(c.host)}/v1/sealed`, {
@@ -1837,7 +1836,7 @@ async function postSealed(c: Conn, session: Session, request: Sealed, goesOn: ()
   if (!then) return;
   try {
     if (notServed) session.sealed_not_served(request.id, Date.now());
-    else if (answer) session.receive(answer, Date.now());
+    else if (answer) session.receive_sealed(request.id, answer, Date.now());
     else session.sealed_unposted(request.id, Date.now());
   } catch (error) {
     console.error("moose: a sealed answer didn't read:", error);
@@ -1947,6 +1946,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         c.hostStateDue = true;
         queueMicrotask(askHostState);
         void askDoor().catch((error: unknown) => console.warn("moose: the server didn't say its door:", error));
+        sayNames();
         void syncInbox();
         void readVault();
         void readNotices();
@@ -2144,6 +2144,7 @@ function handle(c: Conn, events: EngineEvent[]) {
   judgeHeld(c);
   markQueued(c.host, c);
   nameFormer(c);
+  sayName(c.host, c);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
@@ -2756,8 +2757,8 @@ function received(
   event: ArrivedMessage & { profileKey?: string | null; serverKnows?: boolean },
 ): KeptMessage | null {
   if (event.profileKey) {
-    const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
-    if (sender) void learnProfileKey(sender.address, sender.id, event.profileKey);
+    const isMember = k.screen.view?.community?.members.some((m) => m.id === event.sender);
+    if (isMember) learnProfileKey(event.sender, event.profileKey);
   }
   if (event.deletion) {
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
@@ -3901,7 +3902,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   // Community texts go sealed, paid with anonymous tokens, where the server
   // takes them (decision record 0006).
   session.set_sealed_sending(true);
-  if (saved?.profileKey) session.set_profile_key(saved.profileKey);
+  tellsOfOwn(session);
   if (viewing.place === c.host) session.set_open_channel(viewing.channel ?? undefined);
   session.stop_while_away(strict("ownerAway"));
   statuses.begin(session);
@@ -4569,15 +4570,15 @@ const statuses = new Statuses({
   readVault: () => void readVault(),
   account,
   oldLine() {
-    const own = saved && profilesRead.get(addressOf(saved));
+    const own = me && profilesRead.get(me.hex);
     return own ? (own.profile?.status ?? "") : undefined;
   },
   async dropOldLine() {
-    if (!saved) return;
+    if (!saved || !me) return;
     // As the home has it now: another device may have changed the rest.
-    const address = addressOf(saved);
-    await readProfileAnew(address);
-    const now = profilesRead.get(address);
+    const id = me.hex;
+    await readProfileAnew(id);
+    const now = profilesRead.get(id);
     if (now?.at && now.profile?.status) await storeProfile({ ...now.profile, status: "" });
   },
   keepQuiet: (until) => changePushNames((names) => (until === null ? names.delete("quiet") : names.put({ id: "quiet", until }))),
@@ -5607,7 +5608,6 @@ function openSpace(key: string) {
     noted: "",
     refused: false,
     leaving: false,
-    renamable: false,
     timing: false,
   };
   c.spaces.set(key, s);
@@ -5662,7 +5662,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
     inherits(s.session, saved!.spaces[s.key]);
   }
   s.session.set_sealed_sending(true);
-  if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
+  tellsOfOwn(s.session);
   if (viewing.place === s.key) s.session.set_open_channel(viewing.channel ?? undefined);
   s.session.stop_while_away(strict("ownerAway"));
   statuses.begin(s.session);
@@ -5804,7 +5804,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
             s.refused = false;
             screen.notice = null;
           }
-          s.renamable = false;
           s.timing = false;
           s.opens = 0;
           s.races = 0;
@@ -5956,7 +5955,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       if (!s.leaving && !s.acted) screen.notice = null;
       s.inviting = [];
       s.doubt = null;
-      s.renamable = false;
       s.timing = false;
     } else {
       dropped = true;
@@ -5982,13 +5980,15 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
     listConversation({ ...listed, root });
   }
-  // A group's name is sealed in its log, and invites carry none: it is
-  // learnt once the log's names key opens it.
-  const shownName = screen.view.community?.name ?? "";
-  if (entry?.kind === "group" && shownName && !SEALED_PLACEHOLDERS.includes(shownName) && shownName !== entry.name) {
+  // A group's name is sealed in its log: it is learnt once the log's names key
+  // opens it.
+  const given = screen.view.community?.name ?? "";
+  if (entry?.kind === "group" && given && !SEALED_PLACEHOLDERS.includes(given) && given !== entry.name) {
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
-    listConversation({ ...listed, root: listed.root ?? root, name: shownName });
+    listConversation({ ...listed, root: listed.root ?? root, name: given });
   }
+  if (entry?.kind === "direct") nameFriend(s);
+  sayName(s.key, s);
   // Judged by its code: someone added again has an older invite there too.
   const landed = (i: SavedSpace["invites"][number]) =>
     s.session!.is_set_up(JSON.stringify(startWith(entry?.kind ?? "direct", "", [i])));
@@ -5997,23 +5997,14 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     // Founded, and the log holds their invites: invite each person it was
     // started with, through their home inboxes. Told sooner, they could
     // try to join before their invite is there, which the server refuses.
-    if (entry?.kind === "group") carryName(s);
     for (const invite of ready) {
       // Taken out again before this landed: it wouldn't let them in.
       if (screen.view.community?.bans.some((b) => b.id === hexOf(invite.identity))) continue;
-      enqueue(invite.address, invite.identity, {
-        type: "conversationInvite",
-        host: s.host,
-        space: s.space,
-        root,
-        inviteCode: invite.code,
-        kind: entry?.kind ?? "direct",
-        // A group's name stays out (the invitee's server would read
-        // it), as the placeholder every app takes: the invitee learns it
-        // from the log once a message brings its key. A direct
-        // conversation's is the same word for everyone.
-        name: entry?.kind === "group" ? SEALED_PLACEHOLDERS[0] : (entry?.name ?? ""),
-      });
+      const asks = { type: "conversationInvite", space: s.space, root, inviteCode: invite.code, kind: entry?.kind ?? "direct" };
+      // The names here, the invited person's own among them, are sealed under
+      // this key. It is sealed to them, as is what a group is called.
+      const told = { namesKey: screen.view.community?.namesKey ?? undefined, title: entry?.kind === "group" ? entry.name : undefined };
+      enqueue(invite.name, invite.identity, asks, told);
     }
     kept.invites = kept.invites.filter((i) => !ready.includes(i));
     s.races = 0;
@@ -6021,31 +6012,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   checkInvites(s, dropped);
   sendInvites(s);
-  // In a direct conversation, for how long messages stay, which only a
-  // server that clears them by it needs.
-  if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
   if (timerToSet(kept) && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
-}
-
-/// Puts the key of group `s`'s names where those invited can read it: in a
-/// sealed message, as an invite would show it to the invited person's
-/// server. A group nobody wrote in has none, so this takes back a reaction
-/// nobody made to a message that isn't there, which no app shows and no
-/// device is woken for.
-function carryName(s: Space) {
-  const community = s.screen.view?.community;
-  const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
-  if (!community?.namesKey || !channel?.canSend) return;
-  if ((s.screen.messages[channel.id]?.length ?? 0) > 0) return;
-  const nothing = { kind: "reaction", target: 1, targetRef: b64(new Uint8Array(16)), emoji: "👋", remove: true, quiet: true };
-  s.session!.send_content(channel.id, JSON.stringify(nothing), Date.now());
-  // Within `handleSpace`, so what it made goes out with the next turn.
-  queueMicrotask(() => {
-    const c = conn;
-    if (c) afterSpace(c, s);
-  });
 }
 
 function isGroup(s: Space): boolean {
@@ -6196,7 +6165,7 @@ function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["
 
 /// An invite to a conversation for friend `f` alone.
 function inviteFor(f: FriendEntry): SavedSpace["invites"][number] {
-  return { identity: f.identity, address: f.address, code: b64(crypto.getRandomValues(new Uint8Array(16))) };
+  return { identity: f.identity, name: f.name, code: b64(crypto.getRandomValues(new Uint8Array(16))) };
 }
 
 // -- Changing a group ---------------------------------------------------------
@@ -6240,8 +6209,7 @@ function actIn(s: Space, action: Action | { kind: "leave" }) {
   const before = s.screen.failures;
   s.screen.notice = null;
   acting = true;
-  // `letMembersRename` is the app's own.
-  if (action.kind !== "editRole") s.acted = true;
+  s.acted = true;
   try {
     s.session!.act(JSON.stringify(action), Date.now());
     afterSpace(conn!, s);
@@ -6264,28 +6232,6 @@ function timerSet(s: Space | null | undefined): TimerSet | null {
   if (!last) return null;
   const name = nameOf(s.session, last.author) ?? saved?.spaces[s.key]?.people?.[last.author]?.name ?? "Someone";
   return { name, mine: last.author === s.screen.view?.me, time: last.time };
-}
-
-/// A log lets only its owner name it, and in a direct conversation set how
-/// long messages stay, unless @everyone holds Manage server.
-/// In a conversation that right covers its name and revoking invites to it,
-/// not roles nor who is in it, so a group's owner gives it to all: here once
-/// the owner's device sees a group without it, new or old. A server from
-/// before its check_new refused them also takes how long messages are kept,
-/// who may join, an icon and automod rules from whoever holds it.
-function letMembersRename(s: Space, view: View) {
-  const everyone = view.community?.roles.find((r) => r.everyone);
-  const mine = view.community?.members.find((m) => m.id === view.me);
-  if (s.renamable || !view.member || !mine?.owner || !everyone) return;
-  if (!conn?.signedIn || saved?.spaces[s.key]?.invites.length) return;
-  s.renamable = true;
-  if ((BigInt(everyone.permissions) & MANAGE_SERVER) !== 0n) return;
-  const permissions = Number(BigInt(everyone.permissions) | MANAGE_SERVER);
-  try {
-    actIn(s, { kind: "editRole", role: everyone.id, permissions });
-  } catch (e) {
-    console.warn("moose: a group's members couldn't be let rename it:", e);
-  }
 }
 
 /// How long messages of a new direct conversation stay where this account
@@ -6339,7 +6285,7 @@ function setTimerOnce(s: Space, kept: SavedSpace, view: View) {
 /// entries name, so those who leave are still named by their messages.
 function notePeople(s: Space) {
   const kept = saved?.spaces[s.key];
-  const members = s.screen.view?.community?.members.map(({ id, name, address }) => ({ id, name, address })) ?? [];
+  const members = s.screen.view?.community?.members.filter((m) => m.named).map(({ id, name }) => ({ id, name })) ?? [];
   const noted = JSON.stringify(members);
   if (!kept || !s.session || members.length === 0 || s.noted === noted) return;
   s.noted = noted;
@@ -6347,9 +6293,9 @@ function notePeople(s: Space) {
   const log = JSON.parse(s.session.audit()) as AuditEntry[];
   for (const id of new Set(log.flatMap((e) => (e.target ? [e.author, e.target] : [e.author])))) {
     const name = nameOf(s.session, id);
-    if (name !== null) people[id] = { ...people[id], name };
+    if (name !== null) people[id] = { name };
   }
-  for (const { id, name, address } of members) people[id] = { name, address };
+  for (const { id, name } of members) people[id] = { name };
   if (JSON.stringify(people) === JSON.stringify(kept.people)) return;
   kept.people = people;
   void persist();
@@ -6488,7 +6434,7 @@ function rootKnown(key: string): string | null {
 /// Joins a conversation a friend invited this account to. A direct one is
 /// the one with them from then on, but for one that is replaced already.
 /// `sentAt`: when the invite was sent, by their clock.
-function joinConversation(from: FriendEntry, invite: Record<string, unknown>, sentAt: number) {
+function joinConversation(from: FriendEntry, invite: Record<string, unknown>, told: Told | null, sentAt: number) {
   if (!saved) return;
   const host = saved.home;
   const space = String(invite.space);
@@ -6507,7 +6453,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
   // conversation there is as the one with them.
   const friend = present(saved.friends).find((f) => f.identity === from.identity);
   const stays = kind === "direct" && !!friend?.dm && friend.dm !== key && sentAt < (friend.invitedAt ?? 0);
-  const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
+  const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root, ...(told?.namesKey ? { names: told.namesKey } : {}) });
   const kept = saved.spaces[key];
   // One being founded here goes on with that: the invite would take the place
   // of what only it can finish.
@@ -6528,7 +6474,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
   }
   if (!kept) {
     saved.spaces[key] = { snapshot: null, intent, invites: [], ...(kind === "direct" ? timerForNew() : {}) };
-    listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
+    listConversation({ conversation: key, host, space, kind, name: kind === "group" ? thingNamed(told?.title) : "", root: String(invite.root) });
   }
   if (stays) replaceDirect(key, from);
   else if (kind === "direct") setFriend(from.identity, { dm: key, invitedAt: sentAt });
@@ -6545,12 +6491,9 @@ function replaceDirect(key: string, friend: FriendEntry) {
   replaceConversation(key, friend.name);
 }
 
-/// The name an invite gives a conversation: none for a sealed placeholder,
-/// so its title comes from its members until the log's name opens.
-function listedName(name: unknown): string {
-  const text = String(name ?? "");
-  return SEALED_PLACEHOLDERS.includes(text) ? "" : text;
-}
+/// What a group is called that an invite gives: "" for none, so its title comes
+/// from its members until the log's name opens.
+const thingNamed = (title = "") => (visible(title) && !SEALED_PLACEHOLDERS.includes(title) ? thingName(title) : "");
 
 /// A conversation's call, from its view: the server's word on who is in
 /// its text channel's call.
@@ -6558,7 +6501,7 @@ function conversationCall(view: View | null): ConversationCall | null {
   const community = view?.community;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
   if (!view || !community || !channel || channel.voice.length === 0) return null;
-  const names = new Map(community.members.map((m) => [m.id, shownName(m)]));
+  const names = new Map(community.members.map((m) => [m.id, m.name]));
   // Those blocked come last, and a call with no one else doesn't ring.
   const ignored = (id: string) => Number(blocked().has(id));
   const others = [...new Set(channel.voice.map((p) => p.identity))]
@@ -6567,7 +6510,7 @@ function conversationCall(view: View | null): ConversationCall | null {
   return {
     channel: channel.id,
     names: others.map((id) => names.get(id) ?? "Someone"),
-    address: community.members.find((m) => m.id === others[0])?.address,
+    first: others[0],
     mine: channel.voice.some((p) => p.identity === view.me),
     startedAt: others.length > 0 && others.every(ignored) ? null : channel.callStarted,
     canConnect: channel.canConnect,
@@ -6683,7 +6626,6 @@ function homeScreen(): HomeScreen | null {
     friends: shownFriends().map((f) => ({
       identity: f.identity,
       hex: hexOf(f.identity),
-      address: f.address,
       name: f.name,
       conversation: f.dm ?? null,
       waiting: waiting.has(f.identity),
@@ -6695,7 +6637,7 @@ function homeScreen(): HomeScreen | null {
       .filter(([identity]) => !present(saved!.friends).some((f) => f.identity === identity))
       .map(([identity, a]) => ({
       identity,
-      address: a.address,
+      hex: hexOf(identity),
       name: a.name,
       waiting: waiting.has(identity),
     })),
@@ -6713,8 +6655,9 @@ function homeScreen(): HomeScreen | null {
     }),
     conversation,
     devices: devices(saved),
+    hex: ownInfo(saved).hex,
     address: addressOf(saved),
-    displayName: ownInfo(saved).displayName,
+    name: ownName(saved),
     passwordChanged: accountChange(saved, "password"),
     newSignIns: accountChange(saved, "sign-in"),
     renewalDue: renewalDue(),
@@ -6731,33 +6674,33 @@ function homeScreen(): HomeScreen | null {
 
 // -- Friends and the inbox ------------------------------------------------------
 
-/// What this account's server publishes of `name`, for `account` an account's
-/// id. Throws where it doesn't
-/// answer. `fresh`: past every cache.
-async function published(what: "id" | "account" | "profile", name: string, fresh = false): Promise<Response> {
-  return fetch(`/.well-known/moose/${what}/${encodeURIComponent(name)}`, {
-    cache: what !== "id" ? "no-store" : fresh ? "reload" : "default",
+/// What this account's server publishes of the account `id`. Throws where it
+/// doesn't answer.
+async function published(what: "account" | "profile", id: string): Promise<Response> {
+  return fetch(`/.well-known/moose/${what}/${encodeURIComponent(id)}`, {
+    cache: "no-store",
     signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
   });
 }
 
-/// The person a friend link names. It holds their account, so no other will do.
-async function friendAt({ host, name, key }: FriendLink): Promise<Found> {
-  const address = `${name}@${serverName(host)}`;
-  const found = await answerOf(address, true);
-  if (found.identity !== key) {
-    throw new Problem(`This link is for another account than ${domainOf(address)} gives for ${address}. Ask for a new link another way, not through that server.`);
-  }
-  return found;
+/// The person the friend link `text` names, by what it says they are called.
+async function friendAt(text: string): Promise<Found> {
+  const link = parseFriendLink(typedUrl(text));
+  if (!link) throw new Problem(`That isn't a friend link. They look like ${location.origin}/friend#…, and your friend finds theirs under Friends.`);
+  if (link.host !== saved!.home) throw new Problem("That person is on another server. Make an account there to write to them.");
+  const there = await newestOf(link.id);
+  if (there.is === "away") throw new Problem(NOT_REACHED);
+  if (there.is !== "here" || !there.signsIn) throw new Problem("Nobody here has that friend link any more. Ask for a new one.");
+  return { identity: link.id, hex: hexOf(link.id), name: personName(link.name || "Someone") };
 }
 
 /// Makes `who` a friend. When the two asked each other, or one answered the
 /// other, whoever accepted starts the direct conversation: with crossed
 /// requests the one of the higher id.
-async function befriend(who: { identity: string; address: string; name: string }, iAsked: boolean) {
+async function befriend(who: Pick<Found, "identity" | "name">, iAsked: boolean) {
   if (!saved) return;
   await allow(who.identity, true);
-  setFriend(who.identity, { address: who.address, name: who.name });
+  setFriend(who.identity, { name: who.name });
   delete saved.asked[who.identity];
   if (!iAsked && !saved.dmsToStart.includes(who.identity)) saved.dmsToStart.push(who.identity);
   await persist();
@@ -7002,6 +6945,9 @@ function replaceConversation(key: string, name?: string) {
   push();
 }
 
+/// What an inbox item says to this account alone; null where that doesn't open.
+type Told = { name: string; namesKey: string | null; title: string };
+
 let inboxing: Promise<void> = Promise.resolve();
 
 /// Reads this account's inbox and handles what can be handled at once:
@@ -7034,6 +6980,7 @@ async function inboxOnce() {
     sentAt: number;
     recipient: string;
     kind: Record<string, unknown> & { type: string };
+    told: Told | null;
   };
   // Answers and invites from people this account knows come first;
   // strangers' requests, about whom the server must be asked, after.
@@ -7044,7 +6991,7 @@ async function inboxOnce() {
     for (const { id, item } of items) {
       let opened: Opened;
       try {
-        opened = JSON.parse(open_inbox_item(item)) as Opened;
+        opened = JSON.parse(open_inbox_item(item, keysOf(saved).secrets)) as Opened;
       } catch {
         drop(id, false);
         continue;
@@ -7072,16 +7019,17 @@ async function inboxOnce() {
         continue;
       }
       // It counts only where a device of the sender's account signed it.
-      const who = await sentBy(item, opened.sender, opened.senderHex);
-      if (who === "away") waits = true;
-      if (who === "away") continue;
-      if (!who) {
+      const isTheirs = await isBySender(item, opened.sender, opened.senderHex);
+      if (isTheirs === "away") waits = true;
+      if (isTheirs === "away") continue;
+      if (!isTheirs) {
         drop(id, false);
         continue;
       }
+      const who = senderOf(opened);
       if (type === "friendRequest") {
         // Asked each other, or asked again by a friend: answer it.
-        enqueue(who.address, who.identity, { type: "friendAccept" });
+        enqueue(who.name, who.identity, { type: "friendAccept" });
         if (!friend) await befriend(who, me.hex < who.hex);
       } else if (type === "friendAccept") {
         // From a friend, it may have been taken before and not saved.
@@ -7091,13 +7039,13 @@ async function inboxOnce() {
         // answers too.
         if (!friend) {
           await allow(who.identity, true);
-          setFriend(who.identity, { address: who.address, name: who.name });
+          setFriend(who.identity, { name: who.name });
           // A direct invite is the conversation with them; after a group
           // invite the answer still says who starts it, so the ask is kept.
           if (opened.kind.kind !== "group") delete saved.asked[who.identity];
           await persist();
         }
-        joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind, opened.sentAt);
+        joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind, opened.told, opened.sentAt);
       }
       drop(id, true);
     }
@@ -7112,12 +7060,12 @@ async function inboxOnce() {
   // Shown only once it is known whose device signed it; until then it waits,
   // unseen. Each is asked about by itself.
   const asked = strangers.map(async ({ id, item, opened }) => {
-    const who = await sentBy(item, opened.sender, opened.senderHex);
-    if (who === "away") waits = true;
-    else if (!who) await account("DELETE", `/v1/inbox/${id}`).catch(() => null);
+    const isTheirs = await isBySender(item, opened.sender, opened.senderHex);
+    if (isTheirs === "away") waits = true;
+    else if (!isTheirs) await account("DELETE", `/v1/inbox/${id}`).catch(() => null);
     // Answered, or gone from the inbox, meanwhile; or shown already.
     else if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
-      setRequests([...requests, { id, ...who, sentAt: opened.sentAt }].sort((a, b) => a.id - b.id));
+      setRequests([...requests, { id, ...senderOf(opened), sentAt: opened.sentAt }].sort((a, b) => a.id - b.id));
       push();
     }
   });
@@ -7129,6 +7077,13 @@ async function inboxOnce() {
     inboxTimer = waits ? setTimeout(() => void syncInbox(), ASK_AGAIN_MS) : null;
   });
 }
+
+/// Who sent an item, by what they say they are called.
+const senderOf = ({ sender, senderHex, told }: { sender: string; senderHex: string; told: Told | null }): Found => ({
+  identity: sender,
+  hex: senderHex,
+  name: personName(told?.name ?? ""),
+});
 
 /// The strangers' requests that the inbox held when last read, by its ids,
 /// without those answered since.
@@ -7147,15 +7102,17 @@ function retryAfter(tries: number): number {
   return tries <= 1 ? 10_000 : tries === 2 ? 60_000 : 300_000;
 }
 
-/// Keeps an item for the inbox of `address` until it is delivered.
-function enqueue(address: string, recipient: string, kind: Record<string, unknown>) {
+/// Keeps an item for the inbox of `recipient`, called `name` here, until it is
+/// delivered. `told`: as in `OutboxItem`.
+function enqueue(name: string, recipient: string, kind: Record<string, unknown>, told?: OutboxItem["told"]) {
   if (!saved) return;
   const now = Date.now();
   saved.outbox.push({
     id: b64(crypto.getRandomValues(new Uint8Array(16))),
-    address,
+    name,
     recipient,
     kind,
+    ...(told ? { told } : {}),
     firstAt: now,
     nextAt: now,
     tries: 0,
@@ -7195,8 +7152,8 @@ async function flushOnce() {
     if (outcome !== "delivered" && outcome !== "dropped") {
       homeNotice =
         outcome === "retry"
-          ? `Nothing could be delivered to ${item.address} for a week, so ${APP} stopped trying.`
-          : `Couldn't deliver to ${item.address}: ${outcome.refused}`;
+          ? `Nothing could be delivered to ${item.name} for a week, so ${APP} stopped trying.`
+          : `Couldn't deliver to ${item.name}: ${outcome.refused}`;
     }
   }
   await persist();
@@ -7209,10 +7166,16 @@ async function flushOnce() {
 /// then it is dropped, however long it waited.
 async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "dropped" | "retry" | { refused: string }> {
   if (!saved || !hears(item.recipient)) return "dropped";
-  const body = { item: inbox_item(ownInfo(saved).id, keysOf(saved).deviceSeed, item.id, item.recipient, Date.now(), JSON.stringify(item.kind)) };
+  // What they alone read is sealed to the newest keys of their account.
+  const there = await newestOf(item.recipient);
+  if (!saved) return "dropped";
+  if (there.is === "away") return "retry";
+  if (there.is !== "here" || !there.signsIn) return { refused: "They have no account here any more." };
+  const told = JSON.stringify({ ...item.told, name: ownName(saved) });
+  const body = { item: inbox_item(ownInfo(saved).id, keysOf(saved).deviceSeed, item.id, there.account, Date.now(), JSON.stringify(item.kind), told) };
   let response: Response;
   try {
-    response = await fetch(`/v1/inbox/${encodeURIComponent(item.address.slice(0, item.address.lastIndexOf("@")))}`, {
+    response = await fetch(`/v1/inbox/${encodeURIComponent(item.recipient)}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -7438,7 +7401,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "status" | "strict" | "keyasks";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "status" | "strict" | "keyasks" | "called";
 
 /// What is in `given`, the account's vault as its home gave it just now.
 function noteVault(given: Vault | null): OpenedVault | null {
@@ -7452,7 +7415,7 @@ function noteVault(given: Vault | null): OpenedVault | null {
 /// In the order a reading takes them: the conversations first, as one another
 /// device took off the list is deleted here however soon this page closes
 /// again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["conversations", "friends", "verified", "blocked", "places", "status", "strict", "keyasks"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["conversations", "friends", "verified", "blocked", "places", "status", "strict", "keyasks", "called"];
 
 const ENTRY_KEY: Record<VaultList, string> = {
   servers: "server",
@@ -7464,6 +7427,7 @@ const ENTRY_KEY: Record<VaultList, string> = {
   status: "kind",
   strict: "choice",
   keyasks: "id",
+  called: "id",
 };
 
 /// Two copies of a list in one.
@@ -7708,6 +7672,9 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     strictChanged(before);
   } else if (item === "keyasks") {
     saved.keyasks = JSON.parse(merged) as KeyAskEntry[];
+  } else if (item === "called") {
+    saved.called = JSON.parse(merged) as CalledEntry[];
+    ownNameCame();
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -7739,17 +7706,12 @@ function openListed() {
 
 // -- Where the account stands at its home -------------------------------------
 
-/// Whether the home has this account, by its id.
-const accountHere = async (): Promise<AtHome["is"]> => (saved ? signsIn((await atAccountsHome(ownInfo(saved).id)).is) : "away");
-
-/// Whether somebody signs in to this account at the home, which has its steps
-/// if it `is` there: it may have them from a community's log alone.
-async function signsIn(is: AtHome["is"]): Promise<AtHome["is"]> {
-  if (is !== "here" || !saved) return is;
-  const { id, loginName } = ownInfo(saved);
-  const there = await named(loginName).catch(() => undefined);
-  if (there === undefined) return "away";
-  return there && infoOf(there).id === id ? "here" : "none";
+/// Whether somebody signs in to this account at the home, which may have its
+/// steps from a community's log alone.
+async function accountHere(): Promise<AtHome["is"]> {
+  if (!saved) return "away";
+  const there = await atAccountsHome(ownInfo(saved).id);
+  return there.is === "here" && !there.signsIn ? "none" : there.is;
 }
 
 /// How often an account that its home lost is made again there by itself.
@@ -7760,7 +7722,9 @@ async function warnSignedOut() {
   const state = saved;
   if (!state) return;
   // An account that its person deleted is erased here with this.
-  const here = await signsIn(await lookAtHome());
+  await lookAtHome();
+  if (saved !== state) return;
+  const here = await accountHere();
   if (saved !== state) return;
   accountLost = here === "none";
   // Whoever runs the home deleted it: the home knows this device as off it.
@@ -7867,7 +7831,7 @@ async function signedUpAgain() {
     if ("refused" in entered) throw new Problem(entered.says);
     return signedInAgain(entered.token);
   }
-  const profile = profilesRead.get(addressOf(state))?.profile;
+  const profile = profilesRead.get(ownInfo(state).hex)?.profile;
   // An account in no community there was made by open sign-up.
   const open = !serverTab()?.member && (await signupOpen());
   const { token } = await makeAgain(open ? { open: true } : {}).catch((error: unknown) => {
@@ -8423,6 +8387,7 @@ const ITEM_NAMES: Record<string, string> = {
   status: "your status",
   strict: "stricter choices",
   keyasks: "when you were last asked about your recovery key",
+  called: "your name",
   profile: "your profile's key",
 };
 
@@ -8502,46 +8467,28 @@ function admissionBody(admission: Admission) {
     : { invite_code: splitInvite(admission.inviteCode).code };
 }
 
-/// Tries `start` with the user name `from` is or suggests, then with numbered
-/// variants while the name is taken: not one the person `chose`, who picks
-/// another.
-async function withFreeName<T>(from: string, start: (name: string) => Promise<T>, chose = false): Promise<[string, T]> {
-  const first = user_name(from);
-  const base = first.slice(0, 26).replace(/[._-]+$/, "");
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const name = attempt === 0 ? first : `${base}${Math.floor(1000 + Math.random() * 9000)}`;
-    try {
-      return [name, await start(name)];
-    } catch (error) {
-      // 409 is a taken name; the same code with 403 is an invite that no
-      // longer works, which no other name fixes.
-      if (!(error instanceof Problem) || error.status !== 409) throw error;
-      if (chose) throw new Problem(`Someone here already signs in as ${name}. Choose another name.`);
-    }
-  }
-  throw new Problem("Couldn't find a free user name. Try a different name.");
-}
-
-/// A new account named `name`: its steps, what its home is to keep for it, and
-/// what this device does. `wanted`: the name it was to have. `made` and
-/// `vaultKey` are what its password came with.
+/// A new account that signs in as `loginName`: its steps, what its home is to
+/// keep for it, and what this device does. `made` and `vaultKey` are what its
+/// password came with.
 function newAccount(
-  { displayName, admission, communityName }: Extract<Request, { op: "passwordRegister" }>,
-  [name, wanted]: [string, string],
+  { name, admission, communityName }: Extract<Request, { op: "passwordRegister" }>,
+  loginName: string,
   { upload, exportKey, wrapped }: PasswordMade,
   vaultKey: string,
 ) {
   const host = location.host;
-  const given = { loginName: name, displayName, label: deviceLabel(), browser: true, vaultKey, exportKey, upload, wrapped };
+  const given = { label: deviceLabel(), browser: true, vaultKey, exportKey, upload, wrapped };
   const made = JSON.parse(new_account(JSON.stringify(given), Date.now())) as Keys & { id: string; recovery: string; wraps: Wraps };
   const addedAt = Date.now();
   // An open sign-up joins no community, so its list starts empty.
   const list = "open" in admission ? [] : [{ server: host, addedAt }];
+  const called: CalledEntry[] = [{ id: "own", name: asName(name), addedAt }];
   const lastRenewal = { record: upload, wraps: made.wraps };
   const texts = {
     secrets: JSON.stringify({ secrets: made.secrets, keys: {} }),
     "last-renewal": JSON.stringify(lastRenewal),
     servers: JSON.stringify(list),
+    called: JSON.stringify(called),
   };
   let intent: unknown = {};
   let inviteLink: string | null = null;
@@ -8558,6 +8505,8 @@ function newAccount(
   const keys: Keys = { account: made.account, secrets: made.secrets, deviceSeed: made.deviceSeed };
   const state: Saved = {
     home: host,
+    loginName,
+    called,
     identity: JSON.stringify(keys),
     lastRenewal,
     // Without a community, the server is only signed in to, for the inbox and
@@ -8577,7 +8526,6 @@ function newAccount(
     wrote: false,
     // The password was chosen here.
     keyStore: true,
-    ...(name === wanted ? {} : { nameTaken: wanted }),
     ...socialDefaults(),
   };
   const account = { steps: made.account, vault: sealItems(vaultKey, wholeVault(texts, { steps: 0 })), wraps: made.wraps };
@@ -8586,7 +8534,7 @@ function newAccount(
 
 // -- Profiles ----------------------------------------------------------------
 
-startProfiles({ verified, vault, authed });
+startProfiles({ vault, authed });
 startSignIns({
   ready: () => readyForAccount(),
   finish: finishAccount,
@@ -8602,8 +8550,8 @@ startSignIns({
 });
 startLinking({ seen: vaultSeen, again: signedInAgain });
 
-/// Saves this account's profile, sealed, at its home, and its display
-/// name in a step of it.
+/// Saves this account's profile, sealed, at its home, and what its person is
+/// called.
 async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
   if (!saved?.token) throw new Problem("Sign in again on this device to change your profile.");
   const status = request.status.trim();
@@ -8614,7 +8562,7 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
   if (picture && (picture.length > PROFILE_PICTURE_MAX || !PROFILE_PICTURE_TYPES.includes(request.pictureType ?? ""))) {
     throw new Problem("Use a smaller picture.");
   }
-  await rename(request.displayName.trim());
+  await setOwnName(request.name);
   if (!saved) return;
   // A newer profile replaces one that waits to be stored again.
   if (saved.profileToStore) {
@@ -9351,6 +9299,13 @@ function invitesOf(c: Conn): Invite[] {
   return invites.map((i) => ({ ...i, link: i.link && way.linkFor(i.link) }));
 }
 
+/// What the person is asked their password for, for `action`.
+function graveKind(action: Action): GraveKind {
+  if (action.kind === "offerCommunity") return "offer";
+  if (action.kind === "nameDeputy") return action.member ? "deputy" : "noDeputy";
+  return "power";
+}
+
 /// What removing someone from `c`'s community is done with (removal.ts).
 function handsOn(c: Conn): Hands {
   let failures = c.screen.failures;
@@ -9451,7 +9406,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = connAt(request.where);
       const s = c ? null : findSpace(request.where);
       const members = (c ?? s)?.screen.view?.community?.members ?? [];
-      return Object.fromEntries(members.map((m) => [m.id, { name: shownName(m), address: m.address }]));
+      return Object.fromEntries(members.map((m) => [m.id, { name: m.name }]));
     }
     case "init": {
       stepAsked = request.step;
@@ -9595,12 +9550,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       return null;
     }
-    case "hasAccount": {
-      for (const name of namesHere(request.name)) {
-        if (await named(name)) return name;
-      }
-      return null;
-    }
     case "eraseDevice": {
       await stopAll();
       await dropMended(store?.leaves().signIn);
@@ -9681,29 +9630,31 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
-    case "userName":
-      return user_name(request.typed);
     case "passwordRegister": {
-      const problem = await passwordProblem(request.password, [request.displayName, request.name ?? ""]);
+      if (!asName(request.name)) throw new Problem("Say what people should call you.");
+      const name = login_name(request.loginName);
+      if (!name) {
+        throw new Problem("A sign-in name has 1 to 32 letters, digits, dots, dashes or underscores, and starts and ends with a letter or digit.");
+      }
+      const problem = await passwordProblem(request.password, [request.name, name]);
       if (problem) throw new Problem(problem);
       await roomForAccount();
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
-        const wanted = request.name ?? request.displayName;
-        const [name, started] = await withFreeName(
-          wanted,
-          (name) =>
-            api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
-              name,
-              request: registration.request,
-              ...admissionBody(admission),
-            }),
-          request.name !== undefined,
-        );
+        const started = await api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
+          name,
+          request: registration.request,
+          ...admissionBody(admission),
+        }).catch((error: unknown) => {
+          // 409 is a taken name; the same code with 403 is an invite that no
+          // longer works.
+          if (!(error instanceof Problem) || error.status !== 409) throw error;
+          throw new Problem(`Someone here already signs in as ${name}. Choose another name to sign in with.`);
+        });
         const vaultKey = vault_key();
         const finished = JSON.parse(registration.finish(started.response, vaultKey)) as PasswordMade;
-        const made = newAccount(request, [name, user_name(wanted)], finished, vaultKey);
+        const made = newAccount(request, name, finished, vaultKey);
         await readyForAccount();
         // Nobody has seen the code yet: where no answer says whether the
         // account was made, it is told with that.
@@ -10004,9 +9955,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       setVerified(contactKey(request.identity), request.verified);
       return null;
     case "friendLink": {
-      const address = saved && addressOf(saved);
-      if (!address || !me) throw new Problem("Make an account first.");
-      return way.linkFor(friendLink(saved!.home, address.slice(0, address.lastIndexOf("@")), me.identity));
+      if (!saved || !me) throw new Problem("Make an account first.");
+      return way.linkFor(friendLink(saved.home, me.identity, ownName(saved)));
     }
     case "unattach": {
       const u = fileSvc.get(request.id);
@@ -10215,22 +10165,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "addFriend": {
       if (!saved || !me) throw new Problem("Make an account first.");
       homeNotice = null;
-      const link = parseFriendLink(typedUrl(request.address));
-      const who = link ? await friendAt(link) : await lookUp(request.address);
-      if (who.identity === me.identity) throw new Problem("That's your own address.");
-      if (request.identity && who.hex !== request.identity) {
-        throw new Problem(`${who.address} belongs to someone else. Ask them for their address and add it under Friends.`);
-      }
+      const who = "link" in request ? await friendAt(request.link) : { identity: contactKey(request.identity), hex: request.identity, name: request.name };
+      if (who.identity === me.identity) throw new Problem("That's your own friend link.");
       if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings › Privacy and security.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);
       }
       const theirs = requests.find((r) => r.identity === who.identity);
-      if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true, anyway: request.anyway });
-      nobodyElse(who, request.anyway === true);
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true });
       await allow(who.identity, false);
-      saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
-      enqueue(who.address, who.identity, { type: "friendRequest" });
+      saved.asked[who.identity] = { name: who.name, at: Date.now() };
+      enqueue(who.name, who.identity, { type: "friendRequest" });
       push();
       return null;
     }
@@ -10240,9 +10185,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!request_) throw new Problem("That request was already answered.");
       if (request_.hex !== request.identity) throw new Problem("That is another request by now. Look at your requests again.");
       if (request.accept) {
-        nobodyElse(await lookUp(request_.address), request.anyway === true);
         await befriend(request_, false);
-        enqueue(request_.address, request_.identity, { type: "friendAccept" });
+        enqueue(request_.name, request_.identity, { type: "friendAccept" });
       }
       await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
@@ -10261,7 +10205,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "block":
-      await block(request.identity, request.name, request.address);
+      await block(request.identity, request.name);
       return null;
     case "unblock":
       await unblock(request.identity);
@@ -10401,12 +10345,24 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         push();
         return false;
       }
-      const { failures } = c.screen;
-      c.session!.act(JSON.stringify(request.action), Date.now());
-      after(c);
-      push();
-      return c.screen.failures === failures;
+      const action = JSON.stringify(request.action);
+      const acts = (by: Opens = {}) => {
+        const { failures } = c.screen;
+        c.session!.act(action, Date.now(), by.exportKey, by.recovery);
+        after(c);
+        push();
+        return c.screen.failures === failures;
+      };
+      if (!c.session!.takes_approval(action)) return acts();
+      const acted = await withWay(graveKind(request.action), (by) => {
+        if (shown(on) !== c) throw new Problem("The connection was made anew meanwhile. Nothing was changed. Try again.");
+        return !cantTake(c) && acts(by);
+      });
+      return acted?.done ?? false;
     }
+    case "way":
+      wayAnswered(request.id, request.way);
+      return null;
     case "answerSigned":
     case "removeUnopened": {
       const c = shown(on);
@@ -10417,11 +10373,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return done;
     }
     case "startOver": {
-      const at = sessionOf(request.where);
-      const starts = at?.session.start_over(request.id, request.done) ?? false;
-      at?.flush();
-      push();
-      return starts;
+      const started = await withWay("startOver", ({ exportKey, recovery }) => {
+        const at = sessionOf(request.where);
+        const starts = at?.session.start_over(request.id, request.done, exportKey, recovery) ?? false;
+        at?.flush();
+        push();
+        return starts;
+      });
+      return started && started.done;
     }
     case "hostState":
       await askHost(request.wish);
@@ -10469,23 +10428,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       target.flush();
       push();
       return null;
-    }
-    case "offerCommunity": {
-      const c = shown(on);
-      const { failures } = c.screen;
-      const recovery = request.recovery.trim() || unsavedRecovery();
-      if (!recovery) throw new Problem("Enter your recovery key.");
-      if (cantTake(c)) return false;
-      const action = { kind: "offerCommunity", member: request.member, recovery };
-      try {
-        c.session!.act(JSON.stringify(action), Date.now());
-      } catch (error) {
-        throw new Problem(error instanceof Error ? error.message : String(error));
-      }
-      c.screen.notice = null;
-      after(c);
-      push();
-      return c.screen.failures === failures;
     }
     case "report": {
       const c = shown(on);
@@ -10668,14 +10610,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!(await way.isHidden()) || !way.door) return null;
       const link = way.linkFor(`${location.origin}/`);
       return { link, qr: qr_svg(link) };
-    }
-    case "renamedRead": {
-      if (saved?.nameTaken) {
-        delete saved.nameTaken;
-        await persist();
-      }
-      push();
-      return null;
     }
     case "recoveryOpen":
       return await openRecovery(request.password);

@@ -69,15 +69,15 @@ async fn too_many_steps_a_day_without_a_way_are_refused_and_a_renewal_is_not() {
     let (http, token) = (&here.http, ada.token.clone());
     // Their phone was the first.
     for n in 2..=20 {
-        ada.laptop.rename(&format!("Ada {n}"));
-        let sent = send_newest(http, &token, &ada.laptop, &[]).await;
+        ada.laptop.step();
+        let sent = send_newest(http, &token, &ada.laptop, &ada.laptop.passing()).await;
         assert_eq!(sent.status, 204, "{n}: {sent:?}");
     }
     let bob = here.member().await;
     let laptop = &ada.laptop;
-    let more = laptop.draft(&laptop.device, None, |draft| draft.display_name("More"));
+    let another = laptop.draft(&laptop.device, None, |draft| more(draft, laptop));
     for door in [Door::Steps, Door::Give, Door::SignIn, Door::Entry] {
-        let done = here.brought(door, &bob, &ada.laptop, &more).await;
+        let done = here.brought(door, &bob, &ada.laptop, &another).await;
         let code = refused("RATE_LIMITED");
         assert_eq!(done, code, "{door:?}");
     }
@@ -88,7 +88,7 @@ async fn too_many_steps_a_day_without_a_way_are_refused_and_a_renewal_is_not() {
     // What a way approves isn't counted, and what it doesn't still is.
     let laptop = &ada.laptop;
     let way = same_key(&laptop.password);
-    let change = |draft: StepDraft| draft.display_name("More");
+    let change = |draft: StepDraft| more(draft, laptop);
     let refusal = laptop.draft(&laptop.device, None, change);
     let taken = laptop.draft(&laptop.device, Some(&way), change);
     let done = here.brought(Door::Steps, &bob, laptop, &refusal).await;

@@ -1,6 +1,8 @@
 //! Conversations whose members go by masks ([`super::super::masks`]).
 
+use super::super::beginning::beginnings;
 use super::*;
+use crate::community::Word;
 use crate::community::masks::MAX_MASK_KEYS;
 use crate::community::parted::Lacked;
 
@@ -99,13 +101,16 @@ fn a_mask_speaks_by_the_keys_it_lists() {
 fn only_the_root_changes_devices() {
     let (log, owner, alice) = two();
     let (phone, other) = (SigningKey::generate(), SigningKey::generate());
-    let refused = Err(EntryError::NotApproved);
     for root in [None, Some(&owner.root), Some(&alice.key), Some(&other)] {
         for change in [
             adds(&log, &alice, &[&phone]),
             removes(&[], Some(&other)),
             removes(&[&alice.key], None),
         ] {
+            let refused = Err(match root {
+                None => EntryError::NeedsSecond,
+                Some(_) => EntryError::NotAWay,
+            });
             assert_eq!(judged(&log, &alice, &alice.key, root, change), refused);
         }
     }
@@ -125,10 +130,25 @@ fn only_the_root_changes_devices() {
         Err(EntryError::BadSignature)
     );
     log.state.clone().apply(&signed).unwrap();
+    // And for this conversation: it names the founding entry.
+    let change = adds(&log, &alice, &[&phone]);
+    let elsewhere = sign_approved(
+        Signer {
+            account: alice.mask,
+            device: &alice.key,
+        },
+        Some((&alice.root, &[9; 32])),
+        log.state.head_sequence + 1,
+        Some(log.state.head_hash),
+        log.time + 10,
+        change,
+        None,
+    );
+    assert!(is_invalid(log.state.clone().apply(&elsewhere).map(|_| ())));
     // Nothing else takes one.
     let leave = PbChange::Leave(pb::Leave {});
     let by_root = judged(&log, &alice, &alice.key, Some(&alice.root), leave);
-    assert_eq!(by_root, refused);
+    assert_eq!(by_root, Err(EntryError::NotAWay));
 }
 
 #[test]
@@ -172,7 +192,7 @@ fn a_mask_brings_a_new_root_when_it_takes_another_key_off() {
     let more = adds(&log, &alice, &[&tablet]);
     assert_eq!(
         judged(&log, &alice, &alice.key, root, more.clone()),
-        Err(EntryError::NotApproved)
+        Err(EntryError::NotAWay)
     );
     judged(&log, &alice, &alice.key, Some(&next), more).unwrap();
     Community::replay(&log.entries).unwrap();
@@ -333,11 +353,11 @@ fn mask_entry_in_a_community_is_refused() {
         change.root = joiner.id().to_vec();
         let refused = log.try_by(&joiner, PbChange::Join(change)).map(|_| ());
         assert!(is_invalid(refused));
-        // Nor does anything there take a second signature.
+        // Nor does a key approve anything there that is no way of an account.
         log.time += 10;
         let signed = sign_approved(
             owner.signer(),
-            Some(&owner.password),
+            Some((&SigningKey::generate(), &log.state.root_hash)),
             log.state.head_sequence + 1,
             Some(log.state.head_hash),
             log.time,
@@ -345,7 +365,7 @@ fn mask_entry_in_a_community_is_refused() {
             None,
         );
         let refused = log.state.apply(&signed).map(|_| ());
-        assert_eq!(refused, Err(EntryError::NotApproved));
+        assert_eq!(refused, Err(EntryError::NotAWay));
     }
 }
 
@@ -356,6 +376,10 @@ fn account_entry_in_a_conversation_is_refused() {
     let mut joins = log.joining(&owner, &Masked::new());
     if let PbChange::Join(c) = &mut joins {
         c.steps = person.state.signed();
+    }
+    let mut named = log.joining(&owner, &Masked::new());
+    if let PbChange::Join(c) = &mut named {
+        c.sealed_name = vec![1; SEALED_OWN_NAME];
     }
     let invites = |change: fn(&mut pb::CreateInvite)| {
         let mut invite = pb::CreateInvite {
@@ -369,7 +393,16 @@ fn account_entry_in_a_conversation_is_refused() {
     for change in [
         steps(&person, 0),
         take_over(&person),
+        deputy(Some(alice.mask)),
+        deputy(None),
         joins,
+        named,
+        // What somebody is called is in the proof.
+        PbChange::SetNickname(pb::SetNickname {
+            member: alice.mask.to_vec(),
+            nickname: PLACEHOLDER.into(),
+            sealed_nickname: vec![1; SEALED_OWN_NAME],
+        }),
         // It would name whom it is for, or let the server use the code.
         invites(|c| c.invitee = SigningKey::generate().public().to_vec()),
         invites(|c| c.code_key.clear()),
@@ -384,6 +417,61 @@ fn account_entry_in_a_conversation_is_refused() {
         }
     }
     judged(&log, &owner, &owner.key, None, invites(|_| {})).unwrap();
+}
+
+/// No password is asked for where members go by masks: its key would name the
+/// account. Where they go by accounts it is, in a conversation too.
+#[test]
+fn mask_gives_rights_without_a_password_and_an_account_does_not() {
+    let all = PbChange::EditRole(pb::EditRole {
+        role: EVERYONE,
+        permissions: Some(Permissions::MANAGE_SERVER.0),
+        ..Default::default()
+    });
+    let (log, owner, alice) = two();
+    assert!(!log.state.needs_second(&owner.mask, &all, log.time + 10));
+    judged(&log, &owner, &owner.key, None, all.clone()).unwrap();
+    // Nor does the root stand in for one.
+    let by_root = judged(&log, &owner, &owner.key, Some(&owner.root), all.clone());
+    assert_eq!(by_root, Err(EntryError::NotAWay));
+    assert!(judged(&log, &alice, &alice.key, None, all.clone()).is_err());
+    let person = Person::new();
+    for kind in [
+        pb::SpaceKind::Community,
+        pb::SpaceKind::Group,
+        pb::SpaceKind::Direct,
+    ] {
+        let mut log = Log::found_kind(&person, kind);
+        assert!(log.state.mask_space().is_none());
+        let plain = log.try_with(&person, None, all.clone()).map(|_| ());
+        assert_eq!(plain, Err(EntryError::NeedsSecond));
+    }
+}
+
+/// Of a log put back to an older state its founder says that it counts, by a key
+/// that the others know as theirs.
+#[test]
+fn a_mask_says_that_a_log_counts_by_a_key_that_is_still_theirs() {
+    let (mut log, owner, _) = two();
+    let phone = SigningKey::generate();
+    let change = adds(&log, &owner, &[&phone]);
+    log.try_masked(&owner.mask, &owner.key, Some(&owner.root), change)
+        .unwrap();
+    let base = log.clone();
+    let parted = log.state.head_sequence;
+    let change = removes(&[&phone], Some(&SigningKey::generate()));
+    log.try_masked(&owner.mask, &owner.key, Some(&owner.root), change)
+        .unwrap();
+    let says = |key: &SigningKey| {
+        let mut there = base.clone();
+        let lost = &log.entries[base.entries.len()..];
+        let anew = PbChange::NewBeginning(beginnings(parted, lost).remove(0));
+        there.try_masked(&owner.mask, key, None, anew).unwrap();
+        let since = &there.entries[base.entries.len()..];
+        log.state.word_on(&there.state, since)
+    };
+    assert!(matches!(says(&owner.key), Word::Counts(_)));
+    assert_eq!(says(&phone), Word::NotTheOwner(owner.mask));
 }
 
 #[test]
@@ -405,21 +493,22 @@ fn a_mask_founds_what_it_may() {
             account: owner.mask,
             device: &owner.key,
         };
-        let found = PbChange::Found(found);
-        Community::found(&sign_approved(signer, root, 0, None, 1000, found, None)).map(|_| ())
+        let signed = match root {
+            Some(root) => sign_founding(signer, root, 1000, found),
+            None => sign_entry(signer, 0, None, 1000, PbChange::Found(found)),
+        };
+        Community::found(&signed).map(|_| ())
     };
     let root = Some(&owner.root);
     founds(&|_| {}, root).unwrap();
-    assert_eq!(founds(&|_| {}, None), Err(EntryError::NotApproved));
-    assert_eq!(
-        founds(&|_| {}, Some(&owner.key)),
-        Err(EntryError::NotApproved)
-    );
+    assert_eq!(founds(&|_| {}, None), Err(EntryError::NeedsSecond));
+    assert_eq!(founds(&|_| {}, Some(&owner.key)), Err(EntryError::NotAWay));
     let other = SigningKey::generate().public();
-    let refused: [&dyn Fn(&mut pb::Found); 6] = [
+    let refused: [&dyn Fn(&mut pb::Found); 7] = [
         &|c| c.kind = pb::SpaceKind::Community as i32,
         &|c| c.steps = Person::new().state.signed(),
         &|c| c.names_key_id.clear(),
+        &|c| c.sealed_own_name = vec![1; SEALED_OWN_NAME],
         &|c| c.root = other.to_vec(),
         &|c| c.devices[0].consent.clear(),
         &|c| c.devices.push(c.devices[0].clone()),
@@ -485,6 +574,12 @@ fn a_mask_key_taken_off_stays_off_where_records_part() {
             .takes_device(&alice.mask, &device.public(), Some(other))
     };
     assert!(takes(&alice.key) && !takes(&phone) && !takes(&tablet));
+    // What the root before approved there, or the one that counts, is theirs;
+    // not what another did.
+    let first = base.state.behind(&alice.mask).unwrap();
+    let way = |root: &SigningKey| first.takes_way(&root.public(), 0, Some(here));
+    assert!(way(&alice.root) && way(&next) && !way(&phone));
+    assert!(!here.takes_way(&alice.root.public(), 0, Some(other)));
     // What was only added goes on from either.
     let before = base.state.behind(&alice.mask).unwrap();
     assert!(before.follows(other) && other.follows(before));

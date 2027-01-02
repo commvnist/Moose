@@ -30,16 +30,13 @@ export type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
 const WARN_TRIES = 5;
 const MAX_TRIES = 10;
 
-/// Erases a device that can't be opened, once its home is seen to have the
-/// account: this may be the only device that holds it, after the home was put
-/// back to a backup from before it was made.
+/// Erases a device that can't be opened, once its person says that they are
+/// signed in to the account elsewhere: this may be the only device that holds
+/// it, after the home was put back to a backup from before it was made.
 function EraseDevice({ why, title, onBack }: { why: string; title: string; onBack?: () => void }) {
-  const [name, setName] = useState("");
-  // The home's account of that name, null for none; undefined: not asked yet.
-  const [has, setHas] = useState<string | null | undefined>(undefined);
-  /// The home couldn't be asked, as where it is gone for good.
-  const [unasked, setUnasked] = useState(false);
-  /// They want it gone though the home doesn't have it, or can't say.
+  /// They say that the account opened on another device.
+  const [elsewhere, setElsewhere] = useState(false);
+  /// They want it gone though they can't sign in elsewhere.
   const [forGood, setForGood] = useState(false);
   const asks = useInView(forGood);
   // Where they keep it, the focus goes back to what asked.
@@ -81,86 +78,28 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
       <Logo />
       <h1>{title}</h1>
       <p className="muted">{why}</p>
-      {has === undefined ? (
-        <form
-          className="stack sign-in"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!name.trim()) return;
-            setForGood(false);
-            void run(() =>
-              client.request<string | null>({ op: "hasAccount", name }).then(
-                (is) => (setUnasked(false), setHas(is)),
-                (error: unknown) => {
-                  setUnasked(true);
-                  throw error;
-                },
-              ),
-            );
-          }}
-        >
-          <p className="muted">
-            Don't clear this browser's data yet: your account may be only on this device. First see whether your server
-            has it.
-          </p>
-          <label>
-            <span>Your name here</span>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              autoComplete="username"
-              autoCapitalize="none"
-              spellCheck={false}
-              disabled={busy}
-            />
-          </label>
-          <div className="row">
-            {back}
-            <button type="submit" className="primary" disabled={busy || !name.trim()}>
-              {busy ? "Looking…" : "Look for my account"}
-            </button>
-          </div>
-          {unasked &&
-            allTheSame(
-              "Whether your server has your account couldn't be checked. If that server is gone, or you are sure that you don't need this account any more, you can erase it.",
-            )}
-        </form>
-      ) : has ? (
+      <p className="muted">
+        Don't clear this browser's data yet: your account may be only on this device. First sign in to it in another
+        browser or on another device. Then erasing this one loses only messages kept nowhere else and a recovery key
+        you haven't saved.
+      </p>
+      <label className="check">
+        <input type="checkbox" checked={elsewhere} onChange={(e) => setElsewhere(e.target.checked)} disabled={busy} />
+        <span>I'm signed in to this account somewhere else</span>
+      </label>
+      <div className="row">
+        {back}
+        <button type="button" className="danger" disabled={busy || !elsewhere} onClick={() => void run(erase)}>
+          {busy ? "Erasing…" : "Erase and sign in again"}
+        </button>
+      </div>
+      {!elsewhere && (
         <>
           <p className="muted">
-            Your server has an account named {has}. Before you erase anything, sign in to it in another browser
-            or on another device, to be sure it's yours. Then erasing this one loses only messages kept nowhere else and
-            a recovery key you haven't saved.
+            If your server says there that your name or password is wrong, it may have been put back to a backup from
+            before you had an account. Ask whoever runs it to take that back, and this device can be opened as before.
           </p>
-          <div className="row">
-            {back}
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => void run(erase)}
-            >
-              {busy ? "Erasing…" : "Erase and sign in again"}
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <Notice kind="error">
-            Your server has no account named {name.trim()}. Don't clear this browser's data: it may hold the only copy of
-            your account.
-          </Notice>
-          <p className="muted">
-            If your server was just put back to a backup, ask its owner to take that back. Then this device can be opened
-            as before.
-          </p>
-          <div className="row">
-            {back}
-            <button type="button" disabled={busy} onClick={() => (setForGood(false), setHas(undefined))}>
-              Try another name
-            </button>
-          </div>
-          {allTheSame("If your server was set up anew, or you are sure that you don't need this account any more, you can erase it.")}
+          {allTheSame("If your server is gone or was set up anew, or you are sure that you don't need this account any more, you can erase it.")}
         </>
       )}
       {error && <Notice kind="error">{error}</Notice>}
@@ -190,7 +129,7 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
       }}
     >
       <label>
-        <span>Your name here</span>
+        <span>Sign-in name</span>
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}

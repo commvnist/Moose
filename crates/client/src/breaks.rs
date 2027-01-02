@@ -1019,6 +1019,7 @@ impl World {
                     messages: rows.take(most).cloned().collect(),
                     control_apart: h.ids.is_empty() && which != pb::ControlRows::With,
                     next: 0,
+                    recent_only: false,
                 })
             }
             // Whoever is first answers a request for keys, for a while.
@@ -1130,7 +1131,7 @@ impl World {
                 None
             }
             _ => {
-                who.rename(&format!("The {sequence}th"));
+                who.step();
                 same
             }
         };

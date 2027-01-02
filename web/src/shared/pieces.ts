@@ -138,8 +138,6 @@ export interface AccountInfo {
   /// How many steps it has, and the hash of the last.
   readonly number: number;
   readonly head: string;
-  readonly loginName: string;
-  readonly displayName: string;
   /// Every device it ever had.
   readonly all: readonly AccountDevice[];
   /// Those on it now, the oldest first.

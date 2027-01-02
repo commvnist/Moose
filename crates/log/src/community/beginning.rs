@@ -1,19 +1,19 @@
-//! A new beginning: the owner says that the log counts from here on, though it
+//! A new beginning: the owner, or the deputy they named, says that the log counts from here on, though it
 //! lacks changes made before the server was put back to an older state
 //! ([`pb::NewBeginning`]).
 //!
 //! A server can go back whenever it likes, and so could undo a ban or hand the
 //! community to somebody who lost it. So an app whose own log parts from the
 //! server's goes over to that one only by such a statement, judged by what the
-//! app itself knows ([`Community::word_on`]): who signed it owns the community
-//! in the newest state the app holds, and the statement names that state. It
+//! app itself knows ([`Community::word_on`]): who signed it may say so
+//! in the newest state the app holds, by a device and by a password or recovery
+//! key that are theirs there, and the statement names that state. It
 //! is an entry like any other, so it stands for the one log it is in, and at
 //! one place there.
 //!
 //! What a statement takes to count is asked here alone: in [`begin_anew`] for
 //! every log that holds one, and in [`word_on`] besides for an app whose log
-//! parts. A further signature, or somebody else who may sign, belongs into
-//! [`Community::may_begin_anew`] and [`Community::was_owners`].
+//! parts.
 //!
 //! [`begin_anew`]: Community::begin_anew
 //! [`word_on`]: Community::word_on
@@ -38,16 +38,26 @@ pub struct Begun {
     pub sequence: u64,
     pub by: PublicKey,
     pub device: PublicKey,
+    /// Their password or recovery key, which approved it. Without one no log
+    /// holds it.
+    pub approver: Option<PublicKey>,
     pub at: u64,
     /// The newest entry the signer knew of what this replaces.
     pub replaces: u64,
     /// The last entry that and this log both hold.
     pub parted: u64,
     /// The entries it replaces, as far as this statement names them. None where
-    /// it only says who owns the community.
+    /// it only says who owns the community or is its deputy.
     pub known: BTreeSet<Hash>,
     /// What shows that, there.
     takes: Option<Box<pb::OwnerSince>>,
+}
+
+/// What an owner makes somebody, as [`pb::OwnerSince`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    Owner,
+    Deputy,
 }
 
 /// What the owner said of a state this app holds.
@@ -58,8 +68,9 @@ pub enum Word {
     Counts(Begun),
     /// The owner said that it counts, without all that this app knows.
     KnewLess(PublicKey),
-    /// Somebody said so who isn't the owner by what this app knows, or by a
-    /// device that isn't theirs any more.
+    /// Somebody said so who is neither the owner nor their deputy by what this
+    /// app knows, or by a device, a password or a recovery key that isn't theirs
+    /// any more.
     NotTheOwner(PublicKey),
 }
 
@@ -73,7 +84,7 @@ impl Community {
     pub fn may_begin_anew(&self, who: &PublicKey) -> bool {
         match self.kind {
             SpaceKind::Direct => self.is_member(who),
-            _ => self.acts_as_owner(who),
+            _ => self.acts_as_owner(who) || self.deputy == Some(*who),
         }
     }
 
@@ -104,66 +115,90 @@ impl Community {
         {
             return Err(wrong);
         }
-        match &c.owner_since {
+        let becomes = match &c.owner_since {
             Some(since) => {
                 let lost = c.parted_sequence + 1..=c.replaces_sequence;
-                if !self.handed_to(&cx.author, since, Some(lost), cx.time) {
-                    return Err(EntryError::Invalid(
-                        "nothing shows that the owner handed you the community",
-                    ));
-                }
+                let shown = self.made_by(&cx.author, since, Some(lost), cx.time);
+                Some(shown.ok_or(EntryError::Invalid(
+                    "nothing shows that the owner handed you the community or named you their deputy",
+                ))?)
             }
-            None if self.may_begin_anew(&cx.author) => {}
+            None if self.may_begin_anew(&cx.author) => None,
             None => return Err(EntryError::NotPermitted),
-        }
-        let takes = c.owner_since.is_some();
+        };
         Arc::make_mut(&mut self.begun).push(Begun {
             sequence: cx.sequence,
             by: cx.author,
             device: cx.device,
+            approver: cx.approver,
             at: cx.time,
             replaces: c.replaces_sequence,
             parted: c.parted_sequence,
             known: known.iter().copied().collect(),
             takes: c.owner_since.map(Box::new),
         });
-        if !takes {
-            return Ok(Effect::None);
+        match becomes {
+            None => Ok(Effect::None),
+            Some(Made::Deputy) => {
+                self.deputy = Some(cx.author);
+                self.deputy_changed = cx.sequence;
+                Ok(Effect::None)
+            }
+            Some(Made::Owner) => {
+                self.owner_is(&cx.author, cx.time);
+                Ok(Effect::AccessChanged)
+            }
         }
-        self.owner_is(&cx.author, cx.time);
-        Ok(Effect::AccessChanged)
     }
 
-    /// Whether `since` shows that the owner here handed the community to `who`,
-    /// by entries numbered as in `lost`. Whose devices signed those this log
-    /// can't tell: it takes the order, which is the owner's recovery key's, and
-    /// `who` themselves. An order serves for one offer, so none counts once this
-    /// log knows another offer after it. One that was taken back in what was lost still
-    /// looks good here: only an app that knows of that can tell.
-    pub fn handed_to(
+    /// What `since` shows that the owner here made `who`, by entries numbered as
+    /// in `lost`: the owner, or their deputy. Whose devices signed those this log
+    /// can't tell: it takes the owner's second signature, by what their password
+    /// and recovery key are at `time`, for this community, and `who` themselves. None counts once
+    /// this log knows of a later offer or deputy. One that was taken back in what
+    /// was lost still looks good here: only an app that knows of that can tell.
+    pub fn made_by(
         &self,
         who: &PublicKey,
         since: &pb::OwnerSince,
         lost: Option<RangeInclusive<u64>>,
         time: u64,
-    ) -> bool {
-        let open = |signed: &Option<Signed>| open_entry(signed.as_ref()?).ok();
-        let (Some((offer, from)), Some((taken, to))) = (open(&since.offer), open(&since.taken))
-        else {
-            return false;
+    ) -> Option<Made> {
+        let (said, from) = open_entry(since.offer.as_ref()?).ok()?;
+        let within = |sequence, changed| match &lost {
+            Some(lost) => lost.contains(&sequence) && changed < *lost.start(),
+            None => sequence > changed,
         };
-        let (Some(PbChange::SetCommunity(offered)), Some(PbChange::TakeOver(took))) =
-            (&offer.change, &taken.change)
-        else {
-            return false;
-        };
-        let hands = offered.offer_to.as_deref().unwrap_or_default();
-        lost.is_none_or(|lost| lost.contains(&offer.sequence) && lost.contains(&taken.sequence))
-            && offer.sequence < taken.sequence
-            && to == *who
-            && hands == who.as_bytes()
-            && took.from == from.as_bytes()
-            && self.offer_stands(&from, hands, offered.offer_order.as_ref(), time)
+        let way = PublicKey::from_bytes(&said.approver).ok()?;
+        let here = said.root_hash == self.root_hash;
+        if !here || !self.acts_as_owner(&from) || !self.is_way(&from, &way, time) {
+            return None;
+        }
+        match said.change? {
+            PbChange::Deputy(named) => {
+                let counts = since.taken.is_none()
+                    && named.member == who.as_bytes()
+                    && self.may_own(who, time)
+                    && within(said.sequence, self.deputy_changed);
+                counts.then_some(Made::Deputy)
+            }
+            PbChange::SetCommunity(offered) => {
+                let (taken, to) = open_entry(since.taken.as_ref()?).ok()?;
+                let Some(PbChange::TakeOver(took)) = taken.change else {
+                    return None;
+                };
+                let hands = offered.offer_to.unwrap_or_default();
+                let counts = within(said.sequence, self.offer_changed)
+                    && { lost.as_ref() }.is_none_or(|lost| lost.contains(&taken.sequence))
+                    && said.sequence < taken.sequence
+                    && to == *who
+                    && hands == who.as_bytes()
+                    && took.from == from.as_bytes()
+                    && self.offer_stands(&from, &hands, time);
+                counts.then_some(Made::Owner)
+            }
+            _ => None,
+        }
     }
 
     /// What shows that `me` became the owner in `lost`, the entries this log
@@ -191,15 +226,36 @@ impl Community {
         since
     }
 
+    /// What shows that `me` was named the owner's deputy in `lost`, the entries
+    /// this log lacks: the last that names one, where it names them.
+    pub fn deputy_since(&self, me: &PublicKey, lost: &[Signed]) -> Option<pb::OwnerSince> {
+        let named =
+            lost.iter()
+                .rev()
+                .find_map(|signed| match open_entry(signed).ok()?.0.change? {
+                    PbChange::Deputy(named) => Some((signed, named.member)),
+                    _ => None,
+                });
+        let (signed, _) = named.filter(|(_, member)| member == me.as_bytes())?;
+        Some(pb::OwnerSince {
+            offer: Some(signed.clone()),
+            taken: None,
+        })
+    }
+
     /// Whether whoever signed `begun`, in another log that goes on with `since`
-    /// from where it parts from this one or from before, owns this log's newest
-    /// state, or has it as its owner handed it to them, which takes the recovery
-    /// key that this log knows the owner by. Neither counts by a device that
-    /// they took off their account by what this log knows.
+    /// from where it parts from this one or from before, may say so by this
+    /// log's newest state, or as its owner made them the owner or the deputy
+    /// after, which takes a password or recovery key that this log knows the
+    /// owner by. Neither counts by a device that they took off their account, or
+    /// a password or recovery key that they replaced, by what this log knows.
     fn was_owners(&self, theirs: &Self, begun: &Begun, parted: u64, since: &[Signed]) -> bool {
         let who = &begun.by;
         let there = theirs.members.get(who).map(|there| &there.account);
-        if !self.takes_device(who, &begun.device, there) {
+        // Where members go by masks no such thing is asked of anybody.
+        let approved = self.masks.is_some() || { begun.approver.as_ref() }
+            .is_some_and(|way| self.takes_way(who, way, begun.at, there));
+        if !approved || !self.takes_device(who, &begun.device, there) {
             return false;
         }
         if self.may_begin_anew(who) {
@@ -209,18 +265,20 @@ impl Community {
         let since = &since[..before.min(since.len())];
         let said = { theirs.begun.iter() }
             .filter(|b| b.by == *who && b.sequence > parted && b.sequence <= begun.sequence);
-        let mut said = said.filter_map(|b| b.takes.as_deref().cloned()).peekable();
+        let said: Vec<_> = said.filter_map(|b| b.takes.as_deref().cloned()).collect();
         // By the offer that stands here.
         let takes = |signed: &Signed| {
             open_entry(signed).is_ok_and(|(entry, author)| {
                 author == *who && matches!(entry.change, Some(PbChange::TakeOver(_)))
             })
         };
-        if self.offered_to == Some(*who) && (said.peek().is_some() || since.iter().any(takes)) {
+        let took = said.iter().any(|shows| shows.taken.is_some()) || since.iter().any(takes);
+        if self.offered_to == Some(*who) && took {
             return true;
         }
-        { said.chain(self.owner_since(who, since)) }
-            .any(|shows| self.handed_to(who, &shows, None, begun.at))
+        let shown = [self.owner_since(who, since), self.deputy_since(who, since)];
+        { said.into_iter().chain(shown.into_iter().flatten()) }
+            .any(|shows| self.made_by(who, &shows, None, begun.at).is_some())
     }
 
     /// What the owner said of this state in `theirs`, a log that parts from

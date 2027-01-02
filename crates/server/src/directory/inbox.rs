@@ -18,14 +18,13 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_crypto::keys::PublicKey;
-use moose_identity::address;
 use moose_identity::inbox::{Item, Kind, open_item};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::{Deserialize, Serialize};
 
 use crate::account::steps;
-use crate::account::{Failure, decode_b64, signed_in};
+use crate::account::{Failure, decode_b64, key, signed_in};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::json::Json;
@@ -58,10 +57,10 @@ pub const STRANGER_ITEMS_PER_SITE_PER_HOUR: f64 = 10.0;
 
 /// Posting limits, kept in memory per process.
 pub struct Limits {
-    /// Items per sender identity and recipient name: 30 an hour. Keyed on
+    /// Items per sender and recipient: 30 an hour. Keyed on
     /// both, so someone replaying a sender's signed item elsewhere spends
-    /// only that sender's allowance for a name it never posts to.
-    by_sender: Limiter<(PublicKey, String)>,
+    /// only that sender's allowance for somebody it never posts to.
+    by_sender: Limiter<(PublicKey, PublicKey)>,
     /// Items per client site (`community::site`: an IPv6 /56): 60 an
     /// hour.
     by_network: Limiter<String>,
@@ -156,13 +155,13 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
     Ok((signed, item))
 }
 
-/// `POST /v1/inbox/{name}`: stores a signed item for
-/// the account `name`, once per (sender, item id).
+/// `POST /v1/inbox/{id}`: stores a signed item for the account with this id
+/// (unpadded base64url), once per (sender, item id).
 pub async fn post(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Path(name): Path<String>,
+    Path(id): Path<String>,
     Json(body): Json<Posted>,
 ) -> Result<StatusCode, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
@@ -171,17 +170,12 @@ pub async fn post(
         .take(&community::site(ip), Instant::now())
         .map_err(Failure::limited)?;
     let (signed, item) = read_posted(&body, now_seconds())?;
-    let not_here = || {
-        refused(
-            ErrorCode::NotFound,
-            "No one by that name has an account here.",
-        )
-    };
-    let name = address::parse_name(&name).map_err(|_| not_here())?;
+    let not_here = || refused(ErrorCode::NotFound, "They have no account here.");
+    let to = key(&id).map_err(|_| not_here())?;
     let sender = item.sender;
     app.inbox
         .by_sender
-        .take(&(sender, name.clone()), Instant::now())
+        .take(&(sender, to), Instant::now())
         .map_err(Failure::limited)?;
     crate::account::not_shut_out(&app, &sender).await?;
     if !steps::holds_account(&app.pool, &sender).await? {
@@ -199,16 +193,16 @@ pub async fn post(
 
     let mut tx = app.pool.begin().await?;
     // One post per recipient at a time, so the counts below hold.
-    let recipient: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1 FOR UPDATE")
-            .bind(&name)
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM home_accounts WHERE identity_key = $1 FOR UPDATE")
+            .bind(to.as_bytes().as_slice())
             .fetch_optional(&mut *tx)
             .await?;
-    let recipient = recipient.ok_or_else(not_here)?;
+    let name = name.ok_or_else(not_here)?;
     if sender == item.recipient {
         return Err(Failure::bad_request("You can't send this to yourself."));
     }
-    if recipient.as_slice() != item.recipient.as_bytes() {
+    if to != item.recipient {
         return Err(refused(
             ErrorCode::NotPermitted,
             "That item is for someone else.",

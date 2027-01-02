@@ -29,7 +29,7 @@ export function keyText(key: string, address: string | null): string {
   return [
     `${APP} recovery key`,
     "",
-    ...(address ? [`Account: ${address}`] : []),
+    ...(address ? [`Sign-in name: ${address}`] : []),
     `Key: ${key}`,
     "",
     "It gets you back in if you lose your password and your devices: open your server's page, choose “Use your recovery key”.",

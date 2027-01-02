@@ -15,62 +15,25 @@ impl Community {
     }
 
     /// Whether `author`'s offer of the community at `time` stands: made by
-    /// the owner, to someone who may own it, with `order` from the owner's
-    /// recovery key, or taking an offer back.
-    pub(super) fn offer_stands(
-        &self,
-        author: &PublicKey,
-        to: &[u8],
-        order: Option<&Signed>,
-        time: u64,
-    ) -> bool {
+    /// the owner, to someone who may own it, or taking an offer back.
+    pub(super) fn offer_stands(&self, author: &PublicKey, to: &[u8], time: u64) -> bool {
         self.acts_as_owner(author)
             && !self.is_conversation()
-            && (to.is_empty()
-                || key(to).is_ok_and(|to| {
-                    self.may_own(&to, time) && order.is_some_and(|o| self.orders(o, &to, time))
-                }))
+            && (to.is_empty() || key(to).is_ok_and(|to| self.may_own(&to, time)))
     }
 
-    /// Whether `order` is the owner's recovery key's to offer the community
-    /// to `to` at `time`.
-    pub(super) fn orders(&self, order: &Signed, to: &PublicKey, time: u64) -> bool {
-        let owner = self.account(&self.owner);
-        let recovery = owner.and_then(|owner| owner.way(WayKind::Recovery, time));
-        recovery.is_some_and(|key| key.verify(Purpose::HandOver, order).is_ok())
-            && order.body == self.hand_over(to).encode_to_vec()
-    }
-
-    pub(super) fn hand_over(&self, to: &PublicKey) -> pb::HandOver {
-        pb::HandOver {
-            root_hash: self.root_hash.to_vec(),
-            from: self.owner.to_vec(),
-            to: to.to_vec(),
-            after: self.offer_changed,
-        }
-    }
-
-    /// The owner's offer of the community to `to`, which their `recovery`
-    /// key signs at `time`; `None` where it isn't the one that counts then.
-    pub fn offer(
-        &self,
-        recovery: &RecoveryKey,
-        to: &PublicKey,
-        time: u64,
-    ) -> Option<pb::SetCommunity> {
-        let signing = recovery.signing_key();
-        let account = self.account(&self.owner)?;
-        (Some(signing.public()) == account.way(WayKind::Recovery, time)).then(|| pb::SetCommunity {
-            offer_to: Some(to.to_vec()),
-            offer_order: Some(signing.sign(Purpose::HandOver, self.hand_over(to).encode_to_vec())),
-            ..Default::default()
-        })
+    /// Whether what approved the standing offer is still the owner's password or
+    /// recovery key at `time`: whoever lost one takes back what it approved by
+    /// putting another in its place.
+    pub(super) fn offer_holds(&self, time: u64) -> bool {
+        { self.offered_by.as_ref() }.is_some_and(|way| self.is_way(&self.owner, way, time))
     }
 
     /// `who`, a member here, owns the community from `time` on.
     pub(super) fn owner_is(&mut self, who: &PublicKey, time: u64) {
         self.owner = *who;
         self.offered_to = None;
+        self.deputy = None;
         self.taken_over_at = Some(time);
         // As its founder: handing it on later holds nobody back as a new
         // member.
@@ -90,6 +53,9 @@ impl Community {
         self.names_key_due = true;
         if self.offered_to == Some(*who) {
             self.offered_to = None;
+        }
+        if self.deputy == Some(*who) {
+            self.deputy = None;
         }
         self.gone.insert(
             *who,
@@ -205,7 +171,8 @@ impl Community {
         }
     }
 
-    /// Refuses an entry whose device isn't its author's: by their account as
+    /// Refuses an entry whose device isn't its author's, or that no way of theirs
+    /// approved as it says: by their account as
     /// the record knows it, or as the entry itself leaves it where it brings
     /// their own steps. So a device that an entry takes off doesn't sign it.
     /// Returns what the entry brings ([`Self::brings`]).
@@ -225,15 +192,31 @@ impl Community {
             self.check_mask_signer(entry, author, brings.as_ref())?;
             return Ok(brings);
         }
-        approved_by(entry, None)?;
-        let listed = match &brings {
-            Some(account) if account.id() == author => account.lists(&device),
-            _ => self.lists_device(author, &device),
+        let account = match &brings {
+            Some(account) if account.id() == author => account,
+            _ => {
+                &self
+                    .members
+                    .get(author)
+                    .ok_or(EntryError::NotAMember)?
+                    .account
+            }
         };
-        match listed {
-            true => Ok(brings),
-            false => Err(EntryError::UnlistedDevice),
+        if !account.lists(&device) {
+            return Err(EntryError::UnlistedDevice);
         }
+        if !entry.approver.is_empty() {
+            let way = key(&entry.approver)?;
+            if !account.is_way(&way, entry.created_at) {
+                return Err(EntryError::NotAWay);
+            }
+            if entry.root_hash != self.root_hash {
+                return Err(EntryError::Invalid(
+                    "the second signature is for another community",
+                ));
+            }
+        }
+        Ok(brings)
     }
 
     /// Whether `device` is `who`'s or was before it left their account, by what
@@ -267,8 +250,22 @@ impl Community {
             || there.is_some_and(|there| there.lists(device) && known.goes_on(there))
     }
 
+    /// Whether `way` approves for `who` at `at` by what this record knows, where
+    /// another one holds `there` of their account, as [`Self::takes_device`]
+    /// says it of a device.
+    pub(super) fn takes_way(
+        &self,
+        who: &PublicKey,
+        way: &PublicKey,
+        at: u64,
+        there: Option<&Behind>,
+    ) -> bool {
+        let known = self.behind(who);
+        known.is_none_or(|known| known.takes_way(way, at, there))
+    }
+
     /// Whether `signed`, were it the next entry, is by a device of the author it
-    /// names, whatever else there is to say of it. One that isn't is made up,
+    /// names, and approved by them where it says so, whatever else there is to say of it. One that isn't is made up,
     /// by anybody at all.
     pub fn is_by_its_author(&self, signed: &Signed) -> bool {
         open_entry(signed).is_ok_and(|(entry, author)| self.check_signer(&entry, &author).is_ok())

@@ -18,10 +18,16 @@ message CommunityEntry {
   bytes author = 3;          // account of the member who made this entry
   uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
   bytes device = 5;          // key of the author's device that signed this entry
-  // The key that made `Signed.second` over this body; empty where nothing did.
-  // Where members go by masks it is the author's root, and stands on the
-  // entries that list keys: Found, Join and MaskDevices.
+  // The key that made `Signed.second` over this body; empty where nothing did:
+  // the author's password's or recovery key's. An entry that gives power or
+  // hands the community over counts only with it (moose-core `gives_power`).
+  // Where members go by masks it is the author's root, and stands on the entries
+  // that list keys alone: Found, Join and MaskDevices.
   bytes approver = 6;
+  // With an approver: the founding entry's hash, so that their signature counts
+  // in this community alone, wherever the entry is shown. A founding entry
+  // itself has none.
+  bytes root_hash = 7;
   oneof change {
     Found found = 10;
     SetCommunity set_community = 11;
@@ -53,6 +59,7 @@ message CommunityEntry {
     TakeOver take_over = 40;
     NewBeginning new_beginning = 42;
     Account account = 43;
+    NameDeputy deputy = 44;
     MaskDevices mask_devices = 46;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
@@ -118,6 +125,8 @@ message Found {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 31;
+  // What the founder is called here, as Join.sealed_name.
+  bytes sealed_own_name = 32;
   // Of a conversation whose members go by masks, in place of `steps`: the
   // founder's root, whose first public key is the mask, and their keys here.
   bytes root = 40;
@@ -136,16 +145,16 @@ message SetCommunity {
   // is made (moose-core `Community::check_new`); replay skips one that
   // breaks them, as releases that predate the field skip it.
   optional VerificationLevel verification_level = 20; // communities only
-  optional AutomodRules automod = 21; // replaces the whole rule set
+  // Only in what an app means to do, before it seals them: no entry holds it.
+  optional AutomodRules automod = 21;
   // The owner alone: offers the community to the member with this identity
   // key, in place of any offer before; empty takes the offer back. Nothing
   // changes hands until that member signs a TakeOver, so releases that
-  // skip this field lose nothing.
+  // skip this field lose nothing. An offer needs the owner's second signature
+  // (CommunityEntry.approver), taking one back doesn't.
   optional bytes offer_to = 22;
-  // A HandOver, signed by the owner's recovery key: with every offer, not
-  // where one is taken back. Whoever only got at the owner's sign-in then
-  // can't give the community away, which a key change couldn't undo.
-  optional Signed offer_order = 23;
+  reserved 23;
+  reserved "offer_order";
   // How long messages sent from now on stay, in seconds; 0 keeps them. It
   // only tells apps what to put on what they send
   // (SealedBody.disappears_after), so it changes no message there is.
@@ -157,6 +166,9 @@ message SetCommunity {
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   optional bytes sealed_name = 31;
+  // An `AutomodRules`, sealed under the names key: it replaces the whole rule
+  // set. Only members read what the rules say, so only apps check them.
+  optional bytes sealed_automod = 32;
 }
 
 // What a member must do before they may send, speak or share video.
@@ -359,6 +371,10 @@ message Join {
   // the joiner's account and the hash of the entry before this one.
   bytes code_proof = 10;
   bytes code_hash = 11; // the invite `code_proof` is for
+  // What the joiner is called here, sealed under the names key that the invite
+  // link or item carried (moose-core `names`), all of one size. A join without
+  // it is refused.
+  bytes sealed_name = 12;
   // Where members go by masks, in place of `steps`: as in Found.
   bytes root = 40;
   repeated MaskDevice devices = 41;
@@ -400,11 +416,12 @@ message Timeout {
   bytes sealed_reason = 30;
 }
 
+// Gives a member another name here: the one they have, in place of what their
+// Join or Found said.
 message SetNickname {
   bytes member = 1;
-  string nickname = 2; // empty clears it
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
+  string nickname = 2; // a placeholder
+  // Sealed as Join.sealed_name. Never empty: a member always has a name.
   bytes sealed_nickname = 30;
 }
 
@@ -436,17 +453,6 @@ message LostBranch {
   repeated Signed entries = 1;
 }
 
-// Signed by the owner's recovery key: the offer of their community to a
-// member.
-message HandOver {
-  bytes root_hash = 1;
-  bytes from = 2; // the owner's account
-  bytes to = 3;
-  // The sequence of the last entry that made an offer or took one back, 0
-  // for none: an order serves for one offer.
-  uint64 after = 4;
-}
-
 // Signed by the member the owner's standing offer names
 // (`SetCommunity.offer_to`): they own the community from here on, and the
 // owner until now is a member with the roles they hold. A kind of its own,
@@ -456,11 +462,19 @@ message TakeOver {
   bytes from = 1; // the owner's account
 }
 
-// Signed by the owner, in a conversation of two by either: this log counts
+// Signed by the owner: this member may sign a NewBeginning in their place, and
+// nothing else. It ends as the community changes hands or the deputy is no
+// member any more.
+message NameDeputy {
+  bytes member = 1; // their account; empty: nobody
+}
+
+// Signed by the owner or their deputy, in a conversation of two by either, and
+// by that person's password or recovery key: this log counts
 // from here on, though it lacks changes that were made before the server was
 // put back to an older state. The entry before this one is what it goes on
 // from. An app whose own log parts from this one follows only a statement by
-// whoever owns it in the newest state that app knows, and only where the last
+// whoever may say so in the newest state that app knows, and only where the last
 // entry of its own log is among `known`.
 message NewBeginning {
   // The newest entry the signer knows of the state this replaces.
@@ -473,16 +487,17 @@ message NewBeginning {
   // statements.
   uint64 known_after = 4;
   bytes known = 5;
-  // Where the signer became the owner in what was lost, so that this log
-  // knows another: what shows it. They own it from here on. Such a statement
+  // Where the signer became the owner or the deputy in what was lost, so that
+  // this log doesn't know it: what shows it. They are that from here on. Such a statement
   // names no `known`: nobody follows before what was lost is done again, and
   // another one says that.
   OwnerSince owner_since = 6;
 }
 
 message OwnerSince {
-  Signed offer = 1; // the entry with SetCommunity.offer_to, by the owner then
-  Signed taken = 2; // the TakeOver, by the signer
+  // The entry by the owner then: with SetCommunity.offer_to, or a NameDeputy.
+  Signed offer = 1;
+  Signed taken = 2; // the TakeOver, by the signer; absent for a deputy
 }
 
 // Not taken: a server keeps no copies elsewhere.

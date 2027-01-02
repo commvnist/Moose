@@ -132,9 +132,9 @@ test("whatever changes in a member or channel reaches the page, however deep, an
   set({});
   for (const [one, sent] of [
     [{}, false],
-    [{ nickname: undefined }, false],
-    [{ nickname: "" }, true],
-    [{ nickname: "" }, false],
+    [{ named: undefined }, false],
+    [{ named: true }, true],
+    [{ named: true }, false],
     [{}, true],
     [{ roles: [2, 1] }, true],
     [{ roles: [2] }, true],

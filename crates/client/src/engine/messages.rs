@@ -10,6 +10,7 @@ use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::messages::moderation::{self, Filing};
 use crate::messages::{Around, Messages, pages};
+use crate::names::Names;
 use crate::out::{Clock, Out};
 use crate::session::Session;
 use crate::*;
@@ -19,7 +20,7 @@ fn around<'a>(
     keys: &'a Keys,
     session: &'a Session,
     layout: &'a Layout,
-    (replay, accounts): (&'a Replay, &'a Accounts),
+    (replay, accounts, names): (&'a Replay, &'a Accounts, &'a Names),
     device: PublicKey,
     clock: Clock,
 ) -> Around<'a> {
@@ -33,6 +34,7 @@ fn around<'a>(
             now: clock.now,
         },
         accounts,
+        names,
     }
 }
 
@@ -43,7 +45,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            (&self.replay, &self.accounts),
+            (&self.replay, &self.accounts, &self.names),
             self.device.device_key(),
             self.out.clock,
         )
@@ -58,7 +60,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            (&self.replay, &self.accounts),
+            (&self.replay, &self.accounts, &self.names),
             self.device.device_key(),
             self.out.clock,
         );
@@ -140,7 +142,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            (&self.replay, &self.accounts),
+            (&self.replay, &self.accounts, &self.names),
             self.device.device_key(),
             self.out.clock,
         );
@@ -165,7 +167,7 @@ impl Engine {
             &self.keys,
             &self.session,
             &self.layout,
-            (&self.replay, &self.accounts),
+            (&self.replay, &self.accounts, &self.names),
             self.device.device_key(),
             self.out.clock,
         );

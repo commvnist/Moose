@@ -47,8 +47,6 @@ fn first() -> AccountStep {
         password: way(password(0)),
         recovery: way(recovery(0)),
         secrets: secrets(0),
-        display_name: "Someone".into(),
-        login_name: "someone".into(),
         ..Default::default()
     }
 }
@@ -110,11 +108,7 @@ pub fn chain() -> Seeds {
     };
     let begun = people::step(&first().encode_to_vec(), None).expect("its keys are known");
     let state = AccountState::begin(&begun).expect("it begins");
-    let renamed = AccountStep {
-        display_name: "Else".into(),
-        ..next(0)
-    };
-    let renamed = people::step(&renamed.encode_to_vec(), Some(&state)).expect("so are its");
+    let more = people::step(&letting_in(0, 2).encode_to_vec(), Some(&state)).expect("so are its");
     let both = |step: &AccountStep| [(STEP, step.clone()), (OTHER, step.clone())];
     let base = [both(&first()), both(&letting_in(0, 1))].concat();
     vec![
@@ -197,7 +191,7 @@ pub fn chain() -> Seeds {
                 &[],
                 &[
                     (SIGNED, begun.encode_to_vec()),
-                    (SIGNED, renamed.encode_to_vec()),
+                    (SIGNED, more.encode_to_vec()),
                 ],
             ),
         ),

@@ -68,6 +68,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ),
     ("log_entry", "hand-over", &["SetCommunity", "TakeOver"]),
     ("log_entry", "starting over", &["NewBeginning"]),
+    ("log_entry", "a deputy", &["Deputy", "NewBeginning"]),
     ("log_entry", "messages", &["DeleteMessage"]),
     ("log_entry", "group", &["Leave", "SetCommunity"]),
     ("log_entry", "names-keys", &["Kick", "SetCommunity"]),
@@ -324,7 +325,13 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     (
         "sealed",
         "other names",
-        &["CategoryName", "ChannelTopic", "CommunityName", "RoleName"],
+        &[
+            "Automod",
+            "CategoryName",
+            "ChannelTopic",
+            "CommunityName",
+            "RoleName",
+        ],
     ),
     (
         "sealed",

@@ -158,11 +158,12 @@ pub fn sign_entry_with(
     )
 }
 
-/// As [`sign_entry_with`], approved by `approver`, the root of the author's
-/// mask, where there is one.
+/// As [`sign_entry_with`], approved by `way`, the author's password or recovery
+/// key, or where members go by masks the root of theirs, if there is one, for the
+/// community whose founding entry has the hash beside it.
 pub fn sign_approved(
     author: Signer<'_>,
-    approver: Option<&SigningKey>,
+    way: Option<(&SigningKey, &Hash)>,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
@@ -175,19 +176,49 @@ pub fn sign_approved(
         author: author.account.to_vec(),
         device: author.device.public().to_vec(),
         created_at,
-        approver: approver
-            .map(|key| key.public().to_vec())
-            .unwrap_or_default(),
+        approver: way.map_or_else(Vec::new, |(way, _)| way.public().to_vec()),
+        root_hash: way.map_or_else(Vec::new, |(_, root)| root.to_vec()),
         change: Some(change),
         names_key,
     };
+    approve(author, way.map(|(way, _)| way), &entry)
+}
+
+/// The entry that founds a conversation of masks, approved by the founder's
+/// root. It has no hash to name yet, and is the only one that lacks it.
+pub fn sign_founding(
+    author: Signer<'_>,
+    root: &SigningKey,
+    created_at: u64,
+    found: pb::Found,
+) -> Signed {
+    let entry = CommunityEntry {
+        author: author.account.to_vec(),
+        device: author.device.public().to_vec(),
+        created_at,
+        approver: root.public().to_vec(),
+        change: Some(PbChange::Found(found)),
+        ..Default::default()
+    };
+    approve(author, Some(root), &entry)
+}
+
+fn approve(author: Signer<'_>, way: Option<&SigningKey>, entry: &CommunityEntry) -> Signed {
     let body = entry.encode_to_vec();
     let signed = author.device.sign(Purpose::CommunityEntry, body);
-    match approver {
-        Some(key) => { key.sign_second(Purpose::CommunityEntry, signed) }
+    match way {
+        Some(way) => { way.sign_second(Purpose::CommunityEntry, signed) }
             .expect("an entry may have a second signature"),
         None => signed,
     }
+}
+
+/// What the owner says to offer the community to `to`.
+pub fn offer_to(to: &PublicKey) -> PbChange {
+    PbChange::SetCommunity(pb::SetCommunity {
+        offer_to: Some(to.to_vec()),
+        ..Default::default()
+    })
 }
 
 /// Signs an attestation of the head a member's device holds.

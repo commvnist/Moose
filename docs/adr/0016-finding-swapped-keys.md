@@ -12,6 +12,8 @@ decision-makers: project owner
 
 > **An account belongs to one server since 0.19.0.** Every friend is on the same server as the person, and nobody moves ([record 0025](0025-an-account-belongs-to-one-server.md)). No member has a key of their own for one community, and no message carries a profile ([record 0028](0028-a-member-is-who-the-log-names.md)). What follows on these, on other servers and on moves is how it was.
 
+> **Nobody is looked up by a name since 0.19.0.** People are asked for by the id of their account, so a server can't answer with another one. A friend link is `https://{home}/friend#{account id}`, with what to call the person after it.
+
 ## Context and Problem Statement
 
 An app learns someone's identity key from their home server (record 0002). A home that answered with a key of its own could pose as that person to whoever looks them up. Only a safety number compared by hand found that out, and hardly anybody compares one. How does an app find it out by itself, without alarming people when somebody changes their keys, moves home or is away?

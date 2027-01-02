@@ -105,6 +105,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
             everyone: None,
             names_key_id: Default::default(),
             sealed_name: Default::default(),
+            sealed_own_name: vec![7; SEALED_OWN_NAME],
             name: "Friends".into(),
             steps: owner.state.signed(),
             kind: pb::SpaceKind::Community as i32,
@@ -135,6 +136,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         PbChange::Join(pb::Join {
             invite_code: person.id().to_vec(),
             steps: person.state.signed(),
+            sealed_name: vec![7; SEALED_OWN_NAME],
             ..Default::default()
         })
     };

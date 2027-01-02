@@ -173,8 +173,12 @@ class Engine {
   name_of(): string | undefined {
     return undefined;
   }
-  act(action: string) {
-    this.out.push(bytes({ acts: JSON.parse(action) }));
+  act(action: string, _now: number, exportKey?: string, recovery?: string) {
+    const by = exportKey ?? recovery;
+    this.out.push(bytes({ acts: JSON.parse(action), ...(by ? { by } : {}) }));
+  }
+  takes_approval(action: string) {
+    return ["createRole", "offerCommunity", "nameDeputy"].includes(JSON.parse(action).kind);
   }
   take_account() {}
   account_of(): string | undefined {
@@ -182,6 +186,7 @@ class Engine {
   }
   set_sealed_sending() {}
   set_profile_key() {}
+  set_own_name() {}
   set_secrets() {}
   /// The channel said to be open last, and how often the machine's state was
   /// asked for.
@@ -297,7 +302,8 @@ class Engine {
   /// What a server that went back lacks, as the view names it, until the
   /// person starts over.
   wentOn: { id?: string } | null = null;
-  start_over(id: string, _done: string[]) {
+  start_over(id: string, _done: string[], exportKey?: string, recovery?: string) {
+    if (!exportKey && !recovery) throw new Error("no way given");
     if (!this.wentOn || this.wentOn.id !== id) return false;
     this.wentOn = null;
     this.events.push({ type: "changed" });
@@ -435,7 +441,7 @@ export default async () => {
 /// What a test has an account's steps say (`accounts`, by their text), and
 /// else that they are this account's, with this device alone.
 const accountOf = (account: string) => ({
-  ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, loginName: "ada", displayName: "Ada", bot: false },
+  ...{ id: "me", hex: "me", number: 0, head: "", madeAt: 1, bot: false },
   devices: [{ device: "device", label: "", addedAt: 1, letInBy: null, gone: null }],
   ways: { password: "public of an export key", recovery: "public of my key" },
   ...{ waiting: null, owesRenewal: false, vaultId: "id of a vault key", kept: "", ahead: false },
@@ -503,8 +509,8 @@ export const vault_join = (_key: string, pieces: string) => {
   return JSON.stringify({ items: given.map(({ name, sealed }) => ({ ...(readAgain(sealed) as object), pieces: [name] })), unopened: [] });
 };
 export const open_inbox_item = (item: string) => JSON.stringify(readAgain(item));
-export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string) =>
-  readable({ id, recipient, kind: JSON.parse(kind) });
+export const inbox_item = (_account: string, _seed: string, id: string, recipient: string, _now: number, kind: string, told: string) =>
+  readable({ id, recipient, kind: JSON.parse(kind), told: JSON.parse(told) });
 /// A card is its own JSON.
 export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
 export const invite_id = (code: string) => `id of ${code}`;
@@ -524,7 +530,6 @@ export const merge_entries = (one: string, other: string, key: string) => {
   return JSON.stringify([...all.values()]);
 };
 
-export const names_meant = (typed: string) => JSON.stringify([typed]);
 export const new_device = () => JSON.stringify({ deviceSeed: "seed", deviceKey: "device" });
 export class PasswordRegistration {
   request = "a request";
@@ -536,8 +541,8 @@ export class PasswordRegistration {
 export const new_account = () =>
   JSON.stringify({ id: "account", account: "AQ", secrets: "1", deviceSeed: crypto.randomUUID(), recovery: "key fresh", wraps: { password: "AAAA", recovery: "AAAA" } });
 export const wrap_for_password = () => "AAAA";
+export const login_name = (typed: string) => (/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/.test(typed.trim()) ? typed.trim() : undefined);
 export const account_code = () => "0000-0000-0000-0000";
-export const user_name = (typed: string) => typed.toLowerCase();
 export const vault_key = () => "a vault key";
 /// An account's secrets are only the number of the newest here.
 export const secrets_number = (secrets = "1") => Number(secrets);

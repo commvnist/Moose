@@ -36,6 +36,7 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
     let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
     a.open_space(space).await.unwrap();
     let found = Change::Found(pb::Found {
+        sealed_own_name: sealed_name(),
         name: "Chat".into(),
         steps: alice.0.state.signed(),
         kind: pb::SpaceKind::Direct.into(),
@@ -49,6 +50,7 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
     let (mut b, _) = Client::try_login(server, bob.0).await;
     b.open_space(space).await.unwrap();
     let joined = Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         invite_code: b"code".to_vec(),
         steps: bob.0.state.signed(),
         ..Default::default()
@@ -193,6 +195,7 @@ async fn someone_banned_gets_no_new_door() {
     let token = account(&server, &bob, &home).await;
     let (mut at, _) = Client::try_login(&server, &bob).await;
     let joined = Change::Join(pb::Join {
+        sealed_name: sealed_name(),
         invite_code: b"open".to_vec(),
         steps: bob.state.signed(),
         ..Default::default()

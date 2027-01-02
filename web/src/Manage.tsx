@@ -16,9 +16,10 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
-import { isUnread, nameOfBan, shownName } from "./shared/names";
+import { isUnread, markOf, nameOfBan } from "./shared/names";
 import { VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
+import { NAME_MAX } from "./shared/ownName";
 import { P, PERMISSIONS, rank, roleBelow } from "./shared/permissions";
 import { SLOWMODES } from "./slowmode";
 import { Add } from "./ui/Add";
@@ -584,7 +585,7 @@ function Overview({
             name="Leave community"
             about={
               offered
-                ? `You can leave once ${shownName(offered)} has taken it over from you.`
+                ? `You can leave once ${offered.name} has taken it over from you.`
                 : "You own it. To leave, first hand it over to someone: choose them in the member list."
             }
           />
@@ -671,7 +672,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
       kind === "links"
         ? { name: name.trim(), links: { allowedDomains: listOf(allow) }, exemptRoles, exemptChannels }
         : { name: name.trim(), keywords: { terms: listOf(terms), allow: listOf(allow) }, exemptRoles, exemptChannels };
-    save([...rules, rule]);
+    save([...(rules ?? []), rule]);
     setName("");
     setTerms("");
     setAllow("");
@@ -686,7 +687,8 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
         Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
         messages are exempt.
       </p>
-      {rules.length > 0 && (
+      {!rules && <p className="muted">This device can't read the rules here yet. They come with the next message someone else writes.</p>}
+      {rules && rules.length > 0 && (
         <ul className="plain">
           {rules.map((r, i) => (
             <li key={i} className="setting">
@@ -726,7 +728,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
           ))}
         </ul>
       )}
-      {rules.length < 10 && (
+      {rules && rules.length < 10 && (
         <Add what="New rule…" empty={rules.length === 0 && "No rules yet."}>
           {(close) => (
             <form
@@ -1133,7 +1135,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
             <li key={b.id} className="stack">
               <div className="row spread">
                 <span>
-                  <strong>{b.nickname || b.name}</strong> <span className="badge">Bot</span>{" "}
+                  <strong>{b.name}</strong> <span className="badge">Bot</span>{" "}
                   <span className="muted">
                     {b.bot!.reads.length ? b.bot!.reads.map((c) => `#${name(c)}`).join(", ") : "no channels"}
                     {b.bot!.commands.length > 0 && ` · ${b.bot!.commands.map((c) => `/${c.name}`).join(" ")}`}
@@ -1249,8 +1251,8 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
 
 // -- Members ------------------------------------------------------------------
 
-/// The owner offers the community to `member`: whom, that only they could
-/// give it back, and the recovery key that signs the offer.
+/// The owner offers the community to `member`: whom, and that only they could
+/// give it back.
 function HandOverDialog({
   client,
   screen,
@@ -1264,27 +1266,18 @@ function HandOverDialog({
   member: Member;
   onClose: () => void;
 }) {
-  const [recovery, setRecovery] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const me = screen.view?.me;
-  const name = shownName(member);
+  const name = member.name;
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
-  const holds = screen.recoveryState === "plain";
   const plain = !community.members.find((m) => m.id === me)?.roles.length;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
-    setError(null);
-    try {
-      await client.request({ op: "offerCommunity", member: member.id, recovery: holds ? "" : recovery });
-      onClose();
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
+    if (await act(client, { kind: "offerCommunity", member: member.id })) onClose();
+    else setBusy(false);
   }
 
   return (
@@ -1304,17 +1297,8 @@ function HandOverDialog({
             Only you can see {names}. Give {name} access first, or they can't read what was written there.
           </p>
         )}
-        {holds ? (
-          <p className="muted">This device still has your recovery key, which signs the offer, so you don't need to enter it.</p>
-        ) : (
-          <label>
-            <span>Your recovery key</span>
-            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Privacy and security shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
-          </label>
-        )}
-        {error && <Notice kind="error">{error}</Notice>}
-        <FormEnd action="Hand over" busy={busy && "Handing over…"} disabled={!holds && !recovery.trim()} onCancel={onClose} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
+        <FormEnd action="Hand over…" busy={busy && "Handing over…"} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -1322,7 +1306,7 @@ function HandOverDialog({
 
 /// Asks whoever the owner offers the community to whether they take it.
 export async function takeOver(client: Client, community: Community, owner: Member) {
-  const name = shownName(owner);
+  const name = owner.name;
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
     about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, everyone is asked before they write in private channels, unless two moderators were here.`,
@@ -1360,17 +1344,18 @@ export function MemberCard({
   const p = community.permissions;
   const me = screen.view?.me;
   const self = member.id === me;
-  const [nickname, setNickname] = useState(member.nickname);
+  const [called, setCalled] = useState(member.named ? member.name : "");
   const [open, setOpen] = useState<"timeout" | "handOver" | null>(null);
   const now = Math.floor(Date.now() / 1000);
   const timedOut = member.timeoutUntil > now;
   const owns = community.members.some((m) => m.id === me && m.owner);
   const offered = community.offeredTo === member.id;
+  const deputy = community.deputy === member.id;
   const assignable = community.roles.filter((r) => !r.everyone);
-  const mayNick = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
+  const mayName = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
-  const name = shownName(member);
+  const name = member.name;
   const verified = screen.contacts.verified.includes(member.id);
 
   function setRole(role: number, on: boolean) {
@@ -1380,11 +1365,11 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={shownName(member)} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
+    <Dialog title={member.name} mark={(member.owner || deputy) && <span className="badge">{member.owner ? "owner" : "deputy"}</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address} · {STATE_NAMES[useStateOf(member, me)]}
+          {markOf(member.id)} · {STATE_NAMES[useStateOf(member, me)]}
           <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
         {!self && first}
@@ -1418,19 +1403,19 @@ export function MemberCard({
         {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (
           <FormEnd action="Approve" onAction={() => void act(client, { kind: "approve", member: member.id })} />
         )}
-        {mayNick && (
+        {mayName && (
           <form
             className="field-row"
             onSubmit={(e) => {
               e.preventDefault();
-              void act(client, { kind: "setNickname", member: member.id, nickname: nickname.trim() });
+              void act(client, { kind: "setName", member: member.id, name: called.trim() });
             }}
           >
             <label>
-              <span>Nickname</span>
-              <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={member.name} maxLength={32} />
+              <span>{self ? "Your name here" : "Name here"}</span>
+              <input value={called} onChange={(e) => setCalled(e.target.value)} maxLength={NAME_MAX} />
             </label>
-            <button type="submit" disabled={nickname.trim() === member.nickname}>
+            <button type="submit" disabled={!called.trim() || (member.named && called.trim() === member.name)}>
               Save
             </button>
           </form>
@@ -1489,7 +1474,7 @@ export function MemberCard({
             {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
           </section>
         )}
-        {owns && me && !self && !member.bot && (offered || !timedOut) && (
+        {owns && me && !self && !member.bot && (offered || deputy || !timedOut) && (
           <section className="stack" aria-labelledby="ownership-title">
             <h3 id="ownership-title" className="dialog-section">
               Ownership
@@ -1504,6 +1489,22 @@ export function MemberCard({
               <Setting name="Make them the owner" about="In your place, once they accept.">
                 <button type="button" onClick={() => setOpen("handOver")}>
                   Hand over…
+                </button>
+              </Setting>
+            )}
+            {deputy ? (
+              <Setting name="Your deputy" about={`If the server goes back to an older state, ${name} can say in your place how it goes on.`}>
+                <button type="button" onClick={() => void act(client, { kind: "nameDeputy" })}>
+                  End…
+                </button>
+              </Setting>
+            ) : (
+              <Setting
+                name="Make them your deputy"
+                about={`If the server goes back to an older state while you're away, they can say how it goes on, and nothing else.${community.deputy ? " They take the place of your deputy now." : ""}`}
+              >
+                <button type="button" onClick={() => void act(client, { kind: "nameDeputy", member: member.id })}>
+                  Name…
                 </button>
               </Setting>
             )}

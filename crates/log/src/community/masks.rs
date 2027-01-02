@@ -24,8 +24,15 @@
 //! that a lost device knows, and a mask that left doesn't come back: whoever
 //! returns has another.
 //!
-//! An entry holds the hash of the one before it, so none stands in another
-//! conversation or at another place.
+//! An entry holds the hash of the one before it, and with an approval that of the
+//! founding entry, so none stands in another conversation or at another place.
+//!
+//! What gives power takes no password here ([`crate::permissions::gives_power`]
+//! isn't asked): a password's key would name the account. That holds for a log
+//! whose founding entry brings a mask, which no community's may, and nothing
+//! after the founding changes it.
+//!
+//! What somebody is called here is in the proof alone.
 
 use super::*;
 
@@ -85,15 +92,30 @@ pub fn mask_consent(space: &PublicKey, mask: &PublicKey, key: &SigningKey) -> Ve
 }
 
 /// Checks that an entry is approved by `root`, or by nobody where there is
-/// none. That the approver has signed, [`open_entry`] saw.
+/// none, for the conversation whose founding entry has the hash `of`, which that
+/// entry itself can't name. That the approver has signed, [`open_entry`] saw.
 pub(super) fn approved_by(
     entry: &CommunityEntry,
     root: Option<&PublicKey>,
+    of: Option<&Hash>,
 ) -> Result<(), EntryError> {
-    let expected = root.map_or(&[][..], |root| root.as_bytes());
-    match entry.approver == expected {
+    let Some(root) = root else {
+        return match entry.approver.is_empty() {
+            true => Ok(()),
+            false => Err(EntryError::NotAWay),
+        };
+    };
+    if entry.approver.is_empty() {
+        return Err(EntryError::NeedsSecond);
+    }
+    if entry.approver != root.as_bytes() {
+        return Err(EntryError::NotAWay);
+    }
+    match entry.root_hash == of.map_or(&[][..], |hash| &hash[..]) {
         true => Ok(()),
-        false => Err(EntryError::NotApproved),
+        false => Err(EntryError::Invalid(
+            "the second signature is for another conversation",
+        )),
     }
 }
 
@@ -300,6 +322,31 @@ impl Behind {
         }
     }
 
+    /// Whether `way` approves for them what is signed at `at`: the password or
+    /// recovery key, or where they go by a mask its root.
+    pub fn is_way(&self, way: &PublicKey, at: u64) -> bool {
+        match self {
+            Behind::Account(account) => account.which_way(way, at).is_some(),
+            Behind::Mask(mask) => mask.root() == way,
+        }
+    }
+
+    /// The same, where another record has `there` for them: what approves there
+    /// counts if that one goes on from this.
+    pub(super) fn takes_way(&self, way: &PublicKey, at: u64, there: Option<&Self>) -> bool {
+        self.is_way(way, at)
+            || there.is_some_and(|there| {
+                let since = match (self, there) {
+                    // Any root it got since: the entry may bring the next.
+                    (Behind::Mask(mine), Behind::Mask(there)) => { there.roots.iter() }
+                        .skip_while(|root| *root != mine.root())
+                        .any(|root| root == way),
+                    _ => there.is_way(way, at),
+                };
+                since && self.goes_on(there)
+            })
+    }
+
     /// The devices that sign for them now.
     pub fn devices(&self) -> impl Iterator<Item = &PublicKey> {
         let account = self.known().into_iter();
@@ -384,6 +431,9 @@ impl Community {
         if !found.steps.is_empty() {
             return Err(EntryError::Invalid(NO_ACCOUNTS));
         }
+        if !found.sealed_own_name.is_empty() {
+            return Err(EntryError::Invalid(NO_NAMES));
+        }
         // Without one nobody could read whose mask it is.
         if found.names_key_id.len() != size_of::<KeyId>() {
             return Err(EntryError::Invalid("a conversation names its names key"));
@@ -415,7 +465,10 @@ impl Community {
             | PbChange::AddBot(_)
             | PbChange::EditBot(_)
             | PbChange::RemoveBot(_)
-            | PbChange::TakeOver(_) => Err(EntryError::Invalid(NO_ACCOUNTS)),
+            | PbChange::TakeOver(_)
+            | PbChange::Deputy(_) => Err(EntryError::Invalid(NO_ACCOUNTS)),
+            PbChange::SetNickname(_) => Err(EntryError::Invalid(NO_NAMES)),
+            PbChange::Join(c) if !c.sealed_name.is_empty() => Err(EntryError::Invalid(NO_NAMES)),
             PbChange::Join(c) if !c.steps.is_empty() => Err(EntryError::Invalid(NO_ACCOUNTS)),
             // A code that is shown, the server could use again itself.
             PbChange::CreateInvite(c) if c.code_key.is_empty() || !c.invitee.is_empty() => Err(
@@ -476,7 +529,7 @@ impl Community {
         if !listed {
             return Err(EntryError::UnlistedDevice);
         }
-        approved_by(entry, root)
+        approved_by(entry, root, Some(&self.root_hash))
     }
 
     /// Notes the keys of a mask that came in or changed, so that none comes
@@ -512,5 +565,6 @@ impl Masks {
     }
 }
 
+const NO_NAMES: &str = "what somebody is called here is in their mask's proof";
 const ACCOUNTS: &str = "the members go by their accounts here";
 const NO_ACCOUNTS: &str = "the members go by masks here, and nothing names an account";

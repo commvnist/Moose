@@ -164,16 +164,13 @@ pub fn lies() -> Seeds {
         grants: vec![],
     });
     // The server lists an account's steps one way, the log another.
-    let called = |who: usize, name: &str| AccountStep {
-        display_name: name.into(),
-        ..people()[who].next_step(&people()[who].device)
-    };
-    let logged = |who: usize, name: &str| {
-        let mut named = [unsigned(&called(who, name))];
-        crate::people::steps(&mut named, Some(people()[who].chain()));
+    let goes_on = |who: usize, n| people()[who].another_step(&people()[who].device, n);
+    let logged = |who: usize, n| {
+        let mut more = [unsigned(&goes_on(who, n))];
+        crate::people::steps(&mut more, Some(people()[who].chain()));
         Change::Account(pb::Account {
             account: people()[who].id(),
-            steps: [people()[who].steps(), named.to_vec()].concat(),
+            steps: [people()[who].steps(), more.to_vec()].concat(),
         })
     };
     let retried = [later(3), settle(), later(3), settle(), later(3), settle()];
@@ -387,11 +384,11 @@ pub fn lies() -> Seeds {
                 &[MEMBER],
                 &[
                     settle(),
-                    by(0, logged(0, "One")),
-                    steps(0, STEPS, &[called(0, "Two")]),
+                    by(0, logged(0, 0)),
+                    steps(0, STEPS, &[goes_on(0, 1)]),
                     // The log goes another way than the server did.
-                    steps(2, STEPS, &[called(2, "One")]),
-                    by(0, logged(2, "Two")),
+                    steps(2, STEPS, &[goes_on(2, 0)]),
+                    by(0, logged(2, 1)),
                     settle(),
                     again(),
                     settle(),

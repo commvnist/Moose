@@ -10,7 +10,7 @@ const DAY: u64 = 24 * HOUR;
 fn named(laptop: &Person, at: u64) -> Signed {
     let mut laptop = laptop.clone();
     laptop.at = at;
-    laptop.draft(&laptop.device, None, |draft| draft.display_name("Another"))
+    laptop.draft(&laptop.device, None, |draft| more(draft, &laptop))
 }
 
 impl Here {
@@ -107,7 +107,7 @@ impl Week {
         ada.renew_by(&way, |draft| draft.recovery(&new.signing_key()));
         here.joins(&ada).await;
         ada.at = now() - 5 * DAY;
-        let step = ada.draft(&ada.device, Some(&old), |draft| draft.display_name("Ada"));
+        let step = ada.draft(&ada.device, Some(&old), |draft| more(draft, &ada));
         here.was_put_back(1).await;
         let bob = here.member().await;
         Self {

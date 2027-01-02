@@ -31,9 +31,9 @@ import { Friends } from "./Friends";
 
 /// Whose picture stands for a conversation: the friend's it is with, or
 /// its own, by its key.
-function addressOf(home: HomeScreen, c: ConversationTab): string {
+function pictureOf(home: HomeScreen, c: ConversationTab): string {
   const friend = c.kind === "direct" ? home.friends.find((f) => f.conversation === c.key) : undefined;
-  return friend?.address ?? c.key;
+  return friend?.hex ?? c.key;
 }
 
 /// A conversation that another one replaced, or a group this account isn't in:
@@ -187,7 +187,7 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                       onClick={() => show(c.key)}
                       {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
                     >
-                      <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
+                      <Avatar name={c.name} of={pictureOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
                       {/* Named by its content, not an aria-label, so the name
                           is the one shown plus its state, without the avatar's
                           letter. */}
@@ -226,7 +226,7 @@ export function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           <Part what="the call's bar">
             <CallBar />
           </Part>
-          <Foot name={home.displayName} address={home.address} />
+          <Foot name={home.name} id={home.hex} />
         </Part>
       </aside>
       <main className="conversation">

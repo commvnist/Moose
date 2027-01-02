@@ -15,7 +15,7 @@ fn invite() -> pb::ConversationInvite {
         root: vec![9; 32],
         invite_code: vec![1; 16],
         kind: pb::SpaceKind::Group.into(),
-        name: "Weekend".into(),
+        sealed: vec![0; SEALED_BYTES],
     }
 }
 
@@ -43,11 +43,17 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
             root: [9; 32],
             invite_code: vec![1; 16],
             kind: pb::SpaceKind::Direct,
-            name: "Alice".into(),
         },
     ];
     for kind in kinds {
-        let signed = sign_item(alice.signer(), [3; ID_BYTES], bob, 1_000, kind.clone());
+        let signed = sign_item(
+            alice.signer(),
+            [3; ID_BYTES],
+            bob,
+            1_000,
+            kind.clone(),
+            vec![4; SEALED_BYTES],
+        );
         let opened = open_item(&signed).unwrap();
         assert_eq!(opened.id, [3; ID_BYTES]);
         assert_eq!(opened.sender, alice.id());
@@ -55,6 +61,7 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
         assert_eq!(opened.recipient, bob);
         assert_eq!(opened.sent_at, 1_000);
         assert_eq!(opened.kind, kind);
+        assert_eq!(opened.sealed, [4; SEALED_BYTES]);
     }
 }
 
@@ -88,6 +95,7 @@ fn an_item_is_its_senders_only_by_a_device_their_chain_lists() {
             bob,
             1_000,
             Kind::FriendRequest,
+            vec![0; SEALED_BYTES],
         ))
         .unwrap()
     };
@@ -176,17 +184,8 @@ fn malformed_fields_are_refused_and_their_limits_taken() {
             invite_with(|c| c.invite_code = vec![1; 65]),
             false,
         ),
-        ("no name", invite_with(|c| c.name = String::new()), false),
-        (
-            "longest name",
-            invite_with(|c| c.name = "é".repeat(100)),
-            true,
-        ),
-        (
-            "name one too long",
-            invite_with(|c| c.name = "é".repeat(101)),
-            false,
-        ),
+        ("nothing sealed", invite_with(|c| c.sealed.clear()), false),
+        ("sealed longer", invite_with(|c| c.sealed.push(0)), false),
         (
             "root one short",
             invite_with(|c| c.root = vec![9; 31]),
@@ -201,4 +200,51 @@ fn malformed_fields_are_refused_and_their_limits_taken() {
             assert_eq!(opened, Err(InboxError::Malformed), "{name}");
         }
     }
+}
+
+/// What the sender is called, and all about the conversation, is for the
+/// recipient alone, and its length tells nothing.
+#[test]
+fn what_an_item_tells_is_read_by_its_recipient_alone() {
+    let (alice, mut bob, carol) = (Person::new(), Person::new(), Person::new());
+    let long = ForRecipient {
+        name: "\u{1F98C}".repeat(MAX_NAME),
+        names_key: Some([9; 32]),
+        title: "\u{1F98C}".repeat(MAX_TITLE),
+    };
+    let item = |to: &Person, said: &ForRecipient| {
+        let sealed = said.seal(&alice.id(), &to.state).unwrap();
+        let signed = sign_item(
+            alice.signer(),
+            [3; ID_BYTES],
+            to.id(),
+            1_000,
+            Kind::FriendRequest,
+            sealed,
+        );
+        open_item(&signed).unwrap()
+    };
+    let short = ForRecipient {
+        name: "Ada".into(),
+        ..Default::default()
+    };
+    let mut sent = Vec::new();
+    for said in [ForRecipient::default(), short.clone(), long] {
+        let item = item(&bob, &said);
+        assert_eq!(ForRecipient::open(&bob.secrets, &item), Some(said));
+        assert_eq!(ForRecipient::open(&carol.secrets, &item), None);
+        sent.push(item);
+    }
+    // Sent on as somebody else's.
+    let forged = Item {
+        sender: carol.id(),
+        ..sent[1].clone()
+    };
+    assert_eq!(ForRecipient::open(&bob.secrets, &forged), None);
+    bob.renew(&[]);
+    assert_eq!(ForRecipient::open(&bob.secrets, &sent[1]), Some(short));
+    assert_eq!(
+        ForRecipient::default().seal(&alice.id(), &Person::bot(1).state),
+        None
+    );
 }

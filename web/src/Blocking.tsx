@@ -14,12 +14,12 @@ import { sliceOf } from "./slice";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { say } from "./ui/Notice";
+import { markOf } from "./shared/names";
 
 /// Someone as they can be blocked: a hex key they are known by.
 export interface Blockable {
   identity: string;
   name: string;
-  address?: string;
 }
 
 let shown: ReadonlySet<string> = new Set();
@@ -37,7 +37,7 @@ export const useBlocked = sliceOf(blockedKeys);
 const failed = (e: unknown) => say(e instanceof Error ? e.message : String(e));
 
 /// Asks, then blocks `person`. Answers whether they are.
-export async function blockPerson({ identity, name, address }: Blockable): Promise<boolean> {
+export async function blockPerson({ identity, name }: Blockable): Promise<boolean> {
   const yes = await ask({
     title: `Block ${name}?`,
     about:
@@ -46,7 +46,7 @@ export async function blockPerson({ identity, name, address }: Blockable): Promi
   });
   if (!yes) return false;
   try {
-    await client.request({ op: "block", identity, name, address });
+    await client.request({ op: "block", identity, name });
     say(`You blocked ${name}.`);
     return true;
   } catch (e) {
@@ -145,10 +145,10 @@ export function BlockedPeople({ screen }: { screen: Screen }) {
           <ul className="people" aria-label="People you blocked">
             {people.map((p) => (
               <li key={p.identity}>
-                <Avatar name={p.name} of={p.address} />
+                <Avatar name={p.name} of={p.identity} />
                 <span className="who">
                   <strong>{p.name}</strong>
-                  {p.address && <small className="muted address">{p.address}</small>}
+                  <small className="muted">{markOf(p.identity)}</small>
                   <small className="muted">Blocked {date(p.since)}</small>
                 </span>
                 <button type="button" aria-label={`Unblock ${p.name}`} onClick={() => unblock(p)}>

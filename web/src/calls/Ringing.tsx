@@ -106,7 +106,7 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
       {announce}
       <section ref={card} className="ringing" role="region" aria-label="Incoming call">
         <div className="ringing-who">
-          <Avatar name={c.kind === "group" ? c.name : caller} of={c.kind === "group" ? c.key : call.address} size="large" />
+          <Avatar name={c.kind === "group" ? c.name : caller} of={c.kind === "group" ? c.key : call.first} size="large" />
           <div>
             <strong>{c.kind === "group" ? c.name : caller}</strong>
             <span className="muted">{c.kind === "group" ? `${caller} is calling` : "Incoming call"}</span>

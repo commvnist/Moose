@@ -373,18 +373,16 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
     let general = ids[0];
     let entry = owner_client.entry(owner.signer(), invite(b"load")).await;
     owner_client.submit(entry).await.unwrap();
-    // What an app asks for (crates/client/src/outbox/sealed.rs), at most eight kinds
-    // a request, and those for mentions in one of their own.
-    let mut kinds = vec![(0, Class::Upload, 8)];
+    // What an app asks for in one request (crates/client/src/outbox/wallet.rs).
+    // Members may not mention everyone, so nobody asks for that.
+    let mut kinds = vec![(0, Class::Upload, 8), (0, Class::Mention, 2)];
     for &channel in &ids {
         kinds.extend([(channel, Class::Send, 2), (channel, Class::Control, 1)]);
         kinds.push((channel, Class::SendFiles, 1));
+        kinds.extend([(channel, Class::Read, 1), (channel, Class::ReadOlder, 1)]);
     }
-    // Members may not mention everyone, so nobody asks for that.
-    let mentions = [(0, Class::Mention, 2)];
     let fetches: Vec<Vec<u8>> = kinds
-        .chunks(8)
-        .chain(mentions.chunks(8))
+        .chunks(256)
         .enumerate()
         .map(|(i, kinds)| {
             let batches = kinds.iter().map(|&(channel, class, n)| pb::TokenBatch {

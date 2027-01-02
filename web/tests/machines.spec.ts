@@ -170,7 +170,7 @@ test("the page of a server says how each thing stands, with its command, and not
 
 const me = "01".repeat(32);
 const ada: Member = {
-  ...{ id: me, name: "Ada", address: "ada@here.example", nickname: "", owner: true, roles: [] },
+  ...{ id: me, name: "Ada", named: true, owner: true, roles: [] },
   ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
 };
 const general: Channel = {
@@ -187,13 +187,13 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
     community: {
       ...{ name: "Book club", root: "", namesKey: null, channels: [general], categories: [], members: [ada], roles: [], bans: [], invited: [] },
       ...{ verification: "none", automod: [], verifyWait: 0, moderates: false },
-      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1 },
+      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, deputy: null, permissions: 1 },
     },
   },
   ready: [1],
   home: {
     ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, devices: [] },
-    ...{ address: "ada@here.example", displayName: "Ada", notice: null, passwordChanged: null, newSignIns: null },
+    ...{ address: "ada@here.example", hex: "01".repeat(32), name: "Ada", notice: null, passwordChanged: null, newSignIns: null },
     ...{ listsChangedAt: null, listsFrom: null, lacking: null, renewalDue: false, newCode: false, ...(hostState ? { hostState } : {}) },
   },
   ...more,
@@ -391,7 +391,7 @@ test("a channel says whom it waits for, also once something is written there", a
 test("a channel says who lists this device too, and what ends that", async ({ page }) => {
   const kept =
     "This device is also on the device list of Bob, so the apps of others here may not let it in. That ends once whoever manages this community removes Bob.";
-  const bob: Member = { ...ada, id: "0b".repeat(32), name: "Bob", address: "bob@here.example", owner: false };
+  const bob: Member = { ...ada, id: "0b".repeat(32), name: "Bob", owner: false };
   const first = screen(undefined, { ready: [], waiting: [1] });
   first.view!.community!.members.push(bob);
   await open(page, first);
@@ -405,7 +405,7 @@ test("a channel says who lists this device too, and what ends that", async ({ pa
 test("changes that weren't made are said one after the other, each until it was read", async ({ page }) => {
   const line = page.getByRole("region", { name: "A change that wasn't made" });
   const long =
-    "The connection dropped before your change to a channel was saved, so it wasn't made, and neither were the changes after it: the new role, your change to a member's roles, the new invite and a nickname. Someone has changed the same thing since. Check how things are now, then try again.";
+    "The connection dropped before your change to a channel was saved, so it wasn't made, and neither were the changes after it: the new role, your change to a member's roles, the new invite and a name. Someone has changed the same thing since. Check how things are now, then try again.";
   const next = "The connection dropped before the new channel was saved, so it wasn't made. Check how things are now, then try again.";
   await open(page, screen());
   await expect(line).toHaveCount(0);
@@ -465,9 +465,44 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await look("129-one-at-a-time-server");
 });
 
+test("the one dialog for what gives power asks for the password or the recovery key, says what was wrong, and forgets what was typed", async ({ page }) => {
+  await open(page, screen());
+  const asks = (id: string, asks: { kind: string; wrong: string | null } | null) =>
+    page.workers()[0].evaluate((push) => postMessage(push), { type: "way", id, asks });
+  const answers = () => page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; id?: string; way?: unknown }[] }).asked.filter((r) => r.op === "way").map((r) => [r.id, r.way]));
+  await asks("a", { kind: "power", wrong: null });
+  const dialog = page.getByRole("dialog", { name: "Give these rights?" });
+  const password = dialog.getByLabel("Your password");
+  const give = dialog.getByRole("button", { name: "Give rights" });
+  await expect(password).toBeFocused();
+  await expect(give).toBeDisabled();
+  await look(page, "grave");
+  await password.fill("not it");
+  await page.keyboard.press("Enter");
+  await expect.poll(answers).toEqual([["a", { password: "not it" }]]);
+  await expect(dialog.getByRole("button", { name: "Checking…" })).toBeVisible();
+  await expect(password).toHaveValue("");
+  // It can't be left while it is looked at.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  await asks("a", { kind: "power", wrong: "That isn't your account password." });
+  await expect(dialog.getByRole("alert")).toHaveText("That isn't your account password.");
+  await dialog.getByRole("button", { name: "your recovery key" }).click();
+  await dialog.getByLabel("Recovery key").fill("my key");
+  await give.click();
+  await expect.poll(async () => (await answers()).at(-1)).toEqual(["a", { recovery: "my key" }]);
+  await asks("a", null);
+  await expect(dialog).toHaveCount(0);
+
+  await asks("b", { kind: "startOver", wrong: null });
+  const other = page.getByRole("dialog", { name: "Start over with your password" });
+  await other.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(async () => (await answers()).at(-1)).toEqual(["b", null]);
+});
+
 test("making someone an administrator sends each step once, and says what comes of it when the owner is gone", async ({ page }) => {
   const role = (id: number, name: string, permissions = 0): Role => ({ id, name, color: 0, permissions, everyone: id === 1, hoist: false, mentionable: false });
-  const person = (n: string, name: string, roles: number[] = []): Member => ({ ...ada, id: n.repeat(32), name, address: `${name.toLowerCase()}@here.example`, owner: false, roles });
+  const person = (n: string, name: string, roles: number[] = []): Member => ({ ...ada, id: n.repeat(32), name, owner: false, roles });
   const [bea, cem] = [person("02", "Bea"), person("03", "Cem")];
   const first = screen();
   const now = (members: Member[], roles: Role[]) => ({ view: { ...first.view!, community: { ...first.view!.community!, members: [ada, ...members], roles } } });

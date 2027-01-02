@@ -7,8 +7,8 @@
 //! function, so they derive the same roles, channels, members and
 //! permissions, and none of them trusts another's account of it.
 //!
-//! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
-//! 32, 250 roles, 500 categories and channels together, 10,000 members (2
+//! Limits: names 1 to 100 characters, topics up to 1,024, what a
+//! member is called up to 32, 250 roles, 500 categories and channels together, 10,000 members (2
 //! in a direct conversation, 10 in a group; each refused with
 //! [`EntryError::Limit`]); entries up to 16 KiB, those that bring an
 //! account's steps up to 128 KiB (refused with [`EntryError::TooLarge`]).
@@ -28,7 +28,7 @@
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
 //! mistake are refused when they would change nothing: revoking a revoked
-//! invite, setting the same timeout, roles or nickname, and an account's steps
+//! invite, setting the same timeout, roles or name, and an account's steps
 //! that are known.
 
 use std::collections::btree_map::Entry;
@@ -39,11 +39,10 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
-use crate::names::{self, KeyId};
-use crate::permissions::{self, Evaluation, Overwrite, Permissions};
+use crate::names::{self, KeyId, MAX_OWN_NAME, OTHER_PLACEHOLDER, PLACEHOLDER, SEALED_OWN_NAME};
+use crate::permissions::{self, Evaluation, Overwrite, Permissions, Standing, gives_power};
 use moose_crypto::keys::{KeyError, PublicKey, Purpose, Signer, SigningKey};
-use moose_identity::chain::{AccountState, Offer, StepError, WayKind};
-use moose_identity::recovery::RecoveryKey;
+use moose_identity::chain::{AccountState, Offer, StepError};
 
 pub type Hash = [u8; 32];
 /// Roles, categories and channels are named by the sequence number of the
@@ -58,7 +57,6 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 pub const MAX_STEPS_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_TOPIC: usize = 1024;
-const MAX_NICKNAME: usize = 32;
 const MAX_TAG_NAME: usize = 30;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
@@ -84,8 +82,12 @@ pub enum EntryError {
     BadSignature,
     #[error("the device that signed this is not, or no longer, one of its account's")]
     UnlistedDevice,
-    #[error("the second signature is missing, by another key than it takes, or where none may be")]
-    NotApproved,
+    #[error(
+        "the second signature is not by the author's password or recovery key, or their mask's root"
+    )]
+    NotAWay,
+    #[error("this takes the author's password or recovery key as well, or their mask's root")]
+    NeedsSecond,
     #[error("the entry is not the next one: expected sequence {expected}")]
     WrongSequence { expected: u64 },
     #[error("the entry does not follow the current head")]
@@ -232,8 +234,12 @@ pub struct Gone {
 #[derive(Clone, Debug)]
 pub struct Member {
     pub roles: BTreeSet<Id>,
-    pub nickname: String,
+    /// What they are called here, sealed under a names key, as they gave it
+    /// when they came or an entry gave it since. A bot has none until one
+    /// does: until then its card says.
     pub sealed_nickname: Vec<u8>,
+    /// A placeholder, or none; the name itself where a community is shown.
+    pub nickname: String,
     pub joined_at: u64,
     /// The log sequence of the entry that made this member: its Found or
     /// Join. Unlike `joined_at`, which a joiner may set equal to the entry
@@ -355,15 +361,26 @@ pub struct Community {
     /// is due, Unix seconds.
     pub timed_until: u64,
     pub verification: Verification,
-    /// The automod rules every member's app applies ([`crate::automod`]).
-    pub automod: Vec<pb::AutomodRule>,
+    /// The automod rules every member's app applies ([`crate::automod`]),
+    /// sealed under the names key; empty where none were ever set.
+    pub sealed_automod: Vec<u8>,
+    /// The same, opened: the replay can't, only an app that shows the
+    /// community (`moose_e2ee::names::shown`).
+    pub automod: Option<Vec<pb::AutomodRule>>,
     pub owner: PublicKey,
     /// The member the owner offers the community to: it is theirs once they
     /// sign a `TakeOver`. Gone when either of them goes.
     pub offered_to: Option<PublicKey>,
-    /// The sequence of the last entry that made an offer or took one back:
-    /// the next [`pb::HandOver`] names it.
+    /// The owner's password or recovery key, whichever approved that offer. It
+    /// stands as long as this key is theirs.
+    offered_by: Option<PublicKey>,
+    /// The sequence of the last entry that made an offer or took one back.
     pub offer_changed: u64,
+    /// The member who may sign a new beginning in the owner's place
+    /// ([`pb::NameDeputy`]). Gone when either of them goes.
+    pub deputy: Option<PublicKey>,
+    /// The sequence of the last entry by which somebody was named, or nobody.
+    pub deputy_changed: u64,
     /// When the owner took the community over, by their `TakeOver`'s own
     /// time; `None` for its founder.
     pub taken_over_at: Option<u64>,
@@ -469,7 +486,11 @@ impl Community {
         if !account.lists(&key(&entry.device)?) {
             return Err(EntryError::UnlistedDevice);
         }
-        approved_by(&entry, masks.is_some().then_some(&author))?;
+        match &masks {
+            Some(_) => approved_by(&entry, Some(&author), None)?,
+            None if !entry.approver.is_empty() => return Err(EntryError::NotAWay),
+            None => {}
+        }
         let hash = entry_hash(signed);
         let mut roles = BTreeMap::new();
         roles.insert(
@@ -491,7 +512,7 @@ impl Community {
             Member {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
-                sealed_nickname: Vec::new(),
+                sealed_nickname: found.sealed_own_name,
                 joined_at: entry.created_at,
                 joined_sequence: 0,
                 timeout_until: 0,
@@ -521,10 +542,14 @@ impl Community {
             message_timer: 0,
             timed_until: 0,
             verification: Verification::None,
-            automod: Vec::new(),
+            sealed_automod: Vec::new(),
+            automod: None,
             owner: author,
             offered_to: None,
+            offered_by: None,
             offer_changed: 0,
+            deputy: None,
+            deputy_changed: 0,
             taken_over_at: None,
             roles,
             role_order: vec![EVERYONE],
@@ -565,12 +590,25 @@ impl Community {
 
     /// Checks that an entry extends the head, that a device of its author's
     /// signed it and that its author was entitled to make it; if so, applies
-    /// it. On error nothing changes.
+    /// it. One that gives power ([`gives_power`]) takes the author's second
+    /// signature too, by what their password and recovery key are at this
+    /// place. On error nothing changes.
     ///
     /// Times (invite expiry, timeouts) are judged by the entry's own
     /// `created_at`, which only has to not go backwards here; the server
     /// refuses to append an entry whose time is far from its own clock.
     pub fn apply(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, false)
+    }
+
+    /// As [`Self::apply`], as though a second signature that is missing were
+    /// there: to see what would become of a change that nobody approved yet.
+    /// Never for an entry that counts.
+    pub fn foresee(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        self.apply_as(signed, true)
+    }
+
+    fn apply_as(&mut self, signed: &Signed, foreseen: bool) -> Result<Applied, EntryError> {
         let (entry, author) = open_entry(signed)?;
         if entry.sequence != self.head_sequence + 1 {
             return Err(EntryError::WrongSequence {
@@ -590,8 +628,15 @@ impl Community {
             device: key(&entry.device)?,
             sequence: entry.sequence,
             time: entry.created_at,
+            approver: match entry.approver.is_empty() {
+                true => None,
+                false => Some(key(&entry.approver)?),
+            },
             brings,
         };
+        // Nobody has power over an account where members go by masks.
+        let unapproved = context.approver.is_none() && !foreseen && self.masks.is_none();
+        let unapproved = unapproved.then(|| (self.standing(None), self.kept(&change)));
         let before = match &change {
             PbChange::Account(c) => self.members.get(&key(&c.account)?),
             _ => None,
@@ -600,6 +645,12 @@ impl Community {
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
+        if let Some((stood, kept)) = unapproved
+            && gives_power(&stood, &self.standing(Some(&stood)))
+        {
+            self.put_back(kept);
+            return Err(EntryError::NeedsSecond);
+        }
         if let Some(before) = before
             && let Some(member) = self.members.get(before.id())
             && !before.devices().all(|device| member.account.lists(device))
@@ -749,11 +800,18 @@ impl Community {
         *account == self.owner
     }
 
-    /// The automod rule matching a text a member sent in a channel, if
-    /// any; see [`crate::automod::check`]. Members holding Manage
-    /// Messages there are exempt.
-    pub fn automod_match(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<&str> {
-        if self.automod.is_empty()
+    /// The name of the one of `rules`, this community's as opened, that matches
+    /// a text a member sent in a channel, if any; see
+    /// [`crate::automod::check`]. Members holding Manage Messages there are
+    /// exempt.
+    pub fn automod_match<'a>(
+        &self,
+        rules: &'a [pb::AutomodRule],
+        sender: &PublicKey,
+        channel: Id,
+        text: &str,
+    ) -> Option<&'a str> {
+        if rules.is_empty()
             || self
                 .channel_permissions(sender, channel, 0)
                 .contains(Permissions::MANAGE_MESSAGES)
@@ -765,7 +823,14 @@ impl Community {
             .get(sender)
             .map(|m| m.roles.clone())
             .unwrap_or_default();
-        crate::automod::check(&self.automod, channel, &roles, text)
+        crate::automod::check(rules, channel, &roles, text)
+    }
+
+    /// Whether automod's rules are the same here and in `other`, as far as what
+    /// is sealed shows, or what was opened of it.
+    pub fn same_automod(&self, other: &Self) -> bool {
+        self.sealed_automod == other.sealed_automod
+            || (self.automod.is_some() && self.automod == other.automod)
     }
 
     /// Seconds a member must still wait before sending in `channel`, the
@@ -800,6 +865,9 @@ struct Context {
     device: PublicKey,
     sequence: u64,
     time: u64,
+    /// The author's password or recovery key, or their mask's root, where one
+    /// signed as well.
+    approver: Option<PublicKey>,
     /// The account or mask that the entry brings ([`Community::brings`]).
     brings: Option<Behind>,
 }
@@ -834,6 +902,7 @@ pub mod beginning;
 mod benchmark;
 mod entry;
 mod fresh;
+mod grave;
 mod hidden;
 mod later_fields;
 mod lengths;

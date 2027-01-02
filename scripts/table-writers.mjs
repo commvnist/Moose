@@ -41,7 +41,7 @@ const OWNERS = {
   sent_sums: "media",
   free_tokens: "delivery",
   slow_turns: "delivery",
-  read_passes: "media",
+  read_passes: "delivery",
   account_admissions: "account",
   account_chains: "account",
   account_notices: "account",

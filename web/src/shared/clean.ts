@@ -110,10 +110,9 @@ export function cleaned(view: View): View {
   const holders = new Map<string, number>();
   for (const m of c.members) {
     m.name = personName(m.name);
-    if (m.nickname) m.nickname = visible(m.nickname);
-    for (const look of looks(m.nickname || m.name)) holders.set(look, (holders.get(look) ?? 0) + 1);
+    for (const look of looks(m.name)) holders.set(look, (holders.get(look) ?? 0) + 1);
   }
-  for (const m of c.members) if (looks(m.nickname || m.name).some((look) => holders.get(look)! > 1)) m.alike = true;
+  for (const m of c.members) if (looks(m.name).some((look) => holders.get(look)! > 1)) m.alike = true;
   return view;
 }
 

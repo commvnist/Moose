@@ -39,7 +39,7 @@ Option 2, as option 3 fails D1 and option 1 fails D2 and D3.
 
 ### An owner on one side only
 
-The community may have been handed to somebody in what was lost. At the server the one before still owns it, so the new owner's statement would be refused. They send another one first, which names nothing and shows both entries that made them the owner (`owner_since`): the offer, which takes the recovery key of the owner before, and that they took it. From then on the log knows them as the owner. No app follows by that one, only by the one after it.
+The community may have been handed to somebody in what was lost. At the server the one before still owns it, so the new owner's statement would be refused. They send another one first, which names nothing and shows both entries that made them the owner (`owner_since`): the offer, which takes the password or recovery key of the owner before, and that they took it. From then on the log knows them as the owner. No app follows by that one, only by the one after it.
 
 The owner before can sign as well, as the server knows no better. An app that knows of the hand-over doesn't follow them. One that was away does, and goes back to what was lost once it hears of that.
 

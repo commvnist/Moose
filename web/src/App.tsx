@@ -312,7 +312,7 @@ export function App() {
     return (
       <SignedOut>
         <Logo />
-        <FriendLinkHere link={here.link} address={here.address} />
+        <FriendLinkHere link={here.link} name={here.name} />
         <h2>Is your account on {location.hostname}?</h2>
         <SignIn onDone={() => setAccount(true)} />
       </SignedOut>

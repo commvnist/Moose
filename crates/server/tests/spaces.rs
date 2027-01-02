@@ -385,7 +385,7 @@ async fn a_conversation_members_new_steps_reach_the_conversation() {
     let (_server, _alice, mut a, mut bob, mut b, space) = group_with_bob().await;
     // Events from before are no answer to it.
     a.events.clear();
-    bob.rename("Robert");
+    bob.step();
     b.give_steps(bob.account()).await.unwrap();
     // Bob is no community member: the event comes in the conversation.
     loop {
@@ -471,7 +471,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
         permissions: Some(Permissions::EVERYONE_DEFAULT.0 | Permissions::MANAGE_SERVER.0),
         ..Default::default()
     });
-    let entry = a.entry(alice.signer(), grant).await;
+    let entry = a.approved(&alice, grant).await;
     a.submit(entry).await.unwrap();
     let retention = || {
         Change::SetCommunity(pb::SetCommunity {
@@ -896,7 +896,13 @@ async fn the_members_of_a_group_open_its_files_with_one_pass() {
     let seconds = pass_of(&mut a, None).await.unwrap();
     assert_eq!(read(&server, &file, Some(&seconds), 0).await.0, 401);
     a.space = 0;
-    let own = own_pass(&mut a).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let entry = a.entry(alice.signer(), create).await;
+    let channel = a.submit(entry).await.unwrap().sequence;
+    let own = own_pass(&mut a, channel).await.unwrap();
     assert_eq!(read(&server, &file, Some(&own), 0).await.0, 401);
     assert_eq!(read(&server, &communitys, Some(&own), 0).await.0, 200);
 }

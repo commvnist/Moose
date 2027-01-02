@@ -259,6 +259,7 @@ async function two(name: string) {
   await ada.page.getByRole("button", { name: "Continue" }).click();
   await ada.page.getByLabel("Community name").fill("Book club");
   await ada.page.getByLabel("What should people call you?").fill("Ada");
+  await ada.page.getByLabel("Choose a sign-in name").fill("ada");
   await ada.page.getByLabel("Choose a password").fill("correct horse battery");
   await ada.page.getByRole("button", { name: "Create community" }).click();
   await expect(ada.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
@@ -270,6 +271,7 @@ async function two(name: string) {
   await bea.page.getByLabel("Server address or link").fill(invite);
   await bea.page.getByRole("button", { name: "Continue" }).click();
   await bea.page.getByLabel("What should people call you?").fill("Bea");
+  await bea.page.getByLabel("Choose a sign-in name").fill("bea");
   await bea.page.getByLabel("Choose a password").fill("battery staple horse");
   await bea.page.getByRole("button", { name: "Join Book club" }).click();
   await expect(box(bea.page)).toBeVisible({ timeout: 60_000 });
@@ -364,7 +366,7 @@ test("where the account itself went with the damage the first page says so, and 
     age(copy, 365);
     const { app, page } = await launch(home);
     await expect(page.getByRole("heading", { name: "What Moose stored on this device was damaged" })).toBeVisible({ timeout: 90_000 });
-    await page.getByLabel("Your name here").fill("ada");
+    await page.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
     await page.getByLabel("Account code", { exact: true }).fill(code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -473,7 +475,7 @@ test("an account signed out while neither it nor the copy could be deleted goes 
 
     chmodSync(files, 0o700);
     ({ app, page } = await launch(home));
-    await expect(page.getByLabel("Your name here")).toBeVisible({ timeout: 90_000 });
+    await expect(page.getByLabel("Sign-in name", { exact: true })).toBeVisible({ timeout: 90_000 });
     await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
     expect(existsSync(path.join(profile, "Mended"))).toBe(false);
     await expect.poll(() => page.evaluate(() => caches.has("leaving")), { timeout: 60_000 }).toBe(false);
@@ -547,7 +549,7 @@ test("where the account from before a damage can't be read any more the first pa
     await again.app.close();
     again = await launch(home);
     await expect(again.page.getByRole("heading", { name: "What Moose stored on this device was damaged" })).toBeVisible({ timeout: 90_000 });
-    await again.page.getByLabel("Your name here").fill("ada");
+    await again.page.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await again.page.getByLabel("Password", { exact: true }).fill("staple horse battery");
     await again.page.getByLabel("Account code", { exact: true }).fill(changed);
     await again.page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -586,7 +588,7 @@ test("an account whose file something deleted isn't shut out: the first page say
     expect(existsSync(log) || existsSync(path.dirname(log))).toBe(true);
     await signInAgain(page);
     await expect(page.getByRole("heading", { name: "What Moose stored on this device is deleted" })).toBeVisible({ timeout: 60_000 });
-    await page.getByLabel("Your name here").fill("ada");
+    await page.getByLabel("Sign-in name", { exact: true }).fill("ada");
     await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
     await page.getByLabel("Account code", { exact: true }).fill(code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -631,7 +633,7 @@ test("an account that was signed out stays so whenever the app is ended, also wh
       ({ app, page } = await launch(home));
       await expect(page.getByRole("heading", { name: "Already have an account here?" }), `${after} ms`).toBeVisible({ timeout: 60_000 });
       await expect(box(page)).toHaveCount(0);
-      await page.getByLabel("Your name here").fill("ada");
+      await page.getByLabel("Sign-in name", { exact: true }).fill("ada");
       await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
       await page.getByLabel("Account code", { exact: true }).fill(code);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();

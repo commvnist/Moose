@@ -46,13 +46,14 @@ pub fn requests() -> Seeds {
         sender: me.id(),
         recipient: people()[1].id(),
         sent_at: NOW,
-        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {})),
+        kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
+            sealed: vec![7; moose_identity::inbox::SEALED_BYTES],
+        })),
         device: me.device.public().to_vec(),
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
         last_resort: vec![2; 40],
-        ..Default::default()
     };
     let key = B64.encode(me.id());
     let bodies = |all: &[(&str, String)]| {

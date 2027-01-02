@@ -11,6 +11,7 @@ use moose_log::community::masks::MAX_MASK_KEYS;
 use moose_log::community::parted::Lacked;
 use moose_log::community::{
     Community, Mask, invite_code_hash, invite_code_key, invite_proof, mask_consent, sign_approved,
+    sign_founding,
 };
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
@@ -114,9 +115,12 @@ fn next(
         account: author,
         device: holder(&entry.device).unwrap_or(device(who)),
     };
+    if let (None, Change::Found(found)) = (state, &change) {
+        return Some(sign_founding(signer, approver?, time, found.clone()));
+    }
     Some(sign_approved(
         signer,
-        approver,
+        approver.zip(state.map(|state| &state.root_hash)),
         state.map_or(0, |state| state.head_sequence + 1),
         state.map(|state| state.head_hash),
         time,

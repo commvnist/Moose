@@ -1,3 +1,4 @@
+use moose_identity::inbox::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::automod_rule::Trigger;
 use moose_proto::v1::inbox_item::Kind;
@@ -27,7 +28,7 @@ pub fn items() -> Seeds {
         root: vec![2; 32],
         invite_code: vec![3; 16],
         kind: pb::SpaceKind::Group as i32,
-        name: "Friends".into(),
+        sealed: vec![7; SEALED_BYTES],
     });
     let message = pb::Sealed {
         body: Some(unsigned(&pb::SealedBody {
@@ -104,7 +105,9 @@ pub fn items() -> Seeds {
         }],
     };
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
-    let friend = Kind::FriendRequest(pb::FriendRequest {});
+    let friend = Kind::FriendRequest(pb::FriendRequest {
+        sealed: vec![7; SEALED_BYTES],
+    });
     // Of the first person's account, over `subject`.
     let proof = |choice: u8, subject: &[u8]| {
         let side = [&b"home.example"[..], &[0], subject].join(&0xff);

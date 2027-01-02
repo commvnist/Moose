@@ -5,7 +5,6 @@ import { expect, test } from "@playwright/test";
 import { Grouped, Named, type Listed } from "../src/memberGroups";
 import type { Member, Role } from "../src/shared/protocol";
 import { LONGEST, newStood, put, putIn, runAt, runsOf, type RunOf } from "../src/ui/runs";
-import { shownName } from "../src/shared/names";
 import { chance } from "./nasty";
 
 const who = (n: number) => n.toString(16).padStart(64, "0");
@@ -13,7 +12,7 @@ const role = (id: number, hoist: boolean): Role => ({ id, name: `role ${id}`, co
 const ROLES = [role(1, true), role(2, false), role(3, true)];
 // Few names, so that many share one.
 const member = (n: number, next: () => number): Member =>
-  ({ id: who(n), name: `Name ${Math.floor(next() * 40)}`, nickname: "", address: "", owner: n === 3, online: next() < 0.4, roles: ROLES.filter(() => next() < 0.1).map((r) => r.id) }) as unknown as Member;
+  ({ id: who(n), name: `Name ${Math.floor(next() * 40)}`, named: true, owner: n === 3, online: next() < 0.4, roles: ROLES.filter(() => next() < 0.1).map((r) => r.id) }) as unknown as Member;
 const here = (m: Member) => m.online;
 
 /// What a list says of its members, by hand.
@@ -24,7 +23,7 @@ function plainly({ members, roles, viewers }: Listed): Record<string, string[]> 
     const top = roles.find((r) => r.hoist && m.roles.includes(r.id));
     (out[!m.online ? "offline" : top ? `r${top.id}` : "online"] ??= []).push(m);
   }
-  return Object.fromEntries(Object.entries(out).map(([key, list]) => [key, list.sort((a, b) => Number(b.owner) - Number(a.owner) || shownName(a).localeCompare(shownName(b))).map(shownName)]));
+  return Object.fromEntries(Object.entries(out).map(([key, list]) => [key, list.sort((a, b) => Number(b.owner) - Number(a.owner) || a.name.localeCompare(b.name)).map((m) => m.name)]));
 }
 
 /// Whether the runs follow one another, each with a key of its own, and hold
@@ -53,12 +52,12 @@ test("after any change the member list says the same as one made anew", () => {
       else
         for (let i = 0; i <= next() * 3; i++) {
           const at = Math.floor(next() * members.length);
-          const change = next() < 0.7 ? { online: !members[at].online } : next() < 0.5 ? { nickname: `Name ${Math.floor(next() * 40)}` } : { roles: [1 + Math.floor(next() * 3)] };
+          const change = next() < 0.7 ? { online: !members[at].online } : next() < 0.5 ? { name: `Name ${Math.floor(next() * 40)}` } : { roles: [1 + Math.floor(next() * 3)] };
           members = members.with(at, { ...members[at], ...change });
         }
       const listed: Listed = { members, roles: ROLES, viewers, here };
       const groups = grouped.of(listed);
-      const said = Object.fromEntries(groups.map((g) => [g.key, g.runs.flatMap((r) => r.items.map(shownName))]));
+      const said = Object.fromEntries(groups.map((g) => [g.key, g.runs.flatMap((r) => r.items.map((m) => m.name))]));
       expect(said, `seed ${seed}, round ${round}, step ${step}`).toEqual(plainly(listed));
       const now = new Set(members);
       expect(groups.every((g) => sound(g.runs, g.count) && g.runs.every((r) => r.items.every((m) => now.has(m))))).toBe(true);

@@ -341,7 +341,7 @@
 }
 
 /* Shown whole: it tells apart two names that look alike. */
-.message .meta .author-address {
+.message .meta .author-mark {
   white-space: normal;
   overflow-wrap: anywhere;
 }

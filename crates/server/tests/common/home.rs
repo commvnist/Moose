@@ -203,6 +203,7 @@ impl Entered {
     /// at `at`.
     pub fn person(&self, name: &str, at: u64) -> Person {
         let mut person = Person::at(at);
+        person.name = name.into();
         let kept = self.keeps(&person.vault, &person.recovery.signing_key().public());
         person.password = password_way(&self.export);
         let first = StepDraft::begin(at, |draft| {
@@ -210,8 +211,6 @@ impl Entered {
                 .password(&person.password)
                 .recovery(&person.recovery.signing_key())
                 .secrets(&kept.traces(&person.secrets, &person.vault))
-                .login_name(name)
-                .display_name("Someone")
         });
         person.state = AccountState::begin(&first).unwrap();
         person.kept = Some(kept);
@@ -524,15 +523,10 @@ pub async fn ordered(http: &Http, order: WayOrder, way: &SigningKey, account: &P
     json!({ "ceremony": ceremony, "signature": b64(signature) })
 }
 
-/// Shows `recovery` for the account `account` named `name`, which gives a
-/// ticket.
-pub async fn recovery_login(
-    http: &Http,
-    name: &str,
-    account: &PublicKey,
-    recovery: &RecoveryKey,
-) -> HttpReply {
-    let order = ordered(http, WayOrder::SignIn, &recovery.signing_key(), account).await;
+/// Shows `recovery` for the account named `name`, which gives a ticket.
+pub async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> HttpReply {
+    let way = recovery.signing_key();
+    let order = ordered(http, WayOrder::SignIn, &way, &way.public()).await;
     let body = with(order, json!({ "name": name }));
     http.post("/v1/account/recovery/login", body).await
 }
@@ -840,9 +834,10 @@ pub async fn vault_change(
     http.post_json_as("/v1/account/vault", token, change).await
 }
 
-/// The chain anybody may read of the account `name`.
-pub async fn chain_of(http: &Http, name: &str) -> AccountState {
-    let url = http.url(&format!("/.well-known/moose/id/{name}"));
+/// The chain anybody may read of `person`'s account.
+pub async fn chain_of(http: &Http, person: &Person) -> AccountState {
+    let id = b64(person.id().to_vec());
+    let url = http.url(&format!("/.well-known/moose/account/{id}"));
     let answer = http.client.get(url).send().await.unwrap();
     assert_eq!(answer.status(), 200);
     let account = pb::Account::decode(answer.bytes().await.unwrap()).unwrap();
@@ -909,7 +904,7 @@ pub async fn made_again(http: &Http, person: &Person, admission: Value) -> HttpR
         "wraps": kept.wraps(),
         "devices": sealed_to(person, person.state.devices().keys()),
     });
-    let body = json!({ "record": b64(&kept.upload), "made": made });
+    let body = json!({ "name": person.name, "record": b64(&kept.upload), "made": made });
     let body = with(with(body, shown(http, person).await), admission);
     http.post("/v1/account/again", body).await
 }

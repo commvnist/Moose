@@ -1,8 +1,9 @@
 use moose_crypto::keys::SigningKey;
+use moose_log::names::PLACEHOLDER;
 use moose_log::permissions::Permissions;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};
-use moose_proto::v1::{self as pb, AccountStep, DeviceKind, Signed};
+use moose_proto::v1::{self as pb, AccountStep, DeviceKind};
 
 use super::Seeds;
 use crate::log::{self, COMMUNITY, GROUP, PROVEN_CODE, SHOWN_CODE, bot_card, ids, input, join};
@@ -44,10 +45,6 @@ fn steps(who: usize, steps: &[AccountStep]) -> Change {
 /// How the accounts of members go on.
 fn accounts() -> Seeds {
     let (me, spare) = (&people()[3], &people()[SPARE].device);
-    let named = |by, name: &str| AccountStep {
-        display_name: name.into(),
-        ..me.next_step(by)
-    };
     let adds = AccountStep {
         add: vec![adding(&spare.public(), DeviceKind::Browser)],
         ..me.next_step(&me.device)
@@ -88,7 +85,6 @@ fn accounts() -> Seeds {
     };
     let offers = Change::SetCommunity(pb::SetCommunity {
         offer_to: Some(id(2)),
-        offer_order: Some(Signed::default()),
         ..Default::default()
     });
     let by = |who: usize, device: &SigningKey, change: Change| {
@@ -115,11 +111,11 @@ fn accounts() -> Seeds {
                     by(
                         3,
                         spare,
-                        steps(3, &[named(&me.device, "Else"), adds.clone()]),
+                        steps(3, &[me.another_step(&me.device, 0), adds.clone()]),
                     ),
                     by(3, spare, invites),
                     // Anybody may bring a member's steps.
-                    by(0, owner, steps(3, &[named(spare, "More")])),
+                    by(0, owner, steps(3, &[me.another_step(spare, 1)])),
                     own(steps(3, &[leaves])),
                 ],
             ),
@@ -140,7 +136,7 @@ fn accounts() -> Seeds {
             log::saying(
                 COMMUNITY,
                 &[
-                    own(steps(3, &[named(&me.device, "Else")])),
+                    own(steps(3, &[me.another_step(&me.device, 0)])),
                     by(0, owner, parts),
                 ],
             ),
@@ -169,7 +165,28 @@ fn accounts() -> Seeds {
                 ],
             ),
         ),
+        (
+            "a deputy",
+            log::saying(
+                COMMUNITY,
+                &[
+                    by(0, owner, Change::Deputy(pb::NameDeputy { member: id(2) })),
+                    by(2, &people()[2].device, Change::NewBeginning(beginning())),
+                ],
+            ),
+        ),
     ]
+}
+
+fn beginning() -> pb::NewBeginning {
+    pb::NewBeginning {
+        replaces_sequence: 2,
+        replaces_hash: vec![7; 32],
+        parted_sequence: 1,
+        known_after: 1,
+        known: vec![7; 32],
+        owner_since: None,
+    }
 }
 
 /// A name, the log it starts from, and who changes what how much later.
@@ -195,26 +212,7 @@ pub fn entries() -> Seeds {
                     join_policy: Some(pb::JoinPolicy::Open as i32),
                     retention_days: Some(30),
                     verification_level: Some(pb::VerificationLevel::Approval as i32),
-                    automod: Some(pb::AutomodRules {
-                        rules: vec![
-                            pb::AutomodRule {
-                                name: "words".into(),
-                                trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
-                                    terms: vec!["spam*".into()],
-                                    allow: vec!["spamalot".into()],
-                                })),
-                                exempt_roles: vec![i.helpers],
-                                exempt_channels: vec![i.general],
-                            },
-                            pb::AutomodRule {
-                                name: "links".into(),
-                                trigger: Some(pb::automod_rule::Trigger::Links(pb::Links {
-                                    allowed_domains: vec!["home.example".into()],
-                                })),
-                                ..Default::default()
-                            },
-                        ],
-                    }),
+                    sealed_automod: Some(vec![7; 1_072]),
                     names_key_id: Some(vec![0]),
                     sealed_name: Some(vec![6; 60]),
                     ..Default::default()
@@ -376,8 +374,8 @@ pub fn entries() -> Seeds {
                     1,
                     Change::SetNickname(pb::SetNickname {
                         member: id(3),
-                        nickname: "Three".into(),
-                        ..Default::default()
+                        nickname: PLACEHOLDER.into(),
+                        sealed_nickname: log::own_name(),
                     }),
                 ),
                 (
@@ -460,14 +458,7 @@ pub fn entries() -> Seeds {
     out.push((
         "starting over",
         COMMUNITY,
-        vec![owner(Change::NewBeginning(pb::NewBeginning {
-            replaces_sequence: 2,
-            replaces_hash: vec![7; 32],
-            parted_sequence: 1,
-            known_after: 1,
-            known: vec![7; 32],
-            owner_since: None,
-        }))],
+        vec![owner(Change::NewBeginning(beginning()))],
     ));
     out.push((
         "messages",

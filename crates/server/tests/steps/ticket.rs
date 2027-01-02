@@ -87,7 +87,7 @@ async fn a_ticket_reads_the_vault_and_sends_one_step_and_no_more() {
     assert_eq!(sent.status, 204, "{sent:?}");
     session(http, &new).await;
     ada.laptop = new;
-    ada.laptop.rename("Ada");
+    ada.laptop.step();
     for ticket in [&ticket, &other] {
         let refused = http.get_as("/v1/account/vault", ticket).await;
         assert_eq!(refused.status, 401, "{refused:?}");
@@ -122,10 +122,10 @@ async fn a_ticket_lasts_ten_minutes_and_a_suspended_account_gets_none() {
     let ticket = password_login(http, "ada", "pw").await.token();
     moose_server::operator::suspend(pool, "ada").await.unwrap();
     assert_eq!(reads(&ticket).await, 401);
-    let (id, recovery) = (ada.laptop.id(), &ada.laptop.recovery);
+    let recovery = &ada.laptop.recovery;
     for refused in [
         password_login(http, "ada", "pw").await,
-        recovery_login(http, "ada", &id, recovery).await,
+        recovery_login(http, "ada", recovery).await,
     ] {
         assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
     }

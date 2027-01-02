@@ -100,7 +100,7 @@ fn the_owners_word_counts_for_whoever_knew_no_more_than_they_did() {
 fn nickname(who: &Person) -> PbChange {
     PbChange::SetNickname(pb::SetNickname {
         member: who.id().to_vec(),
-        nickname: "D".into(),
+        nickname: PLACEHOLDER.into(),
         ..Default::default()
     })
 }
@@ -114,7 +114,8 @@ fn nobody_but_the_owner_begins_anew() {
             assert!(refused.is_err());
         }
         // With the owner's name on it, and somebody else's signature.
-        let mut entry = open_entry(&put.there.next(put.owner.signer(), change))
+        let way = Some(&put.owner.password);
+        let mut entry = open_entry(&put.there.next_with(put.owner.signer(), way, change))
             .unwrap()
             .0;
         entry.author = put.owner.id().to_vec();
@@ -141,7 +142,7 @@ fn whoever_owned_it_before_is_not_the_owner() {
     log.admit(&founder, &dave);
     let (both, parted) = (log.entries.len(), log.state.head_sequence);
     let mut here = log.clone();
-    let offers = offer(&here, &founder, ada.id());
+    let offers = offer(ada.id());
     here.by(&founder, offers);
     here.by(&ada, take_over(&founder));
     here.by(&ada, ban(&founder));
@@ -201,7 +202,7 @@ fn nobody_takes_the_community_by_what_was_handed_to_another() {
     log.admit(&owner, &mallory);
     let (both, parted) = (log.entries.len(), log.state.head_sequence);
     let mut here = log.clone();
-    let offers = offer(&here, &owner, ada.id());
+    let offers = offer(ada.id());
     here.by(&owner, offers);
     here.by(&ada, take_over(&owner));
     let put = Put {
@@ -223,15 +224,13 @@ fn nobody_takes_the_community_by_what_was_handed_to_another() {
 
     // Mallory signs both parts.
     let mut theirs = put.there.clone();
-    let order = pb::SetCommunity {
-        offer_to: Some(put.mallory.id().to_vec()),
-        ..match offer(&put.there, &put.owner, ada.id()) {
-            PbChange::SetCommunity(c) => c,
-            _ => unreachable!(),
-        }
-    };
+    let order = offer(put.mallory.id());
     let forged = pb::OwnerSince {
-        offer: Some(theirs.next(put.mallory.signer(), PbChange::SetCommunity(order.clone()))),
+        offer: Some(theirs.next_with(
+            put.mallory.signer(),
+            Some(&put.mallory.password),
+            order.clone(),
+        )),
         taken: Some(sign_entry(
             put.mallory.signer(),
             put.parted + 2,
@@ -241,13 +240,15 @@ fn nobody_takes_the_community_by_what_was_handed_to_another() {
         )),
     };
     assert!(!tries(&put.mallory, &put.there, &forged));
-    // The owner's own key signs it, which Mallory got hold of, and not their
-    // recovery key.
-    let stolen = pb::OwnerSince {
-        offer: Some(theirs.next(put.owner.signer(), PbChange::SetCommunity(order))),
-        ..forged
-    };
-    assert!(!tries(&put.mallory, &put.there, &stolen));
+    // The owner's device signs it, which Mallory got hold of, and neither their
+    // password nor their recovery key.
+    for way in [None, Some(&put.mallory.password), Some(&put.owner.device)] {
+        let stolen = pb::OwnerSince {
+            offer: Some(theirs.next_with(put.owner.signer(), way, order.clone())),
+            ..forged.clone()
+        };
+        assert!(!tries(&put.mallory, &put.there, &stolen));
+    }
 
     // Each half alone.
     for half in [
@@ -278,12 +279,12 @@ fn nobody_takes_the_community_by_what_was_handed_to_another() {
     // The offer was used up, or another was made since.
     let mut again = put.there.clone();
     again.by(ada, since(shows.clone(), &put));
-    let back = offer(&again, ada, put.owner.id());
+    let back = offer(put.owner.id());
     again.by(ada, back);
     again.by(&put.owner, take_over(ada));
     assert!(!tries(ada, &again, &shows), "played again");
     let mut changed = put.there.clone();
-    let offers = offer(&changed, &put.owner, put.mallory.id());
+    let offers = offer(put.mallory.id());
     changed.by(&put.owner, offers);
     assert!(!tries(ada, &changed, &shows));
     // Who isn't in there.
@@ -300,7 +301,7 @@ fn an_offer_taken_back_hands_it_to_nobody_in_an_app_that_knows() {
     put.here = put.there.clone();
     put.here.entries.truncate(put.both);
     put.here.state = Community::replay(&put.here.entries).unwrap();
-    let offers = offer(&put.here, &put.owner, put.mallory.id());
+    let offers = offer(put.mallory.id());
     put.here.by(&put.owner, offers);
     let offered = put.here.entries.last().unwrap().clone();
     put.here.by(&put.owner, take_back());

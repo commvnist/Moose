@@ -3,14 +3,14 @@
 // this device adds. Every step goes to the home first. What is heard of the
 // account from anybody is followed only where its steps hold.
 
-import { legible } from "../legible";
 import { Problem } from "../problem";
 import { b64 } from "../shared/bytes";
 import type { AccountDevice, AccountInfo, LastRenewal } from "../shared/pieces";
 import type { HomeScreen } from "../shared/protocol";
+import { nameIn } from "../shared/ownName";
 import { refusalOf } from "../shared/refusal";
 import type { Saved } from "../shared/store";
-import { account_reaches, kept, name_step, offer_account, public_key_of, read_account, sign_in, sign_out_step } from "../wasm/moose_wasm.js";
+import { account_reaches, kept, offer_account, public_key_of, read_account, sign_in, sign_out_step } from "../wasm/moose_wasm.js";
 import { hub } from "./hub";
 import { allSpaces, conn, saved } from "./state";
 
@@ -39,7 +39,7 @@ export function infoOf(account: string, secrets?: string): AccountInfo {
   else {
     const read = JSON.parse(read_account(account, secrets, Date.now())) as Omit<AccountInfo, "all" | "devices"> & { devices: (Omit<AccountDevice, "label"> & { label: string | null })[] };
     const all = read.devices.map((d) => ({ ...d, label: d.label ?? "" })).sort((a, b) => a.addedAt - b.addedAt);
-    known = { ...read, displayName: legible(read.displayName), all, devices: all.filter((d) => !d.gone) };
+    known = { ...read, all, devices: all.filter((d) => !d.gone) };
   }
   infos.set(of, known);
   if (infos.size > INFOS_KEPT) infos.delete(infos.keys().next().value!);
@@ -52,15 +52,13 @@ export function ownInfo(state: Pick<Saved, "identity">): AccountInfo {
   return infoOf(account, secrets);
 }
 
-/// The same, asked for each member shown, each time something is.
-let addressKept = { by: "", address: "" };
-export function addressOf(state: Saved): string {
-  if (addressKept.by !== state.identity) addressKept = { by: state.identity, address: `${ownInfo(state).loginName}@${location.hostname}` };
-  return addressKept.address;
-}
+/// The name the person signs in with, and the same with this server's. Only
+/// this server and the account's own devices know it.
+export const homeName = (state: Saved): string => state.loginName;
+export const addressOf = (state: Saved): string => `${state.loginName}@${location.hostname}`;
 
-/// The name the person signs in with.
-export const homeName = (state: Saved): string => ownInfo(state).loginName;
+/// What the person is called, by everyone they share a place with.
+export const ownName = (state: Saved): string => nameIn(state.called);
 
 export const ownDevice = (state: Saved): string => public_key_of(keysOf(state).deviceSeed);
 
@@ -72,7 +70,7 @@ export function devices(state: Saved): HomeScreen["devices"] {
 }
 
 /// The account's names a new password mustn't hold.
-export const ownNames = (state: Saved): string[] => [homeName(state), ownInfo(state).displayName];
+export const ownNames = (state: Saved): string[] => [homeName(state), ownName(state)];
 
 /// This browser's name in the device list, such as "Chrome on Linux".
 export function deviceLabel(): string {
@@ -132,8 +130,9 @@ async function take(state: Saved, account: string) {
 }
 
 /// The home's answer to who an account is: its steps, that its person deleted
-/// it, that the home hasn't got it, or nothing ("away").
-export type AtHome = { is: "here"; account: string } | { is: "deleted" | "none" | "away" };
+/// it, that the home hasn't got it, or nothing ("away"). `signsIn`: somebody
+/// signs in to it there; it may have its steps from a community's log alone.
+export type AtHome = { is: "here"; account: string; signsIn: boolean } | { is: "deleted" | "none" | "away" };
 
 export async function atHome(id: string): Promise<AtHome> {
   try {
@@ -141,19 +140,10 @@ export async function atHome(id: string): Promise<AtHome> {
     if (response.status === 410) return { is: "deleted" };
     if (response.status === 404) return { is: "none" };
     if (!response.ok) return { is: "away" };
-    return { is: "here", account: b64(new Uint8Array(await response.arrayBuffer())) };
+    return { is: "here", account: b64(new Uint8Array(await response.arrayBuffer())), signsIn: response.headers.get("moose-signs-in") !== "no" };
   } catch {
     return { is: "away" };
   }
-}
-
-/// The steps of whoever signs in here as `name`; null for nobody. Throws where
-/// the home gives no answer.
-export async function named(name: string): Promise<string | null> {
-  const response = await hub.published("id", name, true).catch(() => null);
-  if (response?.status === 404) return null;
-  if (!response?.ok) throw new Problem(NOT_REACHED);
-  return b64(new Uint8Array(await response.arrayBuffer()));
 }
 
 /// Reads this account's steps at its home and takes what is new: as the app
@@ -211,13 +201,12 @@ const ATTEMPTS = 4;
 /// Adds the step that `make` makes on what this device holds of the account,
 /// and makes it again where another device was first. `devices`: the vault key
 /// sealed to the device it lets in. `done`: what comes once the home has it.
-export async function addStep(make: (keys: Keys) => Made | null, devices: Record<string, string> = {}, done: (account: string) => Promise<unknown> = heard): Promise<void> {
+export async function addStep(make: (keys: Keys) => Made, devices: Record<string, string> = {}, done: (account: string) => Promise<unknown> = heard): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     const state = saved;
     if (!state?.token) throw new Problem("Sign in again on this device first.");
     const keys = keysOf(state);
     const made = make(keys);
-    if (!made) return;
     const first = await put(state.token, "/v1/account/steps", { steps: made.step, devices }, keys.account, made);
     if (first === null) {
       await done(made.account);
@@ -233,10 +222,6 @@ export async function addStep(make: (keys: Keys) => Made | null, devices: Record
 /// `done`.
 export const leaveAccount = (done: () => Promise<unknown>): Promise<void> =>
   addStep(({ account, deviceSeed }) => JSON.parse(sign_out_step(account, deviceSeed, Date.now())) as Made, {}, done);
-
-/// Gives the account the display name `name`.
-export const rename = (name: string): Promise<void> =>
-  addStep(({ account, deviceSeed }) => (infoOf(account).displayName === name ? null : (JSON.parse(name_step(account, deviceSeed, name, Date.now())) as Made)));
 
 // -- This device's sign-in at the home -------------------------------------------------
 
