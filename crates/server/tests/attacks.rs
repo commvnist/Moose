@@ -134,7 +134,7 @@ async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
     let wrong: NamesKey = [7; 32];
 
     // The step says it links the first key, and seals another.
-    let (theirs, id) = names::new_key(Secrets::first(mallory.identity.to_seed()).newest());
+    let (theirs, id) = names::new_key(mallory.secrets.newest());
     let step = pb::NamesKeyStep {
         key_id: id.to_vec(),
         older: vec![pb::OlderKey {
@@ -176,10 +176,9 @@ async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
 /// server, which holds no key: it can show no name of its own making.
 #[test]
 fn a_server_shows_no_name_of_its_own_on_an_invites_page() {
-    let who = SigningKey::generate();
     let ((linked, id), (own, own_id)) = (
-        names::new_key(Secrets::first(who.to_seed()).newest()),
-        names::new_key(Secrets::first(who.to_seed()).newest()),
+        names::new_key(Secrets::generate().newest()),
+        names::new_key(Secrets::generate().newest()),
     );
     let (name, field) = ("Trust me", Field::CommunityName);
     let real = names::seal(&linked, field, b"Friends");

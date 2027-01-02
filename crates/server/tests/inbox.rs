@@ -10,7 +10,6 @@ use common::unanswered::{Unanswered, told, ways};
 use common::*;
 use moose_core::inbox::{Kind, open_item, sign_item};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 struct Http {
     pool: sqlx::PgPool,
@@ -54,14 +53,13 @@ impl Http {
     }
 
     /// Posts `item`, whose sender has an account.
-    async fn post_item(&self, name: &str, item: &Signed) -> Reply {
+    async fn post_item(&self, name: &str, item: &Item) -> Reply {
         self.sender_has_account(item).await;
         self.post_as_it_is(name, item).await
     }
 
-    async fn sender_has_account(&self, item: &Signed) {
-        let body = pb::InboxItem::decode(item.body.as_slice()).unwrap();
-        account_for(&self.pool, &body.sender_document.unwrap()).await;
+    async fn sender_has_account(&self, item: &Item) {
+        account_of_chain(&self.pool, &item.sender).await;
     }
 
     async fn post_as_it_is(&self, name: &str, item: &Signed) -> Reply {
@@ -75,7 +73,7 @@ impl Http {
     }
 
     /// As [`Http::post_item`], as a trusted proxy forwards it for `from`.
-    async fn post_item_from(&self, name: &str, item: &Signed, from: &str) -> Reply {
+    async fn post_item_from(&self, name: &str, item: &Item, from: &str) -> Reply {
         self.sender_has_account(item).await;
         let body = json!({ "item": B64.encode(item.encode_to_vec()) });
         self.send(
@@ -129,47 +127,45 @@ impl Http {
 async fn home(server: &TestServer, person: &Person, name: &str) -> (Client, String) {
     let (client, _) = Client::login(server, person).await;
     make_home_account(server, person, name).await;
-    let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
-        .to_be_bytes()
-        .repeat(4)
-        .try_into()
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
-    )
-    .bind(Sha256::digest(token).as_slice())
-    .bind(name)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    (client, B64.encode(token))
+    let token = session_of_device(server, name, &person.device.public()).await;
+    (client, token)
+}
+
+/// An item and the account that sends it.
+struct Item {
+    signed: Signed,
+    sender: AccountState,
+}
+
+impl std::ops::Deref for Item {
+    type Target = Signed;
+
+    fn deref(&self) -> &Signed {
+        &self.signed
+    }
 }
 
 /// An item from `sender` to `recipient`, sent at `sent_at`.
 /// Item `id` of `sender`: as the apps' random ids, no two senders'
 /// items share an id.
-fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind) -> Signed {
+fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind) -> Item {
     let mut item_id = [id; 16];
     item_id[..8].copy_from_slice(&sender.id().as_bytes()[..8]);
-    sign_item(
-        sender.signer(),
-        sender.document(1, vec![]),
-        item_id,
-        recipient.id(),
-        sent_at,
-        kind,
-    )
+    Item {
+        signed: sign_item(sender.signer(), item_id, recipient.id(), sent_at, kind),
+        sender: sender.state.clone(),
+    }
 }
 
-fn request(sender: &Person, recipient: &Person, id: u8) -> Signed {
+fn request(sender: &Person, recipient: &Person, id: u8) -> Item {
     item_at(sender, recipient, id, now(), Kind::FriendRequest)
 }
 
-fn accept(sender: &Person, recipient: &Person, id: u8) -> Signed {
+fn accept(sender: &Person, recipient: &Person, id: u8) -> Item {
     item_at(sender, recipient, id, now(), Kind::FriendAccept)
 }
 
-fn invite(sender: &Person, recipient: &Person, id: u8) -> Signed {
+fn invite(sender: &Person, recipient: &Person, id: u8) -> Item {
     let kind = Kind::ConversationInvite {
         space: 7,
         root: [1; 32],
@@ -197,8 +193,10 @@ async fn an_item_stored_or_cleared_without_the_databases_answer_is_told() {
         let (alice, bob) = (Person::new(), Person::new());
         let (mut bob_client, bob_token) = home(&server, &bob, "bob").await;
         let http = Http::new(&server);
+        let item = request(&alice, &bob, 1);
+        http.sender_has_account(&item).await;
         unanswered.lose_next();
-        http.post_item("bob", &request(&alice, &bob, 1)).await;
+        http.post_as_it_is("bob", &item).await;
         told(&mut bob_client, changed, &format!("the item: {lost:?}")).await;
         let id = http.inbox(&bob_token).await[0].0;
         unanswered.lose_next();
@@ -221,7 +219,7 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
         .await;
     let waiting = http.inbox(&bob_token).await;
     assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].1.sender_key(), alice.id());
+    assert_eq!(waiting[0].1.sender, alice.id());
     assert_eq!(waiting[0].1.kind, Kind::FriendRequest);
 
     // Sent again while it waits: its sender never heard that it was stored,
@@ -259,54 +257,32 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
     assert_eq!(http.inbox(&bob_token).await.len(), 1);
 }
 
-/// An item brings a document that lists its device, which may be an old one.
+/// A device says itself whose it is. The account's chain here says whether
+/// that is so.
 #[tokio::test]
 async fn an_item_of_a_device_its_account_took_off_is_refused() {
     let server = TestServer::start_on(fresh_database().await).await;
-    let (alice, bob) = (Person::new(), Person::new());
+    let (mut alice, bob) = (Person::new(), Person::new());
     let (_bob_client, bob_token) = home(&server, &bob, "bob").await;
     let http = Http::new(&server);
-    let phone = SigningKey::generate();
-    let document = |version, listed: &[PublicKey], revoked| {
-        let certificate =
-            |d: &PublicKey| issue_device_certificate(&alice.identity, *d, "Device", 1);
-        sign_document(
-            &alice.identity,
-            &DocumentContent {
-                recovery: alice.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: listed.iter().map(certificate).collect(),
-                revoked,
-                version,
-            },
-        )
-    };
-    let both = [alice.device.public(), phone.public()];
-    let before = document(1, &both, vec![]);
-    let signer = Signer {
-        account: alice.id(),
-        device: &phone,
-    };
-    let item = |id: u8, signer, document: &Signed| {
+    let phone = alice.another_device();
+    let item = |id: u8, by: &Person| {
         let kind = Kind::FriendRequest;
-        sign_item(signer, document.clone(), [id; 16], bob.id(), now(), kind)
+        sign_item(by.signer(), [id; 16], bob.id(), now(), kind)
     };
-    let (_client, ready) = Client::login_with(&server, &alice, before.clone()).await;
-    ready.unwrap();
-    let taken = http.post_item("bob", &item(1, signer, &before)).await;
+    Client::login(&server, &alice).await;
+    let taken = http.post_as_it_is("bob", &item(1, &phone)).await;
     assert_eq!(taken.status, 204, "{:?}", taken.body);
 
-    let after = document(2, &both, vec![phone.public()]);
-    let (_client, ready) = Client::login_with(&server, &alice, after.clone()).await;
-    ready.unwrap();
-    let late = http.post_item("bob", &item(2, signer, &before)).await;
+    alice.remove(&phone.device.public());
+    Client::login(&server, &alice).await;
+    let late = http.post_as_it_is("bob", &item(2, &phone)).await;
     assert_eq!((late.status, late.code()), (403, "NOT_PERMITTED"));
-    let bare = http.post_item("bob", &item(3, signer, &after)).await;
-    assert_eq!((bare.status, bare.code()), (400, "BAD_SIGNATURE"));
-    let own = http
-        .post_item("bob", &item(4, alice.signer(), &before))
-        .await;
+    // Nor one that the account never listed.
+    let stranger = alice.on(&SigningKey::generate());
+    let strangers = http.post_as_it_is("bob", &item(3, &stranger)).await;
+    assert_eq!((strangers.status, strangers.code()), (403, "NOT_PERMITTED"));
+    let own = http.post_as_it_is("bob", &item(4, &alice)).await;
     assert_eq!(own.status, 204, "{:?}", own.body);
     assert_eq!(http.inbox(&bob_token).await.len(), 2);
 }
@@ -330,8 +306,8 @@ async fn an_item_is_refused_unless_signed_by_its_sender_for_this_account_and_rec
         .unwrap();
 
     let mut forged = request(&alice, &bob, 1);
-    forged.signature = carol
-        .identity
+    forged.signed.signature = carol
+        .device
         .sign(Purpose::InboxItem, forged.body.clone())
         .signature;
     let reply = http.post_item("bob", &forged).await;
@@ -583,7 +559,7 @@ async fn waiting_items_are_capped_per_sender_and_per_recipient() {
         Signed::decode(bytes.as_slice())
             .ok()
             .and_then(|s| open_item(&s).ok())
-            .is_some_and(|i| i.sender_key() == dave.id())
+            .is_some_and(|i| i.sender == dave.id())
     });
     assert!(from_dave, "dave's accept is listed");
 
@@ -629,12 +605,7 @@ async fn posts_at_once_keep_to_the_caps_and_store_a_retry_once() {
     assert!(copies.iter().all(|r| r.status == 204), "{copies:?}");
 
     let waiting = http.inbox(&bob_token).await;
-    let from = |p: &Person| {
-        waiting
-            .iter()
-            .filter(|(_, i)| i.sender_key() == p.id())
-            .count()
-    };
+    let from = |p: &Person| waiting.iter().filter(|(_, i)| i.sender == p.id()).count();
     assert_eq!((from(&alice), from(&carol)), (5, 1));
 }
 
@@ -899,7 +870,7 @@ async fn items_go_after_30_days_and_asks_when_they_lapse() {
     moose_server::inbox::expire(&server.pool).await.unwrap();
     let left = http.inbox(&bob_token).await;
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].1.sender_key(), carol.id());
+    assert_eq!(left[0].1.sender, carol.id());
     let contacts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity FROM inbox_contacts")
         .fetch_all(&server.pool)
         .await

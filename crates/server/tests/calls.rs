@@ -660,8 +660,7 @@ async fn a_private_servers_calls_are_joined_through_its_door() {
             Some(way) => Client::open_through(&server, way).await,
             None => Client::open(&server).await,
         };
-        let document = bob.document(1, vec![]);
-        at.sign_in(&bob, document, challenge).await.unwrap();
+        at.sign_in(&bob, challenge).await.unwrap();
         assert_eq!(at.open_space(space).await.unwrap().door, "");
         join_voice(&mut at, chat).await
     };

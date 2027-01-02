@@ -614,7 +614,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
 
 #[tokio::test]
 async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
-    let (server, owner, mut owner_client) = founded().await;
+    let (server, mut owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
             owner.signer(),
@@ -648,28 +648,10 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
         .await
         .unwrap();
 
-    // The owner signs in on a new laptop, with a newer document listing it,
-    // before the log's copy of the document lists it.
-    let laptop = Person {
-        identity: SigningKey::from_seed(&owner.identity.to_seed()),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::generate(),
-    };
-    let document = sign_document(
-        &owner.identity,
-        &DocumentContent {
-            recovery: owner.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: [&owner.device, &laptop.device]
-                .into_iter()
-                .map(|d| issue_device_certificate(&owner.identity, d.public(), "Laptop", 1))
-                .collect(),
-            revoked: vec![],
-            version: 2,
-        },
-    );
-    let (mut laptop_client, ready) = Client::login_with(&server, &laptop, document).await;
+    // The owner signs in on a new laptop, before the log has the step that
+    // lists it.
+    let laptop = owner.another_device();
+    let (mut laptop_client, ready) = Client::try_login(&server, &laptop).await;
     assert!(ready.unwrap().member);
     let err = laptop_client.send(general, 1, vec![1]).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
@@ -883,7 +865,7 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     forged.head.sequence += 1;
     forged
         .devices
-        .insert(stranger.device.public(), stranger.identity.public());
+        .insert(stranger.device.public(), stranger.id());
     let adding = me
         .reconcile(
             &mut group,
@@ -1362,45 +1344,6 @@ async fn a_set_with_a_last_resort_package_replaces_what_the_device_published_bef
 }
 
 #[tokio::test]
-async fn a_join_listing_another_members_device_leaves_that_devices_packages() {
-    let (server, owner, mut owner_client) = founded().await;
-    owner_client
-        .submit_change(owner.signer(), invite(b"welcome"))
-        .await;
-    let me = owner.device.public();
-    owner_client
-        .publish_with_last_resort(vec![vec![1]], vec![2])
-        .await
-        .unwrap();
-    // Mallory's document certifies the owner's device as one of theirs.
-    let mallory = Person::new();
-    let document = sign_document(
-        &mallory.identity,
-        &DocumentContent {
-            recovery: mallory.recovery.public(),
-            address: Address::parse("mallory@home.example").unwrap(),
-            display_name: "Mallory".into(),
-            devices: [mallory.device.public(), me]
-                .map(|d| issue_device_certificate(&mallory.identity, d, "Laptop", 1))
-                .to_vec(),
-            revoked: vec![],
-            version: 1,
-        },
-    );
-    let (mut client, _) = Client::login(&server, &mallory).await;
-    let mut joining = join(&mallory, b"welcome");
-    let Change::Join(j) = &mut joining else {
-        unreachable!()
-    };
-    j.identity_document = Some(document);
-    let entry = client.entry(mallory.signer(), joining).await;
-    client.submit(entry).await.unwrap();
-    for expected in [vec![1], vec![2]] {
-        assert_eq!(owner_client.claim_package(&me).await.unwrap(), expected);
-    }
-}
-
-#[tokio::test]
 async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client
@@ -1495,7 +1438,7 @@ async fn claims_at_once_from_one_member_take_only_its_share_of_one_time_packages
 
 #[tokio::test]
 async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_key_packages() {
-    let (server, owner, mut owner_client) = founded().await;
+    let (server, mut owner, mut owner_client) = founded().await;
     let general = owner_client
         .submit_change(
             owner.signer(),
@@ -1505,39 +1448,14 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
             }),
         )
         .await;
-    // A new laptop of the owner's, listed by a newer document.
-    let laptop = Person {
-        identity: SigningKey::from_seed(&owner.identity.to_seed()),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::generate(),
-    };
-    let document = sign_document(
-        &owner.identity,
-        &DocumentContent {
-            recovery: owner.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: [&owner.device, &laptop.device]
-                .into_iter()
-                .map(|d| issue_device_certificate(&owner.identity, d.public(), "Laptop", 1))
-                .collect(),
-            revoked: vec![],
-            version: 2,
-        },
-    );
-    let (mut laptop_client, ready) = Client::login_with(&server, &laptop, document.clone()).await;
+    // A new laptop of the owner's, listed by a step the log lacks.
+    let laptop = owner.another_device();
+    let (mut laptop_client, ready) = Client::try_login(&server, &laptop).await;
     assert!(ready.unwrap().member);
 
     // The laptop's update lands first as somebody else gives it back, with no
     // packages of the laptop's.
-    let update = owner_client
-        .entry(
-            laptop.signer(),
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(document),
-            }),
-        )
-        .await;
+    let update = owner_client.entry(laptop.signer(), owner.steps()).await;
     laptop_client.submit(update.clone()).await.unwrap();
     owner_client
         .event_where(|e| match e {
@@ -3444,14 +3362,10 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
     let mut packages = std::collections::BTreeMap::new();
     packages.insert(bob.device.public(), bob_package);
     for (p, d) in &strangers {
-        readers
-            .devices
-            .insert(p.device.public(), p.identity.public());
+        readers.devices.insert(p.device.public(), p.id());
         packages.insert(p.device.public(), d.key_package().unwrap());
     }
-    readers
-        .devices
-        .insert(bob.device.public(), bob.identity.public());
+    readers.devices.insert(bob.device.public(), bob.id());
     let started = std::time::Instant::now();
     let commit = me
         .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), false)
@@ -5040,8 +4954,8 @@ async fn a_clock_set_ahead_deletes_nothing_by_its_age_for_an_hour() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at)
-         VALUES ('\\x01', 'alice', now() - interval '1 day')",
+        "INSERT INTO account_sessions (token_hash, name, device_key, used_at, expires_at)
+         VALUES ('\\x01', 'alice', '\\x02', now() - interval '181 days', now() - interval '151 days')",
     )
     .execute(&pool)
     .await
@@ -5225,7 +5139,7 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     let (channel, ..) = channel_with_group(&owner, &mut client).await;
     let entry = client.entry(owner.signer(), invite(b"welcome")).await;
     client.submit(entry).await.unwrap();
-    let (reader, other) = (Person::new(), Person::new());
+    let (mut reader, other) = (Person::new(), Person::new());
     let mut peers = vec![];
     for person in [&reader, &other] {
         let (mut peer, _) = Client::login(&server, person).await;
@@ -5278,35 +5192,13 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     // member's devices may together.
     peers[1].request(ask(channel)).await.unwrap();
     let together = moose_server::delivery::ADD_ANEW_ASKS_PER_MEMBER as usize;
-    let more = (0..together / asks).map(|_| Person {
-        identity: SigningKey::from_seed(&reader.identity.to_seed()),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::generate(),
-    });
+    let more = (0..together / asks).map(|_| reader.another_device());
     let more: Vec<Person> = more.collect();
-    let document = sign_document(
-        &reader.identity,
-        &DocumentContent {
-            recovery: reader.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: [&reader]
-                .into_iter()
-                .chain(&more)
-                .map(|p| issue_device_certificate(&reader.identity, p.device.public(), "Laptop", 1))
-                .collect(),
-            revoked: vec![],
-            version: 2,
-        },
-    );
-    let update = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document.clone()),
-    });
-    let entry = peers[0].entry(reader.signer(), update).await;
+    let entry = peers[0].entry(reader.signer(), reader.steps()).await;
     peers[0].submit(entry).await.unwrap();
     let mut taken = asks;
     for laptop in &more {
-        let (mut laptop, ready) = Client::login_with(&server, laptop, document.clone()).await;
+        let (mut laptop, ready) = Client::try_login(&server, laptop).await;
         ready.unwrap();
         for _ in 0..asks {
             match laptop.request(ask(channel)).await {
@@ -5535,44 +5427,20 @@ async fn tokens_end_as_an_account_is_suspended_six_times_an_hour() {
 
 #[tokio::test]
 async fn tokens_end_once_one_of_many_devices_was_removed() {
-    use moose_core::identity::{
-        DocumentContent, MAX_REVOKED, REVOKED_KEPT, issue_device_certificate, revoke_device,
-        sign_document,
-    };
-    // At once, and with a later version that kept fewer of them.
-    for (before, kept) in [(MAX_REVOKED, MAX_REVOKED), (REVOKED_KEPT + 5, REVOKED_KEPT)] {
-        let (server, owner, mut client) = founded().await;
+    // Of a few, and of as many as an account can have.
+    for others in [0, moose_core::chain::MAX_DEVICES - 2] {
+        let (server, mut owner, mut client) = founded().await;
         let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
-        let lost = SigningKey::generate();
-        let certificate = |d| issue_device_certificate(&owner.identity, d, "Laptop", 1);
-        let removed = (0..before).map(|_| SigningKey::generate().public());
-        let mut document = DocumentContent {
-            recovery: owner.recovery.public(),
-            address: moose_core::address::Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: [owner.device.public(), lost.public()]
-                .map(certificate)
-                .to_vec(),
-            revoked: removed.collect(),
-            version: 2,
-        };
-        let update = |document: &DocumentContent| {
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(sign_document(&owner.identity, document)),
-            })
-        };
-        client
-            .submit_change(owner.signer(), update(&document))
-            .await;
+        let lost = owner.add_device();
+        for _ in 0..others {
+            owner.add_device();
+        }
+        client.submit_change(owner.signer(), owner.steps()).await;
         let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
-        revoke_device(&mut document, &lost.public());
-        document.revoked.drain(..document.revoked.len() - kept);
-        document.version += 1;
-        client
-            .submit_change(owner.signer(), update(&document))
-            .await;
+        owner.remove(&lost.public());
+        client.submit_change(owner.signer(), owner.steps()).await;
         let (after, _) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
-        assert_eq!(after.rights, answer.rights, "nothing says that one is gone");
+        assert!(after.rights > answer.rights, "it says that one is gone");
         let epoch = group.epoch();
         for (n, seconds) in [(0, 0), (1, 300)] {
             let token = (&answer, &tokens[0][n]);
@@ -6721,7 +6589,7 @@ async fn unreadable_change_of(
 }
 
 #[tokio::test]
-async fn a_member_with_a_new_key_has_no_new_allowance_of_changes() {
+async fn a_member_back_on_a_new_device_has_no_new_allowance_of_changes() {
     let mut room = Room::of(1).await;
     let (channel, mut epoch) = (room.channel, 1);
     let (bob, client) = &mut room.others[0];
@@ -6729,18 +6597,9 @@ async fn a_member_with_a_new_key_has_no_new_allowance_of_changes() {
         epoch += 1;
     }
     assert!(epoch > moose_server::delivery::COMMITS_AT_ONCE as u64);
-    let new = Person {
-        recovery: RecoveryKey::parse(&bob.recovery.to_display()).unwrap(),
-        ..Person::new()
-    };
-    let statement = moose_core::identity::sign_rotation(&bob.recovery, bob.id(), new.id(), now());
-    let rotation = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new.document(1, vec![])),
-    });
-    let (mut at_new, _) = Client::login(&room.server, &new).await;
-    let entry = at_new.entry(new.signer(), rotation).await;
-    at_new.submit(entry).await.unwrap();
+    bob.come_back();
+    let (mut at_new, _) = Client::login(&room.server, bob).await;
+    at_new.submit_change(bob.signer(), bob.steps()).await;
     let refused = unreadable_change(&mut at_new, channel, epoch).await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::RateLimited);
     let owner = &mut room.client;
@@ -6837,20 +6696,30 @@ async fn a_new_group_stands_for_seconds_against_who_changed_as_much_and_not_agai
     unreadable_change_of(carol, channel, 6, 7).await.unwrap();
 }
 
-/// `who` lists `more` devices that nobody has beside their own.
-async fn lists_devices(who: &Person, client: &mut Client, version: u64, more: usize) {
-    use moose_core::identity::{issue_device_certificate, next_document};
-    let nobodys = |_| {
-        let device = SigningKey::generate().public();
-        issue_device_certificate(&who.identity, device, "Phone", 1)
-    };
-    let document = next_document(&who.identity, &who.document(1, vec![]), |content| {
-        content.devices.extend((0..more).map(nobodys));
-        content.version = version;
-    });
-    let document = Some(document.unwrap());
-    let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
-    client.submit_change(who.signer(), change).await;
+/// `who` lists `more` devices that nobody has beside their own, by steps
+/// their password approves.
+async fn lists_devices(who: &mut Person, client: &mut Client, more: usize) {
+    let known = who.state.steps().len();
+    for _ in 0..more {
+        let new = SigningKey::generate();
+        let step = who.draft(&who.device, Some(&who.password), |draft| {
+            adding(draft, &new, "phone", &who.secrets)
+        });
+        who.take(step);
+    }
+    let new = Change::Account(who.state.to_proto(known));
+    client.submit_change(who.signer(), new).await;
+}
+
+/// `who` takes off all devices but the one they are at.
+async fn takes_devices_off(who: &mut Person, client: &mut Client) {
+    let own = who.device.public();
+    let others = who.state.devices().keys().copied();
+    let others: Vec<PublicKey> = others.filter(|d| *d != own).collect();
+    let known = who.state.steps().len();
+    who.renew(&others);
+    let new = Change::Account(who.state.to_proto(known));
+    client.submit_change(who.signer(), new).await;
 }
 
 /// Where one person makes them for another's changes to follow.
@@ -6862,6 +6731,7 @@ async fn changes_that_follow_somebody_elses_entries_are_bounded_as_well() {
         panic!("two others");
     };
     let started = std::time::Instant::now();
+    let mut guest = SigningKey::generate();
     let refused = loop {
         // A connection has its own allowance of requests, which this many in no
         // time use up before the changes are bounded. Both sign in anew on the
@@ -6870,7 +6740,25 @@ async fn changes_that_follow_somebody_elses_entries_are_bounded_as_well() {
             *bob = Client::login(&room.server, bobs).await.0;
             *carols = Client::login(&room.server, carol).await.0;
         }
-        lists_devices(carol, carols, epoch + 1, (epoch % 2) as usize).await;
+        // One device of hers comes, and leaves again of its own accord.
+        let known = carol.state.steps().len();
+        match epoch % 2 {
+            1 => {
+                guest = SigningKey::generate();
+                let adds = carol.draft(&carol.device, Some(&carol.password), |draft| {
+                    adding(draft, &guest, "phone", &carol.secrets)
+                });
+                carol.take(adds);
+            }
+            _ => {
+                let own = guest.public();
+                let way = Some(&carol.password);
+                let leaves = carol.draft(&guest, way, |draft| draft.remove(&own));
+                carol.take(leaves);
+            }
+        }
+        let change = Change::Account(carol.state.to_proto(known));
+        carols.submit_change(carol.signer(), change).await;
         match unreadable_change(bob, channel, epoch).await {
             Ok(()) => epoch += 1,
             Err(refused) => break refused,
@@ -6897,12 +6785,12 @@ async fn a_new_group_stands_against_changes_that_follow_an_entry_but_its_starter
         unreadable_change(carol, channel, epoch).await.unwrap();
     }
     unreadable_change_of(carol, channel, 4, 4).await.unwrap();
-    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    lists_devices(&mut room.owner, &mut room.client, 1).await;
     let answer = unreadable_change_of(bob, channel, 4, 5).await;
     let refused = answer.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::RateLimited);
     assert!((1..=3_000).contains(&refused.wait_ms), "{refused:?}");
-    lists_devices(bobs, bob, 2, 1).await;
+    lists_devices(bobs, bob, 1).await;
     unreadable_change_of(carol, channel, 4, 5).await.unwrap();
 }
 
@@ -6942,10 +6830,9 @@ async fn what_was_counted_before_the_clock_was_set_back_holds_nobody_up() {
 async fn devices_one_member_lists_do_not_take_a_channel_over_the_line() {
     let mut room = Room::of(3).await;
     let channel = room.channel;
-    let (who, client) = &mut room.others[0];
-    lists_devices(who, client, 2, 30).await;
-    let (who, client) = &mut room.others[1];
-    lists_devices(who, client, 2, 30).await;
+    for (who, client) in &mut room.others {
+        lists_devices(who, client, moose_core::chain::MAX_DEVICES - 1).await;
+    }
     // Many people do.
     for _ in 0..moose_server::delivery::PACED_DEVICES - 5 {
         room.join().await;
@@ -7035,7 +6922,7 @@ async fn in_a_large_group_a_change_others_cant_read_counts_against_both() {
     (start, epoch) = (epoch + 1, epoch + 2);
 
     // Who was removed isn't kept in: one more that follows an entry goes.
-    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    lists_devices(&mut room.owner, &mut room.client, 1).await;
     unreadable_change_of(bob, channel, start, epoch)
         .await
         .unwrap();
@@ -7047,7 +6934,7 @@ async fn in_a_large_group_a_change_others_cant_read_counts_against_both() {
         .await
         .unwrap();
     (start, epoch) = (epoch + 2, epoch + 3);
-    lists_devices(&room.owner, &mut room.client, 3, 0).await;
+    takes_devices_off(&mut room.owner, &mut room.client).await;
     let late = unreadable_change_of(bob, channel, start, epoch).await;
     waits(late, 30_000..=40_000);
     // Then only if nobody else does.
@@ -7121,8 +7008,8 @@ async fn whoever_starts_a_large_group_again_is_left_alone_meanwhile() {
 
     // A change that takes somebody out waits for no start, at a cost.
     assert!(claim(carol, 6).await);
-    lists_devices(bobs, bob, 2, 1).await;
-    lists_devices(bobs, bob, 3, 0).await;
+    lists_devices(bobs, bob, 1).await;
+    takes_devices_off(bobs, bob).await;
     unreadable_change_of(dave, channel, 5, 6).await.unwrap();
     let faults: i64 = sqlx::query_scalar(
         "SELECT round(extract(epoch FROM faults_full_at - now()) / 3600)::bigint
@@ -7143,7 +7030,7 @@ async fn whoever_starts_a_large_group_again_is_left_alone_meanwhile() {
 
     // One that nobody follows for a minute ends no claim either, but at the same
     // cost; it goes once that is over, whatever is counted.
-    lists_devices(bobs, bob, 4, 1).await;
+    lists_devices(bobs, bob, 1).await;
     for sql in [
         "UPDATE commit_pace SET faults_full_at = now() + interval '4 hours'",
         "UPDATE governance_log SET appended_at = appended_at - interval '60 seconds'",
@@ -7316,14 +7203,14 @@ async fn only_an_entry_that_changed_who_reads_a_channel_waits_to_be_followed() {
     );
     // Somebody is let in long after it: that is what waits, for 60 s from
     // then on, and it took nobody out.
-    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    lists_devices(&mut room.owner, &mut room.client, 1).await;
     waits(
         unreadable_change_of(bob, channel, 3, 4).await,
         55_000..=60_000,
     );
     // One less since: for 40 s.
     sqlx::query(later).execute(&pool).await.unwrap();
-    lists_devices(&room.owner, &mut room.client, 3, 0).await;
+    takes_devices_off(&mut room.owner, &mut room.client).await;
     waits(
         unreadable_change_of(bob, channel, 3, 4).await,
         35_000..=40_000,
@@ -7498,35 +7385,17 @@ async fn who_is_suspended_is_given_no_tokens_on_a_connection_still_open() {
 
 #[tokio::test]
 async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members_tokens() {
-    use moose_core::identity::{
-        DocumentContent, MAX_REVOKED, issue_device_certificate, revoke_device, sign_document,
-    };
     let mut room = Room::of(2).await;
     make_home_account(&room.server, &room.others[1].0, "eve").await;
-    let lost: Vec<_> = (0..4).map(|_| SigningKey::generate().public()).collect();
     let (who, client) = &mut room.others[0];
-    let listed = lost.iter().copied().chain([who.device.public()]);
-    let removed = (0..MAX_REVOKED).map(|_| SigningKey::generate().public());
-    let mut document = DocumentContent {
-        recovery: who.recovery.public(),
-        address: moose_core::address::Address::parse("someone@home.example").unwrap(),
-        display_name: "Someone".into(),
-        devices: listed
-            .map(|d| issue_device_certificate(&who.identity, d, "Laptop", 1))
-            .collect(),
-        revoked: removed.collect(),
-        version: 2,
-    };
-    let sign = |document: &DocumentContent| sign_document(&who.identity, document);
-    let mut documents = vec![sign(&document)];
+    let lost: Vec<_> = (0..4).map(|_| who.add_device().public()).collect();
+    let mut changes = vec![who.steps()];
     // Only their name is another: nobody lost anything.
-    document.version += 1;
-    document.display_name = "Someone else".into();
-    documents.push(sign(&document));
+    who.rename("Someone else");
+    changes.push(who.steps());
     for device in &lost {
-        revoke_device(&mut document, device);
-        document.version += 1;
-        documents.push(sign(&document));
+        who.remove(device);
+        changes.push(who.steps());
     }
     let pool = room.server.pool.clone();
     let number = async || {
@@ -7537,10 +7406,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
     };
     let before = number().await;
     let mut numbers = vec![];
-    for document in documents {
-        let change = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document),
-        });
+    for change in changes {
         client.submit_change(who.signer(), change).await;
         numbers.push(number().await - before);
     }
@@ -7942,8 +7808,17 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
             }),
         ),
         (
-            "PublishIdentity",
-            Request::PublishIdentity(Default::default()),
+            "GiveSteps",
+            Request::GiveSteps(pb::GiveSteps {
+                account: Some(owner.account()),
+            }),
+        ),
+        (
+            "GetSteps",
+            Request::GetSteps(pb::GetSteps {
+                account: owner.id().to_vec(),
+                skip: 0,
+            }),
         ),
         (
             "PreviewInvite",

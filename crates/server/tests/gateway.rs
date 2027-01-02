@@ -131,6 +131,7 @@ async fn a_new_member_joins_by_invite_and_members_see_it_happen() {
 async fn a_login_must_answer_this_challenge_with_a_listed_device() {
     let server = TestServer::start().await;
     let alice = Person::new();
+    account_for(&server.pool, &alice).await;
 
     // Signed over another server's name.
     let (mut client, challenge) = Client::open(&server).await;
@@ -143,7 +144,8 @@ async fn a_login_must_answer_this_challenge_with_a_listed_device() {
         .encode_to_vec(),
     );
     let auth = pb::Auth {
-        identity_document: Some(alice.document(1, vec![])),
+        account: alice.id().to_vec(),
+        steps: alice.state.signed(),
         device_key: alice.device.public().to_vec(),
         challenge_signature: Some(signature),
         ..Default::default()
@@ -153,33 +155,24 @@ async fn a_login_must_answer_this_challenge_with_a_listed_device() {
         ErrorCode::BadSignature
     );
 
-    // A device the document does not list.
-    let stranger = Person {
-        device: SigningKey::generate(),
-        ..Person::new()
-    };
-    let foreign = alice.document(1, vec![]);
-    let (_, result) = Client::login_with(&server, &stranger, foreign).await;
+    // A device the account doesn't list.
+    let mut alice = Person::new();
+    let (_, result) = Client::try_login(&server, &alice.on(&SigningKey::generate())).await;
     assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
 
-    // Once a newer document revokes the device, presenting the older one
-    // does not bring it back.
+    // Once the account took it off, its older steps don't bring it back.
+    let phone = alice.another_device();
+    let (_, result) = Client::try_login(&server, &phone).await;
+    result.unwrap();
+    alice.remove(&phone.device.public());
     Client::login(&server, &alice).await;
-    let revoking = sign_document(
-        &alice.identity,
-        &DocumentContent {
-            recovery: alice.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: vec![],
-            revoked: vec![alice.device.public()],
-            version: 2,
-        },
-    );
-    let (_, result) = Client::login_with(&server, &alice, revoking).await;
-    assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
-    let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
-    assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
+    for (who, steps) in [(&phone, phone.state.signed()), (&phone, vec![])] {
+        let (_, result) = Client::login_giving(&server, who, steps).await;
+        let refused = result.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::DeviceRevoked);
+        let told = refused.account.expect("the chain that says so");
+        assert_eq!(told.steps, alice.state.signed());
+    }
 }
 
 #[tokio::test]
@@ -267,7 +260,7 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
         .await
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Banned);
-    let (mut again, ready) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    let (mut again, ready) = Client::try_login(&server, &alice).await;
     assert!(!ready.unwrap().member);
     let refused = again
         .request(Request::GetHead(pb::GetHead::default()))
@@ -346,15 +339,14 @@ async fn a_banned_persons_invite_lets_nobody_in_even_dated_back_and_vouched_for(
 #[tokio::test]
 async fn a_bot_signs_in_only_while_the_community_has_it() {
     let (server, owner, mut client) = founded_with(|c| c.bots = true).await;
-    let bot = Person::new();
-    let listed = bot.document_at("weather@bot.invalid", 1);
+    let bot = Person::bot();
     let signs_in = async || {
-        let (_, ready) = Client::login_without_account(&server, &bot, listed.clone()).await;
+        let (_, ready) = Client::login_without_account(&server, &bot).await;
         ready.map(|_| ()).map_err(|e| code(&e))
     };
     assert_eq!(signs_in().await, Err(ErrorCode::NotAuthenticated));
-    let card =
-        moose_core::community::sign_card(&bot.device, listed.clone(), "Weather", [7; 32], &[]);
+    let steps = bot.state.signed();
+    let card = moose_core::community::sign_card(&bot.device, steps, "Weather", [7; 32], &[]);
     let add = Change::AddBot(pb::AddBot {
         card: Some(card),
         ..Default::default()
@@ -377,14 +369,9 @@ async fn a_change_given_back_that_this_servers_settings_refuse_is_put_off_until_
     let (_server, owner, mut client) = founded().await;
     let founding = client.entries().await.unwrap().remove(0);
     let root = entry_hash(&founding).to_vec();
-    let bot = Person::new();
-    let card = moose_core::community::sign_card(
-        &bot.device,
-        bot.document_at("weather@bot.invalid", 1),
-        "Weather",
-        [7; 32],
-        &[],
-    );
+    let bot = Person::bot();
+    let card =
+        moose_core::community::sign_card(&bot.device, bot.state.signed(), "Weather", [7; 32], &[]);
     let add = Change::AddBot(pb::AddBot {
         card: Some(card),
         ..Default::default()
@@ -405,45 +392,11 @@ async fn a_change_given_back_that_this_servers_settings_refuse_is_put_off_until_
     assert_eq!(code(&err), ErrorCode::StaleHead);
 }
 
-/// A document of `person`'s that lists their device and `phone`.
-fn with_phone(person: &Person, phone: &Person, version: u64, revoked: Vec<PublicKey>) -> Signed {
-    let certificate =
-        |d: &PublicKey| issue_device_certificate(&person.identity, *d, "Device", version);
-    sign_document(
-        &person.identity,
-        &DocumentContent {
-            recovery: person.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: [person.device.public(), phone.device.public()]
-                .iter()
-                .map(certificate)
-                .collect(),
-            revoked,
-            version,
-        },
-    )
-}
-
-/// The same person by another device of theirs.
-fn by_phone(person: &Person) -> Person {
-    Person {
-        identity: SigningKey::from_seed(&person.identity.to_seed()),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::parse(&person.recovery.to_display()).unwrap(),
-    }
-}
-
 #[tokio::test]
 async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
-    let (server, owner, mut client) = founded().await;
+    let (server, mut owner, mut client) = founded().await;
     let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
-    let phone = by_phone(&owner);
-    let lists = |version, revoked| {
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(with_phone(&owner, &phone, version, revoked)),
-        })
-    };
+    let phone = owner.another_device();
     // Before the log lists it, and as another device than the one signed in.
     let early = client.entry(phone.signer(), invite(b"early")).await;
     let log = &server.app.community;
@@ -459,16 +412,15 @@ async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
     };
     let refused = Err(ErrorCode::NotPermitted);
     assert_eq!(submitted(&early, &phone, None).await, refused);
-    let entry = client.entry(owner.signer(), lists(2, vec![])).await;
+    let entry = client.entry(owner.signer(), owner.steps()).await;
     client.submit(entry).await.unwrap();
     let entry = client.entry(phone.signer(), invite(b"phone")).await;
     assert_eq!(submitted(&entry, &owner, None).await, refused);
     submitted(&entry, &phone, None).await.unwrap();
 
     // Signed while it was listed, to come after what takes it off.
-    let off = client
-        .entry(owner.signer(), lists(3, vec![phone.device.public()]))
-        .await;
+    owner.remove(&phone.device.public());
+    let off = client.entry(owner.signer(), owner.steps()).await;
     let next = client.head().await.sequence + 1;
     let late = sign_entry(
         phone.signer(),
@@ -507,12 +459,11 @@ async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
 
 #[tokio::test]
 async fn an_attestation_counts_only_from_the_device_that_is_signed_in_and_listed() {
-    let (server, owner, mut client) = founded().await;
-    let phone = by_phone(&owner);
+    let (server, mut owner, mut client) = founded().await;
+    let phone = owner.another_device();
     let state = Community::replay(&client.entries().await.unwrap()).unwrap();
     // The phone is signed in, but the log doesn't know it.
-    let document = with_phone(&owner, &phone, 2, vec![]);
-    let (mut by_it, ready) = Client::login_with(&server, &phone, document.clone()).await;
+    let (mut by_it, ready) = Client::try_login(&server, &phone).await;
     ready.unwrap();
     let attest = |by: &Person, state: &Community| {
         Request::Attest(pb::Attest {
@@ -521,10 +472,7 @@ async fn an_attestation_counts_only_from_the_device_that_is_signed_in_and_listed
     };
     let err = by_it.request(attest(&phone, &state)).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
-    let lists = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document),
-    });
-    let entry = client.entry(owner.signer(), lists).await;
+    let entry = client.entry(owner.signer(), owner.steps()).await;
     client.submit(entry).await.unwrap();
     let state = Community::replay(&client.entries().await.unwrap()).unwrap();
     let err = by_it.request(attest(&owner, &state)).await.unwrap_err();
@@ -627,13 +575,7 @@ async fn sign_in_until_slowed(
         let device = Person::new();
         let mut tries = 0;
         loop {
-            let (client, ready) = Client::login_from(
-                server,
-                &device,
-                device.document(1, vec![]),
-                address(n).as_deref(),
-            )
-            .await;
+            let (client, ready) = Client::login_from(server, &device, address(n).as_deref()).await;
             match ready {
                 Ok(_) => break,
                 Err(e) if e.message.starts_with("Slow down.") => return (n, client, e),
@@ -679,61 +621,71 @@ async fn entries_are_refused_past_five_minutes_from_the_servers_clock() {
     owner_client.submit(at(240, b"four")).await.unwrap();
 }
 
-fn identity_updates(client: &Client) -> usize {
-    client
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, Some(pb::event::Event::IdentityUpdated(_))))
-        .count()
+/// The steps `client` was told of, and whose they are.
+fn steps_told(client: &Client) -> Vec<(Vec<u8>, usize)> {
+    let events = client.events.iter();
+    events
+        .filter_map(|e| match &e.event {
+            Some(pb::event::Event::AccountSteps(told)) => {
+                Some((told.account.clone(), told.steps.len()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn only_a_members_newer_document_reaches_other_members_once() {
-    let (server, owner, mut owner_client) = founded().await;
+async fn only_a_members_new_steps_reach_other_members_once() {
+    let (server, mut owner, mut owner_client) = founded().await;
     let entry = owner_client.entry(owner.signer(), invite(b"in")).await;
     owner_client.submit(entry).await.unwrap();
-    let publish = |document| {
-        Request::PublishIdentity(pb::PublishIdentity {
-            identity_document: Some(document),
-        })
-    };
 
-    let stranger = Person::new();
+    // Who has no account here leaves no steps, by anybody's hand.
+    let nobody = Person::new();
+    let refused = owner_client.give_steps(nobody.account()).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::NotFound);
+    assert_eq!(steps_held(&server.pool, &nobody.id()).await, 0);
+
+    // Those of someone who isn't a member are taken, and no member is told.
+    let mut stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
-    let err = stranger_client
-        .request(publish(stranger.document(2, vec![])))
+    stranger.rename("Another");
+    stranger_client
+        .give_steps(stranger.account())
         .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotAMember);
+        .unwrap();
+    assert_eq!(steps_held(&server.pool, &stranger.id()).await, 2);
 
-    let alice = Person::new();
+    let mut alice = Person::new();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     let entry = alice_client
         .entry(alice.signer(), join(&alice, b"in"))
         .await;
     alice_client.submit(entry).await.unwrap();
-    // Her own document again changes nothing and tells no one.
-    alice_client
-        .request(publish(alice.document(1, vec![])))
-        .await
-        .unwrap();
-    // Someone else's document is refused.
-    let err = alice_client
-        .request(publish(owner.document(2, vec![])))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
-    alice_client
-        .request(publish(alice.document(2, vec![])))
-        .await
-        .unwrap();
-    alice_client
-        .request(publish(alice.document(2, vec![])))
-        .await
-        .unwrap();
-
+    // Her own steps again change nothing and tell no one.
+    alice_client.give_steps(alice.account()).await.unwrap();
     owner_client.head().await;
-    assert_eq!(identity_updates(&owner_client), 1);
+    assert_eq!(steps_told(&owner_client), []);
+    // New ones are told once, whoever gives them, and alone.
+    alice.rename("Alice");
+    for _ in 0..2 {
+        alice_client.give_steps(alice.account()).await.unwrap();
+    }
+    owner.rename("Owner");
+    for _ in 0..2 {
+        alice_client.give_steps(owner.account()).await.unwrap();
+    }
+    owner_client.head().await;
+    let told = [(alice.id().to_vec(), 1), (owner.id().to_vec(), 1)];
+    assert_eq!(steps_told(&owner_client), told);
+    // Nobody makes a step for another.
+    let forged = alice
+        .on(&owner.device)
+        .draft(&owner.device, None, |draft| draft.display_name("Forged"));
+    let mut given = alice.account();
+    given.steps.push(forged);
+    alice_client.give_steps(given).await.unwrap_err();
+    assert_eq!(steps_held(&server.pool, &alice.id()).await, 2);
 }
 
 #[tokio::test]
@@ -946,18 +898,16 @@ async fn a_log_kept_from_before_the_update_is_read_as_it_was_then() {
     let (server, owner, mut owner_client) = founded().await;
     let entry = owner_client.entry(owner.signer(), invite(b"in")).await;
     owner_client.submit(entry).await.unwrap();
-    let alice = Person::new();
+    let mut alice = Person::new();
+    let phone = alice.another_device();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
     let entry = alice_client
         .entry(alice.signer(), join(&alice, b"in"))
         .await;
     alice_client.submit(entry).await.unwrap();
-    // Alice removes this device from another of hers.
-    let newest = alice.document(2, vec![alice.device.public()]);
-    let update = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(newest.clone()),
-    });
-    let mut body = alice_client.entry(alice.signer(), update).await.body;
+    // Alice takes her phone off.
+    alice.remove(&phone.device.public());
+    let mut body = (alice_client.entry(alice.signer(), alice.steps()).await).body;
     // Field 90, a message, as a number.
     body.extend([0xd0, 0x05, 7]);
     let stored = alice.device.sign(Purpose::CommunityEntry, body);
@@ -971,10 +921,12 @@ async fn a_log_kept_from_before_the_update_is_read_as_it_was_then() {
         .unwrap();
 
     let server = TestServer::start_on(pool).await;
-    let (_, refused) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
-    let refused = refused.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::DeviceRevoked);
-    assert_eq!(refused.newest_document, Some(newest));
+    // The log alone knows that the phone is off.
+    let (mut at_phone, ready) = Client::try_login(&server, &phone).await;
+    ready.unwrap();
+    let entry = at_phone.entry(phone.signer(), invite(b"phone")).await;
+    let refused = at_phone.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
     let (mut owner_client, _) = Client::login(&server, &owner).await;
     assert_eq!(owner_client.entries().await.unwrap()[3], stored);
     let next = owner_client.entry(owner.signer(), invite(b"next")).await;
@@ -1078,13 +1030,7 @@ async fn sign_ins_are_limited_per_network_behind_a_proxy() {
     )
     .await;
     let alice = Person::new();
-    let (_, result) = Client::login_from(
-        &server,
-        &alice,
-        alice.document(1, vec![]),
-        Some("2001:db8:9::1"),
-    )
-    .await;
+    let (_, result) = Client::login_from(&server, &alice, Some("2001:db8:9::1")).await;
     result.unwrap();
 }
 
@@ -1173,7 +1119,6 @@ fn vouch(attester: &Person, root: &[u8], sequence: u64, hash: &[u8]) -> pb::Rela
         device: attester.device.public().to_vec(),
     };
     pb::Relay {
-        replaced: vec![],
         attester: attester.id().to_vec(),
         attestation: Some(
             attester
@@ -1295,7 +1240,6 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
         request_id: 1,
         space: 0,
         request: Some(Request::Auth(pb::Auth {
-            identity_document: None,
             device_key: vec![7; 4 * moose_server::gateway::SIGNING_IN_BYTES],
             challenge_signature: None,
             ..Default::default()
@@ -1369,13 +1313,7 @@ async fn sockets_not_signed_in_from_a_few_sites_leave_room_for_everyone_else() {
     // longest is closed to make room for it (well before its sign-in
     // time runs out, which would close it with no code).
     let alice = Person::new();
-    let (_, ready) = Client::login_from(
-        &server,
-        &alice,
-        alice.document(1, vec![]),
-        Some("198.51.100.7"),
-    )
-    .await;
+    let (_, ready) = Client::login_from(&server, &alice, Some("198.51.100.7")).await;
     ready.unwrap();
     let oldest = &mut held[0];
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1449,42 +1387,26 @@ async fn devices_behind_one_address_sign_in_together() {
 }
 
 #[tokio::test]
-async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected() {
+async fn a_device_taken_off_by_steps_another_signs_in_with_is_disconnected() {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let server = TestServer::start().await;
-    let phone = Person::new();
-    let v1 = phone.document(1, vec![]);
-    let (mut phone_client, ready) = Client::login_with(&server, &phone, v1.clone()).await;
+    let mut laptop = Person::new();
+    let phone = laptop.another_device();
+    let (mut phone_client, ready) = Client::try_login(&server, &phone).await;
     ready.unwrap();
-    // Another identity's document naming the phone's key as revoked
-    // removes nothing of this one's.
-    let stranger = Person::new();
-    let (_s, ready) = Client::login_with(
-        &server,
-        &stranger,
-        stranger.document(1, vec![phone.device.public()]),
-    )
-    .await;
-    ready.unwrap();
+    // The same phone may be on another's account, which takes it off: that
+    // is nothing to this one.
+    let mut stranger = Person::new();
+    stranger.let_in(&phone.device);
+    Client::login(&server, &stranger).await;
+    stranger.remove(&phone.device.public());
+    Client::login(&server, &stranger).await;
     // Two requests: a removal taken as the phone's would close its socket
     // by the second.
     phone_client.head().await;
     phone_client.head().await;
-    // The laptop of the same identity signs in with a document removing
-    // the phone.
-    let laptop = SigningKey::generate();
-    let v2 = moose_core::identity::next_document(&phone.identity, &v1, |c| {
-        let certificate = issue_device_certificate(&phone.identity, laptop.public(), "Laptop", 2);
-        moose_core::identity::add_device(c, &certificate);
-        moose_core::identity::revoke_device(c, &phone.device.public());
-    })
-    .unwrap();
-    let as_laptop = Person {
-        identity: SigningKey::generate(),
-        device: laptop,
-        recovery: RecoveryKey::generate(),
-    };
-    let (_l, ready) = Client::login_with(&server, &as_laptop, v2).await;
+    laptop.remove(&phone.device.public());
+    let (_l, ready) = Client::try_login(&server, &laptop).await;
     ready.unwrap();
     match closing(&mut phone_client.socket).await {
         Some(Ok(WsMessage::Close(Some(close)))) => assert_eq!(close.code, CloseCode::Policy),
@@ -1492,145 +1414,73 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
     }
 }
 
-/// A document whose version is far ahead is passed over for the one held,
-/// and one held before that was checked still signs its person in.
+/// Nobody takes a member who gives such an entry back for someone whose
+/// server hides changes.
 #[tokio::test]
-async fn a_document_whose_version_leaps_replaces_none() {
-    use moose_server::identity::{LoginError, accept_document};
-    let server = TestServer::start().await;
-    let (pool, events) = (&server.pool, &server.app.events);
-    let alice = Person::new();
-    let leaping = alice.document((now() + 3_600) * 1_000, vec![]);
-    let accept = || accept_document(pool, events, &leaping, None, None);
-    let Err(LoginError::Api(refused)) = accept().await else {
-        panic!("a first document that leaps is taken");
-    };
-    assert_eq!(refused.code, ErrorCode::EntryRefused);
-
-    let first = alice.document(1, vec![]);
-    accept_document(pool, events, &first, None, None)
-        .await
-        .unwrap();
-    let (newest, stored) = accept().await.unwrap();
-    assert_eq!((newest.version, stored), (1, None));
-
-    // One a log took before versions were held to the time is stored here
-    // like any other, and stays.
-    let logged = moose_core::identity::KnownIdentity::first_seen(&leaping).unwrap();
-    let (_, stored) = accept_document(pool, events, &leaping, Some(logged), None)
-        .await
-        .unwrap();
-    assert_eq!(stored.as_ref(), Some(&leaping));
-    let (newest, stored) = accept().await.unwrap();
-    assert!(newest.version > 1 && stored.is_none());
-}
-
-/// Apps from before versions were held to the time pass such an entry on,
-/// and take any other refusal of it for a server hiding changes.
-#[tokio::test]
-async fn an_entry_passed_on_whose_documents_version_leaps_is_put_off() {
+async fn a_join_passed_on_whose_steps_are_dated_ahead_comes_in_by_nobody() {
     let (server, owner, mut client) = founded().await;
     let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
     let guest = Person::new();
     let (mut joining, _) = Client::login(&server, &guest).await;
-    let leaping = Change::Join(pb::Join {
-        invite_code: b"open".to_vec(),
-        identity_document: Some(guest.document((now() + 3_600) * 1_000, vec![])),
-        ..Default::default()
-    });
-    let entry = joining.entry(guest.signer(), leaping).await;
+    let mut leaping = guest.clone();
+    leaping.at = now() + 3_600;
+    leaping.rename("Ahead");
+    let entry = joining.entry(guest.signer(), join(&leaping, b"open")).await;
     let refused = joining.submit(entry.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
 
     let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
     let sequence = client.head().await.sequence + 1;
     let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
-    let waits = client.relay(entry, relay).await.unwrap_err();
-    assert_eq!(code(&waits), ErrorCode::RateLimited, "{waits:?}");
+    client.relay(entry, relay).await.unwrap_err();
+    assert_eq!(client.head().await.sequence + 1, sequence);
+    assert_eq!(steps_held(&server.pool, &guest.id()).await, 1);
 }
 
 #[tokio::test]
-async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
-    use moose_server::identity::accept_document;
+async fn new_steps_close_only_the_devices_they_take_off() {
     let server = TestServer::start().await;
-    let events = &server.app.events;
-    let alice = Person::new();
-    let (lost, sold) = (Person::new().device.public(), Person::new().device.public());
-    let mut revocations = events.revocations();
-    accept_document(&server.pool, events, &alice.document(1, vec![]), None, None)
-        .await
-        .unwrap();
-    accept_document(
-        &server.pool,
-        events,
-        &alice.document(2, vec![lost]),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let revoked = revocations.try_recv().expect("no removal published");
-    assert_eq!(revoked.devices, vec![lost]);
-    accept_document(
-        &server.pool,
-        events,
-        &alice.document(3, vec![lost, sold]),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let revoked = revocations.try_recv().expect("no removal published");
-    assert_eq!(revoked.devices, vec![sold]);
+    let mut alice = Person::new();
+    let (lost, sold) = (alice.add_device().public(), alice.add_device().public());
+    let (mut client, _) = Client::login(&server, &alice).await;
+    let mut revocations = server.app.events.revocations();
+    for off in [lost, sold] {
+        alice.remove(&off);
+        client.give_steps(alice.account()).await.unwrap();
+        let revoked = revocations.try_recv().expect("no removal published");
+        assert_eq!(
+            (revoked.identity, &revoked.devices),
+            (alice.id(), &vec![off])
+        );
+    }
+    // Steps that take nobody off close nothing.
+    alice.rename("Alice");
+    client.give_steps(alice.account()).await.unwrap();
+    while let Ok(more) = revocations.try_recv() {
+        assert_eq!(more.devices, []);
+    }
 }
 
+/// The log may know of an account whose steps this server doesn't hold.
 #[tokio::test]
-async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published() {
-    use moose_core::identity::KnownIdentity;
-    use moose_server::identity::accept_document;
-    let server = TestServer::start().await;
-    let events = &server.app.events;
-    let alice = Person::new();
-    let phone = alice.device.public();
-    let mut revocations = events.revocations();
-    // The community's log holds v2; the phone signs in presenting v1, so
-    // the newest is the community's copy and nothing is stored.
-    let v2 = alice.document(2, vec![]);
-    let known = || Some(KnownIdentity::first_seen(&v2).unwrap());
-    let (_, stored) = accept_document(
-        &server.pool,
-        events,
-        &alice.document(1, vec![]),
-        known(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(stored.is_none());
-    // Another device stores v3, which removes the phone.
-    let laptop = SigningKey::generate();
-    let v3 = sign_document(
-        &alice.identity,
-        &DocumentContent {
-            recovery: alice.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: vec![issue_device_certificate(
-                &alice.identity,
-                laptop.public(),
-                "Laptop",
-                2,
-            )],
-            revoked: vec![phone],
-            version: 3,
-        },
-    );
-    accept_document(&server.pool, events, &v3, known(), None)
+async fn a_device_that_only_the_log_listed_is_disconnected_when_it_is_taken_off() {
+    let (server, mut owner, mut client) = founded().await;
+    let phone = owner.another_device();
+    let entry = client.entry(owner.signer(), owner.steps()).await;
+    client.submit(entry).await.unwrap();
+    sqlx::query("DELETE FROM account_steps WHERE account = $1")
+        .bind(owner.id().to_vec())
+        .execute(&server.pool)
         .await
         .unwrap();
+    let mut revocations = server.app.events.revocations();
+    owner.remove(&phone.device.public());
+    client.give_steps(owner.account()).await.unwrap();
     let revoked = revocations.try_recv().expect("no removal published");
-    assert_eq!(revoked.devices, vec![phone]);
+    assert_eq!(revoked.devices, vec![phone.device.public()]);
+    let held = steps_held(&server.pool, &owner.id()).await;
+    assert_eq!(held, owner.state.signed().len());
 }
 
 #[tokio::test]
@@ -1656,13 +1506,7 @@ async fn sockets_not_signed_in_are_limited_per_network() {
     }
     // Another network is not held back.
     let alice = Person::new();
-    let (_, ready) = Client::login_from(
-        &server,
-        &alice,
-        alice.document(1, vec![]),
-        Some("192.0.2.2"),
-    )
-    .await;
+    let (_, ready) = Client::login_from(&server, &alice, Some("192.0.2.2")).await;
     ready.unwrap();
     // A closed socket gives its place back.
     drop(held.pop());
@@ -1693,8 +1537,7 @@ async fn signed_in_non_members_are_limited_per_network_and_per_site() {
         let server = &server;
         async move {
             let person = Person::new();
-            let (client, ready) =
-                Client::login_from(server, &person, person.document(1, vec![]), Some(&from)).await;
+            let (client, ready) = Client::login_from(server, &person, Some(&from)).await;
             (client, ready.map(|_| ()).map_err(|e| code(&e)))
         }
     };
@@ -1748,9 +1591,7 @@ async fn a_class_behind_one_address_joins_and_stays_connected() {
     let entry = admin.entry(owner.signer(), invite(b"welcome")).await;
     admin.submit(entry).await.unwrap();
     let sign_in = async |person: &Person| {
-        let document = person.document(1, vec![]);
-        let (client, ready) =
-            Client::login_from(&server, person, document, Some("203.0.113.7")).await;
+        let (client, ready) = Client::login_from(&server, person, Some("203.0.113.7")).await;
         ready.map(|_| client).map_err(|e| code(&e))
     };
     let mut class = Vec::new();
@@ -1770,8 +1611,7 @@ async fn a_class_behind_one_address_joins_and_stays_connected() {
     for n in 0..=NON_MEMBER_SOCKETS_PER_NETWORK {
         let person = Person::new();
         // Signed in once, at another site, as making an account does.
-        let document = person.document(1, vec![]);
-        let (_, ready) = Client::login_from(&server, &person, document, Some("198.51.100.1")).await;
+        let (_, ready) = Client::login_from(&server, &person, Some("198.51.100.1")).await;
         ready.expect("signed in at another site");
         make_home_account(&server, &person, &format!("person{n}")).await;
         strangers.push(sign_in(&person).await.expect("an account here"));
@@ -1808,8 +1648,7 @@ async fn only_joining_the_community_frees_a_place_and_open_sign_ups_hold_one() {
     use moose_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
     let (server, _owner, _admin) = founded_with(|c| c.behind_proxy = true).await;
     let sign_in = async |person: &Person, from: &str| {
-        let document = person.document(1, vec![]);
-        let (client, ready) = Client::login_from(&server, person, document, Some(from)).await;
+        let (client, ready) = Client::login_from(&server, person, Some(from)).await;
         ready.map(|_| client).map_err(|e| code(&e))
     };
     // An account made by open sign-up, in no community.
@@ -1873,327 +1712,6 @@ async fn told_and_closed(mut client: Client) -> (Vec<u64>, u16) {
     };
     let closed = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
     (told, closed.expect("the connection closes"))
-}
-
-/// `person`'s document, version `version`, listing `devices`.
-fn listing(person: &Person, version: u64, devices: &[PublicKey]) -> Signed {
-    let certificate = |d: &PublicKey| issue_device_certificate(&person.identity, *d, "Laptop", 1);
-    sign_document(
-        &person.identity,
-        &DocumentContent {
-            recovery: person.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: devices.iter().map(certificate).collect(),
-            revoked: vec![],
-            version,
-        },
-    )
-}
-
-/// `person` joined and signed in, with key packages here.
-async fn member_with_packages(server: &TestServer, person: &Person) -> Client {
-    let (mut client, _) = Client::login(server, person).await;
-    let entry = client
-        .entry(person.signer(), join(person, b"welcome"))
-        .await;
-    client.submit(entry).await.unwrap();
-    let publish = pb::PublishKeyPackages {
-        packages: vec![],
-        last_resort: device(person).last_resort_key_package().unwrap(),
-    };
-    let request = Request::PublishKeyPackages(publish);
-    client.request(request).await.unwrap();
-    client
-}
-
-fn lists(document: Signed) -> Change {
-    Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document),
-    })
-}
-
-#[tokio::test]
-async fn a_member_cannot_list_the_device_another_publishes_key_packages_with() {
-    let (server, owner, mut owner_client) = founded().await;
-    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, mallory) = (Person::new(), Person::new());
-    let _alice_client = member_with_packages(&server, &alice).await;
-    let mut client = member_with_packages(&server, &mallory).await;
-    let own = mallory.device.public();
-
-    let taking = lists(listing(&mallory, 2, &[own, alice.device.public()]));
-    let entry = client.entry(mallory.signer(), taking).await;
-    let refused = client.submit(entry.clone()).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::NotPermitted);
-
-    // Offered once it is too old to be taken as its author's own, with a
-    // vouch of theirs.
-    let sequence = client.head().await.sequence + 1;
-    let relay = vouch(&mallory, &root, sequence, &entry_hash(&entry));
-    let late = server
-        .app
-        .community
-        .submit(
-            &mallory.id(),
-            &own,
-            &entry,
-            "",
-            Some(&relay),
-            None,
-            None,
-            now() + 600,
-        )
-        .await;
-    match late {
-        Err(moose_server::community::Failure::Refused(e)) => {
-            assert_eq!(e.code, ErrorCode::RateLimited)
-        }
-        other => panic!("{other:?}"),
-    }
-    // Nor does another member's vouch bring it in.
-    let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
-    for _ in 0..2 {
-        let refused = owner_client.relay(entry.clone(), relay.clone()).await;
-        assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
-    }
-
-    // A device of their own is listed as ever.
-    let phone = SigningKey::generate().public();
-    let entry = client
-        .entry(mallory.signer(), lists(listing(&mallory, 2, &[own, phone])))
-        .await;
-    client.submit(entry).await.unwrap();
-}
-
-#[tokio::test]
-async fn devices_a_member_listed_first_still_join_with_their_owner() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, mallory) = (Person::new(), Person::new());
-    let (laptop, phone) = (alice.device.public(), SigningKey::generate().public());
-    let mut client = member_with_packages(&server, &mallory).await;
-    let taking = lists(listing(
-        &mallory,
-        2,
-        &[mallory.device.public(), laptop, phone],
-    ));
-    let entry = client.entry(mallory.signer(), taking).await;
-    client.submit(entry).await.unwrap();
-
-    let document = listing(&alice, 1, &[laptop, phone]);
-    let (mut client, _) = Client::login_with(&server, &alice, document.clone()).await;
-    let joining = Change::Join(pb::Join {
-        invite_code: b"welcome".to_vec(),
-        identity_document: Some(document),
-        ..Default::default()
-    });
-    let entry = client.entry(alice.signer(), joining).await;
-    client.submit(entry).await.unwrap();
-}
-
-/// `person`'s account here, with a session of their device, which showed that
-/// it holds its key (`proved`).
-async fn account_with_session(server: &TestServer, name: &str, person: &Person, proved: bool) {
-    make_home_account(server, person, name).await;
-    let device = person.device.public().to_vec();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
-         VALUES ($1, $2, now() + interval '1 day', $1, CASE WHEN $3 THEN $1 END)",
-    )
-    .bind(device)
-    .bind(name)
-    .bind(proved)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-}
-
-/// Someone with an account here who hasn't joined yet has no key packages in
-/// the community, but their device signed in to the account.
-#[tokio::test]
-async fn a_member_cannot_list_a_device_that_is_signed_in_to_anothers_account_here() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, erin, mallory) = (Person::new(), Person::new(), Person::new());
-    account_with_session(&server, "alice", &alice, true).await;
-    account_with_session(&server, "erin", &erin, false).await;
-    let mut client = member_with_packages(&server, &mallory).await;
-    let own = mallory.device.public();
-
-    let taking = lists(listing(&mallory, 2, &[own, alice.device.public()]));
-    let entry = client.entry(mallory.signer(), taking).await;
-    let refused = client.submit(entry).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::NotPermitted);
-    // A session that only names a device says nothing of whose it is.
-    let naming = lists(listing(&mallory, 2, &[own, erin.device.public()]));
-    let entry = client.entry(mallory.signer(), naming).await;
-    client.submit(entry).await.unwrap();
-
-    // Its owner's other device lists it, also under a key they had before.
-    let earlier = Person::new();
-    let statement =
-        moose_core::identity::sign_rotation(&earlier.recovery, earlier.id(), alice.id(), now());
-    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
-        .bind(earlier.id().to_vec())
-        .bind(statement.encode_to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    for person in [&alice, &earlier] {
-        let phone = SigningKey::generate();
-        let joining = Change::Join(pb::Join {
-            invite_code: b"welcome".to_vec(),
-            identity_document: Some(listing(person, 1, &[phone.public(), alice.device.public()])),
-            ..Default::default()
-        });
-        let signer = Signer {
-            account: person.id(),
-            device: &phone,
-        };
-        let entry = client.entry(signer, joining).await;
-        let community = &server.app.community;
-        let (id, phone, at) = (person.id(), phone.public(), now());
-        let taken = community.submit(&id, &phone, &entry, "", None, None, None, at);
-        taken.await.unwrap();
-    }
-
-    // Given back by another it is refused as well, but for what a server put
-    // back to a backup may have taken before: the log goes on by it.
-    let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
-    for (version, restored) in [(3, false), (4, true)] {
-        if restored {
-            sqlx::query("INSERT INTO server_settings (name, value) VALUES ('restored', $1)")
-                .bind(format!(r#"{{"went_back":true,"at":{}}}"#, now()).into_bytes())
-                .execute(&server.pool)
-                .await
-                .unwrap();
-        }
-        let taking = listing(&mallory, version, &[own, alice.device.public()]);
-        let entry = client.entry(mallory.signer(), lists(taking)).await;
-        let attestation = pb::Attestation {
-            root_hash: root.clone(),
-            head_sequence: client.head().await.sequence + 1,
-            head_hash: entry_hash(&entry).to_vec(),
-            created_at: now(),
-            account: owner.id().to_vec(),
-            device: owner.device.public().to_vec(),
-        };
-        let attestation = attestation.encode_to_vec();
-        let vouched = pb::Relay {
-            replaced: vec![],
-            attester: owner.id().to_vec(),
-            attestation: Some(owner.device.sign(Purpose::Vouch, attestation)),
-        };
-        let taken = owner_client.relay(entry, vouched).await;
-        let refused = taken.err().map(|e| code(&e));
-        let expected = (!restored).then_some(ErrorCode::RateLimited);
-        assert_eq!(refused, expected);
-    }
-}
-
-#[tokio::test]
-async fn a_device_lists_itself_though_its_packages_name_who_had_it_before() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, bob) = (Person::new(), Person::new());
-    let _alice_client = member_with_packages(&server, &alice).await;
-    let mut bob_client = member_with_packages(&server, &bob).await;
-
-    // Alice's laptop is Bob's now; her document here still lists it.
-    let laptop = Person {
-        identity: SigningKey::from_seed(&bob.identity.to_seed()),
-        device: SigningKey::from_seed(&alice.device.to_seed()),
-        recovery: RecoveryKey::generate(),
-    };
-    let document = listing(&bob, 2, &[bob.device.public(), laptop.device.public()]);
-    let entry = bob_client
-        .entry(bob.signer(), lists(document.clone()))
-        .await;
-    let refused = bob_client.submit(entry).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::NotPermitted);
-    let (mut laptop_client, _) = Client::login_with(&server, &laptop, document.clone()).await;
-    let entry = laptop_client.entry(laptop.signer(), lists(document)).await;
-    laptop_client.submit(entry).await.unwrap();
-}
-
-/// Listed by another member before they first connected, with packages of
-/// their own here since.
-#[tokio::test]
-async fn devices_a_member_listed_first_come_back_with_their_owner() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, mallory) = (Person::new(), Person::new());
-    let phone = Person {
-        identity: SigningKey::from_seed(&alice.identity.to_seed()),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::generate(),
-    };
-    let devices = [alice.device.public(), phone.device.public()];
-    let mut client = member_with_packages(&server, &mallory).await;
-    let taking = lists(listing(
-        &mallory,
-        2,
-        &[mallory.device.public(), devices[0], devices[1]],
-    ));
-    let entry = client.entry(mallory.signer(), taking).await;
-    client.submit(entry).await.unwrap();
-
-    let document = listing(&alice, 1, &devices);
-    let joining = || {
-        Change::Join(pb::Join {
-            invite_code: b"welcome".to_vec(),
-            identity_document: Some(document.clone()),
-            ..Default::default()
-        })
-    };
-    let (mut laptop, _) = Client::login_with(&server, &alice, document.clone()).await;
-    let entry = laptop.entry(alice.signer(), joining()).await;
-    laptop.submit(entry).await.unwrap();
-    let (mut other, _) = Client::login_with(&server, &phone, document.clone()).await;
-    let publish = pb::PublishKeyPackages {
-        packages: vec![],
-        last_resort: device(&phone).last_resort_key_package().unwrap(),
-    };
-    other
-        .request(Request::PublishKeyPackages(publish))
-        .await
-        .unwrap();
-
-    let entry = laptop
-        .entry(alice.signer(), Change::Leave(pb::Leave {}))
-        .await;
-    laptop.submit(entry).await.unwrap();
-    let entry = laptop.entry(alice.signer(), joining()).await;
-    laptop.submit(entry).await.unwrap();
-}
-
-/// While someone is out of the community, their packages still name them.
-#[tokio::test]
-async fn the_devices_of_someone_who_left_cannot_be_listed_by_another() {
-    let (server, owner, mut owner_client) = founded().await;
-    let entry = owner_client.entry(owner.signer(), invite(b"welcome")).await;
-    owner_client.submit(entry).await.unwrap();
-    let (alice, mallory) = (Person::new(), Person::new());
-    let mut alice_client = member_with_packages(&server, &alice).await;
-    let mut client = member_with_packages(&server, &mallory).await;
-    let entry = alice_client
-        .entry(alice.signer(), Change::Leave(pb::Leave {}))
-        .await;
-    alice_client.submit(entry).await.unwrap();
-
-    let devices = [mallory.device.public(), alice.device.public()];
-    let entry = client
-        .entry(mallory.signer(), lists(listing(&mallory, 2, &devices)))
-        .await;
-    let refused = client.submit(entry).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::NotPermitted);
 }
 
 /// What the server's machine noted is told as it stands now, to the owner

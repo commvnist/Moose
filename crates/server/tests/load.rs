@@ -100,13 +100,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     let mut packages = BTreeMap::new();
     for index in 0..devices {
         let person = Person::new();
-        let (mut client, ready) = Client::login_from(
-            &server,
-            &person,
-            person.document(1, vec![]),
-            Some(&address(index)),
-        )
-        .await;
+        let (mut client, ready) = Client::login_from(&server, &person, Some(&address(index))).await;
         ready.unwrap();
         let entry = client.entry(person.signer(), join(&person, b"load")).await;
         client.submit(entry).await.unwrap();
@@ -176,13 +170,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     let mut readers_running = Vec::new();
     let started = Instant::now();
     for (index, person) in people.iter().enumerate() {
-        let (client, ready) = Client::login_from(
-            &server,
-            person,
-            person.document(1, vec![]),
-            Some(&address(index)),
-        )
-        .await;
+        let (client, ready) = Client::login_from(&server, person, Some(&address(index))).await;
         ready.unwrap();
         let (sink, mut stream) = client.socket.split();
         if index < senders {
@@ -425,9 +413,8 @@ async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_clien
     let (go, goes) = tokio::sync::watch::channel(false);
     for index in 0..members {
         let person = Person::new();
-        let document = person.document(1, vec![]);
         let at = address(index);
-        let (mut client, ready) = Client::login_from(&server, &person, document, Some(&at)).await;
+        let (mut client, ready) = Client::login_from(&server, &person, Some(&at)).await;
         ready.unwrap();
         let entry = client.entry(person.signer(), join(&person, b"load")).await;
         client.submit(entry).await.unwrap();

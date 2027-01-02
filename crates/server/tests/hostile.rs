@@ -11,7 +11,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::files::*;
 use common::tokens::*;
 use common::*;
-use moose_core::permissions::Permissions;
 use moose_core::tokens::Token;
 use moose_server::requests_table::{self, Who};
 
@@ -36,8 +35,7 @@ async fn joined(server: &TestServer, code: &[u8]) -> Result<(Person, Client), pb
     // From a network of their own, as so many at once from one are refused.
     let [a, b, c] = moose_server::random_bytes::<3>();
     let from = format!("203.{a}.{b}.{c}");
-    let document = person.document(1, vec![]);
-    let (mut client, ready) = Client::login_from(server, &person, document, Some(&from)).await;
+    let (mut client, ready) = Client::login_from(server, &person, Some(&from)).await;
     ready.unwrap();
     join_again(&mut client, &person, code).await?;
     Ok((person, client))
@@ -308,14 +306,14 @@ async fn nothing_kept_from_before_a_ban_is_worth_anything_after_it() {
         .unwrap()
     };
     assert!(suspended().await);
-    let (_, refused) = Client::login_with(server, mallory, mallory.document(1, vec![])).await;
+    let (_, refused) = Client::try_login(server, mallory).await;
     assert!(refused.is_err(), "signed in though suspended");
 
     change(&mut scene.client, &scene.owner, unban(mallory))
         .await
         .unwrap();
     assert!(!suspended().await);
-    let (_, ready) = Client::login_with(server, mallory, mallory.document(1, vec![])).await;
+    let (_, ready) = Client::try_login(server, mallory).await;
     ready.unwrap();
 }
 
@@ -357,55 +355,6 @@ async fn a_ban_of_somebody_above_suspends_nobody() {
             .await
             .unwrap();
     assert_eq!(suspended, 0);
-}
-
-/// Nor by the key that somebody above them had before, which stands in the
-/// log for all to read: the log knows nobody by it any more.
-#[tokio::test]
-async fn a_ban_by_an_older_key_of_somebody_above_suspends_nobody() {
-    let mut scene = scene(1).await;
-    make_home_account(&scene.server, &scene.owner, "owner").await;
-    let older = Person::new();
-    let named = pb::RotationStatement {
-        old_identity_key: older.id().to_vec(),
-        new_identity_key: scene.owner.id().to_vec(),
-        ..Default::default()
-    };
-    let statement = older
-        .identity
-        .sign(Purpose::RotationStatement, named.encode_to_vec());
-    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
-        .bind(older.id().as_bytes().as_slice())
-        .bind(statement.encode_to_vec())
-        .execute(&scene.server.pool)
-        .await
-        .unwrap();
-    let may_ban = Change::CreateRole(pb::CreateRole {
-        name: "moderators".into(),
-        permissions: Permissions::BAN_MEMBERS.0,
-        ..Default::default()
-    });
-    let role = change(&mut scene.client, &scene.owner, may_ban)
-        .await
-        .unwrap();
-    let (mallory, theirs) = &mut scene.others[0];
-    let give = Change::SetMemberRoles(pb::SetMemberRoles {
-        member: mallory.id().to_vec(),
-        roles: vec![role],
-    });
-    change(&mut scene.client, &scene.owner, give).await.unwrap();
-    let refused = change(theirs, mallory, ban(&older)).await.unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
-    let suspended: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM home_accounts WHERE suspended_at IS NOT NULL")
-            .fetch_one(&scene.server.pool)
-            .await
-            .unwrap();
-    assert_eq!(suspended, 0);
-    // A stranger's account they may.
-    let stranger = Person::new();
-    make_home_account(&scene.server, &stranger, "stranger").await;
-    change(theirs, mallory, ban(&stranger)).await.unwrap();
 }
 
 /// What members' apps do over and over uses up none of the six times an hour
@@ -537,7 +486,7 @@ async fn nobody_gets_passes_without_end() {
 /// gets into no call either, though its person may.
 #[tokio::test]
 async fn a_device_the_log_doesnt_list_gets_into_no_call() {
-    let (server, owner, mut client) = founded_with(with_calls).await;
+    let (server, mut owner, mut client) = founded_with(with_calls).await;
     let create = Change::CreateChannel(pb::CreateChannel {
         name: "voice".into(),
         kind: pb::ChannelKind::Voice as i32,
@@ -551,13 +500,9 @@ async fn a_device_the_log_doesnt_list_gets_into_no_call() {
         !matches!(&may, Err(e) if code(e) == ErrorCode::NotPermitted),
         "{may:?}"
     );
-    let other = Person {
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::parse(&owner.recovery.to_display()).unwrap(),
-        identity: SigningKey::from_seed(&owner.identity.to_seed()),
-    };
-    let (mut unlisted, ready) =
-        Client::login_with(&server, &other, other.document(2, vec![])).await;
+    // Listed by the account since, which the log here hasn't been told.
+    let other = owner.another_device();
+    let (mut unlisted, ready) = Client::try_login(&server, &other).await;
     ready.unwrap();
     let refused = unlisted.request(call()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted);
@@ -567,35 +512,17 @@ async fn a_device_the_log_doesnt_list_gets_into_no_call() {
 
 /// A channel with slow mode of `seconds`, its group's epoch, and somebody on
 /// two devices who may write there.
-async fn slow_scene(seconds: u32) -> (TestServer, u64, u64, Signed, [Person; 2]) {
+async fn slow_scene(seconds: u32) -> (TestServer, u64, u64, [Person; 2]) {
     let (server, owner, mut client) = founded().await;
     change(&mut client, &owner, invite(b"welcome"))
         .await
         .unwrap();
-    let laptop = Person::new();
-    let phone = Person {
-        identity: SigningKey::from_seed(&laptop.identity.to_seed()),
-        ..Person::new()
-    };
-    let listed = |device: &Person, name| {
-        issue_device_certificate(&laptop.identity, device.device.public(), name, 1)
-    };
-    let content = DocumentContent {
-        recovery: laptop.recovery.public(),
-        address: moose_core::address::Address::parse("mallory@home.example").unwrap(),
-        display_name: "Mallory".into(),
-        devices: vec![listed(&laptop, "Laptop"), listed(&phone, "Phone")],
-        revoked: vec![],
-        version: 1,
-    };
-    let document = sign_document(&laptop.identity, &content);
-    let mut app = signed_in(&server, &laptop, &document).await;
-    let join = Change::Join(pb::Join {
-        invite_code: b"welcome".to_vec(),
-        identity_document: Some(document.clone()),
-        ..Default::default()
-    });
-    change(&mut app, &laptop, join).await.unwrap();
+    let mut laptop = Person::new();
+    let phone = laptop.another_device();
+    let mut app = Client::login(&server, &laptop).await.0;
+    change(&mut app, &laptop, join(&laptop, b"welcome"))
+        .await
+        .unwrap();
     let create = Change::CreateChannel(pb::CreateChannel {
         name: "general".into(),
         slowmode_seconds: seconds,
@@ -603,13 +530,7 @@ async fn slow_scene(seconds: u32) -> (TestServer, u64, u64, Signed, [Person; 2])
     });
     let channel = change(&mut client, &owner, create).await.unwrap();
     let epoch = start_group(&mut client, &owner, channel).await;
-    (server, channel, epoch, document, [laptop, phone])
-}
-
-async fn signed_in(server: &TestServer, person: &Person, document: &Signed) -> Client {
-    let (client, ready) = Client::login_with(server, person, document.clone()).await;
-    ready.unwrap();
-    client
+    (server, channel, epoch, [laptop, phone])
 }
 
 /// The text `n`, which the secret of that number takes back.
@@ -640,10 +561,10 @@ fn is_slowed(e: &pb::Error) {
 /// deleted get nobody a second turn.
 #[tokio::test]
 async fn slow_mode_gives_one_turn_whatever_an_app_does() {
-    let (server, channel, epoch, document, devices) = slow_scene(3600).await;
+    let (server, channel, epoch, devices) = slow_scene(3600).await;
     let mut apps = vec![];
     for n in 0..8 {
-        apps.push(signed_in(&server, &devices[n % 2], &document).await);
+        apps.push(Client::login(&server, &devices[n % 2]).await.0);
     }
     let at_once = apps.iter_mut().zip(1..).map(|(app, n)| async move {
         let sent = taken(app, slow_text(channel, epoch, n)).await;
@@ -661,7 +582,7 @@ async fn slow_mode_gives_one_turn_whatever_an_app_does() {
 
     let server = server.restart().await;
     for device in &devices {
-        let mut app = signed_in(&server, device, &document).await;
+        let mut app = Client::login(&server, device).await.0;
         // The one that was stored is found, and no other goes.
         assert_eq!(taken(&mut app, slow_text(channel, epoch, n)).await, Ok(id));
         is_slowed(
@@ -670,7 +591,7 @@ async fn slow_mode_gives_one_turn_whatever_an_app_does() {
                 .unwrap_err(),
         );
     }
-    let mut app = signed_in(&server, &devices[0], &document).await;
+    let mut app = Client::login(&server, &devices[0]).await.0;
     let deletion = pb::SendMessage {
         channel,
         epoch,
@@ -714,8 +635,8 @@ async fn everything(pool: &PgPool) -> std::collections::BTreeSet<String> {
 
 #[tokio::test]
 async fn once_slow_mode_s_interval_is_over_nothing_stored_says_who_wrote() {
-    let (server, channel, epoch, document, [laptop, _]) = slow_scene(3600).await;
-    let mut app = signed_in(&server, &laptop, &document).await;
+    let (server, channel, epoch, [laptop, _]) = slow_scene(3600).await;
+    let mut app = Client::login(&server, &laptop).await.0;
     let before = everything(&server.pool).await;
     let sent_at = now();
     taken(&mut app, slow_text(channel, epoch, 1)).await.unwrap();

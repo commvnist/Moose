@@ -301,12 +301,12 @@ async fn the_verification_wait_counts_from_when_this_server_stored_a_join_dated_
     // A log made an hour ago elsewhere and stored here just now, as a
     // relayed join would be: the join's own time is long past the wait.
     let pool = fresh_database().await;
-    let (owner, alice) = (Person::new(), Person::new());
     let then = now() - 3600;
+    let (owner, alice) = (Person::at(then), Person::at(then));
     let changes = [
         Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(owner.document(1, vec![])),
+            steps: owner.state.signed(),
             ..Default::default()
         }),
         text_channel(0),
@@ -864,7 +864,7 @@ async fn one_who_may_not_send_gets_a_deletion_stored_only_for_a_message_of_their
         .await
         .unwrap();
     let timeout = Change::Timeout(pb::Timeout {
-        member: alice.identity.public().to_vec(),
+        member: alice.id().to_vec(),
         until: moose_server::gateway::now_seconds() + 3600,
         ..Default::default()
     });
@@ -1244,8 +1244,9 @@ async fn a_moderator_given_no_copy_of_a_report_cant_close_it() {
     assert_eq!(code(&err), ErrorCode::NotPermitted);
 }
 
+/// Nobody lists another's device: it has to agree, and with its key alone.
 #[tokio::test]
-async fn a_member_who_lists_anothers_device_as_revoked_deletes_none_of_their_messages() {
+async fn a_member_takes_no_device_of_anothers_for_theirs() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, alice, mut alice_client, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
@@ -1255,15 +1256,23 @@ async fn a_member_who_lists_anothers_device_as_revoked_deletes_none_of_their_mes
         .await
         .unwrap()
         .id;
-    let update = alice_client
-        .entry(
-            alice.signer(),
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(alice.document(2, vec![owner.device.public()])),
-            }),
-        )
-        .await;
-    alice_client.submit(update).await.unwrap();
+    let theirs = owner.device.public();
+    let consents = [
+        // What the owner's device agreed to is the owner's account.
+        moose_core::chain::consent(&owner.id(), &owner.device),
+        moose_core::chain::consent(&alice.id(), &alice.device),
+    ];
+    for consent in consents {
+        let step = alice.draft(&alice.device, None, |draft| {
+            draft.add(&theirs, consent, vec![0; 64], pb::DeviceKind::App)
+        });
+        let mut account = alice.account();
+        account.steps.push(step);
+        let entry = alice_client
+            .entry(alice.signer(), Change::Account(account))
+            .await;
+        alice_client.submit(entry).await.unwrap_err();
+    }
     let err = alice_client
         .delete(channel, epoch, old, [9; 32])
         .await

@@ -156,20 +156,7 @@ async fn session(server: &TestServer, person: &Person, name: &str) -> String {
 }
 
 async fn new_session(server: &TestServer, name: &str) -> String {
-    let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
-        .to_be_bytes()
-        .repeat(4)
-        .try_into()
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
-    )
-    .bind(Sha256::digest(token).as_slice())
-    .bind(name)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    B64.encode(token)
+    session_of_some_device(server, name).await
 }
 
 async fn push_server() -> TestServer {
@@ -214,15 +201,8 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
         .await;
     assert_eq!(status, 204);
 
-    account_for(&server.pool, &bea.document(1, vec![])).await;
-    let item = sign_item(
-        bea.signer(),
-        bea.document(1, vec![]),
-        [1; 16],
-        erin.id(),
-        now(),
-        Kind::FriendRequest,
-    );
+    account_for(&server.pool, &bea).await;
+    let item = sign_item(bea.signer(), [1; 16], erin.id(), now(), Kind::FriendRequest);
     let (status, body) = http
         .call(
             reqwest::Method::POST,
@@ -283,18 +263,11 @@ async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
     put("/v1/push/subscription", subscription).await;
     let contact = |who: &Person| format!("/v1/inbox/contacts/{}", B64.encode(who.id().as_bytes()));
     for who in [&bea, &cal] {
-        account_for(&server.pool, &who.document(1, vec![])).await;
+        account_for(&server.pool, who).await;
     }
     let answer = async |who: &Person, id: u8| {
         let kind = Kind::FriendAccept;
-        let item = sign_item(
-            who.signer(),
-            who.document(1, vec![]),
-            [id; 16],
-            erin.id(),
-            now(),
-            kind,
-        );
+        let item = sign_item(who.signer(), [id; 16], erin.id(), now(), kind);
         let body = json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) });
         let post = reqwest::Method::POST;
         let (status, _) = http.call(post, "/v1/inbox/erin", None, Some(body)).await;
@@ -436,7 +409,8 @@ async fn a_change_to_the_account_wakes_its_other_sessions_at_once() {
     let http = Http::new(&server);
     let erin = Person::new();
     let hers = session(&server, &erin, "erin").await;
-    let acting = new_session(&server, "erin").await;
+    let device = SigningKey::generate().public();
+    let acting = session_of_device(&server, "erin", &device).await;
     let (endpoint, mut pushes) = push_service(201).await;
     let (phone, laptop) = (Browser::new(), Browser::new());
     for (token, browser, path) in [(&hers, &phone, "phone"), (&acting, &laptop, "laptop")] {
@@ -454,8 +428,7 @@ async fn a_change_to_the_account_wakes_its_other_sessions_at_once() {
     push.wake_account(&server.pool, "erin", Kind::Message).await;
     next(&mut pushes).await;
     next(&mut pushes).await;
-    let acting = Sha256::digest(B64.decode(acting).unwrap());
-    push.wake_account_but(&server.pool, "erin", Kind::Account, &acting)
+    push.wake_account_but(&server.pool, "erin", Kind::Account, device.as_bytes())
         .await;
     let told = next(&mut pushes).await;
     assert_eq!(told.path, "/phone");
@@ -589,18 +562,16 @@ async fn subscriptions_must_be_https_and_well_formed() {
         )
         .await;
     assert_eq!(status, 401);
-    // A second session's tokens are its own; signing out drops them.
+    // A second device's tokens are its own, and go with its session.
     let other = new_session(&server, "erin").await;
     let (_, made) = http
         .call(reqwest::Method::POST, "/v1/push/tokens", Some(&other), None)
         .await;
-    http.call(
-        reqwest::Method::POST,
-        "/v1/account/sign-out",
-        Some(&other),
-        None,
-    )
-    .await;
+    sqlx::query("DELETE FROM account_sessions WHERE token_hash = $1")
+        .bind(Sha256::digest(B64.decode(&other).unwrap()).as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let ended = [(&made["token"], moose_server::push::Kind::Message)];
     assert_eq!(wake(&server, &ended).await, [0]);
 }

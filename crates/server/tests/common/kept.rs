@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// A conversation on `a` that Alice (homed at a.example) started with
-/// Bob (homed at b.example), with a text channel; each connected to `a`.
+/// A conversation on `a` that Alice started with Bob, with a text channel;
+/// each connected to `a`.
 pub struct Conversation {
     pub space: u64,
     pub channel: u64,
@@ -15,25 +15,11 @@ pub struct Conversation {
 
 pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
     let alice = Person::new();
-    let (mut at_a_alice, _) =
-        Client::login_with(a, &alice, alice.document_at("alice@a.example", 1)).await;
+    let (mut at_a_alice, _) = Client::login(a, &alice).await;
     make_home_account(a, &alice, "alice").await;
     let space = at_a_alice.create_space(kind).await.unwrap();
     at_a_alice.open_space(space).await.unwrap();
-    let found = sign_entry(
-        alice.signer(),
-        0,
-        None,
-        now(),
-        Change::Found(pb::Found {
-            everyone: None,
-            names_key_id: Default::default(),
-            sealed_name: Default::default(),
-            name: "Chat".into(),
-            owner_document: Some(alice.document_at("alice@a.example", 1)),
-            kind: kind.into(),
-        }),
-    );
+    let found = found_conversation(&alice, kind);
     at_a_alice.submit(found).await.unwrap();
     let text = Change::CreateChannel(pb::CreateChannel {
         kind: pb::ChannelKind::Text.into(),
@@ -43,7 +29,7 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
     let entry = at_a_alice.entry(alice.signer(), text).await;
     let channel = at_a_alice.submit(entry).await.unwrap().sequence;
     let bob = Person::new();
-    join_by_invite(a, &mut at_a_alice, &alice, &bob, "bob@b.example").await;
+    join_by_invite(a, &mut at_a_alice, &alice, &bob).await;
     Conversation {
         space,
         channel,
@@ -52,28 +38,22 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
     }
 }
 
-/// `person`, at `address`, joins the conversation `inviter` has open on
+/// `person` joins the conversation `inviter` has open on
 /// `a` by an invite made for them.
 pub async fn join_by_invite(
     a: &TestServer,
     inviter_client: &mut Client,
     inviter: &Person,
     person: &Person,
-    address: &str,
 ) {
     let code = person.id().as_bytes()[..8].to_vec();
     let entry = inviter_client
         .entry(inviter.signer(), invite_for(&code, person))
         .await;
     inviter_client.submit(entry).await.unwrap();
-    let (mut client, _) = Client::login_with(a, person, person.document_at(address, 1)).await;
+    let (mut client, _) = Client::login(a, person).await;
     client.open_space(inviter_client.space).await.unwrap();
-    let joined = Change::Join(pb::Join {
-        invite_code: code,
-        identity_document: Some(person.document_at(address, 1)),
-        ..Default::default()
-    });
-    let entry = client.entry(person.signer(), joined).await;
+    let entry = client.entry(person.signer(), join(person, &code)).await;
     client.submit(entry).await.unwrap();
 }
 

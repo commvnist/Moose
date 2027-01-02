@@ -75,36 +75,12 @@ impl Http {
 
 /// A home account `name` with a session that showed its device's key: its
 /// bearer token, and that key.
-async fn session(server: &TestServer, name: &str) -> (String, SigningKey) {
+async fn session(server: &TestServer, name: &str) -> (String, Person) {
     let person = Person::new();
     Client::login(server, &person).await;
     make_home_account(server, &person, name).await;
-    let token = session_naming(server, name, Some(person.device.public())).await;
-    sqlx::query("UPDATE account_sessions SET proved_device = device_key")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    (token, person.device)
-}
-
-/// Another session of account `name`, naming `device`; its bearer token.
-async fn session_naming(server: &TestServer, name: &str, device: Option<PublicKey>) -> String {
-    let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
-        .to_be_bytes()
-        .repeat(4)
-        .try_into()
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
-         VALUES ($1, $2, now() + interval '1 day', $3)",
-    )
-    .bind(Sha256::digest(token).as_slice())
-    .bind(name)
-    .bind(device.map(|d| d.to_vec()))
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    B64.encode(token)
+    let token = session_of_device(server, name, &person.device.public()).await;
+    (token, person)
 }
 
 #[tokio::test]
@@ -321,59 +297,39 @@ async fn relays_are_limited_per_network() {
     assert_eq!((status, body["code"].as_str()), (429, Some("RATE_LIMITED")));
 }
 
+/// A device that is linked signs in itself, once the one that links it has
+/// added it to the account.
 #[tokio::test]
-async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
+async fn a_linked_device_signs_in_once_it_is_listed() {
     let server = TestServer::start_on(fresh_database().await).await;
-    let http = Http::new(&server);
-    let (token, device) = session(&server, "bea").await;
-    let linked = Person::new().device.public();
-    let ask = async |bearer: &str, new: &PublicKey| {
-        let body = link_ordered(&server, &device, new).await;
-        let asked = http
-            .client
-            .post(format!("{}/v1/account/sessions", http.base));
-        http.send(asked.bearer_auth(bearer).json(&body)).await
-    };
-    let (status, body) = ask(&token, &linked).await;
-    assert_eq!(status, 200, "{body:?}");
-    assert_eq!(body["name"], "bea");
-    let new_token = B64.decode(body["token"].as_str().unwrap()).unwrap();
-    let named: Option<Vec<u8>> =
+    let http = home::Http::new(&server);
+    let (token, mut bea) = session(&server, "bea").await;
+    let linked = bea.another_device();
+    let early = home::sign_in(&http, &linked).await;
+    assert_eq!((early.status, early.code()), (403, "DEVICE_REVOKED"));
+
+    // Only a signed-in device adds it.
+    let added = [linked.device.public()];
+    let unknown = B64.encode([1u8; 32]);
+    let refused = home::send_newest(&http, &unknown, &bea, &added).await;
+    assert_eq!(refused.status, 401, "{refused:?}");
+    let (others, _) = session(&server, "ada").await;
+    let refused = home::send_newest(&http, &others, &bea, &added).await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    let sent = home::send_newest(&http, &token, &bea, &added).await;
+    assert_eq!(sent.status, 204, "{sent:?}");
+
+    let made = home::sign_in(&http, &linked).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    assert_eq!(made.body["name"], "bea");
+    let named: Vec<u8> =
         sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
-            .bind(Sha256::digest(&new_token).as_slice())
+            .bind(Sha256::digest(B64.decode(made.token()).unwrap()).as_slice())
             .fetch_one(&server.pool)
             .await
             .unwrap();
-    assert_eq!(named.as_deref(), Some(linked.as_bytes().as_slice()));
-    let (status, me) = http
-        .send(
-            http.client
-                .get(format!("{}/v1/account/me", http.base))
-                .bearer_auth(B64.encode(&new_token)),
-        )
-        .await;
-    assert_eq!((status, me["name"].as_str()), (200, Some("bea")));
-
-    // Only a signed-in device asks, and for a real key.
-    assert_eq!(ask(&B64.encode([1u8; 32]), &linked).await.0, 401);
-    let short = http
-        .client
-        .post(format!("{}/v1/account/sessions", http.base))
-        .bearer_auth(&token)
-        .json(&json!({ "device_key": B64.encode([1u8; 31]) }));
-    assert_eq!(http.send(short).await.0, 400);
-
-    // Only a session of a device the account lists asks: not one naming
-    // no device, nor one naming a device the account doesn't list.
-    let other = Person::new().device.public();
-    for asking in [
-        session_naming(&server, "bea", None).await,
-        session_naming(&server, "bea", Some(other)).await,
-    ] {
-        let (status, body) = ask(&asking, &other).await;
-        assert_eq!(
-            (status, body["code"].as_str()),
-            (403, Some("NOT_PERMITTED"))
-        );
+    assert_eq!(named, linked.device.public().to_vec());
+    for token in [&made.token(), &token] {
+        assert_eq!(home::me(&http, token).await, 200);
     }
 }

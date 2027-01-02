@@ -421,8 +421,7 @@ async fn what_tokens_cost() {
     let people: Vec<Person> = (0..count).map(|_| Person::new()).collect();
     let sign_in = async |at: &TestServer, index: usize| {
         let person = &people[index];
-        let document = person.document(1, vec![]);
-        let (client, ready) = Client::login_from(at, person, document, Some(&address(index))).await;
+        let (client, ready) = Client::login_from(at, person, Some(&address(index))).await;
         ready.unwrap();
         client
     };

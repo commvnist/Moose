@@ -159,35 +159,17 @@ async fn one_member_is_passed_on_only_so_much_and_told_when_more_is() {
 /// them together are passed on only so much.
 #[tokio::test]
 async fn a_members_devices_are_counted_each_for_itself_and_all_together() {
-    let (server, owner, mut a) = founded_with(with_calls).await;
+    let (server, mut owner, mut a) = founded_with(with_calls).await;
     let lounge = channel(&mut a, &owner, pb::ChannelKind::Voice).await;
     let (bob, mut b) = member(&server, &owner, &mut a).await;
-    let others: Vec<SigningKey> = (0..6).map(|_| SigningKey::generate()).collect();
-    let devices = [&owner.device].into_iter().chain(&others);
-    let devices =
-        devices.map(|d| issue_device_certificate(&owner.identity, d.public(), "Laptop", 1));
-    let listed = sign_document(
-        &owner.identity,
-        &DocumentContent {
-            recovery: owner.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: devices.collect(),
-            revoked: vec![],
-            version: 2,
-        },
-    );
-    let document = Some(listed.clone());
-    let update = Change::UpdateIdentity(pb::UpdateIdentity { document });
-    change(&mut a, &owner, update).await;
+    let others: Vec<Person> = (0..6).map(|_| owner.another_device()).collect();
+    let steps = owner.steps();
+    change(&mut a, &owner, steps).await;
     let mut clients = vec![a];
-    for device in others {
-        let other = Person {
-            identity: SigningKey::from_seed(&owner.identity.to_seed()),
-            device,
-            recovery: RecoveryKey::generate(),
-        };
-        clients.push(Client::login_with(&server, &other, listed.clone()).await.0);
+    for other in &others {
+        // As the last of them lists them all.
+        let other = owner.on(&other.device);
+        clients.push(Client::login(&server, &other).await.0);
     }
     let began = Instant::now();
     let to_bob: [(&Person, &[u8]); 1] = [(&bob, b"again")];

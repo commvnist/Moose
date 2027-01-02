@@ -5,11 +5,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use moose_server::doors::{self, Door};
-use sha2::{Digest, Sha256};
 
 const FIRST: &str = "00112233445566778899aabbccddeeff";
 const SECOND: &str = "ffeeddccbbaa99887766554433221100";
@@ -35,12 +32,12 @@ async fn checked(server: &TestServer) -> Vec<String> {
 
 /// A conversation of Alice's with Bob, each with their address.
 async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person, &str)) -> u64 {
-    let (mut a, _) = Client::login_with(server, alice.0, alice.0.document_at(alice.1, 1)).await;
+    let (mut a, _) = Client::try_login(server, alice.0).await;
     let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
     a.open_space(space).await.unwrap();
     let found = Change::Found(pb::Found {
         name: "Chat".into(),
-        owner_document: Some(alice.0.document_at(alice.1, 1)),
+        steps: alice.0.state.signed(),
         kind: pb::SpaceKind::Direct.into(),
         ..Default::default()
     });
@@ -49,11 +46,11 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
         .unwrap();
     let entry = a.entry(alice.0.signer(), invite_for(b"code", bob.0)).await;
     a.submit(entry).await.unwrap();
-    let (mut b, _) = Client::login_with(server, bob.0, bob.0.document_at(bob.1, 1)).await;
+    let (mut b, _) = Client::try_login(server, bob.0).await;
     b.open_space(space).await.unwrap();
     let joined = Change::Join(pb::Join {
         invite_code: b"code".to_vec(),
-        identity_document: Some(bob.0.document_at(bob.1, 1)),
+        steps: bob.0.state.signed(),
         ..Default::default()
     });
     let entry = b.entry(bob.0.signer(), joined).await;
@@ -63,26 +60,10 @@ async fn conversation(server: &TestServer, alice: (&Person, &str), bob: (&Person
 
 /// `person`'s account at `server`, signed in: its session's token.
 async fn account(server: &TestServer, person: &Person, address: &str) -> String {
-    Client::login_with(server, person, person.document_at(address, 1))
-        .await
-        .1
-        .unwrap();
+    Client::try_login(server, person).await.1.unwrap();
     let name = address.split('@').next().unwrap();
     make_home_account(server, person, name).await;
-    session(server, name).await
-}
-
-async fn session(server: &TestServer, name: &str) -> String {
-    let token: [u8; 32] = moose_server::random_bytes();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
-    )
-    .bind(Sha256::digest(token).as_slice())
-    .bind(name)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    B64.encode(token)
+    session_of_some_device(server, name).await
 }
 
 async fn post(
@@ -118,14 +99,10 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     })
     .await;
     // At home here, on two devices.
-    let home = format!("owner@{DOMAIN}");
-    Client::login_with(&server, &owner, owner.document_at(&home, 2))
-        .await
-        .1
-        .unwrap();
+    Client::try_login(&server, &owner).await.1.unwrap();
     make_home_account(&server, &owner, "owner").await;
-    let laptop = session(&server, "owner").await;
-    session(&server, "owner").await;
+    let laptop = session_of_some_device(&server, "owner").await;
+    session_of_some_device(&server, "owner").await;
     let entry = client.entry(owner.signer(), invite(b"open")).await;
     client.submit(entry).await.unwrap();
     let (_visiting, ready) = Client::login(&server, &Person::new()).await;
@@ -134,10 +111,9 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
         "someone who isn't a member was given the door"
     );
     // A bot has no account.
-    let bot = Person::new();
-    let listed = bot.document_at("weather@bot.invalid", 1);
+    let bot = Person::bot();
     let card =
-        moose_core::community::sign_card(&bot.device, listed.clone(), "Weather", [7; 32], &[]);
+        moose_core::community::sign_card(&bot.device, bot.state.signed(), "Weather", [7; 32], &[]);
     let add = Change::AddBot(pb::AddBot {
         card: Some(card),
         ..Default::default()
@@ -163,12 +139,12 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     assert_eq!(refused.status().as_u16(), 401);
 
     // The bot's program connects, and then through the door.
-    let (_, ready) = Client::login_without_account(&server, &bot, listed.clone()).await;
+    let (_, ready) = Client::login_without_account(&server, &bot).await;
     ready.unwrap();
     let one = "devices: 1, bots: 1, invites: 1";
     assert_eq!(counts(&server).await, one);
     let (mut came, challenge) = Client::open_through(&server, FIRST).await;
-    let ready = came.sign_in(&bot, listed, challenge).await.unwrap();
+    let ready = came.sign_in(&bot, challenge).await.unwrap();
     assert_eq!(ready.door, FIRST);
     until("the bot's program is counted in", async || {
         counts(&server).await == "devices: 1, bots: 0, invites: 1"
@@ -180,7 +156,7 @@ async fn who_wouldnt_get_in_is_counted_until_they_come_through_the_door() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let server = server.restart_with(private(FIRST)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let (mut client, _) = Client::login_with(&server, &owner, owner.document_at(&home, 2)).await;
+    let (mut client, _) = Client::try_login(&server, &owner).await;
     let entry = client.entry(owner.signer(), invite(b"with the door")).await;
     client.submit(entry).await.unwrap();
     let one = "devices: 1, bots: 0, invites: 1";
@@ -215,10 +191,10 @@ async fn someone_banned_gets_no_new_door() {
     let (bob, mallory) = (Person::new(), Person::new());
     let (home, away) = (format!("bob@{DOMAIN}"), format!("mallory@{DOMAIN}"));
     let token = account(&server, &bob, &home).await;
-    let (mut at, _) = Client::login_with(&server, &bob, bob.document_at(&home, 1)).await;
+    let (mut at, _) = Client::try_login(&server, &bob).await;
     let joined = Change::Join(pb::Join {
         invite_code: b"open".to_vec(),
-        identity_document: Some(bob.document_at(&home, 1)),
+        steps: bob.state.signed(),
         ..Default::default()
     });
     let entry = at.entry(bob.signer(), joined).await;
@@ -232,7 +208,7 @@ async fn someone_banned_gets_no_new_door() {
         answer.await.unwrap().json().await.unwrap()
     };
     let in_conversation = async |server: &TestServer| {
-        let (mut at, _) = Client::login_with(server, &bob, bob.document_at(&home, 1)).await;
+        let (mut at, _) = Client::try_login(server, &bob).await;
         at.open_space(space).await.unwrap().door
     };
     assert_eq!(door(&server).await["door"], FIRST);

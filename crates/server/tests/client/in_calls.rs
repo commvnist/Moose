@@ -300,7 +300,7 @@ async fn whoever_lost_the_right_opens_nothing_sent_from_then_on() {
         unheard(&mut peers, Duration::from_secs(3)).await;
         let read = peers[0].reads();
         let of_bob = read.iter().find(|p| p.device == room[1]).unwrap();
-        assert!(of_bob.shut_out && of_bob.identity == Some(people[1].identity.public()));
+        assert!(of_bob.shut_out && of_bob.identity == Some(people[1].id()));
         let of_carol = read.iter().find(|p| p.device == room[2]);
         assert_eq!(of_carol.is_some_and(|p| p.unhearing), kept_back);
     }
@@ -323,29 +323,25 @@ async fn no_key_of_a_call_reaches_saved_state() {
 /// of theirs is taken off their account.
 #[tokio::test]
 async fn two_devices_of_one_person_are_in_a_call_as_two() {
-    let (server, _owner, a, bob, b, voice) = call_with_bob().await;
+    let (server, _owner, a, mut bob, b, voice) = call_with_bob().await;
     let general = a.channel("general");
     let mut peers = vec![a, b];
     let second = SigningKey::generate();
-    let listed = document_listing(&bob, &[&bob.device, &second], 2);
+    bob.let_in(&second);
     let mut raw = Client::login(&server, &bob).await.0;
-    let update = |document| {
-        let document = Some(document);
-        Change::UpdateIdentity(pb::UpdateIdentity { document })
-    };
-    let entry = raw.entry(bob.signer(), update(listed.clone())).await;
+    let entry = raw.entry(bob.signer(), bob.steps()).await;
     raw.submit(entry).await.unwrap();
-    let keys = keys_for(&bob, &second, listed);
+    let keys = keys_for(&bob, &second);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     all_alongside(&mut peers, phone.ready(general)).await;
     peers.push(phone);
     let room = all_join(&mut peers, voice).await;
     let whose = |peer: &Peer| -> Vec<_> { peer.ring().people.iter().map(|p| p.identity).collect() };
-    let bobs = Some(bob.identity.public());
+    let bobs = Some(bob.id());
     assert_eq!(whose(&peers[0]), [bobs, bobs]);
 
-    let entry = update(document_listing(&bob, &[&bob.device], 3));
-    let entry = raw.entry(bob.signer(), entry).await;
+    bob.remove(&second.public());
+    let entry = raw.entry(bob.signer(), bob.steps()).await;
     let head = raw.submit(entry).await.unwrap().sequence;
     let (still, off) = peers.split_at_mut(2);
     for peer in still.iter_mut() {
@@ -451,7 +447,7 @@ async fn flooded_by(attackers: usize) {
         .map(moose_core::community::entry_hash);
     let honest: Vec<_> = (people.iter().zip(&room))
         .map(|(p, device)| moose_core::call_keys::Party {
-            identity: p.identity.public(),
+            identity: p.id(),
             device: *device,
         })
         .collect();
@@ -459,7 +455,7 @@ async fn flooded_by(attackers: usize) {
         let honest = &honest;
         async move {
             let me = moose_core::call_keys::Party {
-                identity: person.identity.public(),
+                identity: person.id(),
                 device: person.device.public(),
             };
             let (began, mut taken, mut refused) = (Instant::now(), 0, 0);
@@ -554,10 +550,10 @@ async fn forty_in_a_call_and_what_it_costs_them() {
     let mut peers = vec![a, b];
     // Two devices each, as the server lets so many people join only slowly.
     for _ in 0..19 {
-        let (person, second) = (Person::new(), SigningKey::generate());
-        let both = document_listing(&person, &[&person.device, &second], 1);
+        let (mut person, second) = (Person::new(), SigningKey::generate());
+        person.let_in(&second);
         for (device, intent) in [(&person.device, joining()), (&second, Intent::SignIn)] {
-            let keys = keys_for(&person, device, both.clone());
+            let keys = keys_for(&person, device);
             let mut peer = Peer::connect(&server, keys, intent).await;
             all_alongside(&mut peers, peer.ready(general)).await;
             peers.push(peer);

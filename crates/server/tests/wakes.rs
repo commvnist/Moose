@@ -19,7 +19,7 @@ use moose_core::encryption::GroupMode;
 use moose_server::community::{MayMention, Mentioner};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use tokio::sync::mpsc;
 
 // -- A stand-in push service and a browser's keys -------------------------------
@@ -98,15 +98,7 @@ impl Browser {
 /// subscription to a fresh stand-in push service; its browser and a new
 /// wake token.
 async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
-    let session: [u8; 32] = moose_server::random_bytes();
-    sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
-    )
-    .bind(Sha256::digest(session).as_slice())
-    .bind(name)
-    .execute(&home.pool)
-    .await
-    .unwrap();
+    let session = session_of_some_device(home, name).await;
     let (endpoint, pushes) = push_service().await;
     let browser = Browser {
         secret: p256::SecretKey::random(&mut rand_core::OsRng),
@@ -117,7 +109,7 @@ async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
     let base = format!("http://{}", home.addr);
     let status = http
         .put(format!("{base}/v1/push/subscription"))
-        .bearer_auth(B64.encode(session))
+        .bearer_auth(&session)
         .json(&json!({ "endpoint": endpoint, "p256dh": B64.encode(browser.public()), "auth": B64.encode(browser.auth) }))
         .send()
         .await
@@ -126,7 +118,7 @@ async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
     assert_eq!(status, 204);
     let made: Value = http
         .post(format!("{base}/v1/push/tokens"))
-        .bearer_auth(B64.encode(session))
+        .bearer_auth(&session)
         .send()
         .await
         .unwrap()
@@ -212,14 +204,8 @@ async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) ->
     .await;
     change(&mut at_bea, &bea, invite(b"welcome")).await;
     let (erin, carol) = (Person::new(), Person::new());
-    // Erin's home is this server, as her address says.
-    let erin_document = erin.document_at(&format!("erin@{DOMAIN}"), 1);
-    let (mut at_erin, _) = Client::login_with(&server, &erin, erin_document.clone()).await;
-    let joined = Change::Join(pb::Join {
-        invite_code: b"welcome".to_vec(),
-        identity_document: Some(erin_document),
-        ..Default::default()
-    });
+    let (mut at_erin, _) = Client::login(&server, &erin).await;
+    let joined = join(&erin, b"welcome");
     change(&mut at_erin, &erin, joined).await;
     let (mut at_carol, _) = Client::login(&server, &carol).await;
     change(&mut at_carol, &carol, join(&carol, b"welcome")).await;
@@ -382,7 +368,7 @@ async fn a_message_wakes_no_device_of_its_sender_s() {
         ..Default::default()
     };
     // As the gateway does once it stored one from another device of Erin's.
-    let from = c.erin.identity.public();
+    let from = c.erin.id();
     let app = &c.server.app;
     moose_server::push::after_message(app, &app.community, Mentioner::Known(&from), &sent, 0).await;
     c.erin_browser.none().await;
@@ -454,12 +440,7 @@ async fn everyone_and_roles_wake_only_from_senders_entitled_to_them() {
 async fn a_connected_device_is_not_woken_and_a_gone_token_is_forgotten() {
     let mut c = community(pb::WakeLevel::Mentions).await;
     // Erin back online: no wake.
-    let (mut at_erin, _) = Client::login_with(
-        &c.server,
-        &c.erin,
-        c.erin.document_at(&format!("erin@{DOMAIN}"), 1),
-    )
-    .await;
+    let (mut at_erin, _) = Client::try_login(&c.server, &c.erin).await;
     send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
     c.erin_browser.none().await;
     drop(at_erin.socket.close(None).await);
@@ -499,12 +480,7 @@ async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotAMember);
     let mut c = community(pb::WakeLevel::Mentions).await;
-    let (mut at_erin, _) = Client::login_with(
-        &c.server,
-        &c.erin,
-        c.erin.document_at(&format!("erin@{DOMAIN}"), 1),
-    )
-    .await;
+    let (mut at_erin, _) = Client::try_login(&c.server, &c.erin).await;
     let err = set_wake(&mut at_erin, &[1; 39], pb::WakeLevel::All)
         .await
         .unwrap_err();
@@ -525,17 +501,14 @@ async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
 impl Community {
     /// Erin's device, connected again.
     async fn erin_back(&self) -> Client {
-        let document = self.erin.document_at(&format!("erin@{DOMAIN}"), 1);
-        let (client, _) = Client::login_with(&self.server, &self.erin, document).await;
-        client
+        Client::login(&self.server, &self.erin).await.0
     }
 
     /// The same in an app that says something after a message.
     async fn erin_speaking(&self) -> Client {
-        let document = self.erin.document_at(&format!("erin@{DOMAIN}"), 1);
         let (mut client, challenge) = Client::open(&self.server).await;
         client.says_got = true;
-        let ready = client.sign_in(&self.erin, document, challenge).await;
+        let ready = client.sign_in(&self.erin, challenge).await;
         ready.unwrap();
         client
     }
@@ -873,11 +846,10 @@ async fn an_item_sent_again_rings_no_phone() {
     make_home_account(&server, &bob, "bob").await;
     let http = reqwest::Client::new();
     let alice = Person::new();
-    account_for(&server.pool, &alice.document(1, vec![])).await;
+    account_for(&server.pool, &alice).await;
     let post = async || {
         let kind = Kind::FriendRequest;
-        let document = alice.document(1, vec![]);
-        let item = sign_item(alice.signer(), document, [1; 16], bob.id(), now(), kind);
+        let item = sign_item(alice.signer(), [1; 16], bob.id(), now(), kind);
         let url = format!("http://{}/v1/inbox/bob", server.addr);
         let posted = http
             .post(url)

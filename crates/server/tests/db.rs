@@ -144,13 +144,13 @@ async fn an_index_whose_build_ends_under_way_is_built_at_the_next_start() {
     let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     let state = async || -> Option<bool> {
         sqlx::query_scalar(
-            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_headlines')",
         )
         .fetch_optional(&pool)
         .await
         .unwrap()
     };
-    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    run("DROP INDEX messages_headlines; DELETE FROM _sqlx_migrations WHERE version = 461").await;
     // A build waits for whoever writes there.
     let mut writes = pool.begin().await.unwrap();
     sqlx::query("LOCK messages IN ROW EXCLUSIVE MODE")
@@ -185,13 +185,13 @@ async fn an_index_there_is_no_room_for_waits_for_a_later_start() {
     let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     let state = async || -> Option<bool> {
         sqlx::query_scalar(
-            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_headlines')",
         )
         .fetch_optional(&pool)
         .await
         .unwrap()
     };
-    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    run("DROP INDEX messages_headlines; DELETE FROM _sqlx_migrations WHERE version = 461").await;
     run("CREATE FUNCTION no_room() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
              IF current_query() LIKE '%IF NOT EXISTS _sqlx_migrations%' THEN RETURN; END IF;
              RAISE EXCEPTION 'could not extend file' USING ERRCODE = 'disk_full';
@@ -240,13 +240,13 @@ async fn an_index_the_database_ended_over_waits_for_a_later_start() {
     let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&direct).await.unwrap();
     let state = async || -> Option<bool> {
         sqlx::query_scalar(
-            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_headlines')",
         )
         .fetch_optional(&direct)
         .await
         .unwrap()
     };
-    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    run("DROP INDEX messages_headlines; DELETE FROM _sqlx_migrations WHERE version = 461").await;
     let (url, gone) = ends(&url).await;
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let mut writes = direct.begin().await.unwrap();
@@ -426,16 +426,21 @@ async fn copies_of_a_key_package_stored_before_go() {
 /// As a 0.13 leaves them, and as it goes on writing them after a rollback.
 #[tokio::test]
 async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
-    let pool = fresh_database().await;
+    const DAYS: i64 = 290;
+    let pool = sqlx::PgPool::connect(&empty_database().await)
+        .await
+        .unwrap();
+    let up_to = async |last: i64| {
+        let mut some = sqlx::migrate!("./migrations");
+        some.migrations.to_mut().retain(|m| m.version <= last);
+        some.run(&pool).await.unwrap();
+    };
+    up_to(DAYS - 1).await;
     sqlx::raw_sql(
-        "ALTER TABLE sign_in_places DROP COLUMN sealed;
-         ALTER TABLE account_sessions DROP COLUMN made_under;
-         ALTER TABLE claimed_key_packages
-             ALTER COLUMN claimed_at SET DEFAULT now(), DROP COLUMN call;
-         DELETE FROM _sqlx_migrations WHERE version = 290;
-         INSERT INTO identities (identity_key, document, version, recovery_key, address)
+        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
              VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
-         INSERT INTO home_accounts (name, identity_key) VALUES ('ada', repeat('a', 32)::bytea);
+         INSERT INTO home_accounts (name, identity_key, user_handle)
+             VALUES ('ada', repeat('a', 32)::bytea, 'ada');
          INSERT INTO account_sessions (token_hash, name, created_at, used_at, expires_at) VALUES
              ('old', 'ada', '2026-12-01 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
              ('new', 'ada', '2026-12-05 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
@@ -448,7 +453,7 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
     .execute(&pool)
     .await
     .unwrap();
-    moose_server::db::migrate(&pool).await.unwrap();
+    up_to(DAYS).await;
     let read = async |sql: &'static str| -> Vec<String> {
         sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap()
     };
@@ -695,8 +700,7 @@ async fn a_restore_notes_how_far_numbers_went_whichever_server_starts_then() {
         .unwrap()
     };
     run(
-        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
-             VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
+        "INSERT INTO account_chains (account) VALUES (repeat('a', 32)::bytea);
          INSERT INTO spaces (id, creator, kind) VALUES (1, repeat('a', 32)::bytea, 1);
          INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
              VALUES (7, 1, 1, '', 1, '', 0)",
@@ -755,8 +759,7 @@ async fn a_backup_put_back_twice_gives_no_number_again() {
             last = id;
         }
         a = a.restart_after(put_back).await;
-        let document = chat.alice.document_at("alice@a.example", 1);
-        (alice, _) = Client::login_with(&a, &chat.alice, document).await;
+        (alice, _) = Client::login(&a, &chat.alice).await;
         alice.open_space(chat.space).await.unwrap();
     }
 }
@@ -990,7 +993,9 @@ async fn only_a_database_that_went_back_has_the_steps_of_its_groups_moved_on() {
         let lost = moose_server::db::steps_lost(&mut conn).await.unwrap();
         let lost = lost.expect("steps were lost") as i64;
         assert!((before..=minutes()).contains(&(lost >> 20)), "{lost}");
-        assert!(moose_server::db::went_back_lately(&pool).await.unwrap());
+        drop(conn);
+        let server = TestServer::start_on(pool.clone()).await;
+        assert!(takes_steps_dated_back(&server).await);
     }
 }
 
@@ -1340,22 +1345,18 @@ async fn a_restored_server_ends_the_tokens_of_before() {
 async fn server_with(pool: &PgPool, names: &[&str]) {
     for name in names {
         let key = bytes_of(name);
-        sqlx::query(
-            "INSERT INTO identities (identity_key, document, version, recovery_key, address)
-             VALUES ($1, '', 1, '', $2)",
-        )
-        .bind(&key)
-        .bind(name)
-        .execute(pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO account_chains (account) VALUES ($1)")
+            .bind(&key)
+            .execute(pool)
+            .await
+            .unwrap();
         for (sql, value) in [
             (
                 "INSERT INTO home_accounts (identity_key, name) VALUES ($1, $2)",
                 &key,
             ),
             (
-                "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+                "INSERT INTO account_sessions (token_hash, name, device_key, expires_at) VALUES ($1, $2, $1, now() + interval '1 day')",
                 &key,
             ),
         ] {

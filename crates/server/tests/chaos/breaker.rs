@@ -6,18 +6,15 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use moose_core::community::{ChannelKind, Community, sign_entry};
-use moose_core::identity::{issue_device_certificate, rotate_identity, sign_recovery_change};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{self, Device, EncryptionError, Group, Head, Renew};
 use moose_proto::Message as _;
 use moose_proto::v1::{
-    self as pb, Signed, client_frame::Request, community_entry::Change, response::Result as Reply,
-    server_frame::Frame,
+    self as pb, Signed, client_frame::Request, response::Result as Reply, server_frame::Frame,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use super::world::Human;
 use crate::common::{self, Client, Person, TestServer};
 
 /// How long an answer may take before the connection counts as gone.
@@ -48,18 +45,16 @@ impl Breaker {
     }
 
     /// Connects, unless it is.
-    pub async fn open(&mut self, server: &TestServer, domain: &str) {
+    pub async fn open(&mut self, server: &TestServer) {
         if self.line.is_some() {
             return;
         }
-        let address = format!("{}@{domain}", self.name);
-        let document = self.who.document_at(&address, 1);
-        let (line, ready) = Client::login_from(server, &self.who, document, None).await;
+        let (line, ready) = Client::login_from(server, &self.who, None).await;
         self.line = ready.is_ok().then_some(line);
     }
 
     pub fn identity(&self) -> PublicKey {
-        self.who.identity.public()
+        self.who.id()
     }
 
     pub fn close(&mut self) {
@@ -164,44 +159,6 @@ impl Breaker {
             ..Default::default()
         };
         self.ask(Request::SubmitEntry(submit)).await;
-    }
-
-    /// Moves the account of `old` to its own keys by the recovery key they
-    /// had, and then makes `new` its recovery key, as they had done.
-    pub async fn takes_the_place(
-        &mut self,
-        server: &TestServer,
-        old: &Human,
-        new: pb::RecoveryPublic,
-    ) {
-        let me = &self.who.identity;
-        let device = issue_device_certificate(me, self.who.device.public(), "Laptop", 1);
-        let now = common::now();
-        let (statement, document) =
-            rotate_identity(&old.recovery, &old.document, me, &device, now).unwrap();
-        let of = sign_recovery_change(&old.recovery, me.public(), new, now);
-        let (line, ready) = Client::login_from(server, &self.who, document.clone(), None).await;
-        self.line = ready.is_ok().then_some(line);
-        for change in [
-            Change::RotateIdentity(pb::RotateIdentity {
-                statement: Some(statement),
-                new_document: Some(document.clone()),
-            }),
-            Change::ChangeRecovery(pb::ChangeRecovery {
-                statement: Some(of),
-            }),
-        ] {
-            let Some(head) = self.head().await else {
-                return;
-            };
-            let (at, before) = (head.sequence + 1, head.hash.try_into().ok());
-            let entry = sign_entry(self.who.signer(), at, before, common::now(), change);
-            self.ask(Request::SubmitEntry(pb::SubmitEntry {
-                entry: Some(entry),
-                ..Default::default()
-            }))
-            .await;
-        }
     }
 
     async fn commits(&mut self, channel: u64, from_epoch: u64) -> Option<pb::Commits> {

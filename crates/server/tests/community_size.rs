@@ -46,46 +46,16 @@ struct Member {
 
 impl Member {
     fn new() -> Self {
-        Self {
-            person: Person::new(),
-            others: (1..DEVICES_EACH).map(|_| SigningKey::generate()).collect(),
-        }
-    }
-
-    fn document(&self) -> Signed {
-        let devices = std::iter::once(&self.person.device).chain(&self.others);
-        sign_document(
-            &self.person.identity,
-            &DocumentContent {
-                recovery: self.person.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: devices
-                    .map(|device| {
-                        issue_device_certificate(
-                            &self.person.identity,
-                            device.public(),
-                            "Laptop",
-                            1,
-                        )
-                    })
-                    .collect(),
-                revoked: vec![],
-                version: 1,
-            },
-        )
+        let mut person = Person::new();
+        let others = (1..DEVICES_EACH).map(|_| person.add_device()).collect();
+        Self { person, others }
     }
 
     /// This member as their device number `device` signs in.
     fn with_device(&self, device: usize) -> Person {
-        let key = match device {
-            0 => &self.person.device,
-            n => &self.others[n - 1],
-        };
-        Person {
-            identity: SigningKey::from_seed(&self.person.identity.to_seed()),
-            device: SigningKey::from_seed(&key.to_seed()),
-            recovery: RecoveryKey::generate(),
+        match device {
+            0 => self.person.clone(),
+            n => self.person.on(&self.others[n - 1]),
         }
     }
 }
@@ -308,20 +278,14 @@ async fn a_server_holds_a_thousand_members_with_three_devices_each() {
     // The owner, with one device, is one more.
     let members: Vec<Member> = (0..count).map(|_| Member::new()).collect();
     for (index, member) in members.iter().enumerate() {
-        let document = member.document();
         let (mut joining, ready) = Client::login_from(
             &server,
             &member.person,
-            document.clone(),
             Some(&address(index * DEVICES_EACH)),
         )
         .await;
         ready.unwrap();
-        let change = Change::Join(pb::Join {
-            invite_code: b"size".to_vec(),
-            identity_document: Some(document),
-            ..Default::default()
-        });
+        let change = join(&member.person, b"size");
         let entry = joining.entry(member.person.signer(), change).await;
         joining.submit(entry).await.unwrap();
     }
@@ -364,26 +328,22 @@ async fn a_server_holds_a_thousand_members_with_three_devices_each() {
 
     // (a) Everybody signs in, 100 at a time, and reads the head.
     let arrivals = Arc::new(Arrivals::default());
-    let me = Person {
-        identity: SigningKey::from_seed(&owner.identity.to_seed()),
-        device: SigningKey::from_seed(&owner.device.to_seed()),
-        recovery: RecoveryKey::generate(),
-    };
-    let everyone: Vec<(Person, Signed)> = std::iter::once((me, owner.document(1, vec![])))
-        .chain(members.iter().flat_map(|member| {
-            (0..DEVICES_EACH).map(|n| (member.with_device(n), member.document()))
-        }))
+    let everyone: Vec<Person> = std::iter::once(owner.clone())
+        .chain(
+            members
+                .iter()
+                .flat_map(|member| (0..DEVICES_EACH).map(|n| member.with_device(n))),
+        )
         .collect();
     let all = everyone.len();
     let started = Instant::now();
     let turns = Arc::new(tokio::sync::Semaphore::new(100));
     let mut signing_in = tokio::task::JoinSet::new();
-    for (index, (person, document)) in everyone.into_iter().enumerate() {
+    for (index, person) in everyone.into_iter().enumerate() {
         let turn = turns.clone().acquire_owned().await.unwrap();
         let (at, arrivals) = (at.clone(), arrivals.clone());
         signing_in.spawn(async move {
-            let (mut client, ready) =
-                Client::login_from(&at, &person, document, Some(&address(index))).await;
+            let (mut client, ready) = Client::login_from(&at, &person, Some(&address(index))).await;
             ready.unwrap();
             client.head().await;
             drop(turn);

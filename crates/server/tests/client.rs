@@ -11,14 +11,14 @@ mod in_calls;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use common::restore::{back_up, put_back, waited_out};
 use common::*;
 use futures_util::future::BoxFuture;
 use moose_client::{
     Again, Awaits, Decides, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text,
-    Notice, Place, Restored, Signing, ThreadRef, Trust, rich,
+    Notice, Place, Restored, Signing, ThreadRef, Took, Trust, rich,
 };
 use moose_core::permissions::Permissions;
-use moose_core::secrets::Secrets;
 use tokio::sync::mpsc;
 
 fn now_ms() -> u64 {
@@ -340,32 +340,13 @@ impl Double {
     }
 }
 
-fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
+/// What the app of `person` holds on `device`.
+fn keys_for(person: &Person, device: &SigningKey) -> Keys {
     Keys {
-        secrets: Secrets::first(person.identity.to_seed()),
-        identity: SigningKey::from_seed(&person.identity.to_seed()),
-        device: SigningKey::from_seed(&device.to_seed()),
-        document,
-        certificate: issue_device_certificate(&person.identity, device.public(), "Laptop", 1),
+        secrets: person.secrets.clone(),
+        device: same_key(device),
+        account: std::sync::Arc::new(person.state.clone()),
     }
-}
-
-/// A document listing `devices`, each certified as `document_with` does.
-fn document_listing(person: &Person, devices: &[&SigningKey], version: u64) -> Signed {
-    sign_document(
-        &person.identity,
-        &DocumentContent {
-            recovery: person.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: devices
-                .iter()
-                .map(|d| issue_device_certificate(&person.identity, d.public(), "Laptop", 1))
-                .collect(),
-            revoked: vec![],
-            version,
-        },
-    )
 }
 
 /// Takes what `engine` asks to have saved, as the app does before it sends
@@ -436,12 +417,20 @@ impl Peer {
             rings: Default::default(),
             addr: server.addr,
         };
-        peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
-        peer
+        loop {
+            let said = |e: &Event| matches!(e, Event::SignedIn { .. } | Event::ConnectAgain);
+            if peer.until(said).await != Event::ConnectAgain {
+                return peer;
+            }
+            // Its account goes along this time.
+            peer.engine.disconnected();
+            let url = format!("ws://{}/v1/gateway", server.addr);
+            (peer.socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        }
     }
 
     async fn of(server: &TestServer, person: &Person, intent: Intent) -> Self {
-        let keys = keys_for(person, &person.device, person.document(1, vec![]));
+        let keys = keys_for(person, &person.device);
         Self::connect(server, keys, intent).await
     }
 
@@ -1517,27 +1506,22 @@ async fn the_setup_link_cannot_found_a_community_twice() {
 #[tokio::test]
 async fn a_second_device_lists_itself_and_reads_what_follows() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
 
-    // Her phone signs in with a newer document listing both devices; it
-    // submits the UpdateIdentity entry that lists it, and is added.
+    // Her phone signs in with the step that lists it, puts it into the log,
+    // and is added.
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, document),
-        Intent::SignIn,
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(
         &mut owner_peer,
         alongside(&mut laptop, phone.ready(general)),
     )
     .await;
     let listed = &phone.engine.community().unwrap().members[&alice.id()];
-    assert_eq!(listed.identity.document().devices.len(), 2);
+    assert_eq!(listed.account.devices().len(), 2);
 
     owner_peer.engine.send_text(general, "to both", now_ms());
     let (_, from_phone, from_laptop) = tokio::join!(
@@ -1549,60 +1533,50 @@ async fn a_second_device_lists_itself_and_reads_what_follows() {
 }
 
 #[tokio::test]
-async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
+async fn steps_one_device_takes_reach_the_log_and_the_other_devices() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut laptop = Peer::connect(
-        &server,
-        keys_for(&alice, &alice.device, both.clone()),
-        joining(),
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    let mut phone =
-        Peer::connect(&server, keys_for(&alice, &phone_key, both), Intent::SignIn).await;
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(
         &mut owner_peer,
         alongside(&mut laptop, phone.ready(general)),
     )
     .await;
 
-    // The laptop learns of a third device, stored at the home: an older
-    // document, or one leaving the laptop out, changes nothing.
-    let tablet_key = SigningKey::generate();
-    let older = document_listing(&alice, &[&alice.device], 1);
-    laptop.engine.set_document(older, now_ms());
-    let without_laptop = document_listing(&alice, &[&phone_key, &tablet_key], 3);
-    laptop.engine.set_document(without_laptop, now_ms());
-    let three = document_listing(&alice, &[&alice.device, &phone_key, &tablet_key], 3);
-    laptop.engine.set_document(three.clone(), now_ms());
+    // The laptop learns of a third device. What it knows already, and steps
+    // that go another way, change nothing.
+    let older = alice.account();
+    let mut another_way = alice.clone();
+    let tablet = alice.add_device().public();
+    another_way.rename("Another");
+    let took = [older, alice.account(), another_way.account()]
+        .map(|account| laptop.engine.take_account(&account, now_ms()));
+    assert!(matches!(took, [Took::Known, Took::Newer(_), Took::Parted]));
+    let three = alice.account();
 
     // The phone, connected throughout, is told at once.
     let told = alongside(
         &mut owner_peer,
         alongside(&mut laptop, async {
-            phone
-                .until(|e| matches!(e, Event::OwnDocument { .. }))
-                .await
+            phone.until(|e| matches!(e, Event::OwnAccount { .. })).await
         }),
     )
     .await;
-    assert_eq!(told, Event::OwnDocument { document: three });
+    assert_eq!(told, Event::OwnAccount { account: three });
     // Every member's log takes it, so the tablet can read once it signs in.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let version = owner_peer.engine.community().unwrap().members[&alice.id()]
-            .identity
-            .document()
-            .version;
-        if version == 3 {
+        let log = owner_peer.engine.community().unwrap();
+        if log.lists_device(&alice.id(), &tablet) {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the log still holds version {version}"
+            "the log never took the steps"
         );
         alongside(&mut laptop, owner_peer.run_for(Duration::from_millis(200))).await;
     }
@@ -1610,29 +1584,22 @@ async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
 }
 
 #[tokio::test]
-async fn a_document_the_log_took_from_another_device_is_not_sent_again() {
+async fn steps_the_log_took_from_another_device_are_not_sent_again() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let alone = document_listing(&alice, &[&alice.device], 1);
-    let mut laptop =
-        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    let mut alice = Person::new();
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
 
     // The phone signs in and lists itself, while the laptop isn't
-    // listening; the laptop then learns of the same document from the home
+    // listening; the laptop then learns of the same step from its app
     // before it reads the phone's entry.
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, both.clone()),
-        Intent::SignIn,
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(&mut owner_peer, phone.ready(general)).await;
     // A second later, so its entry differs from the phone's.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    laptop.engine.set_document(both, now_ms());
+    laptop.engine.take_account(&alice.account(), now_ms());
     alongside(
         &mut owner_peer,
         alongside(&mut phone, laptop.run_for(Duration::from_secs(3))),
@@ -1649,31 +1616,24 @@ async fn a_document_the_log_took_from_another_device_is_not_sent_again() {
         "the laptop's own update is dropped, not refused: {failed:?}"
     );
     let logged = &laptop.engine.community().unwrap().members[&alice.id()];
-    assert_eq!(logged.identity.document().version, 2);
+    assert_eq!(logged.account.head(), alice.state.head());
     let _ = owner;
 }
 
 #[tokio::test]
 async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let alone = document_listing(&alice, &[&alice.device], 1);
-    let mut laptop =
-        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    let mut alice = Person::new();
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
 
     // The laptop lists the phone first; the phone, not yet seeing that
     // entry, sends its own and is told STALE_HEAD each time.
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    laptop.engine.set_document(both.clone(), now_ms());
+    alice.let_in(&phone_key);
+    laptop.engine.take_account(&alice.account(), now_ms());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while laptop.engine.community().unwrap().members[&alice.id()]
-        .identity
-        .document()
-        .version
-        < 2
-    {
+    while !(laptop.engine.community().unwrap()).lists_device(&alice.id(), &phone_key.public()) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the laptop's entry never landed"
@@ -1685,7 +1645,7 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let mut phone = Peer::connect_with(
         &server,
-        keys_for(&alice, &phone_key, both.clone()),
+        keys_for(&alice, &phone_key),
         Intent::SignIn,
         Double {
             hide_from: Some(listing),
@@ -1749,21 +1709,14 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
 #[tokio::test]
 async fn a_server_that_keeps_an_entry_from_a_device_stops_its_retries() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let alone = document_listing(&alice, &[&alice.device], 1);
-    let mut laptop =
-        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    let mut alice = Person::new();
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    laptop.engine.set_document(both.clone(), now_ms());
+    alice.let_in(&phone_key);
+    laptop.engine.take_account(&alice.account(), now_ms());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while laptop.engine.community().unwrap().members[&alice.id()]
-        .identity
-        .document()
-        .version
-        < 2
-    {
+    while !(laptop.engine.community().unwrap()).lists_device(&alice.id(), &phone_key.public()) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the laptop's entry never landed"
@@ -1777,7 +1730,7 @@ async fn a_server_that_keeps_an_entry_from_a_device_stops_its_retries() {
     // the entry that landed first.
     let mut phone = Peer::connect_with(
         &server,
-        keys_for(&alice, &phone_key, both),
+        keys_for(&alice, &phone_key),
         Intent::SignIn,
         Double {
             hide_from: Some(listing),
@@ -1809,24 +1762,17 @@ async fn a_server_that_keeps_an_entry_from_a_device_stops_its_retries() {
 }
 
 #[tokio::test]
-async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried() {
+async fn a_change_after_dropped_steps_is_still_caught_up_and_retried() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let alone = document_listing(&alice, &[&alice.device], 1);
-    let mut laptop =
-        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    let mut alice = Person::new();
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, both.clone()),
-        Intent::SignIn,
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(&mut owner_peer, phone.ready(general)).await;
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    laptop.engine.set_document(both, now_ms());
+    laptop.engine.take_account(&alice.account(), now_ms());
     alongside(
         &mut owner_peer,
         alongside(&mut phone, laptop.run_for(Duration::from_secs(3))),
@@ -1837,7 +1783,7 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
             .events
             .iter()
             .any(|e| matches!(e, Event::Failed { .. })),
-        "precondition: the update was dropped quietly: {:?}",
+        "precondition: the steps were dropped quietly: {:?}",
         laptop.events
     );
 
@@ -1891,32 +1837,30 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
 #[tokio::test]
 async fn a_device_learns_of_a_new_device_from_the_entry_that_lists_it() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let alone = document_listing(&alice, &[&alice.device], 1);
-    let mut laptop =
-        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    let mut alice = Person::new();
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
 
-    // A new device signs in with the document it stored at the home and
+    // A new device signs in with the step that lists it and
     // publishes nothing: its entry in the log is all the laptop sees.
     let phone_key = SigningKey::generate();
-    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, both.clone()),
-        Intent::SignIn,
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     let told = alongside(
         &mut owner_peer,
         alongside(&mut phone, async {
             laptop
-                .until(|e| matches!(e, Event::OwnDocument { .. }))
+                .until(|e| matches!(e, Event::OwnAccount { .. }))
                 .await
         }),
     )
     .await;
-    assert_eq!(told, Event::OwnDocument { document: both });
+    assert_eq!(
+        told,
+        Event::OwnAccount {
+            account: alice.account()
+        }
+    );
     let _ = owner;
 }
 
@@ -2107,7 +2051,7 @@ async fn an_add_sent_before_a_restart_and_ordered_meanwhile_needs_no_second_comm
 async fn a_challenge_from_another_server_is_not_signed() {
     let server = TestServer::start_on(fresh_database().await).await;
     let person = Person::new();
-    let keys = keys_for(&person, &person.device, person.document(1, vec![]));
+    let keys = keys_for(&person, &person.device);
     let mut engine = Engine::new(keys, "elsewhere.example", Intent::SignIn).unwrap();
     let (mut socket, _) =
         tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
@@ -2125,17 +2069,12 @@ async fn a_challenge_from_another_server_is_not_signed() {
 }
 
 #[tokio::test]
-async fn a_joiner_whose_document_lists_an_unconnected_device_still_reads() {
+async fn a_joiner_whose_account_lists_an_unconnected_device_still_reads() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let phone = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone], 1);
-    let mut alice_peer = Peer::connect(
-        &server,
-        keys_for(&alice, &alice.device, document),
-        joining(),
-    )
-    .await;
+    alice.let_in(&phone);
+    let mut alice_peer = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     alice_peer
         .engine
@@ -2146,17 +2085,9 @@ async fn a_joiner_whose_document_lists_an_unconnected_device_still_reads() {
 #[tokio::test]
 async fn devices_that_never_connected_are_not_asked_for_on_every_message() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let others: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate()).collect();
-    let mut devices = vec![&alice.device];
-    devices.extend(&others);
-    let document = document_listing(&alice, &devices, 1);
-    let mut alice_peer = Peer::connect(
-        &server,
-        keys_for(&alice, &alice.device, document),
-        joining(),
-    )
-    .await;
+    let mut alice = Person::new();
+    let others: Vec<SigningKey> = (0..5).map(|_| alice.add_device()).collect();
+    let mut alice_peer = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     let before = (owner_peer.claims, alice_peer.claims);
     for i in 0..3 {
@@ -2419,27 +2350,17 @@ async fn a_refused_send_keeps_its_files_until_its_writer_gives_them_up() {
 #[tokio::test]
 async fn a_listed_device_that_connects_later_is_added_and_reads_what_follows() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 1);
-    let mut laptop = Peer::connect(
-        &server,
-        keys_for(&alice, &alice.device, document.clone()),
-        joining(),
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut laptop = Peer::connect(&server, keys_for(&alice, &alice.device), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     // A message while her phone has never connected: its claim finds no
     // key package.
     owner_peer.send(general, "phone off").await;
     alongside(&mut owner_peer, laptop.text(general, "phone off")).await;
 
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, document),
-        Intent::SignIn,
-    )
-    .await;
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(
         &mut owner_peer,
         alongside(&mut laptop, phone.ready(general)),
@@ -2972,28 +2893,26 @@ async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
     assert_eq!(bob_peer.double.sent_control, 1);
 }
 
-/// A member names an entry of theirs that lists the owner's device, so that
-/// Bob's app, hearing of it, gives it to the server, which must refuse it
-/// without seeming to hide changes: Bob would stop sending.
+/// A member names an entry of theirs whose step is dated long before it, so
+/// that Bob's app, hearing of it, gives it to the server, which must refuse
+/// it without seeming to hide changes: Bob would stop sending.
 #[tokio::test]
-async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending() {
+async fn a_members_app_giving_back_steps_the_server_refuses_goes_on_sending() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
-    let mallory = Person::new();
+    let mut mallory = Person::at(now() - 3_600);
     let mut mallory_peer = Peer::of(&server, &mallory, joining()).await;
     alongside(&mut owner_peer, mallory_peer.ready(general)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = mallory_peer.engine.community().unwrap().clone();
-    let document = document_listing(&mallory, &[&mallory.device, &owner.device], 2);
-    let listing = sign_entry(
+    mallory.rename("An hour ago");
+    let entry = sign_entry(
         mallory.signer(),
         c.head_sequence + 1,
         Some(c.head_hash),
-        now_ms() / 1000,
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document),
-        }),
+        now(),
+        mallory.steps(),
     );
-    announce(&mut mallory_peer, &listing);
+    announce(&mut mallory_peer, &entry);
     let now = mallory_peer.clock();
     mallory_peer.engine.send_text(general, "hello", now);
     alongside(&mut mallory_peer, bob_peer.text(general, "hello")).await;
@@ -3011,34 +2930,25 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
     bob_peer.send(general, "and here").await;
 }
 
-/// A member names a key change of someone whose account here the operator
+/// A member names a renewal of someone whose account here the operator
 /// suspended, which only this server knows, so its refusal mustn't seem to
 /// Bob's app, giving it back, to hide changes.
 #[tokio::test]
-async fn a_members_app_giving_back_a_suspended_persons_new_keys_goes_on_sending() {
+async fn a_members_app_giving_back_a_suspended_persons_renewal_goes_on_sending() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    let ada = Person::new();
+    let mut ada = Person::new();
     let mut ada_peer = Peer::of(&server, &ada, joining()).await;
     alongside(&mut owner_peer, ada_peer.ready(general)).await;
     make_home_account(&server, &ada, "ada").await;
     moose_server::operator::suspend(&server.pool, "ada")
         .await
         .unwrap();
-    let renewed = Person {
-        recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
-        ..Person::new()
-    };
-    let (from, to, at) = (ada.id(), renewed.id(), now_ms() / 1000);
-    let statement = moose_core::identity::sign_rotation(&ada.recovery, from, to, at);
-    let rotation = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(document_listing(&renewed, &[&renewed.device], 1)),
-    });
+    ada.come_back();
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = bob_peer.engine.community().unwrap();
     let (next, before) = (c.head_sequence + 1, Some(c.head_hash));
-    let entry = sign_entry(renewed.signer(), next, before, at, rotation);
+    let entry = sign_entry(ada.signer(), next, before, now(), ada.steps());
     meddler.pass_on(&mut bob_peer, general, entry).await;
     bob_peer.run_for(Duration::from_secs(20)).await;
     assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
@@ -3132,35 +3042,22 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
-    // Bob's word counts for nothing once his key is another, and the new key
-    // is no member's yet.
-    let renewed = Person {
-        recovery: RecoveryKey::parse(&bob.recovery.to_display()).unwrap(),
-        ..Person::new()
-    };
-    let (from, to, at) = (bob.id(), renewed.id(), now_ms() / 1000);
-    let statement = moose_core::identity::sign_rotation(&bob.recovery, from, to, at);
-    let new_keys = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(document_listing(&renewed, &[&renewed.device], 1)),
-    });
     let added = add_bot(
-        &Person::new(),
+        &Person::bot(),
         general,
         moose_core::permissions::Permissions::VIEW_CHANNEL,
     );
     // An older server refuses the bot for good, not for now.
-    for (case, by, change, older) in [
-        ("bots are off", &owner, added.clone(), false),
-        ("bots are off, on an older server", &owner, added, true),
-        ("new keys of who passes it on", &renewed, new_keys, false),
+    for (case, older) in [
+        ("bots are off", false),
+        ("bots are off, on an older server", true),
     ] {
         println!("{case}");
         bob_peer.double.refuse_relays = older;
         bob_peer.double.relays = 0;
         let c = bob_peer.engine.community().unwrap();
         let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
-        let entry = sign_entry(by.signer(), at, before, now_ms() / 1000, change);
+        let entry = sign_entry(owner.signer(), at, before, now(), added.clone());
         meddler.pass_on(&mut bob_peer, general, entry).await;
         assert!(bob_peer.double.relays >= 1, "never offered it");
         let settled = |e: &Event| {
@@ -3230,7 +3127,7 @@ async fn a_member_passing_on_a_handover_to_a_closed_account_stops_no_one() {
     let entry = ada_client.entry(ada.signer(), join(&ada, b"welcome")).await;
     ada_client.submit(entry).await.unwrap();
     let log = Community::replay(&admin.entries().await.unwrap()).unwrap();
-    let offer = Change::SetCommunity(log.offer(&owner.recovery, &ada.id()).unwrap());
+    let offer = Change::SetCommunity(log.offer(&owner.recovery, &ada.id(), now()).unwrap());
     let entry = admin.entry(owner.signer(), offer).await;
     admin.submit(entry).await.unwrap();
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
@@ -4308,17 +4205,13 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
 /// As [`wedge`], for the shared group named `group` that carries
 /// `channel` (0: the channel's own group).
 async fn wedge_group(server: &TestServer, owner: &Person, channel: u64, group: u64) -> u64 {
-    use moose_e2ee::encryption::{Device, Readers};
+    use moose_e2ee::encryption::Readers;
     let (mut client, _) = Client::login(server, owner).await;
     let epoch = group_epoch(&mut client, channel).await;
     let entries = client.entries().await.unwrap();
     let community = Community::replay(&entries).unwrap();
     let readers = Readers::of_channel(&community, channel, &|_| None);
-    let me = Device::new(
-        SigningKey::from_seed(&owner.device.to_seed()),
-        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
-    )
-    .unwrap();
+    let me = device(owner);
     let mut fake = if group == 0 {
         me.create_group(channel, 0, readers.head).unwrap()
     } else {
@@ -4404,7 +4297,7 @@ async fn a_group_saved_while_its_replacement_is_unordered_is_restored_as_saved()
 
 #[tokio::test]
 async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
-    use moose_e2ee::encryption::{Device, Readers};
+    use moose_e2ee::encryption::Readers;
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -4415,11 +4308,7 @@ async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
     let entries = client.entries().await.unwrap();
     let community = Community::replay(&entries).unwrap();
     let readers = Readers::of_channel(&community, general, &|_| None);
-    let me = Device::new(
-        SigningKey::from_seed(&owner.device.to_seed()),
-        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
-    )
-    .unwrap();
+    let me = device(&owner);
     let mut alone = me.create_group(general, epoch, readers.head).unwrap();
     let commit = me
         .reconcile(&mut alone, &readers, &|_| None, true)
@@ -4695,11 +4584,11 @@ async fn a_member_back_with_new_app_state_before_the_group_dropped_them_reads_an
 async fn bobs_phone_comes_back(committed: bool, running: bool) {
     println!("committed: {committed}, running: {running}");
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let bob = Person::new();
+    let mut bob = Person::new();
     let phone_key = SigningKey::generate();
-    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
-    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
-    let phone_keys = || keys_for(&bob, &phone_key, document.clone());
+    bob.let_in(&phone_key);
+    let laptop_keys = || keys_for(&bob, &bob.device);
+    let phone_keys = || keys_for(&bob, &phone_key);
     let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let mut phone = Peer::connect(&server, phone_keys(), Intent::SignIn).await;
@@ -4774,10 +4663,10 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
         let entry = admin.entry(owner.signer(), deny).await;
         admin.submit(entry).await.unwrap();
     }
-    let bob = Person::new();
+    let mut bob = Person::new();
     let phone_key = SigningKey::generate();
-    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
-    let laptop_keys = keys_for(&bob, &bob.device, document.clone());
+    bob.let_in(&phone_key);
+    let laptop_keys = keys_for(&bob, &bob.device);
     let mut laptop = Peer::connect(&server, laptop_keys, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     // The owner speaks before hearing that the phone can be added; the
@@ -4786,7 +4675,7 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
     owner_peer.engine.send_text(general, "before", now);
     let root = root_of(&owner_peer.text(general, "before").await);
     owner_peer.double.drop_group_behind = true;
-    let phone_keys = keys_for(&bob, &phone_key, document);
+    let phone_keys = keys_for(&bob, &phone_key);
     let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
     phone.run_for(Duration::from_secs(1)).await;
     let (now, thread) = (owner_peer.clock(), reply.then_some(root));
@@ -4835,13 +4724,13 @@ async fn a_member_back_by_one_device_reads_again_on_the_other_running_throughout
 #[tokio::test]
 async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_is_back() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let bob = Person::new();
+    let mut bob = Person::new();
     let phone_key = SigningKey::generate();
-    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
-    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    bob.let_in(&phone_key);
+    let laptop_keys = || keys_for(&bob, &bob.device);
     let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    let phone_keys = keys_for(&bob, &phone_key, document.clone());
+    let phone_keys = keys_for(&bob, &phone_key);
     let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
     alongside(&mut owner_peer, phone.ready(general)).await;
     drop(laptop);
@@ -5992,10 +5881,10 @@ async fn people_who_join_while_an_earlier_member_is_online_wait_for_them_to_add_
 async fn a_device_waits_only_briefly_for_its_persons_other_one() {
     for open in [true, false] {
         println!("the other is open: {open}");
-        let (server, owner, mut owner_peer, general) = set_up().await;
+        let (server, mut owner, mut owner_peer, general) = set_up().await;
         let second = SigningKey::generate();
-        let document = document_listing(&owner, &[&owner.device, &second], 2);
-        let keys = keys_for(&owner, &second, document);
+        owner.let_in(&second);
+        let keys = keys_for(&owner, &second);
         let told = |p: &Peer| -> Vec<Option<Awaits>> {
             let of = |e: &Event| match e {
                 Event::Awaits { what, .. } => Some(*what),
@@ -6044,7 +5933,7 @@ async fn a_device_waits_only_briefly_for_its_persons_other_one() {
 /// one lets the new one in all the same, before that starts the group anew.
 #[tokio::test]
 async fn a_device_is_let_in_at_once_where_its_person_appears_offline() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (server, mut owner, mut owner_peer, general) = set_up().await;
     let mut away_devices = Vec::new();
     for _ in 0..4 {
         let bob = Person::new();
@@ -6060,8 +5949,8 @@ async fn a_device_is_let_in_at_once_where_its_person_appears_offline() {
     hiding.request(asked).await.unwrap();
     drop(hiding);
     let second = SigningKey::generate();
-    let document = document_listing(&owner, &[&owner.device, &second], 2);
-    let keys = keys_for(&owner, &second, document);
+    owner.let_in(&second);
+    let keys = keys_for(&owner, &second);
     let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
     let began = std::time::Instant::now();
     alongside(&mut owner_peer, second_peer.ready(general)).await;
@@ -6076,7 +5965,7 @@ async fn a_device_is_let_in_at_once_where_its_person_appears_offline() {
 #[tokio::test]
 async fn a_device_waits_its_turn_where_its_person_appears_offline() {
     for many in [false, true] {
-        let (server, owner, owner_peer, _) = set_up().await;
+        let (server, mut owner, owner_peer, _) = set_up().await;
         let _ = away(owner_peer).await;
         if many {
             many_absent(&server).await;
@@ -6090,8 +5979,8 @@ async fn a_device_waits_its_turn_where_its_person_appears_offline() {
             drop(hiding);
         }
         let second = SigningKey::generate();
-        let document = document_listing(&owner, &[&owner.device, &second], 2);
-        let keys = keys_for(&owner, &second, document);
+        owner.let_in(&second);
+        let keys = keys_for(&owner, &second);
         let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
         second_peer.run_for(Duration::from_secs(1)).await;
         second_peer.clock_ahead_ms = 14_000;
@@ -6346,131 +6235,30 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_for_seconds_each_ti
     assert!(starts >= 8, "{starts} starts");
 }
 
-#[tokio::test]
-async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection() {
-    for shared in [true, false] {
-        println!("shared: {shared}");
-        let (server, owner, mut owner_peer, general) = match shared {
-            true => set_up().await,
-            false => set_up_per_channel().await,
-        };
-        // Someone lists Bob's device before he joins, so every app holds it
-        // for them, whichever of the two keys is higher.
-        let mut people = [Person::new(), Person::new()];
-        people.sort_by_key(|p| p.id().to_vec());
-        let [lister, bob] = people;
-        let (lister, bob) = if shared { (lister, bob) } else { (bob, lister) };
-        let (mut raw, _) = Client::login(&server, &lister).await;
-        let entry = raw.entry(lister.signer(), join(&lister, b"welcome")).await;
-        raw.submit(entry).await.unwrap();
-        let document = document_listing(&lister, &[&lister.device, &bob.device], 2);
-        let list = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document),
-        });
-        let entry = raw.entry(lister.signer(), list).await;
-        raw.submit(entry).await.unwrap();
-        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
-        for secs in [1, 5, 60, 60, 600, 3600] {
-            pass(&mut owner_peer, &mut bob_peer, secs).await;
-        }
-        assert_eq!(bob_peer.double.commits, 0);
-        let contested = |by| Place::Contested { by };
-        let by_lister = contested(vec![lister.id()]);
-        assert_eq!(
-            told_of_place(&bob_peer, general).0,
-            std::slice::from_ref(&by_lister)
-        );
-
-        // Its listing gone, he is let in without coming back.
-        let entry = raw
-            .entry(lister.signer(), Change::Leave(pb::Leave {}))
-            .await;
-        raw.submit(entry).await.unwrap();
-        alongside(&mut owner_peer, bob_peer.ready(general)).await;
-        assert_eq!(
-            told_of_place(&bob_peer, general).0,
-            [by_lister, Place::Waiting, Place::In]
-        );
-        owner_peer.send(general, "in").await;
-        alongside(&mut owner_peer, bob_peer.text(general, "in")).await;
-        take_out(&server, &owner, &bob, 0, Gone::Left).await;
-        let again = Intent::Join {
-            invite_code: b"again".to_vec(),
-        };
-        let mut bob_peer = Peer::of(&server, &bob, again).await;
-        alongside(&mut owner_peer, bob_peer.ready(general)).await;
-        owner_peer.send(general, "welcome").await;
-        alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
-    }
-}
-
-/// A device that its own member listed first is let in as any other, and
-/// nothing is said of who lists it too while that goes well.
-#[tokio::test]
-async fn a_device_listed_first_by_its_member_is_let_in() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    let (lister, bob) = (Person::new(), Person::new());
-    for who in [&bob, &lister] {
-        let (mut raw, _) = Client::login(&server, who).await;
-        let entry = raw.entry(who.signer(), join(who, b"welcome")).await;
-        raw.submit(entry).await.unwrap();
-    }
-    let (mut raw, _) = Client::login(&server, &lister).await;
-    let document = document_listing(&lister, &[&lister.device, &bob.device], 2);
-    let list = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document),
-    });
-    let entry = raw.entry(lister.signer(), list).await;
-    raw.submit(entry).await.unwrap();
-
-    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
-    // Nobody is there to let him in yet.
-    bob_peer.read_log().await;
-    assert_eq!(told_of_place(&bob_peer, general).0, []);
-    bob_peer.clock_ahead_ms += 11_000;
-    bob_peer.told_a_place(general).await;
-    let by = vec![lister.id()];
-    assert_eq!(
-        told_of_place(&bob_peer, general).0,
-        [Place::Contested { by }]
-    );
-    alongside(&mut owner_peer, bob_peer.ready(general)).await;
-    owner_peer.send(general, "welcome").await;
-    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
-}
-
-/// `members` join with 16 devices each, about as many as a document has room
+/// `members` join with 16 devices each, about as many as an account has room
 /// for, none of which connects again.
 async fn absent_members(server: &TestServer, members: usize) {
     for _ in 0..members {
-        let member = Person::new();
-        let phones: Vec<SigningKey> = (0..15).map(|_| SigningKey::generate()).collect();
-        let devices: Vec<&SigningKey> = [&member.device].into_iter().chain(&phones).collect();
-        let (mut raw, _) = Client::login(server, &member).await;
-        let entry = raw.entry(member.signer(), join(&member, b"welcome")).await;
-        raw.submit(entry).await.unwrap();
-        let document = document_listing(&member, &devices, 2);
-        let list = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(document),
-        });
-        let entry = raw.entry(member.signer(), list).await;
-        raw.submit(entry).await.unwrap();
+        absent_member(server, 16).await;
     }
+}
+
+/// Somebody joins with so many devices.
+async fn absent_member(server: &TestServer, devices: usize) {
+    let mut member = Person::new();
+    for _ in 1..devices {
+        member.add_device();
+    }
+    let (mut raw, _) = Client::login(server, &member).await;
+    let entry = raw.entry(member.signer(), join(&member, b"welcome")).await;
+    raw.submit(entry).await.unwrap();
 }
 
 /// So many join that the group counts as large, two devices each, and none of
 /// them connects again.
 async fn many_absent(server: &TestServer) {
     for _ in 0..33 {
-        let member = Person::new();
-        let phone = SigningKey::generate();
-        let (mut raw, _) = Client::login(server, &member).await;
-        let entry = raw.entry(member.signer(), join(&member, b"welcome")).await;
-        raw.submit(entry).await.unwrap();
-        let document = Some(document_listing(&member, &[&member.device, &phone], 2));
-        let list = Change::UpdateIdentity(pb::UpdateIdentity { document });
-        let entry = raw.entry(member.signer(), list).await;
-        raw.submit(entry).await.unwrap();
+        absent_member(server, 2).await;
     }
 }
 
@@ -6794,13 +6582,13 @@ async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
 #[tokio::test]
 async fn nobody_is_named_for_adding_a_returned_members_device_anew() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let bob = Person::new();
+    let mut bob = Person::new();
     let phone_key = SigningKey::generate();
-    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
-    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    bob.let_in(&phone_key);
+    let laptop_keys = || keys_for(&bob, &bob.device);
     let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    let phone_keys = keys_for(&bob, &phone_key, document.clone());
+    let phone_keys = keys_for(&bob, &phone_key);
     let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
     alongside(&mut owner_peer, phone.ready(general)).await;
     for round in 0..3 {
@@ -6863,7 +6651,7 @@ async fn a_text_refused_again_and_again_is_tried_ever_later_until_something_new_
 
 #[tokio::test]
 async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
-    use moose_e2ee::encryption::{Device, Readers};
+    use moose_e2ee::encryption::Readers;
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -6872,11 +6660,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
     let entries = client.entries().await.unwrap();
     let community = Community::replay(&entries).unwrap();
     let readers = Readers::of_channel(&community, general, &|_| None);
-    let me = Device::new(
-        SigningKey::from_seed(&owner.device.to_seed()),
-        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
-    )
-    .unwrap();
+    let me = device(&owner);
     let mut packages = std::collections::BTreeMap::new();
     for device in readers
         .devices
@@ -7155,7 +6939,7 @@ impl Peer {
     /// Opens `space` on this connection, with an engine for `person` set
     /// to `intent`.
     fn open(&mut self, person: &Person, space: u64, intent: Intent) {
-        let keys = keys_for(person, &person.device, person.document(1, vec![]));
+        let keys = keys_for(person, &person.device);
         let mut engine = Engine::in_space(keys, DOMAIN, space, intent).unwrap();
         engine.open_space(self.clock());
         self.spaces.push(engine);
@@ -7329,7 +7113,7 @@ async fn a_group_conversation_carries_texts_apart_from_the_community() {
 /// whoever lets it in, also where that is the other person.
 #[tokio::test]
 async fn a_new_device_reads_a_conversation_s_names_before_anyone_writes() {
-    let bob = Person::new();
+    let mut bob = Person::new();
     let (server, _, mut owner_peer, _, bob_peer, space, chat) = group_conversation_with(&bob).await;
     let named = |e: &Engine| {
         let shown = e.shown_community().unwrap();
@@ -7337,8 +7121,8 @@ async fn a_new_device_reads_a_conversation_s_names_before_anyone_writes() {
     };
     let _ = away(bob_peer).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&bob, &[&bob.device, &phone_key], 2);
-    let keys = || keys_for(&bob, &phone_key, document.clone());
+    bob.let_in(&phone_key);
+    let keys = || keys_for(&bob, &phone_key);
     let mut phone = Peer::connect(&server, keys(), Intent::SignIn).await;
     let mut engine = Engine::in_space(keys(), DOMAIN, space, Intent::SignIn).unwrap();
     engine.open_space(phone.clock());
@@ -7353,7 +7137,7 @@ async fn a_new_device_reads_a_conversation_s_names_before_anyone_writes() {
 /// deletes their own, from any of their devices, and nobody else's.
 #[tokio::test]
 async fn a_conversation_s_readers_know_who_wrote_what_comes_with_no_sender() {
-    let (server, owner, mut owner_peer, _general, mut bob_peer, space, chat) =
+    let (server, mut owner, mut owner_peer, _general, mut bob_peer, space, chat) =
         group_conversation().await;
     let now = owner_peer.clock();
     owner_peer.in_space(space).send_text(chat, "from her", now);
@@ -7389,8 +7173,8 @@ async fn a_conversation_s_readers_know_who_wrote_what_comes_with_no_sender() {
 
     // Her other device reads it all from what is stored.
     let phone_key = SigningKey::generate();
-    let document = document_listing(&owner, &[&owner.device, &phone_key], 2);
-    let keys = || keys_for(&owner, &phone_key, document.clone());
+    owner.let_in(&phone_key);
+    let keys = || keys_for(&owner, &phone_key);
     let mut phone = Peer::connect(&server, keys(), Intent::SignIn).await;
     let mut engine = Engine::in_space(keys(), DOMAIN, space, Intent::SignIn).unwrap();
     engine.open_space(phone.clock());
@@ -7775,64 +7559,47 @@ impl Peer {
     }
 }
 
-/// Alice's key change made on a new device: its keys, and the statement
-/// her recovery key signed.
-fn changed_keys(alice: &Person) -> (Keys, Signed) {
-    let identity = SigningKey::generate();
-    let device = SigningKey::generate();
-    let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-    let (statement, document) = moose_core::identity::rotate_identity(
-        &alice.recovery,
-        &alice.document(1, vec![]),
-        &identity,
-        &certificate,
-        now_ms() / 1000,
-    )
-    .unwrap();
-    (
-        Keys {
-            secrets: Secrets::first(identity.to_seed()),
-            identity,
-            device,
-            document,
-            certificate,
-        },
-        statement,
-    )
+/// `person` comes back by the recovery key on a new device, which takes their
+/// others off: what its app holds.
+fn come_back(person: &mut Person) -> Keys {
+    person.come_back();
+    keys_for(person, &person.device)
+}
+
+/// Runs `peer`, connecting again when closed, until it knows that `person`'s
+/// account, as it is now, took it off.
+async fn taken_off(peer: &mut Peer, person: &Person) {
+    let off = Event::TakenOff {
+        account: person.account(),
+    };
+    let from = tokio::time::Instant::now();
+    while !peer.events.contains(&off) {
+        assert!(
+            from.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            peer.events
+        );
+        peer.run_through_closes(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
-async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
+async fn a_member_back_on_a_new_device_reads_what_follows_and_the_old_one_nothing() {
     // Bans extend to networks, so the server keeps the member's network.
     let (server, owner, mut owner_peer, general) =
         set_up_configured(|c| c.network_bans = true).await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     owner_peer.send(general, "before the change").await;
     alongside(&mut owner_peer, laptop.text(general, "before the change")).await;
 
-    let (keys, statement) = changed_keys(&alice);
-    let new_key = keys.identity.public();
-    // The browser making the change hands its new engine the keys it held,
-    // as the app does.
-    let mut engine = Engine::new(
-        keys,
-        DOMAIN,
-        Intent::Rotate {
-            statement: statement.clone(),
-        },
-    )
-    .unwrap();
+    // A browser that comes back hands its new engine the keys it held, as
+    // the app does.
+    let mut engine = Engine::new(come_back(&mut alice), DOMAIN, Intent::SignIn).unwrap();
     engine.inherit_keys(laptop.engine.epoch_keys());
     let mut moved = Peer::connect_engine(&server, engine, Double::default()).await;
-    // It takes the membership before any member hears of it.
-    moved.run_for(Duration::from_secs(2)).await;
-    alongside(
-        &mut owner_peer,
-        alongside(&mut laptop, moved.ready(general)),
-    )
-    .await;
+    alongside(&mut owner_peer, moved.ready(general)).await;
     // Members added it: the keys it inherited started no group of its own.
     let start: i64 = sqlx::query_scalar("SELECT start_epoch FROM groups WHERE channel = $1")
         .bind(general as i64)
@@ -7841,20 +7608,17 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
         .unwrap();
     assert_eq!(start, 0);
     let c = moved.engine.community().unwrap();
-    assert!(c.is_member(&new_key));
-    assert!(!c.is_member(&alice.id()));
-    // The old device hears that its keys were changed.
-    // It carries the statement, for the app to check against the
-    // recovery key its own document pins.
-    laptop
-        .until(|e| matches!(e, Event::KeysChanged { statement: s } if *s == statement))
-        .await;
-    assert!(
-        !owner_peer
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::KeysChanged { .. }))
-    );
+    let listed: Vec<PublicKey> = c.members[&alice.id()]
+        .account
+        .devices()
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(listed, [alice.device.public()]);
+    // The old device hears that it was taken off, by the steps that say so.
+    alongside(&mut owner_peer, taken_off(&mut laptop, &alice)).await;
+    let off = |e: &Event| matches!(e, Event::TakenOff { .. });
+    assert!(!owner_peer.events.iter().any(off));
 
     // The new device reads what follows, and history by keyring.
     owner_peer
@@ -7867,31 +7631,35 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
     assert_eq!(got.sender, owner.id());
     let old = alongside(&mut owner_peer, moved.text(general, "before the change")).await;
     assert!(old.history);
-    laptop.run_for(Duration::from_secs(2)).await;
-    assert!(
-        !laptop
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Message(m) if m.text == "after the change"))
-    );
+    laptop.run_through_closes(Duration::from_secs(1)).await;
+    assert!(!laptop.heard("after the change"));
 
-    // The server moved her network to the new key.
+    // The server still knows her network.
     let presence: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT identity_key FROM member_presence WHERE space = 0 AND identity_key = ANY($1)",
+        "SELECT identity_key FROM member_presence WHERE space = 0 AND identity_key = $1",
     )
-    .bind(vec![alice.id().to_vec(), new_key.to_vec()])
+    .bind(alice.id().to_vec())
     .fetch_all(&server.pool)
     .await
     .unwrap();
-    assert_eq!(presence, vec![new_key.to_vec()]);
+    assert_eq!(presence.len(), 1);
 }
 
 #[tokio::test]
-async fn an_only_member_changing_keys_goes_on_in_a_group_of_its_own_and_keeps_its_history() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
-    owner_peer.send(general, "before the change").await;
-    let (keys, statement) = changed_keys(&owner);
-    let mut engine = Engine::new(keys, DOMAIN, Intent::Rotate { statement }).unwrap();
+async fn an_only_member_back_on_a_new_device_goes_on_in_a_group_of_its_own_with_its_history() {
+    let (server, mut owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer
+        .engine
+        .send_text(general, "before the change", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(general, "before the change")).await;
+    assert!(
+        bob_peer
+            .engine
+            .change(Change::Leave(pb::Leave {}), now_ms())
+    );
+    together(&mut [&mut owner_peer, &mut bob_peer], 2).await;
+    drop(bob_peer);
+    let mut engine = Engine::new(come_back(&mut owner), DOMAIN, Intent::SignIn).unwrap();
     engine.inherit_keys(owner_peer.engine.epoch_keys());
     // The old device goes: no device but the new one may read here.
     drop(owner_peer);
@@ -7911,53 +7679,19 @@ async fn an_only_member_changing_keys_goes_on_in_a_group_of_its_own_and_keeps_it
 }
 
 #[tokio::test]
-async fn a_key_change_always_beaten_says_to_change_keys_again() {
+async fn steps_beaten_by_another_entry_are_signed_again_on_the_new_head() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
-    let (keys, statement) = changed_keys(&alice);
-    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
-    moved.double.short_heads.set(usize::MAX);
-    let Event::AdmissionRefused { message } = moved
-        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
-        .await
-    else {
-        unreachable!()
-    };
-    assert!(message.contains("Try changing keys again"), "{message}");
-}
-
-#[tokio::test]
-async fn a_key_change_beaten_by_another_entry_is_signed_again_on_the_new_head() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let mut laptop = Peer::of(&server, &alice, joining()).await;
-    alongside(&mut owner_peer, laptop.ready(general)).await;
-    let (keys, statement) = changed_keys(&alice);
-    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    drop(laptop);
+    let keys = come_back(&mut alice);
+    let mut moved = Peer::connect(&server, keys, Intent::SignIn).await;
     moved.double.short_heads.set(1);
     alongside(&mut owner_peer, moved.ready(general)).await;
     assert!(moved.engine.is_member());
-    assert!(
-        !moved
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::AdmissionRefused { .. }))
-    );
-}
-
-#[tokio::test]
-async fn a_key_change_where_the_old_identity_is_no_member_is_refused() {
-    let (server, _owner, _owner_peer, _) = set_up().await;
-    let alice = Person::new();
-    // Alice was never a member here: nothing moves.
-    let (keys, statement) = changed_keys(&alice);
-    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
-    moved
-        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
-        .await;
-    assert!(!moved.engine.is_member());
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(!moved.events.iter().any(failed));
 }
 
 // -- Groups shared by readers -------------------------------------------------
@@ -8120,7 +7854,7 @@ async fn a_joiner_names_groups_as_the_server_does_where_its_own_start_would_diff
 #[tokio::test]
 async fn a_members_new_device_names_groups_as_the_server_does_and_keeps_the_names() {
     let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(random)).await;
     let mut admin = Client::login(&server, &owner).await.0;
@@ -8133,8 +7867,8 @@ async fn a_members_new_device_names_groups_as_the_server_does_and_keeps_the_name
     let laptop_state = away(laptop).await;
 
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let keys = keys_for(&alice, &phone_key, document);
+    alice.let_in(&phone_key);
+    let keys = keys_for(&alice, &phone_key);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     phone.run_for(Duration::from_secs(1)).await;
     assert_eq!(phone.double.groups_asked, 1);
@@ -9666,19 +9400,14 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
 }
 
 #[tokio::test]
-async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
+async fn history_shows_nothing_sealed_by_a_device_its_owner_took_off() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let mut phone = Peer::connect(
-        &server,
-        keys_for(&alice, &phone_key, document),
-        Intent::SignIn,
-    )
-    .await;
+    alice.let_in(&phone_key);
+    let mut phone = Peer::connect(&server, keys_for(&alice, &phone_key), Intent::SignIn).await;
     alongside(
         &mut owner_peer,
         alongside(&mut laptop, phone.ready(general)),
@@ -9699,16 +9428,10 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
     let sealed = phone.double.swallowed.pop().unwrap();
     drop(phone);
 
-    // Alice revokes it.
+    // Alice takes it off.
+    alice.remove(&phone_key.public());
     let mut admin = Client::login(&server, &alice).await.0;
-    let entry = admin
-        .entry(
-            alice.signer(),
-            Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(alice.document(3, vec![phone_key.public()])),
-            }),
-        )
-        .await;
+    let entry = admin.entry(alice.signer(), alice.steps()).await;
     let sequence = admin.submit(entry).await.unwrap().sequence;
     owner_peer.at_head(sequence).await;
 
@@ -9818,7 +9541,7 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
             &head.hash.as_slice().try_into().unwrap(),
         ),
         code_hash: invite_code_hash(&code).to_vec(),
-        identity_document: Some(bob.document(1, vec![])),
+        steps: bob.state.signed(),
         ..Default::default()
     });
     let entry = bobs.entry(bob.signer(), proven).await;
@@ -10189,7 +9912,7 @@ async fn a_server_without_the_thread_index_still_shows_replies_in_their_thread_a
     // Listed in the channel by such a server, the reply still names its
     // thread, and the pin list is found among the channel's messages.
     let bob = Person::new();
-    let keys = keys_for(&bob, &bob.device, bob.document(1, vec![]));
+    let keys = keys_for(&bob, &bob.device);
     let mut bob_peer = Peer::connect_with(
         &server,
         keys,
@@ -10584,7 +10307,7 @@ fn add_bot_with(
 ) -> Change {
     let card = moose_core::community::sign_card(
         &bot.device,
-        bot.document_at("weather@bot.invalid", 1),
+        bot.state.signed(),
         "Weather",
         command_key,
         commands,
@@ -10606,7 +10329,7 @@ async fn added(server: &TestServer, owner_peer: &mut Peer, bot: &Person, add: Ch
         assert!(tokio::time::Instant::now() < deadline, "never added");
         owner_peer.run_for(Duration::from_millis(50)).await;
     }
-    let keys = keys_for(bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
+    let keys = keys_for(bot, &bot.device);
     Peer::connect(server, keys, Intent::SignIn).await
 }
 
@@ -10631,7 +10354,7 @@ async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
         }
     };
     owner_peer.ready(ops).await;
-    let bot = Person::new();
+    let bot = Person::bot();
     let grant = P::VIEW_CHANNEL
         .union(P::SEND_MESSAGES)
         .union(P::READ_MESSAGE_HISTORY);
@@ -10662,7 +10385,7 @@ async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
 async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let bot = Person::new();
+    let bot = Person::bot();
     let add = || add_bot(&bot, general, P::VIEW_CHANNEL.union(P::SEND_MESSAGES));
     let mut bot_peer = added(&server, &mut owner_peer, &bot, add()).await;
     alongside(&mut owner_peer, bot_peer.ready(general)).await;
@@ -10694,7 +10417,7 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
 async fn a_server_with_bots_off_refuses_adding_one() {
     use moose_core::permissions::Permissions as P;
     let (_server, _owner, mut owner_peer, general) = set_up().await;
-    let bot = Person::new();
+    let bot = Person::bot();
     assert!(
         owner_peer
             .engine
@@ -10707,13 +10430,7 @@ async fn a_server_with_bots_off_refuses_adding_one() {
         format!("{failed:?}").contains("sudo moose set MOOSE_BOTS=yes"),
         "{failed:?}"
     );
-    assert!(
-        !owner_peer
-            .engine
-            .community()
-            .unwrap()
-            .is_member(&bot.identity.public())
-    );
+    assert!(!owner_peer.engine.community().unwrap().is_member(&bot.id()));
 }
 
 async fn bot_in(
@@ -10722,7 +10439,7 @@ async fn bot_in(
     channel: u64,
 ) -> (Person, Peer, moose_core::bot_commands::CommandSecret) {
     use moose_core::permissions::Permissions as P;
-    let bot = Person::new();
+    let bot = Person::bot();
     let secret = moose_core::bot_commands::CommandSecret::generate();
     let grant = P::VIEW_CHANNEL
         .union(P::SEND_MESSAGES)
@@ -10746,7 +10463,7 @@ async fn stored_messages(server: &TestServer, channel: u64) -> i64 {
 async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
     let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
     let (bot, mut bot_peer, secret) = bot_in(&server, &mut owner_peer, general).await;
-    let to = bot.identity.public();
+    let to = bot.id();
     owner_peer
         .engine
         .send_command(general, &to, "weather", "paris", owner_peer.clock());
@@ -10758,7 +10475,7 @@ async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
     let Event::Message(m) = got else {
         unreachable!()
     };
-    assert_eq!(m.sender, owner.identity.public());
+    assert_eq!(m.sender, owner.id());
     let opened =
         moose_core::bot_commands::open(&secret, m.command.as_ref().unwrap(), general, &m.sender);
     assert_eq!(opened, Some(("weather".to_owned(), "paris".to_owned())));
@@ -10776,13 +10493,13 @@ async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
 async fn a_command_for_a_bot_that_never_connected_is_refused_and_not_sent() {
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
-    let bot = Person::new();
+    let bot = Person::bot();
     let secret = moose_core::bot_commands::CommandSecret::generate();
     let commands = [("weather".to_owned(), "Today's forecast".to_owned())];
     let grant = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
     let add = add_bot_with(&bot, general, grant, secret.public(), &commands);
     assert!(owner_peer.engine.change(add, owner_peer.clock()));
-    let to = bot.identity.public();
+    let to = bot.id();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while (owner_peer.engine.community()).is_none_or(|c| c.bot(&to).is_none()) {
         assert!(tokio::time::Instant::now() < deadline, "never added");
@@ -11901,13 +11618,8 @@ async fn a_server_that_refuses_token_fetches_gets_texts_signed_in() {
         refuse_tokens: true,
         ..Default::default()
     };
-    let mut alice_peer = Peer::connect_with(
-        &server,
-        keys_for(&alice, &alice.device, alice.document(1, vec![])),
-        joining(),
-        double,
-    )
-    .await;
+    let mut alice_peer =
+        Peer::connect_with(&server, keys_for(&alice, &alice.device), joining(), double).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     alice_peer.engine.set_sealed_sending(true);
     alice_peer.send(general, "older server").await;
@@ -12267,14 +11979,14 @@ async fn given_role(admin: &mut Client, owner: &Person, member: &Person, permiss
 }
 
 /// Of a message sent sealed only the apps know who wrote it. A moderator
-/// who wrote one and changed keys since gets no copy of its report, and
+/// who wrote one and came back on a new device since gets no copy of its report, and
 /// doesn't see one an older app sealed to them all the same.
 #[tokio::test]
-async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message() {
+async fn a_moderator_on_a_new_device_doesnt_see_the_report_of_their_own_message() {
     use moose_core::permissions::Permissions;
     use moose_core::report;
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut alice_peer = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     let (mut admin, _) = Client::login(&server, &owner).await;
@@ -12286,14 +11998,16 @@ async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message
     let text = alongside(&mut alice_peer, owner_peer.text(general, "sealed spam")).await;
     assert_eq!(sealed_texts(&server).await, 1);
 
-    let (keys, statement) = changed_keys(&alice);
+    drop(alice_peer);
+    let keys = come_back(&mut alice);
     let (device, seal) = report::verify_report_key(&report::report_key(&keys.device)).unwrap();
-    let new = keys.identity.public();
-    let mut alice_peer = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    let mut alice_peer = Peer::connect(&server, keys, Intent::SignIn).await;
     // Until her new device has given the server its report key too.
     let settled = alice_peer.run_for(Duration::from_secs(4));
     alongside(&mut owner_peer, settled).await;
-    assert!(owner_peer.engine.community().unwrap().is_member(&new));
+    assert!(
+        (owner_peer.engine.community().unwrap()).lists_device(&alice.id(), &alice.device.public())
+    );
 
     let now = owner_peer.clock();
     owner_peer
@@ -12494,12 +12208,7 @@ async fn reader_holding(
     keys: Vec<moose_e2ee::encryption::HeldKey>,
 ) -> Peer {
     let member = Person::new();
-    let mut engine = Engine::new(
-        keys_for(&member, &member.device, member.document(1, vec![])),
-        DOMAIN,
-        joining(),
-    )
-    .unwrap();
+    let mut engine = Engine::new(keys_for(&member, &member.device), DOMAIN, joining()).unwrap();
     engine.inherit_keys(std::collections::BTreeMap::from([(general, keys)]));
     let mut peer = Peer::connect_engine(server, engine, Double::default()).await;
     alongside(owner_peer, peer.ready(general)).await;
@@ -13082,47 +12791,6 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
 
 // -- A server restored from an older backup -----------------------------------------
 
-/// The server's tables as they are now, kept in a schema of their own.
-async fn back_up(server: &TestServer) {
-    let mut db = server.pool.acquire().await.unwrap();
-    for sql in [
-        "CREATE SCHEMA bak",
-        "DO $$ DECLARE t text; BEGIN
-           FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-             EXECUTE format('CREATE TABLE bak.%I AS TABLE public.%I', t, t);
-           END LOOP; END $$",
-    ] {
-        sqlx::query(sql).execute(&mut *db).await.unwrap();
-    }
-}
-
-/// Puts those back as `moose restore` does, which tells the server that it
-/// `went_back`, so that it moves the steps of groups on. A server older than
-/// that doesn't, nor does one whose owner hasn't said so yet. Then the
-/// server starts again.
-async fn put_back(server: TestServer, went_back: bool) -> TestServer {
-    let mut db = server.pool.acquire().await.unwrap();
-    for sql in [
-        "SET session_replication_role = replica",
-        "DO $$ DECLARE t text; BEGIN
-           FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'bak' LOOP
-             EXECUTE format('DELETE FROM public.%I', t);
-             EXECUTE format('INSERT INTO public.%I SELECT * FROM bak.%I', t, t);
-           END LOOP; END $$",
-        "SET session_replication_role = DEFAULT",
-        match went_back {
-            true => "SET moose.went_back = 'yes'",
-            false => "SET moose.went_back = ''",
-        },
-        include_str!("../src/db/after-restore.sql"),
-        "RESET moose.went_back",
-    ] {
-        sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
-    }
-    drop(db);
-    server.restart_with(|_| {}).await
-}
-
 /// Runs `peers` side by side for `secs`, connecting again when closed.
 async fn together(peers: &mut [&mut Peer], secs: u64) {
     let wait = Duration::from_secs(secs);
@@ -13579,38 +13247,6 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     assert!(!community.is_member(&cleo.id()), "the kick stands here");
 }
 
-/// Has the wait after a restore be over: it was `days` ago, or, with none, an
-/// app that knew no more than the backup came eleven minutes ago.
-async fn waited_out(server: TestServer, days: i64) -> TestServer {
-    let now = now_ms() as i64 / 1000;
-    let at = now - (days * 24 * 60 * 60).max(700);
-    sqlx::query(
-        "UPDATE server_settings SET value = convert_to(jsonb_set(
-             convert_from(value, 'UTF8')::jsonb, '{at}', to_jsonb($1::bigint))::text, 'UTF8')
-         WHERE name = 'restored'",
-    )
-    .bind(at)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE governance_log SET appended_at = to_timestamp($1::bigint - 60)")
-        .bind(at)
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    if days == 0 {
-        let heard = serde_json::json!({
-            "restored": at, "first": now - 660, "most": 0, "behind": [], "over": false,
-        });
-        sqlx::query("INSERT INTO server_settings (name, value) VALUES ('collecting/0', $1)")
-            .bind(heard.to_string().into_bytes())
-            .execute(&server.pool)
-            .await
-            .unwrap();
-    }
-    server.restart_with(|_| {}).await
-}
-
 /// As the app does once an engine says that it follows another log.
 async fn follows(server: &TestServer, mut peer: Peer) -> Peer {
     let state = peer.engine.snapshot();
@@ -13984,15 +13620,15 @@ async fn started_over(server: &TestServer, mut peer: Peer, others: &mut [&mut Pe
     panic!("{:?} {:?}", peer.engine.went_on(), peer.events);
 }
 
-/// The owner removed or banned Cleo after the backup, and Cleo changed keys
-/// at the server that lacks it: the owner's app says so, sends nothing that
-/// Cleo could read, and removes them by the keys they have now.
+/// The owner removed or banned Cleo after the backup, and Cleo came back on a
+/// new device at the server that lacks it: the owner's app says so, sends
+/// nothing that Cleo could read, and removes them again.
 #[tokio::test]
-async fn who_was_removed_and_changed_keys_since_is_told_of_and_removed_again() {
+async fn who_was_removed_and_is_back_on_a_new_device_is_told_of_and_removed_again() {
     for bans in [false, true] {
         println!("bans: {bans}");
         let (server, _owner, mut a, mut b, general) = with_bob().await;
-        let cleo = Person::new();
+        let mut cleo = Person::new();
         let mut c = Peer::of(&server, &cleo, joining()).await;
         together(&mut [&mut a, &mut b, &mut c], 2).await;
         back_up(&server).await;
@@ -14012,11 +13648,15 @@ async fn who_was_removed_and_changed_keys_since_is_told_of_and_removed_again() {
         together(&mut [&mut a], 2).await;
 
         let server = waited_out(put_back(server, true).await, 3).await;
-        let (keys, statement) = changed_keys(&cleo);
-        let new = keys.identity.public();
-        let mut c = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+        let keys = come_back(&mut cleo);
+        let mut c = Peer::connect(&server, keys, Intent::SignIn).await;
         together(&mut [&mut c], 2).await;
-        assert!(server.app.community.is_member(&new).await);
+        let (who, device) = (cleo.id(), cleo.device.public());
+        let listed = server
+            .app
+            .community
+            .inspect(|c| c.lists_device(&who, &device));
+        assert_eq!(listed.await, Some(true));
         let mut a = back(&server, a).await;
         a.engine.send_text(general, "not for cleo", a.clock());
         for _ in 0..4 {
@@ -14034,7 +13674,7 @@ async fn who_was_removed_and_changed_keys_since_is_told_of_and_removed_again() {
             together(&mut [&mut a, &mut c], 1).await;
         }
         assert!(
-            !server.app.community.is_member(&new).await,
+            !server.app.community.is_member(&who).await,
             "{:?} {:?} {:?}",
             a.engine.queued(),
             a.engine.went_on(),
@@ -14046,109 +13686,69 @@ async fn who_was_removed_and_changed_keys_since_is_told_of_and_removed_again() {
     }
 }
 
-/// Cara changed keys after the backup, as somebody else had the recovery key.
-/// At the server that lacks it they moved Cara's account to keys of theirs:
-/// nobody's app follows that unasked, and the owner reads whom to remove.
+/// Cara came back on a new device after the backup, as somebody else had the
+/// recovery key. At the server that lacks it they came first, on a device of
+/// theirs: nobody's app follows that, and each says so once.
 #[tokio::test]
-async fn keys_that_somebody_else_made_of_replaced_ones_are_not_followed_in_silence() {
+async fn an_account_somebody_else_renewed_on_a_restored_server_is_not_followed() {
     let (server, _owner, mut a, _b, general) = with_bob().await;
-    let cara = Person::new();
+    let mut cara = Person::new();
+    let mut thief = cara.clone();
     let mut c = Peer::of(&server, &cara, joining()).await;
     together(&mut [&mut a, &mut c], 2).await;
     back_up(&server).await;
     drop(c);
-    let (keys, statement) = changed_keys(&cara);
-    let theirs = keys.identity.public();
-    let mut c = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    let keys = come_back(&mut cara);
+    let mut c = Peer::connect(&server, keys, Intent::SignIn).await;
     together(&mut [&mut a, &mut c], 3).await;
-    assert!(a.engine.community().unwrap().is_member(&theirs));
+    let hers = cara.device.public();
+    assert!((a.engine.community().unwrap()).lists_device(&cara.id(), &hers));
 
     let server = waited_out(put_back(server, true).await, 3).await;
-    let (keys, statement) = changed_keys(&cara);
-    let thiefs = keys.identity.public();
-    let mut t = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    let keys = come_back(&mut thief);
+    let mut t = Peer::connect(&server, keys, Intent::SignIn).await;
     together(&mut [&mut t], 2).await;
-    assert!(server.app.community.is_member(&thiefs).await);
+    let held = chain_held(&server.pool, &cara.id()).await.unwrap();
+    assert_eq!(held.head(), thief.state.head());
     let mut a = back(&server, a).await;
     a.engine.send_text(general, "for cara", a.clock());
+    t.engine.send_text(general, "from cara", t.clock());
     for _ in 0..4 {
         together(&mut [&mut a, &mut t], 1).await;
     }
+    assert!(!a.heard("from cara") && !t.heard("for cara"));
     let lacks = a.engine.went_on().expect("it is asked");
-    let [missing] = &lacks.missing[..] else {
-        panic!("{lacks:?}");
-    };
-    assert_eq!(
-        missing.text,
-        "Someone changed their keys, and whoever has others is there in their place"
-    );
-    assert!(missing.is_in && missing.again == Again::You);
+    assert!(lacks.readable, "{lacks:?}");
+    let parted = Event::AccountParted { who: cara.id() };
+    let of_hers = { missing(&a).into_iter() }.filter(|m| m.text.contains("account is another one"));
+    assert_eq!(of_hers.count(), 1, "{lacks:?}");
+    let kept = a.engine.account_of(&cara.id()).unwrap();
+    assert_eq!(kept.head(), cara.state.head());
     assert!(!t.heard("for cara"));
-    assert!(a.engine.community().unwrap().is_member(&theirs));
+    assert!((a.engine.community().unwrap()).lists_device(&cara.id(), &hers));
+
+    // Cara's own app keeps to what it knows, and isn't let in.
+    c.engine.disconnected();
+    let url = format!("ws://{}/v1/gateway", server.addr);
+    (c.socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    c.events.clear();
+    c.until(|e| *e == parted).await;
+    assert_eq!(c.engine.account().head(), cara.state.head());
+    let in_again = |e: &Event| matches!(e, Event::SignedIn { .. } | Event::ConnectAgain);
+    assert!(!c.events.iter().any(in_again), "{:?}", c.events);
 }
 
-/// Cara replaced their recovery key after the backup. At the server that lacks
-/// that, whoever has the old one moves the account to keys of theirs and then
-/// signs the same change: Cara's own app says that others have their place,
-/// and not that nobody saw them join, and the owner reads whom to remove.
+/// Dave came back on a new device after the backup, and the server went on
+/// without that: it knows the old one, until their app hands in the steps.
 #[tokio::test]
-async fn whose_place_somebody_took_by_a_replaced_recovery_key_is_told_so() {
-    let (server, owner, mut a, _b, _) = with_bob().await;
-    let cara = Person::new();
-    let mut c = Peer::of(&server, &cara, joining()).await;
-    together(&mut [&mut a, &mut c], 2).await;
-    back_up(&server).await;
-    let own = moose_core::identity::RecoveryKey::generate();
-    let replaced = |of: PublicKey| {
-        let now = now_ms() / 1000;
-        let change =
-            moose_core::identity::sign_recovery_change(&cara.recovery, of, own.public(), now);
-        Change::ChangeRecovery(pb::ChangeRecovery {
-            statement: Some(change),
-        })
-    };
-    let mut other = Client::login(&server, &owner).await.0;
-    submitted(&mut other, &owner, replaced(cara.id())).await;
-    together(&mut [&mut a, &mut c], 3).await;
-
-    let server = waited_out(put_back(server, true).await, 3).await;
-    let (keys, statement) = changed_keys(&cara);
-    let thiefs = keys.identity.public();
-    let mut t = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
-    together(&mut [&mut t], 2).await;
-    let mut other = Client::login(&server, &owner).await.0;
-    submitted(&mut other, &owner, replaced(thiefs)).await;
-    // Opened anew, as an app that joined long ago is.
-    let state = c.engine.snapshot();
-    c.engine = Box::new(Engine::restore(&state, DOMAIN).unwrap());
-    let mut c = back(&server, c).await;
-    let mut a = back(&server, a).await;
-    together(&mut [&mut a, &mut c, &mut t], 4).await;
-    assert_eq!(c.engine.restored(), Restored::Replaced);
-    let lacks = a.engine.went_on().expect("it is asked");
-    let [missing] = &lacks.missing[..] else {
-        panic!("{lacks:?}");
-    };
-    assert_eq!(
-        missing.text,
-        "Somebody made new keys for Someone by a recovery key that was replaced, and is there in their place"
-    );
-    assert!(missing.is_in && missing.undue && missing.again == Again::You);
-}
-
-/// Dave changed keys after the backup, and the server went on without that:
-/// it knows them by the old ones, until their app hands in the change again.
-#[tokio::test]
-async fn whoever_changed_keys_gets_in_where_the_server_went_on() {
+async fn whoever_is_on_a_new_device_gets_in_where_the_server_went_on() {
     let (server, _owner, mut a, _b, general) = with_bob().await;
-    let dave = Person::new();
+    let mut dave = Person::new();
     let mut d = Peer::of(&server, &dave, joining()).await;
     together(&mut [&mut a, &mut d], 2).await;
     back_up(&server).await;
     drop(d);
-    let (keys, statement) = changed_keys(&dave);
-    let new = keys.identity.public();
-    let engine = Engine::new(keys, DOMAIN, Intent::Rotate { statement }).unwrap();
+    let engine = Engine::new(come_back(&mut dave), DOMAIN, Intent::SignIn).unwrap();
     let mut d = Peer::connect_engine(&server, engine, Double::default()).await;
     together(&mut [&mut a, &mut d], 3).await;
     assert!(d.engine.is_member());
@@ -14158,11 +13758,20 @@ async fn whoever_changed_keys_gets_in_where_the_server_went_on() {
     let server = waited_out(put_back(server, true).await, 3).await;
     let mut n = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut n], 1).await;
-    assert!(server.app.community.is_member(&dave.id()).await);
+    let (who, device) = (dave.id(), dave.device.public());
+    let listed = async |server: &TestServer| {
+        let log = server
+            .app
+            .community
+            .inspect(|c| c.lists_device(&who, &device));
+        log.await.unwrap()
+    };
+    assert!(!listed(&server).await);
     let mut d = back(&server, d).await;
     let mut told = Vec::new();
+    let mut a = back(&server, a).await;
     for _ in 0..40 {
-        together(&mut [&mut d, &mut n], 1).await;
+        together(&mut [&mut a, &mut d, &mut n], 1).await;
         d.clock_ahead_ms += 20_000;
         told.extend(told_of_restore(&d));
         if has_followed(&d) {
@@ -14171,30 +13780,25 @@ async fn whoever_changed_keys_gets_in_where_the_server_went_on() {
             break;
         }
     }
-    assert!(told.contains(&Restored::KeysLost), "{told:?}");
     assert!(!told.contains(&Restored::JoinLost), "{told:?}");
-    let log = &server.app.community;
-    assert!(log.is_member(&new).await && !log.is_member(&dave.id()).await);
+    assert!(listed(&server).await, "{:?}", d.events);
     d.engine.send_text(general, "here again", d.clock());
     for _ in 0..15 {
-        together(&mut [&mut d, &mut n], 1).await;
+        together(&mut [&mut a, &mut d, &mut n], 1).await;
     }
     assert!(d.engine.is_member() && n.heard("here again"));
 }
 
-/// The owner changed their keys after the backup, and somebody joined: the
-/// owner's new device alone holds that, and the server knows it by none of
-/// its keys.
+/// The owner came back on a new device after the backup, and somebody joined:
+/// that device alone holds both, and the server doesn't know it.
 #[tokio::test]
-async fn a_device_with_new_keys_gives_back_what_the_server_lost() {
-    let (server, owner, mut a, general) = set_up().await;
+async fn a_device_listed_since_the_backup_gives_back_what_the_server_lost() {
+    let (server, mut owner, mut a, general) = set_up().await;
     back_up(&server).await;
     let bob = Person::new();
     let mut b = Peer::of(&server, &bob, joining()).await;
     alongside(&mut a, b.ready(general)).await;
-    let (keys, statement) = changed_keys(&owner);
-    let new_key = keys.identity.public();
-    let engine = Engine::new(keys, DOMAIN, Intent::Rotate { statement }).unwrap();
+    let engine = Engine::new(come_back(&mut owner), DOMAIN, Intent::SignIn).unwrap();
     let mut moved = Peer::connect_engine(&server, engine, Double::default()).await;
     together(&mut [&mut a, &mut b, &mut moved], 4).await;
     assert!(moved.engine.is_member());
@@ -14215,7 +13819,7 @@ async fn a_device_with_new_keys_gives_back_what_the_server_lost() {
     );
     let c = server.app.community.inspect(Clone::clone).await.unwrap();
     assert_eq!(c.head_hash, known);
-    assert!(c.is_member(&new_key) && c.is_member(&bob.id()));
+    assert!(c.lists_device(&owner.id(), &owner.device.public()) && c.is_member(&bob.id()));
 }
 
 /// Its sender never heard that the text was sent, nor does the server hold
@@ -14422,7 +14026,7 @@ async fn a_package_claimed_before_the_device_published_others_still_adds_it() {
 
 #[tokio::test]
 async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (server, mut owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     // Only the owner may send, so every commit is the owner's.
     let (mut owner_client, _) = Client::login(&server, &owner).await;
     let read_only = Change::SetOverwrite(pb::SetOverwrite {
@@ -14447,9 +14051,8 @@ async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
 
     // The owner's second device is added by a commit of the owner's.
     let second = SigningKey::generate();
-    let document = document_listing(&owner, &[&owner.device, &second], 2);
-    let mut second_peer =
-        Peer::connect(&server, keys_for(&owner, &second, document), Intent::SignIn).await;
+    owner.let_in(&second);
+    let mut second_peer = Peer::connect(&server, keys_for(&owner, &second), Intent::SignIn).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let kept = alongside(&mut owner_peer, async {
         alongside(&mut second_peer, async {
@@ -14880,7 +14483,7 @@ async fn a_device_that_was_away_hears_of_every_deletion_however_far_back_or_deep
 #[tokio::test]
 async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_deletion() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     // Sent signed in, which the server keeps no word of either.
@@ -14900,8 +14503,8 @@ async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_delet
         .unwrap();
     let before = signed_texts(&server).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let keys = keys_for(&alice, &phone_key, document);
+    alice.let_in(&phone_key);
+    let keys = keys_for(&alice, &phone_key);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     phone.engine.set_sealed_sending(true);
     let others = alongside(&mut laptop, phone.text(general, "whistle"));
@@ -15013,12 +14616,12 @@ async fn a_deletion_survives_closing_before_the_next_whole_save_and_is_sent_once
 #[tokio::test]
 async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let keys = keys_for(&alice, &phone_key, document);
+    alice.let_in(&phone_key);
+    let keys = keys_for(&alice, &phone_key);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     let others = alongside(&mut laptop, phone.ready(general));
     alongside(&mut owner_peer, others).await;
@@ -15203,12 +14806,12 @@ async fn deleting_a_message_takes_its_edit_on_its_way_with_it() {
 #[tokio::test]
 async fn an_edit_waiting_as_its_message_is_deleted_elsewhere_is_not_sent() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let keys = keys_for(&alice, &phone_key, document);
+    alice.let_in(&phone_key);
+    let keys = keys_for(&alice, &phone_key);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     let others = alongside(&mut laptop, phone.ready(general));
     alongside(&mut owner_peer, others).await;
@@ -15317,12 +14920,12 @@ async fn a_text_deleted_after_its_answer_was_lost_stays_deleted_when_sent_again(
 #[tokio::test]
 async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
+    let mut alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let phone_key = SigningKey::generate();
-    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-    let keys = keys_for(&alice, &phone_key, document);
+    alice.let_in(&phone_key);
+    let keys = keys_for(&alice, &phone_key);
     let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
     alongside(
         &mut owner_peer,
@@ -15424,12 +15027,12 @@ async fn an_edit_that_waits_to_be_posted_again_doesnt_go_once_its_message_is_del
     for (elsewhere, stored) in [(false, false), (false, true), (true, false)] {
         let case = format!("deleted elsewhere: {elsewhere}, stored: {stored}");
         let (server, _owner, mut owner_peer, general) = set_up().await;
-        let alice = Person::new();
+        let mut alice = Person::new();
         let mut laptop = Peer::of(&server, &alice, joining()).await;
         alongside(&mut owner_peer, laptop.ready(general)).await;
         let phone_key = SigningKey::generate();
-        let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
-        let keys = keys_for(&alice, &phone_key, document);
+        alice.let_in(&phone_key);
+        let keys = keys_for(&alice, &phone_key);
         let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
         let others = alongside(&mut laptop, phone.ready(general));
         alongside(&mut owner_peer, others).await;

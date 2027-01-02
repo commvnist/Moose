@@ -8,9 +8,6 @@
 mod common;
 
 use common::*;
-use moose_core::identity::{
-    issue_device_certificate, rotate_identity, sign_recovery_change, sign_rotation,
-};
 use moose_core::names::{self, Field};
 use moose_core::permissions::Permissions;
 use moose_server::community::Failure;
@@ -82,24 +79,55 @@ fn overlong(of: &Person, n: usize) -> Change {
     })
 }
 
-/// What lists the device that signs for `person`.
-fn laptop_of(person: &Person) -> Signed {
-    issue_device_certificate(&person.identity, person.device.public(), "x", 1)
+/// Goes on with `person`'s account by a new name that their password approves.
+fn renamed(person: &mut Person, n: usize) {
+    let way = Some(&person.password);
+    let step = person.draft(&person.device, way, |d| d.display_name(&format!("n{n}")));
+    person.take(step);
 }
 
-/// A document near the longest there is (8 KiB).
-fn long_document(person: &Person, version: u64) -> Signed {
-    sign_document(
-        &person.identity,
-        &DocumentContent {
-            recovery: person.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "x".repeat(7_500),
-            devices: vec![laptop_of(person)],
-            revoked: vec![],
-            version,
-        },
-    )
+/// Makes `person`'s account long: 7,500 bytes, with a dozen devices.
+fn lengthen(person: &mut Person) {
+    while person.state.devices().len() < 12 {
+        person.add_device();
+    }
+    for n in 0.. {
+        if person.account().encoded_len() >= 7_500 {
+            break;
+        }
+        renamed(person, n);
+    }
+}
+
+/// The steps of `person`'s account from `after` on.
+fn steps_after(person: &Person, after: &Person) -> Change {
+    Change::Account(person.state.to_proto(after.state.steps().len()))
+}
+
+/// Writes what `change` does to `person`'s account: all of its steps, where
+/// `whole`, or the new ones. Where that is refused, they are as they were.
+async fn goes_on(
+    writer: &Writer<'_>,
+    person: &mut Person,
+    whole: bool,
+    change: impl FnOnce(&mut Person),
+) -> Result<u64, ErrorCode> {
+    let before = person.clone();
+    change(person);
+    let steps = match whole {
+        true => person.steps(),
+        false => steps_after(person, &before),
+    };
+    let done = writer.write(person, steps).await;
+    if done.is_err() {
+        *person = before;
+    }
+    done
+}
+
+/// Comes back on a new device by the recovery key.
+fn comes_back(person: &mut Person) {
+    person.come_back();
 }
 
 /// The entries of the community's log and their bytes.
@@ -175,14 +203,16 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
         server: &server,
         now: began,
     };
-    let bob = writer.joined(&owner).await;
+    let mut bob = writer.joined(&owner).await;
     let mallory = writer.joined(&owner).await;
-    let mut devices = [bob.device.to_seed(), SigningKey::generate().to_seed()];
+    let mut devices = [bob.device.to_seed(), bob.add_device().to_seed()];
+    writer.write(&bob, bob.steps()).await.unwrap();
     let before = size(&server).await;
     for n in 0..300 {
         devices.reverse();
         let device = SigningKey::from_seed(&devices[0]);
-        let entry = writer.signed(&bob, began, nickname(&bob, n)).await;
+        let there = bob.on(&device);
+        let entry = writer.signed(&there, began, nickname(&bob, n)).await;
         if let Err(code) = writer.submit(&bob, &device, &entry, None).await {
             // The app offers it again, as it fits before it is too old.
             assert_eq!(code, ErrorCode::RateLimited);
@@ -242,56 +272,35 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
     }
 }
 
-/// Bytes count beside entries, for what an entry may hold much of; and a
-/// new key goes on from what the old one spent.
+/// Bytes count beside entries, for what an entry may hold much of, and
+/// renewals have little room of their own.
 #[tokio::test]
-async fn one_person_grows_the_log_only_so_far_by_long_documents_and_new_keys() {
+async fn one_person_grows_the_log_only_so_far_by_long_steps_and_renewals() {
     let (server, owner, _client) = founded().await;
     let writer = Writer {
         server: &server,
         now: now(),
     };
     let mut bob = writer.joined(&owner).await;
+    lengthen(&mut bob);
     let before = size(&server).await;
-    for version in 2..60 {
-        let change = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(long_document(&bob, version)),
-        });
-        let _ = writer.write(&bob, change).await;
+    for n in 0..60 {
+        let _ = goes_on(&writer, &mut bob, true, |bob| renamed(bob, n)).await;
     }
     let wrote = size(&server).await.1 - before.1;
     assert!(
         (100_000..=140_000).contains(&wrote),
-        "{wrote} bytes of documents taken"
+        "{wrote} bytes of steps taken"
     );
 
-    // What a stolen key spent doesn't keep its owner from moving to a new
-    // one, but no one moves over and over.
-    let mut moves = 0;
-    for version in 100..160 {
-        let statement_by = &bob.recovery;
-        let next = Person {
-            identity: SigningKey::generate(),
-            device: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        };
-        let statement =
-            moose_core::identity::sign_rotation(statement_by, bob.id(), next.id(), writer.now);
-        // The recovery key stays the same person's.
-        let next = Person {
-            recovery: std::mem::replace(&mut bob.recovery, RecoveryKey::generate()),
-            ..next
-        };
-        let change = Change::RotateIdentity(pb::RotateIdentity {
-            statement: Some(statement),
-            new_document: Some(long_document(&next, version)),
-        });
-        if writer.write(&next, change).await.is_err() {
-            break;
-        }
-        (bob, moves) = (next, moves + 1);
+    // That doesn't keep them from renewing their account, but no one renews
+    // it over and over.
+    let mut renewals = 0;
+    while goes_on(&writer, &mut bob, false, comes_back).await.is_ok() {
+        renewals += 1;
+        assert!(renewals < 60, "no end of renewals");
     }
-    assert!((1..=20).contains(&moves), "{moves} moves to a new key");
+    assert!((1..=20).contains(&renewals), "{renewals} renewals");
 }
 
 /// New identities cost nothing to make, so what everyone who manages
@@ -316,10 +325,11 @@ async fn many_accounts_together_grow_the_log_only_so_fast() {
     let mut head = server.app.community.head().await.unwrap();
     let first = head.sequence + 1;
     let (mut entries, mut last) = (Vec::new(), Person::new());
-    for _ in 0..1_100 {
+    for _ in 0..1_150 {
         last = Person::new();
+        lengthen(&mut last);
         let change = Change::Join(pb::Join {
-            identity_document: Some(long_document(&last, 1)),
+            steps: last.state.signed(),
             ..Default::default()
         });
         let previous = head.hash.try_into().unwrap();
@@ -418,39 +428,12 @@ async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
     }
     writer.write(&owner, invite(b"event")).await.unwrap();
     for n in 0..1_000 {
-        let guest = Person::new();
+        let mut guest = Person::new();
         writer.write(&guest, join(&guest, b"event")).await.unwrap();
         writer.write(&guest, nickname(&guest, n)).await.unwrap();
-        let listed = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(guest.document(2, vec![])),
-        });
-        writer.write(&guest, listed).await.unwrap();
+        guest.add_device();
+        writer.write(&guest, guest.steps()).await.unwrap();
     }
-}
-
-/// The move of who held `old`, whose recovery key is `recovery`, to a new
-/// key, its document's name `name_bytes` long; who holds the new key.
-fn new_key(
-    recovery: &RecoveryKey,
-    old: PublicKey,
-    version: u64,
-    name_bytes: usize,
-    at: u64,
-) -> (Person, Change) {
-    let next = Person::new();
-    let document = DocumentContent {
-        recovery: recovery.public(),
-        address: Address::parse("someone@home.example").unwrap(),
-        display_name: "x".repeat(name_bytes),
-        devices: vec![laptop_of(&next)],
-        revoked: vec![],
-        version,
-    };
-    let change = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(sign_rotation(recovery, old, next.id(), at)),
-        new_document: Some(sign_document(&next.identity, &document)),
-    });
-    (next, change)
 }
 
 /// A community with an established member, a moderator of one channel and
@@ -488,16 +471,13 @@ async fn established(prepared: usize) -> (TestServer, Person, Vec<Person>, u64) 
 }
 
 /// Writes as each of `people` in turn until nothing more of theirs is
-/// taken: long documents, short names, then moves to new keys. Who holds the
-/// last key of each.
-async fn spend_all(writer: &Writer<'_>, people: &[Person]) -> Vec<Person> {
-    let mut left = Vec::new();
-    for person in people {
-        for version in 2..60 {
-            let change = Change::UpdateIdentity(pb::UpdateIdentity {
-                document: Some(long_document(person, version)),
-            });
-            if writer.write(person, change).await.is_err() {
+/// taken: long steps, short names, then renewals.
+async fn spend_all(writer: &Writer<'_>, people: &mut [Person]) {
+    for person in people.iter_mut() {
+        lengthen(person);
+        for n in 0..60 {
+            let taken = goes_on(writer, person, true, |person| renamed(person, n)).await;
+            if taken.is_err() {
                 break;
             }
         }
@@ -508,29 +488,17 @@ async fn spend_all(writer: &Writer<'_>, people: &[Person]) -> Vec<Person> {
         }
     }
     for person in people {
-        let (mut holder, mut version) = (None, 100);
-        for name_bytes in [7_500, 1] {
-            loop {
-                let old = holder.as_ref().unwrap_or(person).id();
-                let (next, change) =
-                    new_key(&person.recovery, old, version, name_bytes, writer.now);
-                version += 1;
-                if writer.write(&next, change).await.is_err() {
-                    break;
-                }
-                holder = Some(next);
-            }
+        for whole in [true, false] {
+            while goes_on(writer, person, whole, comes_back).await.is_ok() {}
         }
-        left.extend(holder);
     }
-    left
 }
 
-/// A flood of new identities, moving to new keys too, holds up nobody but
+/// A flood of new identities, renewing their accounts too, holds up nobody but
 /// other newcomers.
 #[tokio::test]
 async fn new_identities_hold_up_only_other_newcomers() {
-    let (server, owner, mut people, channel) = established(0).await;
+    let (server, mut owner, mut people, channel) = established(0).await;
     let writer = Writer {
         server: &server,
         now: now(),
@@ -538,18 +506,19 @@ async fn new_identities_hold_up_only_other_newcomers() {
     let joins_at_length = |person: &Person| {
         Change::Join(pb::Join {
             invite_code: b"all".to_vec(),
-            identity_document: Some(long_document(person, 1)),
+            steps: person.state.signed(),
             ..Default::default()
         })
     };
     let (mut flood, mut refused) = (0, false);
     while !refused {
         assert!(flood < 200, "200 of them were taken");
-        let person = Person::new();
+        let mut person = Person::new();
+        lengthen(&mut person);
         let joins = joins_at_length(&person);
         refused = writer.write(&person, joins).await.is_err();
         if !refused {
-            spend_all(&writer, &[person]).await;
+            spend_all(&writer, &mut [person]).await;
             flood += 1;
         }
     }
@@ -563,20 +532,17 @@ async fn new_identities_hold_up_only_other_newcomers() {
         newcomer = Person::new();
     }
 
-    let (moderator, member) = (people.pop().unwrap(), people.pop().unwrap());
+    let (moderator, mut member) = (people.pop().unwrap(), people.pop().unwrap());
     writer.write(&member, nickname(&member, 0)).await.unwrap();
-    let (next, change) = new_key(&member.recovery, member.id(), 2, 1, writer.now);
-    writer.write(&next, change).await.unwrap();
-    // Whose old key was taken too disputes the move, at any length.
-    let (next, change) = new_key(&member.recovery, member.id(), 3, 3_000, writer.now);
-    writer.write(&next, change).await.unwrap();
+    let back = goes_on(&writer, &mut member, true, comes_back).await;
+    back.unwrap();
     let delete = Change::DeleteMessage(pb::DeleteMessage {
         channel,
         message_id: 7u64.to_be_bytes().to_vec(),
     });
     writer.write(&moderator, delete).await.unwrap();
-    let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, writer.now);
-    writer.write(&next, change).await.unwrap();
+    let back = goes_on(&writer, &mut owner, true, comes_back).await;
+    back.unwrap();
 
     // A restart reads who is new back, and when they wrote: at the time
     // they were judged at, however long the test took since.
@@ -591,9 +557,11 @@ async fn new_identities_hold_up_only_other_newcomers() {
         server: &server,
         now: at,
     };
-    let waits = writer.write(&newcomer, joins_at_length(&newcomer)).await;
+    let mut long = newcomer.clone();
+    lengthen(&mut long);
+    let waits = writer.write(&long, joins_at_length(&long)).await;
     assert!(waits.is_err(), "a restart left room");
-    writer.write(&next, nickname(&next, 1)).await.unwrap();
+    writer.write(&owner, nickname(&owner, 1)).await.unwrap();
 
     // Room comes back from then on, for few at a time: no one new is shut
     // out for the day.
@@ -609,14 +577,14 @@ async fn new_identities_hold_up_only_other_newcomers() {
 /// who manage or moderate, or who come new, from writing.
 #[tokio::test]
 async fn identities_prepared_ahead_are_bounded_together() {
-    let (server, owner, mut people, channel) = established(90).await;
+    let (server, mut owner, mut people, channel) = established(90).await;
     let writer = Writer {
         server: &server,
         now: now(),
     };
-    let prepared = people.split_off(2);
+    let mut prepared = people.split_off(2);
     let before = size(&server).await;
-    spend_all(&writer, &prepared).await;
+    spend_all(&writer, &mut prepared).await;
     let wrote = size(&server).await.1 - before.1;
     assert!(
         (8 << 20..=11 << 20).contains(&wrote),
@@ -628,8 +596,8 @@ async fn identities_prepared_ahead_are_bounded_together() {
     });
     writer.write(&people[1], delete).await.unwrap();
     writer.joined(&owner).await;
-    let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, writer.now);
-    writer.write(&next, change).await.unwrap();
+    let back = goes_on(&writer, &mut owner, true, comes_back).await;
+    back.unwrap();
 }
 
 /// A role given to someone who spent all of a member's allowance is of use
@@ -671,27 +639,24 @@ async fn a_stolen_device_is_removed_though_it_spent_all_its_owner_may() {
         server: &server,
         now: now(),
     };
-    let bob = writer.joined(&owner).await;
-    for version in 2..60 {
-        let change = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(bob.document(version, vec![])),
-        });
-        writer.write(&bob, change).await.unwrap();
-    }
+    let mut bob = writer.joined(&owner).await;
+    let stolen = bob.add_device();
+    writer.write(&bob, bob.steps()).await.unwrap();
+    let thief = bob.on(&stolen);
     let mut n = 0;
-    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+    while writer.write(&thief, nickname(&thief, n)).await.is_ok() {
         n += 1;
     }
-    let document = |revoked| {
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(bob.document(100, vec![revoked])),
-        })
-    };
-    let other = document(SigningKey::generate().public());
-    let refused = writer.write(&bob, other).await;
-    assert_eq!(refused, Err(ErrorCode::RateLimited), "it was never listed");
-    let removed = document(bob.device.public());
-    writer.write(&bob, removed).await.unwrap();
+    let added = goes_on(&writer, &mut bob, false, |bob| {
+        bob.add_device();
+    });
+    assert_eq!(added.await, Err(ErrorCode::RateLimited));
+    let removed = goes_on(&writer, &mut bob, false, |bob| {
+        bob.remove(&stolen.public());
+    });
+    removed.await.unwrap();
+    let c = server.app.community.state().await.unwrap();
+    assert!(!c.lists_device(&bob.id(), &stolen.public()));
 }
 
 /// Dating an entry back and vouching for it oneself gets round no length.
@@ -772,53 +737,32 @@ async fn what_one_process_took_counts_at_another() {
     }
 }
 
-/// A thief who took someone's keys and moved them to one of the thief's
-/// can't keep them from disputing it by spending all they may.
+/// However many renewals some accounts made ahead write, a member whose
+/// device was stolen renews theirs at once, though only once.
 #[tokio::test]
-async fn a_move_by_a_thief_is_disputed_though_the_thief_spent_everything() {
-    let (server, _owner, mut people, _channel) = established(0).await;
-    let writer = Writer {
-        server: &server,
-        now: now(),
-    };
-    let bob = people.remove(0);
-    let thief = spend_all(&writer, std::slice::from_ref(&bob))
-        .await
-        .remove(0);
-    let refused = writer.write(&thief, nickname(&thief, 900)).await;
-    assert!(refused.is_err(), "the thief may write on");
-
-    let (next, change) = new_key(&bob.recovery, bob.id(), 200, 1, writer.now);
-    writer.write(&next, change).await.unwrap();
-    let members = server.app.community.state().await.unwrap().members;
-    assert!(!members.contains_key(&thief.id()), "the thief stays");
-}
-
-/// However many recoveries some accounts made ahead write, a member whose
-/// key was stolen replaces it at once, though only once.
-#[tokio::test]
-async fn accounts_prepared_ahead_hold_up_no_one_s_recovery() {
+async fn accounts_prepared_ahead_hold_up_no_one_s_renewal() {
     let (server, _owner, mut people, _channel) = established(80).await;
     let writer = Writer {
         server: &server,
         now: now(),
     };
-    let prepared = people.split_off(2);
-    spend_all(&writer, &prepared).await;
-    let member = &people[0];
-    let (next, change) = new_key(&member.recovery, member.id(), 2, 1, writer.now);
-    let moved = writer.write(&next, change).await.unwrap();
+    let mut prepared = people.split_off(2);
+    spend_all(&writer, &mut prepared).await;
+    let mut other = people.pop().unwrap();
+    let mut member = people.pop().unwrap();
+    let renewed = goes_on(&writer, &mut member, false, comes_back).await;
+    let renewed = renewed.unwrap();
 
-    // Another is no first one: not under the new key, nor once a restart
-    // reads the log, nor days later. It is long, as room for a short one
-    // comes back within a minute.
-    let (again, change) = new_key(&member.recovery, next.id(), 3, 7_500, writer.now);
-    let waits = writer.write(&again, change.clone()).await;
-    assert!(waits.is_err(), "a second move found room");
+    // Another is no first one: not at once, nor once a restart reads the
+    // log, nor days later. It is long, as room for a short one comes back
+    // within a minute.
+    lengthen(&mut member);
+    let waits = goes_on(&writer, &mut member, true, comes_back).await;
+    assert!(waits.is_err(), "a second renewal found room");
     sqlx::query(
         "UPDATE governance_log SET appended_at = now() - interval '2 days' WHERE sequence = $1",
     )
-    .bind(moved as i64)
+    .bind(renewed as i64)
     .execute(&server.pool)
     .await
     .unwrap();
@@ -828,96 +772,36 @@ async fn accounts_prepared_ahead_hold_up_no_one_s_recovery() {
         server: &server,
         now: at,
     };
-    let waits = writer.write(&again, change).await;
+    let waits = goes_on(&writer, &mut member, true, comes_back).await;
     assert!(waits.is_err(), "a restart made it a first one");
     // Somebody's first one as long as that is taken.
-    let other = &people[1];
-    let (next, change) = new_key(&other.recovery, other.id(), 2, 7_500, writer.now);
-    writer.write(&next, change).await.unwrap();
+    lengthen(&mut other);
+    let first = goes_on(&writer, &mut other, true, comes_back).await;
+    first.unwrap();
 }
 
-/// Who holds someone's identity key can spend the room for removing devices
-/// on ones they made up. The recovery key removes them all the same.
+/// Nobody spends the room somebody has to renew their account by bringing, or
+/// vouching for, another account's renewals.
 #[tokio::test]
-async fn a_recovery_removes_devices_a_thief_listed_and_spent_the_room_to_remove() {
-    let (server, owner, _client) = founded().await;
-    let writer = Writer {
-        server: &server,
-        now: now(),
-    };
-    let bob = writer.joined(&owner).await;
-    let mut made_up: Vec<SigningKey> = (0..12).map(|_| SigningKey::generate()).collect();
-    let mut revoked = Vec::new();
-    let mut version = 2;
-    let mut removed = 0;
-    let document = |listed: &[SigningKey], revoked: &[PublicKey], version| {
-        let listed = listed.iter().chain([&bob.device]);
-        Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(sign_document(
-                &bob.identity,
-                &DocumentContent {
-                    recovery: bob.recovery.public(),
-                    address: Address::parse("bob@home.example").unwrap(),
-                    display_name: "Bob".into(),
-                    devices: listed
-                        .map(|d| issue_device_certificate(&bob.identity, d.public(), "x", 1))
-                        .collect(),
-                    revoked: revoked.to_vec(),
-                    version,
-                },
-            )),
-        })
-    };
-    writer
-        .write(&bob, document(&made_up, &revoked, version))
-        .await
-        .unwrap();
-    let mut n = 0;
-    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
-        n += 1;
-    }
-    loop {
-        version += 1;
-        revoked.push(made_up.pop().expect("12 removals took room").public());
-        let change = document(&made_up, &revoked, version);
-        if writer.write(&bob, change).await.is_err() {
-            break;
-        }
-        removed += 1;
-    }
-    assert_eq!(removed, 10, "removals past what the rest may take");
-
-    let (next, change) = new_key(&bob.recovery, bob.id(), version + 1, 1, writer.now);
-    writer.write(&next, change).await.unwrap();
-    let members = server.app.community.state().await.unwrap().members;
-    let listed = &members[&next.id()].identity.document().devices;
-    assert!(listed.is_empty(), "{} devices left", listed.len());
-}
-
-/// Who holds someone's identity key can't spend the room for their recovery
-/// on what another account's recovery key signed, as them or vouching.
-#[tokio::test]
-async fn a_thief_can_t_spend_someone_s_recoveries_on_another_account_s() {
+async fn another_account_s_renewals_don_t_spend_the_room_of_who_brings_them() {
     for vouching in [false, true] {
-        let (server, owner, mut people, _channel) = established(1).await;
+        let (server, mut owner, mut people, _channel) = established(1).await;
         let began = now();
         let later = Writer {
             server: &server,
             now: began + 301,
         };
-        let other = people.pop().unwrap();
-        let head = server.app.community.head().await.unwrap();
-        let mut recovery = &other.recovery;
-        let keys: Vec<RecoveryKey> = (0..30).map(|_| RecoveryKey::generate()).collect();
-        for (n, next) in keys.iter().enumerate() {
-            let statement = sign_recovery_change(recovery, other.id(), next.public(), began);
-            let change = Change::ChangeRecovery(pb::ChangeRecovery {
-                statement: Some(statement),
-            });
+        let mut other = people.pop().unwrap();
+        let root = server.app.community.head().await.unwrap().root_hash;
+        let mut brought = 0;
+        for _ in 0..30 {
+            let before = other.clone();
+            other.come_back();
+            let change = steps_after(&other, &before);
             let done = if vouching {
                 let entry = later.signed(&other, began, change).await;
-                let sequence = head.sequence + 1 + n as u64;
-                let relay = vouch(&owner, &head.root_hash, sequence, &entry);
+                let sequence = server.app.community.head().await.unwrap().sequence + 1;
+                let relay = vouch(&owner, &root, sequence, &entry);
                 let device = &owner.device;
                 later.submit(&owner, device, &entry, Some(&relay)).await
             } else {
@@ -926,54 +810,33 @@ async fn a_thief_can_t_spend_someone_s_recoveries_on_another_account_s() {
             if done.is_err() {
                 break;
             }
-            recovery = next;
+            brought += 1;
         }
-        let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, later.now);
-        let moved = later.write(&next, change).await;
-        assert!(moved.is_ok(), "vouching: {vouching}: {moved:?}");
+        assert!(brought > 0, "vouching: {vouching}: none was taken");
+        let renewed = goes_on(&later, &mut owner, false, comes_back).await;
+        assert!(renewed.is_ok(), "vouching: {vouching}: {renewed:?}");
     }
 }
 
-/// Whoever holds someone's identity key can make their document long, which
-/// the move by their recovery key carries on. It still is a first one.
+/// Whoever holds a device of someone's can go on with their account by as many
+/// steps as a day allows, which the renewal carries along. It still is a
+/// first one.
 #[tokio::test]
-async fn a_thief_s_long_document_holds_up_no_one_s_recovery() {
+async fn what_a_thief_put_before_a_renewal_holds_it_up_no_more() {
     let (server, _owner, mut people, _channel) = established(80).await;
     let writer = Writer {
         server: &server,
         now: now(),
     };
-    let prepared = people.split_off(2);
-    let member = &people[0];
-    let document = DocumentContent {
-        recovery: member.recovery.public(),
-        address: Address::parse("someone@home.example").unwrap(),
-        display_name: "x".into(),
-        devices: vec![laptop_of(member)],
-        revoked: (0..100).map(|_| SigningKey::generate().public()).collect(),
-        version: 2,
-    };
-    let document = sign_document(&member.identity, &document);
-    let listed = Change::UpdateIdentity(pb::UpdateIdentity {
-        document: Some(document.clone()),
+    let mut prepared = people.split_off(2);
+    let mut member = people.remove(0);
+    spend_all(&writer, &mut prepared).await;
+    let renewed = goes_on(&writer, &mut member, false, |member| {
+        while member.state.devices().len() < moose_core::chain::MAX_DEVICES {
+            member.add_device();
+        }
+        member.rename("x");
+        member.come_back();
     });
-    writer.write(member, listed).await.unwrap();
-    spend_all(&writer, &prepared).await;
-
-    let next = Person::new();
-    let certificate = laptop_of(&next);
-    let (statement, new) = rotate_identity(
-        &member.recovery,
-        &document,
-        &next.identity,
-        &certificate,
-        writer.now,
-    )
-    .unwrap();
-    let change = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new),
-    });
-    let moved = writer.write(&next, change).await;
-    assert!(moved.is_ok(), "{moved:?}");
+    renewed.await.unwrap();
 }

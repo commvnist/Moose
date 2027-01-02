@@ -650,32 +650,23 @@ async fn nothing_kept_of_a_status_ties_its_member_to_another_community() {
     assert_ne!(kept[0], kept[1]);
 }
 
-/// The key a person changes to is hidden where the old one was, and says
-/// nothing yet: what was said is a removed device's.
+/// Who comes back on a new device stays hidden, and what they said of
+/// themselves before stands.
 #[tokio::test]
-async fn a_member_who_changes_their_key_stays_hidden() {
+async fn a_member_who_comes_back_on_a_new_device_stays_hidden() {
     let (server, owner, mut at_owner) = founded().await;
-    let (alice, mut at_alice) = member(&server, &owner, &mut at_owner).await;
+    let (mut alice, mut at_alice) = member(&server, &owner, &mut at_owner).await;
     set(&mut at_alice, Some(sealed(1)), &[], Some(true))
         .await
         .unwrap();
-    let new = Person {
-        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
-        ..Person::new()
-    };
-    let (from, to) = (alice.id(), new.id());
-    let statement = moose_core::identity::sign_rotation(&alice.recovery, from, to, now());
-    let rotation = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new.document(1, vec![])),
-    });
-    let (mut at_new, _) = Client::login(&server, &new).await;
-    let entry = at_new.entry(new.signer(), rotation).await;
-    at_new.submit(entry).await.unwrap();
-    assert_eq!(told_of(&mut at_owner, &new, SOON).await, []);
-    assert!(!online(&mut at_owner).await.contains(&new.id().to_vec()));
-    let stored = rows(&server).await;
-    assert_eq!(stored, [(0, new.id().to_vec(), true, None)]);
+    let before = rows(&server).await;
+    assert!(!told_of(&mut at_owner, &alice, SOON).await.is_empty());
+    alice.come_back();
+    let (_at_new, _) = Client::login(&server, &alice).await;
+    assert!(at_alice.closes().await, "the old device's connection");
+    assert_eq!(told_of(&mut at_owner, &alice, SOON).await, []);
+    assert!(!online(&mut at_owner).await.contains(&alice.id().to_vec()));
+    assert_eq!(rows(&server).await, before);
 }
 
 // -- The account's own devices ----------------------------------------------

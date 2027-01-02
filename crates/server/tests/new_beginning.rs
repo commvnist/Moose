@@ -47,7 +47,7 @@ async fn with_bob() -> (TestServer, Person, Client, Person, Client) {
     let bob = Person::new();
     let first = client.entry(owner.signer(), invite(b"bob")).await;
     client.submit(first).await.unwrap();
-    let (mut his, ready) = Client::login_with(&server, &bob, bob.document(1, vec![])).await;
+    let (mut his, ready) = Client::try_login(&server, &bob).await;
     assert!(!ready.unwrap().lost_given);
     let joins = his.entry(bob.signer(), join(&bob, b"bob")).await;
     his.submit(joins).await.unwrap();
@@ -92,7 +92,7 @@ async fn members_hand_in_what_the_server_lost_and_read_it() {
 
     // Nobody who isn't a member.
     let eve = Person::new();
-    let (mut hers, ready) = Client::login_with(&server, &eve, eve.document(1, vec![])).await;
+    let (mut hers, ready) = Client::try_login(&server, &eve).await;
     ready.unwrap();
     assert_eq!(lost(&mut hers, 0).await, Err(ErrorCode::NotAMember));
     assert_eq!(
