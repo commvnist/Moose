@@ -165,6 +165,12 @@ impl Events {
             .is_some_and(|d| d.contains_key(device))
     }
 
+    /// Whether any connection has `space` open.
+    pub(crate) fn is_open(&self, space: u64) -> bool {
+        let connected = self.connected.lock().expect("connected lock");
+        connected.contains_key(&space)
+    }
+
     /// Notes whether members aren't told yet that `identity` is connected.
     pub(crate) fn withhold(&self, identity: PublicKey, withheld: bool) {
         let mut all = self.withheld.write().expect("withheld lock");

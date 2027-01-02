@@ -53,7 +53,7 @@ const FIXED_UPLOAD_BATCH: usize = 8;
 const TOP_UP: usize = 4;
 /// The window after the hour, or after rights narrow, in which the fixed
 /// batches are fetched at a random moment (ms).
-const WINDOW_MS: u64 = 5 * 60 * 1000;
+pub(super) const WINDOW_MS: u64 = 5 * 60 * 1000;
 /// How long after a fetch prompted by rights narrowing another may be.
 const RIGHTS_FETCH_EVERY_MS: u64 = 3600 * 1000;
 /// How long after the hour the tokens of the one before may still be spent
@@ -634,13 +634,13 @@ impl Outbox {
         if refused.is_some_and(|at| around.clock.now_ms < at + READ_REFUSED_MS) {
             return Err(false);
         }
-        if self.sealing.fetching.is_none()
+        if !self.is_fetching()
             && around.session.signed_in()
             && around.session.member()
             && around.clock.now_ms >= self.sealing.read_asked_ms + READ_EVERY_MS
         {
             self.sealing.read_asked_ms = around.clock.now_ms;
-            self.fetch_tokens(around, out, vec![(READ.0, READ.1, FIXED_READ_BATCH)]);
+            self.fetch_pass(around, out);
         }
         Err(true)
     }
@@ -846,10 +846,15 @@ impl Outbox {
         })
     }
 
+    /// Whether tokens are on their way.
+    pub(super) fn is_fetching(&self) -> bool {
+        self.sealing.fetching.is_some()
+    }
+
     /// Asks for `count` tokens of each `(channel, class)`, at most 8
     /// batches a request; one fetch at a time. Answers what is left to ask
     /// for.
-    fn fetch_tokens(
+    pub(super) fn fetch_tokens(
         &mut self,
         around: &Around<'_>,
         out: &mut Out,
@@ -859,9 +864,17 @@ impl Outbox {
             return batches;
         }
         let left = batches.split_off(batches.len().min(MAX_BATCHES));
+        let space = around.session.space();
         let blinded: Vec<(Id, Class, Blinded)> = batches
             .into_iter()
-            .map(|(channel, class, n)| (channel, class, Blinded::new(n.min(tokens::MAX_BATCH))))
+            .map(|(channel, class, n)| {
+                let blinded = if space == 0 {
+                    Blinded::new(n.min(tokens::MAX_BATCH))
+                } else {
+                    Blinded::of(vec![tokens::shared_input(space)])
+                };
+                (channel, class, blinded)
+            })
             .collect();
         let request = pb::GetSendTokens {
             batches: blinded
@@ -886,10 +899,10 @@ impl Outbox {
     /// wherever it may use them. All whether or not it ever does, so that
     /// fetching says nothing.
     fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
-        let mut batches = vec![(0, Class::Mention, FIXED_MENTION_BATCH)];
-        if around.session.space() == 0 {
-            batches.push((0, Class::Read, FIXED_READ_BATCH));
-        }
+        let mut batches = vec![
+            (0, Class::Mention, FIXED_MENTION_BATCH),
+            (0, Class::Read, FIXED_READ_BATCH),
+        ];
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
         batches
@@ -943,15 +956,14 @@ impl Outbox {
         let sealing = &self.sealing;
         let on =
             sealing.on && !sealing.refused && around.session.signed_in() && around.session.member();
-        on && around
-            .community()
-            .map_or(around.session.space() == 0, |c| !c.is_conversation())
+        on && around.session.space() == 0
     }
 
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self, around: &Around<'_>, out: &mut Out) {
-        if !self.fetches_tokens(around) {
+        let conversation = around.session.space() != 0;
+        if !conversation && !self.fetches_tokens(around) {
             return;
         }
         if self
@@ -963,6 +975,10 @@ impl Outbox {
             self.sealing.overdue = true;
             let asked = Pending::TokensOverdue(self.sealing.asked_ms);
             out.ask(asked, Request::GetHead(pb::GetHead::default()));
+        }
+        if conversation {
+            self.pass_tick(around, out);
+            return;
         }
         let period = tokens::period(around.clock.now);
         if self.sealing.hourly != Some(period) {
@@ -1075,6 +1091,10 @@ impl Outbox {
     /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
     /// made at a time: the answer to it goes on with the next.
     pub(crate) fn sealing_wakeup(&self, around: &Around<'_>) -> Option<u64> {
+        if around.session.space() != 0 {
+            let pass = self.pass_wakeup(around).filter(|_| !self.is_fetching());
+            return pass.into_iter().chain(self.tokens_overdue_at()).min();
+        }
         if !self.fetches_tokens(around) {
             return None;
         }
@@ -2345,7 +2365,7 @@ mod tests {
         let next = e.sealing_wakeup();
         assert!(next.is_some_and(|at| at > T0), "{next:?}");
 
-        // A conversation's device fetches none.
+        // In a conversation none is, until its log lists this device.
         e.outbox_mut().sealing.fetching = None;
         e.set_space(5);
         assert_eq!(e.sealing_wakeup(), None);

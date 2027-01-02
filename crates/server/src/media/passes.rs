@@ -1,21 +1,25 @@
-//! Passes to read files of this server's community. A file's read secret says
-//! that somebody could read the message it came with once, and goes on saying
-//! so after they were banned. So a request shows a pass beside it: a token
+//! Passes to read files. A file's read secret says that somebody could read
+//! the message it came with once, and goes on saying so after they were
+//! banned or removed. So a request shows a pass beside it: a token
 //! ([`crate::sealed`]) that a member was given in this hour, which names
-//! nobody and ends like the others with a ban, a removal or a suspension. Each
-//! is good for so many bytes, and a member gets so many an hour.
+//! nobody and ends like the others with a ban, a removal or a suspension.
 //!
-//! Files of conversations need none.
+//! In the community each member has passes of their own. Each is good for so
+//! many bytes, and a member gets so many an hour.
+//!
+//! In a conversation all members are given the same one
+//! ([`moose_crypto::tokens::shared_input`]): among so few, a pass of one's own
+//! would tell which files one person opened. Nothing is counted or kept of it.
 
 use axum::http::HeaderMap;
 use base64::Engine as _;
-use moose_crypto::tokens::Class;
+use moose_crypto::tokens::{Class, shared_input};
 use moose_proto::{Message as _, v1 as pb};
 use sqlx::PgPool;
 
 use crate::App;
 use crate::allowances::{Allowance, What};
-use crate::community::Failure;
+use crate::community::{CommunityService, Failure};
 use crate::error::ApiError;
 use crate::gateway::now_seconds;
 use crate::sealed::Paid;
@@ -34,8 +38,12 @@ pub(crate) fn allowance() -> Allowance {
     Allowance::everywhere(What::Downloads, HOURLY)
 }
 
-/// The pass that `headers` show, if it is good now.
-pub(super) async fn shown(app: &App, headers: &HeaderMap) -> Result<Paid, Failure> {
+/// The pass that `headers` show, if it is good now for files of `community`.
+pub(super) async fn shown(
+    app: &App,
+    community: &CommunityService,
+    headers: &HeaderMap,
+) -> Result<Paid, Failure> {
     let pass = headers
         .get(HEADER)
         .and_then(|pass| {
@@ -44,9 +52,13 @@ pub(super) async fn shown(app: &App, headers: &HeaderMap) -> Result<Paid, Failur
         })
         .and_then(|pass| pb::TokenPayment::decode(pass.as_slice()).ok())
         .ok_or_else(ApiError::malformed)?;
-    let (tokens, community) = (&app.tokens, &app.community);
+    // One with another input could be known again.
+    let shared = || shared_input(community.space());
+    if community.is_conversation() && pass.tokens.iter().any(|t| t.input != shared()) {
+        return Err(ApiError::malformed().into());
+    }
     crate::sealed::check(
-        tokens,
+        &app.tokens,
         community,
         Some(&pass),
         Class::Read,
@@ -57,8 +69,8 @@ pub(super) async fn shown(app: &App, headers: &HeaderMap) -> Result<Paid, Failur
     .await
 }
 
-/// Counts `bytes` to `pass`. Returns false, and counts nothing, for one that
-/// is used up.
+/// Counts `bytes` to `pass`, one of the community's. Returns false, and counts
+/// nothing, for one that is used up.
 pub(super) async fn charge(pool: &PgPool, pass: &Paid, bytes: u64) -> Result<bool, sqlx::Error> {
     let (hash, period) = pass.only();
     let counted = sqlx::query(

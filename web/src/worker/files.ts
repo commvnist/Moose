@@ -24,7 +24,7 @@ import { Problem } from "../problem";
 import type { ArrivedFile } from "./conn";
 import { hub } from "./hub";
 import { strict } from "./people";
-import { history, hostOf, placeKnown, placeOf, reaches, sessionOf, spaceOf, store } from "./state";
+import { history, hostOf, placeKnown, placeOf, reaches, sessionOf, store } from "./state";
 
 /// Where the list of a version's files is kept among a message's secrets.
 export const LIST = -1;
@@ -38,12 +38,6 @@ export interface FilesHost {
   outgoingFiles(key: string): Upload[] | undefined;
   freeBytes(): Promise<number | "none" | "later">;
   askSystem(call: KeyStoreCall): Promise<KeyStoreAnswer>;
-}
-
-/// Where a conversation's or community's files are: its host, and the space
-/// there for a conversation.
-function mediaAt(where: string): { host: string; space: string | null } {
-  return where.includes("/") ? { host: hostOf(where), space: spaceOf(where) } : { host: where, space: null };
 }
 
 /// A file in a composer: `where` is the server's host or the
@@ -674,14 +668,13 @@ export class FilesService {
   /// message said of it.
   private sourceOf(where: string, channel: number, message: number, index: number): Source {
     const f = this.fileSecrets.get(where, channel, message, index);
-    const { host, space } = mediaAt(where);
-    // Its server may keep another conversation's file of the same id too.
-    const named = space === null ? "" : `?space=${space}`;
     if (!f) throw new Problem(UNOPENABLE);
-    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, ...(space === null ? { passes: this.passesOf(where) } : {}) };
+    const host = where.includes("/") ? hostOf(where) : where;
+    return { file: f, url: `${originOf(host)}/v1/media/${hexOf(f.blob)}`, passes: this.passesOf(where) };
   }
 
-  /// The passes of the community at `where`, which its session gets.
+  /// The passes of the community or conversation at `where`, which its session
+  /// gets.
   private passesOf(where: string): Passes {
     return {
       get: async () => {
@@ -689,6 +682,7 @@ export class FilesService {
           const at = sessionOf(where);
           const pass = at?.session.read_pass(Date.now());
           if (pass === "clock") throw new Problem("This device's clock is wrong, so files can't be opened. Set it to update automatically, then try again.");
+          if (pass === "left") throw new Problem("You're no longer a member here, so this file can't be opened.");
           if (pass === "") throw new Problem("This server lets you open no more files for now. Try again in a few minutes.");
           if (pass) return pass;
           at?.flush();

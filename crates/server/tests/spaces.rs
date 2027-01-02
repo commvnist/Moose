@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::files::{own_pass, pass_of, read, stored as file_in};
 use common::kept::stop;
 use common::*;
 
@@ -843,6 +844,164 @@ async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
     assert_eq!(put().await, 403);
     operator::resume(&server.pool, "bob").await.unwrap();
     assert_eq!(put().await, 204);
+}
+
+// -- Who opens the files ----------------------------------------------------
+
+/// How many rows the server has of who asked for tokens, what was read and
+/// which limits were used.
+async fn noted(server: &TestServer) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM read_passes) + (SELECT count(*) FROM spent_tokens)
+              + (SELECT count(*) FROM free_tokens) + (SELECT count(*) FROM allowances)",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap()
+}
+
+/// Every member shows the same pass, and it opens that conversation's files
+/// and no others. The server keeps nothing of it.
+#[tokio::test]
+async fn the_members_of_a_group_open_its_files_with_one_pass() {
+    let (server, alice, mut a, _, mut b, space) = group_with_bob().await;
+    let file = file_in(&server, space, b"a picture").await;
+    let before = noted(&server).await;
+    let pass = pass_of(&mut a, None).await.unwrap();
+    assert_eq!(pass_of(&mut b, None).await.unwrap(), pass);
+    assert_eq!(
+        read(&server, &file, Some(&pass), 0).await,
+        (200, b"a picture".to_vec())
+    );
+    // A download goes on where it stopped.
+    assert_eq!(
+        read(&server, &file, Some(&pass), 2).await,
+        (206, b"picture".to_vec())
+    );
+    assert_eq!(noted(&server).await, before);
+
+    for other in [None, Some("AAAA")] {
+        assert_eq!(read(&server, &file, other, 0).await.0, 401);
+    }
+    // One with an input of its own could be known again.
+    let marked = pass_of(&mut b, Some([7; 32])).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&marked), 0).await.0, 401);
+
+    // Nor do a group and the community, or another group, share any.
+    let communitys = file_in(&server, 0, b"a poster").await;
+    assert_eq!(read(&server, &communitys, Some(&pass), 0).await.0, 401);
+    let second = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    a.open_space(second).await.unwrap();
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let seconds = pass_of(&mut a, None).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&seconds), 0).await.0, 401);
+    a.space = 0;
+    let own = own_pass(&mut a).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&own), 0).await.0, 401);
+    assert_eq!(read(&server, &communitys, Some(&own), 0).await.0, 200);
+}
+
+/// A conversation gives that one pass and no other tokens.
+#[tokio::test]
+async fn a_conversation_gives_no_tokens_but_its_pass() {
+    let (_server, _, mut a, _, _b, _) = group_with_bob().await;
+    let batch = |class, channel, count| pb::TokenBatch {
+        class,
+        channel,
+        blinded: moose_core::tokens::Blinded::new(count).blinded,
+    };
+    for batches in [
+        vec![],
+        vec![batch(1, 1, 1)],
+        vec![batch(4, 0, 1)],
+        vec![batch(5, 0, 1)],
+        vec![batch(7, 0, 2)],
+        vec![batch(7, 1, 1)],
+        vec![batch(7, 0, 1), batch(7, 0, 1)],
+    ] {
+        let ask = Request::GetSendTokens(pb::GetSendTokens { batches });
+        let refused = a.request(ask).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::Malformed);
+    }
+}
+
+/// Who was removed from a group keeps the secret of each file they read, and
+/// the pass they had. Neither opens one, and they get no other pass.
+#[tokio::test]
+async fn somebody_removed_from_a_group_opens_none_of_its_files() {
+    let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    let file = file_in(&server, space, b"a picture").await;
+    let kept = pass_of(&mut b, None).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&kept), 0).await.0, 200);
+    let kick = Change::Kick(pb::Kick {
+        member: bob.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = a.entry(alice.signer(), kick).await;
+    a.submit(entry).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&kept), 0).await.0, 401);
+    assert_eq!(read(&server, &file, None, 0).await.0, 401);
+    let refused = pass_of(&mut b, None).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotAMember);
+    let next = pass_of(&mut a, None).await.unwrap();
+    assert_eq!(read(&server, &file, Some(&next), 0).await.0, 200);
+}
+
+/// The same in a conversation of two for somebody whose account was suspended,
+/// or deleted. The other is told that the pass ended, and gets the next.
+#[tokio::test]
+async fn somebody_shut_out_opens_no_files_of_a_conversation_of_two() {
+    use moose_server::operator;
+    for deleted in [false, true] {
+        let (server, alice, mut a) = founded().await;
+        make_home_account(&server, &alice, "alice").await;
+        let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+        a.open_space(space).await.unwrap();
+        a.submit(found_conversation(&alice, pb::SpaceKind::Direct))
+            .await
+            .unwrap();
+        let bob = Person::new();
+        make_home_account(&server, &bob, "bob").await;
+        let entry = a.entry(alice.signer(), invite_for(b"for-bob", &bob)).await;
+        a.submit(entry).await.unwrap();
+        let mut b = Client::login(&server, &bob).await.0;
+        b.open_space(space).await.unwrap();
+        let entry = b.entry(bob.signer(), join(&bob, b"for-bob")).await;
+        b.submit(entry).await.unwrap();
+
+        let file = file_in(&server, space, b"a picture").await;
+        let kept = pass_of(&mut b, None).await.unwrap();
+        assert_eq!(read(&server, &file, Some(&kept), 0).await.0, 200);
+        if deleted {
+            let here = server.app.config.domain.clone();
+            operator::delete(&server.pool, &here, "bob", false)
+                .await
+                .unwrap();
+        } else {
+            operator::suspend(&server.pool, "bob").await.unwrap();
+        }
+        assert_eq!(read(&server, &file, Some(&kept), 0).await.0, 401);
+        assert!(b.closes().await, "his connection");
+        // She is told of it for the community and for the conversation.
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let number = a.event_where(|e| match e {
+                pb::event::Event::TokensEnded(t) => Some(t.number),
+                _ => None,
+            });
+            let within = std::time::Duration::from_secs(10);
+            let number = tokio::time::timeout(within, number).await.expect("told");
+            told.push((*a.frame_spaces.last().unwrap(), number));
+        }
+        let number = told[0].1;
+        assert_eq!(told, [(0, number), (space, number)]);
+        let next = pass_of(&mut a, None).await.unwrap();
+        assert_eq!(read(&server, &file, Some(&next), 0).await.0, 200);
+        let ready = a.open_space(space).await.unwrap();
+        assert_eq!(ready.tokens_ended, number);
+    }
 }
 
 type OldRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
