@@ -1,8 +1,8 @@
 //! What the person writes: queued, sent, deleted and given back.
 
 use crate::messages::{library, post_state};
-use crate::outbox::Outbox;
 use crate::outbox::queues::{Dropped, Recalled, Silenced};
+use crate::outbox::{Outbox, publishing};
 use crate::*;
 
 impl Engine {
@@ -615,8 +615,8 @@ impl Engine {
 
     /// Asks the server to take an upload of `size` sealed bytes for
     /// `channel`; `read_hash` is the SHA-256 of the file's read secret. In a
-    /// library, and nowhere else, it names the release `set` it is a file of
-    /// ([`Engine::open_set`]); `list` says it is the file that lists the
+    /// library, and nowhere else, it names the release `set` it is a file of,
+    /// as [`Event::SetOpened`] does; `list` says it is the file that lists the
     /// set's files. Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
     /// the handle returned.
     pub fn create_upload(
@@ -635,32 +635,70 @@ impl Engine {
     }
 
     /// Asks for a release set in the library `channel`, for a new version of
-    /// the item `thread` roots, or, where `adds_to` names a version, for files
-    /// to add to it. Answers [`Event::SetOpened`] or [`Event::SetRefused`]
-    /// with the handle returned.
-    pub fn open_set(&mut self, channel: Id, thread: u64, adds_to: u64) -> u64 {
-        let handle = self.outbox.new_handle();
-        let request = pb::OpenSet {
-            channel,
-            thread,
-            adds_to,
-        };
-        self.request(Pending::OpenSet { handle }, Request::OpenSet(request));
+    /// the item `thread` roots, or, where `adds_to` names a version of this
+    /// member's by its id and ref, for files to add to it. The files come to
+    /// `bytes`, sealed. Answers [`Event::SetOpened`] or [`Event::SetRefused`]
+    /// with the handle returned. Say before which account secret the version was
+    /// sent with ([`Engine::sent_with`]).
+    pub fn open_set(
+        &mut self,
+        channel: Id,
+        thread: u64,
+        adds_to: Option<(u64, [u8; 16])>,
+        bytes: u64,
+        now_ms: u64,
+    ) -> u64 {
+        self.set_time(now_ms);
+        let secrets = &self.keys.secrets;
+        let adds_to = adds_to.map(|version| {
+            let sent_with = self.outbox.sent_with(&[version]);
+            let with = sent_with.get(&version.0).and_then(|n| secrets.numbered(*n));
+            let secret = deletion::secret(with.unwrap_or(secrets.newest()), &version.1);
+            (version.0, secret)
+        });
+        let at = (channel, thread);
+        let handle = (self.outbox).open_set(secrets.newest(), at, adds_to, bytes);
         self.pump();
         handle
     }
 
     /// Asks for this member's unfinished sets in `channel`, answered by
-    /// [`Event::SetsRead`].
-    pub fn load_sets(&mut self, channel: Id) {
-        let request = pb::GetSets { channel };
-        self.request(Pending::Sets { channel }, Request::GetSets(request));
+    /// [`Event::SetsRead`]: first which sets there are, and then about those
+    /// that are theirs.
+    pub fn load_sets(&mut self, channel: Id, now_ms: u64) {
+        self.set_time(now_ms);
+        self.ask_sets(channel, Vec::new());
         self.pump();
     }
 
-    /// Gives up this member's unfinished `set` and its files.
-    pub fn drop_set(&mut self, set: Vec<u8>) {
-        self.request(Pending::DropSet, Request::DropSet(pb::DropSet { set }));
+    pub(crate) fn ask_sets(&mut self, channel: Id, own: Vec<pb::OwnSet>) {
+        let request = pb::GetSets {
+            channel,
+            pass: None,
+            own: own.clone(),
+        };
+        self.request(Pending::Sets { channel, own }, Request::GetSets(request));
+    }
+
+    /// Gives up this member's unfinished `set` in `channel` and its files, or
+    /// those of them in `blobs` alone. Answered by [`Event::SetDropped`].
+    pub fn drop_set(&mut self, channel: Id, set: &[u8], blobs: Vec<Vec<u8>>, now_ms: u64) {
+        self.set_time(now_ms);
+        let Some((id, secret)) = publishing::of_key(set) else {
+            return;
+        };
+        if blobs.is_empty() {
+            self.outbox.set_dropped(&mut self.out, set);
+        }
+        let request = pb::DropSet {
+            set: id,
+            channel,
+            secret,
+            pass: None,
+            blobs,
+        };
+        let pending = Pending::DropSet { set: set.to_vec() };
+        self.request(pending, Request::DropSet(request));
         self.pump();
     }
 

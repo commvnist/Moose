@@ -7,7 +7,7 @@
 //! entries are only decoded here.
 
 use crate::manage::bot_of_card;
-use moose_core::community::{EVERYONE, MESSAGE_TIMER, decode_entry, invite_named};
+use moose_core::community::{EVERYONE, Hash, MESSAGE_TIMER, decode_entry, invite_named};
 use moose_core::names::{Field, NamesKeys, show};
 use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
@@ -60,6 +60,10 @@ struct Then {
     called: HashMap<Vec<u8>, String>,
     /// When each entry was made.
     made: HashMap<u64, u64>,
+    /// What is said in place of everything about a channel or category that
+    /// the reader can't see, or that was deleted before they could.
+    hidden: HashMap<u64, &'static str>,
+    channel_of_webhook: HashMap<u64, u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -70,6 +74,9 @@ enum Who {
 
 impl Then {
     fn name(&self, id: u64, gone: &str) -> Part {
+        if let Some(words) = self.hidden.get(&id) {
+            return say(words);
+        }
         self.named
             .get(&id)
             .map_or_else(|| Text(gone.to_owned()), |n| Name(n.clone()))
@@ -90,6 +97,74 @@ impl Then {
             ""
         };
         self.named.insert(id, format!("{sign}{name}"));
+    }
+}
+
+/// What the log's channels and categories are to the reader: whether they see
+/// each, or `None` for one deleted since.
+pub type Sees<'a> = &'a dyn Fn(u64) -> Option<bool>;
+
+/// The channels and categories of which the reader is told only that they
+/// changed. Of one deleted since they are told as far as a name of it came
+/// here while they saw it.
+fn hidden(log: &[Signed], keys: &NamesKeys, sees: Sees<'_>) -> HashMap<u64, &'static str> {
+    let (mut made, mut read) = (HashMap::new(), BTreeSet::new());
+    for entry in log.iter().filter_map(|signed| decode_entry(&signed.body)) {
+        let (place, hash, words) = match &entry.change {
+            Some(Change::CreateChannel(c)) => (entry.sequence, &c.name_hash, CHANNEL_WORDS),
+            Some(Change::CreateCategory(c)) => (entry.sequence, &c.name_hash, CATEGORY_WORDS),
+            Some(Change::EditChannel(c)) if c.name.is_some() => {
+                let Some(hash) = &c.name_hash else { continue };
+                (c.channel, hash, CHANNEL_WORDS)
+            }
+            Some(Change::EditCategory(c)) if c.name.is_some() => {
+                let Some(hash) = &c.name_hash else { continue };
+                (c.category, hash, CATEGORY_WORDS)
+            }
+            _ => continue,
+        };
+        if place == entry.sequence {
+            made.insert(place, words);
+        }
+        let held = |hash| keys.sealed_at(place, &hash).is_some();
+        if hash.is_empty() || Hash::try_from(hash.as_slice()).is_ok_and(held) {
+            read.insert(place);
+        }
+    }
+    let words = made.into_iter().filter_map(|(place, (unseen, gone))| {
+        let words = match sees(place) {
+            Some(true) => return None,
+            Some(false) => unseen,
+            None if read.contains(&place) => return None,
+            None => gone,
+        };
+        Some((place, words))
+    });
+    words.collect()
+}
+
+const CHANNEL_WORDS: (&str, &str) = ("a channel you can't see", "a channel that is gone now");
+const CATEGORY_WORDS: (&str, &str) = ("a category you can't see", "a category that is gone now");
+
+/// The channel or category that `change`, made by entry `sequence`, is about.
+fn place_of(then: &Then, sequence: u64, change: &Change) -> Option<u64> {
+    use set_overwrite::Target::{Category, Channel};
+    let of_webhook = |webhook| then.channel_of_webhook.get(webhook).copied();
+    match change {
+        Change::CreateChannel(_) | Change::CreateCategory(_) => Some(sequence),
+        Change::EditChannel(c) => Some(c.channel),
+        Change::DeleteChannel(c) => Some(c.channel),
+        Change::EditCategory(c) => Some(c.category),
+        Change::DeleteCategory(c) => Some(c.category),
+        Change::SetOverwrite(c) => match c.target {
+            Some(Channel(id) | Category(id)) => Some(id),
+            None => None,
+        },
+        Change::DeleteMessage(c) => Some(c.channel),
+        Change::CreateWebhook(c) => Some(c.channel),
+        Change::RotateWebhook(c) => of_webhook(&c.webhook),
+        Change::DeleteWebhook(c) => of_webhook(&c.webhook),
+        _ => None,
     }
 }
 
@@ -149,8 +224,14 @@ fn hex(bytes: &[u8]) -> String {
 /// `kind` is "people", "channels", "roles", "messages",
 /// "community" or "devices"; a part is a string, or `{name}`, `{member}`
 /// (hex), `{permissions}`, `{until}` or `{seconds}`.
-pub fn read(log: &[Signed], keys: &NamesKeys, query: &Query) -> Value {
-    let mut then = Then::default();
+///
+/// Of a channel or category the reader doesn't see (`sees`) a line says only
+/// that it changed, by whom and when.
+pub fn read(log: &[Signed], keys: &NamesKeys, sees: Sees<'_>, query: &Query) -> Value {
+    let mut then = Then {
+        hidden: hidden(log, keys, sees),
+        ..Then::default()
+    };
     let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
     for signed in log {
@@ -185,6 +266,8 @@ pub fn read(log: &[Signed], keys: &NamesKeys, query: &Query) -> Value {
             }
             _ => false,
         };
+        let place = place_of(&then, entry.sequence, &change);
+        let hidden = place.and_then(|place| then.hidden.get(&place).copied());
         let mut line = describe(
             &mut then,
             keys,
@@ -193,6 +276,9 @@ pub fn read(log: &[Signed], keys: &NamesKeys, query: &Query) -> Value {
             entry.created_at,
             change,
         );
+        if let Some(words) = hidden {
+            line = self::line("channels", vec![say("changed "), say(words)]);
+        }
         if again {
             line.parts = vec![say("made a new key for names")];
         } else if names_key {
@@ -278,6 +364,9 @@ fn describe(
     change: Change,
 ) -> Line {
     let text = |field, plain: &str, sealed: &[u8]| show(keys, field, plain, sealed);
+    let text_at = |field, plain: &str, place, hash: &[u8]| {
+        keys.show_at(field, plain, place, Hash::try_from(hash).ok().as_ref())
+    };
     match change {
         Change::Found(c) => {
             if let Some(everyone) = c.everyone {
@@ -398,7 +487,7 @@ fn describe(
             )
         }
         Change::CreateCategory(c) => {
-            let name = text(Field::CategoryName, &c.name, &c.sealed_name);
+            let name = text_at(Field::CategoryName, &c.name, sequence, &c.name_hash);
             then.named.insert(sequence, name.clone());
             line("channels", vec![say("made the category "), Name(name)])
         }
@@ -406,8 +495,8 @@ fn describe(
             let was = then.name(c.category, "a category");
             match c.name {
                 Some(name) => {
-                    let sealed = c.sealed_name.unwrap_or_default();
-                    let name = text(Field::CategoryName, &name, &sealed);
+                    let hash = c.name_hash.unwrap_or_default();
+                    let name = text_at(Field::CategoryName, &name, c.category, &hash);
                     then.named.insert(c.category, name.clone());
                     line(
                         "channels",
@@ -433,7 +522,7 @@ fn describe(
             if c.category != 0 {
                 then.category_of.insert(sequence, c.category);
             }
-            let name = text(Field::ChannelName, &c.name, &c.sealed_name);
+            let name = text_at(Field::ChannelName, &c.name, sequence, &c.name_hash);
             then.name_channel(sequence, name);
             let kind = match (voice, c.forum, c.library) {
                 (true, ..) => "made the voice channel ",
@@ -447,16 +536,17 @@ fn describe(
             let was = then.name(c.channel, "a channel");
             let mut said = Vec::new();
             if let Some(name) = &c.name {
-                let sealed = c.sealed_name.unwrap_or_default();
-                then.name_channel(c.channel, text(Field::ChannelName, name, &sealed));
+                let hash = c.name_hash.unwrap_or_default();
+                let name = text_at(Field::ChannelName, name, c.channel, &hash);
+                then.name_channel(c.channel, name);
                 said.push(vec![
                     say("renamed it to "),
                     then.name(c.channel, "a channel"),
                 ]);
             }
             if let Some(topic) = &c.topic {
-                let sealed = c.sealed_topic.unwrap_or_default();
-                let topic = text(Field::ChannelTopic, topic, &sealed);
+                let hash = c.topic_hash.unwrap_or_default();
+                let topic = text_at(Field::ChannelTopic, topic, c.channel, &hash);
                 said.push(if topic.is_empty() {
                     vec![say("took away its topic")]
                 } else {
@@ -482,7 +572,10 @@ fn describe(
                 Some(category) => {
                     then.category_of.insert(c.channel, category);
                     said.push(vec![
-                        say("moved it to the category "),
+                        say(match then.hidden.contains_key(&category) {
+                            true => "moved it to ",
+                            false => "moved it to the category ",
+                        }),
                         then.name(category, "a category"),
                     ]);
                 }
@@ -715,14 +808,14 @@ fn describe(
         }
         Change::Kick(c) => {
             then.roles_of.remove(&c.member);
-            let reason = text(Field::Reason, &c.reason, &c.sealed_reason);
+            let reason = text_at(Field::Reason, &c.reason, sequence, &c.reason_hash);
             line("people", vec![say("removed "), Member(c.member.clone())])
                 .about(&c.member)
                 .because(reason)
         }
         Change::Ban(c) => {
             then.roles_of.remove(&c.member);
-            let reason = text(Field::BanReason, &c.reason, &c.sealed_reason);
+            let reason = text_at(Field::BanReason, &c.reason, sequence, &c.reason_hash);
             let mut said = vec![say("banned "), Member(c.member.clone())];
             if c.suspend {
                 said.push(say(" and suspended their account"));
@@ -749,7 +842,7 @@ fn describe(
                     Part::Until(c.until),
                 ]
             };
-            let reason = text(Field::Reason, &c.reason, &c.sealed_reason);
+            let reason = text_at(Field::Reason, &c.reason, sequence, &c.reason_hash);
             line("people", parts).about(&c.member).because(reason)
         }
         Change::SetNickname(c) => {
@@ -801,6 +894,7 @@ fn describe(
         .about(&c.bot),
         Change::CreateWebhook(c) => {
             then.named.insert(sequence, c.name.clone());
+            then.channel_of_webhook.insert(sequence, c.channel);
             line(
                 "community",
                 vec![
@@ -844,6 +938,14 @@ mod tests {
 
     /// Each entry as "kind: sentence (reason)", newest first.
     fn sentences(changes: Vec<([u8; 32], Change)>, query: &Query) -> Vec<String> {
+        sentences_seen(changes, &|_| Some(true), query)
+    }
+
+    fn sentences_seen(
+        changes: Vec<([u8; 32], Change)>,
+        sees: Sees<'_>,
+        query: &Query,
+    ) -> Vec<String> {
         let log: Vec<Signed> = (0..)
             .zip(changes)
             .map(|(sequence, (author, change))| Signed {
@@ -858,7 +960,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let read = read(&log, &NamesKeys::default(), query);
+        let read = read(&log, &NamesKeys::default(), sees, query);
         let entries = read["entries"].as_array().unwrap().iter();
         entries
             .map(|e| {
@@ -1069,6 +1171,100 @@ mod tests {
     }
 
     #[test]
+    fn of_a_channel_the_reader_cannot_see_only_that_it_changed_is_told() {
+        let category = pb::CreateCategory {
+            name: "board".into(),
+            ..Default::default()
+        };
+        let channel = |name: &str, category| pb::CreateChannel {
+            name: name.into(),
+            category,
+            ..Default::default()
+        };
+        // Deleted since, and its name never came here.
+        let gone = pb::CreateChannel {
+            name_hash: vec![5; 32],
+            ..channel("…", 0)
+        };
+        let overwrite = pb::SetOverwrite {
+            target: Some(set_overwrite::Target::Channel(1)),
+            subject: Some(set_overwrite::Subject::Member(BEN.to_vec())),
+            allow: Permissions::VIEW_CHANNEL.0,
+            deny: 0,
+        };
+        let webhook = pb::CreateWebhook {
+            channel: 1,
+            name: "payroll".into(),
+            ..Default::default()
+        };
+        let renamed = pb::EditChannel {
+            channel: 1,
+            name: Some("firings".into()),
+            topic: Some("who next".into()),
+            ..Default::default()
+        };
+        let moved = pb::EditChannel {
+            channel: 2,
+            category: Some(0),
+            ..Default::default()
+        };
+        let moved_in = pb::EditChannel {
+            channel: 2,
+            category: Some(3),
+            ..Default::default()
+        };
+        let changes = vec![
+            (ANA, Change::Leave(pb::Leave {})),
+            (ANA, Change::CreateChannel(channel("salaries", 0))),
+            (ANA, Change::CreateChannel(channel("plans", 0))),
+            (ANA, Change::CreateCategory(category)),
+            (ANA, Change::SetOverwrite(overwrite)),
+            (ANA, Change::EditChannel(renamed)),
+            (ANA, Change::CreateWebhook(webhook)),
+            (ANA, Change::DeleteWebhook(pb::DeleteWebhook { webhook: 6 })),
+            (ANA, Change::EditChannel(moved_in)),
+            (ANA, Change::EditChannel(moved)),
+            (ANA, Change::CreateChannel(gone)),
+            (
+                ANA,
+                Change::DeleteChannel(pb::DeleteChannel { channel: 10 }),
+            ),
+        ];
+        let sees = |place| match place {
+            1 | 3 => Some(false),
+            10 => None,
+            _ => Some(true),
+        };
+        let all = |person| Query {
+            person,
+            kind: None,
+            limit: 50,
+        };
+        let unseen = "channels: changed a channel you can't see";
+        let gone = "channels: changed a channel that is gone now";
+        assert_eq!(
+            sentences_seen(changes.clone(), &sees, &all(None)),
+            [
+                gone,
+                gone,
+                "channels: changed #plans: moved it out of its category",
+                "channels: changed #plans: moved it to a category you can't see",
+                unseen,
+                unseen,
+                unseen,
+                unseen,
+                "channels: changed a category you can't see",
+                "channels: made the channel #plans",
+                unseen,
+                "people: left",
+            ]
+        );
+        // Nor is a person it was opened to found by it.
+        let bens = sentences_seen(changes, &sees, &all(Some(hex(&BEN))));
+        assert!(bens.is_empty(), "{bens:?}");
+    }
+
+    #[test]
     fn a_new_names_key_is_told_with_who_made_it() {
         let mut entry = CommunityEntry {
             author: ANA.to_vec(),
@@ -1089,7 +1285,7 @@ mod tests {
                 kind: None,
                 limit: 9,
             };
-            read(&log, &NamesKeys::default(), &query)["entries"][0].take()
+            read(&log, &NamesKeys::default(), &|_| Some(true), &query)["entries"][0].take()
         };
         assert_eq!(said(None)["parts"].as_array().unwrap().len(), 2);
         let line = said(Some(pb::NamesKeyStep::default()));
@@ -1125,7 +1321,7 @@ mod tests {
             kind: None,
             limit: 9,
         };
-        let told = read(&log, &NamesKeys::default(), &query);
+        let told = read(&log, &NamesKeys::default(), &|_| Some(true), &query);
         let lines = told["entries"].as_array().unwrap();
         let first = |line: &Value| line["parts"][0].as_str().unwrap().to_owned();
         let said: Vec<String> = lines.iter().map(first).collect();

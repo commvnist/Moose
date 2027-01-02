@@ -1,5 +1,7 @@
 //! One entry: how it is signed and read, and what goes with it.
 
+use moose_identity::proof::day_of;
+
 use super::*;
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -185,7 +187,8 @@ pub fn sign_approved(
 }
 
 /// The entry that founds a conversation of masks, approved by the founder's
-/// root. It has no hash to name yet, and is the only one that lacks it.
+/// root and dated to the day of `created_at`. It has no hash to name yet, and is
+/// the only one that lacks it.
 pub fn sign_founding(
     author: Signer<'_>,
     root: &SigningKey,
@@ -195,7 +198,7 @@ pub fn sign_founding(
     let entry = CommunityEntry {
         author: author.account.to_vec(),
         device: author.device.public().to_vec(),
-        created_at,
+        created_at: day_of(created_at),
         approver: root.public().to_vec(),
         change: Some(PbChange::Found(found)),
         ..Default::default()

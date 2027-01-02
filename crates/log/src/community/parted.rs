@@ -68,6 +68,7 @@ impl Community {
     /// What was taken away or decided here since `base`, the last state both
     /// records hold, and isn't so in `theirs` at `now`.
     pub fn lacked_by(&self, theirs: &Self, base: &Self, now: u64) -> Vec<Lack> {
+        let now = self.by_day(now);
         let mut lacks = Vec::new();
         self.people_lacked_by(theirs, base, now, &mut lacks);
         self.rights_lacked_by(theirs, base, &mut lacks);
@@ -159,12 +160,12 @@ impl Community {
     }
 
     fn ban_of(&self, key: &PublicKey) -> pb::Ban {
-        let sealed = self.sealed_ban_reasons.get(key).cloned();
+        let hash = self.ban_reason(key).map(|(_, hash)| hash.to_vec());
         pb::Ban {
             suspend: false,
             member: key.to_vec(),
             reason: self.bans.get(key).cloned().unwrap_or_default(),
-            sealed_reason: sealed.unwrap_or_default(),
+            reason_hash: hash.unwrap_or_default(),
         }
     }
 

@@ -102,8 +102,6 @@ export class NoticesService {
     const list = saved!.inThreads ?? [];
     if (list.at(-1) === key) return;
     saved!.inThreads = [...list.filter((other) => other !== key), key].slice(-IN_THREADS);
-    const c = connAt(place);
-    if (c) this.wakeDue(c.host, c, false);
   }
 
   /// Whether replies in the thread `root` count as mentions: as chosen for
@@ -145,7 +143,7 @@ export class NoticesService {
     if (view && !conversation && m.sender === view.me) {
       const channel = view.community?.channels.find((c) => c.id === m.channel);
       if (m.thread) this.keepThread(place, m.channel, m.thread.id);
-      // A library's item is followed by who made it, also with the app closed.
+      // A library's item is followed by who made it.
       else if (channel?.library) this.keepThread(place, m.channel, m.id);
     }
     if (this.host.dnd()) return;
@@ -245,8 +243,7 @@ export class NoticesService {
     if (!account?.notify || !k.session || !k.screen.view) return;
     let wanted: WantedTag[] = [];
     if (this.pushes() && !k.screen.view.removed) {
-      const libraries = new Set(k.screen.view.community?.channels.filter((c) => c.library).map((c) => c.id));
-      const choice = wakeChoice(account.places ?? [], account.inThreads ?? [], libraries, place, this.levelOf(place, conversation), Date.now());
+      const choice = wakeChoice(account.places ?? [], place, this.levelOf(place, conversation), Date.now());
       const all = k.session.wake_tags(JSON.stringify(choice), Date.now());
       // Not known yet: what was left before stays.
       if (all === undefined) return;

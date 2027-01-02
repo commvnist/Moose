@@ -383,6 +383,17 @@ impl Community {
         time: u64,
     ) -> Result<Self, EntryError> {
         let mut after = self.clone();
+        after.make(author, change, time)?;
+        Ok(after)
+    }
+
+    /// Makes `change` as [`Self::with_change`] says, here.
+    pub(super) fn make(
+        &mut self,
+        author: &PublicKey,
+        change: &PbChange,
+        time: u64,
+    ) -> Result<(), EntryError> {
         let context = Context {
             author: *author,
             // Nobody signed it yet.
@@ -392,14 +403,22 @@ impl Community {
             approver: None,
             brings: self.brings(author, change, time)?,
         };
-        after.change(&context, change.clone())?;
-        Ok(after)
+        self.change(&context, change.clone())?;
+        Ok(())
+    }
+
+    /// Whether the time of `invite` is over at `now`. Among masks it works through
+    /// the whole day that it names.
+    pub fn is_late(&self, invite: &Invite, now: u64) -> bool {
+        invite.expires_at != 0 && self.by_day(now) > invite.expires_at
     }
 
     /// Whether whoever made `invite` was removed or banned from this
     /// community since: it lets nobody in then. A group's invites name who
-    /// they are for, whom its owner keeps out apart from who asked them in.
+    /// they are for, whom its owner keeps out apart from who asked them in; but
+    /// not where the members go by masks, and there the replay refuses it too.
     pub fn maker_out(&self, invite: &Invite) -> bool {
-        !self.is_conversation() && (invite.maker_removed || self.bans.contains_key(&invite.creator))
+        (self.masks.is_some() || !self.is_conversation())
+            && (invite.maker_removed || self.bans.contains_key(&invite.creator))
     }
 }

@@ -62,6 +62,7 @@ fn requests(batches: &[Batch], inputs: &Blinded) -> Vec<Request> {
     let request = |some: &[Batch]| {
         Request::GetSendTokens(pb::GetSendTokens {
             batches: some.iter().map(batch).collect(),
+            places: vec![],
         })
     };
     batches.chunks(BATCHES).map(request).collect()
@@ -112,6 +113,7 @@ fn an_hour_of_tokens_is_small_on_the_wire() {
             ended: 1,
             period: 500_000,
             batches: some.iter().map(batch).collect(),
+            places: vec![],
         }))
     });
     let answered: usize = answers.sum();

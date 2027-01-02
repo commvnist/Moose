@@ -2,6 +2,7 @@
 //! construction, and the changes those tests write into it.
 
 use moose_crypto::keys::{PublicKey, Purpose, Signer, SigningKey};
+use moose_identity::proof::{DAY, day_of};
 pub use moose_identity::testing::Person;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
@@ -81,7 +82,7 @@ impl Log {
     pub fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
         let asks = self
             .state
-            .needs_second(&author.id(), &change, self.time + 10);
+            .would_need_second(&author.id(), &change, self.time + 10);
         let way = asks.then_some(&author.password);
         self.try_with(author, way, change)
     }
@@ -178,8 +179,8 @@ pub fn channel(name: &str, category: Id) -> PbChange {
     PbChange::CreateChannel(pb::CreateChannel {
         forum: false,
         library: false,
-        sealed_name: Default::default(),
-        sealed_topic: Default::default(),
+        name_hash: Default::default(),
+        topic_hash: Default::default(),
         kind: pb::ChannelKind::Text as i32,
         name: name.into(),
         category,
@@ -199,7 +200,7 @@ pub fn kick(member: &Person) -> PbChange {
 pub fn ban(member: &Person) -> PbChange {
     PbChange::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: member.id().to_vec(),
         reason: String::new(),
     })
@@ -296,6 +297,11 @@ impl Masked {
     }
 }
 
+/// The code of the invite for `who` after `others`.
+fn code(who: &PublicKey, others: usize) -> Vec<u8> {
+    [who.to_vec(), others.to_be_bytes().to_vec()].concat()
+}
+
 /// As long as the shortest sealed proof, and nothing in it.
 pub fn no_proof() -> Vec<u8> {
     vec![0; 8 + 24 + 1024 + 16]
@@ -358,7 +364,7 @@ impl Log {
             root.map(|root| (root, &self.state.root_hash)),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
-            self.time,
+            self.state.dated(self.time),
             change,
             None,
         )
@@ -384,19 +390,27 @@ impl Log {
         Masked::listing(space, mask, key, no_proof())
     }
 
+    /// `who`'s proof of the code of the last invite, by [`Self::joining`], if they
+    /// join next.
+    pub fn code_proof(&self, who: &PublicKey) -> Vec<u8> {
+        let (root, head) = (self.state.root_hash, self.state.head_hash);
+        invite_proof(&code(who, self.state.invites.len() - 1), &root, who, &head)
+    }
+
     /// An invite by `inviter`, and the join by it that is next.
     pub fn joining(&mut self, inviter: &Masked, who: &Masked) -> PbChange {
-        let code = SigningKey::generate().public().to_vec();
+        let code = code(&who.mask, self.state.invites.len());
         let invite = PbChange::CreateInvite(pb::CreateInvite {
             code_hash: invite_code_hash(&code).to_vec(),
             code_key: invite_code_key(&code).public().to_vec(),
+            expires_at: day_of(self.time) + 7 * DAY,
+            max_uses: 1,
             ..Default::default()
         });
         self.try_masked(&inviter.mask, &inviter.key, None, invite)
             .unwrap();
-        let (root, head) = (self.state.root_hash, self.state.head_hash);
         PbChange::Join(pb::Join {
-            code_proof: invite_proof(&code, &root, &who.mask, &head),
+            code_proof: self.code_proof(&who.mask),
             code_hash: invite_code_hash(&code).to_vec(),
             root: who.mask.to_vec(),
             devices: vec![self.listing(&who.mask, &who.key)],

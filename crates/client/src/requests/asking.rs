@@ -40,6 +40,7 @@ fn question(pending: &Pending, request: &Request) -> Option<(Vec<u8>, u64)> {
         Request::PublishKeyPackages(_) => Some(of(PACKAGES, 0)),
         Request::GetHistory(_)
         | Request::GetEntries(_)
+        | Request::GetNames(_)
         | Request::GetCommits(_)
         | Request::GetWelcome(_)
         | Request::GetSegments(_)

@@ -299,6 +299,7 @@ export type EngineEvent =
   | { type: "uploadRefused"; handle: number; message: string }
   | { type: "setOpened"; handle: number; set: string; room: number }
   | { type: "setRefused"; handle: number; why: string }
+  | { type: "setDropped"; set: string }
   | { type: "setsRead"; channel: number; sets: { set: string; thread: number; addsTo: number; openedAt: number; files: { blob: string; size: number; complete: boolean }[] }[] }
   /// `unsent`: the message given up, where one was.
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }

@@ -43,7 +43,7 @@ pub const MIN_PLAIN: usize = 32;
 /// of steps as long as they get, in an entry of the largest size.
 pub const PROOF_PLAIN: [usize; 5] = [1024, 4 * 1024, 16 * 1024, 64 * 1024, 120 * 1024];
 /// The longest name of a person, in characters.
-pub const MAX_OWN_NAME: usize = 32;
+pub const MAX_OWN_NAME: usize = moose_identity::proof::MAX_NAME;
 /// What a person's name is padded to, whatever its length: room for the
 /// longest, of four bytes a character, and its length.
 const OWN_NAME_PLAIN: usize = 4 + 4 * MAX_OWN_NAME;
@@ -111,6 +111,17 @@ pub fn check(key: &NamesKey) -> Check {
         .chain_update(key)
         .finalize();
     digest[..CHECK].try_into().expect("8 of 32 bytes")
+}
+
+/// What an entry holds of a sealed name that travels beside it. The seal's
+/// random nonce goes into it too, so it tells neither a name that somebody
+/// guesses nor that two names are the same.
+pub fn hash_of(sealed: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"moose.v1 sealed-name")
+        .chain_update(sealed)
+        .finalize()
+        .into()
 }
 
 /// The kind of field a sealed value fills, bound into its seal.

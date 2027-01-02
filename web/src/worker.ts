@@ -222,6 +222,7 @@ import { nameOf, setVerified, contacts, contactKey } from "./worker/verifying";
 import { setupLinkWorks, signupOpen } from "./worker/openSignUp";
 import { noteCode, ownCode, ownLogin, ticketByPassword, type PasswordMade } from "./worker/password";
 import { isOpenedBy, isVaultKeyOf, isVaultOwn, openVault, ownVault, saveItem, sealItems, vaultOf } from "./worker/vault";
+import { newKey, notTheKey, tendNewKey } from "./worker/newKey";
 import { lastRenewalItem, look as lookAtRenewal, makeAgain, renewAccount, renewalDue, secretsItem, startRenewals, vaultKeyHash } from "./worker/renewal";
 import {
   addressOf,
@@ -245,7 +246,7 @@ import {
 } from "./worker/account";
 import { authed, enterHere, nameTyped, signInGoOn, signInPassword, signInRecovery, signInRenew, signInsHere, signInStop, startSignIns, unsigned } from "./worker/signIn";
 import { linkAccept, linkCancel, linkCode, linkConfirm, linkDecline, linkFinish, linkKept, linkStart, linkUse, startLinking } from "./worker/linking";
-import { accountChange, deletionBy, homeAnswered, lastUses, noticesAreDue, noticesSeen, notMine, readNotices } from "./worker/devices";
+import { accountChange, deletionBy, goWith, homeAnswered, lastUses, noticesAreDue, noticesSeen, notMine, readNotices } from "./worker/devices";
 import { wayAnswered, withWay, type Opens } from "./worker/grave";
 import { SearchService } from "./worker/search";
 import { NoticesService } from "./worker/notices";
@@ -2010,7 +2011,7 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "uploadRefused":
         fileSvc.uploadAnswered(c.host, event);
         break;
-      case "setOpened": case "setRefused": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
+      case "setOpened": case "setRefused": case "setDropped": case "setsRead": case "headlinesRead": publishingSvc.heard(c.host, event); break;
       case "message":
         {
           const kept = received(c.host, c, event);
@@ -6649,6 +6650,7 @@ function homeScreen(): HomeScreen | null {
     passwordChanged: accountChange(saved, "password"),
     newSignIns: accountChange(saved, "sign-in"),
     renewalDue: renewalDue(),
+    newKey: newKey(saved) ?? undefined,
     newCode: saved.newCode === true,
     listsChangedAt,
     listsFrom: saved.listsFrom ?? null,
@@ -7832,7 +7834,8 @@ function accountMoved(before: AccountInfo, now: AccountInfo) {
   if (before.vaultId !== now.vaultId) void readVault();
   if (now.all.some((d) => d.gone) || before.devices.length !== now.devices.length) void tendKey();
   void lookAtStarts();
-  if (before.ways.recovery !== now.ways.recovery) void changeCopies((kept) => kept).catch(copyFailed);
+  tendNewKey(keyTurned, before.byPassword?.key !== now.byPassword?.key);
+  if (before.ways.recovery !== now.ways.recovery) keyTurned();
 }
 
 /// This device was taken off the account, or its person deleted that:
@@ -8593,6 +8596,7 @@ function copyEnds(told = false) {
 }
 
 function copyEndUntold(): boolean {
+  if (ownInfo(saved!).waiting) return false;
   return copyEnded()?.told === false && !showsRecovery() && recoverySays() !== "held";
 }
 
@@ -8644,12 +8648,17 @@ async function changeCopies(change: (kept: RecoveryCopy[]) => RecoveryCopy[]): P
   });
 }
 
-/// Reads the copies, for what is shown before the home is asked of them.
+/// Another recovery key counts from now on.
+const keyTurned = () => void changeCopies((kept) => kept).catch(copyFailed);
+
+/// Reads the copies, for what is shown before the home is asked of them. An app
+/// that ended before it kept one of a new key never shows that key again.
 async function copiesHere(): Promise<void> {
   const { deviceSeed } = keysOf(saved!);
   const recovery = recoveryNow();
   const kept = recoverySays() === "held" ? null : await globalStore().recoveryCopies();
   copies = ((kept && (await openCopies(kept, deviceSeed))) ?? []).filter((c) => c.recovery === recovery);
+  if (copies.length === 0 && recoverySays() === "unsaved") copyEnds();
 }
 
 /// Reads the copies, and asks the home which password the account has: the
@@ -8740,20 +8749,20 @@ function saidHeld() {
 const recoveryNow = () => ownInfo(saved!).ways.recovery ?? "";
 
 /// For the screen: when to ask whether the key is still at hand. Not while it
-/// is here unsaved, which is asked for by itself.
+/// is here unsaved, which is asked for by itself, nor while a new one waits.
 function keyAsk(): { keyAskAt: number } | null {
-  const at = showsRecovery() ? null : keyAskAt(saved?.keyasks ?? [], recoveryNow());
+  const at = showsRecovery() || ownInfo(saved!).waiting ? null : keyAskAt(saved?.keyasks ?? [], recoveryNow());
   return at === null ? null : { keyAskAt: at };
 }
 
 /// How often the account said that it still has the key it has now.
 const timesAsked = () => saved?.keyasks?.find((e) => e.of === recoveryNow())?.times ?? 0;
 
-/// Notes that the account showed just now that it has its recovery key.
-async function noteKeyShown(times: number) {
+/// Notes that the account showed just now that it has its recovery key `of`.
+async function noteKeyShown(times: number, of = recoveryNow()) {
   if (!saved) return;
   const kept = JSON.stringify(saved.keyasks ?? []);
-  saved.keyasks = JSON.parse(mark_entry(kept, "id", "asked", true, Date.now(), JSON.stringify({ of: recoveryNow(), times }))) as KeyAskEntry[];
+  saved.keyasks = JSON.parse(mark_entry(kept, "id", "asked", true, Date.now(), JSON.stringify({ of, times }))) as KeyAskEntry[];
   await persist();
   void syncVault("keyasks");
 }
@@ -8800,7 +8809,7 @@ async function typedRecovery(shown = showsRecovery()) {
 async function checkRecovery(typed: string) {
   if ((await lookAtHome()) === "away") throw new Problem(NOT_REACHED);
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to check your recovery key.");
-  if (!isRecoveryKey(typed.trim())) throw new Problem("That isn't your recovery key.");
+  if (!isRecoveryKey(typed.trim())) throw new Problem(notTheKey(ownInfo(saved), typed.trim()));
   const { wraps } = await vaultOf(saved.token);
   const opens = () => {
     try {
@@ -8860,14 +8869,24 @@ startRenewals({
   },
 });
 
-/// Renews the account as the page asked.
-async function renew(ask: NewAccess) {
+/// Renews the account as the page asked. Answers from when a new recovery key
+/// counts where it waits.
+async function renew(ask: NewAccess): Promise<number | null> {
   if (!saved?.token) throw new Problem("Sign in again on this device first.");
   const problem = ask.next ? await passwordProblem(ask.next, ownNames(saved)) : null;
   if (problem) throw new Problem(problem);
   const shown = showsRecovery();
   await renewAccount(ask);
-  if (!saved) return;
+  if (!saved) return null;
+  const { waiting } = ownInfo(saved);
+  if (ask.recovery && waiting && waiting.key === way_public(undefined, ask.recovery.fresh)) {
+    // The one before counts on, with what is known of it.
+    saved.newKey = { of: waiting.key, at: Date.now(), held: true };
+    await persist();
+    await noteKeyShown(0, waiting.key);
+    push();
+    return waiting.due;
+  }
   if (ask.recovery) {
     // The person showed that they saved it before it was sent.
     dropRecovery();
@@ -8875,6 +8894,7 @@ async function renew(ask: NewAccess) {
     await changeCopies(() => []).catch(copyFailed);
     await noteKeyShown(0);
   } else if ("recovery" in ask.way) await typedRecovery(shown);
+  return null;
 }
 
 /// This account's id.
@@ -8921,6 +8941,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   whoAmI(state);
   await persist();
   void tendKey();
+  tendNewKey(keyTurned);
   open();
   // No state saved before this one holds a text still to be sent.
   opened = true;
@@ -9201,6 +9222,7 @@ function atWork() {
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
+  tendNewKey(keyTurned);
   void lookAtCopies().catch(copyFailed);
   void tendKey();
   // Not in the way of what the start reads and writes.
@@ -10292,8 +10314,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "renew":
-      await renew(request.ask);
-      return null;
+      return renew(request.ask);
     case "newRecoveryKey":
       return new_recovery_key();
     case "newCodeSeen":
@@ -10312,6 +10333,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "notMine":
       return notMine(request.ids);
+    case "goesWith":
+      return goWith([request.device]);
     case "lastUses":
       return lastUses();
     case "act": {

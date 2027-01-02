@@ -1,6 +1,7 @@
 //! A connection's frames: what comes in, what each answers, and what goes
 //! when the connection ends.
 
+use crate::requests::by_pass;
 use crate::*;
 
 impl Engine {
@@ -9,12 +10,12 @@ impl Engine {
     pub fn disconnected(&mut self) {
         // An upload or a set asked for and not yet answered never will be.
         let mut lost = self.outbox.uploads_dropped();
-        let sets: Vec<u64> = (self.out.requests.pending_requests())
-            .filter_map(|pending| match pending {
-                Pending::OpenSet { handle } => Some(*handle),
-                _ => None,
-            })
-            .collect();
+        let asked = (self.out.requests.pending_requests()).filter_map(|pending| match pending {
+            Pending::OpenSet { opening } => Some(opening.handle()),
+            _ => None,
+        });
+        let mut sets: Vec<u64> = asked.collect();
+        sets.extend(self.outbox.openings_dropped());
         for handle in sets {
             self.out.tell(Event::SetRefused {
                 handle,
@@ -138,14 +139,18 @@ impl Engine {
                     }
                     pending => (pending, request),
                 };
-                if matches!(request, Request::GetHistory(_)) {
+                if by_pass(&request).is_some() {
                     self.outbox.read_answered();
+                    // An upload's own tokens may be what was refused: it is
+                    // paid for anew.
+                    let pays = matches!(request, Request::CreateUpload(_));
                     let refused = match &r.result {
+                        Some(Reply::Error(e)) if pays => e.code() == ErrorCode::StaleToken,
                         Some(Reply::Error(e)) => self.reads_by_pass() && pass_refused(e),
                         _ => false,
                     };
                     self.outbox.pass_answered(r.request_id, !refused);
-                    if refused {
+                    if refused && !pays {
                         // Asked again with another pass, by what the log says
                         // then: the server tells no reason.
                         self.queue_request_at(0, pending, request);
@@ -169,10 +174,7 @@ impl Engine {
                             // Any answer to it will do.
                             && !matches!(pending, Pending::TokensOverdue(_) | Pending::LineTokens)
                             // Made anew: there may be a newer one by then.
-                            && !matches!(request, Request::SetStatus(_))
-                            // Also the answer to a fourth unfinished set,
-                            // which no wait changes.
-                            && !matches!(pending, Pending::OpenSet { .. }) =>
+                            && !matches!(request, Request::SetStatus(_)) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
@@ -206,7 +208,7 @@ impl Engine {
             }
             Some(Frame::Event(e)) => {
                 self.news();
-                self.event(e.event);
+                self.event(e);
                 Ok(())
             }
             // A line says these, and whoever holds it reads them
@@ -326,13 +328,14 @@ impl Engine {
             | Pending::RemoveUpload
             | Pending::OpenSet { .. }
             | Pending::Sets { .. }
-            | Pending::DropSet => self.outbox_answered(pending, reply),
+            | Pending::DropSet { .. } => self.outbox_answered(pending, reply),
             Pending::LineTokens => self.line_answered(reply),
             Pending::Entries
             | Pending::Submit(..)
             | Pending::Relay(..)
             | Pending::Attestations
             | Pending::Attest(..) => self.history_answered(pending, reply),
+            Pending::Names | Pending::GiveNames => self.names_answered(pending, reply),
             Pending::Presence
             | Pending::Statuses { .. }
             | Pending::Status { .. }
@@ -397,6 +400,8 @@ impl Engine {
             | Pending::OwnSteps { .. }
             | Pending::GiveSteps { .. } => self.session_refused(pending, e),
             Pending::LogAhead | Pending::LeftSegments { .. } => self.sign_in_refused(pending, e),
+            // Asked and given again with the next connection.
+            Pending::Names | Pending::GiveNames => Ok(()),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin
@@ -409,7 +414,7 @@ impl Engine {
             | Pending::RemoveUpload
             | Pending::OpenSet { .. }
             | Pending::Sets { .. }
-            | Pending::DropSet
+            | Pending::DropSet { .. }
             | Pending::Tokens
             | Pending::Send { .. } => self.outbox_refused(pending, e),
             Pending::LineTokens => {

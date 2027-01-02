@@ -176,8 +176,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 **Your account**
 
-- **Nobody can make you another recovery key,** whoever runs your server
-  included. If you forgot your password or didn't keep its account code, have
+- **Nobody else can make you a recovery key,** whoever runs your server
+  included. You can: with your old one it counts at once, with your password
+  alone after 7 days, and until then all your devices tell you so. If you forgot your password or didn't keep its account code, have
   no signed-in device and no recovery key, the account is lost.
   Keep the password, its account code and the recovery key outside your
   devices. The account code changes with each new password or recovery key and
@@ -431,15 +432,15 @@ machine, and a full disk; with their names it runs only those
   it loaded shows the server that message's id. Where notifications with the
   app closed are on, a community's server is also told which channels a
   device chose a level for or muted, and which threads it follows or turned
-  off by choice. Of threads followed only because you wrote in them it is told
-  nothing, but in a library, where it knows who publishes: there it is also
-  told the items you made or wrote in. Turned off, nothing
+  off by choice. Of threads followed only because you wrote in them, and of
+  library items you made or published in, it is told nothing. Turned off, nothing
   of it is sent, and the server forgets what it had. LiveKit sees who is in which call.
 - **Libraries, forums and polls.** Everything people write in them is sealed:
   names, notes, reasons, tags, options and hashes, as the files are. The
-  server of a library learns who publishes there and when, which files form
+  server of a library learns when something is published there, which files form
   one release, how many they are and their sizes sealed, and keeps that as
-  long as the files. It learns which messages change how a post or item is
+  long as the files. It isn't told who published, and doesn't keep it; while
+  someone uploads, whoever runs it can often guess. It learns which messages change how a post or item is
   listed (a new version, a new title or tags, a post closed or solved), not
   what they change. A poll and each vote are sealed messages: to the server a
   vote looks like a reaction.
@@ -456,8 +457,7 @@ machine, and a full disk; with their names it runs only those
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of everything written in a library and every file published there
-  (kept with each), of a pin, when an app
+  mode, of a pin, when an app
   asks for a channel's keys or a part of the member list's log or passes them
   on (which it keeps no record of), and where it gives the app no way to
   send without. By the time and the
@@ -471,8 +471,8 @@ machine, and a full disk; with their names it runs only those
   slow mode the server notes until when somebody can't write again in that
   channel, under a hash, and deletes that once the time is over. The app says
   so where slow mode is on. A server that wants to see who writes where it is
-  off gets nothing until you say so. Messages in libraries, pin lists, and
-  what bots post keep their sender.
+  off gets nothing until you say so. Pin lists and what bots post keep their
+  sender.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

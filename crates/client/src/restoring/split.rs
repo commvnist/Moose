@@ -126,6 +126,7 @@ impl Restoring {
             }
             split.found = true;
         }
+        host.take_beside_lost(&page);
         let got = page.entries.len();
         for entry in page.entries {
             // What both hold is behind where they part.

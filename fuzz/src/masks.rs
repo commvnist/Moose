@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use moose_crypto::keys::{PublicKey, Purpose, Signer, SigningKey};
 use moose_identity::chain::AccountState;
-use moose_identity::proof::{ProofError, Seat, Told, check_proof, whose};
+use moose_identity::proof::{DAY, ProofError, Seat, Told, check_proof, whose};
 use moose_log::community::masks::MAX_MASK_KEYS;
 use moose_log::community::parted::Lacked;
 use moose_log::community::{
@@ -33,7 +33,6 @@ pub const MASKS: u8 = 3;
 /// How many keys: the root and the key of each mask, then others.
 pub const KEYS: usize = 12;
 
-const CODE: &[u8] = &[3; 17];
 const NOW: u64 = 200_000;
 /// As long as the shortest sealed proof.
 const SEALED: usize = 8 + 24 + 1024 + 16;
@@ -55,6 +54,11 @@ fn holder(public: &[u8]) -> Option<&'static SigningKey> {
     keys()
         .iter()
         .find(|key| key.public().as_bytes()[..] == *public)
+}
+
+/// The code of the invite for the mask `who`.
+fn code(who: u8) -> [u8; 17] {
+    [3 + who % MASKS; 17]
 }
 
 fn space() -> PublicKey {
@@ -97,8 +101,8 @@ fn next(
             approver = Some(root(who));
             if let (Some(state), true) = (state, c.code_proof.len() == 1) {
                 let (root, head) = (&state.root_hash, &state.head_hash);
-                c.code_proof = invite_proof(CODE, root, &author, head);
-                c.code_hash = invite_code_hash(CODE).to_vec();
+                c.code_proof = invite_proof(&code(who), root, &author, head);
+                c.code_hash = invite_code_hash(&code(who)).to_vec();
             }
         }
         Change::MaskDevices(c) => {
@@ -123,7 +127,7 @@ fn next(
         approver.zip(state.map(|state| &state.root_hash)),
         state.map_or(0, |state| state.head_sequence + 1),
         state.map(|state| state.head_hash),
-        time,
+        state.map_or(time, |state| state.dated(time)),
         change,
         entry.names_key,
     ))
@@ -168,12 +172,16 @@ fn start() -> &'static Community {
         });
         let first = next(None, 0, by(found), 100_000).expect("it is whole");
         let (mut state, _) = Community::found(&first).expect("the fixed log stands");
-        let invite = Change::CreateInvite(pb::CreateInvite {
-            code_hash: invite_code_hash(CODE).to_vec(),
-            code_key: invite_code_key(CODE).public().to_vec(),
-            ..Default::default()
-        });
-        for (who, change) in [(0, invite), (1, join(1))] {
+        let invite = |who| {
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: invite_code_hash(&code(who)).to_vec(),
+                code_key: invite_code_key(&code(who)).public().to_vec(),
+                expires_at: 3 * DAY,
+                max_uses: 1,
+                ..Default::default()
+            })
+        };
+        for (who, change) in [(0, invite(1)), (1, join(1)), (0, invite(2))] {
             let signed = next(Some(&state), who, by(change), 100_010).expect("it is whole");
             state.apply(&signed).expect("the fixed log stands");
         }
@@ -300,11 +308,12 @@ fn proof(bytes: &[u8]) {
     let told = Told {
         key: seat.key,
         root: seat.root,
+        added_at: DAY,
         listed: true,
         in_log: Some(proof.clone()),
-        later: vec![proof.clone()],
+        later: Some(proof.clone()),
     };
-    let whose = whose(&seat.space, &seat.mask, &[told], &nobody, NOW);
+    let whose = whose(&seat.space, &seat.mask, &[told], &nobody, Some(0), NOW);
     let Ok(proven) = proven else {
         // A device that is gone still tells whose the mask is.
         assert!(whose.is_err() || whose.is_ok_and(|whose| whose.keys.is_empty()));

@@ -80,8 +80,7 @@ impl Community {
             return member.account.had_device(device, at);
         }
         self.gone.get(account).is_some_and(|gone| {
-            gone.account.had_device(device, at)
-                && at <= gone.until.saturating_add(CLOCKS_DIFFER_SECONDS)
+            gone.account.had_device(device, at) && at <= gone.account.until(gone.until)
         })
     }
 
@@ -140,7 +139,7 @@ impl Community {
         change: &PbChange,
         at: u64,
     ) -> Result<Option<Behind>, EntryError> {
-        self.check_masks(change)?;
+        self.check_masks(change, at)?;
         if self.masks.is_some() {
             return self.brings_mask(author, change, at);
         }
@@ -224,6 +223,11 @@ impl Community {
     pub fn ever_listed(&self, who: &PublicKey, device: &PublicKey) -> bool {
         let behind = self.behind(who);
         behind.is_some_and(|b| b.lists(device) || b.was_device(device))
+    }
+
+    /// Whether any member lists `device` now.
+    pub fn lists_any(&self, device: &PublicKey) -> bool {
+        self.listed.contains_key(device)
     }
 
     /// Whether `member`'s account, as this record knows it now, lists

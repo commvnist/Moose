@@ -670,6 +670,8 @@ pub enum Event {
         channel: Id,
         sets: Vec<pb::UnfinishedSet>,
     },
+    /// The server answered what [`Engine::drop_set`] asked of this set.
+    SetDropped { set: Vec<u8> },
     /// The server doesn't take the tags this device is woken by, saying why:
     /// nothing new is heard of by those until it connects again.
     WakeRefused { message: String },
@@ -1004,6 +1006,10 @@ enum Pending {
     StepsThere,
     GiveLost,
     GetLost,
+    /// Sealed names of what this member sees, and those the server lacks
+    /// (`names/beside.rs`).
+    Names,
+    GiveNames,
     Attestations,
     Attest(Signed),
     Presence,
@@ -1158,13 +1164,17 @@ enum Pending {
     RemoveUpload,
     /// Opening a release set.
     OpenSet {
-        handle: u64,
+        opening: Box<outbox::publishing::Opening>,
     },
-    /// This member's unfinished sets in `channel`.
+    /// The unfinished sets in `channel`, and all there is to know of this
+    /// member's `own`.
     Sets {
         channel: Id,
+        own: Vec<pb::OwnSet>,
     },
-    DropSet,
+    DropSet {
+        set: Vec<u8>,
+    },
     SetTags,
     /// The text of which those are woken who are to hear.
     WakeTags(Box<wake::Waking>),
@@ -1538,6 +1548,8 @@ fn kept_for(request: &Request) -> Keep {
         | Request::OpenSpace(_)
         | Request::GetHead(_)
         | Request::GetEntries(_)
+        | Request::GetNames(_)
+        | Request::GiveNames(_)
         | Request::GetAttestations(_)
         | Request::GetSteps(_)
         | Request::GiveSteps(_)

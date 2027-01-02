@@ -9,6 +9,9 @@ use crate::App;
 use crate::error::ServerError;
 
 pub(super) const FULL: &str = "There is no room for more in the libraries here. Delete old versions, or ask this server's owner for more room.";
+/// No library file is larger, whatever the setting: the tokens that pay for one
+/// come in one request.
+const LARGEST_MB: u64 = 45_000;
 /// Files of the largest size each member may upload to libraries an hour.
 pub(super) const FILES_PER_HOUR: f64 = 4.0;
 
@@ -21,11 +24,12 @@ impl Libraries {
     }
 
     /// The largest library file, in bytes before padding: `max_mb`, or what
-    /// the libraries' share of `cap` holds, if that is less.
+    /// the libraries' share of `cap` holds, or [`LARGEST_MB`], if that is less.
     pub fn largest(max_mb: u64, cap: u64) -> u64 {
         let most = Self::most(cap);
         let fits = |size| sealed_len(padme(size)) <= most;
-        let setting = max_mb.saturating_mul(1_000_000).min(most);
+        let setting = max_mb.min(LARGEST_MB) * 1_000_000;
+        let setting = setting.min(most);
         if fits(setting) {
             return setting;
         }

@@ -69,13 +69,11 @@ const MOST_THREADS = 200;
 
 /// What was chosen for `where`, whose level as a whole is `level`, at `now`: the
 /// channels with a level or a mute of their own (one muted for good at none),
-/// and the threads somebody chose to follow or turned off. Of those followed as
-/// this account wrote in them (`inThreads`, as `threadPlace` with the newest
-/// last) only the ones in `libraries` count, whose server knows who publishes:
-/// anywhere else a tag left just after a sealed message would say who sent
-/// that, as the message names the same. Where there are too many threads, those
-/// chosen last are kept.
-export function wakeChoice(entries: PlaceEntry[], inThreads: string[], libraries: ReadonlySet<number>, where: string, level: WakeLevel, now: number): WakeChoice {
+/// and the threads somebody chose to follow or turned off. Not those followed as
+/// this account wrote in them: a tag left just after a sealed message would say
+/// who sent that, as the message names the same. Where there are too many
+/// threads, those chosen last are kept.
+export function wakeChoice(entries: PlaceEntry[], where: string, level: WakeLevel, now: number): WakeChoice {
   const standing = entries.filter((e) => e.addedAt > (e.removedAt ?? 0)).sort((a, b) => b.addedAt - a.addedAt);
   const quiet = (e: PlaceEntry | undefined) => (e?.until && e.until > now ? e.until : null);
   const whole = standing.find((e) => e.place === where);
@@ -83,24 +81,17 @@ export function wakeChoice(entries: PlaceEntry[], inThreads: string[], libraries
   const within = `${where}#`;
   const named = (place: string) => (place.startsWith(within) ? /^(\d+)(?::(\d+))?$/.exec(place.slice(within.length)) : null);
   const channels: WakeChoice["channels"] = [];
-  const threads = new Map<string, WakeChoice["threads"][number]>();
-  const thread = (place: string, channel: string, root: string, follow: boolean) => {
-    if (!threads.has(place)) threads.set(place, { channel: Number(channel), thread: Number(root), follow });
-  };
+  const threads: WakeChoice["threads"] = [];
   for (const e of standing) {
     const [, channel, root] = named(e.place) ?? [];
     if (!channel) continue;
     if (root) {
-      if (e.level) thread(e.place, channel, root, e.level !== "none");
+      if (e.level) threads.push({ channel: Number(channel), thread: Number(root), follow: e.level !== "none" });
       continue;
     }
     const own = e.until === FOR_GOOD ? "none" : (e.level ?? null);
     const until = quiet(e);
     if (own || until) channels.push({ channel: Number(channel), level: own, until });
   }
-  for (const place of [...inThreads].reverse()) {
-    const [, channel, root] = named(place) ?? [];
-    if (channel && root && libraries.has(Number(channel))) thread(place, channel, root, true);
-  }
-  return { level, until: quiet(whole), channels, threads: [...threads.values()].slice(0, MOST_THREADS) };
+  return { level, until: quiet(whole), channels, threads: threads.slice(0, MOST_THREADS) };
 }

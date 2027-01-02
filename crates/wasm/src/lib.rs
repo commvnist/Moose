@@ -1727,22 +1727,56 @@ impl Session {
         Ok(())
     }
 
-    /// Asks for a release set ([`Engine::open_set`]); answered by a setOpened
-    /// or setRefused event carrying the handle returned.
-    pub fn open_set(&mut self, channel: f64, thread: f64, adds_to: f64) -> f64 {
-        self.engine
-            .open_set(channel as Id, thread as u64, adds_to as u64) as f64
+    /// Asks for a release set for files of `bytes`, sealed
+    /// ([`Engine::open_set`]); answered by a setOpened or setRefused event
+    /// carrying the handle returned. `adds_to`: the version it adds to, as JSON
+    /// `{id, ref, secret}`, its `secret` as it came.
+    pub fn open_set(
+        &mut self,
+        channel: f64,
+        thread: f64,
+        adds_to: Option<String>,
+        bytes: f64,
+        now_ms: f64,
+    ) -> Result<f64, JsError> {
+        let version = |said: &str| {
+            let m: Value = serde_json::from_str(said).ok()?;
+            let reference: [u8; 16] = unb64(m["ref"].as_str()?).ok()?.try_into().ok()?;
+            let number = m["secret"].as_u64().unwrap_or(0);
+            Some((m["id"].as_u64()?, reference, number))
+        };
+        let adds_to = match adds_to {
+            None => None,
+            Some(said) => {
+                let (id, reference, number) =
+                    version(&said).ok_or_else(|| JsError::new("a version has an id and a ref"))?;
+                self.engine.sent_with(reference, number);
+                Some((id, reference))
+            }
+        };
+        let (channel, thread) = (channel as Id, thread as u64);
+        let engine = &mut self.engine;
+        Ok(engine.open_set(channel, thread, adds_to, bytes as u64, now_ms as u64) as f64)
     }
 
     /// Asks for this member's unfinished sets in `channel`; answered by a
     /// setsRead event.
-    pub fn load_sets(&mut self, channel: f64) {
-        self.engine.load_sets(channel as Id);
+    pub fn load_sets(&mut self, channel: f64, now_ms: f64) {
+        self.engine.load_sets(channel as Id, now_ms as u64);
     }
 
-    /// Gives up the unfinished set (base64url) and its files.
-    pub fn drop_set(&mut self, set: &str) -> Result<(), JsError> {
-        self.engine.drop_set(unb64(set)?);
+    /// Gives up the unfinished set (base64url) of `channel` and its files, or
+    /// those alone that `blobs` names (base64url); answered by a setDropped event.
+    pub fn drop_set(
+        &mut self,
+        channel: f64,
+        set: &str,
+        blobs: Vec<String>,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let blobs: Vec<Vec<u8>> = blobs.iter().map(|b| unb64(b)).collect::<Result<_, _>>()?;
+        self.engine
+            .drop_set(channel as Id, &unb64(set)?, blobs, now_ms as u64);
         Ok(())
     }
 
@@ -2039,7 +2073,14 @@ impl Session {
             kind,
             limit: limit as usize,
         };
-        audit::read(self.engine.log(), self.engine.names_keys(), &query).to_string()
+        let c = self.engine.community();
+        let me = self.engine.identity();
+        let sees = |place| {
+            let c = c?;
+            let there = c.channels.contains_key(&place) || c.categories.contains_key(&place);
+            there.then(|| c.may_read_names(&me, place))
+        };
+        audit::read(self.engine.log(), self.engine.names_keys(), &sees, &query).to_string()
     }
 
     /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
@@ -2217,7 +2258,7 @@ impl Session {
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
-    /// categories: [{id, name, position}], members: [{id, name, named, owner,
+    /// categories: [{id, name, canRead, position}], members: [{id, name, named, owner,
     /// roles, timeoutUntil, online}], roles,
     /// bans: [{id, name, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
@@ -2318,7 +2359,7 @@ impl Session {
             let categories: Vec<Value> = c
                 .categories
                 .iter()
-                .map(|(id, cat)| json!({"id": id, "name": cat.name, "position": cat.position, "overwrites": manage::overwrites(&cat.overwrites)}))
+                .map(|(id, cat)| json!({"id": id, "name": cat.name, "canRead": c.may_read_names(&me, *id), "position": cat.position, "overwrites": manage::overwrites(&cat.overwrites)}))
                 .collect();
             let members: Vec<Value> = c
                 .members
@@ -3244,6 +3285,7 @@ fn event_json(event: &Event) -> Value {
         Event::SetRefused { handle, why } => {
             json!({"type": "setRefused", "handle": handle, "why": why})
         }
+        Event::SetDropped { set } => json!({"type": "setDropped", "set": b64(set)}),
         Event::SetsRead { channel, sets } => json!({
             "type": "setsRead",
             "channel": channel,
@@ -3703,7 +3745,7 @@ mod tests {
             90,
             Category {
                 name: String::new(),
-                sealed_name: Vec::new(),
+                name_hash: None,
                 position: 0,
                 overwrites: rules[1].clone(),
             },
@@ -3715,8 +3757,8 @@ mod tests {
                 kind: ChannelKind::Text,
                 name: String::new(),
                 topic: String::new(),
-                sealed_name: Vec::new(),
-                sealed_topic: Vec::new(),
+                name_hash: None,
+                topic_hash: None,
                 category: synced.then_some(90),
                 position: 0,
                 forum: false,

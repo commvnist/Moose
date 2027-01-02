@@ -63,6 +63,7 @@ fn a_page_of_changes_that_dont_follow_on_isnt_asked_for_again() {
     r.e.pump();
     r.requests();
     let page = pb::Entries {
+        names: Vec::new(),
         entries: vec![entry],
         head: Some(pb::Head {
             sequence: next + 5,

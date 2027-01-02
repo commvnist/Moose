@@ -177,7 +177,8 @@ Some settings people look for (all are [below](#every-setting)):
   backups hold their files too. Libraries may fill
   half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
   quarters of it, so that chat goes on. One library file is at most
-  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, and
+  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, never
+  over 45,000 MB, and
   one person may upload four files of that size an hour. A release has up to
   `MOOSE_MAX_RELEASE_FILES` files. One that someone didn't finish is cleared
   a day after its last upload, and after a week at most.
@@ -879,7 +880,7 @@ sudo moose start
 | Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
 | "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a call their voice doesn't go to whoever was let in, until they press **Let them hear you**. A bot's posts wait too, and its program says so. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. |
 | "… joined by an invite of …, who is banned", "… made while timed out" or "… was timed out, left and joined again" | The same, but they joined the community against its rules | Someone who may remove members presses **Remove …**, unless they belong there |
-| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a new password on another device | If they saved the key, nothing. If not, they keep the password and account code safe and stay signed in on a second device: nobody can make them another key |
+| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a new password on another device | If they saved the key, nothing. If not, they press **Make a new one…** and type their password. The new key counts after 7 days |
 | "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
 | The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
@@ -1081,7 +1082,7 @@ from `sudo moose start`.
 | `MOOSE_BOTS` | `false` | Whether admins may add bots |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
-| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
+| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB, up to 45,000; no larger than libraries' [half of the room](#day-to-day) holds |
 | `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
@@ -1276,9 +1277,8 @@ Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
 wrote a message"). It keeps the sender of a pin list and of a bot's
-post. In a library it knows and
-keeps who published every message and file, also after their account here is
-deleted, and which files form one release. Of any other text sent signed in,
+post. Of a library it keeps which files form one release, and not who published
+them. Of any text sent signed in,
 in slow mode or over the sending limit, say, it sees the sender as it arrives
 and doesn't keep it. In slow mode it notes until when a member can't write
 again in that channel, under a hash, and deletes that once the time is over.

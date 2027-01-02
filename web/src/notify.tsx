@@ -651,8 +651,8 @@ export function NotificationSettings({ client }: { client: Client }) {
       {!blocked && <NotifyWay client={client} />}
       <p className="fine">
         To notify you while the app is closed, this device leaves tags with your server that don't tell it which channels, roles or
-        threads they are for. It leaves none for a thread just because you wrote in it: to hear of replies there with the app closed,
-        turn that on in the thread's own notifications.
+        threads they are for. It leaves none for a thread just because you wrote in it, nor for what you publish in a
+        library: to hear of those with the app closed, turn that on in their own notifications.
       </p>
       {notify?.on && notify.push?.on && notify.refused && (
         <p className="fine">Your server didn't take what this device is to be told of, so what you chose last may not reach it while {APP} is closed.</p>

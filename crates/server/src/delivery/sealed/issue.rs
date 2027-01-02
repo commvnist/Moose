@@ -1,13 +1,16 @@
 //! Giving out tokens: what a member is entitled to, the free ones of each hour
-//! and the charge for the rest.
+//! and the charge for the rest; and places, of which each has three a week.
 
 use moose_crypto::keys::PublicKey;
 use moose_crypto::tokens::{self as token, Class};
 use moose_log::permissions::Permissions;
 use moose_proto::v1::{self as pb, ErrorCode};
 
+use sha2::{Digest, Sha256};
+
 use crate::App;
 use crate::account::steps::Session;
+use crate::allowances::{Allowance, What};
 use crate::community::{CommunityService, Failure};
 use crate::delivery::ended::{self, Of};
 use crate::error::{ApiError, ServerError};
@@ -22,6 +25,11 @@ pub const FREE_PER_PERIOD: u32 = 4;
 /// The same of passes: each entry that narrows what somebody may do ends
 /// everybody's, and every app asks for all of its groups' anew.
 pub const FREE_PASSES_PER_PERIOD: u32 = 24;
+/// Release sets a member may open in an hour, beyond the free ones.
+const PUBLICATIONS_PER_HOUR: f64 = 20.0;
+/// Ways to ask for the places of one week: by the newest account secrets.
+const MAX_PLACE_ASKS: usize = 4;
+
 /// The passes for lines an account gets in a period, for each number that ends
 /// them ([`Of::Lines`]): as many as it may have connections, and for the same
 /// reason. An app keeps none over a reload.
@@ -57,7 +65,11 @@ impl Free {
     /// them as given.
     fn take(&mut self, class: Class, channel: u64, count: u32) -> u32 {
         let of = [channel as i64, i64::from(class.to_u32())];
-        let free = if class == Class::Line {
+        let free = if class == Class::UploadLarge {
+            // Each is for as much as a library's files take in minutes. Which
+            // library they are for is noted nowhere.
+            return 0;
+        } else if class == Class::Line {
             LINES_PER_PERIOD
         } else if class.is_pass() {
             FREE_PASSES_PER_PERIOD
@@ -102,14 +114,16 @@ fn charged_in(class: Class) -> u8 {
         Class::Send | Class::SendFiles => 2,
         Class::Control => 3,
         Class::Read | Class::ReadOlder => 4,
+        Class::Publish => 5,
+        Class::UploadLarge => 6,
         // All in the same order, whatever was asked first.
-        Class::Line => 5,
-        Class::Talk => 6,
-        Class::Begin => 7,
-        Class::Inbox => 8,
-        Class::Wake => 9,
-        Class::ReadTalk => 10,
-        Class::WakeHere => 11,
+        Class::Line => 7,
+        Class::Talk => 8,
+        Class::Begin => 9,
+        Class::Inbox => 10,
+        Class::Wake => 11,
+        Class::ReadTalk => 12,
+        Class::WakeHere => 13,
     }
 }
 
@@ -145,21 +159,25 @@ async fn pay(
                 Class::Mention | Class::MentionAll => {
                     let mentions = crate::delivery::fair_use::mentions(space, new);
                     mentions
-                        .take(&mut tx, member, charged.into())
+                        .take_within(&mut tx, member, charged.into())
                         .await?
-                        .is_ok()
                 }
                 Class::WakeHere => {
                     let wakes = crate::delivery::fair_use::wakes_here(space);
-                    wakes.take(&mut tx, member, charged.into()).await?.is_ok()
+                    wakes.take_within(&mut tx, member, charged.into()).await?
                 }
                 Class::Send | Class::SendFiles => {
                     crate::delivery::charge_texts(&mut tx, space, member, new, charged).await?
                 }
                 Class::Read | Class::ReadOlder => {
                     let passes = super::pass::allowance();
-                    passes.take(&mut tx, member, charged.into()).await?.is_ok()
+                    passes.take_within(&mut tx, member, charged.into()).await?
                 }
+                Class::Publish => {
+                    let sets = Allowance::everywhere(What::Publications, PUBLICATIONS_PER_HOUR);
+                    sets.take_within(&mut tx, member, charged.into()).await?
+                }
+                Class::UploadLarge => app.media.charge_large(&mut tx, member, charged).await?,
                 // Never here: [`pay_by_line`].
                 Class::Line
                 | Class::Talk
@@ -170,7 +188,7 @@ async fn pay(
                 Class::Control => {
                     let bytes = charged as usize * token::TOKEN_BYTES;
                     let stored = crate::delivery::stored_bytes();
-                    stored.take(&mut tx, member, bytes as f64).await?.is_ok()
+                    stored.take_within(&mut tx, member, bytes as f64).await?
                 }
             };
     }
@@ -190,8 +208,10 @@ async fn entitled(
     now: u64,
 ) -> bool {
     // A bot sends signed in, so its texts count against its own
-    // allowance; it has no sender to hide. It reads as everybody does.
-    if !class.is_pass() && community.is_bot(&session.identity).await {
+    // allowance; it has no sender to hide. It reads as everybody does, and
+    // opens release sets, for which there is no other way.
+    let of_sets = matches!(class, Class::Publish | Class::UploadLarge);
+    if !(class.is_pass() || of_sets) && community.is_bot(&session.identity).await {
         return false;
     }
     // Where slow mode is on texts go signed in, and no token pays for one.
@@ -209,10 +229,12 @@ async fn entitled(
                 .may_send(community, session, channel, now)
                 .await
         }
-        Class::SendFiles => {
-            app.delivery
-                .may_send(community, session, channel, now)
-                .await
+        Class::SendFiles | Class::Publish | Class::UploadLarge => {
+            (!of_sets || community.is_library(channel).await)
+                && app
+                    .delivery
+                    .may_send(community, session, channel, now)
+                    .await
                 && community
                     .channel_permissions(&session.identity, channel, now)
                     .await
@@ -264,6 +286,49 @@ async fn entitled(
     }
 }
 
+/// The places of `week` that `member` asks for in `asked`, if one of its asks
+/// is the one the server knows or the first there is, and which that is.
+async fn places(
+    app: &App,
+    member: &PublicKey,
+    asked: &pb::PlacesAsked,
+) -> Result<Option<usize>, ServerError> {
+    let hash = |ask: &pb::BlindedPlaces| Sha256::digest(ask.blinded.concat()).to_vec();
+    let asks: Vec<Vec<u8>> = asked.asks.iter().map(hash).collect();
+    let mark = crate::allowances::mark(member.as_bytes());
+    let week = i64::try_from(asked.week).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO places_given (member, week, asked) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&mark)
+    .bind(week)
+    .bind(&asks[0])
+    .execute(&app.pool)
+    .await?;
+    let given: Vec<u8> =
+        sqlx::query_scalar("SELECT asked FROM places_given WHERE member = $1 AND week = $2")
+            .bind(&mark)
+            .bind(week)
+            .fetch_one(&app.pool)
+            .await?;
+    Ok(asks.iter().position(|ask| *ask == given))
+}
+
+/// Whether `g` asks for places as it may: of this week and the last, each once.
+fn asks_places_well(g: &pb::GetSendTokens, now: u64) -> bool {
+    let this = token::week(now);
+    let weeks: std::collections::BTreeSet<u64> = g.places.iter().map(|p| p.week).collect();
+    weeks.len() == g.places.len()
+        && weeks.iter().all(|w| *w == this || w + 1 == this)
+        && g.places.iter().all(|p| {
+            (1..=MAX_PLACE_ASKS).contains(&p.asks.len())
+                && p.asks.iter().all(|a| {
+                    a.blinded.len() == token::PLACES && a.blinded.iter().all(|b| b.len() == 32)
+                })
+        })
+}
+
 /// Charges the account `who` for the batches asked of each `(class, count)`,
 /// whose classes are its own, and says which are paid. `line` is the number the
 /// tokens are for.
@@ -283,7 +348,7 @@ async fn pay_by_line(
             free.take(class, line, count) == count
         } else {
             let theirs = crate::delivery::fair_use::by_line(class, new);
-            theirs.take(&mut tx, who, count.into()).await?.is_ok()
+            theirs.take_within(&mut tx, who, count.into()).await?
         };
     }
     free.keep(&mut tx, who, 0).await?;
@@ -331,7 +396,7 @@ async fn issue_by_line(
         .iter()
         .zip(paid)
         .map(|(&(class, _), paid)| paid.then(|| token::info_by_line(class, line, period)));
-    evaluated(app, batches, infos.collect(), (0, line), period).await
+    evaluated(app, batches, infos.collect(), Vec::new(), (0, line), period).await
 }
 
 /// Answers `GetSendTokens` for a signed-in member: each batch evaluated where
@@ -355,7 +420,8 @@ pub(crate) async fn issue(
         return Err(ApiError::not_a_member().into());
     }
     if shared
-        && !matches!(&g.batches[..], [b] if b.class == Class::Read.to_u32() && b.blinded.len() == 1)
+        && !(g.places.is_empty()
+            && matches!(&g.batches[..], [b] if b.class == Class::Read.to_u32() && b.blinded.len() == 1))
     {
         return Err(ApiError::malformed().into());
     }
@@ -379,7 +445,7 @@ pub(crate) async fn issue(
     }
     if g.batches.iter().any(accounts) {
         // Each kind has a number of its own in the answer.
-        if space != 0 || !g.batches.iter().all(accounts) {
+        if space != 0 || !g.batches.iter().all(accounts) || !g.places.is_empty() {
             return Err(ApiError::malformed().into());
         }
         return issue_by_line(app, session, &g.batches, &asked, now).await;
@@ -404,6 +470,27 @@ pub(crate) async fn issue(
         let new = community.is_new(&session.identity, now).await;
         pay(app, &session.identity, (space, period, new), &entitled_to).await?
     };
+    let publishes = !g.places.is_empty()
+        && community
+            .is_member_device_of(&session.identity, &session.device)
+            .await
+        && community
+            .may_publish_somewhere(&session.identity, now)
+            .await;
+    // An app whose clock is off, or a week that just turned, gets none.
+    let mut of_weeks = vec![None; g.places.len()];
+    if publishes && asks_places_well(g, now) {
+        for (asked, of) in g.places.iter().zip(&mut of_weeks) {
+            *of = places(app, &session.identity, asked).await?;
+        }
+    }
+    let of_weeks: Vec<_> = (g.places.iter().zip(of_weeks))
+        .map(|(asked, which)| {
+            let which = which?;
+            let info = token::place_info(space, asked.week);
+            Some((which, info, asked.asks[which].blinded.clone()))
+        })
+        .collect();
     let evaluate = entitled_to
         .iter()
         .zip(paid)
@@ -412,32 +499,52 @@ pub(crate) async fn issue(
             Some(token::info(space, class, channel, (rights, ended), period))
         })
         .collect();
-    evaluated(app, &g.batches, evaluate, (rights, ended), period).await
+    evaluated(app, &g.batches, evaluate, of_weeks, (rights, ended), period).await
 }
 
+/// Which of a member's asks for a week's places is answered, for what, and its
+/// blinded elements.
+type PlacesGiven = (usize, Vec<u8>, Vec<Vec<u8>>);
+
 /// The answer to a request for `batches`: each evaluated for the one of `infos`
-/// in its place, and empty where there is none.
+/// in its place, and empty where there is none. So are the `places`.
 async fn evaluated(
     app: &App,
     batches: &[pb::TokenBatch],
     infos: Vec<Option<Vec<u8>>>,
+    places: Vec<Option<PlacesGiven>>,
     (rights, ended): (u64, u64),
     period: u64,
 ) -> Result<pb::SendTokens, Failure> {
     let key = app.tokens.key.clone();
     let batches: Vec<Vec<Vec<u8>>> = batches.iter().map(|b| b.blinded.clone()).collect();
-    let issued = tokio::task::spawn_blocking(move || {
-        batches
+    let (issued, places) = tokio::task::spawn_blocking(move || {
+        let of = |info: &[u8], blinded: &[Vec<u8>]| {
+            key.issue(info, blinded).map(|i| pb::IssuedTokens {
+                evaluated: i.evaluated,
+                proof: i.proof,
+            })
+        };
+        let issued = batches
             .iter()
             .zip(infos)
-            .map(|(blinded, info)| match info {
-                None => Ok(pb::IssuedTokens::default()),
-                Some(info) => key.issue(&info, blinded).map(|i| pb::IssuedTokens {
-                    evaluated: i.evaluated,
-                    proof: i.proof,
-                }),
+            .map(|(blinded, info)| {
+                info.map_or_else(|| Ok(pb::IssuedTokens::default()), |i| of(&i, blinded))
             })
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<Vec<_>, _>>()?;
+        let places = places
+            .into_iter()
+            .map(|given| {
+                let Some((which, info, blinded)) = given else {
+                    return Ok(pb::IssuedPlaces::default());
+                };
+                Ok(pb::IssuedPlaces {
+                    ask: which as u32,
+                    tokens: Some(of(&info, &blinded)?),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, token::TokenError>((issued, places))
     })
     .await
     .map_err(|e| ServerError::Corrupt(format!("issuing tokens stopped: {e}")))?
@@ -448,5 +555,6 @@ async fn evaluated(
         ended,
         period,
         batches: issued,
+        places,
     })
 }

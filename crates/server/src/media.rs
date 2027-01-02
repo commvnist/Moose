@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use moose_crypto::keys::PublicKey;
+use moose_crypto::tokens::{LARGE_TOKEN_BYTES, tokens_for_large};
 use moose_log::attachment::{padme, sealed_len};
 use moose_log::permissions::Permissions;
 use moose_log::wait;
@@ -104,7 +105,7 @@ pub struct Media {
     /// The largest library file in force, before padding and sealed.
     max_library_file: u64,
     max_library_sealed: u64,
-    /// Bytes of library uploads each identity may start.
+    /// Bytes each identity is given tokens for to upload to libraries.
     library_allowance: Allowance,
     /// All files together, sealed.
     cap: u64,
@@ -155,6 +156,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 fn uploader_in(token: &str) -> Option<PublicKey> {
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token);
     PublicKey::from_bytes(token.ok()?.get(32..)?).ok()
+}
+
+/// A new upload token, which also says `named`.
+fn new_token(named: &[u8]) -> String {
+    let token = [&crate::random_bytes::<32>()[..], named].concat();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
 }
 
 fn sha256(bytes: &[u8]) -> Vec<u8> {
@@ -209,7 +216,10 @@ impl Media {
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
         let max_library_file = Libraries::largest(max_library_file_mb, cap);
         let max_library_sealed = sealed_len(padme(max_library_file));
-        let library_per_hour = library::FILES_PER_HOUR * max_library_sealed as f64;
+        // In whole tokens, or what is rounded up would take from it.
+        let library_per_hour = library::FILES_PER_HOUR
+            * tokens_for_large(max_library_sealed) as f64
+            * LARGE_TOKEN_BYTES as f64;
         Ok(Self {
             pool,
             dir,
@@ -252,11 +262,28 @@ impl Media {
         member: &PublicKey,
         bytes: u64,
     ) -> Result<bool, sqlx::Error> {
+        // What it costs may be more than all there is, as the cap fills; what is
+        // given for it may not.
+        if bytes as f64 > self.per_hour {
+            return Ok(false);
+        }
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
             .fetch_one(&mut *tx)
             .await?;
         let amount = self.costs(bytes, used as u64);
         Ok(self.allowance.take(tx, member, amount).await?.is_ok())
+    }
+
+    /// Charges `member` for `tokens` UPLOAD_LARGE tokens, if their allowance of
+    /// library files holds them.
+    pub(crate) async fn charge_large(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        member: &PublicKey,
+        tokens: u32,
+    ) -> Result<bool, sqlx::Error> {
+        let bytes = f64::from(tokens) * LARGE_TOKEN_BYTES as f64;
+        self.library_allowance.take_within(tx, member, bytes).await
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -279,8 +306,7 @@ impl Media {
     /// (a sealed one: its tokens pay for its size), the size, the cap, and
     /// a signed-in member's unattached uploads and allowance and, outside
     /// the community, their share of the space; `member` says whether they
-    /// belong to it. A library has a size limit, an allowance and a share of
-    /// the cap of its own ([`library`]), and takes uploads signed in alone.
+    /// belong to it. A library's files go into release sets ([`sets`]).
     pub async fn create(
         &self,
         app: &App,
@@ -295,12 +321,6 @@ impl Media {
         }
         // Held until it is stored, as every write is.
         let _gate = community.write_gate().await?;
-        let library = community.is_library(c.channel).await;
-        let max_sealed = if library {
-            self.max_library_sealed
-        } else {
-            self.max_sealed
-        };
         let paid = match who {
             Uploader::Signed(session) => {
                 let may = c.payment.is_none()
@@ -324,11 +344,6 @@ impl Media {
                 if community.space() != 0 {
                     return Err(ApiError::malformed().into());
                 }
-                // Who publishes is known, and an upload of hundreds of
-                // MiB would take as many tokens.
-                if library {
-                    return Err(crate::sealed::signed_in_only().into());
-                }
                 if c.size > self.max_sealed {
                     return Err(self.too_large(false).into());
                 }
@@ -346,14 +361,10 @@ impl Media {
                 )
             }
         };
-        if c.size > max_sealed {
-            return Err(self.too_large(library).into());
+        if c.size > self.max_sealed {
+            return Err(self.too_large(false).into());
         }
-        // A library's files are published a set at a time, and only there.
-        if library == c.set.is_empty()
-            || !(c.set.is_empty() || c.set.len() == 16)
-            || (c.list && c.set.is_empty())
-        {
+        if community.is_library(c.channel).await || !c.set.is_empty() || c.list {
             return Err(ApiError::malformed().into());
         }
         let mut share = None;
@@ -379,40 +390,27 @@ impl Media {
             Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity)),
             Uploader::Sealed(_) => None,
         };
-        let libraries = match library {
-            true => Some(library::channels(app).await),
-            false => None,
-        };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        // Before the total, as the set's locks come first ([`sets`]).
-        let set = match who {
-            Uploader::Signed(session) if !c.set.is_empty() => {
-                let most = app.config.max_release_files;
-                Some(sets::admit(&mut tx, community, session, c, most, now).await?)
-            }
-            _ => None,
-        };
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
             .map_err(ServerError::from)?;
-        let mut token = crate::random_bytes::<32>().to_vec();
+        // For `put`, which only has the token, whose a conversation's is.
+        let mut named: &[u8] = &[];
         // A sealed upload was paid for in full; its uploader is its secret.
         let (uploader, attach_secret) = match (who, &marks) {
             (Uploader::Signed(session), Some(marks)) => {
-                // A release's files wait for its set, which has a limit of
-                // its own.
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM blobs
                      WHERE uploader = ANY($1) AND attached_at IS NULL AND NOT removed AND NOT doomed
-                       AND file_set IS NULL AND (complete OR token_expires > $2)",
+                       AND (complete OR token_expires > $2)",
                 )
                 .bind(&marks.theirs)
                 .bind(i(now))
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(ServerError::from)?;
-                if set.is_none() && waiting >= MAX_UNATTACHED {
+                if waiting >= MAX_UNATTACHED {
                     return Err(ApiError::new(
                         ErrorCode::RateLimited,
                         "Send or remove the files you've added first.",
@@ -420,9 +418,8 @@ impl Media {
                     .into());
                 }
                 let uploader = if community.is_conversation() {
-                    // For `put`, which only has the token: of that, the row
-                    // keeps a hash.
-                    token.extend_from_slice(session.identity.as_bytes());
+                    // Of the token, the row keeps a hash.
+                    named = session.identity.as_bytes();
                     marks.newest().to_vec()
                 } else {
                     session.identity.to_vec()
@@ -437,21 +434,6 @@ impl Media {
                 )
             }
         };
-        if let Some(channels) = &libraries {
-            let held = Libraries::used(&mut tx, channels).await?;
-            // Never past three quarters of the cap, so that chat goes on.
-            if held.saturating_add(c.size) > Libraries::most(self.cap)
-                || (used as u64).saturating_add(c.size) > self.cap / 4 * 3
-            {
-                tracing::warn!(
-                    held,
-                    used,
-                    cap = self.cap,
-                    "a library upload was refused: libraries have their share of the media cap"
-                );
-                return Err(ApiError::new(ErrorCode::Unavailable, library::FULL).into());
-            }
-        }
         if (used as u64).saturating_add(c.size) > self.cap {
             tracing::warn!(
                 used,
@@ -461,12 +443,8 @@ impl Media {
             return Err(ApiError::new(ErrorCode::Unavailable, OUT_OF_SPACE).into());
         }
         if let Uploader::Signed(session) = who {
-            let (allowance, costs) = if library {
-                (&self.library_allowance, c.size as f64)
-            } else {
-                (&self.allowance, self.costs(c.size, used as u64))
-            };
-            allowance
+            let costs = self.costs(c.size, used as u64);
+            self.allowance
                 .take(&mut tx, &session.identity, costs)
                 .await?
                 .map_err(|Wait(wait)| {
@@ -480,13 +458,10 @@ impl Media {
                 })?;
         }
         let blob: [u8; 16] = crate::random_bytes();
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
-        let token_expires = set
-            .as_ref()
-            .map_or(now + TOKEN_SECONDS, |s| s.token_expires);
+        let token = new_token(named);
         sqlx::query(
-            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at, file_set, release, is_list)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(blob.as_slice())
         .bind(i(community.space()))
@@ -494,12 +469,9 @@ impl Media {
         .bind(&uploader)
         .bind(i(c.size))
         .bind(sha256(token.as_bytes()))
-        .bind(i(token_expires))
+        .bind(i(now + TOKEN_SECONDS))
         .bind(&c.read_hash)
         .bind(i(now))
-        .bind(set.is_some().then_some(c.set.as_slice()))
-        .bind(set.as_ref().map(|s| s.release.as_slice()))
-        .bind(c.list)
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -564,7 +536,7 @@ impl Media {
             .map_err(ServerError::from)?;
         let row = sqlx::query(concat!(
             "SELECT size, removed, doomed, attached_at IS NOT NULL FROM blobs
-             WHERE id = $1 AND ",
+             WHERE id = $1 AND file_set IS NULL AND ",
             uploaded_by!("$2", "$3"),
             " FOR UPDATE"
         ))

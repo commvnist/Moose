@@ -54,7 +54,7 @@ async fn what_opens_the_vault_changes_only_with_the_step_that_names_it() {
 
 /// What a recovery key that waits is to open is given out only from its day.
 #[tokio::test]
-async fn the_vault_s_key_for_a_waiting_recovery_key_is_given_out_from_its_day() {
+async fn recovery_waiting_wrap_is_neither_shown_nor_left_out() {
     let server = server().await;
     let (http, owner, token) = owner_at(&server).await;
     let new = RecoveryKey::generate();

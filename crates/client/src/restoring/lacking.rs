@@ -441,6 +441,11 @@ pub(crate) struct Entry {
     change: Option<Change>,
 }
 
+/// Whether `name`, as shown here, is one: a placeholder names nothing.
+fn is_read(name: &str) -> bool {
+    ![names::PLACEHOLDER, names::OTHER_PLACEHOLDER].contains(&name)
+}
+
 fn key(bytes: &[u8]) -> Option<PublicKey> {
     PublicKey::from_bytes(bytes).ok()
 }
@@ -1341,13 +1346,13 @@ impl Both<'_> {
             Change::CreateChannel(_) => ours.channels.get(&entry.at).is_none_or(|_| {
                 let made = &self.here.channels[&entry.at];
                 let same = |o: &moose_core::community::Channel| {
-                    (&o.name, o.kind) == (&made.name, made.kind)
+                    is_read(&made.name) && (&o.name, o.kind) == (&made.name, made.kind)
                 };
                 self.there.channels.values().any(same)
             }),
             Change::CreateCategory(_) => self.here.categories.get(&entry.at).is_none_or(|made| {
                 let mut all = self.there.categories.values();
-                all.any(|o| o.name == made.name)
+                all.any(|o| is_read(&made.name) && o.name == made.name)
             }),
             Change::CreateRole(_) => self.here.roles.get(&entry.at).is_none_or(|made| {
                 let mut all = self.there.roles.values();
@@ -1449,8 +1454,8 @@ mod tests {
         }
 
         fn write(&mut self, by: &Person, change: Change) -> Signed {
-            let c = &self.state;
-            let entry = sign_on(c, by, c.head_time, change, None);
+            let at = self.state.head_time;
+            let entry = sign_on(&mut self.state, by, at, change, None);
             self.state.apply(&entry).unwrap();
             self.entries.push(entry.clone());
             entry
@@ -1927,9 +1932,13 @@ mod tests {
         r.requests();
         assert!(!follows(&mut r, &there));
         // What approved it isn't kept, so the person is asked once more.
-        assert!(!lacks(&r).starting && a_step(&mut r, &mut there).is_none());
+        assert!(!lacks(&r).starting);
         let asks = |e: &Event| matches!(e, Event::ChangeLost { message } if message.contains("your password"));
         assert!(r.e.events().iter().any(asks), "{:?}", r.e.events());
+        assert!(
+            a_step(&mut r, &mut there).is_none(),
+            "nothing goes meanwhile"
+        );
         assert!(r.e.start_over(&lacks(&r).id, &[], approval(&r)));
         let next = a_step(&mut r, &mut there);
         assert!(matches!(next, Some(Change::NewBeginning(_))), "{next:?}");
@@ -2755,6 +2764,7 @@ mod tests {
                 r.e.split_read(Some(pb::Entries {
                     entries: page,
                     head: Some(head.clone()),
+                    names: Vec::new(),
                 }));
             }
             eprintln!("read and judged in {:?}", at.elapsed());

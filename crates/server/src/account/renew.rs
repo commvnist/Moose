@@ -103,7 +103,7 @@ pub async fn renew(
         return conflict(&mut tx, &name, &held).await;
     };
     let chain = &changed.chain;
-    whole.fits(chain, &record, now)?;
+    whole.fits(chain, &record)?;
     vault::check_sealed(chain, &sealed)?;
     set_record(&mut tx, &name, &record).await?;
     vault::replace(&mut tx, &name, whole, &sealed).await?;
@@ -171,7 +171,7 @@ pub async fn give_kept(
     if body.base != vault::version_of(&mut tx, &name).await? {
         return conflict(&mut tx, &name, &chain).await;
     }
-    whole.fits(&chain, &record, now_seconds())?;
+    whole.fits(&chain, &record)?;
     vault::check_sealed(&chain, &sealed)?;
     set_record(&mut tx, &name, &record).await?;
     vault::replace(&mut tx, &name, whole, &sealed).await?;

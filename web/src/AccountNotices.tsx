@@ -4,9 +4,9 @@
 
 import { useEffect, useState } from "react";
 import { APP } from "./shared/name";
-import { full, sentence, when } from "./shared/dates";
+import { dayOf, full, sentence, when } from "./shared/dates";
 import { useNotice } from "./notices";
-import type { HomeScreen } from "./shared/protocol";
+import type { HomeScreen, Request } from "./shared/protocol";
 import { client } from "./session";
 import { ShowAccountCode } from "./AccountCode";
 import { Renew } from "./renew";
@@ -43,6 +43,50 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
         { label: "It was me", run: () => seen(change.ids) },
         { label: "Set a new password…", dialog: (close) => <Renew why="stranger" home={home} onClose={close} /> },
       ],
+    },
+  );
+  return null;
+}
+
+/// A new recovery key that the password alone brought: from when it counts, and
+/// which device asked for it. It stands on every device until then. What ends
+/// the wait is a renewal without that device, or one with the old key.
+export function NewRecoveryKey({ home }: { home: HomeScreen }) {
+  const key = home.newKey;
+  const name = key?.device ? (
+    <>
+      the device "<bdi>{key.device}</bdi>"
+    </>
+  ) : (
+    "a device with no name"
+  );
+  const day = key && dayOf(key.due);
+  useNotice(
+    key && {
+      id: "new-recovery-key",
+      level: key.here ? "tip" : "act",
+      name: "New recovery key",
+      text: key.here ? (
+        <>
+          <strong>Your new recovery key counts from {day}.</strong> Until then the old one does. If you find that, make another with it: then it counts at once.
+        </>
+      ) : key.counts ? (
+        <>
+          <strong>Your account has a new recovery key since {day}.</strong> It was asked for with your password by {name}. Not you? Lock that device out, then
+          make a new recovery key.
+        </>
+      ) : (
+        <>
+          <strong>A new recovery key will count from {day}.</strong> It was asked for with your password by {name}. Not you? Lock that device out before then,
+          and the old key stays.
+        </>
+      ),
+      actions: [
+        key.here
+          ? { label: "Make another…", dialog: (close) => <Renew why="recovery" home={home} onClose={close} /> }
+          : { label: "Lock it out…", dialog: (close) => <LockOut ask={{ op: "goesWith", device: key.by }} home={home} onClose={close} /> },
+      ],
+      later: () => DAY_MS,
     },
   );
   return null;
@@ -141,23 +185,23 @@ export function NewSignIns({ home }: { home: HomeScreen }) {
       ),
       actions: [
         { label: "Yes", run: () => seen(change.ids) },
-        { label: "No", dialog: (close) => <NotMe ids={change.ids} home={home} onClose={close} /> },
+        { label: "No", dialog: (close) => <LockOut ask={{ op: "notMine", ids: change.ids }} home={home} onDone={() => void seen(change.ids)} onClose={close} /> },
       ],
     },
   );
   return null;
 }
 
-/// Has the account renewed without the devices that the notices `ids` tell of
-/// and those they let in, which are ticked as it opens.
-/// Closed before that, the question stands as before.
-function NotMe({ ids, home, onClose }: { ids: number[]; home: HomeScreen; onClose: () => void }) {
+/// Has the account renewed without the devices that `ask` is answered with,
+/// which are ticked as it opens. Closed before that, the notice stands as
+/// before.
+function LockOut({ ask, home, onDone, onClose }: { ask: Extract<Request, { op: "notMine" | "goesWith" }>; home: HomeScreen; onDone?: () => void; onClose: () => void }) {
   const [out, setOut] = useState<string[] | null>(null);
   useEffect(() => {
-    client.request<string[]>({ op: "notMine", ids }).then(setOut, (e: unknown) => {
+    client.request<string[]>(ask).then(setOut, (e: unknown) => {
       say(e instanceof Error ? e.message : String(e));
       onClose();
     });
   }, []);
-  return out && <Renew why="stranger" home={home} off={out} onDone={() => void seen(ids)} onClose={onClose} />;
+  return out && <Renew why="stranger" home={home} off={out} onDone={onDone} onClose={onClose} />;
 }
