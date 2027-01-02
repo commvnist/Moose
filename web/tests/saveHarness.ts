@@ -83,7 +83,7 @@ const SESSION = `
   };
 
   const downloads = new Downloads(
-    () => ({ url: "https://files.test/file", file: { blob: "", readSecret: "s", key, type: "application/octet-stream", size: t.size } }),
+    () => ({ url: "https://files.test/file", file: { blob: "", readSecret: "s", key, type: "application/octet-stream", size: t.size }, passes: { get: async () => "pass", over() {} } }),
     () => Promise.resolve(),
   );
   export const client = {

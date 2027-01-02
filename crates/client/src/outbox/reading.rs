@@ -314,12 +314,13 @@ mod tests {
         };
         r.e.read_pass_over(&shown);
         assert_eq!(pass(&mut r), ReadPass::Coming);
+        let now_ms = r.e.now_ms();
+        r.e.tick(now_ms);
         assert_eq!(asked(&mut r), 1);
         answer(&mut r, &key, 4);
 
         // Somebody removed in those minutes ends the wait.
         r.e.tokens_ended(5);
-        let now_ms = r.e.now_ms();
         r.e.tick(now_ms);
         let waited = asked(&mut r);
         removes(&mut r, &two);
