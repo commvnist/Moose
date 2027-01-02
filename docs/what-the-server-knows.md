@@ -254,12 +254,15 @@ gone when it restarts:
 
 ### Backups
 
-A backup holds all that is listed above, as it was when the backup was made,
+A backup is made each hour and is always encrypted, for a key that only whoever
+runs the server has, and not the server itself. Inside it is all that is listed
+above, as it was when the backup was made,
 other than the contents of `allowances`, `sent_sums`, `free_tokens`, `slow_turns`,
 `spent_tokens` and `read_passes`. It also holds people's files, sealed as they are on the server,
 and the server's settings. It leaves out the key file for the places people
-signed in from.
+signed in from. Without the key one can see how big the database is, how many
+files there are, their sizes and dates, and which version ran.
 
 What is deleted on the server stays in a backup made before, until that backup
-is deleted. See [Backups](self-hosting.md#backups) for how long they stay and
-how to encrypt them.
+is deleted. See [Backups](self-hosting.md#backups) for how long they stay, and
+[their key](self-hosting.md#the-key-to-your-backups).

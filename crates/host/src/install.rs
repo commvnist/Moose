@@ -319,7 +319,7 @@ fn only_ours(machine: &Machine, asked: &Asked) -> Done {
 
 /// Volumes with messages or members' files.
 fn is_data(volume: &str) -> bool {
-    volume.starts_with(settings::FIRST_VOLUME) || volume.starts_with(backup::VOLUME)
+    sets::is_database_volume(volume) || volume == backup::VOLUME
 }
 
 fn no_data(machine: &Machine) -> Done {

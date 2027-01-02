@@ -43,6 +43,35 @@ that was migrated once, instead of running every migration again;
 `common::empty_database()` gives one without a schema. The migrated one is
 named after the migrations' checksums, so a new migration makes a new one.
 
+## The program for whoever runs a server
+
+`crates/host` changes a server that people use, and can be cut off at any moment.
+So its commands are tested by walks (`crates/host/src/walk.rs`), in a machine made
+up in memory: files, Docker, systemd, the clock and the terminal are stand-ins
+(`machine/made_up`). A walk runs a command once to count its steps. Then it breaks
+it at each step in every way: the step fails, the disk is full, somebody presses
+Ctrl-C, the program is killed, the power goes. After each it lets the run of each minute do its
+work, and looks whether the server is whole, whether anything is left over, and
+whether a secret was said. A new command, or a new step of one, needs a walk. They
+are Rust tests like the others, and take seconds.
+
+What the stand-ins can't show, `scripts/install-test.sh` does: it makes three
+small releases signed with a key of its own, and installs, updates, backs up and
+moves real servers with them, on the Docker and the systemd of the machine it runs
+on. It is for a machine without a Moose server, as it deletes the one it makes.
+
+| Part | What it does |
+|---|---|
+| `install` | installs, again, uninstalls, hides the server, changes a setting |
+| `update` | updates, goes back, and meets a version that doesn't start |
+| `power` | kills everything in the middle of an update, at four places |
+| `backup` | puts a backup back, also over a damaged database |
+| `move` | exports, deletes everything, imports; also half an export |
+| `full-disk` | backs up and changes a setting on a full disk |
+
+`sudo sh scripts/install-test.sh move` runs one part, `scripts/check.sh install`
+all of them.
+
 ## Measurements
 
 A test that takes minutes, or whose numbers someone has to read, is marked as

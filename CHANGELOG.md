@@ -121,8 +121,25 @@ or before isn't carried over by it: install anew.
 - The Android app no longer holds a list of its libraries that only Google
   could read.
 
+- **New settings for whoever runs a server:** `MOOSE_BACKUP_EVERY` (every how
+  many hours it is backed up) and `MOOSE_UPDATE_TIME` (when new versions are
+  installed at night) take the place of `MOOSE_BACKUP_TIME`, and
+  `MOOSE_COPY_EVERY` says how often backups are copied to your other machine.
+
 ### Changed
 
+- **An update tries the new version on a copy of the database,** and goes back to
+  the one before if it doesn't work. It needs room for that copy.
+- **An install asks whether new versions may install themselves at night.**
+- **Back up now** in the app works once an hour, not once in 6 hours.
+- The app tells the owner when nothing looks after the server any more, when a
+  part of it isn't well, and when a change is half done.
+- `sudo moose private new-link` has no `--now` any more: make the new link, and end
+  the old one with `forget-old` once your people have opened the app.
+- `sudo moose set` takes only `true` or `false` for switches, but `yes` or `no` for
+  `MOOSE_CALLS_ON_443`.
+- `sudo moose uninstall --delete-data` deletes no Docker volume but the server's
+  own, also where another of your Docker projects is called `moose`.
 - **A removed device is shut out for good.** Removing one asks for your
   password or your recovery key, and gives your account new keys in the same
   step: whoever holds that device can open nothing your account keeps from then

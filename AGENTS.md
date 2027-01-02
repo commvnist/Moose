@@ -40,7 +40,7 @@ borders, and `rust` runs it first.
 
 In `crates/host` only `machine` touches files, starts programs or reads the
 clock. A command that changes something is tested by a walk (`src/walk.rs`): it
-is broken at every step in every way. `scripts/host-build.sh` builds the program
+is broken at every step in every way ([docs/testing.md](docs/testing.md)). `scripts/host-build.sh` builds the program
 as one static file.
 
 ### Set up

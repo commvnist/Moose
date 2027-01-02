@@ -81,7 +81,7 @@ Option 1. With option 2 the server decides, and it can't open the account's list
   | has a new recovery key, also by a document that another server passed on | end | goes | goes | go |
   | has no password, or no device signed in | go on | stays | goes on | wait for the next sign-in |
   | owns the community | go on | stays | goes on | as for everybody |
-  | is put back from a backup by `moose restore`, or from a copy of the disk once `moose restored yes` was said | end | as in the backup | has 7 days again | the one that it was given stays, if it is in the backup |
+  | is put back from a backup by `moose restore` | end | as in the backup | has 7 days again | the one that it was given stays, if it is in the backup |
   | was served by 0.15.2 for a while | end if it was signed in to, changed its keys, or is suspended by then; one that was suspended and let in again meanwhile has no trace, and they go on, longer by that time | goes if its keys changed | has that time added | are put right at the next start |
 
 - **What ends it.** Any device of the account presses "Stop it", somebody signs in, a friend is taken out, friends are chosen anew, the recovery key or the account's keys change, or 30 days go by. That ends every request there is, answered or not, and the home takes none made earlier: a device says when it began to ask. One that says a later time is a new request, with a new code, new answers and new 7 days, and none is taken from the future. A friend's app takes no code that ends before its 7 days would.

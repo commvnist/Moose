@@ -130,8 +130,9 @@ pub fn unhook(machine: &Machine) -> Done {
 pub fn delete(machine: &Machine, store: &mut Store) -> Done {
     let (docker, files, places) = (&machine.docker, &machine.files, &machine.places);
     docker.down()?;
-    for volume in docker.volumes()? {
-        docker.remove_volume(&volume)?;
+    let volumes = docker.volumes()?;
+    for volume in volumes.iter().filter(|name| sets::is_our_volume(name)) {
+        docker.remove_volume(volume)?;
     }
     // The images of other makers, as far as the files still say which.
     let others = sets::project(machine, &places.current())

@@ -51,6 +51,8 @@ known by its version is at
 Moose v0.17.2
 commit 5f0c…64 hexadecimal digits…
 date 2026-12-28
+previous 0.17.1
+back-to 0.17.0
 size 48112345 moose-image-linux-amd64.tar.gz
 size 98765 install.sh
 ```
@@ -59,7 +61,8 @@ It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
 of the release as in the changelog; `previous`, the version of the release
-before it; `log`, the number and the SHA-256 of the last line in `RELEASES`;
+before it; `back-to`, the lowest version that can use the database as this one
+leaves it ([below](#what-a-server-can-go-back-to)); `log`, the number and the SHA-256 of the last line in `RELEASES`;
 `urgent yes` in one that servers should have sooner
 ([below](#an-urgent-release-and-one-taken-back)); and one `size` for each file,
 in bytes, then the file's name, which has no space in it. Skip a line whose first word
@@ -78,6 +81,20 @@ Before using any of it, check in this order, and use nothing if one fails:
 4. It goes on from the releases you saw
    ([the list of all releases](#the-list-of-all-releases)).
 5. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
+
+### What a server can go back to
+
+`sudo moose rollback` runs the version before on today's database. It does so
+only if that version is not below what `back-to` says in the release that runs
+now. Else it says so, and only `rollback --with-data` is left, which puts a backup
+of the version before back and loses what was written since. A release without
+that line can be gone back from to any version.
+
+The number is in [`deploy/back-to`](../deploy/back-to). Whoever adds a migration
+that the version before can't work with, such as one that takes away a column it
+reads, sets it to the version being made, in the same commit. `release.sh` puts it
+into `RELEASE`, and stops if the file doesn't name one version or names one above
+the release.
 
 ### The list of all releases
 
@@ -256,8 +273,8 @@ To check a running server against a release, compare the files inside
 its image:
 
 ```sh
-MOOSE_IMAGE=$(sudo docker inspect -f '{{.Image}}' moose-moosed-1)
-id=$(sudo docker create "$MOOSE_IMAGE")
+image=$(sudo docker inspect -f '{{.Image}}' moose-moosed-1)
+id=$(sudo docker create "$image")
 sudo docker cp "$id:/usr/local/bin/moosed" - | tar -xO | sha256sum
 sudo docker rm "$id"
 ```
@@ -268,7 +285,7 @@ the web app the image serves against the release's:
 ```sh
 mkdir web-release web-image
 tar -xzf moose-web.tar.gz -C web-release
-id=$(sudo docker create "$MOOSE_IMAGE")
+id=$(sudo docker create "$image")
 sudo docker cp "$id:/usr/share/moose/web/." web-image
 sudo docker rm "$id"
 diff -r web-release web-image && echo "The same web app."
@@ -312,6 +329,9 @@ fills up. The Android app goes by that rule (`Room.java`, and
    `deploy/install.sh`) and dates the changelog's section. Below 1.0 the
    second number rises when a release brings something new, or when apps or
    servers of the one before can't follow all of it; else the third.
+   Look at the migrations since the last release: if the version before can't work
+   with one of them, [`deploy/back-to`](#what-a-server-can-go-back-to) names this
+   version.
    The fuzz targets' lock file follows the new `Cargo.lock`:
 
    ```sh
@@ -494,12 +514,13 @@ through every channel you have, not only the repository, that each owner has
 to replace `moose-host` by hand: download the new `moose-host-linux-amd64`, check it
 against the new key's fingerprint from that announcement
 ([how](self-hosting.md#checking-what-you-run)), and run
-`sudo install -m 0700 moose-host-linux-amd64 /opt/moose/bin/moose-host`, then
-`sudo moose update`. An exposed key can be used against servers until
+`sudo install -m 0755 moose-host-linux-amd64 /opt/moose/bin/moose-host`, then
+`sudo moose update`. Name the SHA-256 of that file in the announcement too. An exposed key can be used against servers until
 their owners have done that. A server that a rollback holds at its version
 stays on it until `sudo moose update --newest`.
 
 **What the old key signed** is refused once a server no longer trusts it. That
-matters where a `rollback`, or a restore on a new machine, needs the image of
-such a release and it's no longer there: it stops, with the message about the
-key, though nobody changed anything. The server runs on as it was.
+matters where `rollback --with-data` has to fetch such a release again: it stops,
+with the message about the key, though nobody changed anything. The server runs
+on as it was. The version right before is still on the machine, so a plain
+`rollback` needs nothing from the page.
