@@ -177,7 +177,8 @@ Some settings people look for (all are [below](#every-setting)):
   backups hold their files too. Libraries may fill
   half of `MOOSE_MEDIA_MAX_GB`, and take nothing once all files fill three
   quarters of it, so that chat goes on. One library file is at most
-  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, and
+  `MOOSE_MAX_LIBRARY_FILE_MB`, or what that half holds if that is less, never
+  over 45,000 MB, and
   one person may upload four files of that size an hour. A release has up to
   `MOOSE_MAX_RELEASE_FILES` files. One that someone didn't finish is cleared
   a day after its last upload, and after a week at most.
@@ -1138,7 +1139,7 @@ from `sudo moose start`.
 | `MOOSE_BOTS` | `false` | Whether admins may add bots |
 | `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
-| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB; no larger than libraries' [half of the room](#day-to-day) holds |
+| `MOOSE_MAX_LIBRARY_FILE_MB` | `2000` | The largest file in a library, in MB, up to 45,000; no larger than libraries' [half of the room](#day-to-day) holds |
 | `MOOSE_MAX_RELEASE_FILES` | `100` | How many files one release may have, up to 1000 |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
@@ -1333,9 +1334,8 @@ Moose names nobody to them, as that can point at the wrong person.
 
 Who wrote a community's message it normally doesn't know (README.md, "Who
 wrote a message"). It keeps the sender of a pin list and of a bot's
-post. In a library it knows and
-keeps who published every message and file, also after their account here is
-deleted, and which files form one release. Of any other text sent signed in,
+post. Of a library it keeps which files form one release, and not who published
+them. Of any text sent signed in,
 in slow mode or over the sending limit, say, it sees the sender as it arrives
 and doesn't keep it. In slow mode it notes until when a member can't write
 again in that channel, under a hash, and deletes that once the time is over.

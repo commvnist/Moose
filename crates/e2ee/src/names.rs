@@ -12,18 +12,26 @@ use moose_proto::v1::{self as pb, community_entry::Change};
 
 use moose_crypto::keys::{PublicKey, random_bytes};
 use moose_identity::secrets::Secret;
-use moose_log::community::Community;
+use moose_log::community::{Community, Hash, Id};
 
 pub use moose_log::names::*;
 
 /// The keys one log names that a member holds: those given to them, and
-/// every older one these open.
+/// every older one these open. With them go the sealed names whose hashes
+/// alone the log holds ([`moose_log::community::hashed`]).
 #[derive(Clone, Debug, Default)]
 pub struct NamesKeys {
     keys: BTreeMap<Check, NamesKey>,
     /// Those held that no other one held opens.
     roots: Vec<NamesKey>,
+    /// The sealed names this member was given, by what they belong to and
+    /// their hash: what the log holds says which of them stand. Those of an
+    /// entry not yet in the log are under 0.
+    sealed: BTreeMap<(Id, Hash), Vec<u8>>,
 }
+
+/// Where the names of an entry that isn't in the log yet are kept.
+pub const NOT_LANDED: Id = 0;
 
 impl NamesKeys {
     /// What `given` opens in `log`; keys it doesn't name are left out.
@@ -115,7 +123,7 @@ impl NamesKeys {
             names: BTreeSet<usize>,
             named: Option<usize>,
         }
-        let names = names_under(log);
+        let names = names_under(log, self);
         let roots = self.roots.iter().map(|key| {
             let (step, opened) = (
                 log.names_steps.get(&check(key)),
@@ -171,21 +179,70 @@ impl NamesKeys {
     fn open_text(&self, field: Field, sealed: &[u8]) -> Option<String> {
         open_text(self.opening(sealed)?, field, sealed)
     }
+
+    /// Keeps `sealed`, a name of what is at `place`.
+    pub fn keep(&mut self, place: Id, sealed: Vec<u8>) {
+        self.sealed.insert((place, hash_of(&sealed)), sealed);
+    }
+
+    /// The sealed name at `place` with this hash, if this member has it.
+    pub fn sealed_at(&self, place: Id, hash: &Hash) -> Option<&[u8]> {
+        self.sealed.get(&(place, *hash)).map(Vec::as_slice)
+    }
+
+    /// The sealed name with this hash, wherever it belongs.
+    pub fn sealed_as(&self, hash: &Hash) -> Option<&[u8]> {
+        let mut all = self.sealed.iter();
+        all.find_map(|((_, of), sealed)| (of == hash).then_some(sealed.as_slice()))
+    }
+
+    /// Every sealed name kept, with its place.
+    pub fn all_sealed(&self) -> impl Iterator<Item = (Id, &[u8])> {
+        let all = self.sealed.iter();
+        all.map(|((place, _), sealed)| (*place, sealed.as_slice()))
+    }
+
+    /// The entry with these hashes landed at `place`: what was kept for it
+    /// before belongs there.
+    pub fn landed(&mut self, place: Id, hashes: &[(Field, Hash)]) {
+        for (_, hash) in hashes {
+            if let Some(sealed) = self.sealed.remove(&(NOT_LANDED, *hash)) {
+                self.sealed.insert((place, *hash), sealed);
+            }
+        }
+    }
+
+    /// Forgets the names of entries that never landed, but for those with
+    /// these hashes.
+    pub fn forget_not_landed(&mut self, but: &[Hash]) {
+        self.sealed
+            .retain(|(place, hash), _| *place != NOT_LANDED || but.contains(hash));
+    }
+
+    /// As [`show`], of a name at `place` that the log holds as `hash`.
+    pub fn show_at(&self, field: Field, plain: &str, place: Id, hash: Option<&Hash>) -> String {
+        let Some(hash) = hash else {
+            return plain.to_owned();
+        };
+        self.sealed_at(place, hash)
+            .and_then(|sealed| self.open_text(field, sealed))
+            .unwrap_or_else(|| PLACEHOLDER.to_owned())
+    }
 }
 
-/// The key each sealed name in `log` is under now, by its check, with the
-/// member whose own name it is.
-fn names_under(log: &Community) -> Vec<(Check, Option<PublicKey>)> {
-    let categories = log.categories.values().map(|c| &c.sealed_name);
-    let channels = log.channels.values();
-    let channels = channels.flat_map(|c| {
-        let tags = c.tags.iter().map(|t| &t.sealed_name);
-        [&c.sealed_name, &c.sealed_topic].into_iter().chain(tags)
+/// The key each sealed name in `log` is under now, as far as `held` has it, by
+/// its check, with the member whose own name it is.
+fn names_under(log: &Community, held: &NamesKeys) -> Vec<(Check, Option<PublicKey>)> {
+    let hashed = log.categories.keys().chain(log.channels.keys());
+    let hashed = hashed.flat_map(|&place| {
+        let hashes = log.hashes_at(place).into_iter();
+        hashes.filter_map(move |(_, hash)| held.sealed_at(place, &hash))
     });
-    let shared = [&log.sealed_name].into_iter().chain(categories);
-    let shared = (shared.chain(channels)).chain(log.roles.values().map(|r| &r.sealed_name));
+    let roles = log.roles.values().map(|r| &r.sealed_name);
+    let shared = [&log.sealed_name].into_iter().chain(roles);
+    let shared = shared.map(Vec::as_slice).chain(hashed);
     let members = log.members.iter();
-    let members = members.map(|(who, m)| (&m.sealed_nickname, Some(*who)));
+    let members = members.map(|(who, m)| (m.sealed_nickname.as_slice(), Some(*who)));
     let all = shared.map(|sealed| (sealed, None)).chain(members);
     all.filter_map(|(sealed, whose)| Some((*sealed.first_chunk::<CHECK>()?, whose)))
         .collect()
@@ -324,29 +381,16 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
     let mut c = community.clone();
     c.name = show(keys, Field::CommunityName, &c.name, &c.sealed_name);
     c.automod = open_automod(keys, &c.sealed_automod);
-    for category in c.categories.values_mut() {
-        category.name = show(
-            keys,
-            Field::CategoryName,
-            &category.name,
-            &category.sealed_name,
-        );
+    for (&id, category) in c.categories.iter_mut() {
+        let hash = category.name_hash.as_ref();
+        category.name = keys.show_at(Field::CategoryName, &category.name, id, hash);
     }
-    for channel in c.channels.values_mut() {
-        channel.name = show(
-            keys,
-            Field::ChannelName,
-            &channel.name,
-            &channel.sealed_name,
-        );
-        channel.topic = show(
-            keys,
-            Field::ChannelTopic,
-            &channel.topic,
-            &channel.sealed_topic,
-        );
+    for (&id, channel) in c.channels.iter_mut() {
+        let (name, topic) = (channel.name_hash.as_ref(), channel.topic_hash.as_ref());
+        channel.name = keys.show_at(Field::ChannelName, &channel.name, id, name);
+        channel.topic = keys.show_at(Field::ChannelTopic, &channel.topic, id, topic);
         for tag in &mut channel.tags {
-            tag.name = show(keys, Field::TagName, &tag.name, &tag.sealed_name);
+            tag.name = keys.show_at(Field::TagName, &tag.name, id, tag.name_hash.as_ref());
         }
     }
     for role in c.roles.values_mut() {
@@ -361,11 +405,9 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
         );
     }
     for (member, reason) in c.bans.iter_mut() {
-        let sealed = c
-            .sealed_ban_reasons
-            .get(member)
-            .map_or(&[][..], Vec::as_slice);
-        *reason = show(keys, Field::BanReason, reason, sealed);
+        if let Some((place, hash)) = community.ban_reason(member) {
+            *reason = keys.show_at(Field::BanReason, reason, place, Some(&hash));
+        }
     }
     c
 }
@@ -381,7 +423,11 @@ pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
 /// A community's (space 0's) own name stays plain where `community` is
 /// true: its invite page shows it to people who hold no key until invite
 /// links carry the key (the release after sealed names).
-pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
+///
+/// What the change holds as a hash alone ([`moose_log::community::hashed`]) is
+/// returned: it goes with the entry, beside it.
+pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) -> Vec<Vec<u8>> {
+    let mut beside = Vec::new();
     // Seals `plain` into `sealed` unless something is sealed there already.
     let fill = |field: Field, plain: &mut String, sealed: &mut Vec<u8>| {
         if plain.is_empty() || !sealed.is_empty() {
@@ -401,6 +447,25 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
             *sealed = Some(value);
         }
     };
+    // The same where the entry holds a hash: the sealed name goes beside it.
+    let mut hash = |field: Field, plain: &mut String, hash: &mut Vec<u8>| {
+        if plain.is_empty() || !hash.is_empty() {
+            return;
+        }
+        let sealed = seal(key, field, plain.as_bytes());
+        *hash = hash_of(&sealed).to_vec();
+        *plain = PLACEHOLDER.to_owned();
+        beside.push(sealed);
+    };
+    let mut hash_edit = |field: Field, plain: &mut Option<String>, of: &mut Option<Vec<u8>>| {
+        if let (Some(plain), None) = (plain.as_mut(), of.as_ref())
+            && !plain.is_empty()
+        {
+            let mut value = Vec::new();
+            hash(field, plain, &mut value);
+            *of = Some(value);
+        }
+    };
     match change {
         Change::Found(c) => {
             let named =
@@ -417,30 +482,31 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
                 c.sealed_automod = Some(seal(key, Field::Automod, &rules.encode_to_vec()));
             }
         }
-        Change::CreateCategory(c) => fill(Field::CategoryName, &mut c.name, &mut c.sealed_name),
-        Change::EditCategory(c) => fill_edit(Field::CategoryName, &mut c.name, &mut c.sealed_name),
+        Change::CreateCategory(c) => hash(Field::CategoryName, &mut c.name, &mut c.name_hash),
+        Change::EditCategory(c) => hash_edit(Field::CategoryName, &mut c.name, &mut c.name_hash),
         Change::CreateChannel(c) => {
-            fill(Field::ChannelName, &mut c.name, &mut c.sealed_name);
-            fill(Field::ChannelTopic, &mut c.topic, &mut c.sealed_topic);
+            hash(Field::ChannelName, &mut c.name, &mut c.name_hash);
+            hash(Field::ChannelTopic, &mut c.topic, &mut c.topic_hash);
         }
         Change::EditChannel(c) => {
-            fill_edit(Field::ChannelName, &mut c.name, &mut c.sealed_name);
-            fill_edit(Field::ChannelTopic, &mut c.topic, &mut c.sealed_topic);
+            hash_edit(Field::ChannelName, &mut c.name, &mut c.name_hash);
+            hash_edit(Field::ChannelTopic, &mut c.topic, &mut c.topic_hash);
             for tag in c.tags.iter_mut().flat_map(|t| &mut t.tags) {
-                fill(Field::TagName, &mut tag.name, &mut tag.sealed_name);
+                hash(Field::TagName, &mut tag.name, &mut tag.name_hash);
             }
         }
         Change::CreateRole(c) => fill(Field::RoleName, &mut c.name, &mut c.sealed_name),
         Change::EditRole(c) => fill_edit(Field::RoleName, &mut c.name, &mut c.sealed_name),
-        Change::Ban(c) => fill(Field::BanReason, &mut c.reason, &mut c.sealed_reason),
-        Change::Kick(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
-        Change::Timeout(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
+        Change::Ban(c) => hash(Field::BanReason, &mut c.reason, &mut c.reason_hash),
+        Change::Kick(c) => hash(Field::Reason, &mut c.reason, &mut c.reason_hash),
+        Change::Timeout(c) => hash(Field::Reason, &mut c.reason, &mut c.reason_hash),
         Change::SetNickname(c) if c.sealed_nickname.is_empty() => {
             c.sealed_nickname = seal_own_name(key, &c.nickname);
             c.nickname = PLACEHOLDER.to_owned();
         }
         _ => {}
     }
+    beside
 }
 
 /// Whether `change` sets a name that [`seal_change`] seals.

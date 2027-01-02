@@ -152,7 +152,17 @@ impl Here {
     async fn hands_in(&self, by: &Person, entry: &Signed, relay: Option<pb::Relay>) -> Done {
         let log = &self.server.app.community;
         let (id, device) = (by.id(), by.device.public());
-        let taken = log.submit(&id, &device, entry, "", relay.as_ref(), None, None, now());
+        let taken = log.submit(
+            &id,
+            &device,
+            entry,
+            &[],
+            "",
+            relay.as_ref(),
+            None,
+            None,
+            now(),
+        );
         match taken.await {
             Ok(_) => Ok(()),
             Err(Failure::Refused(e)) => {

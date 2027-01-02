@@ -10,7 +10,7 @@ pub use moose_e2ee::{
 pub use moose_identity::{
     account, address, chain, details, device_lock, inbox, link, pieces, qr, recovery, secrets, ways,
 };
-pub use moose_log::{automod, community, deletion, gossip, permissions, wait};
+pub use moose_log::{automod, community, deletion, gossip, permissions, sets, wait};
 
 /// People with accounts and the logs they are in, for tests.
 #[doc(hidden)]

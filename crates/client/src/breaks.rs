@@ -7,8 +7,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use moose_core::chain::AccountState;
+use moose_core::community::hashed::{hashes_of, placed};
 use moose_core::community::{Community, invite_code_hash};
 use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::names::hash_of;
 use moose_core::permissions::Permissions;
 use moose_core::testing::Person;
 use moose_e2ee::encryption::{commit_frame, committer_order, group_id, parse_group_id};
@@ -208,6 +210,8 @@ type Packages = Vec<Vec<u8>>;
 
 #[derive(Default)]
 struct Server {
+    /// The sealed names that came beside the log's entries.
+    names: Vec<pb::SealedName>,
     epoch: u64,
     start: u64,
     head: u64,
@@ -538,7 +542,13 @@ impl World {
     fn tell_all(&mut self, event: E) {
         for n in 0..self.apps.len() {
             let event = Some(event.clone());
-            self.tell(n, Frame::Event(pb::Event { event }));
+            self.tell(
+                n,
+                Frame::Event(pb::Event {
+                    event,
+                    names: vec![],
+                }),
+            );
         }
     }
 
@@ -1058,6 +1068,12 @@ impl World {
                     return refuse(ErrorCode::StaleHead);
                 }
                 self.server.entry = (next, n);
+                let named = crate::decode_entry(&entry).and_then(|e| hashes_of(&e.change?, next));
+                if let Some((place, hashes)) = named {
+                    assert_eq!(s.names.len(), hashes.len(), "every name came");
+                    let names = s.names.into_iter().map(|sealed| (place, sealed));
+                    self.server.names.extend(placed(names));
+                }
                 self.appended(entry);
                 Reply::EntryAccepted(pb::EntryAccepted::default())
             }
@@ -1071,6 +1087,14 @@ impl World {
                 Reply::Entries(pb::Entries {
                     entries: log[after.min(log.len())..].to_vec(),
                     head: None,
+                    names: Vec::new(),
+                })
+            }
+            Request::GetNames(asked) => {
+                let wanted = |sealed: &[u8]| asked.hashes.iter().any(|h| h[..] == hash_of(sealed));
+                let names = self.server.names.iter().filter(|name| wanted(&name.sealed));
+                Reply::Names(pb::Names {
+                    names: names.cloned().collect(),
                 })
             }
             Request::Attest(_) => Reply::Ok(pb::Empty {}),

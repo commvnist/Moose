@@ -178,8 +178,8 @@ pub fn channel(name: &str, category: Id) -> PbChange {
     PbChange::CreateChannel(pb::CreateChannel {
         forum: false,
         library: false,
-        sealed_name: Default::default(),
-        sealed_topic: Default::default(),
+        name_hash: Default::default(),
+        topic_hash: Default::default(),
         kind: pb::ChannelKind::Text as i32,
         name: name.into(),
         category,
@@ -199,7 +199,7 @@ pub fn kick(member: &Person) -> PbChange {
 pub fn ban(member: &Person) -> PbChange {
     PbChange::Ban(pb::Ban {
         suspend: false,
-        sealed_reason: Default::default(),
+        reason_hash: Default::default(),
         member: member.id().to_vec(),
         reason: String::new(),
     })

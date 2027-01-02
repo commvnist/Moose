@@ -267,10 +267,12 @@ impl Restoring {
         let signer = host.keys().signer();
         let vouch = sign_vouch(signer, &community, sequence, hash, host.now());
         let attester = host.identity().to_vec();
+        let names = host.beside_given(std::slice::from_ref(&entry));
         host.request(
             self,
             Pending::GiveBack,
             Request::SubmitEntry(pb::SubmitEntry {
+                names: names.into_iter().map(|name| name.sealed).collect(),
                 entry: Some(entry),
                 claim_token: String::new(),
                 relay: Some(pb::Relay {

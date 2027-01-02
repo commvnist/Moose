@@ -206,17 +206,22 @@ message Links {
 message CreateCategory {
   string name = 1;
   int64 position = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 30;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 40;
+  reserved 30;
+  reserved "sealed_name";
 }
 
 message EditCategory {
   uint64 category = 1;
   optional string name = 2;
   optional int64 position = 3;
-  // Replaces the sealed name whenever `name` is set; empty: none.
-  optional bytes sealed_name = 30;
+  // Replaces the hash of the sealed name whenever `name` is set; empty: none.
+  optional bytes name_hash = 40;
+  reserved 30;
+  reserved "sealed_name";
 }
 
 message DeleteCategory {
@@ -238,10 +243,13 @@ message CreateChannel {
   // each with its versions in its thread. Fixed at creation. The log
   // ignores it on voice channels and on forums.
   bool library = 60;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 30;
-  bytes sealed_topic = 31;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 40;
+  bytes topic_hash = 41;
+  reserved 30, 31;
+  reserved "sealed_name", "sealed_topic";
 }
 
 message EditChannel {
@@ -252,9 +260,12 @@ message EditChannel {
   optional int64 position = 5;
   optional bool synced_with_category = 6;
   optional uint32 slowmode_seconds = 20;
-  // Replace the sealed name or topic whenever `name` or `topic` is set.
-  optional bytes sealed_name = 30;
-  optional bytes sealed_topic = 31;
+  // Replace the hash of the sealed name or topic whenever `name` or `topic`
+  // is set; empty: none.
+  optional bytes name_hash = 40;
+  optional bytes topic_hash = 41;
+  reserved 30, 31;
+  reserved "sealed_name", "sealed_topic";
   // The tags a forum's posts may carry. Present: replaces the whole list,
   // which may be empty; absent: no change. The log refuses it on a channel
   // that is no forum, and more than 20 tags.
@@ -274,9 +285,12 @@ message ForumTag {
   uint32 id = 1;
   // 1 to 30 characters, which the log checks.
   string name = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 3;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 4;
+  reserved 3;
+  reserved "sealed_name";
 }
 
 message DeleteChannel {
@@ -373,17 +387,22 @@ message Leave {}
 
 message Kick {
   bytes member = 1;
-  // Why, as in Ban; releases from before it skip it.
+  // Why, as in Ban.
   string reason = 2;
-  bytes sealed_reason = 30;
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
 }
 
 message Ban {
   bytes member = 1;
   string reason = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_reason = 30;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
   // The server that this community is the own one of also suspends the
   // member's account there, if they have one, until they are unbanned.
   bool suspend = 3;
@@ -400,9 +419,11 @@ message Timeout {
   // in the past (1, or 2 where the member's is 1), so releases that read
   // this as a plain timeout see one that ended long ago.
   bool approve = 20;
-  // Why, as in Ban; releases from before it skip it.
+  // Why, as in Ban.
   string reason = 3;
-  bytes sealed_reason = 30;
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
 }
 
 // Gives a member another name here: the one they have, in place of what their

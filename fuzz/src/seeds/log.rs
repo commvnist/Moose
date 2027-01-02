@@ -412,7 +412,7 @@ pub fn entries() -> Seeds {
                         suspend: false,
                         member: id(JOINER),
                         reason: "Spam".into(),
-                        sealed_reason: vec![4; 50],
+                        reason_hash: vec![4; 32],
                     }),
                 ),
                 (2, 1, Change::Unban(pb::Unban { member: id(JOINER) })),

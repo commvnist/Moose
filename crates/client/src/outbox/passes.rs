@@ -622,6 +622,7 @@ mod tests {
                 evaluated: issued.evaluated,
                 proof: issued.proof,
             }],
+            places: Vec::new(),
         };
         r.answer(|p| matches!(p, Pending::Tokens), Reply::SendTokens(tokens));
     }
@@ -824,6 +825,7 @@ mod tests {
             ended: 0,
             period,
             batches: issued.collect(),
+            places: Vec::new(),
         };
         r.answer(|p| matches!(p, Pending::Tokens), Reply::SendTokens(tokens));
         asked.iter().map(|b| (b.channel, class(b))).collect()

@@ -263,7 +263,7 @@ parts! {
         channels,
         members,
         bans,
-        sealed_ban_reasons,
+        reasons,
         invites,
         removed_bots,
         been_members,
