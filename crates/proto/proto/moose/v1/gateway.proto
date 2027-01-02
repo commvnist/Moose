@@ -21,8 +21,8 @@ import "moose/v1/community.proto";
 // any other a conversation hosted beside it. A connection signs in once
 // (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
-  reserved 15, 37, 38, 39, 40, 90, 91;
-  reserved "publish_identity", "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports";
+  reserved 15, 23, 37, 38, 39, 40, 90, 91;
+  reserved "publish_identity", "call_presence", "to_hub", "move_space", "keep_replica", "leave_report", "gather_reports", "claim_keyring_request";
   uint64 request_id = 1;
   uint64 space = 2;
   oneof request {
@@ -38,7 +38,6 @@ message ClientFrame {
     GetCommits get_commits = 20;
     SendMessage send_message = 21;
     GetHistory get_history = 22;
-    ClaimKeyringRequest claim_keyring_request = 23;
     GetWelcome get_welcome = 24;
     GetAttestations get_attestations = 25;
     GetPresence get_presence = 26;
@@ -74,6 +73,8 @@ message ClientFrame {
     GetLost get_lost = 141;
     GetSteps get_steps = 150;
     GiveSteps give_steps = 151;
+    GetKeyLinks get_key_links = 160;
+    PutKeyLinks put_key_links = 161;
   }
   reserved 80;
 }
@@ -382,6 +383,11 @@ message SubmitCommit {
   // against both, once for each change; who has no more left is refused with
   // RATE_LIMITED and `wait_ms`.
   optional uint64 unreadable_at = 9;
+  // For each channel the group carries, the key it had before sealed under the
+  // one this commit gives it: kept with the commit or not at all. One that
+  // doesn't lead to the epoch the channel then has is left out, and the commit
+  // stands.
+  repeated KeyLink links = 13;
 }
 
 // A piece of an encoded SubmitCommit too large for one frame (16 MiB),
@@ -434,6 +440,9 @@ message GroupCommit {
   // came from that can't be read, which may be so for some of a group only.
   // No proof. Empty after a week.
   bytes sent_by = 9;
+  // The links that stand for the epochs it starts, of the channels whose
+  // history the asking device may read.
+  repeated KeyLink links = 10;
 }
 
 // The welcome of the commit that started at `epoch`. NOT_FOUND when that
@@ -516,13 +525,13 @@ message SendMessage {
   uint64 channel = 1;
   uint64 epoch = 2;
   bytes envelope = 3; // ≤ 66 KiB encoded
-  // A keyring request or answer: accepted from any reader, not only those
+  // A message that carries keys: accepted from any reader, not only those
   // who may send, and delivered marked so; clients show no text from it.
   bool control = 4;
   // 16 random bytes the device chose when it queued the text, sent again
   // with every retry of it: a server that already stored a message with
   // this id from this device in this space answers with that message's
-  // acceptance and stores nothing. Empty: none (keyring messages). Sent
+  // acceptance and stores nothing. Empty: none (messages that carry keys). Sent
   // sealed, the same `delete_tag` stands for "this device": every reader
   // knows the send id, and only the sender can make the tag.
   bytes send_id = 5;
@@ -747,12 +756,43 @@ message Messages {
   bool recent_only = 80;
 }
 
-// Claims the answer to the keyring request in message `message_id`, so
-// one device answers it. ALREADY_DONE when another device claimed it in
-// the last 5 minutes; a claim older than that may be taken over.
-message ClaimKeyringRequest {
+// The key a channel had at one step of its group, sealed under the key it had
+// at a later one: whoever holds the later reads on from there to the one before,
+// with nobody asked. The server can open none of them, and who made one shows
+// in nothing it says: whoever takes one tries what it opens.
+message KeyLink {
   uint64 channel = 1;
-  uint64 message_id = 2;
+  uint64 from_epoch = 2; // the channel's epoch whose key is sealed
+  uint64 to_epoch = 3;   // the later one, under whose key it is
+  // A nonce of 24 bytes and the sealed key, 72 bytes in all (moose-core
+  // `links`).
+  bytes sealed = 4;
+}
+
+// The links of `channel` that lead from its epochs up to `through` and above
+// `above`, the latest first, at most `limit` (0 or more: 10,000). For devices
+// that may read the channel's history: in a community by a READ_OLDER token,
+// in a conversation signed in.
+message GetKeyLinks {
+  uint64 channel = 1;
+  uint64 through = 2;
+  uint64 above = 3;
+  uint32 limit = 4;
+  TokenPayment pass = 5;
+}
+
+message KeyLinks {
+  repeated KeyLink links = 1;
+  // There are others below the last one's to_epoch, whose own are all here.
+  bool more = 2;
+}
+
+// Puts links where none that stands opens the key it should: at most 64, of one
+// channel whose history the device may read. Each epoch has room for four, one
+// from each account; one there is no room for, or that leads nowhere, is left
+// out.
+message PutKeyLinks {
+  repeated KeyLink links = 1;
 }
 
 // Sent to a channel's readers when a log entry changed who may read it:
@@ -903,6 +943,7 @@ message Response {
     SetOpened set_opened = 130;
     Sets sets = 131;
     Account account = 150;
+    KeyLinks key_links = 160;
   }
   reserved 80;
 }
@@ -911,8 +952,8 @@ message Response {
 //
 // A member fetches anonymous tokens while signed in and spends them on
 // requests that carry no session: POST https://{server}/v1/sealed with an
-// encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload or
-// GetHistory) as the body, answered with an encoded ServerFrame holding its
+// encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload,
+// GetHistory or GetKeyLinks) as the body, answered with an encoded ServerFrame holding its
 // Response. Its request_id is 0, as a count would tell which requests come
 // from one device, and MALFORMED with any other. Apps send neither a cookie
 // nor an Authorization header, and the server looks at neither.

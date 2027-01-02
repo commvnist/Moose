@@ -7,7 +7,8 @@
 //! channel that is in the same group at that moment, as those have the same
 //! readers, so an app asks for one a group, always for the same channel of it,
 //! and its asking says nothing of what it reads. There are two kinds: READ
-//! reads what was sent in the last [`RECENT_SECONDS`], READ_OLDER everything.
+//! reads what was sent in the last [`RECENT_SECONDS`], READ_OLDER everything,
+//! and the key links that lead to what was sealed then ([`crate::delivery::links`]).
 //! Each member has passes of their own, each good for so many bytes, and gets
 //! so many an hour.
 //!
@@ -148,6 +149,22 @@ pub(super) async fn history(
         return Err(stale().into());
     }
     Ok(messages)
+}
+
+/// The key links `g` asks for in the community, by the pass it shows.
+pub(super) async fn links(
+    app: &App,
+    community: &CommunityService,
+    g: &pb::GetKeyLinks,
+    now: u64,
+) -> Result<pb::KeyLinks, Failure> {
+    let (reader, paid) = reader(&app.tokens, community, g.pass.as_ref(), g.channel, now).await?;
+    let links = app.delivery.links(community, &reader, g).await?;
+    let counted = charge(&app.pool, &paid, links.encoded_len() as u64).await;
+    if !counted.map_err(ServerError::from)? {
+        return Err(stale().into());
+    }
+    Ok(links)
 }
 
 /// Forgets the passes of hours before `open_from`, which are good for nothing.

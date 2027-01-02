@@ -221,22 +221,22 @@ impl Requests {
             if *at > now_ms || (uploading && in_parts(request)) {
                 continue;
             }
-            let first = match request {
-                Request::GetHistory(g) if !may_read(g.channel) => continue,
-                Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
-                Request::GetHistory(_) => &mut read,
-                _ => &mut other,
+            let first = match reads(request) {
+                Some(channel) if !may_read(channel) => continue,
+                Some(channel) if wants_reads(channel) => &mut wanted,
+                Some(_) => &mut read,
+                None => &mut other,
             };
             first.get_or_insert(i);
             if other.is_some() && wanted.is_some() {
                 break;
             }
         }
-        let reads = wanted.or(read);
+        let read = wanted.or(read);
         if self.since_read + 1 >= READS_ONE_IN {
-            reads.or(other)
+            read.or(other)
         } else {
-            other.or(reads)
+            other.or(read)
         }
     }
 
@@ -256,9 +256,9 @@ impl Requests {
         let i = self.next_request(now_ms, may_read, wants_reads)?;
         let (_, pending, request) = self.queue.remove(i).expect("found above");
         self.tokens -= 1.0;
-        self.since_read = match request {
-            Request::GetHistory(_) => 0,
-            _ => self.since_read.saturating_add(1),
+        self.since_read = match reads(&request) {
+            Some(_) => 0,
+            None => self.since_read.saturating_add(1),
         };
         Some((pending, request))
     }
@@ -266,11 +266,7 @@ impl Requests {
     /// The channels whose messages are asked for by `now_ms`.
     pub(crate) fn channels_read(&self, now_ms: u64) -> BTreeSet<Id> {
         let due = self.queue.iter().filter(|(at, ..)| *at <= now_ms);
-        let channels = due.filter_map(|(_, _, request)| match request {
-            Request::GetHistory(g) => Some(g.channel),
-            _ => None,
-        });
-        channels.collect()
+        due.filter_map(|(_, _, request)| reads(request)).collect()
     }
 
     /// Takes the queued reads of `channels`' messages.
@@ -280,7 +276,7 @@ impl Requests {
         }
         let queue = std::mem::take(&mut self.queue).into_iter();
         let (taken, left): (VecDeque<_>, VecDeque<_>) = queue.partition(|(_, _, request)| {
-            matches!(request, Request::GetHistory(g) if channels.contains(&g.channel))
+            reads(request).is_some_and(|channel| channels.contains(&channel))
         });
         self.queue = left;
         taken.into_iter().map(|(_, p, r)| (p, r)).collect()
@@ -297,17 +293,30 @@ impl Requests {
         };
         let uploading = self.uploading();
         let mut waits = false;
-        let may_go = self.queue.iter().filter(|(_, _, request)| match request {
-            Request::GetHistory(g) if !may_read(g.channel) => {
-                waits = true;
-                false
-            }
-            request => !(uploading && in_parts(request)),
-        });
+        let may_go = self
+            .queue
+            .iter()
+            .filter(|(_, _, request)| match reads(request) {
+                Some(channel) if !may_read(channel) => {
+                    waits = true;
+                    false
+                }
+                _ => !(uploading && in_parts(request)),
+            });
         let at = may_go
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .min();
         (at, waits)
+    }
+}
+
+/// The channel whose messages, or what opens them, `request` reads: in the
+/// community by a pass ([`crate::outbox::passes`]).
+pub(crate) fn reads(request: &Request) -> Option<Id> {
+    match request {
+        Request::GetHistory(h) => Some(h.channel),
+        Request::GetKeyLinks(l) => Some(l.channel),
+        _ => None,
     }
 }
 
@@ -345,6 +354,7 @@ impl Requests {
                     | Pending::Reports
                     | Pending::ReportMessage(_)
                     | Pending::Deletions { .. }
+                    | Pending::LinksWalked { .. }
             )
         })
     }

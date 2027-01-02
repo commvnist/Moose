@@ -30,18 +30,24 @@ impl Reader {
     pub(crate) fn in_conversation(
         community: &CommunityService,
         session: &Session,
-        h: &pb::GetHistory,
+        channel: u64,
+        pass: Option<&pb::TokenPayment>,
     ) -> Result<Self, ApiError> {
-        if !community.is_conversation() || h.pass.is_some() {
+        if !community.is_conversation() || pass.is_some() {
             return Err(ApiError::malformed());
         }
-        if !community.is_reader(h.channel, &session.device) {
+        if !community.is_reader(channel, &session.device) {
             return Err(ApiError::not_permitted());
         }
         Ok(Self {
-            channel: h.channel,
+            channel,
             older: true,
         })
+    }
+
+    /// Whether they may read all of `channel`'s past.
+    pub(super) fn reads_all_of(&self, channel: u64) -> bool {
+        self.older && self.channel == channel
     }
 }
 

@@ -19,6 +19,8 @@ mod history;
 mod joining;
 #[cfg(test)]
 mod kept_back_tests;
+#[cfg(test)]
+mod links_tests;
 mod log;
 mod messages;
 mod names;

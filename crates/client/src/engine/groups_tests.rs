@@ -60,6 +60,13 @@ fn short(request: Request) -> String {
             format!("GetHistory {} {what}", h.channel)
         }
         Request::GetSegments(s) => format!("GetSegments {} {}", s.channel, s.group),
+        Request::GetKeyLinks(l) => {
+            format!("GetKeyLinks {} {} above {}", l.channel, l.through, l.above)
+        }
+        Request::PutKeyLinks(p) => {
+            let steps = p.links.iter().map(|l| (l.from_epoch, l.to_epoch));
+            format!("PutKeyLinks {:?}", steps.collect::<Vec<_>>())
+        }
         Request::SendMessage(m) => format!("SendMessage {} control {}", m.channel, m.control),
         other => {
             let all = format!("{other:?}");
@@ -74,7 +81,7 @@ pub(super) fn pass(r: &mut Read, ms: u64) {
 }
 
 /// The server's answer that the group of `slot` stands where it does here.
-fn in_step(r: &mut Read, slot: Id) {
+pub(super) fn in_step(r: &mut Read, slot: Id) {
     let group = r.e.slots()[&slot].group().as_ref().unwrap();
     let page = pb::Commits {
         epoch: group.epoch(),
@@ -140,7 +147,13 @@ pub(super) fn grouped(r: &mut Read, slot: Id, channels: &[Id], them: &[Engine; 3
 }
 
 /// A text from `other`, sealed for `channel` where `group` stands.
-fn sealed(r: &Read, other: &Engine, group: &Group, channel: Id, id: u64) -> pb::StoredMessage {
+pub(super) fn sealed(
+    r: &Read,
+    other: &Engine,
+    group: &Group,
+    channel: Id,
+    id: u64,
+) -> pb::StoredMessage {
     let text = pb::Text {
         body: "hello".into(),
         ..Default::default()
@@ -538,7 +551,7 @@ fn the_start_of_a_large_group_is_claimed_first() {
 
 /// A channel more, and with `shared` one group for it and the first; `r` and
 /// the second of `them` are in the groups, theirs by channel.
-fn two_channels(shared: bool) -> (Read, [Engine; 3], [Id; 2], [Id; 2], Vec<Group>) {
+pub(super) fn two_channels(shared: bool) -> (Read, [Engine; 3], [Id; 2], [Id; 2], Vec<Group>) {
     let (mut r, them) = four();
     let first = r.channel;
     let by = r.owner_key();
@@ -557,54 +570,6 @@ fn two_channels(shared: bool) -> (Read, [Engine; 3], [Id; 2], [Id; 2], Vec<Group
     (r, them, [first, second], slots, theirs)
 }
 
-#[test]
-fn late_keyring_answers_due_at_once_are_queued_and_synced_one_by_one() {
-    for shared in [false, true] {
-        let (mut r, them, channels, slots, theirs) = two_channels(shared);
-        let now = r.e.now_ms();
-        for (n, channel) in channels.into_iter().enumerate() {
-            let theirs = &theirs[if shared { 0 } else { n }];
-            for message in [3, 4] {
-                let (_, ask) = them[1].device().keyring_request_for(None, &[], &[]);
-                let envelope = them[1]
-                    .device()
-                    .seal_in(theirs, channel, ask, None, r.e.now())
-                    .unwrap();
-                let group = r.e.slots()[&slots[n]].group().as_ref().unwrap();
-                let opened = group.open(&envelope).unwrap();
-                let ch = r.e.groups.keys_mut(channel);
-                ch.groups_mut().late_answers_keep(message, &opened, 9);
-                ch.groups_mut().late_answers_put_off(message, now + 1_000);
-            }
-        }
-        said(&mut r);
-        pass(&mut r, 3_600_000);
-        r.e.missing_keys_tick();
-        // A slot is synced once however many of its answers are queued.
-        let asked: &[&str] = match shared {
-            true => &["GetCommits 1 from 1"],
-            false => &["GetCommits 1 from 1", "GetCommits 8 from 1"],
-        };
-        assert_eq!(said(&mut r), asked);
-        // Synced again, as the second answer asked while the first was out.
-        let mut due = slots.to_vec();
-        due.dedup();
-        let then: &[&str] = match shared {
-            true => &["GetCommits 1 from 1", "SendMessage 1 control true"],
-            false => &[
-                "GetCommits 1 from 1",
-                "GetCommits 8 from 1",
-                "SendMessage 1 control true",
-                "SendMessage 8 control true",
-            ],
-        };
-        for (slot, then) in due.iter().chain(&due).zip(then) {
-            in_step(&mut r, *slot);
-            assert_eq!(said(&mut r), [*then]);
-        }
-    }
-}
-
 const SENDS: [&str; 2] = ["SendMessage 1 control true", "SendMessage 8 control true"];
 
 /// The server takes each message sent, and answers what that brings.
@@ -620,44 +585,62 @@ fn accept_all(r: &mut Read) {
 }
 
 #[test]
-fn keys_lacking_in_two_channels_are_asked_for_again_and_then_the_messages() {
+fn links_lacking_in_two_channels_are_walked_again_and_the_messages_looked_for() {
     let (mut r, _, channels, _, _) = two_channels(false);
     for channel in channels {
+        set_at(&mut r, channel, 9);
         let ch = r.e.groups.keys_mut(channel);
         ch.groups_mut().missing_note(900 + channel, 7, false);
     }
     said(&mut r);
+    let asked = ["GetKeyLinks 1 9 above 0", "GetKeyLinks 8 9 above 0"];
     for channel in channels {
-        r.e.ask_keyring(channel, false, None, BTreeSet::new());
+        r.e.walk_back(channel, BTreeSet::new());
+        // One at a time.
+        r.e.walk_back(channel, BTreeSet::new());
     }
-    assert_eq!(said(&mut r), ["GetCommits 1 from 1", "GetCommits 8 from 1"]);
-    for (slot, sent) in channels.into_iter().zip(SENDS) {
-        in_step(&mut r, slot);
-        assert_eq!(said(&mut r), [sent]);
-    }
-    accept_all(&mut r);
-    for slot in channels {
-        in_step(&mut r, slot);
-        assert_eq!(said(&mut r), <[String; 0]>::default());
-    }
-    // Another step's key lacks meanwhile.
+    assert_eq!(said(&mut r), asked);
     for channel in channels {
-        let ch = r.e.groups.keys_mut(channel);
-        ch.groups_mut().missing_note(950 + channel, 8, false);
+        gives(&mut r, channel, Vec::new());
     }
-    pass(&mut r, 11_000);
-    r.e.missing_keys_tick();
-    assert_eq!(said(&mut r), ["GetCommits 1 from 1", "GetCommits 8 from 1"]);
+    assert_eq!(said(&mut r), <[String; 0]>::default());
+    // None led on: after a while the server is asked anew, and whether it has
+    // the messages still.
     pass(&mut r, 6 * 60 * 1000);
     r.e.missing_keys_tick();
     assert_eq!(
         said(&mut r),
         [
             "GetHistory 1 deletions",
-            "GetHistory 1 [901, 951]",
+            "GetHistory 1 [901]",
             "GetHistory 8 deletions",
-            "GetHistory 8 [908, 958]"
+            "GetHistory 8 [908]"
         ]
+    );
+    pass(&mut r, 10 * 60 * 1000);
+    r.e.missing_keys_tick();
+    assert_eq!(said(&mut r), asked);
+}
+
+/// Has the group of `slot` carry its channel at the channel's step `epoch`,
+/// with the key it has now and none before.
+pub(super) fn set_at(r: &mut Read, slot: Id, epoch: u64) {
+    let slot_ = r.e.slots_mut().get_mut(&slot).unwrap();
+    let group = slot_.group_mut().as_mut().unwrap();
+    let now = group.epoch();
+    group.uncarry(slot).unwrap();
+    group.carry(slot, epoch, now, Vec::new());
+}
+
+/// The server gives `links` to who walks along those of `channel`.
+pub(super) fn gives(r: &mut Read, channel: Id, links: Vec<pb::KeyLink>) {
+    let came = pb::KeyLinks {
+        links,
+        ..Default::default()
+    };
+    r.answer(
+        |p| matches!(p, Pending::LinksWalked { channel: c, .. } if *c == channel),
+        Reply::KeyLinks(came),
     );
 }
 
@@ -778,4 +761,35 @@ fn a_message_whose_key_is_on_its_way_isnt_counted_and_one_nothing_opens_is() {
     assert_eq!(unopened(said(&mut r)), [format!("{told:?}")]);
     r.e.arrived(junk, false);
     assert_eq!(unopened(said(&mut r)), <[String; 0]>::default());
+}
+
+/// Whoever lacks the newest names key asks, and every message carries the
+/// keys: one that says nothing else answers, unless another came before.
+#[test]
+fn who_asks_for_the_names_key_is_answered_once_by_any_message() {
+    for another in [false, true] {
+        let (mut r, them, [channel, _], ..) = two_channels(false);
+        let asks = CarriedNamesKeys {
+            from: them[1].identity(),
+            first: None,
+            newest: None,
+        };
+        said(&mut r);
+        r.e.names_key_wanted(channel, &asks, true);
+        r.e.names_key_wanted(channel, &asks, true);
+        // One that carries no more than they have leaves them without.
+        r.e.heard_names_keys(channel, &asks);
+        if another {
+            let first = r.e.first_names_key();
+            let carries = CarriedNamesKeys { first, ..asks };
+            r.e.heard_names_keys(channel, &carries);
+        }
+        r.e.tick(r.e.now_ms() + 900);
+        let sent = |r: &Read| r.e.outbox().queue(channel).len();
+        assert_eq!(sent(&r), 0);
+        r.e.tick(r.e.now_ms() + 10_000);
+        assert_eq!(sent(&r), usize::from(!another));
+        r.e.tick(r.e.now_ms() + 20_000);
+        assert_eq!(sent(&r), usize::from(!another));
+    }
 }

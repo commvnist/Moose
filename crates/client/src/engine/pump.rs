@@ -3,7 +3,7 @@
 
 use crate::outbox::Outbox;
 use crate::requests::failed::{self, Standing};
-use crate::requests::in_parts;
+use crate::requests::{in_parts, reads};
 use crate::*;
 
 impl Engine {
@@ -43,14 +43,17 @@ impl Engine {
             }
             // What is kept to ask again has no pass: it goes with that of then.
             let mut sent = request.clone();
-            if let Request::GetHistory(h) = &mut sent {
-                h.pass = passes.get(&h.channel).cloned();
+            let pass = reads(&sent).and_then(|channel| passes.get(&channel));
+            match &mut sent {
+                Request::GetHistory(h) => h.pass = pass.cloned(),
+                Request::GetKeyLinks(l) => l.pass = pass.cloned(),
+                _ => {}
             }
             let space = self.space();
             let id = if Outbox::is_sealed(&sent) {
                 let id = self.out.requests.allocate_posted_id();
-                if let Request::GetHistory(pb::GetHistory { pass: Some(p), .. }) = &sent {
-                    self.outbox.pass_shown(id, p);
+                if let Some(pass) = pass {
+                    self.outbox.pass_shown(id, pass);
                 }
                 self.outbox.post(space, id, sent);
                 id

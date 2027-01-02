@@ -138,6 +138,7 @@ async fn shared_channel(
         .expect("the group adds Alice");
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: group.epoch(),

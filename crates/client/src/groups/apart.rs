@@ -62,8 +62,8 @@ pub(crate) struct Unopened {
     pub(crate) epoch: u64,
     nonce: Vec<u8>,
     mark: Vec<u8>,
-    /// No key of its step is held, or none that is known to be right: it is
-    /// asked for with the others that are lacking ([`super::missing_keys`]).
+    /// No key of its step is held, or none that is known to be right, and links
+    /// may lead to one ([`super::links`]): the members aren't asked for it yet.
     pub(crate) lacking: bool,
     /// The group isn't at its step yet: it is read again there. Where the server
     /// was put back to a backup, that may be long after.
@@ -348,6 +348,18 @@ impl Stays {
         id.into_iter().for_each(|id| self.done_with(id));
     }
 
+    /// No link leads to the keys of the steps that are `over`: the members are
+    /// asked for those of the texts.
+    pub(super) fn nothing_leads_to(&mut self, over: impl Fn(u64) -> bool) {
+        for (id, text) in self.unopened.iter_mut() {
+            if text.lacking && over(text.epoch) {
+                text.lacking = false;
+                let times = self.asked.get(id).map_or(0, |asked| asked.times);
+                self.given_up.extend(text.given_up(*id, times));
+            }
+        }
+    }
+
     /// What is known of the key of the text `id`.
     pub(crate) fn key_of(&self, id: u64) -> TextKey {
         self.unopened.get(&id).map_or(TextKey::Unknown, |t| t.key)
@@ -612,7 +624,6 @@ impl Groups {
         let ch = self.channels.entry(channel).or_default();
         let alone = own_keys(group, channel, ch.groups.stays.moved());
         ch.groups.telling.moved(alone, now);
-        ch.groups.missing.moved(ms);
         Some((now, self.stepped_in(around, slot, channel)))
     }
 

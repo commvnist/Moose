@@ -5,8 +5,8 @@
 //! part. So each app follows the log a second time from the first such entry
 //! on, without what breaks the rules ([`Shadow`]). While anyone sees a
 //! channel there and not here, or would once they join or get a role, what
-//! this person writes in it waits, or the person sends anyway; and those let
-//! in get no keys. As long as no entry breaks them there is no second state,
+//! this person writes in it waits, or the person sends anyway; and no link
+//! leads back from what those let in have the keys of ([`super::links`]). As long as no entry breaks them there is no second state,
 //! and nothing waits.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +82,9 @@ pub(crate) struct Openings {
     accepted: BTreeMap<Id, Accepted>,
     /// The channels open to anyone not accepted.
     open: BTreeMap<Id, Opening>,
+    /// From which entry on, and up to which (exclusive), somebody saw a channel
+    /// who was let in so, accepted or not; no end: they do still.
+    seen: BTreeMap<Id, (u64, Option<u64>)>,
     /// While a known log is replayed, which finds `open` once it is done.
     replays: bool,
 }
@@ -102,6 +105,7 @@ impl Openings {
             shadow: None,
             accepted: BTreeMap::new(),
             open: BTreeMap::new(),
+            seen: BTreeMap::new(),
             replays: false,
         }
     }
@@ -182,6 +186,7 @@ impl Openings {
         self.replays = true;
         self.shadow = None;
         self.open.clear();
+        self.seen.clear();
     }
 
     /// It is replayed.
@@ -189,16 +194,44 @@ impl Openings {
         self.replays = false;
         if let Some(c) = community {
             self.look(c, me);
+            // Since when isn't known: at most since an entry broke the rules.
+            for (from, _) in self.seen.values_mut() {
+                *from = self.judges_from;
+            }
         }
+    }
+
+    /// Whether somebody saw `channel` who was let in against the rules, as the
+    /// log was up to its entry `head`.
+    pub(super) fn was_open(&self, channel: Id, head: u64) -> bool {
+        let seen = self.seen.get(&channel);
+        seen.is_some_and(|&(from, to)| from <= head && to.is_none_or(|to| head < to))
     }
 
     /// Finds anew which channels are open, and to whom besides `me`: nobody
     /// is kept from their own words.
     fn look(&mut self, c: &Community, me: &PublicKey) {
         self.open.clear();
+        let next = c.head_sequence;
         let Some(shadow) = &self.shadow else {
+            self.seen
+                .values_mut()
+                .for_each(|(_, to)| _ = to.get_or_insert(next));
             return;
         };
+        let all = shadow.let_in(c, &BTreeMap::new());
+        let is_seen = |let_in: &LetIn| let_in.people.iter().any(|who| who != me);
+        let seen: BTreeSet<Id> = (all.iter().filter(|(_, l)| is_seen(l)))
+            .map(|(&channel, _)| channel)
+            .collect();
+        for (channel, (_, to)) in &mut self.seen {
+            if !seen.contains(channel) {
+                to.get_or_insert(next);
+            }
+        }
+        for channel in seen {
+            self.seen.entry(channel).or_insert((next, None)).1 = None;
+        }
         let accepted = self.accepted.iter();
         let accepted = accepted.map(|(&channel, a)| (channel, a.let_in.clone()));
         let mut open = shadow.let_in(c, &accepted.collect());
@@ -336,24 +369,6 @@ impl Groups {
     pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
         let opening = self.opening(channel);
         opening.is_some_and(|o| o.let_in.people.contains(member))
-    }
-
-    /// Whether `member` gets no keys of what was said in `channel` before:
-    /// they see it only as it was opened so, also where the person sends to
-    /// them anyway.
-    pub(crate) fn gets_no_keys(
-        &self,
-        around: &Around<'_>,
-        channel: Id,
-        member: &PublicKey,
-    ) -> bool {
-        let openings = &self.openings;
-        let accepted = openings.accepted.contains_key(&channel);
-        let shadow = openings.shadow.as_ref().filter(|_| accepted);
-        let all = (shadow.zip(around.seen.replay.community.as_ref()))
-            .map(|(shadow, c)| shadow.let_in(c, &BTreeMap::new()));
-        let anyway = all.and_then(|mut open| open.remove(&channel));
-        self.let_in(channel, member) || anyway.is_some_and(|o| o.people.contains(member))
     }
 
     /// Lets in whoever `channel` is open to, as the person chose to send

@@ -23,7 +23,7 @@ use crate::gateway::{To, client_ip, now_seconds};
 /// tokens and secrets.
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
-/// `CreateUpload`, `RemoveUpload` or `GetHistory`) paid with tokens or a pass,
+/// `CreateUpload`, `RemoveUpload`, `GetHistory` or `GetKeyLinks`) paid with tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -37,9 +37,12 @@ pub async fn post(
     let mut to = To(0);
     let frame = pb::ClientFrame::decode(body);
     use pb::client_frame::Request;
-    let reads = frame
-        .as_ref()
-        .is_ok_and(|f| matches!(f.request, Some(Request::GetHistory(_))));
+    let reads = frame.as_ref().is_ok_and(|f| {
+        matches!(
+            f.request,
+            Some(Request::GetHistory(_) | Request::GetKeyLinks(_))
+        )
+    });
     let limits = if reads {
         &app.tokens.reading
     } else {
@@ -124,6 +127,10 @@ pub async fn post(
                 Err(f) => to.failure(id, f),
             }
         }
+        Some(Request::GetKeyLinks(g)) => match super::pass::links(&app, community, &g, now).await {
+            Ok(links) => to.reply(id, Reply::KeyLinks(links)),
+            Err(f) => to.failure(id, f),
+        },
         _ => to.error(id, &ApiError::malformed(), "not a sealed request"),
     };
     answer(reply)

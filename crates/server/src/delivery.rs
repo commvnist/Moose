@@ -1,7 +1,7 @@
 //! Delivery for channel groups: the server orders each channel group's
 //! commits (one per epoch), stores and forwards sealed messages, keeps key
-//! packages, and lets one device claim each keyring request. It reads none
-//! of them; every device checks commits and messages itself.
+//! packages, and the keys of channels' past, each sealed under the next
+//! ([`links`]). It reads none of them; every device checks commits and messages itself.
 //!
 //! Who may take part follows the signed log: only devices that may read a
 //! channel (as the shared core derives it) fetch or send there, and a
@@ -20,6 +20,7 @@ pub(crate) mod ended;
 pub use ended::raise_owed;
 pub mod expiry;
 pub mod fair_use;
+pub mod links;
 mod reading;
 pub mod sealed;
 pub mod senders;
@@ -34,7 +35,6 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
@@ -86,10 +86,6 @@ pub const STORE_BUDGET_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 /// `LEAST_COUNTED`.
 const TIMED_OUT_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
 const LEAST_COUNTED: usize = 4096;
-/// How long a device's claim to answer a keyring request stands.
-pub const KEYRING_CLAIM_MINUTES: i32 = 5;
-/// How long the server waits at least between looks for claims that ended.
-const CLAIMS_FORGOTTEN_EVERY: Duration = Duration::from_secs(5);
 /// One-time key packages of one device that one identity may claim at
 /// once, refilled at this many an hour; and of one device by everyone
 /// (a client publishes 10). Past either, a claim gets the device's
@@ -405,8 +401,8 @@ pub struct Delivery {
     /// Told when a message its sender deleted may have left files to
     /// delete.
     pub deleted: Arc<tokio::sync::Notify>,
-    /// Told when a device claimed a keyring request ([`forget_claims`]).
-    claimed: tokio::sync::Notify,
+    /// Who gave which key link.
+    givers: links::Givers,
     pub clock: crate::expiry::Clock,
 }
 
@@ -687,72 +683,6 @@ pub(crate) async fn mark_deleted(
     .bind(space)
     .bind(ids)
     .execute(conn)
-    .await?;
-    Ok(())
-}
-
-/// Deletes claims of keyring requests that no longer stand; how long the
-/// oldest of the others still does, if there are any.
-pub async fn expire_claims(pool: &PgPool) -> Result<Option<Duration>, ServerError> {
-    sqlx::query("DELETE FROM keyring_answers WHERE claimed_at < now() - make_interval(mins => $1)")
-        .bind(KEYRING_CLAIM_MINUTES)
-        .execute(pool)
-        .await?;
-    let left: Option<f64> = sqlx::query_scalar(
-        "SELECT extract(epoch FROM min(claimed_at) + make_interval(mins => $1) - now())::float8
-         FROM keyring_answers",
-    )
-    .bind(KEYRING_CLAIM_MINUTES)
-    .fetch_one(pool)
-    .await?;
-    Ok(left.map(|s| Duration::try_from_secs_f64(s).unwrap_or_default()))
-}
-
-/// Deletes claims within seconds of their end, until the server stops:
-/// those of before its start too. While there are none it looks once an
-/// hour, for those a process that is gone since took.
-pub(crate) async fn forget_claims(app: Arc<crate::App>) {
-    // Twice, as the first time a long read may still hold on to old rows.
-    let mut clearings = 2;
-    loop {
-        let wait = match expire_claims(&app.pool).await {
-            Ok(Some(left)) => left,
-            Ok(None) => {
-                if clearings > 0 {
-                    clearings -= 1;
-                    if let Err(e) = clear_old_claims(&app.pool).await {
-                        tracing::warn!(error = %e, "clearing who answered requests for keys from the table's file failed; the next start tries again");
-                    }
-                }
-                let hour = Duration::from_secs(3600);
-                let _ = tokio::time::timeout(hour, app.delivery.claimed.notified()).await;
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "forgetting who answered requests for keys failed; retrying in a minute");
-                Duration::from_secs(60)
-            }
-        };
-        // Those that end about together go together. None takes longer than a
-        // whole claim, also where the database's clock was set back.
-        let whole = Duration::from_secs(KEYRING_CLAIM_MINUTES as u64 * 60);
-        tokio::time::sleep(wait.clamp(CLAIMS_FORGOTTEN_EVERY, whole)).await;
-    }
-}
-
-/// Clears what deleted claims leave behind. Versions before 0.15 wrote the
-/// device itself, which stays in the table's file until its rows are cleared
-/// from it, and as a sample in PostgreSQL's statistics, which an empty table
-/// never replaces. From then on no query and no backup shows it; its bytes in
-/// the statistics' own file go once PostgreSQL uses that room again.
-pub async fn clear_old_claims(pool: &PgPool) -> Result<(), ServerError> {
-    sqlx::raw_sql("VACUUM keyring_answers")
-        .execute(pool)
-        .await?;
-    sqlx::query(
-        "SELECT pg_clear_attribute_stats(current_schema()::text, 'keyring_answers', 'device_key', false)",
-    )
-    .execute(pool)
     .await?;
     Ok(())
 }
@@ -1193,7 +1123,7 @@ impl Delivery {
             bot_sends: Limiter::new(1.0, 10.0),
             timed_out_refused: Episodes::default(),
             deleted: Arc::default(),
-            claimed: tokio::sync::Notify::new(),
+            givers: links::Givers::default(),
             clock,
         }
     }
@@ -1931,7 +1861,8 @@ impl Delivery {
     ) -> Result<pb::CommitAccepted, Failure> {
         let _gate = community.write_gate().await?;
         if c.commit.is_empty()
-            || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
+            || c.commit.len() + c.welcome.len() + c.tree.len() + links::bytes(&c.links)
+                > MAX_COMMIT_BYTES
             || c.commit.len() > MAX_REPLY_PART_BYTES
             || c.welcome.len() + c.tree.len() > MAX_REPLY_PART_BYTES
         {
@@ -2024,7 +1955,7 @@ impl Delivery {
         self.charge(
             &mut tx,
             session,
-            c.commit.len() + c.welcome.len() + c.tree.len(),
+            c.commit.len() + c.welcome.len() + c.tree.len() + links::bytes(&c.links),
         )
         .await?;
         let stamp: String = sqlx::query_scalar(
@@ -2085,6 +2016,8 @@ impl Delivery {
             c.head_sequence,
         )
         .await?;
+        self.keep_links(community, session, (group, epoch + 1), &c.links, &mut tx)
+            .await?;
         // The change it carried is done: whoever held it, holds it no more.
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND group_name = $2")
             .bind(sp(community))
@@ -2560,7 +2493,23 @@ impl Delivery {
             .collect(),
             _ => std::collections::BTreeMap::new(),
         };
-        let commits = rows
+        let mut links = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => {
+                let of = (u(first.get(0)), u(last.get(0)));
+                self.links_of_commits(community, session, group, of).await?
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
+        // They count with their commits, of which one is given all the same.
+        let mut bytes = 0;
+        let fit = rows.iter().take_while(|r| {
+            let first = bytes == 0;
+            let of_it = links.get(&u(r.get(0))).map_or(0, |l| links::bytes(l));
+            bytes += r.get::<&[u8], _>(1).len() + of_it;
+            first || bytes <= MAX_COMMITS_PAGE_BYTES
+        });
+        let fit = fit.count();
+        let commits = rows[..fit]
             .iter()
             .map(|r| pb::GroupCommit {
                 channel,
@@ -2570,6 +2519,7 @@ impl Delivery {
                 has_welcome: r.get(2),
                 group,
                 sent_by: senders.remove(&r.get(0)).unwrap_or_default(),
+                links: links.remove(&u(r.get(0))).unwrap_or_default(),
             })
             .collect();
         Ok(pb::Commits {
@@ -2945,8 +2895,8 @@ impl Delivery {
             {
                 return Err(ApiError::not_permitted().into());
             }
-            // A bot's texts count against its own allowance; its keyring
-            // traffic doesn't, so it never falls behind for having talked.
+            // A bot's texts count against its own allowance; what it says
+            // of keys doesn't, so it never falls behind for having talked.
             if !m.control
                 && community.is_bot(&session.identity).await
                 && let Err(wait) = self
@@ -3469,60 +3419,6 @@ impl Delivery {
         }))
     }
 
-    /// Lets one reader claim the answer to a keyring request.
-    pub async fn claim_keyring_request(
-        &self,
-        community: &CommunityService,
-        session: &Session,
-        k: &pb::ClaimKeyringRequest,
-    ) -> Result<(), Failure> {
-        if !community.is_reader(k.channel, &session.device) {
-            return Err(ApiError::not_permitted().into());
-        }
-        let in_channel: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE id = $1 AND space = $3 AND channel = $2 AND control",
-        )
-        .bind(i(k.message_id))
-        .bind(i(k.channel))
-        .bind(sp(community))
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
-        if in_channel.is_none() {
-            return Err(not_found("such message").into());
-        }
-        // A claim stands for 5 minutes, so a device that goes away after
-        // claiming doesn't leave the request unanswered. It holds a mark made
-        // with a key in the server's memory alone, so that no copy of the
-        // database says who answers; once that key is gone, a claim is
-        // nobody's until it ends.
-        let device = self.shares.uploaders.marks(&session.device);
-        let claimed: Option<Vec<u8>> = sqlx::query_scalar(
-            "INSERT INTO keyring_answers (space, message_id, device_key) VALUES ($4, $1, $2)
-             ON CONFLICT (space, message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
-             WHERE keyring_answers.device_key = ANY($5)
-                OR keyring_answers.claimed_at < now() - make_interval(mins => $3)
-             RETURNING device_key",
-        )
-        .bind(i(k.message_id))
-        .bind(device.newest())
-        .bind(KEYRING_CLAIM_MINUTES)
-        .bind(sp(community))
-        .bind(&device.theirs)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
-        if claimed.is_none() {
-            return Err(ApiError::new(
-                ErrorCode::AlreadyDone,
-                "Another device is already answering this.",
-            )
-            .into());
-        }
-        self.claimed.notify_one();
-        Ok(())
-    }
-
     /// Drops what goes by its age alone, whichever space it is of.
     async fn expire_by_age(&self) -> Result<(), ServerError> {
         sqlx::query(
@@ -3639,6 +3535,7 @@ impl Delivery {
                  WHERE space = $2 AND channel = ANY($1)
                    AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM key_links WHERE space = $2 AND channel = ANY($1)",
                 "DELETE FROM file_sets WHERE space = $2 AND channel = ANY($1)",
             ] {
                 sqlx::query(delete)
@@ -3775,6 +3672,7 @@ pub(crate) async fn purge_space(
         "DELETE FROM slow_turns WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",
         "DELETE FROM group_segments WHERE space = $1",
+        "DELETE FROM key_links WHERE space = $1",
         "DELETE FROM commit_leases WHERE space = $1",
         "DELETE FROM commit_pace WHERE space = $1",
         "DELETE FROM commit_senders WHERE space = $1",

@@ -112,8 +112,8 @@ const PAGE_BYTES: usize = 4 * 1024 * 1024;
 const STORE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 /// How often a device may ask to be added anew, at once and in an hour.
 const ANEW_ASKS: f64 = 4.0;
-/// How long a claim to answer a request for keys stands.
-const CLAIM_MS: u64 = 5 * 60_000;
+/// How many links stand for one step of the channel.
+const LINKS_EACH: usize = 4;
 /// How many one-time packages of a device one member gets at once, and in an
 /// hour.
 const ONE_TIME: f64 = 4.0;
@@ -229,8 +229,8 @@ struct Server {
     /// Who asked to be added anew for one, and hasn't started a group for it.
     start_by: BTreeMap<u64, usize>,
     sent: BTreeMap<u64, usize>,
-    /// The requests for keys that somebody answers, until when.
-    answered: BTreeMap<u64, u64>,
+    /// The links of the channel's steps.
+    links: Vec<pb::KeyLink>,
     /// When each member's allowance of changes is full again.
     full_at: BTreeMap<usize, u64>,
     /// The same for changes that follow somebody else's entry.
@@ -758,6 +758,7 @@ impl World {
             has_welcome: !c.welcome.is_empty(),
             group: 0,
             sent_by: self.apps[by].identity().to_vec(),
+            links: c.links.clone(),
         });
         if !c.welcome.is_empty() {
             let (welcome, tree) = (c.welcome.clone(), c.tree.clone());
@@ -766,6 +767,9 @@ impl World {
         let epoch = s.epoch;
         s.epoch += 1;
         s.lease = None;
+        for link in &c.links {
+            self.links(link.clone());
+        }
         self.bytes += (c.commit.len() + c.welcome.len() + c.tree.len()) as u64;
         if self.trace {
             let what = if start == epoch { "starts" } else { "changes" };
@@ -794,6 +798,15 @@ impl World {
             }
         }
         Ok(epoch + 1)
+    }
+
+    /// A link is put there, if there is room for it.
+    fn links(&mut self, link: pb::KeyLink) {
+        let all = &mut self.server.links;
+        let stand = all.iter().filter(|l| l.to_epoch == link.to_epoch).count();
+        if stand < LINKS_EACH {
+            all.push(link);
+        }
     }
 
     /// What the breaker `n` does.
@@ -1022,13 +1035,16 @@ impl World {
                     recent_only: false,
                 })
             }
-            // Whoever is first answers a request for keys, for a while.
-            Request::ClaimKeyringRequest(k) => {
-                let until = self.server.answered.entry(k.message_id).or_default();
-                if self.now < *until {
-                    return refuse(ErrorCode::AlreadyDone);
-                }
-                *until = self.now + CLAIM_MS;
+            Request::GetKeyLinks(g) => {
+                let asked = |l: &&pb::KeyLink| l.to_epoch > g.above && l.to_epoch <= g.through;
+                let links = self.server.links.iter().filter(asked).cloned();
+                Reply::KeyLinks(pb::KeyLinks {
+                    links: links.collect(),
+                    ..Default::default()
+                })
+            }
+            Request::PutKeyLinks(p) => {
+                p.links.into_iter().for_each(|link| self.links(link));
                 Reply::Ok(pb::Empty {})
             }
             Request::AddAnew(a) => {
@@ -2100,6 +2116,7 @@ impl World {
         let epoch = s.epoch;
         s.commits.retain(|c| c.epoch < epoch);
         s.welcomes.retain(|of, _| *of < epoch);
+        s.links.retain(|link| link.to_epoch <= epoch);
         s.head = s.commits.last().map_or(0, |c| c.head_sequence);
         (s.lease, s.started) = (None, None);
     }
@@ -2836,4 +2853,39 @@ fn no_attack_keeps_a_key_from_who_may_have_it_or_gives_it_to_others() {
             late.unwrap_or(0) / 1_000
         );
     }
+}
+
+/// Whatever becomes of the group: it takes steps, one stands apart and another
+/// group takes its place, and the server is put back to a backup.
+#[test]
+fn links_lead_from_every_step_to_the_one_before() {
+    let mut w = World::new(World::quiet(4));
+    w.settle();
+    let mended = crate::groups::links::MENDED_WITHIN_MS + 60_000;
+    let all_lead = |w: &World, what: &str| {
+        let group = w.apps[0].slots()[&w.channel].group().as_ref().unwrap();
+        for to in 2..=w.server.epoch {
+            let links = &w.server.links;
+            let found = group.judge_links(0, w.channel, to, links);
+            assert!(
+                matches!(found, moose_e2ee::encryption::LinkFound::Good { .. }),
+                "{what}: {to} of {}: {found:?}",
+                w.server.epoch
+            );
+        }
+    };
+    for _ in 0..3 {
+        w.somebody_joins();
+        w.run(60_000);
+    }
+    assert!(w.server.epoch > 3);
+    all_lead(&w, "as it goes");
+    w.stands_apart(1);
+    w.come_together();
+    w.run(mended);
+    all_lead(&w, "started anew");
+    w.put_back(2);
+    w.come_together();
+    w.run(mended);
+    all_lead(&w, "put back");
 }

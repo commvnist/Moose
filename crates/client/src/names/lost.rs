@@ -125,12 +125,16 @@ impl NamesAsk {
     }
 }
 
-/// The request for the newest names key that the engine is to make.
-#[must_use = "the request has to be made"]
-pub(crate) struct Ask {
-    pub(crate) channel: Id,
-    /// Whose answer it doesn't wait for.
-    pub(crate) not_from: Option<PublicKey>,
+/// When a device answers who asked for the newest names key, at the soonest and
+/// at the latest (ms): `r` is a random number below `others`, how many more may
+/// answer. A few of them do early however many they are, and most come too late
+/// to need to.
+const ANSWERS_MS: (u64, u64) = (1_000, 10_000);
+
+fn answers_after(r: u64, others: u64) -> u64 {
+    let (soonest, latest) = ANSWERS_MS;
+    let share = (r as f64).ln_1p() / (others.max(2) as f64).ln();
+    soonest + ((latest - soonest) as f64 * share) as u64
 }
 
 /// What is left to the engine after a refused naming.
@@ -335,30 +339,42 @@ impl Names {
     }
 
     /// The ask that is due is made in `channel`, which has somebody who can
-    /// answer, or put off a little where none has.
-    pub(crate) fn asks_in(
-        &mut self,
-        channel: Option<Id>,
-        device: PublicKey,
-        now: u64,
-    ) -> Option<Ask> {
-        let first = self
-            .names_ask
-            .as_ref()
-            .is_some_and(|a| a.asked == 0 && a.heard.is_empty());
-        let Some(channel) = channel else {
-            if let Some(ask) = &mut self.names_ask {
-                ask.at = now + NAMES_ASK_AFTER_MS;
-            }
-            return None;
-        };
-        // One that names somebody is answered by others too, should whoever
-        // takes it on lack the key; this device's own is no member's.
-        let not_from = (!first).then_some(device);
+    /// answer, or put off a little where none has. Answers the channel.
+    #[must_use = "the request has to be made"]
+    pub(crate) fn asks_in(&mut self, channel: Option<Id>, now: u64) -> Option<Id> {
         if let Some(ask) = &mut self.names_ask {
-            ask.was_asked(now);
+            match channel {
+                Some(_) => ask.was_asked(now),
+                None => ask.at = now + NAMES_ASK_AFTER_MS,
+            }
         }
-        Some(Ask { channel, not_from })
+        channel
+    }
+
+    /// Who asked in `channel` is answered a little later, among `others` who
+    /// may answer as well.
+    pub(crate) fn plan_answer(&mut self, channel: Id, others: u64, now: u64) {
+        let at = now + answers_after(random_below(others.max(1)), others);
+        self.names_answers.entry(channel).or_insert(at);
+    }
+
+    /// A message of `channel` carried the keys `heard`: whoever asked there has
+    /// them, and needs no answer that brings no more.
+    pub(crate) fn answered_by(
+        &mut self,
+        around: &Around<'_>,
+        channel: Id,
+        heard: &CarriedNamesKeys,
+    ) {
+        if self.names_answers.contains_key(&channel) && !self.opens_more_than(around, heard) {
+            self.names_answers.remove(&channel);
+        }
+    }
+
+    /// The channels where an answer is due by `now`, each once.
+    pub(crate) fn answers_due(&mut self, now: u64) -> Vec<Id> {
+        let due = self.names_answers.extract_if(.., |_, at| *at <= now);
+        due.map(|(channel, _)| channel).collect()
     }
 
     /// Another device asks for the newest names key by a message that carried

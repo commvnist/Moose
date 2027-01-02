@@ -1,0 +1,16 @@
+-- For each channel, the key it had at one step of its group, sealed under the
+-- one it had at a later step (delivery/links.rs): a new device goes back along
+-- these, and asks nobody. At most four stand for each step, one from each
+-- account. Who made one is a mark whose key is in the server's memory alone.
+CREATE TABLE key_links (
+    space BIGINT NOT NULL,
+    channel BIGINT NOT NULL,
+    to_epoch BIGINT NOT NULL,
+    from_epoch BIGINT NOT NULL CHECK (from_epoch >= 0 AND from_epoch < to_epoch),
+    giver BYTEA NOT NULL CHECK (length(giver) = 16),
+    sealed BYTEA NOT NULL CHECK (length(sealed) = 72),
+    PRIMARY KEY (space, channel, to_epoch, giver)
+);
+
+-- Nobody is asked for keys any more, so nobody has to say who answers.
+DROP TABLE keyring_answers;

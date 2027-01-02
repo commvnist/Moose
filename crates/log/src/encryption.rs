@@ -67,8 +67,7 @@ impl Readers {
     /// or the accounts allowed history: whether the entries between the
     /// two heads change who can view the channel. A client replaying its
     /// log keeps, per channel, the sequence of the newest entry for which
-    /// this holds; that is the `newest` that [`Group::open_live`] and
-    /// [`Device::answer_keyring`] take.
+    /// this holds; that is the `newest` that [`Group::open_live`] takes.
     pub fn changed_since(&self, earlier: &Readers) -> bool {
         self.devices != earlier.devices || self.history != earlier.history
     }

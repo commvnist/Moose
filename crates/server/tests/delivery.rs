@@ -92,7 +92,7 @@ impl Client {
         self.send_as(channel, epoch, envelope, false).await
     }
 
-    /// Sends a keyring request or answer (`control`) or a text.
+    /// Sends what is said of keys (`control`) or a text.
     async fn send_as(
         &mut self,
         channel: u64,
@@ -176,17 +176,6 @@ impl Client {
         })
     }
 
-    async fn claim_keyring(&mut self, channel: u64, message_id: u64) -> Result<(), pb::Error> {
-        let request = Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
-            channel,
-            message_id,
-        });
-        self.request(request).await.map(|r| match r {
-            Reply::Ok(_) => (),
-            other => panic!("unexpected reply {other:?}"),
-        })
-    }
-
     async fn submit_change(&mut self, author: Signer<'_>, change: Change) -> u64 {
         let entry = self.entry(author, change).await;
         self.submit(entry).await.unwrap().sequence
@@ -222,6 +211,7 @@ async fn commit_to(
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: group.epoch(),
@@ -435,46 +425,10 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     let history = alice_client.history(general).await.unwrap();
     assert_eq!(history.iter().map(|m| m.id).collect::<Vec<_>>(), vec![id]);
 
-    // Only keyring traffic is claimable: a text isn't.
-    let err = owner_client.claim_keyring(general, id).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotFound);
-    let id = owner_client
+    owner_client
         .send_as(general, 1, sealed.clone(), true)
         .await
         .unwrap();
-    // One reader claims the answer to a keyring request; the next is told
-    // it's taken.
-    owner_client.claim_keyring(general, id).await.unwrap();
-    owner_client.claim_keyring(general, id).await.unwrap();
-    let err = carol_client.claim_keyring(general, id).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    let err = carol_client
-        .claim_keyring(general, id + 1)
-        .await
-        .unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotFound);
-    // A claim left unanswered for 5 minutes may be taken over.
-    sqlx::query("UPDATE keyring_answers SET claimed_at = now() - interval '6 minutes'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    carol_client.claim_keyring(general, id).await.unwrap();
-    // One that stands is kept, and one that doesn't is forgotten.
-    let expire = async || {
-        moose_server::delivery::expire_claims(&server.pool)
-            .await
-            .unwrap();
-        let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM keyring_answers");
-        left.fetch_one(&server.pool).await
-    };
-    assert_eq!(expire().await.unwrap(), 1);
-    let err = owner_client.claim_keyring(general, id).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    sqlx::query("UPDATE keyring_answers SET claimed_at = now() - interval '6 minutes'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(expire().await.unwrap(), 0);
 
     // A timed-out member reads on but can't move the group.
     let by_carol = pb::SubmitCommit {
@@ -582,7 +536,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         (2, kick, kick)
     );
     // Without a limit, a page holds everything up to 100: both commits and
-    // all four messages (two texts, two keyring messages).
+    // all four messages (two texts, two of keys).
     assert_eq!(commits.commits.len(), 2);
     assert_eq!(owner_client.history(general).await.unwrap().len(), 4);
 
@@ -636,6 +590,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
     owner_client
         .commit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel: general,
             epoch: 0,
@@ -710,6 +665,7 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
             .commit;
         let commit = pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel,
             epoch: 0,
@@ -886,6 +842,7 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     owner_client
         .commit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel,
             epoch: 1,
@@ -1018,6 +975,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
         used += commit.commit.len() + welcome.len();
         let submit = pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel,
             epoch: group.epoch(),
@@ -1610,6 +1568,7 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
     };
     let submit = |epoch: u64, commit: Vec<u8>| pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch,
@@ -3204,6 +3163,7 @@ async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_brie
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: 1,
@@ -3304,6 +3264,7 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
     // make a reply past the frame.
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: 1,
@@ -3371,6 +3332,7 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
     let create_ms = started.elapsed().as_millis();
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: group.epoch(),
@@ -3509,6 +3471,7 @@ async fn start_shared_group(
         .expect("a first commit");
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: group_name,
         channel,
         epoch: 0,
@@ -3580,6 +3543,7 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
     let commit = spare_commit(&me, &mut group, &readers);
     let submit = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: general,
         channel: general,
         epoch: 1,
@@ -3701,6 +3665,7 @@ async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_a
     let accepted = client
         .commit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel: random,
             epoch: 1,
@@ -3746,6 +3711,7 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
     let commit = spare_commit(&me, &mut group, &readers);
     let merged = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: general,
         channel: general,
         epoch: 1,
@@ -3791,6 +3757,7 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
             .unwrap();
         pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: random,
             channel: random,
             epoch: start,
@@ -3824,6 +3791,7 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
         .unwrap();
     let replacing = pb::SubmitCommit {
         unreadable_at: None,
+        links: Vec::new(),
         group: 0,
         channel,
         epoch: at,
@@ -3906,6 +3874,7 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     owner_client
         .commit(pb::SubmitCommit {
             unreadable_at: None,
+            links: Vec::new(),
             group: 0,
             channel,
             epoch: 1,
@@ -6377,11 +6346,6 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
     assert_eq!(accepted(&mut a, &control(6, vec![7; 16])).await, hers);
     assert_eq!(accepted(&mut o, &control(7, vec![7; 16])).await, owners);
 
-    a.claim_keyring(channel, asks).await.unwrap();
-    a.claim_keyring(channel, asks).await.unwrap();
-    let err = o.claim_keyring(channel, asks).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::AlreadyDone);
-
     for id in [asks, owners] {
         let told = a
             .event_where(|e| match e {
@@ -6405,19 +6369,6 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
             (owners as i64, vec![])
         ]
     );
-    let claims: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device_key FROM keyring_answers")
-        .fetch_all(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(claims.len(), 1);
-    for key in [
-        owner.id(),
-        owner.device.public(),
-        alice.id(),
-        alice.device.public(),
-    ] {
-        assert!(!claims[0].windows(32).any(|w| w == key.as_bytes()));
-    }
     // A text with no tag keeps its device, as nothing else shows whose it is.
     let text = pb::SendMessage {
         control: false,
@@ -6430,86 +6381,6 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
         .await
         .unwrap();
     assert_eq!(device, owner.device.public().to_vec());
-}
-
-#[tokio::test]
-async fn no_statistics_name_a_device_that_answered() {
-    let (server, [_, (_, mut a)], channel, epoch) = two_readers().await;
-    for n in 1..=4u8 {
-        let request = a.send_as(channel, epoch, vec![n; 32], true).await.unwrap();
-        // As 0.14 noted it.
-        sqlx::query(
-            "INSERT INTO keyring_answers (space, message_id, device_key) VALUES (0, $1, $2)",
-        )
-        .bind(request as i64)
-        .bind(vec![n; 32])
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    }
-    let sampled = async || {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stats WHERE tablename = 'keyring_answers' AND attname = 'device_key'",
-        )
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
-    };
-    for sql in [
-        "ANALYZE keyring_answers",
-        "DELETE FROM keyring_answers",
-        "ANALYZE keyring_answers",
-    ] {
-        sqlx::raw_sql(sql).execute(&server.pool).await.unwrap();
-    }
-    assert_eq!(sampled().await, 1);
-    moose_server::delivery::clear_old_claims(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(sampled().await, 0);
-}
-
-#[tokio::test]
-async fn a_claim_is_forgotten_within_seconds_of_its_end() {
-    let (server, [(_, mut o), (_, mut a)], channel, epoch) = two_readers().await;
-    // What earlier versions wrote there is cleared from the table's file.
-    common::kept::until("the claims' table to be vacuumed", || async {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT vacuum_count FROM pg_stat_user_tables WHERE relname = 'keyring_answers'",
-        )
-        .fetch_one(&server.pool)
-        .await
-        .unwrap()
-            > 0
-    })
-    .await;
-    let first = a.send_as(channel, epoch, vec![1; 32], true).await.unwrap();
-    let second = a.send_as(channel, epoch, vec![2; 32], true).await.unwrap();
-    // One of a device that 0.14 noted, about to end.
-    sqlx::query(
-        "INSERT INTO keyring_answers (space, message_id, device_key, claimed_at)
-         VALUES (0, $1, '\\x07', now() - interval '4 minutes 58 seconds')",
-    )
-    .bind(first as i64)
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    o.claim_keyring(channel, second).await.unwrap();
-    let started = std::time::Instant::now();
-    loop {
-        let left: Vec<i64> = sqlx::query_scalar("SELECT message_id FROM keyring_answers")
-            .fetch_all(&server.pool)
-            .await
-            .unwrap();
-        if left == [second as i64] {
-            break;
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "still there: {left:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
 }
 
 // -- Changes that break a group ---------------------------------------------
@@ -7836,10 +7707,11 @@ async fn a_community_takes_every_kind_of_request_from_its_owner_and_none_from_th
         ),
         ("GetHistory", listed(pb::GetHistory::default())),
         (
-            "ClaimKeyringRequest",
-            Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
+            "GetKeyLinks",
+            Request::GetKeyLinks(pb::GetKeyLinks {
                 channel,
-                message_id: root,
+                through: 1,
+                ..Default::default()
             }),
         ),
         (

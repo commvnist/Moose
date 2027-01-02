@@ -547,6 +547,7 @@ impl Outbox {
             Request::CreateUpload(c) => c.payment.is_some(),
             Request::RemoveUpload(r) => !r.attach_secret.is_empty(),
             Request::GetHistory(h) => h.pass.is_some(),
+            Request::GetKeyLinks(l) => l.pass.is_some(),
             _ => false,
         }
     }

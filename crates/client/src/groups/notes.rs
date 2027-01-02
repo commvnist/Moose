@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use moose_core::community::Id;
-use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::{EpochKey, Group};
 use moose_proto::v1 as pb;
 
@@ -44,14 +43,9 @@ impl Notes<'_> {
         self.of().missing_note(id, epoch, failed);
     }
 
-    /// No key a keyring brings is wanted for message `id` any more.
+    /// Message `id` opened, or no key is wanted for it any more.
     pub(crate) fn missing_done_with(&mut self, id: u64) {
         self.of().missing_done_with(id);
-    }
-
-    /// Message `id` opened.
-    pub(crate) fn missing_opened(&mut self, id: u64, now: u64) {
-        self.of().missing_opened(id, now);
     }
 
     /// Notes message `id` as unopened; whether it is kept so.
@@ -117,31 +111,5 @@ impl Groups {
         if let Some(ch) = self.channels.get_mut(&channel) {
             ch.groups.missing_done_with(id);
         }
-    }
-
-    /// Another reader's claim, or the server, settled the request `message`:
-    /// it is no longer answered late.
-    pub(crate) fn late_answer_dropped(&mut self, channel: Id, message: u64) {
-        let ch = self.channels.entry(channel).or_default();
-        ch.groups.late_answers_drop_request(message);
-    }
-
-    /// The claim to answer `asker`'s request `message` was refused, `taken`
-    /// as somebody holds it: the answer isn't counted against the asker.
-    pub(crate) fn claim_refused(
-        &mut self,
-        channel: Id,
-        message: u64,
-        asker: &PublicKey,
-        taken: bool,
-        now: u64,
-    ) {
-        let ch = self.channels.entry(channel).or_default();
-        if taken {
-            ch.groups.late_answers_refused(message, now);
-        } else {
-            ch.groups.late_answers_drop_request(message);
-        }
-        self.answered_take_back(asker, channel);
     }
 }

@@ -80,13 +80,14 @@ pub const fn of(request: &Request) -> Rule {
         Request::AddAnew(_) => MEMBERS,
         Request::GetCommits(_) | Request::GetWelcome(_) | Request::GetSegments(_) => MEMBERS,
         Request::GetGroups(_) => MEMBERS,
-        Request::ClaimKeyringRequest(_) => MEMBERS,
+        // By who may read the channel's history.
+        Request::PutKeyLinks(_) => MEMBERS,
 
         // By who reads and who writes in the channel.
         Request::SendMessage(_) => MEMBERS,
         // In a conversation alone: the community is read by a pass
         // (`sealed::pass`), signed in by nobody.
-        Request::GetHistory(_) => MEMBERS,
+        Request::GetHistory(_) | Request::GetKeyLinks(_) => MEMBERS,
         Request::GetSendTokens(_) => MEMBERS,
         Request::CreateUpload(_) => MEMBERS,
         // By who uploaded it, who may have left since.

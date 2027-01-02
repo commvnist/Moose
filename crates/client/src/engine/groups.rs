@@ -5,7 +5,6 @@ use moose_core::community::Effect;
 use moose_e2ee::encryption::{EncryptionError, Group};
 
 use crate::groups::apart::Now;
-use crate::groups::missing_keys::Ask;
 use crate::groups::opened::{Judged, Opening};
 use crate::groups::place::{Start, Started, Then};
 use crate::groups::{Around, Groups, Online};
@@ -168,6 +167,13 @@ impl Engine {
         } else {
             self.stepped(slot);
         }
+    }
+
+    /// This device's own commit took the slot's group a step on.
+    pub(crate) fn own_step_linked(&mut self, slot: Id) {
+        let group = self.groups.group_of(slot);
+        let head = group.and_then(Group::head).map_or(0, |h| h.sequence);
+        self.check_links(slot, head, None);
     }
 
     pub(crate) fn restart_claimed(&mut self, slot: Id, lease: &pb::CommitLease) {
@@ -457,11 +463,6 @@ impl Engine {
         self.groups.opening(channel)
     }
 
-    pub(crate) fn gets_no_keys(&self, channel: Id, member: &PublicKey) -> bool {
-        self.groups
-            .gets_no_keys(&self.groups_around(), channel, member)
-    }
-
     pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
         self.set_time(now_ms);
         self.news();
@@ -475,42 +476,22 @@ impl Engine {
         self.pump();
     }
 
-    pub(crate) fn ask_keyring(
-        &mut self,
-        channel: Id,
-        missing_older: bool,
-        wrong_key: Option<u64>,
-        failed_from: BTreeSet<PublicKey>,
-    ) {
-        let (groups, around, out) = self.groups_parts();
-        let ask = groups.ask_keyring(&around, out, channel, missing_older, wrong_key, failed_from);
-        self.send_ask(channel, ask);
-    }
-
-    /// Sends what [`Groups::ask_keyring`] chose to ask for in `channel`.
-    fn send_ask(&mut self, channel: Id, ask: Option<Ask>) {
-        let Some(ask) = ask else {
-            return;
-        };
-        let not_from: Vec<_> = ask.not_from.into_iter().collect();
-        self.ask_for_keyring(channel, ask.below, &ask.epochs, &not_from, false);
-    }
-
-    /// Asks `channel`'s readers but `not_from` for its keys of `epochs` and
-    /// those below `below`, or for the newest; or (`for_names`) for the names
-    /// keys that come with them.
-    pub(crate) fn ask_for_keyring(
-        &mut self,
-        channel: Id,
-        below: Option<u64>,
-        epochs: &[u64],
-        not_from: &[PublicKey],
-        for_names: bool,
-    ) {
+    /// Asks for the links that lead to the keys of `channel`'s older messages,
+    /// and of its pin lists of the steps `pins`.
+    pub(crate) fn walk_back(&mut self, channel: Id, pins: BTreeSet<u64>) {
         let (groups, around, _) = self.groups_parts();
-        let request = groups.ask_for_keyring(&around, channel, below, epochs, not_from, for_names);
-        self.outbox.push(channel, Outgoing::Control(request));
-        self.sync_channel(channel);
+        if let Some((pending, request)) = groups.walk_back(&around, channel, pins) {
+            self.request(pending, request);
+        }
+        let now = self.now_in(channel);
+        self.groups.ask_soon(channel, now);
+    }
+
+    /// The slot's group took a step under the log entry `head`, with `links`,
+    /// or by this device's own commit.
+    pub(crate) fn check_links(&mut self, slot: Id, head: u64, links: Option<&[pb::KeyLink]>) {
+        let (groups, around, _) = self.groups_parts();
+        groups.check_links(&around, slot, head, links);
     }
 
     pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
@@ -524,32 +505,31 @@ impl Engine {
 
     pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
         let ready = |channel| self.messages.ready(channel);
-        self.groups.missing_keys_wakeup(ready)
+        let links = self.groups.links_wakeup(ready);
+        let links = links.filter(|_| self.signed_in());
+        let messages = self.groups.missing_keys_wakeup(ready);
+        links.into_iter().chain(messages).min()
     }
 
     pub(crate) fn missing_keys_tick(&mut self) {
-        self.answer_late();
-        let now = self.out.clock.now_ms;
-        let ready = |channel| self.messages.ready(channel);
-        for channel in self.groups.due_to_ask(now, ready) {
-            let (groups, around, out) = self.groups_parts();
-            let ask = groups.ask_again(&around, out, channel);
-            self.send_ask(channel, ask);
+        if self.signed_in() {
+            self.links_tick();
         }
         self.look_for_messages();
     }
 
-    /// Answers the requests nobody else answered in time, if this device
-    /// still may.
-    fn answer_late(&mut self) {
+    fn links_tick(&mut self) {
         let now = self.out.clock.now_ms;
-        let ready = |channel| self.messages.ready(channel);
-        for (channel, late) in self.groups.take_late(now, ready) {
-            let (groups, around, _) = self.groups_parts();
-            if let Some(answer) = groups.answer_late(&around, channel, late) {
-                self.outbox.push(channel, Outgoing::Control(answer));
-                self.sync_channel(channel);
-            }
+        let due = (self.groups).walks_due(now, |channel| self.messages.ready(channel));
+        for channel in due {
+            self.walk_back(channel, BTreeSet::new());
+        }
+        let ready = self.groups.known();
+        let ready: BTreeSet<Id> = ready.filter(|id| self.messages.ready(*id)).collect();
+        let (groups, around, _) = self.groups_parts();
+        let looks = groups.looks_at_links(&around, |channel| ready.contains(&channel));
+        for (pending, request) in looks {
+            self.request(pending, request);
         }
     }
 
@@ -587,6 +567,8 @@ impl Engine {
         };
         self.load_told(channel, ids);
         self.groups.ask_soon(channel, now);
+        // Links may lead on from where it stands now.
+        self.walk_back(channel, BTreeSet::new());
     }
 
     /// The slot's group took a step.
@@ -742,6 +724,7 @@ impl Engine {
             }
             (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
                 let started = self.groups.commit_accepted(&self.device, slot)?;
+                self.own_step_linked(slot);
                 self.own_change_ordered(slot, started);
                 self.added_anew(slot);
                 self.change_taken(slot);
@@ -774,18 +757,28 @@ impl Engine {
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::AddAnew, Reply::Ok(_)) => {}
             (
-                Pending::KeyringClaim {
+                Pending::LinksWalked {
                     channel,
-                    message,
-                    answer,
-                    ..
+                    through,
+                    above,
                 },
-                Reply::Ok(_),
+                Reply::KeyLinks(came),
             ) => {
-                self.groups.late_answer_dropped(channel, message);
-                self.outbox.push(channel, Outgoing::Control(*answer));
-                self.sync_channel(channel);
+                let (groups, around, _) = self.groups_parts();
+                if groups.walked(&around, channel, (through, above), &came) {
+                    self.keep(Keep::Soon);
+                    self.keys_came(channel);
+                }
+                self.walk_back(channel, BTreeSet::new());
             }
+            (Pending::LinksLookedAt { channel, through }, Reply::KeyLinks(came)) => {
+                let (groups, around, _) = self.groups_parts();
+                if let Some(put) = groups.links_to_put(&around, channel, through, &came) {
+                    self.request(Pending::LinksPut, put);
+                }
+                self.keep(Keep::Soon);
+            }
+            (Pending::LinksPut, Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
@@ -817,27 +810,21 @@ impl Engine {
                 }
                 self.try_welcomes(slot, rest);
             }
-            // Another reader answers it (ALREADY_DONE), or the request is
-            // gone: nothing for this device to do, unless the request was
-            // asked again and the claim may be held by a member it names.
-            Pending::KeyringClaim {
-                channel,
-                message,
-                asker,
-                answer,
-                unclaimed,
+            // The members are asked for the keys, and the links again later.
+            Pending::LinksWalked {
+                channel, through, ..
             } => {
-                let taken = code == ErrorCode::AlreadyDone;
-                if taken && unclaimed {
-                    self.groups.late_answer_dropped(channel, message);
-                    self.outbox.push(channel, Outgoing::Control(*answer));
-                    self.sync_channel(channel);
-                } else {
-                    let now = self.out.clock.now_ms;
-                    self.groups
-                        .claim_refused(channel, message, &asker, taken, now);
-                }
+                let now = self.out.clock.now_ms;
+                self.groups.not_walked(channel, through, now);
+                self.walk_back(channel, BTreeSet::new());
             }
+            Pending::LinksLookedAt { channel, through } => {
+                let now = self.out.clock.now_ms;
+                let for_good = refuses_for_good(code);
+                self.groups.not_looked_at(channel, through, for_good, now);
+            }
+            // Somebody else puts them there.
+            Pending::LinksPut => {}
             Pending::Claim { slot, device } => {
                 self.found_unclaimable(device, code == ErrorCode::NotFound);
                 self.claimed(slot, device, Vec::new())?;

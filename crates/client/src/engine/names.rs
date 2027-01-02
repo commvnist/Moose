@@ -134,7 +134,7 @@ impl Engine {
             .and_then(|slot| self.groups.group_of(slot));
         let others =
             group.is_some_and(|g| g.members().len() > 1 && g.channel_epoch(channel).is_some());
-        others && self.reads_history(channel) && self.may_send(channel)
+        others && self.may_send(channel)
     }
 
     /// What follows from what was read and answered, before the app takes
@@ -192,10 +192,11 @@ impl Engine {
         names.plan_names_ask(&around);
     }
 
-    /// Asks for the newest names key once it is time. It asks as for older
-    /// keys of a channel, as every message carries the names keys, so the
-    /// answer does.
+    /// Asks for the newest names key once it is time, and gives others those
+    /// held here where they asked and nobody else did: every message carries
+    /// them, so one that says nothing else does.
     pub(crate) fn ask_for_names(&mut self) {
+        self.answer_for_names();
         let (names, around, _) = self.names_parts();
         names.plan_names_ask(&around);
         let now = self.out.clock.now_ms;
@@ -205,10 +206,53 @@ impl Engine {
         let may = self.signed_in() && self.member() && !self.fetching_entries();
         let mut channels = self.text_channel_ids().into_iter();
         let channel = channels.find(|&ch| may && self.may_answer(ch));
-        let device = self.device_key();
-        if let Some(ask) = self.names.asks_in(channel, device, now) {
-            self.ask_for_keyring(ask.channel, None, &[], ask.not_from.as_slice(), true);
+        if let Some(channel) = self.names.asks_in(channel, now) {
+            let wanted = pb::content::Kind::NamesKeyWanted(pb::NamesKeyWanted {});
+            self.say(channel, Some(wanted));
         }
+    }
+
+    fn answer_for_names(&mut self) {
+        let now = self.out.clock.now_ms;
+        for channel in self.names.answers_due(now) {
+            self.say(channel, None);
+        }
+    }
+
+    fn say(&mut self, channel: Id, kind: Option<pb::content::Kind>) {
+        let content = pb::Content {
+            kind,
+            ..Default::default()
+        };
+        self.outbox.push(channel, Outgoing::Control(content));
+        self.sync_channel(channel);
+    }
+
+    /// Another device asks for the newest names key by a message that carried
+    /// `held`, `just_now` or while this one was away. Any that can give more
+    /// answers a little later, unless another has by then.
+    pub(crate) fn names_key_wanted(
+        &mut self,
+        channel: Id,
+        held: &CarriedNamesKeys,
+        just_now: bool,
+    ) {
+        if self.leaves_names_ask(held, just_now) || !self.may_send(channel) {
+            return;
+        }
+        let slot = self.slot_of(channel);
+        let group = slot.and_then(|slot| self.groups.group_of(slot));
+        // But for this one and who asks.
+        let others = group.map_or(0, |g| g.members().len().saturating_sub(2));
+        let now = self.out.clock.now_ms;
+        self.names.plan_answer(channel, others as u64, now);
+    }
+
+    /// A message of `channel` carried the keys `heard`.
+    pub(crate) fn heard_names_keys(&mut self, channel: Id, heard: &CarriedNamesKeys) {
+        let (names, around, _) = self.names_parts();
+        names.answered_by(&around, channel, heard);
+        self.offer_carried_names_keys(channel, heard);
     }
 
     pub(crate) fn leaves_names_ask(&mut self, held: &CarriedNamesKeys, just_now: bool) -> bool {

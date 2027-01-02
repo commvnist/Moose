@@ -86,6 +86,7 @@ impl Engine {
             match sent {
                 Some(Sent::Merged { started }) => {
                     moved = true;
+                    self.own_step_linked(slot);
                     self.own_change_ordered(slot, started);
                     self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
@@ -183,6 +184,7 @@ impl Engine {
                 self.unready(slot);
                 break;
             }
+            self.check_links(slot, commit.head_sequence, Some(&commit.links));
             self.stepped(slot);
             self.added_anew(slot);
             came.extend(self.hand_on_left(slot));
@@ -238,7 +240,7 @@ impl Engine {
         groups.my_turn(&around, out, slot, claim, own, sending)
     }
 
-    /// Whether this device has texts or keyring messages queued in a
+    /// Whether this device has texts or messages of keys queued in a
     /// channel the slot carries: they wait on the group being current.
     pub(crate) fn sending(&self, slot: Id) -> bool {
         self.slot_channels(slot)
@@ -391,6 +393,7 @@ impl Engine {
             names_key,
             wrong_clock: wrong,
             server_now,
+            space: self.space(),
         };
         match self
             .groups

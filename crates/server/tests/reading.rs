@@ -331,6 +331,129 @@ async fn pass_without_older_reads_no_history() {
     assert_eq!(read(server, &opens, newest(general)).await, STALE);
 }
 
+// -- Key links --------------------------------------------------------------
+
+fn link(channel: u64, to: u64, fill: u8) -> pb::KeyLink {
+    pb::KeyLink {
+        channel,
+        from_epoch: to - 1,
+        to_epoch: to,
+        sealed: vec![fill; 72],
+    }
+}
+
+/// The links of `channel` that `pass` reads, by where they lead from and what
+/// they hold.
+async fn links(
+    server: &TestServer,
+    pass: &pb::TokenPayment,
+    (channel, through, above): (u64, u64, u64),
+    limit: u32,
+) -> Result<(Vec<(u64, u8)>, bool), ErrorCode> {
+    let ask = pb::GetKeyLinks {
+        channel,
+        through,
+        above,
+        limit,
+        pass: Some(pass.clone()),
+    };
+    match sealed(server, Request::GetKeyLinks(ask)).await {
+        Ok(Reply::KeyLinks(came)) => {
+            let each = came.links.iter().map(|l| (l.to_epoch, l.sealed[0]));
+            Ok((each.collect(), came.more))
+        }
+        Ok(other) => panic!("unexpected reply {other:?}"),
+        Err(e) => Err(code(&e)),
+    }
+}
+
+/// A commit's links are there as soon as it is, go with it to who takes it,
+/// and are read by the pass for older messages alone. One account has one
+/// place at each step, and nobody puts one where the channel never was.
+#[tokio::test]
+async fn links_go_with_the_commit() {
+    let mut scene = scene(2).await;
+    let [general, hides] = scene.channels[..] else {
+        unreachable!()
+    };
+    let server = &scene.server;
+    let hidden = closed(hides, P::READ_MESSAGE_HISTORY);
+    change(&mut scene.client, &scene.owner, hidden).await;
+    let me = device(&scene.owner);
+    for channel in [general, hides] {
+        let entries = scene.client.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+        let founding = readers_at(&entries, channel, 0).head;
+        let mut group = me.create_group(channel, 0, founding).unwrap();
+        for epoch in 0..3 {
+            let commit = me.reconcile(&mut group, &readers, &|_| None, true);
+            let commit = commit.unwrap().unwrap();
+            let submit = pb::SubmitCommit {
+                channel,
+                epoch,
+                commit: commit.commit,
+                head_sequence: readers.head.sequence,
+                // One that leads nowhere is left out, and the commit stands.
+                links: vec![link(channel, 90, 9), link(channel, epoch + 1, 1)],
+                ..Default::default()
+            };
+            scene
+                .client
+                .request(Request::SubmitCommit(submit))
+                .await
+                .unwrap();
+            group.merge_own_commit(&me).unwrap();
+        }
+    }
+    let older = pass_of_class(&mut scene.bobs, Class::ReadOlder, general);
+    let older = older.await.unwrap();
+    let all = async |channel| links(server, &older, (channel, 9, 0), 0).await;
+    assert_eq!(
+        all(general).await,
+        Ok((vec![(3, 1), (2, 1), (1, 1)], false))
+    );
+    let some = links(server, &older, (general, 3, 1), 1).await;
+    assert_eq!(some, Ok((vec![(3, 1)], true)));
+
+    // Not without the right, whatever pass is shown.
+    assert_eq!(all(hides).await, Err(ErrorCode::StaleToken));
+    let recent = pass_of_class(&mut scene.bobs, Class::Read, hides);
+    let recent = recent.await.unwrap();
+    let refused = links(server, &recent, (hides, 9, 0), 0).await;
+    assert_eq!(refused, Err(ErrorCode::NotPermitted));
+    let commits = async |client: &mut Client, channel| {
+        let all = pb::GetCommits {
+            channel,
+            ..Default::default()
+        };
+        let Ok(Reply::Commits(page)) = client.request(Request::GetCommits(all)).await else {
+            panic!("no commits");
+        };
+        let each = page.commits.iter().map(|c| c.links.len());
+        each.collect::<Vec<_>>()
+    };
+    assert_eq!(commits(&mut scene.bobs, general).await, [1, 1, 1]);
+    assert_eq!(commits(&mut scene.bobs, hides).await, [0, 0, 0]);
+    assert_eq!(commits(&mut scene.client, hides).await, [1, 1, 1]);
+
+    let put = async |client: &mut Client, links: Vec<pb::KeyLink>| {
+        let put = Request::PutKeyLinks(pb::PutKeyLinks { links });
+        client.request(put).await.map_err(|e| code(&e)).map(|_| ())
+    };
+    let bobs = &mut scene.bobs;
+    for fill in [2, 3] {
+        let links = vec![link(general, 2, fill), link(general, 4, fill)];
+        assert_eq!(put(bobs, links).await, Ok(()));
+    }
+    let refused = put(bobs, vec![link(hides, 2, 2)]).await;
+    assert_eq!(refused, Err(ErrorCode::NotPermitted));
+    let mixed = vec![link(general, 2, 2), link(hides, 2, 2)];
+    assert_eq!(put(bobs, mixed).await, Err(ErrorCode::Malformed));
+    let (mut stand, _) = all(general).await.unwrap();
+    stand.sort_unstable();
+    assert_eq!(stand, [(1, 1), (2, 1), (2, 2), (3, 1)]);
+}
+
 // -- When one ends ----------------------------------------------------------
 
 #[tokio::test]

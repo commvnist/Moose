@@ -2,7 +2,7 @@
 //! do together with other modules, what the app asks of it, and what the
 //! server answers to the requests of sending, with its refusals.
 
-use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
+use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
@@ -11,6 +11,7 @@ use crate::outbox::passes::Reads;
 use crate::outbox::sealed::{NotServed, Signing};
 use crate::outbox::wallet::{CarriesNone, Waiting};
 use crate::outbox::{Around, Outbox};
+use crate::requests::reads;
 use crate::session::Session;
 use crate::*;
 
@@ -100,7 +101,7 @@ impl Engine {
     /// nothing: it and every later text go signed in on this connection.
     pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
         let taken = self.out.requests.inflight_request(id);
-        if taken.is_some_and(|(_, request)| matches!(request, Request::GetHistory(_))) {
+        if taken.is_some_and(|(_, request)| reads(request).is_some()) {
             // There is no other way to read: it may be there again later.
             return self.sealed_unposted(id, now_ms);
         }
@@ -754,8 +755,8 @@ impl Engine {
                                 self.outbox.pop(channel);
                                 self.fail(Some(channel), e.message);
                             }
-                            // A refused keyring message is dropped, as
-                            // before: the texts behind it still go.
+                            // A refused message of keys is dropped: the texts
+                            // behind it still go.
                             Some(Outgoing::Control(content)) => {
                                 let content = content.clone();
                                 self.outbox.pop(channel);

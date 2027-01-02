@@ -806,9 +806,6 @@ pub async fn serve(
     let missing = kept("waking devices that missed something", |app| {
         Box::pin(missed::run(app))
     });
-    let claims = kept("forgetting claims", |app| {
-        Box::pin(delivery::forget_claims(app))
-    });
     let files = keep_running("watching open files", open_files::watch);
     let watching = kept("watching what the server needs", |app| {
         Box::pin(health::watch(app))
@@ -853,7 +850,6 @@ pub async fn serve(
     troubled.abort();
     pushing.abort();
     missing.abort();
-    claims.abort();
     files.abort();
     for task in calls {
         task.abort();

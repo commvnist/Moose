@@ -833,6 +833,7 @@ fn a_commit_too_large_for_a_frame_goes_in_parts_one_at_a_time() {
     let mut e = engine();
     let commit = pb::SubmitCommit {
         unreadable_at: None,
+        links: vec![],
         group: 0,
         channel: 7,
         epoch: 3,
@@ -926,6 +927,7 @@ fn a_second_commit_in_parts_waits_until_the_first_has_sent_its_last_part() {
     let mut e = engine();
     let large = |channel| pb::SubmitCommit {
         unreadable_at: None,
+        links: vec![],
         group: 0,
         channel,
         epoch: 3,
@@ -988,6 +990,7 @@ fn an_upload_in_parts_waits_longer_each_time_no_place_is_free() {
         Pending::Commit { slot: 7 },
         Request::SubmitCommit(pb::SubmitCommit {
             unreadable_at: None,
+            links: vec![],
             group: 0,
             channel: 7,
             epoch: 3,

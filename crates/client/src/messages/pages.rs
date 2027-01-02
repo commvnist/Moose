@@ -160,8 +160,7 @@ impl Messages {
         let PinPage { full, oldest } = asked;
         if read.pins_counted || read.unopened {
             // Shown, or older than the list shown; or a list this
-            // device can't open yet, read again once a keyring
-            // opens it.
+            // device can't open yet, read again once it has the key.
         } else if full
             && page < PIN_PAGES
             && let Some(before) = oldest
@@ -324,7 +323,7 @@ pub(crate) fn posts_page(before: u64, newest: bool, page: &pb::Messages) -> Post
 
 /// Looks at `messages`, the next page on the way `back` from `channel`'s
 /// newest message, which isn't read yet. Messages that show nothing (keys
-/// told, keyrings asked for) are stored among the others and must not stand
+/// told or asked for) are stored among the others and must not stand
 /// for them: a server from 0.10 on leaves them out (`control_apart`), and
 /// they are then asked for apart.
 pub(crate) fn back_page(

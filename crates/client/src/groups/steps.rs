@@ -115,7 +115,7 @@ impl Groups {
         (s.busy, s.left) = (false, 0);
     }
 
-    /// Whether a keyring message the server failed at is tried again, and
+    /// Whether a message of keys the server failed at is tried again, and
     /// when.
     pub(crate) fn tries_keys_again(&mut self, slot: Id, now: u64) -> bool {
         let s = self.slots.entry(slot).or_default();

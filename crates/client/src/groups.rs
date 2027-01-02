@@ -3,8 +3,8 @@
 //!
 //! The group state is private here: each group held and the work on it, the
 //! openings judged from the log, the keys told to the whole channel, the
-//! answers given to keyring requests, the devices that can't be claimed, and
-//! each channel's place in its group, what it lacks and what it waits for.
+//! devices that can't be claimed, and each channel's place in its group, its
+//! links, what it lacks and what it waits for.
 //! The logic sees the engine through [`Around`], puts what it asks and tells
 //! into [`crate::out::Out`], and answers what else is to be done: syncing,
 //! queueing and loading are the engine's (`engine/groups.rs`).
@@ -13,9 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::PublicKey;
-use moose_e2ee::encryption::{
-    Device, EncryptionError, Group, Head, HeldKey, KeyringSecret, KeyringTaken, group_id,
-};
+use moose_e2ee::encryption::{Device, EncryptionError, Group, Head, HeldKey, group_id};
 use moose_proto::v1 as pb;
 
 use crate::Keys;
@@ -23,7 +21,8 @@ use crate::layout::Seen;
 use crate::out::Clock;
 use crate::session::Session;
 use apart::{Stays, TextKey, Unopened};
-use missing_keys::{Answered, LateAnswers, MissingKeys};
+use links::Links;
+use missing_keys::MissingKeys;
 use opened::Openings;
 use place::{Awaits, Place};
 use slot::Slot;
@@ -32,8 +31,8 @@ pub(crate) mod apart;
 mod changes;
 mod claims;
 pub(crate) mod commit;
-pub(crate) mod keyring;
 pub(crate) mod keys;
+pub(crate) mod links;
 mod look;
 pub(crate) mod missing_keys;
 pub(crate) mod notes;
@@ -105,9 +104,8 @@ impl Around<'_> {
     }
 }
 
-/// One engine's groups: the openings judged, the keys told, the answers
-/// given to others' keyring requests, each channel's place in its group, and
-/// the groups this device holds.
+/// One engine's groups: the openings judged, the keys told, each channel's
+/// place in its group, and the groups this device holds.
 #[derive(Default)]
 pub(crate) struct Groups {
     /// Channels opened against the rules, and what the person accepted there.
@@ -117,8 +115,6 @@ pub(crate) struct Groups {
     /// Devices whose key package request found none, or none that can be
     /// used.
     unclaimable: BTreeMap<PublicKey, Unclaimable>,
-    /// The keyring requests this device answered lately, by who asked.
-    answered: Answered,
     /// Each channel's keys kept outside a group, its place in one, and what
     /// it waits for.
     channels: BTreeMap<Id, ChannelKeys>,
@@ -203,10 +199,8 @@ pub(crate) struct ChannelGroups {
     telling: told_keys::Telling,
     missing: MissingKeys,
     awaits: Option<Awaits>,
+    links: Links,
     lacks_told: bool,
-    late_answers: LateAnswers,
-    keyring: Vec<KeyringSecret>,
-    keyring_claimed: BTreeSet<u64>,
     place: Place,
     out_ms: u64,
 }
@@ -330,8 +324,8 @@ impl Groups {
         // key, else its first key held, which more_keys lists too (read
         // as listed there), and every other. A state saved before keys
         // recorded who vouched for them (`checked` false) may hold a key a
-        // member's keyring offered as its first: unchecked.
-        // One that is damaged is left out: a keyring may bring it again.
+        // member offered as its first: unchecked.
+        // One that is damaged is left out: a link may bring it again.
         let held = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>, checked: bool| {
             let listed: BTreeSet<(u64, Vec<u8>)> =
                 more.iter().map(|k| (k.epoch, k.key.clone())).collect();
@@ -501,6 +495,9 @@ impl Groups {
             channel
                 .groups
                 .set_out_ms(g.waited_seconds.saturating_mul(1000));
+            channel
+                .groups
+                .restore_links(&g.links_due, &g.links_withheld);
             self.channels.insert(g.channel, channel);
         }
         // After the channels the loop above makes anew.
@@ -522,22 +519,15 @@ impl Groups {
     pub(crate) fn replayed_openings(&mut self, community: Option<&Community>, me: &PublicKey) {
         self.openings.replayed(community, me);
     }
-
-    pub(crate) fn answered_take_back(&mut self, asker: &PublicKey, channel: Id) {
-        self.answered.take_back(asker, channel);
-    }
 }
 
 impl ChannelGroups {
     /// Forgets what belonged to one connection; the place and what it lacks
     /// go on.
     pub(crate) fn disconnected(&mut self) {
-        self.keyring.clear();
-        self.missing.reconnected();
+        self.links.disconnected();
         self.stays.disconnected();
         self.telling.interrupted();
-        self.keyring_claimed.clear();
-        self.late_answers = LateAnswers::default();
     }
 
     pub(crate) fn set_out_ms(&mut self, out_ms: u64) {
@@ -564,63 +554,6 @@ impl ChannelGroups {
         self.stays.row_came(id);
     }
 
-    pub(crate) fn late_answers_drop_request(&mut self, message: u64) {
-        self.late_answers.drop_request(message);
-    }
-
-    pub(crate) fn late_answers_refused(&mut self, message: u64, now: u64) {
-        self.late_answers.refused(message, now);
-    }
-
-    pub(crate) fn late_answers_put_off(&mut self, message: u64, at: u64) {
-        self.late_answers.put_off(message, at);
-    }
-
-    pub(crate) fn late_answers_answered(&mut self, delivery: &pb::KeyringDelivery, by: &PublicKey) {
-        self.late_answers.answered(delivery, by);
-    }
-
-    pub(crate) fn late_answers_keep(
-        &mut self,
-        message: u64,
-        request: &crate::Opened,
-        among: usize,
-    ) {
-        self.late_answers.keep(message, request, among);
-    }
-
-    pub(crate) fn keyring_position(&self, delivery: &pb::KeyringDelivery) -> Option<usize> {
-        self.keyring.iter().position(|s| s.asked_for(delivery))
-    }
-
-    pub(crate) fn keyring_len(&self) -> usize {
-        self.keyring.len()
-    }
-
-    pub(crate) fn keyring_at(&self, i: usize) -> Option<&KeyringSecret> {
-        self.keyring.get(i)
-    }
-
-    pub(crate) fn keyring_claimed(&self, id: u64) -> bool {
-        self.keyring_claimed.contains(&id)
-    }
-
-    pub(crate) fn claim_keyring(&mut self, id: u64) {
-        self.keyring_claimed.insert(id);
-    }
-
-    pub(crate) fn missing_answered(
-        &mut self,
-        by: PublicKey,
-        newest_request: bool,
-        taken: &KeyringTaken,
-        group: &Group,
-        channel: Id,
-    ) {
-        self.missing
-            .answered(by, newest_request, taken, group, channel);
-    }
-
     pub(crate) fn missing_may_open(&self, group: &Group, channel: Id) -> Vec<u64> {
         self.missing.may_open(group, channel)
     }
@@ -631,10 +564,6 @@ impl ChannelGroups {
 
     pub(crate) fn missing_done_with(&mut self, id: u64) {
         self.missing.done_with(id);
-    }
-
-    pub(crate) fn missing_opened(&mut self, id: u64, now: u64) {
-        self.missing.opened(id, now);
     }
 
     #[cfg(test)]
