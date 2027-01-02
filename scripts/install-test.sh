@@ -120,18 +120,32 @@ image() { # the server image the releases are made of
     IMAGE=moose:test
 }
 
+# A small web app with each type of file one has, and the lists that a release
+# has of it.
+web_app() {
+    app="$WORK/image/app"
+    mkdir -p "$app/assets"
+    echo '<!doctype html><title>Moose</title>' > "$app/index.html"
+    for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$app/$f"; done
+    gzip -9 -n -k "$app"/assets/*.js "$app"/assets/*.css "$app"/assets/*.wasm
+    # Brotli copies without a program for it: a head that gives the size less one, the bytes as they are, an end.
+    brotli() { { printf "$1"; cat "$app/$2"; printf '\003'; } > "$app/$2.br"; }
+    brotli '\320\000\020' assets/a-1.js && brotli '\340\000\020' assets/a-1.css && brotli '\360\000\020' assets/a-1.wasm
+    sh scripts/web-files.sh "$app" "$WORK"
+    [ "$(grep -c . "$WORK/moose-web.files")" = 15 ] || fail "the web app's list isn't whole"
+}
+
 # A folder with a release's files. Its server says that it is this version, and
 # with `broken` it ends as soon as it starts.
 release() { # release <version> [broken]
     folder="$WORK/$1" out="$WORK/image"
-    mkdir -p "$folder" "$out/app"
+    mkdir -p "$folder" "$out"
     cp deploy/compose.yaml deploy/Caddyfile deploy/livekit.yaml "$folder"
     cp "$WORK/program-$1" "$folder/moose-host-linux-amd64"
     cp "$WORK/age/moose-age.tar.gz" "$folder"
     awk -v v="$1" -v key="$signer" '
         /^OWN_VERSION=/ { print "OWN_VERSION=" v; next }
         /^releases@moose / { print key; next } { print }' deploy/install.sh > "$folder/install.sh"
-    echo '<!doctype html><title>Moose</title>' > "$out/app/index.html"
     cat > "$out/moosed" <<MOOSED
 #!/bin/sh
 ${2:+[ "\$1" != serve ] || exit 1}
@@ -159,11 +173,12 @@ MOOSED
 install_it() { # install_it [<word>...]
     MOOSE_SOURCE="$WORK/90.0.0" sh "$WORK/90.0.0/install.sh" "$DOMAIN" MOOSE_TLS=internal --key-file "$WORK/key" "$@"
 }
+# A server of its own for each part, as an update leaves a newer moose-host.
 have_server() {
-    [ ! -x "$HOST" ] || return 0
+    wipe
     does install_it
 }
-sql() { docker exec -i "$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=postgres)" psql -qtAX -U moose -d moose -v ON_ERROR_STOP=1 -c "$1"; }
+sql() { docker exec -i "$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=postgres)" psql -qtAX -U moose -d moose -v ON_ERROR_STOP=1 -c "SET client_min_messages = warning" -c "$1"; }
 says() { sql 'CREATE TABLE IF NOT EXISTS what_ann_wrote (text text); DELETE FROM what_ann_wrote;' && sql "INSERT INTO what_ann_wrote VALUES ('$1')"; } # says <message>
 runs() { # runs <version> <message>
     for i in $(seq 120); do
@@ -176,6 +191,18 @@ runs() { # runs <version> <message>
     [ "$image" = "moose-release:$1" ] || fail "the server that runs is $image, and not $1"
     [ -z "$2" ] || [ "$(sql 'SELECT text FROM what_ann_wrote')" = "$2" ] || fail "the database says $(sql 'SELECT text FROM what_ann_wrote'), and not $2"
 }
+# Each file of the web app is sent as the release's lists say.
+as_listed() { # as_listed [<option of curl>]
+    while read -r sum path; do
+        [ "$(curl -sSk "$@" "https://$DOMAIN/$path" | sha256sum | cut -d ' ' -f 1)" = "$sum" ] || fail "$path is sent with other bytes"
+    done < "$WORK/moose-web.files"
+    # The page is what answers at any other path too.
+    sed -n 's|^/ |/invite |p' "$WORK/moose-web.headers" | cat "$WORK/moose-web.headers" - > "$WORK/headers"
+    while read -r path name value; do
+        got="$(curl -sSk "$@" -o /dev/null -D - "https://$DOMAIN$path" | tr -d '\r' | sed -n "s/^$name //p")"
+        [ "$got" = "$value" ] || fail "$path is sent with $name $got, not $value"
+    done < "$WORK/headers"
+}
 # No secret is where somebody else could read it, or was said.
 keeps_secrets() {
     for name in POSTGRES_PASSWORD LIVEKIT_API_SECRET; do
@@ -187,6 +214,8 @@ keeps_secrets() {
     done
     ! grep -qF "$(grep '^AGE-SECRET' "$WORK/key")" -r /opt/moose "$WORK/all-said" || fail "the backup key is kept or was said"
 }
+
+shows_app() { curl -sk --max-time 5 "$@" | grep -q '<title>Moose'; } # shows_app [<option of curl>] <address>
 
 # ---- The parts ----
 
@@ -229,6 +258,24 @@ test_install_again() {
     does "$HOST" start
     runs 90.0.0 ""
     ok "uninstalled, and started again with its data"
+
+    as_listed
+    as_listed --compressed
+    curl -sSk -H 'Accept-Encoding: gzip, deflate, br, zstd' "https://$DOMAIN/assets/a-1.js" | cmp -s - "$WORK/image/app/assets/a-1.js.br" || fail "a browser isn't sent the Brotli copy"
+    ok "the web app is sent as its release lists it"
+
+    does moose private on
+    ! shows_app "https://$DOMAIN/" || fail "strangers see a private server"
+    does moose private link
+    link="$(printf '%s\n' "$said" | grep -o "https://$DOMAIN/[A-Za-z0-9_-]*/" | head -n 1)"
+    [ -n "$link" ] || fail "no link to the private server: $said"
+    shows_app -L -c "$WORK/cookies" -b "$WORK/cookies" "$link" || shows_app -b "$WORK/cookies" "https://$DOMAIN/" || fail "its link leads nowhere"
+    does moose private off
+    shows_app "https://$DOMAIN/" || fail "it is still hidden"
+    does moose set MOOSE_BOTS=true
+    grep -qx 'MOOSE_BOTS=true' /opt/moose/.env || fail "the setting isn't kept"
+    runs 90.0.0 ""
+    ok "hidden from strangers and shown again, and a setting changed"
 }
 
 test_update() {
@@ -366,6 +413,7 @@ docker build --quiet --target age-file --output "type=local,dest=$WORK/age" -f d
 tar -xzf "$WORK/age/moose-age.tar.gz" -C "$WORK/age"
 "$WORK/age/age-keygen" -o "$WORK/key-whole" 2> /dev/null
 grep '^AGE-SECRET' "$WORK/key-whole" > "$WORK/key"
+web_app
 printf '%s\n' "$LIST_BEGIN" > "$WORK/RELEASES"
 release 90.0.0
 release 90.1.0
