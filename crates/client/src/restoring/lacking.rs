@@ -1927,9 +1927,13 @@ mod tests {
         r.requests();
         assert!(!follows(&mut r, &there));
         // What approved it isn't kept, so the person is asked once more.
-        assert!(!lacks(&r).starting && a_step(&mut r, &mut there).is_none());
+        assert!(!lacks(&r).starting);
         let asks = |e: &Event| matches!(e, Event::ChangeLost { message } if message.contains("your password"));
         assert!(r.e.events().iter().any(asks), "{:?}", r.e.events());
+        assert!(
+            a_step(&mut r, &mut there).is_none(),
+            "nothing goes meanwhile"
+        );
         assert!(r.e.start_over(&lacks(&r).id, &[], approval(&r)));
         let next = a_step(&mut r, &mut there);
         assert!(matches!(next, Some(Change::NewBeginning(_))), "{next:?}");
