@@ -140,7 +140,7 @@ export const ACCOUNT_TIMEOUT_MS = 30_000;
 /// Those that can carry megabytes: the vault, read or sent with changed
 /// keys or a new account, which a move fills, and an inbox. They take as
 /// long as the connection needs, once the vault has begun to come (`begun`).
-const LARGE = /^\/v1\/(inbox$|account\/(vault|rotate\/finish$|password\/register\/finish$))/;
+const LARGE = /^\/v1\/(inbox$|account\/(vault(\?|$)|rotate\/finish$|password\/register\/finish$))/;
 
 /// The answer to a request of the account's, which has to begin in time:
 /// where one never does, all that waits for the vault would wait with it.

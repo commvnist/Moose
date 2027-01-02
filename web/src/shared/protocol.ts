@@ -78,7 +78,7 @@ export interface Handover {
   /// part in under one admits the move.
   members?: MemberEntry[];
   /// What the recovery key's holder says of the account, for its new home
-  /// (the vault's `wrap/recovery/identity`), where the key was at hand.
+  /// (`Wraps.said`), where the key was at hand.
   recoverySays?: string;
   /// `Saved.accountUnsure`, for the new home's device.
   accountUnsure?: true;

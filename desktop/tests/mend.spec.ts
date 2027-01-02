@@ -529,7 +529,7 @@ test("where the account from before a damage can't be read any more the first pa
     const damaged = hit(log, upTo + 50, 3_000);
 
     const vault = () =>
-      execFileSync("psql", ["-At", `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${OWN_DB}`, "-c", "SELECT string_agg(v::text, ',' ORDER BY v::text) FROM vault_items v"]).toString();
+      execFileSync("psql", ["-At", `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${OWN_DB}`, "-c", "SELECT string_agg(encode(piece, 'hex'), ',' ORDER BY piece) FROM vault_pieces"]).toString();
     const copy = path.join(profile, "Mended", OWN_NAME, OWN_NAME, path.basename(log));
     // The file of the account from before the damage went once a newer one was
     // stored, or goes here.

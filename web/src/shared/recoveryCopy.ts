@@ -4,6 +4,7 @@
 // alone.
 
 import { unwrap_for_password, vault_key, vault_open, vault_seal, wrap_for_password } from "../wasm/moose_wasm.js";
+import type { Wraps } from "./pieces";
 
 export interface RecoveryCopy {
   /// The public half of the recovery key it holds.
@@ -40,10 +41,9 @@ export async function passwordOf(wrapped: string): Promise<string> {
   return `${PASSWORD} ${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/// The password the vault's `items` say the account has, as `by` names it.
-export async function passwordIn(items: { item: string; ciphertext: string }[]): Promise<string | null> {
-  const wrapped = items.find((i) => i.item === PASSWORD);
-  return wrapped ? passwordOf(wrapped.ciphertext) : null;
+/// The password the account has by `wraps`, as `by` names it.
+export async function passwordIn({ password }: Wraps): Promise<string | null> {
+  return password ? passwordOf(password) : null;
 }
 
 /// How long a copy may wait for the home to have the password that opens it:

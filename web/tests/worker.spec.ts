@@ -7318,8 +7318,8 @@ test("the home an account came from is known on a device that signs in later", a
       await g.inside.serve({ op: "init" });
       g.documents = { "": { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] } };
       const held = { identitySeed: "seed", document: "", list: [], friends: [], conversations: [], cameFrom };
-      const items = g.inside.sealedLists("a vault key", held, "a seed").map((i: object) => ({ version: 1, ...i }));
-      await g.inside.signInWith({ token: "t", name: "ada" }, { deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada" }, "a vault key", items, { anyway: true });
+      const pieces = g.inside.sealedLists("a vault key", held, "a seed");
+      await g.inside.signInWith({ token: "t", name: "ada" }, { deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada" }, "a vault key", { version: 1, pieces, wraps: {} }, { anyway: true });
       return g.inside.saved().cameFrom ?? null;
     }, cameFrom);
     await ask(app, { op: "signOutHere", anyway: true });
@@ -7378,18 +7378,18 @@ for (const [what, said, more, goes] of [
       async ([said, more]) => {
         const g = globalThis as any;
         const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-        const items = [
-          { item: "wrap/recovery", ciphertext: "AAAA", version: 1 },
-          { item: "identity", ciphertext: sealed(JSON.stringify({ identitySeed: "seed", document: "" })), version: 1 },
-          ...(said ? [{ item: "wrap/recovery/identity", ciphertext: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }), version: 1 }] : []),
-        ];
+        const given = {
+          version: 1,
+          pieces: [{ name: "AA", sealed: sealed({ item: "identity", text: JSON.stringify({ identitySeed: "seed", document: "" }) }) }],
+          wraps: { recovery: "AAAA", ...(said ? { said: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }) } : {}) },
+        };
         const asked: string[] = [];
         g.fetch = async (url: string, init: RequestInit = {}) => {
           const { pathname } = new URL(url, "http://home.example");
           asked.push(pathname);
           if (pathname.endsWith("/recovery/login/start")) return Response.json({ ceremony: "c", challenge: "AA" });
           if (pathname.endsWith("/recovery/login/finish")) return Response.json({ token: "t", name: "ada" });
-          if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json({ items });
+          if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json(given);
           return Response.json({ message: "closed" }, { status: 503 });
         };
         const { identity, anyway } = more as { identity?: string; anyway?: string | true };
@@ -7440,17 +7440,18 @@ for (const [what, said, asks] of [
       g.documents = { AQ: { recovery: "public of key one" } };
       saved().identity = JSON.stringify({ document: "AQ" });
       const text = btoa(JSON.stringify({ by: "key one", home: location.hostname, name: "ada", identity: "me", number: 1, ...said }));
-      const items = [
-        { item: "wrap/recovery", ciphertext: "AAAA", version: 1 },
-        { item: "identity", ciphertext: btoa(JSON.stringify("{}")).replace(/=+$/, ""), version: 1 },
-        ...(said ? [{ item: "wrap/recovery/identity", ciphertext: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"), version: 1 }] : []),
-      ];
+      const given = {
+        version: 1,
+        pieces: [{ name: "AA", sealed: btoa(JSON.stringify({ item: "identity", text: '{"identitySeed":"seed"}' })).replace(/=+$/, "") }],
+        wraps: { recovery: "AAAA", ...(said ? { said: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_") } : {}) },
+        recovery_key: "public of key one",
+      };
       const { fetch } = g;
       let wrote = 0;
       g.fetch = async (url: string, init: RequestInit = {}) => {
         if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
-        if (String(url).endsWith("/v1/account/vault")) return Response.json({ items });
-        if (String(url).endsWith("/wrap/recovery/identity")) wrote++;
+        if (/\/v1\/account\/vault(\?|$)/.test(String(url))) return Response.json(given);
+        if (String(url).endsWith("/wraps/said")) wrote++;
         return fetch(url, init);
       };
       // Not while it is being typed, nor by another key.
@@ -7532,8 +7533,8 @@ test("a recovery key just typed says which account it is for, once", async ({ co
     const said: any[] = [];
     g.fetch = async (url: string, init: RequestInit = {}) => {
       if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
-      if (String(url).endsWith("/v1/account/vault/wrap/recovery/identity"))
-        said.push(JSON.parse(atob(JSON.parse(init.body as string).ciphertext.replaceAll("-", "+").replaceAll("_", "/"))));
+      if (String(url).endsWith("/v1/account/vault/wraps/said"))
+        said.push(JSON.parse(atob(JSON.parse(init.body as string).sealed.replaceAll("-", "+").replaceAll("_", "/"))));
       return fetch(url, init);
     };
     await g.inside.lockToRecovery("key other");
@@ -7694,9 +7695,11 @@ async function amongFriends(context: BrowserContext, more: Record<string, unknow
       g.asked = [];
       g.posted = [];
       const read = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
-      const items = new Map<string, { item: string; ciphertext: string; version: number }>();
-      const sealed = (of: unknown) => btoa(JSON.stringify(JSON.stringify(of))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
-      for (const [item, list] of Object.entries(vault ?? {})) items.set(item, { item, ciphertext: sealed(list), version: 1 });
+      const pieces = new Map<string, string>();
+      const wraps: Record<string, string> = {};
+      let version = 1;
+      const sealed = (item: string, of: unknown) => btoa(JSON.stringify({ item, text: JSON.stringify(of) })).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      for (const [item, list] of Object.entries(vault ?? {})) pieces.set(item, sealed(item, list));
       g.fetch = async (url: string, init: RequestInit = {}) => {
         // The app asks its home by paths alone, through this page's server.
         const { host, pathname } = new URL(url.startsWith("/") ? `http://${home}/${first}${url}` : url);
@@ -7706,12 +7709,17 @@ async function amongFriends(context: BrowserContext, more: Record<string, unknow
           if (!pathname.startsWith(`/${first}/`)) throw new TypeError("closed");
           const path = pathname.slice(first.length + 1);
           if (path === "/enter") return new Response(null, { status: 204 });
-          if (path === "/v1/account/vault") return vault ? Response.json({ items: [...items.values()] }) : Response.json({}, { status: 503 });
-          if (path.startsWith("/v1/account/vault/")) {
-            const item = path.slice("/v1/account/vault/".length);
-            const { ciphertext, version } = JSON.parse(init.body as string);
-            items.set(item, { item, ciphertext, version: version + 1 });
-            return Response.json({ version: version + 1 });
+          if (path === "/v1/account/vault" && init.method === "POST") {
+            const { put, drop } = JSON.parse(init.body as string);
+            for (const name of drop) pieces.delete(name);
+            for (const { name, sealed } of put) pieces.set(name, sealed);
+            return Response.json({ version: ++version });
+          }
+          if (path === "/v1/account/vault")
+            return vault ? Response.json({ version, pieces: [...pieces].map(([name, sealed]) => ({ name, sealed })), wraps }) : Response.json({}, { status: 503 });
+          if (path.startsWith("/v1/account/vault/wraps/")) {
+            wraps[path.slice("/v1/account/vault/wraps/".length)] = JSON.parse(init.body as string).sealed;
+            return new Response(null, { status: 204 });
           }
           return Response.json({ items: [] });
         }
@@ -8875,7 +8883,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
         const asked = `${how.method ?? "GET"} ${path}`;
         g.asked.push(asked);
         if (asked === "GET /.well-known/moose/id/eve") return new Response("eve");
-        if (asked === "GET /v1/account/vault") return Response.json({ items: g.items });
+        if (asked === "GET /v1/account/vault") return Response.json({ version: 1, pieces: g.pieces, wraps: {} });
         if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked) || asked === "PUT /v1/account/session") return new Response(null, { status: 204 });
         throw new TypeError("offline");
       };
@@ -8902,7 +8910,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
 
   // The account a link sent, to a device that is signed out of it.
   await look(`(i) => {
-    globalThis.items = i.sealedLists("v", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    globalThis.pieces = i.sealedLists("v", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
     i.sent({ token: "another session", name: "ada", vaultKey: "v" });
   }`);
   await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
@@ -8921,9 +8929,9 @@ test("a new device signs in to the account a link sent it, as shown", async ({ c
     await g.inside.serve({ op: "init" });
     const own = { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] };
     g.documents = { "": own, AQID: own };
-    const items = g.inside.sealedLists("a vault key", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed").map((i: object) => ({ version: 1, ...i }));
+    const pieces = g.inside.sealedLists("a vault key", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
     g.fetch = async (path: string) => {
-      if (path === "/v1/account/vault") return Response.json({ items });
+      if (path === "/v1/account/vault") return Response.json({ version: 1, pieces, wraps: {} });
       if (path === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1, 2, 3));
       throw new TypeError("offline");
     };
