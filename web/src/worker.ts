@@ -13,6 +13,7 @@ import init, {
   lock_pin_secret,
   open_community_name,
   bot_card,
+  account_code,
   PasswordRegistration,
   Session,
   add_this_device,
