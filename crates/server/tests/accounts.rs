@@ -1598,20 +1598,17 @@ async fn signed_document(http: &Http, name: &str) -> pb::Signed {
 /// before it.
 #[tokio::test]
 async fn a_document_with_a_shortened_list_of_removed_devices_is_taken() {
-    use moose_core::identity::{add_device, next_document, revoke_device};
+    use moose_core::identity::{add_device, next_document};
     let server = server().await;
     let http = Http::new(&server);
     let owner = Person::new();
     let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
     let token = made.body["token"].as_str().unwrap().to_string();
-    let first = signed_document(&http, "owner").await;
-    let full = next_document(&owner.identity, &first, |content| {
-        for _ in 0..100 {
-            revoke_device(content, &SigningKey::generate().public());
-        }
-    })
-    .unwrap();
-    assert_eq!(put_identity(&http, &token, &full).await.status, 204);
+    let off: Vec<_> = (0..100).map(|_| SigningKey::generate().public()).collect();
+    let by = By::Password("owner", "pw");
+    let taken = taking_off(&http, &token, &owner, &off, by).await;
+    assert_eq!(taken.status, 204, "{:?}", taken.body);
+    let full = signed_document(&http, "owner").await;
     assert_eq!(served_document(&http, "owner").await.revoked.len(), 100);
     let phone = SigningKey::generate().public();
     let added = next_document(&owner.identity, &full, |content| {
@@ -1676,7 +1673,11 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
         (400, "MALFORMED"),
         "{refused:?}"
     );
-    let third = document_listing(&owner, &address, 3, &[], &owner.recovery);
+    // Nor one without another device, which a renewal alone takes off.
+    let without = document_listing(&owner, &address, 3, &[], &owner.recovery);
+    let refused = put_identity(&http, &token, &without).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let third = document_listing(&owner, &address, 3, &[phone, tablet], &owner.recovery);
     assert_eq!(put_identity(&http, "AAAA", &third).await.status, 401);
 
     assert_eq!(served_document(&http, "owner").await.version, 2);
@@ -1686,7 +1687,13 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
     // A move to another server is stored, so this server serves it to
     // whoever looks the account up here.
     assert_eq!(prove(&http, &token, &owner.device).await, 204);
-    let moved = document_listing(&owner, "owner@elsewhere.example", 4, &[], &owner.recovery);
+    let moved = document_listing(
+        &owner,
+        "owner@elsewhere.example",
+        4,
+        &[phone, tablet],
+        &owner.recovery,
+    );
     assert_eq!(put_identity(&http, &token, &moved).await.status, 403);
     let allowed = signin::allow_move(&http, &token, "owner", "pw", "elsewhere.example").await;
     assert_eq!(allowed, 204);
@@ -4606,7 +4613,8 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     .await
     .unwrap();
     assert_eq!(told(&phones).await.len(), 20);
-    assert_eq!(notices(&http, &phones, "password").await.len(), 1);
+    // With the renewal that took the laptop off.
+    assert_eq!(notices(&http, &phones, "password").await.len(), 2);
 }
 
 /// One answer is enough for all of a person's devices, but not one of
