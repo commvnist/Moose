@@ -959,7 +959,7 @@ for (const failure of ["gone", "conflict"] as const) {
 }
 
 test("vault pieces are all of one size, and a list of which one is missing, old, or in another's place counts as one that doesn't open", async () => {
-  const long = (of: string) => JSON.stringify(Array.from({ length: 900 }, (_, i) => ({ id: `${of}${String(i).padStart(4, "0")}`, addedAt: 1 })));
+  const long = (of: string) => JSON.stringify(Array.from({ length: 1400 }, (_, i) => ({ id: `${of}${String(i).padStart(4, "0")}`, addedAt: 1 })));
   const older = seal("friends", withCounter(long("o"), 90));
   for (const [what, spoil] of [
     ["missing", (p: Piece[]) => p.slice(1)],
@@ -982,7 +982,7 @@ test("vault pieces are all of one size, and a list of which one is missing, old,
       await one.quiet();
     }
     expect(one.told, what).toEqual([true]);
-    expect(home.ids("friends").length, what).toBe(901);
+    expect(home.ids("friends").length, what).toBe(1401);
     expect(await missing(home), what).toEqual([]);
     expect((await home.list()).unopened, what).toEqual([]);
   }
