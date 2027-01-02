@@ -141,7 +141,7 @@ async function device(context: BrowserContext, community = false, more: Record<s
       const { setApp } = await import(disk);
       setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
-        ...{ home, list: [], vaultKey: null, token: null },
+        ...{ home, loginName: "ada", list: [], vaultKey: null, token: null },
         ...{ friends: [], verified: [], conversations: [] },
         ...{ asked: {}, outbox: [], dmsToStart: [], profileKey: "AA" },
         ...(community ? { server: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } : {}),

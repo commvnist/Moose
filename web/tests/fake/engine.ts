@@ -341,6 +341,10 @@ class Engine {
     this.keep = "queued";
     return made.ref;
   }
+  /// What answers a post says the same as a frame.
+  receive_sealed(_id: number, answer: Uint8Array) {
+    this.receive(answer);
+  }
   receive(data: Uint8Array) {
     const part = read<Part[]>(data).find((p) => p.space === this.space);
     if (!part) return;
