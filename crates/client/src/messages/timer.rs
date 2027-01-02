@@ -8,6 +8,12 @@
 
 use moose_core::community::MESSAGE_TIMER;
 use moose_core::keys::PublicKey;
+use moose_proto::v1 as pb;
+
+use crate::Queued;
+
+pub(crate) const TIME_LEFT: &str =
+    "This message was to disappear, and what is left of its time is too short to send it again.";
 
 /// How much longer than its message a server may keep an edit or reaction,
 /// so that it never goes first.
@@ -54,6 +60,44 @@ impl Lasting {
         let until = self.since.saturating_add(until);
         let most = self.after + MOST_MARGIN_SECONDS;
         u32::try_from(until.saturating_sub(server_now)).map_or(most, |left| left.clamp(1, most))
+    }
+}
+
+impl Queued {
+    /// When the time it stays began, taken by a server at `taken_at`; 0 where
+    /// that isn't known.
+    pub(crate) fn began(&self, taken_at: u64) -> u64 {
+        if self.lasting.since != 0 {
+            return self.lasting.since;
+        }
+        let known = [self.queued_at, taken_at].into_iter().filter(|&at| at != 0);
+        known.min().unwrap_or(0)
+    }
+
+    /// When its time began for this device's note of it, taken at `taken_at`.
+    pub(crate) fn kept_from(&self, taken_at: u64) -> u64 {
+        match self.lasting.since {
+            since if since != 0 && !self.content_is_of_another() => since,
+            _ => taken_at,
+        }
+    }
+
+    /// Whether it is an edit or a reaction, whose time is its message's.
+    pub(crate) fn content_is_of_another(&self) -> bool {
+        !matches!(self.content.kind, Some(pb::content::Kind::Text(_)))
+    }
+
+    /// The time its message is sealed with at `now`, 0 for good: for a text
+    /// sent again what is left of the time it began with. None where that is
+    /// less than can be said, so that it would stay too long.
+    pub(crate) fn stays(&self, now: u64) -> Option<u32> {
+        if self.content_is_of_another() || self.lasting.after == 0 || self.lasting.since == 0 {
+            return Some(self.lasting.after);
+        }
+        let until = self.lasting.since.saturating_add(self.lasting.after.into());
+        let left = u32::try_from(until.saturating_sub(now)).ok()?;
+        let left = left.min(self.lasting.after);
+        MESSAGE_TIMER.contains(&left).then_some(left)
     }
 }
 

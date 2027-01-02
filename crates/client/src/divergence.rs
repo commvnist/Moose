@@ -39,6 +39,7 @@ mod replies;
 pub(crate) mod restored;
 pub(crate) mod split;
 pub(crate) mod taken_over;
+pub(crate) mod words;
 
 use restored::Restoring;
 use taken_over::Unsettled;

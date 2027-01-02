@@ -146,7 +146,7 @@ impl Engine {
             Some(Outgoing::Text(text))
                 if !taken_back && text.stays(self.out.clock.now).is_none() =>
             {
-                Some(taken_over::TIME_LEFT.into())
+                Some(messages::timer::TIME_LEFT.into())
             }
             Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term

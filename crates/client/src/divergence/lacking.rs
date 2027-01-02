@@ -27,7 +27,8 @@ use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::Divergence;
 use super::host::{DivergenceHost, DivergenceView};
-use super::taken_over::{GONE, deleted_by, first};
+use super::words::{GONE, first};
+use crate::messages::deletions::deleted_by;
 use crate::{Community, Event, Id};
 
 /// The most lines of what weighs least. The others are all there: whoever may

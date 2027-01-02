@@ -507,7 +507,7 @@ impl Requests {
     ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
         let of = |asked: &Asked| {
             let old = |made: &Made| before.is_none_or(|before| made.on < before);
-            let deletion = crate::divergence::taken_over::deleted_by(&asked.change);
+            let deletion = crate::messages::deletions::deleted_by(&asked.change);
             let deletion = deletion.filter(|_| asked.made.as_ref().is_none_or(old));
             deletion.map(|(channel, id)| (channel, id, asked.of))
         };

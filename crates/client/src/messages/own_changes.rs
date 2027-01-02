@@ -12,9 +12,36 @@ use moose_e2ee::encryption::{Opened, message_ref};
 use moose_proto::v1::{self as pb, Stay};
 
 use super::Messages;
-use crate::divergence::taken_over::{Named, names, target};
 use crate::out::Out;
 use crate::{Id, Keep, Queued, SentText};
+
+/// Stands for the emoji of a vote, so that it counts as a reaction does and
+/// never as an edit. No emoji is like it.
+pub(crate) const VOTE: &str = "\u{1}vote";
+
+/// The message an edit or reaction is of, by its ref, and the emoji.
+pub(crate) type Named = ([u8; 16], String);
+
+/// The message an edit, reaction or vote is of, by its ref, and the emoji.
+pub(crate) fn names(content: &pb::Content) -> Option<Named> {
+    let (of, emoji) = match content.kind.as_ref()? {
+        pb::content::Kind::Edit(e) if !e.deleted => (&e.target_ref, String::new()),
+        pb::content::Kind::Reaction(r) => (&r.target_ref, r.emoji.clone()),
+        pb::content::Kind::PollVote(v) => (&v.target_ref, VOTE.into()),
+        _ => return None,
+    };
+    Some((of.as_slice().try_into().ok()?, emoji))
+}
+
+/// The number of the message an edit or reaction is of.
+pub(crate) fn target(content: &pb::Content) -> Option<u64> {
+    match &content.kind {
+        Some(pb::content::Kind::Edit(e)) => Some(e.target),
+        Some(pb::content::Kind::Reaction(r)) => Some(r.target),
+        Some(pb::content::Kind::PollVote(v)) => Some(v.target),
+        _ => None,
+    }
+}
 
 /// Whether two changes, or a text and an edit of it, say the same of a
 /// message, whatever number they give it.

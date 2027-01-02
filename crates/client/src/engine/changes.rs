@@ -286,7 +286,7 @@ impl Engine {
         };
         let renews = self.renews_names_key(&change);
         let mut asked = Asked::as_made(change, c, renews, self.out.clock.now, self.signed_in());
-        let of = divergence::taken_over::deleted_by(&asked.change);
+        let of = messages::deletions::deleted_by(&asked.change);
         asked.of = of.and_then(|(channel, id)| self.reference_at(channel, id, &self.here()));
         asked
     }

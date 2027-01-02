@@ -494,7 +494,7 @@ impl Engine {
                 };
                 let deletes = open_change(&entry)
                     .as_ref()
-                    .and_then(taken_over::deleted_by);
+                    .and_then(messages::deletions::deleted_by);
                 if let (ErrorCode::NotFound, Some((channel, id))) = (code, deletes) {
                     self.set_retried(false);
                     self.nothing_to_delete(channel, id);

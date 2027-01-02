@@ -29,10 +29,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::community::{
-    ChannelKind, Community, Given, Id, JoinPolicy, MESSAGE_TIMER, Verification, entry_hash,
+    ChannelKind, Community, Given, Id, JoinPolicy, Verification, entry_hash,
 };
 use moose_core::keys::{PublicKey, random_bytes};
-use moose_core::names::{OTHER_PLACEHOLDER, PLACEHOLDER};
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{Opened, message_ref};
 use moose_proto::Message as _;
@@ -43,7 +42,10 @@ use moose_proto::v1::{
 
 use super::Divergence;
 use super::host::{DivergenceHost, DivergenceView};
-use crate::messages::own_changes::says_the_same;
+use super::words::first;
+use crate::messages::deletions::deleted_by;
+use crate::messages::own_changes::{Named, names, says_the_same, target};
+use crate::messages::timer::TIME_LEFT;
 use crate::{
     BACK_PAGE, Event, Keep, MAX_PINS, Outgoing, Pending, Queued, SentText, Signing, ThreadRef,
     decode_entry, requests::unanswered::Asked, rich,
@@ -89,8 +91,6 @@ const QUOTE_LOST: &str = "The server that took over doesn't have the message you
 const PINS_LOST: &str =
     "The server failed before your change to the pinned messages reached it. Make it again.";
 const FILES_LOST: &str = "The server that took over doesn't have the files of a message you sent just before the other one failed. The message was sent again without them. Send the files again.";
-pub(crate) const TIME_LEFT: &str =
-    "This message was to disappear, and what is left of its time is too short to send it again.";
 const REMOVAL_OVER: &str = "Something a moderator had taken away just before the server failed, a member or a way in, was decided otherwise since. It isn't taken away again. Look whether that is right.";
 const REMOVAL_LOST: &str = "Somebody had been removed or timed out, or an invite ended, just before the server failed, and the one that took over doesn't know it. Ask a moderator to do it again.";
 const RIGHTS_LOST: &str = "Changes to roles, permissions, devices, channels or settings made just before the server failed may be lost. Look them over.";
@@ -350,9 +350,6 @@ pub(crate) enum Name {
     Ref([u8; 16]),
     Hash([u8; 32]),
 }
-
-/// The message an edit or reaction is of, by its ref, and the emoji.
-pub(crate) type Named = ([u8; 16], String);
 
 /// What a number given by a hub before names at the one that counts now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -780,40 +777,6 @@ impl Unsettled {
     }
 }
 
-/// Stands for the emoji of a vote, so that it counts as a reaction does and
-/// never as an edit. No emoji is like it.
-const VOTE: &str = "\u{1}vote";
-
-/// The message an edit, reaction or vote is of, by its ref, and the emoji.
-pub(crate) fn names(content: &pb::Content) -> Option<Named> {
-    let (of, emoji) = match content.kind.as_ref()? {
-        pb::content::Kind::Edit(e) if !e.deleted => (&e.target_ref, String::new()),
-        pb::content::Kind::Reaction(r) => (&r.target_ref, r.emoji.clone()),
-        pb::content::Kind::PollVote(v) => (&v.target_ref, VOTE.into()),
-        _ => return None,
-    };
-    Some((of.as_slice().try_into().ok()?, emoji))
-}
-
-/// The number of the message an edit or reaction is of.
-pub(crate) fn target(content: &pb::Content) -> Option<u64> {
-    match &content.kind {
-        Some(pb::content::Kind::Edit(e)) => Some(e.target),
-        Some(pb::content::Kind::Reaction(r)) => Some(r.target),
-        Some(pb::content::Kind::PollVote(v)) => Some(v.target),
-        _ => None,
-    }
-}
-
-/// The message a moderator's `change` deletes, by channel and number.
-pub(crate) fn deleted_by(change: &Change) -> Option<(Id, u64)> {
-    let Change::DeleteMessage(d) = change else {
-        return None;
-    };
-    let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
-    Some((d.channel, u64::from_be_bytes(id)))
-}
-
 /// What no log takes over from one that lost, though it took a right or a way
 /// in away (core's `Community::narrowed_by_lost` takes the rest): it is made
 /// again one by one, or the person is told.
@@ -967,26 +930,6 @@ pub(crate) enum Again {
     Waits,
     /// The person decides.
     Tell(String),
-}
-
-/// What stands for the name of somebody who has none here.
-const SOMEONE: &str = "someone";
-/// One who left and whom nothing here names.
-pub(crate) const GONE: &str = "someone who isn't here any more";
-
-/// `who`, as [`Engine::who`] says it, at the head of a sentence. A name stays as
-/// it is.
-pub(crate) fn first(who: &str) -> String {
-    match who.strip_prefix(SOMEONE) {
-        Some(rest)
-            if [" unnamed (", " (", " who isn't here"]
-                .iter()
-                .any(|is| rest.starts_with(is)) =>
-        {
-            format!("Someone{rest}")
-        }
-        _ => who.to_owned(),
-    }
 }
 
 /// What [`LeftOpen::text`] says of `who`, forgiven by `by` before an earlier
@@ -4517,24 +4460,6 @@ impl Divergence {
         host.event(Event::ChangeLost { message });
     }
 
-    /// Whether `c` takes `change` by this member next, which it then holds.
-    pub(crate) fn takes(
-        &self,
-        view: &DivergenceView<'_>,
-        c: &mut Community,
-        change: &Change,
-    ) -> bool {
-        let entry = moose_core::community::sign_entry(
-            view.signing_key(),
-            c.head_sequence + 1,
-            Some(c.head_hash),
-            view.next_time(c),
-            change.clone(),
-        );
-        let taken = c.check_new(&entry);
-        taken.and_then(|()| c.apply(&entry).map(|_| ())).is_ok()
-    }
-
     pub(super) fn may_manage(&self, view: &DivergenceView<'_>, c: &Community) -> bool {
         let mine = c.base_permissions(&view.identity());
         mine.contains(Permissions::MANAGE_SERVER)
@@ -4565,43 +4490,6 @@ impl Divergence {
                 first(&self.who(view, &who))
             )
         })
-    }
-
-    /// What people call `member` here, with the word that says so where it isn't
-    /// certain who they are.
-    pub(crate) fn who(&self, view: &DivergenceView<'_>, member: &PublicKey) -> String {
-        match view.shown_community() {
-            Some(c) => self.who_in(view, &c, member),
-            None if *member == view.identity() => "You".to_owned(),
-            None => GONE.to_owned(),
-        }
-    }
-
-    /// The same, of the record `shown`, its names opened: a nickname, or else what
-    /// they are called ([`Engine::called`]).
-    pub(crate) fn who_in(
-        &self,
-        view: &DivergenceView<'_>,
-        shown: &Community,
-        member: &PublicKey,
-    ) -> String {
-        if *member == view.identity() {
-            return "You".to_owned();
-        }
-        let here = shown.members.get(member);
-        let nickname = here.map(|m| m.nickname.as_str());
-        let nickname = nickname.filter(|n| !matches!(*n, "" | PLACEHOLDER | OTHER_PLACEHOLDER));
-        let called = view.called_in(Some(shown), member);
-        let name = nickname.map(str::to_owned).or(called.name);
-        let address = moose_core::member::address(member);
-        let mark = address.name().get(2..8).unwrap_or_default();
-        match (name, called.unsure.map(crate::Unsure::words)) {
-            (Some(name), None) => name,
-            (Some(name), Some(word)) => format!("{name} ({word})"),
-            (None, Some(word)) => format!("{SOMEONE} ({mark}, {word})"),
-            (None, None) if here.is_some() => format!("{SOMEONE} unnamed ({mark})"),
-            (None, None) => GONE.to_owned(),
-        }
     }
 
     /// Says that the lost `change` by `author` isn't so any more, by what it
@@ -4645,76 +4533,6 @@ impl Divergence {
     /// has no name.
     pub(super) fn what_it_did(&self, view: &DivergenceView<'_>, change: &Change) -> Option<String> {
         self.what_it_did_in(view, &view.shown_community()?, change)
-    }
-
-    /// The same, by the names in the record `c`.
-    pub(super) fn what_it_did_in(
-        &self,
-        view: &DivergenceView<'_>,
-        c: &Community,
-        change: &Change,
-    ) -> Option<String> {
-        use pb::set_overwrite::{Subject, Target};
-        let of = |key: &[u8]| {
-            let key = PublicKey::from_bytes(key).ok();
-            key.map_or_else(|| "somebody".to_owned(), |key| self.who_in(view, c, &key))
-        };
-        let channel = |id: Id| {
-            let name = c.channels.get(&id).map(|c| c.name.as_str());
-            format!("the channel {}", name.unwrap_or("that is gone"))
-        };
-        let role = |id: Id| match c.roles.get(&id) {
-            Some(role) if id != 0 => format!("the role {}", role.name),
-            _ => "everyone's role".to_owned(),
-        };
-        Some(match change {
-            Change::Leave(_) => "left".to_owned(),
-            Change::Kick(k) => format!("removed {}", of(&k.member)),
-            Change::Ban(b) => format!("banned {}", of(&b.member)),
-            Change::Timeout(t) => format!("timed out {}", of(&t.member)),
-            Change::RevokeInvite(i) => {
-                let hash = <[u8; 32]>::try_from(i.code_hash.as_slice()).ok();
-                let invite = hash.and_then(|hash| c.invites.get(&hash))?;
-                format!(
-                    "ended an invite made by {}",
-                    self.who(view, &invite.creator)
-                )
-            }
-            Change::SetCommunity(s) if s.join_policy.is_some() => {
-                "let people join by invite only".to_owned()
-            }
-            Change::SetCommunity(_) => {
-                "changed how new members are checked, or the automatic moderation".to_owned()
-            }
-            Change::ReplicaSet(r) if r.remove.is_empty() => {
-                "ended the copies on the members' own servers".to_owned()
-            }
-            Change::ReplicaSet(r) => format!("ended the copy on {}", r.remove.join(", ")),
-            Change::DeleteChannel(d) => format!("deleted {}", channel(d.channel)),
-            Change::EditChannel(e) => format!("changed {}", channel(e.channel)),
-            Change::EditRole(r) => format!("took permissions from {}", role(r.role)),
-            Change::DeleteRole(r) => format!("deleted {}", role(r.role)),
-            Change::MoveRole(r) => format!("moved {}", role(r.role)),
-            Change::SetMemberRoles(s) => format!("took roles from {}", of(&s.member)),
-            Change::SetOverwrite(o) => {
-                let place = match o.target {
-                    Some(Target::Channel(id)) => channel(id),
-                    Some(Target::Category(id)) => {
-                        format!("the category {}", c.categories.get(&id)?.name)
-                    }
-                    None => return None,
-                };
-                let whose = match &o.subject {
-                    Some(Subject::Role(id)) => role(*id),
-                    Some(Subject::Member(m)) => of(m),
-                    None => return None,
-                };
-                format!("changed what {whose} may do in {place}")
-            }
-            Change::RemoveBot(b) => format!("removed the bot {}", of(&b.bot)),
-            Change::EditBot(b) => format!("changed what the bot {} may do", of(&b.bot)),
-            _ => return None,
-        })
     }
 
     /// This member's lost deletion of `channel`, made at `made`: made again only where all
@@ -4773,41 +4591,5 @@ impl Queued {
         let of_library =
             t.library_item.is_some() || t.library_version.is_some() || t.library_addition.is_some();
         t.body.is_empty() && t.attachments.is_empty() && t.command.is_none() && !of_library
-    }
-
-    /// When the time it stays began, taken by a server at `taken_at`; 0 where
-    /// that isn't known.
-    pub(crate) fn began(&self, taken_at: u64) -> u64 {
-        if self.lasting.since != 0 {
-            return self.lasting.since;
-        }
-        let known = [self.queued_at, taken_at].into_iter().filter(|&at| at != 0);
-        known.min().unwrap_or(0)
-    }
-
-    /// When its time began for this device's note of it, taken at `taken_at`.
-    pub(crate) fn kept_from(&self, taken_at: u64) -> u64 {
-        match self.lasting.since {
-            since if since != 0 && !self.content_is_of_another() => since,
-            _ => taken_at,
-        }
-    }
-
-    /// Whether it is an edit or a reaction, whose time is its message's.
-    pub(crate) fn content_is_of_another(&self) -> bool {
-        !matches!(self.content.kind, Some(pb::content::Kind::Text(_)))
-    }
-
-    /// The time its message is sealed with at `now`, 0 for good: for a text
-    /// sent again what is left of the time it began with. None where that is
-    /// less than can be said, so that it would stay too long.
-    pub(crate) fn stays(&self, now: u64) -> Option<u32> {
-        if self.content_is_of_another() || self.lasting.after == 0 || self.lasting.since == 0 {
-            return Some(self.lasting.after);
-        }
-        let until = self.lasting.since.saturating_add(self.lasting.after.into());
-        let left = u32::try_from(until.saturating_sub(now)).ok()?;
-        let left = left.min(self.lasting.after);
-        MESSAGE_TIMER.contains(&left).then_some(left)
     }
 }

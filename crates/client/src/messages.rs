@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, VecDeque};
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Stay};
 
-use crate::divergence::taken_over::{UNNAMED, target};
+use crate::divergence::taken_over::UNNAMED;
 use crate::layout::Seen;
 use crate::out::Out;
 use crate::session::Session;
@@ -25,6 +25,7 @@ use channel::ChannelMessages;
 use channel::first_opening;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT};
 use moderation::Moderation;
+use own_changes::target;
 
 pub(crate) mod channel;
 pub(crate) mod deletions;

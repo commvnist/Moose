@@ -4,7 +4,7 @@ use moose_core::keys::SigningKey;
 use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
 use super::*;
-use crate::divergence::taken_over::GONE;
+use crate::divergence::words::GONE;
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
 use crate::names::behind::tests::{binds, people, reads, says_as, shown};
