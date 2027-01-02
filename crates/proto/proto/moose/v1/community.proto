@@ -9,20 +9,26 @@ syntax = "proto3";
 package moose.v1;
 
 import "moose/v1/account.proto";
+import "moose/v1/mask.proto";
 import "moose/v1/signed.proto";
 
 message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
   bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
   bytes author = 3;          // account of the member who made this entry
-  uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
+  // Unix seconds, as the author's clock saw it. Where members go by masks the
+  // beginning of that day.
+  uint64 created_at = 4;
   bytes device = 5;          // key of the author's device that signed this entry
-  // The key of the author's password or recovery key that made `Signed.second`
-  // over this body; empty where nothing did. An entry that gives power or
+  // The key that made `Signed.second` over this body; empty where nothing did:
+  // the author's password's or recovery key's. An entry that gives power or
   // hands the community over counts only with it (moose-core `gives_power`).
+  // Where members go by masks it is the author's root, and stands on the entries
+  // that list keys alone: Found, Join and MaskDevices.
   bytes approver = 6;
   // With an approver: the founding entry's hash, so that their signature counts
-  // in this community alone, wherever the entry is shown.
+  // in this community alone, wherever the entry is shown. A founding entry
+  // itself has none.
   bytes root_hash = 7;
   oneof change {
     Found found = 10;
@@ -56,6 +62,7 @@ message CommunityEntry {
     NewBeginning new_beginning = 42;
     Account account = 43;
     NameDeputy deputy = 44;
+    MaskDevices mask_devices = 46;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -122,6 +129,10 @@ message Found {
   bytes sealed_name = 31;
   // What the founder is called here, as Join.sealed_name.
   bytes sealed_own_name = 32;
+  // Of a conversation whose members go by masks, in place of `steps`: the
+  // founder's root, whose first public key is the mask, and their keys here.
+  bytes root = 40;
+  repeated MaskDevice devices = 41;
 }
 
 // A conversation's entry sets only its name (`name`, `names_key_id`,
@@ -205,17 +216,22 @@ message Links {
 message CreateCategory {
   string name = 1;
   int64 position = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 30;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 40;
+  reserved 30;
+  reserved "sealed_name";
 }
 
 message EditCategory {
   uint64 category = 1;
   optional string name = 2;
   optional int64 position = 3;
-  // Replaces the sealed name whenever `name` is set; empty: none.
-  optional bytes sealed_name = 30;
+  // Replaces the hash of the sealed name whenever `name` is set; empty: none.
+  optional bytes name_hash = 40;
+  reserved 30;
+  reserved "sealed_name";
 }
 
 message DeleteCategory {
@@ -237,10 +253,13 @@ message CreateChannel {
   // each with its versions in its thread. Fixed at creation. The log
   // ignores it on voice channels and on forums.
   bool library = 60;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 30;
-  bytes sealed_topic = 31;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 40;
+  bytes topic_hash = 41;
+  reserved 30, 31;
+  reserved "sealed_name", "sealed_topic";
 }
 
 message EditChannel {
@@ -251,9 +270,12 @@ message EditChannel {
   optional int64 position = 5;
   optional bool synced_with_category = 6;
   optional uint32 slowmode_seconds = 20;
-  // Replace the sealed name or topic whenever `name` or `topic` is set.
-  optional bytes sealed_name = 30;
-  optional bytes sealed_topic = 31;
+  // Replace the hash of the sealed name or topic whenever `name` or `topic`
+  // is set; empty: none.
+  optional bytes name_hash = 40;
+  optional bytes topic_hash = 41;
+  reserved 30, 31;
+  reserved "sealed_name", "sealed_topic";
   // The tags a forum's posts may carry. Present: replaces the whole list,
   // which may be empty; absent: no change. The log refuses it on a channel
   // that is no forum, and more than 20 tags.
@@ -273,9 +295,12 @@ message ForumTag {
   uint32 id = 1;
   // 1 to 30 characters, which the log checks.
   string name = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_name = 3;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes name_hash = 4;
+  reserved 3;
+  reserved "sealed_name";
 }
 
 message DeleteChannel {
@@ -336,6 +361,8 @@ message SetOverwrite {
 
 message CreateInvite {
   bytes code_hash = 1; // SHA-256 of the secret code
+  // Where members go by masks: the beginning of the last day it works, at most
+  // 31 days on, and one use.
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
   bytes invitee = 4;     // an account: only it may join with this invite; empty: anyone
@@ -366,23 +393,31 @@ message Join {
   // link or item carried (moose-core `names`), all of one size. A join without
   // it is refused.
   bytes sealed_name = 12;
+  // Where members go by masks, in place of `steps`: as in Found.
+  bytes root = 40;
+  repeated MaskDevice devices = 41;
 }
 
 message Leave {}
 
 message Kick {
   bytes member = 1;
-  // Why, as in Ban; releases from before it skip it.
+  // Why, as in Ban.
   string reason = 2;
-  bytes sealed_reason = 30;
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
 }
 
 message Ban {
   bytes member = 1;
   string reason = 2;
-  // Sealed under the names key (moose-core `names`); the plain field
-  // then holds a placeholder. Apps show the sealed value when it opens.
-  bytes sealed_reason = 30;
+  // Of the name sealed under the names key (moose-core `names`), which
+  // travels beside the entry to those who may see it: 32 bytes, or none. The
+  // plain field then holds a placeholder.
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
   // The server that this community is the own one of also suspends the
   // member's account there, if they have one, until they are unbanned.
   bool suspend = 3;
@@ -399,9 +434,11 @@ message Timeout {
   // in the past (1, or 2 where the member's is 1), so releases that read
   // this as a plain timeout see one that ended long ago.
   bool approve = 20;
-  // Why, as in Ban; releases from before it skip it.
+  // Why, as in Ban.
   string reason = 3;
-  bytes sealed_reason = 30;
+  bytes reason_hash = 40;
+  reserved 30;
+  reserved "sealed_reason";
 }
 
 // Gives a member another name here: the one they have, in place of what their

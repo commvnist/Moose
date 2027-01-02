@@ -140,7 +140,7 @@ export class NoticesService {
     if (view && !conversation && m.sender === view.me) {
       const channel = view.community?.channels.find((c) => c.id === m.channel);
       if (m.thread) this.keepThread(place, m.channel, m.thread.id);
-      // A library's item is followed by who made it, also with the app closed.
+      // A library's item is followed by who made it.
       else if (channel?.library) this.keepThread(place, m.channel, m.id);
     }
     if (this.host.dnd()) return;
@@ -232,8 +232,7 @@ export class NoticesService {
     const on = notify.on && !!notify.push?.on;
     const level = on ? this.levelOf(place, conversation) : "none";
     // Nothing of it leaves the device while no push would come of it.
-    const libraries = new Set(k.screen.view?.community?.channels.filter((c) => c.library).map((c) => c.id));
-    const places = on && !conversation ? wakePlaces(account.places ?? [], account.inThreads ?? [], libraries, place, Date.now()) : NO_PLACES;
+    const places = on && !conversation ? wakePlaces(account.places ?? [], place, Date.now()) : NO_PLACES;
     // A wake at "none" stands only for channels that notify by a level of their own.
     const wanted = level !== "none" || places.channels.some((c) => c.level !== "none");
     const told = wanted ? { level, places: JSON.stringify(places) } : { level: "off", places: JSON.stringify(NO_PLACES) };

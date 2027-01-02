@@ -59,6 +59,8 @@ export class Publishing {
   private readonly opening = new Map<string, (answer: { set: string } | { why: string }) => void>();
   /// Those that wait for the sets of a channel, by `${where}#${channel}`.
   private readonly listing = new Map<string, ((sets: SetsRead) => void)[]>();
+  /// Those that wait until something of a set is given up, by set.
+  private readonly dropping = new Map<string, (() => void)[]>();
 
   constructor(private readonly host: PublishingHost) {}
 
@@ -91,7 +93,7 @@ export class Publishing {
       case "unfinished":
         return this.unfinished(where, channel);
       case "dropUnfinished":
-        return this.drop(where, request.set);
+        return this.drop(where, channel, request.set);
       case "versionFiles":
         return this.versionFiles(where, channel, request.version);
     }
@@ -151,7 +153,7 @@ export class Publishing {
     return true;
   }
 
-  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setsRead" | "headlinesRead" }>) {
+  heard(where: string, event: Extract<EngineEvent, { type: "setOpened" | "setRefused" | "setDropped" | "setsRead" | "headlinesRead" }>) {
     // A list says it is loading until these came. A channel listed no longer
     // has a reading of another kind.
     if (event.type === "headlinesRead") return this.host.reading(where, event.channel)?.headlinesRead?.(event.roots);
@@ -159,6 +161,11 @@ export class Publishing {
       const key = `${where}#${event.channel}`;
       for (const done of this.listing.get(key) ?? []) done(event.sets);
       this.listing.delete(key);
+      return;
+    }
+    if (event.type === "setDropped") {
+      for (const done of this.dropping.get(event.set) ?? []) done();
+      this.dropping.delete(event.set);
       return;
     }
     const key = `${where}#${event.handle}`;
@@ -292,7 +299,8 @@ export class Publishing {
         request.op === "publishVersion"
           ? { addsTo: null, name: request.name.trim(), number: request.number, notes: request.notes.trim(), preRelease: request.preRelease, madeFrom: request.madeFrom }
           : { addsTo: request.version, name: "", number: 0, notes: "", preRelease: false, madeFrom: null };
-      const set = await this.openSet(where, channel, item, said.addsTo ?? 0);
+      const bytes = files.reduce((all, f) => all + this.host.files.sealedSize(f.size), 0);
+      const set = await this.openSet(where, channel, item, version, bytes);
       publication = { where, set, channel, item, ...said, sendId: randomId(), files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })) };
     }
     const ready = publication;
@@ -315,9 +323,12 @@ export class Publishing {
     }
   }
 
-  private openSet(where: string, channel: number, item: number, addsTo: number): Promise<string> {
+  /// Opens a set for files of `bytes`, sealed: a new version of `item`, or more
+  /// files of `version`.
+  private openSet(where: string, channel: number, item: number, version: ChatMessage | null, bytes: number): Promise<string> {
     const target = this.session(where);
-    const handle = target.session.open_set(channel, item, addsTo);
+    const addsTo = version ? JSON.stringify({ id: version.id, ref: version.ref, secret: version.secret ?? 0 }) : undefined;
+    const handle = target.session.open_set(channel, item, addsTo, bytes, Date.now());
     const answer = new Promise<{ set: string } | { why: string }>((resolve) => this.opening.set(`${where}#${handle}`, resolve));
     target.flush();
     return answer.then((a) => {
@@ -439,9 +450,8 @@ export class Publishing {
     const whole = new Set(held.filter((f) => f.complete).map((f) => f.blob));
     for (const f of files) if (f.up && !whole.has(f.up.blob)) delete f.up;
     const ours = new Set(files.map((f) => f.up?.blob));
-    const target = this.session(where);
-    for (const { blob } of held) if (!ours.has(blob)) target.session.remove_upload(blob, undefined, Date.now());
-    target.flush();
+    const left = held.map((f) => f.blob).filter((blob) => !ours.has(blob));
+    if (left.length > 0) await this.giveUp(where, channel, set, left);
   }
 
   private async begun(where: string, set: string): Promise<KeptPublication> {
@@ -463,7 +473,7 @@ export class Publishing {
           resolve(read);
         },
       ]);
-      target.session.load_sets(channel);
+      target.session.load_sets(channel, Date.now());
       target.flush();
     });
   }
@@ -489,17 +499,31 @@ export class Publishing {
     });
   }
 
-  private async drop(where: string, set: string): Promise<null> {
-    const target = this.session(where);
+  private async drop(where: string, channel: number, set: string): Promise<null> {
     const run = this.running.get(set);
     if (run) {
       run.stopped = true;
       for (const u of run.uploads) u.put?.();
     }
-    target.session.drop_set(set);
-    target.flush();
+    await this.giveUp(where, channel, set, []);
     await this.forget(set);
     return null;
+  }
+
+  /// Has the server give up `set`, or the files `blobs` of it alone, and waits
+  /// until it did: what is asked next may reach it first.
+  private giveUp(where: string, channel: number, set: string, blobs: string[]): Promise<void> {
+    const target = this.session(where);
+    return new Promise<void>((resolve) => {
+      const late = setTimeout(resolve, ANSWER_MS);
+      const done = () => {
+        clearTimeout(late);
+        resolve();
+      };
+      this.dropping.set(set, [...(this.dropping.get(set) ?? []), done]);
+      target.session.drop_set(channel, set, blobs, Date.now());
+      target.flush();
+    });
   }
 
   // -- Reading -----------------------------------------------------------------

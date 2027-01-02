@@ -875,6 +875,9 @@ export interface AuditEntry {
 export interface Category {
   id: number;
   name: string;
+  /// Whether this member is given its name: they see a channel in it, or may
+  /// add one.
+  canRead: boolean;
   position: number;
   overwrites: Overwrite[];
 }

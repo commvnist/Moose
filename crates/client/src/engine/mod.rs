@@ -222,7 +222,7 @@ impl Engine {
         let named = self.text_channel_ids().into_iter().map(|id| {
             let ch = &c.channels[&id];
             let field = core_names::Field::ChannelName;
-            let name = core_names::show(self.names_keys(), field, &ch.name, &ch.sealed_name);
+            let name = (self.names_keys()).show_at(field, &ch.name, id, ch.name_hash.as_ref());
             (id, name)
         });
         named.collect()

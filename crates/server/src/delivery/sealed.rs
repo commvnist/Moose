@@ -1,7 +1,7 @@
 //! Sealed sending (decision record 0006): members fetch anonymous tokens
 //! while signed in (`GetSendTokens`) and spend them on community requests
 //! that carry no session (`POST /v1/sealed`), so the server stores a
-//! message or an upload knowing only that some entitled member paid for
+//! message, an upload or a release knowing only that some entitled member paid for
 //! it. The core's tokens module holds the cryptography; this module holds
 //! the server's token key, what a member is entitled to, the free batches
 //! and charges, and the record of spent tokens.
@@ -25,7 +25,7 @@ pub use issue::{
 pub use pass::{BYTES as PASS_BYTES, RECENT_SECONDS};
 pub use post::{MAX_BODY_BYTES, post};
 pub(crate) use spend::{
-    Paid, check, check_by_line, check_mentions, signed_in_only, stale, uploader_of,
+    Paid, check, check_by_line, check_mentions, not_paid, signed_in_only, stale, uploader_of,
 };
 
 /// Sealed requests per client network: 10 a second, 200 at once. Checking
@@ -82,7 +82,8 @@ impl Tokens {
 }
 
 /// Forgets spent tokens and passes whose period closed, which are good for
-/// nothing any more, and the free ones given in an hour that is over.
+/// nothing any more, the free ones given in an hour that is over, and who
+/// was given places of weeks whose sets are all gone.
 pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     let open_from = token::period(now).saturating_sub(1);
     let open_from = i64::try_from(open_from).unwrap_or(i64::MAX);
@@ -91,6 +92,11 @@ pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     pass::expire(pool, open_from).await?;
+    let weeks_from = token::week(now).saturating_sub(1);
+    sqlx::query("DELETE FROM places_given WHERE week < $1")
+        .bind(i64::try_from(weeks_from).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM free_tokens WHERE period < $1")
         .bind(i64::try_from(token::period(now)).unwrap_or(i64::MAX))
         .execute(pool)

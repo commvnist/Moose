@@ -257,7 +257,7 @@ fn moderates(state: &Community, who: &PublicKey, channel: u64, now: u64) -> bool
 /// log holds of it. Steps that don't are refused, and count for nothing then.
 fn renews(state: &Community, given: &pb::Account) -> Option<PublicKey> {
     let account = PublicKey::from_bytes(&given.account).ok()?;
-    let held = &state.members.get(&account)?.account;
+    let held = state.members.get(&account)?.account.known()?;
     let (Ok(Offer::Newer(after)) | Ok(Offer::Replaces(after))) = held.offer(&given.steps) else {
         return None;
     };
@@ -461,16 +461,16 @@ impl LogAllowance {
     }
 
     /// Counts an entry stored at `now` on top of `state`, as
-    /// [`LogAllowance::check`] judged it. [`LogAllowance::follow`] takes in
+    /// [`LogAllowance::check`] judged it, with the names that came with it. [`LogAllowance::follow`] takes in
     /// what it did.
     pub fn count(
         &mut self,
         state: &Community,
         signed: &Signed,
+        bytes: usize,
         voucher: Option<PublicKey>,
         now: u64,
     ) {
-        let bytes = signed.encoded_len();
         let Some(entry) = decode_entry(&signed.body) else {
             return;
         };
@@ -496,7 +496,8 @@ impl LogAllowance {
         let ago = now.saturating_sub(stored_at);
         // All it spent is back by now.
         if ago < TOGETHER.seconds as u64 {
-            self.count(state, signed, None, stored_at.min(now));
+            let bytes = signed.encoded_len();
+            self.count(state, signed, bytes, None, stored_at.min(now));
         } else if ago < FIRST_AGAIN_SECONDS
             && let Some(entry) = decode_entry(&signed.body)
             && let Ok(signer) = PublicKey::from_bytes(&entry.author)
@@ -605,7 +606,7 @@ mod tests {
         last.body.extend([0xd0, 0x05, 7]);
         let mut allowance = LogAllowance::default();
         for _ in 0..10_000 {
-            allowance.count(&state, &last, None, now);
+            allowance.count(&state, &last, last.encoded_len(), None, now);
         }
         let over = allowance.check(&state, &entry, bob.id(), None, 300, now);
         assert!(over.is_err());
@@ -619,7 +620,7 @@ mod tests {
         let entry = CommunityEntry::decode(last.body.as_slice()).unwrap();
         let mut allowance = LogAllowance::default();
         for _ in 0..10_000 {
-            allowance.count(&state, last, None, now);
+            allowance.count(&state, last, last.encoded_len(), None, now);
         }
         let mut refused = || {
             allowance

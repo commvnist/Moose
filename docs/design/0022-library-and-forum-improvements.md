@@ -89,7 +89,7 @@ Approach 1's cost: the server learns which messages are versions of one item, ho
 
 **Release sets.** A chat message carries 10 files at most, and that stays. A version's files are instead held by the server as one set:
 
-1. The app opens a set for an item, signed in. The server gives it a random id.
+1. The app opens a set for an item, with an id and a secret it makes itself.
 2. Each upload names the set. The server counts them, and refuses one over the limit.
 3. The version's message names the set. In one step all its files hang on that message, or none do.
 
@@ -97,7 +97,7 @@ The list of files, with names and keys, is sealed in the message, or where it is
 
 Considered instead: several hidden messages of 10 files each before the version's. That needs nothing new of the server, but the server then can't know what belongs together: it can't keep a limit, and apps have to piece together what was cut off or half deleted.
 
-What this tells the server: exactly which files are one version's, and how many. It could mostly guess that from who published, when and in which thread. Names, notes, version names and contents stay sealed.
+What this tells the server: exactly which files are one version's, and how many. It could mostly guess that from when and in which thread they came. Names, notes, version names and contents stay sealed.
 
 **How many files.** `MOOSE_MAX_RELEASE_FILES`, 100 by default, set by the server's owner, kept by the server, and told to apps so that they say so before anything is uploaded. Files added later count too. Lowering it hides nothing already published. It bounds one release: who may publish can open another, which shows as another. What protects the server is its space, the libraries' share of it and the upload allowance. Apps also show 1,000 at most whatever a server lets through, so that a dishonest one can't have them gather files without end.
 
@@ -107,7 +107,7 @@ What this tells the server: exactly which files are one version's, and how many.
 
 **Space.** Library files count toward `MOOSE_MEDIA_MAX_GB`. A library could fill it and stop people sending pictures, so library uploads are refused once libraries hold half of it, or once all files fill three quarters. One file can't be larger than that half either, whatever the setting says. Your server's page shows its owner what libraries use. Backups and network copies hold these files too, which the hosting guide must say.
 
-**Who uploaded.** Files in a community are normally uploaded without the server knowing by whom, paid with one anonymous token for each MiB. A 2 GB file would take 2,000. Library uploads and versions are sent signed in instead: **the server learns which member publishes**, though not what. The README's "What servers see" says so.
+**Who uploaded.** Files in a community are normally uploaded without the server knowing by whom, paid with one anonymous token for each MiB. A 2 GB file would take 2,000. So library uploads are paid with larger tokens, one for each 64 MiB, and a release is opened, filled and published by a secret that the app makes: **the server isn't told which member publishes**, though it can often guess (record 0022). Built first with publishing signed in.
 
 ## Part 1, large files
 
@@ -149,7 +149,7 @@ Limits that follow from encryption:
 
 Levels for each channel, mutes and followed threads exist, and hold while the app is connected. With the app closed the server sends the wake-ups, and it knows the community's level alone. The channel menu says so today: "While the app is closed, you are notified as in {community}."
 
-So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** A thread followed only because somebody wrote in it is not told: coming just after a sealed message, that would say who sent it. Its replies notify with the app closed once the person turned that on for the thread. In a library, whose server knows who publishes, such items are told. The notification settings say so.
+So the server must be told, and that sentence goes. Library items can be followed as threads can. `SetWake` gains a list of channels with their levels and a list of followed threads, at most 200 of each. **The server then learns which channels and threads a device chose a level for or follows.** A thread followed only because somebody wrote in it is not told: coming just after a sealed message, that would say who sent it. Its replies notify with the app closed once the person turned that on for the thread. In a library it is the same of the items somebody made or published in. The notification settings say so.
 
 ## Part 5, polls and events
 
@@ -205,8 +205,8 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 - **Making a library takes Manage roles** as well as Manage channels. Without it nobody could be kept from publishing there.
 - **An item is deleted only once it has no versions.** Versions are deleted one by one.
 - **Added while building:** an item's name and description can be changed by its maker, a withdrawal can be undone, and versions and items can be reported.
-- **Closed and notifications:** a thread followed only because somebody wrote in it is not told to the server, outside libraries (part 4).
-- **A text over the sending limit goes signed in** once it goes. The server stores it with no sender, as every text a member's app sends signed in outside libraries.
+- **Closed and notifications:** a thread followed only because somebody wrote in it is not told to the server (part 4).
+- **A text over the sending limit goes signed in** once it goes. The server stores it with no sender, as every text a member's app sends signed in.
 - **Release files don't count toward the 20 uploads** someone may have waiting to be sent. Their set has limits of its own.
 - **Large files between servers take turns:** a server that sends slowly gives up its place to others and goes on later from where it stood.
 - **Library files are published byte for byte** as chosen, so that their SHA-256 is the publisher's. Hidden data in a photo or document stays in it.
@@ -227,11 +227,11 @@ Until 1.0.0 every device is assumed to run the newest version, so nothing here c
 
 ## Checked
 
-- Deleting an account leaves what it published, and the server keeps who published it.
+- Deleting an account leaves what it published. The server can't tell what that was.
 
 ## Decisions of the owner (2027-01-01: as recommended)
 
-1. **May the server learn who publishes?** Recommended: yes. The alternative is thousands of tokens for each large file.
+1. **May the server learn who publishes?** Recommended: yes. The alternative is thousands of tokens for each large file. (Later answered no, with larger tokens: record 0022.)
 2. **Is 2 GB the right limit for one file?** The server needs room for every version kept, and again in backups.
 3. **May whoever has Manage messages turn on signed sending,** or only Manage channels? Recommended: Manage messages, as it is moderators who are there when it is needed. Gone since, with signed sending.
 4. **Is the order right?** The forum's small fixes could go first, as they need none of the rest.

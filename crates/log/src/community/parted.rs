@@ -68,6 +68,7 @@ impl Community {
     /// What was taken away or decided here since `base`, the last state both
     /// records hold, and isn't so in `theirs` at `now`.
     pub fn lacked_by(&self, theirs: &Self, base: &Self, now: u64) -> Vec<Lack> {
+        let now = self.by_day(now);
         let mut lacks = Vec::new();
         self.people_lacked_by(theirs, base, now, &mut lacks);
         self.rights_lacked_by(theirs, base, &mut lacks);
@@ -137,15 +138,7 @@ impl Community {
                 });
                 lacks.push(of(Lacked::TimedOut(*who), Some(again)));
             }
-            let listed = |device: &PublicKey| ours.account.device(device).is_some();
-            let was = |device: &PublicKey| ours.account.was_device(device);
-            // Their chain here takes the one there further, or its place.
-            let goes_on = member.account.offer_all(&ours.account);
-            let goes_on = matches!(goes_on, Ok(Offer::Newer(_) | Offer::Replaces(_)));
-            let renewed = goes_on && ours.account.secrets() != member.account.secrets();
-            let mut there = member.account.devices().keys();
-            if renewed || there.any(|d| !listed(d) && (goes_on || was(d))) {
-                let again = goes_on.then(|| PbChange::Account(ours.account.to_proto(0)));
+            if let Some(again) = ours.account.lacked_by(&member.account) {
                 lacks.push(of(Lacked::Devices(*who), again));
             }
             if let (Some(ours), Some(bot)) = (&ours.bot, &member.bot) {
@@ -167,12 +160,12 @@ impl Community {
     }
 
     fn ban_of(&self, key: &PublicKey) -> pb::Ban {
-        let sealed = self.sealed_ban_reasons.get(key).cloned();
+        let hash = self.ban_reason(key).map(|(_, hash)| hash.to_vec());
         pb::Ban {
             suspend: false,
             member: key.to_vec(),
             reason: self.bans.get(key).cloned().unwrap_or_default(),
-            sealed_reason: sealed.unwrap_or_default(),
+            reason_hash: hash.unwrap_or_default(),
         }
     }
 

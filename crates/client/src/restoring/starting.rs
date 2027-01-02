@@ -519,9 +519,12 @@ impl Restoring {
         let Some(change) = change else {
             return self.cannot_start(host);
         };
+        let change = host.with_names_held(change);
         let time = host.view().next_time(theirs);
         let way = { starting.approval.as_ref() }.and_then(|a| a.way(host.now_ms()));
-        let way = match theirs.needs_second(&me, &change, time) {
+        let needs = parted.onward.needs_second(&me, &change, time);
+        let theirs = parted.onward.there();
+        let way = match needs {
             true if way.is_none() => return self.stop_starting(host, NOT_APPROVED),
             true => way,
             false => None,
@@ -536,11 +539,13 @@ impl Restoring {
             None,
         );
         starting.sent = Some(entry.clone());
+        let names = host.beside_own(&entry);
         host.request(
             self,
             Pending::StartOver,
             Request::SubmitEntry(pb::SubmitEntry {
                 entry: Some(entry),
+                names,
                 ..Default::default()
             }),
         );
@@ -641,7 +646,8 @@ impl Restoring {
             return;
         }
         self.lost_known.gave += entries.len();
-        let request = Request::GiveLost(pb::GiveLost { entries });
+        let names = host.beside_given(&entries);
+        let request = Request::GiveLost(pb::GiveLost { entries, names });
         host.request(self, Pending::GiveLost, request);
     }
 
@@ -690,6 +696,7 @@ impl Restoring {
             return;
         };
         if !page.entries.is_empty() {
+            host.take_beside_lost(&page);
             coming.extend(page.entries);
             self.lost_known.coming = Some(coming);
             return self.ask_lost(host);

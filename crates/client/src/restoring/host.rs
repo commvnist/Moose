@@ -2,7 +2,7 @@ use moose_core::community::{Community, Id};
 use moose_core::keys::PublicKey;
 use moose_core::names::NamesKeys;
 use moose_e2ee::encryption::Group;
-use moose_proto::v1::{self as pb, Signed, client_frame::Request};
+use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
 use super::Restoring;
 use crate::{Engine, Event, Keys, Pending};
@@ -109,6 +109,27 @@ impl<'a> RestoringHost<'a> {
     ) {
         let entries: Vec<Signed> = entries.into_iter().cloned().collect();
         self.with_state(state, |engine| engine.names_in_lost(entries.iter()));
+    }
+
+    /// The sealed names that go with `entries`, as far as they are here.
+    pub(super) fn beside_given(&self, entries: &[Signed]) -> Vec<pb::SealedName> {
+        self.0.names().beside_given(entries)
+    }
+
+    /// As [`Self::beside_given`], of an entry this device makes.
+    pub(super) fn beside_own(&self, entry: &Signed) -> Vec<Vec<u8>> {
+        self.0.names().beside_own(entry)
+    }
+
+    /// `change` without the name it holds the hash of, where that isn't here.
+    pub(super) fn with_names_held(&self, change: Change) -> Change {
+        self.0.names().with_names_held(change)
+    }
+
+    pub(super) fn take_beside_lost(&mut self, page: &pb::Entries) {
+        self.0
+            .names_mut()
+            .take_beside_lost(&page.entries, &page.names);
     }
 
     pub(super) fn go_on_with(

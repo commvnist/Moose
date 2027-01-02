@@ -18,11 +18,13 @@ const PROTOCOL = [
     .concat(",account-step,account-step second,entry second,device-consent,way-proof,way-order,line-space,way password,vault-id")
     // A renewed account's secrets and the vault key sealed to its devices (crates/identity/src/secrets.rs).
     .concat(",vault-renewed,vault-wrap device,account seal")
+    // A conversation's masks (crates/log/src/community/masks.rs, crates/identity/src/proof.rs, crates/log/src/names.rs).
+    .concat(",mask-consent,conversation-proof,name proof")
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap password,vault-piece,account-code,vault-wrap recovery,recovery sign")
-    .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
+    .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive,sealed-name")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name automod,name reason,name older-key,name status,name tag")
-    .concat(",bot command,invite code key,report seal,report,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances")
+    .concat(",bot command,invite code key,report seal,report,send-token,shared-pass,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id,allowances,set-place,drawn-tokens,set-secret,set-holder,set-places")
     // Giving frame keys in a call (crates/e2ee/src/call_keys.rs).
     .concat(",call-setup\\0,call-key")
     // The web app's device lock.

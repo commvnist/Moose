@@ -11,6 +11,7 @@ pub mod gossip;
 pub mod names;
 pub mod permissions;
 pub mod report;
+pub mod sets;
 pub mod status;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]

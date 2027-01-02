@@ -1133,7 +1133,7 @@ mod tests {
     }
 
     fn event(event: E) -> Vec<u8> {
-        frame(Frame::Event(pb::Event { event: Some(event) }))
+        frame(Frame::Event(event.into()))
     }
 
     impl Server {

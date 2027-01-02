@@ -84,6 +84,7 @@ pub async fn pass_of(client: &mut Client, input: Option<[u8; 32]>) -> Result<Str
     };
     let ask = Request::GetSendTokens(pb::GetSendTokens {
         batches: vec![batch],
+        places: vec![],
     });
     let Reply::SendTokens(answer) = client.request(ask).await? else {
         panic!("no tokens")

@@ -29,7 +29,7 @@ fn steps(who: &Person, skip: usize) -> pb::Account {
 fn hears(r: &mut Read, who: &Person, skip: usize) {
     let event = E::AccountSteps(steps(who, skip));
     let frame = pb::ServerFrame {
-        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        frame: Some(Frame::Event(event.into())),
         space: r.e.space(),
     };
     let now = r.e.now_ms();
