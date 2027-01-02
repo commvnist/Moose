@@ -1704,21 +1704,14 @@ export interface HostState {
   /// When a nightly update last ended before the new version was started.
   updateStuck: number;
   undone: number;
-  gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
   /// Bytes the libraries here hold, and may hold.
   libraryUsed: number;
   libraryMost: number;
-  /// When backups were last copied to another machine; whether they are on
-  /// another's disk anyway.
+  /// When backups were last copied to another machine.
   copied: number;
-  away: boolean;
-  /// Backed up each night, and encrypted; null where the machine doesn't say.
-  nightly: boolean | null;
-  encrypted: boolean | null;
-  /// "03:30", by the machine's clock, and how many weeks one of each is kept.
-  backupAt: string;
+  /// How many weeks one of each is kept.
   backupWeeks: number;
   calls: "ok" | "down" | "off" | "";
   /// It stays on its version since a rollback.
@@ -1741,10 +1734,10 @@ export interface HostState {
   askedNothing: number;
   /// When the certificate ends, once it should have been renewed and wasn't.
   certificateEnds: number;
-  /// Of a machine that looks after its server each minute: every how many hours
-  /// it backs up, how many lie between two where one takes very long, every how
-  /// many hours it copies them, and the time of day it installs versions at.
-  /// 0 and "" elsewhere, or where it doesn't.
+  /// Every how many hours the machine backs up, how many lie between two where
+  /// one takes very long, every how many hours it copies them: 0 where it
+  /// doesn't. And the time of day it installs versions at; "" where the machine
+  /// says nothing.
   backupEvery: number;
   backupRests: number;
   copyEvery: number;

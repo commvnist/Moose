@@ -26,7 +26,7 @@ const CALLS_PORT = PORT + 40;
 const SHARED = { port: PORT + 23, calls: PORT + 45 };
 const work = mkdtempSync(path.join(tmpdir(), "moose-doors-"));
 
-/// A server with its Caddy, as `install.sh` sets them up.
+/// A server with its Caddy, as `moose-host` sets them up.
 class Site {
   private running: ChildProcess[] = [];
   private started = false;
