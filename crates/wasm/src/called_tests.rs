@@ -2,11 +2,11 @@
 //! a name.
 
 use moose_client::{Engine, Intent, Keys};
-use moose_core::community::{Community, invite_code_hash, sign_entry_with};
+use moose_core::community::{Community, first_device, invite_code_hash, sign_entry_with};
 use moose_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document, verify_document,
 };
-use moose_core::keys::SigningKey;
+use moose_core::keys::{Signer, SigningKey};
 use moose_core::member;
 use moose_core::secrets::Secrets;
 use moose_proto::v1::community_entry::Change;
@@ -16,11 +16,12 @@ use super::*;
 const NOW: u64 = 1_800_000_000;
 
 fn document(key: &SigningKey, name: &str, address: &str) -> Signed {
+    let device = first_device(key).public();
     let content = DocumentContent {
         recovery: RecoveryKey::from_seed([7; 32]).public(),
         address: Address::parse(address).unwrap(),
         display_name: name.into(),
-        devices: vec![],
+        devices: vec![issue_device_certificate(key, device, "Laptop", 1)],
         revoked: vec![],
         version: 1,
     };
@@ -57,7 +58,11 @@ impl Log {
     fn signed(&self, by: &SigningKey, change: Change, bound: Vec<u8>) -> Signed {
         let head = self.entries.last().map(moose_core::community::entry_hash);
         let next = self.entries.len() as u64;
-        sign_entry_with(by, next, head, NOW, change, None, bound)
+        let signer = Signer {
+            account: by.public(),
+            device: &first_device(by),
+        };
+        sign_entry_with(signer, next, head, NOW, change, None, bound)
     }
 
     fn write(&mut self, by: &SigningKey, change: Change, bound: Vec<u8>) {

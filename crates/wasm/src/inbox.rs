@@ -8,7 +8,7 @@
 use moose_core::address::Host;
 use moose_core::identity::{Held, verify_document};
 use moose_core::inbox::{ID_BYTES, Kind, open_item, sign_item_with_door};
-use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::keys::{PublicKey, Signer, SigningKey};
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use moose_proto::v1::Signed;
@@ -77,8 +77,8 @@ fn kind_json(kind: &Kind) -> Value {
 }
 
 /// An item to post to `recipient`'s home inbox (`recipient` its identity
-/// key, base64url), from the identity `identity` holds (the JSON a
-/// [`crate::Session`] takes), sent now. `id` is 16 random bytes
+/// key, base64url), from the identity and device `identity` holds (the JSON
+/// a [`crate::Session`] takes), sent now. `id` is 16 random bytes
 /// (base64url) kept across retries. Returns the encoded `Signed`,
 /// base64url, as the inbox's `item` field takes it. `door` is that of this
 /// account's home, for the recipient alone, where the home is private.
@@ -92,7 +92,14 @@ pub fn inbox_item(
     door: Option<String>,
 ) -> Result<String, JsError> {
     let identity: Value = serde_json::from_str(identity).map_err(err)?;
-    let seed = key32(identity["identitySeed"].as_str().unwrap_or_default())?;
+    let key = |of: &str| {
+        key32(identity[of].as_str().unwrap_or_default()).map(|seed| SigningKey::from_seed(&seed))
+    };
+    let device = key("deviceSeed")?;
+    let signer = Signer {
+        account: key("identitySeed")?.public(),
+        device: &device,
+    };
     let document =
         Signed::decode(unb64(identity["document"].as_str().unwrap_or_default())?.as_slice())
             .map_err(err)?;
@@ -102,7 +109,7 @@ pub fn inbox_item(
     let recipient = PublicKey::from_bytes(&unb64(recipient)?).map_err(err)?;
     let kind = kind_of(&serde_json::from_str(kind).map_err(err)?)?;
     let signed = sign_item_with_door(
-        &SigningKey::from_seed(&seed),
+        signer,
         document,
         id,
         recipient,
@@ -114,11 +121,13 @@ pub fn inbox_item(
 }
 
 /// An item from the inbox listing (base64url `Signed`), checked, as JSON:
-/// `{id, sender, senderHex, address, name, sentAt, recipient, kind, door}`,
-/// `sender` and `recipient` base64url identity keys and `kind` as
+/// `{id, device, sender, senderHex, address, name, sentAt, recipient, kind,
+/// door}`, `device` the key it is signed with, `sender` and `recipient`
+/// identity keys, all base64url, and `kind` as
 /// [`inbox_item`] takes it. `door`, or null, is that of the sender's home,
-/// which only `identity` (as [`inbox_item`] takes it) opens. The sender's address is only its claim until
-/// [`identity_of`] reads the same key from the home it names.
+/// which only `identity` (as [`inbox_item`] takes it) opens. The sender's address and
+/// device are only its claim until [`identity_of`] reads the same from the
+/// home it names.
 #[wasm_bindgen]
 pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
     let identity: Value = serde_json::from_str(identity).map_err(err)?;
@@ -128,6 +137,7 @@ pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
     let sender = &item.sender;
     Ok(json!({
         "id": b64(&item.id),
+        "device": b64(item.device.as_bytes()),
         "sender": b64(sender.identity_key.as_bytes()),
         "senderHex": hex(&sender.identity_key),
         "address": sender.address.to_string(),
@@ -160,17 +170,24 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
 
 /// An identity document as a home server's `/.well-known/moose/id/{name}`
 /// serves it, checked, as JSON `{identity, hex, address, name, version,
-/// held}`, `held` as [`crate::held`] compares it.
+/// devices, held}`, `devices` the keys of those not taken off and `held` as [`crate::held`] compares it.
 #[wasm_bindgen]
 pub fn identity_of(document: &[u8]) -> Result<String, JsError> {
     let signed = Signed::decode(document).map_err(err)?;
     let document = verify_document(&signed).map_err(err)?;
+    let listed = document
+        .devices
+        .iter()
+        .map(|d| d.device_key)
+        .filter(|key| !document.revoked.contains(key));
+    let devices: Vec<String> = listed.map(|key| b64(key.as_bytes())).collect();
     Ok(json!({
         "identity": b64(document.identity_key.as_bytes()),
         "hex": hex(&document.identity_key),
         "address": document.address.to_string(),
         "name": document.display_name,
         "version": document.version,
+        "devices": devices,
         "held": held_json(&Held::from(&document)),
     })
     .to_string())

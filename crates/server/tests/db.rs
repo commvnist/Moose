@@ -1250,7 +1250,7 @@ async fn who_changes_something_while_the_disk_is_full_is_told_so() {
     ] {
         sqlx::query(full).execute(&server.pool).await.unwrap();
     }
-    let entry = client.entry(&owner.identity, invite(b"room")).await;
+    let entry = client.entry(owner.signer(), invite(b"room")).await;
     let refused = client.submit(entry).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Internal);
     assert!(refused.message.contains("disk is full"), "{refused:?}");
@@ -1258,7 +1258,7 @@ async fn who_changes_something_while_the_disk_is_full_is_told_so() {
         .execute(&server.pool)
         .await
         .unwrap();
-    let entry = client.entry(&owner.identity, invite(b"room")).await;
+    let entry = client.entry(owner.signer(), invite(b"room")).await;
     client.submit(entry).await.unwrap();
 }
 

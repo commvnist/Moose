@@ -37,7 +37,7 @@ async fn restored(declared: bool) -> Restored {
 
 async fn restored_with(declared: bool, alone: bool) -> Restored {
     let (server, owner, mut client) = founded().await;
-    let first = client.entry(&owner.identity, invite(b"welcome")).await;
+    let first = client.entry(owner.signer(), invite(b"welcome")).await;
     client.submit(first).await.unwrap();
     let member = Person::new();
     if !alone {
@@ -45,12 +45,12 @@ async fn restored_with(declared: bool, alone: bool) -> Restored {
         let (mut theirs, ready) = Client::login_with(&server, &member, document).await;
         ready.unwrap();
         let joins = theirs
-            .entry(&member.identity, join(&member, b"welcome"))
+            .entry(member.signer(), join(&member, b"welcome"))
             .await;
         theirs.submit(joins).await.unwrap();
     }
     let at = client.head().await.sequence;
-    let lost = client.entry(&owner.identity, invite(b"later")).await;
+    let lost = client.entry(owner.signer(), invite(b"later")).await;
     client.submit(lost.clone()).await.unwrap();
     let known = Community::replay(&client.entries().await.unwrap()).unwrap();
     drop(client);
@@ -95,7 +95,7 @@ impl Restored {
         let (at, who) = (now() + later, &self.joiner);
         let previous = Some(head.hash.try_into().unwrap());
         let join = join(who, b"welcome");
-        let entry = sign_entry(&who.identity, head.sequence + 1, previous, at - ago, join);
+        let entry = sign_entry(who.signer(), head.sequence + 1, previous, at - ago, join);
         let (id, device) = (who.id(), who.device.public());
         let taken = log.submit(&id, &device, &entry, "", None, None, None, at);
         match taken.await {
@@ -142,7 +142,7 @@ impl Restored {
     async fn made(&self, who: &Person, change: Change, made: u64) -> Signed {
         let head = self.server.app.community.head().await.unwrap();
         let previous = Some(head.hash.try_into().unwrap());
-        sign_entry(&who.identity, head.sequence + 1, previous, made, change)
+        sign_entry(who.signer(), head.sequence + 1, previous, made, change)
     }
 
     async fn restart(self) -> Self {
@@ -199,7 +199,7 @@ async fn nobody_joins_a_server_put_back_to_a_backup_before_its_lost_changes_are_
     // The owner's app knows more, and gives it back; its own new changes
     // wait meanwhile, as everyone's.
     let mut app = r.owner_knows(Some(r.at + 1)).await;
-    let own = app.entry(&r.owner.identity, invite(b"new")).await;
+    let own = app.entry(r.owner.signer(), invite(b"new")).await;
     let refused = app.submit(own).await.unwrap_err();
     assert_eq!(common::code(&refused), ErrorCode::RateLimited);
     assert!(
@@ -207,7 +207,7 @@ async fn nobody_joins_a_server_put_back_to_a_backup_before_its_lost_changes_are_
         "a change is still missing"
     );
     let hash = r.known.head_hash;
-    let vouch = sign_vouch(&r.owner.identity, &r.known, r.at + 1, hash, now());
+    let vouch = sign_vouch(r.owner.signer(), &r.known, r.at + 1, hash, now());
     let relay = pb::Relay {
         replaced: vec![],
         attester: r.owner.id().to_vec(),
@@ -304,7 +304,7 @@ impl Restored {
         pb::Relay {
             replaced: vec![],
             attester: by.id().to_vec(),
-            attestation: Some(sign_vouch(&by.identity, &self.known, next, hash, now())),
+            attestation: Some(sign_vouch(by.signer(), &self.known, next, hash, now())),
         }
     }
 
@@ -531,7 +531,7 @@ async fn new_keys_since() -> NewKeys {
         ),
     ] {
         let entry = sign_entry(
-            &by.identity,
+            by.signer(),
             log.head_sequence + 1,
             Some(log.head_hash),
             now(),
@@ -563,13 +563,7 @@ impl NewKeys {
     ) -> Result<u64, String> {
         let entry = &self.lost[at];
         let sequence = moose_core::community::open_entry(entry).unwrap().0.sequence;
-        let vouch = sign_vouch(
-            &by.identity,
-            &self.known,
-            sequence,
-            entry_hash(entry),
-            now(),
-        );
+        let vouch = sign_vouch(by.signer(), &self.known, sequence, entry_hash(entry), now());
         let relay = pb::Relay {
             attester: by.id().to_vec(),
             attestation: Some(vouch),
@@ -669,7 +663,7 @@ async fn nobody_hands_in_their_own_join_dated_back() {
 }
 
 async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
-    let entry = client.entry(&who.identity, change).await;
+    let entry = client.entry(who.signer(), change).await;
     client.submit(entry).await.unwrap().sequence
 }
 
@@ -716,13 +710,13 @@ async fn nobody_opens_a_channel_they_cannot_see_by_dating_it_back() {
     submitted(&mut client, &owner, given).await;
 
     let opens = everyone(view, 0, hidden);
-    let entry = theirs.entry(&member.identity, opens).await;
+    let entry = theirs.entry(member.signer(), opens).await;
     let known = Community::replay(&client.entries().await.unwrap()).unwrap();
     let (next, hash) = (known.head_sequence + 1, entry_hash(&entry));
     let relay = |by: &Person, hash| pb::Relay {
         replaced: vec![],
         attester: owner.id().to_vec(),
-        attestation: Some(sign_vouch(&by.identity, &known, next, hash, now())),
+        attestation: Some(sign_vouch(by.signer(), &known, next, hash, now())),
     };
     let (id, device, log) = (member.id(), member.device.public(), &server.app.community);
     let later = now() + 400;

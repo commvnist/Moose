@@ -3,7 +3,7 @@
 //! without hearing from its owner or two moderators.
 //!
 //! Every sealed message carries its sender's newest server-accepted entry,
-//! and every member signs an hourly attestation of its head. A server that
+//! and every member's device signs an hourly attestation of its head. A server that
 //! withholds an entry from some members is caught when one of them hears of
 //! a later head: the client fetches the entries in between from the server,
 //! asks the sender for whatever the server does not supply, accepts the
@@ -32,7 +32,8 @@ pub struct Heard<'a> {
 
 impl<'a> Heard<'a> {
     /// The head a gossiped entry names. Refuses an entry that does not
-    /// decode or whose signature does not verify.
+    /// decode or whose signature does not verify; whether the device that
+    /// signed it is its author's, replaying it tells.
     pub fn gossiped(entry: &'a Signed) -> Result<Self, EntryError> {
         let (opened, _) = crate::community::open_entry(entry)?;
         Ok(Self {
@@ -318,8 +319,9 @@ pub enum Trust {
 /// this client's member, counts only as the owner: their own word says
 /// nothing of what the server hides from them.
 ///
-/// `attestations` pairs each signer with its verified attestation; one
-/// whose head is not in `log` (not yet caught up, or made up) or dated
+/// `attestations` pairs each signer with its verified attestation; one by a
+/// device the signer doesn't have here, or has no more, one whose head is not
+/// in `log` (not yet caught up, or made up) or one dated
 /// further ahead of `now` than [`ATTESTED_AHEAD_SECONDS`] counts for
 /// nothing. An owner who took the community over attested the head they
 /// took it on by that entry: the owner before counts as one no more, and
@@ -336,6 +338,7 @@ pub fn moderator_last_seen(
         .iter()
         .filter(|(_, a)| !dated_ahead(a, now))
         .filter(|(signer, _)| community.base_permissions(signer).intersects(MODERATION))
+        .filter(|(signer, a)| community.lists_device(signer, &a.device))
         .filter(|(_, a)| {
             usize::try_from(a.head_sequence)
                 .ok()

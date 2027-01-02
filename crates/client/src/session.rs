@@ -492,10 +492,10 @@ mod tests {
     use moose_core::address::Address;
     use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
 
-    use moose_core::community::sign_entry;
     use moose_proto::v1::community_entry::Change;
 
     use super::*;
+    use crate::signing::{first_certificate, sign_entry};
 
     /// A log of its founding entry alone.
     fn founded() -> Community {
@@ -506,7 +506,7 @@ mod tests {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse("someone@home.example").unwrap(),
                 display_name: "Someone".into(),
-                devices: vec![],
+                devices: vec![first_certificate(&owner)],
                 revoked: vec![],
                 version: 1,
             },

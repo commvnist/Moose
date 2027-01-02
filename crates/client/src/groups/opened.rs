@@ -381,7 +381,6 @@ impl Groups {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::{Engine, Outgoing};
-    use moose_core::community::sign_card;
     use moose_core::keys::SigningKey;
     use moose_core::permissions::Permissions;
     use moose_proto::Message as _;
@@ -391,6 +390,7 @@ pub(crate) mod tests {
     use super::*;
     const VIEW: Permissions = Permissions::VIEW_CHANNEL;
     use crate::names::names_keys::{Read, document_for};
+    use crate::signing::sign_card;
     use crate::{Pending, Request};
 
     fn sees(c: &Community, who: &PublicKey, channel: Id) -> bool {
@@ -1439,7 +1439,7 @@ pub(crate) mod tests {
                 permissions: VIEW.0,
             };
             Change::AddBot(pb::AddBot {
-                card: Some(sign_card(bot, document, "Weather", [7; 32], &[])),
+                card: Some(sign_card(bot, document)),
                 grants: vec![grant],
             })
         };

@@ -1,7 +1,4 @@
-use moose_core::community::sign_entry_with;
-use moose_core::identity::{
-    Document, RecoveryKey, issue_device_certificate, sign_rotation, verify_document,
-};
+use moose_core::identity::{Document, RecoveryKey, sign_rotation, verify_document};
 use moose_core::keys::SigningKey;
 use moose_core::secrets::Secrets;
 use moose_proto::Message as _;
@@ -10,6 +7,7 @@ use moose_proto::v1::ErrorCode;
 use super::*;
 use crate::engine::tests::engine;
 use crate::names::names_keys::{Read, channel, document_of};
+use crate::signing::{self, first_certificate, sign_entry_with};
 use crate::{Engine, Event, Intent, Keys, Pending, Reply, Request, decode_entry, entry_hash};
 
 fn person(who: &SigningKey, version: u64) -> Document {
@@ -44,7 +42,7 @@ pub(crate) fn commitment(member: &SigningKey, who: &SigningKey) -> Vec<u8> {
 }
 
 fn member_document(key: &SigningKey, of: &Document) -> pb::Signed {
-    member::document(key, RecoveryKey::generate().public(), of)
+    signing::member_document(key, RecoveryKey::generate().public(), of)
 }
 
 /// A member who joins under a key of their own, as an app of 0.17.2 has them.
@@ -70,7 +68,7 @@ fn joins(r: &mut Read, key: &SigningKey, recovery: &RecoveryKey, bound: Vec<u8>)
     r.write(&by, Change::CreateInvite(invite), None);
     let join = pb::Join {
         invite_code: code,
-        identity_document: Some(member::document(
+        identity_document: Some(signing::member_document(
             key,
             recovery.public(),
             &person(&SigningKey::generate(), 1),
@@ -519,10 +517,10 @@ fn a_member_is_never_in_doubt_about_themselves() {
 pub(crate) fn member() -> (Read, SigningKey) {
     let engine = engine();
     let me = SigningKey::from_seed(&engine.keys().identity.to_seed());
-    let device = member::device_key(&me, &engine.keys().device.public());
+    let device = moose_core::community::first_device(&me);
     let keys = Keys {
         secrets: Secrets::first(me.to_seed()),
-        certificate: issue_device_certificate(&me, device.public(), "", 0),
+        certificate: first_certificate(&me),
         document: member_document(&me, &verify_document(&engine.keys().document).unwrap()),
         identity: SigningKey::from_seed(&me.to_seed()),
         device,
@@ -942,7 +940,7 @@ fn a_doubt_ends_for_everybody_as_the_member_changes_their_keys_and_not_as_they_l
 
         let rotation = pb::RotateIdentity {
             statement: Some(sign_rotation(&recovery, key.public(), fresh.public(), 2)),
-            new_document: Some(member::document(
+            new_document: Some(signing::member_document(
                 &fresh,
                 recovery.public(),
                 &person(&later, 2),

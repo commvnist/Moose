@@ -49,7 +49,7 @@ pub fn log(data: &[u8]) {
     for (tag, bytes) in Records(rest).take(16) {
         let who = &people()[usize::from(tag / KINDS) % PEOPLE];
         let signer = who.key.public();
-        let signed = |purpose| who.key.sign(purpose, bytes.to_vec());
+        let signed = |purpose| who.device.sign(purpose, bytes.to_vec());
         match tag % KINDS {
             ENTRY => {
                 let entry = entry(&log.state.head_hash, log.state.head_sequence, bytes);
@@ -120,7 +120,7 @@ pub fn log(data: &[u8]) {
 }
 
 /// A signed entry as the input has it: what it leaves out of its place in the
-/// log is filled in, and its author signs it.
+/// log is filled in, and its author's device signs it.
 fn entry(previous: &[u8; 32], sequence: u64, bytes: &[u8]) -> Signed {
     let mut body = bytes.to_vec();
     let mut author = 0;
@@ -133,8 +133,12 @@ fn entry(previous: &[u8; 32], sequence: u64, bytes: &[u8]) -> Signed {
         author = (0..PEOPLE)
             .find(|&n| people()[n].id() == entry.author)
             .unwrap_or(0);
+        if entry.device.is_empty() {
+            entry.device = people()[author].device.public().to_vec();
+            body = entry.encode_to_vec();
+        }
     }
-    people()[author].key.sign(Purpose::CommunityEntry, body)
+    people()[author].device.sign(Purpose::CommunityEntry, body)
 }
 
 /// `CommunityEntry.names_key`.
@@ -159,7 +163,7 @@ fn later_field(log: &mut Log, both: &Signed) {
         return;
     };
     let timer = how & 1 != 0 && matches!(plain.change, Some(Change::SetCommunity(_)));
-    let sign = |body| author.key.sign(Purpose::CommunityEntry, body);
+    let sign = |body| author.device.sign(Purpose::CommunityEntry, body);
     let with = |number| sign(with_field(&plain, timer, number, how >> 1, bytes));
     let known = with(if timer { MESSAGE_TIMER } else { NAMES_KEY });
     let skipped = with(UNKNOWN);
@@ -296,7 +300,8 @@ fn hear(from: &Log, heard: &Heard, server: &[Signed], member: &[Signed]) {
     }
 }
 
-/// A head's attestation or vouch by the fixed log's own words, for a seed.
-pub fn attestation(which: u8, at: u64) -> Vec<u8> {
-    sign_attestation(&people()[0].key, &start(which).state, at).body
+/// What person `who` attests or vouches of a head by the fixed log's own
+/// words, for a seed.
+pub fn attestation(who: usize, which: u8, at: u64) -> Vec<u8> {
+    sign_attestation(people()[who].signer(), &start(which).state, at).body
 }

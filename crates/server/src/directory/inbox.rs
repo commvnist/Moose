@@ -5,8 +5,8 @@
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url. The server
 //! checks who sent an item, that it is for the named account and recent;
-//! the recipient's app checks the sender's address against the sender's
-//! home before showing it.
+//! the recipient's app checks the sender's address and device against the
+//! sender's home before showing it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -141,7 +141,7 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
         moose_identity::inbox::InboxError::Signature(_)
         | moose_identity::inbox::InboxError::Document(_) => refused(
             ErrorCode::BadSignature,
-            "That item isn't signed by the identity it names.",
+            "That item isn't signed by a device of the account it names.",
         ),
         moose_identity::inbox::InboxError::Malformed => {
             Failure::bad_request("That isn't an inbox item.")
@@ -185,6 +185,14 @@ pub async fn post(
         .map_err(Failure::limited)?;
     let known = app.community.member_identity(&sender).await;
     crate::account::not_shut_out(&app, &sender, known.as_ref()).await?;
+    // The item brings a document that lists its device, maybe an old one.
+    let documents = (known.iter().map(|k| k.document())).chain([&item.sender]);
+    if !crate::identity::lists_device(&app.pool, &sender, &item.device, documents).await? {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "The device that sent this is no longer one of its account's.",
+        ));
+    }
 
     let mut tx = app.pool.begin().await?;
     // One post per recipient at a time, so the counts below hold.

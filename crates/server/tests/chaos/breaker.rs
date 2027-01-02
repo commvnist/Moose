@@ -148,7 +148,7 @@ impl Breaker {
             return;
         };
         let entry = sign_entry(
-            &self.who.identity,
+            self.who.signer(),
             head.sequence + 1,
             head.hash.try_into().ok(),
             common::now(),
@@ -195,7 +195,7 @@ impl Breaker {
                 return;
             };
             let (at, before) = (head.sequence + 1, head.hash.try_into().ok());
-            let entry = sign_entry(&self.who.identity, at, before, common::now(), change);
+            let entry = sign_entry(self.who.signer(), at, before, common::now(), change);
             self.ask(Request::SubmitEntry(pb::SubmitEntry {
                 entry: Some(entry),
                 ..Default::default()

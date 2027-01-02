@@ -410,12 +410,12 @@ async fn what_tokens_cost() {
             name: format!("channel-{n}"),
             ..Default::default()
         });
-        let entry = client.entry(&owner.identity, change).await;
+        let entry = client.entry(owner.signer(), change).await;
         channels.push(client.submit(entry).await.unwrap().sequence);
         // A connection makes 20 requests a second.
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let entry = client.entry(&owner.identity, invite(b"size")).await;
+    let entry = client.entry(owner.signer(), invite(b"size")).await;
     client.submit(entry).await.unwrap();
     drop(client);
     let people: Vec<Person> = (0..count).map(|_| Person::new()).collect();
@@ -428,7 +428,7 @@ async fn what_tokens_cost() {
     };
     for (index, person) in people.iter().enumerate() {
         let mut joining = sign_in(&server, index).await;
-        let entry = joining.entry(&person.identity, join(person, b"size")).await;
+        let entry = joining.entry(person.signer(), join(person, b"size")).await;
         joining.submit(entry).await.unwrap();
     }
     server.stop().await;
@@ -457,7 +457,7 @@ async fn what_tokens_cost() {
         member: people[count - 1].id().to_vec(),
         ..Default::default()
     });
-    let entry = client.entry(&owner.identity, ban).await;
+    let entry = client.entry(owner.signer(), ban).await;
     client.submit(entry).await.unwrap();
     let staying = &devices[..count - 1];
     all_fetch("the same after a ban", on, staying, &asked, FEW).await;

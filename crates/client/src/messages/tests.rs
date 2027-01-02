@@ -196,9 +196,10 @@ impl Author {
         use moose_core::identity::{
             DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
         };
+        let identity = SigningKey::generate();
         let author = Self {
-            identity: SigningKey::generate(),
-            device: SigningKey::generate(),
+            device: moose_core::community::first_device(&identity),
+            identity,
         };
         let certificate = issue_device_certificate(&author.identity, author.device.public(), "", 1);
         let content = DocumentContent {

@@ -46,7 +46,7 @@ fn later(change: Change, timer: bool, wire: u8, value: &[u8]) -> (u8, Vec<u8>) {
 pub fn log() -> Seeds {
     let general = ids().general;
     let made = |name| entry(0, COMMUNITY, named(name));
-    let head = |which| attestation(which, start(which).time);
+    let head = |who, which| attestation(who, which, start(which).time);
     let signed: Signed = unsigned(&pb::Attestation::default());
     let passed = |n: usize| (tag(PASSED_ON, 0), made(["one", "two", "three"][n]));
     let settings = || {
@@ -89,9 +89,9 @@ pub fn log() -> Seeds {
             input(
                 &[COMMUNITY],
                 &[
-                    (tag(ATTESTATION, 0), head(COMMUNITY)),
-                    (tag(ATTESTATION, 1), head(COMMUNITY)),
-                    (tag(VOUCH, 1), head(COMMUNITY)),
+                    (tag(ATTESTATION, 0), head(0, COMMUNITY)),
+                    (tag(ATTESTATION, 1), head(1, COMMUNITY)),
+                    (tag(VOUCH, 1), head(1, COMMUNITY)),
                 ],
             ),
         ),
@@ -110,7 +110,7 @@ pub fn log() -> Seeds {
                 &[
                     (tag(ENTRY, 0), made("one")),
                     passed(1),
-                    (tag(ATTESTATION, 0), head(COMMUNITY)),
+                    (tag(ATTESTATION, 0), head(0, COMMUNITY)),
                 ],
             ),
         ),

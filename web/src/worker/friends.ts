@@ -30,18 +30,19 @@ export async function account(method: string, path: string, body?: unknown): Pro
 /// A home's answer to a lookup that names nobody, as against none.
 export class Unknown extends Problem {}
 
-/// The identity an address names, read from its home server.
-export async function lookUp(address: string): Promise<Found> {
+/// The identity an address names, read from its home server; `fresh`, past
+/// every cache.
+export async function lookUp(address: string, fresh = false): Promise<Found> {
   const text = address.trim().toLowerCase();
-  const found = await documentAt(text);
+  const found = await documentAt(text, fresh);
   if (found.address !== text) throw new Unknown(`${domainOf(text)} gave a different person for ${text}.`);
   return found;
 }
 
 /// The identity document the server `address` names keeps under its name,
 /// which names another address once the person moved home.
-export async function documentAt(address: string): Promise<Found> {
-  const found = await answerOf(address);
+export async function documentAt(address: string, fresh = false): Promise<Found> {
+  const found = await answerOf(address, fresh);
   // Every answer is held against what this account knows already.
   void keyChecks.look(address.trim().toLowerCase(), found.held, { kind: "home" });
   return found;
@@ -106,23 +107,37 @@ export function verified(address: string, identity: string): Promise<boolean> {
 const askingHomes = new Map<string, Promise<boolean>>();
 
 async function askHome(key: string, address: string, identity: string): Promise<boolean> {
-  if (confirmed.has(key)) return true;
+  return confirmed.has(key) || (await asked(key, address, identity, false)) !== null;
+}
+
+/// What `address`'s home keeps of `identity`, or null where it doesn't
+/// confirm them, or may not be asked yet.
+async function asked(key: string, address: string, identity: string, fresh: boolean): Promise<Found | null> {
   // A home that couldn't be reached is asked about no one for a while.
   const domain = domainOf(address) ?? "";
-  if ((unconfirmed.get(key) ?? 0) > Date.now() || homeAway(domain)) return false;
-  let ok = false;
+  if ((unconfirmed.get(key) ?? 0) > Date.now() || homeAway(domain)) return null;
   try {
-    const found = await lookUp(address);
-    ok = found.identity === identity;
-    if (ok) confirmedVersions.set(key, found.version);
+    const found = await lookUp(address, fresh);
+    if (found.identity === identity) {
+      confirmedVersions.set(key, found.version);
+      confirmed.add(key);
+      return found;
+    }
   } catch (e) {
     // Unreachable or unknown: not confirmed.
     if (!(e instanceof Unknown)) unanswered.set(key, Date.now() + ASK_AGAIN_MS);
     if (e instanceof Problem && e.code === "UNREACHABLE") noteHomeAway(domain);
   }
-  if (ok) confirmed.add(key);
-  else unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
-  return ok;
+  unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
+  return null;
+}
+
+/// Whether `address`'s home lists `device`, which signed an item, among
+/// `identity`'s: a device taken off the account sends nothing more. Asked
+/// anew for each item; null where the home doesn't say, and the item waits.
+export async function sentByTheirs(address: string, identity: string, device: string): Promise<boolean | null> {
+  const found = await asked(`${identity} ${address}`, address, identity, true);
+  return found && found.devices.includes(device);
 }
 
 /// The document version whose home confirmed `who`'s address, so a

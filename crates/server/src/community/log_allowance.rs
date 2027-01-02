@@ -591,23 +591,40 @@ impl LogAllowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_crypto::keys::SigningKey;
+    use moose_crypto::keys::{Signer, SigningKey};
     use moose_identity::address::Address;
-    use moose_identity::identity::{DocumentContent, RecoveryKey, sign_document};
-    use moose_log::community::{invite_code_hash, sign_entry};
+    use moose_identity::identity::{
+        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    };
+    use moose_log::community::{self, first_device, invite_code_hash};
 
     const DAY: u64 = 24 * 3600;
+
+    fn sign_entry(
+        by: &SigningKey,
+        at: u64,
+        previous: Option<community::Hash>,
+        made: u64,
+        change: Change,
+    ) -> Signed {
+        let signer = Signer {
+            account: by.public(),
+            device: &first_device(by),
+        };
+        community::sign_entry(signer, at, previous, made, change)
+    }
 
     /// A log of Alice's that Bob joined and renamed himself in 300 times,
     /// at `made`.
     fn busy(made: u64) -> (SigningKey, Vec<Signed>, Community) {
         let (alice, bob) = (SigningKey::generate(), SigningKey::generate());
         let document = |key: &SigningKey| {
+            let device = first_device(key).public();
             let content = DocumentContent {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse("someone@home.example").unwrap(),
                 display_name: "Someone".into(),
-                devices: vec![],
+                devices: vec![issue_device_certificate(key, device, "Laptop", 1)],
                 revoked: vec![],
                 version: 1,
             };

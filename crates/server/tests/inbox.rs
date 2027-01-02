@@ -145,7 +145,7 @@ fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind
     let mut item_id = [id; 16];
     item_id[..8].copy_from_slice(&sender.id().as_bytes()[..8]);
     sign_item(
-        &sender.identity,
+        sender.signer(),
         sender.document(1, vec![]),
         item_id,
         recipient.id(),
@@ -273,6 +273,58 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
         204
     );
     assert_eq!(http.inbox(&bob_token).await.len(), 1);
+}
+
+/// An item brings a document that lists its device, which may be an old one.
+#[tokio::test]
+async fn an_item_of_a_device_its_account_took_off_is_refused() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, bob) = (Person::new(), Person::new());
+    let (_bob_client, bob_token) = home(&server, &bob, "bob").await;
+    let http = Http::new(&server);
+    let phone = SigningKey::generate();
+    let document = |version, listed: &[PublicKey], revoked| {
+        let certificate =
+            |d: &PublicKey| issue_device_certificate(&alice.identity, *d, "Device", 1);
+        sign_document(
+            &alice.identity,
+            &DocumentContent {
+                recovery: alice.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: listed.iter().map(certificate).collect(),
+                revoked,
+                version,
+            },
+        )
+    };
+    let both = [alice.device.public(), phone.public()];
+    let before = document(1, &both, vec![]);
+    let signer = Signer {
+        account: alice.id(),
+        device: &phone,
+    };
+    let item = |id: u8, signer, document: &Signed| {
+        let kind = Kind::FriendRequest { dms_at_home: false };
+        sign_item(signer, document.clone(), [id; 16], bob.id(), now(), kind)
+    };
+    let (_client, ready) = Client::login_with(&server, &alice, before.clone()).await;
+    ready.unwrap();
+    let taken = http.post_item("bob", &item(1, signer, &before)).await;
+    assert_eq!(taken.status, 204, "{:?}", taken.body);
+
+    let after = document(2, &both, vec![phone.public()]);
+    let (_client, ready) = Client::login_with(&server, &alice, after.clone()).await;
+    ready.unwrap();
+    let late = http.post_item("bob", &item(2, signer, &before)).await;
+    assert_eq!((late.status, late.code()), (403, "NOT_PERMITTED"));
+    let bare = http.post_item("bob", &item(3, signer, &after)).await;
+    assert_eq!((bare.status, bare.code()), (400, "BAD_SIGNATURE"));
+    let own = http
+        .post_item("bob", &item(4, alice.signer(), &before))
+        .await;
+    assert_eq!(own.status, 204, "{:?}", own.body);
+    assert_eq!(http.inbox(&bob_token).await.len(), 2);
 }
 
 #[tokio::test]

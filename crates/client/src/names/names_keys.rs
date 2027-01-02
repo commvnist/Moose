@@ -3,11 +3,12 @@
 
 use std::collections::BTreeSet;
 
-use moose_core::community::{invite_code_hash, open_entry, sign_entry_with};
+use moose_core::community::{invite_code_hash, open_entry};
 use moose_core::encryption::Head;
 
 use crate::engine::tests::engine;
 use crate::names::telling;
+use crate::signing::{first_certificate, sign_entry, sign_entry_with};
 use crate::*;
 use moose_core::names::{self, NamesKey, NamesKeys};
 
@@ -275,7 +276,7 @@ pub(crate) fn document_of(identity: &SigningKey, version: u64) -> Signed {
         recovery: RecoveryKey::generate().public(),
         address: Address::parse("someone@home.example").unwrap(),
         display_name: "Someone".into(),
-        devices: vec![],
+        devices: vec![first_certificate(identity)],
         revoked: vec![],
         version,
     };

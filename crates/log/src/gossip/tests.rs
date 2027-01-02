@@ -1,43 +1,9 @@
 use super::*;
 use crate::community::{invite_code_hash, sign_attestation, sign_entry, verify_attestation};
-use moose_crypto::keys::SigningKey;
-use moose_identity::address::Address;
-use moose_identity::identity::{DocumentContent, RecoveryKey, sign_document};
+use crate::testing::Person;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
-
-struct Person {
-    key: SigningKey,
-    recovery: RecoveryKey,
-}
-
-impl Person {
-    fn new() -> Self {
-        Self {
-            key: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    fn id(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    fn document(&self) -> Signed {
-        sign_document(
-            &self.key,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![],
-                revoked: vec![],
-                version: 1,
-            },
-        )
-    }
-}
 
 /// A log as the server holds it, entry `i` at sequence `i`.
 #[derive(Clone)]
@@ -54,7 +20,7 @@ impl Log {
             owner_document: Some(owner.document()),
             ..Default::default()
         });
-        let first = sign_entry(&owner.key, 0, None, 1000, change);
+        let first = sign_entry(owner.signer(), 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
         Log {
             entries: vec![first],
@@ -66,7 +32,7 @@ impl Log {
     /// Signs the next entry without appending it.
     fn next(&self, author: &Person, change: Change) -> Signed {
         sign_entry(
-            &author.key,
+            author.signer(),
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time + 10,
@@ -190,7 +156,7 @@ fn an_attested_head_the_log_does_not_hold_conflicts_without_an_equivocator() {
     let mut attested = verify_attestation(
         &log.state,
         &bob.id(),
-        &sign_attestation(&bob.key, &log.state, 5000),
+        &sign_attestation(bob.signer(), &log.state, 5000),
     )
     .unwrap();
     assert_eq!(
@@ -363,13 +329,13 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
     let owners = verify_attestation(
         &log.state,
         &owner.id(),
-        &sign_attestation(&owner.key, &log.state, 5000),
+        &sign_attestation(owner.signer(), &log.state, 5000),
     )
     .unwrap();
     let bobs = verify_attestation(
         &log.state,
         &bob.id(),
-        &sign_attestation(&bob.key, &log.state, 6000),
+        &sign_attestation(bob.signer(), &log.state, 6000),
     )
     .unwrap();
     assert_eq!(
@@ -428,7 +394,7 @@ fn make_moderator(log: &mut Log, owner: &Person, member: &Person) {
 
 /// `who`'s attestation of the log's head, made at `at`.
 fn attested(log: &Log, who: &Person, at: u64) -> (PublicKey, Attested) {
-    let signed = sign_attestation(&who.key, &log.state, at);
+    let signed = sign_attestation(who.signer(), &log.state, at);
     let attested = verify_attestation(&log.state, &who.id(), &signed).unwrap();
     (who.id(), attested)
 }

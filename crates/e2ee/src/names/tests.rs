@@ -182,7 +182,7 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         ..Default::default()
     });
     seal_change(&mut found, &key, false);
-    let first = sign_entry(&owner.key, 0, None, 1000, found);
+    let first = sign_entry(owner.signer(), 0, None, 1000, found);
     let (state, _) = Community::found(&first).unwrap();
     let mut log = Log {
         entries: vec![first],
@@ -307,7 +307,7 @@ impl Named {
             (self.key, step) = (key, Some(next));
         }
         seal_change(&mut change, &self.key, false);
-        let entry = self.log.next(&author.key, change);
+        let entry = self.log.next(author.signer(), change);
         match step {
             Some(step) => with_step(author, &entry, step),
             None => entry,
@@ -337,17 +337,8 @@ impl Named {
 #[test]
 fn a_name_written_after_someone_went_opens_with_no_key_they_held() {
     let (owner, bob) = (Person::new(), Person::new());
-    let removed = sign_document(
-        &bob.key,
-        &DocumentContent {
-            recovery: bob.recovery.public(),
-            address: Address::parse("someone@home.example").unwrap(),
-            display_name: "Someone".into(),
-            devices: vec![],
-            revoked: vec![SigningKey::generate().public()],
-            version: 2,
-        },
-    );
+    let gone = [SigningKey::generate().public()];
+    let removed = bob.document_listing(&bob.key, 2, &[bob.device.public()], &gone);
     let new_key = SigningKey::generate();
     let statement = sign_rotation(&bob.recovery, bob.id(), new_key.public(), 1000);
     let revoke = PbChange::RevokeInvite(pb::RevokeInvite {
@@ -357,17 +348,17 @@ fn a_name_written_after_someone_went_opens_with_no_key_they_held() {
         document: Some(removed),
     });
     let gone = [
-        ("kicked", &owner.key, kick(&bob)),
-        ("banned", &owner.key, ban(&bob)),
-        ("left", &bob.key, PbChange::Leave(pb::Leave {})),
-        ("device removed", &bob.key, update),
+        ("kicked", owner.signer(), kick(&bob)),
+        ("banned", owner.signer(), ban(&bob)),
+        ("left", bob.signer(), PbChange::Leave(pb::Leave {})),
+        ("device removed", bob.signer(), update),
         (
             "keys changed",
-            &new_key,
+            bob.signer_as(&new_key),
             rotate(statement, bob.document_by(&new_key, 1)),
         ),
-        ("link revoked", &owner.key, revoke),
-        ("banned from outside", &owner.key, ban(&Person::new())),
+        ("link revoked", owner.signer(), revoke),
+        ("banned from outside", owner.signer(), ban(&Person::new())),
     ];
     for (how, author, change) in gone {
         let mut n = Named::found(&owner);
@@ -439,7 +430,7 @@ fn the_newest_key_opens_every_name_before_it() {
         key_id: n.log.state.names_key_newest.unwrap().to_vec(),
         sealed: vec![7; 112],
     });
-    let entry = n.log.next(&owner.key, channel("five", 0));
+    let entry = n.log.next(owner.signer(), channel("five", 0));
     n.take(with_step(&owner, &entry, step));
     let mut keys = NamesKeys::of(&n.log.state, [alone]);
     assert_eq!(keys.roots(), [alone]);
@@ -451,7 +442,7 @@ fn the_newest_key_opens_every_name_before_it() {
         &n.log.state,
         &keys,
     );
-    let entry = n.log.next(&owner.key, channel("six", 0));
+    let entry = n.log.next(owner.signer(), channel("six", 0));
     n.take(with_step(&owner, &entry, step));
     let all = ["one", "two", "three", "four", "five", "six"];
     assert_eq!(n.read(joined), all);
@@ -501,7 +492,7 @@ fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_rep
         ("someone leaving", &bob, leave, good.clone()),
     ];
     for (what, author, change, step) in cases {
-        let plain = n.log.clone().next(&author.key, change);
+        let plain = n.log.clone().next(author.signer(), change);
         let stepped = with_step(author, &plain, step);
         n.log.state.check_new(&plain).unwrap();
         assert!(n.log.state.check_new(&stepped).is_err(), "{what}");
@@ -516,7 +507,7 @@ fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_rep
     // By someone who wasn't a member before it, too.
     let carol = Person::new();
     n.log.by(&owner, invite(b"carol", 0, 0));
-    let entry = n.log.next(&carol.key, join(&carol, b"carol"));
+    let entry = n.log.next(carol.signer(), join(&carol, b"carol"));
     let entry = with_step(&carol, &entry, good);
     assert!(n.log.state.check_new(&entry).is_err());
     n.log.state.apply(&entry).unwrap();
@@ -530,7 +521,7 @@ fn an_entry_whose_names_key_breaks_its_rules_is_still_given_back() {
     let owner = Person::new();
     for kind in [pb::SpaceKind::Community, pb::SpaceKind::Group] {
         let mut n = Named::on(Log::found_kind(&owner, kind), &owner);
-        let entry = n.log.next(&owner.key, channel("a", 0));
+        let entry = n.log.next(owner.signer(), channel("a", 0));
         let entry = with_step(&owner, &entry, pb::NamesKeyStep::default());
         n.log.state.check_relayed(&entry, &owner.id()).unwrap();
         assert!(n.log.state.check_new(&entry).is_err());
@@ -548,8 +539,8 @@ fn a_new_names_key_is_due_for_every_device_removed_however_many_went_before() {
         recovery: owner.recovery.public(),
         address: Address::parse("someone@home.example").unwrap(),
         display_name: "Someone".into(),
-        devices: devices
-            .iter()
+        devices: std::iter::once(&owner.device)
+            .chain(&devices)
             .map(|d| identity::issue_device_certificate(&owner.key, d.public(), "", 1))
             .collect(),
         revoked: (0..identity::MAX_REVOKED)
@@ -595,11 +586,11 @@ fn a_new_names_key_is_judged_as_at_its_entrys_own_time() {
         &n.keys(n.key),
     )
     .1;
-    let takes = n.log.next(&bob.key, take_over(&owner));
+    let takes = n.log.next(bob.signer(), take_over(&owner));
     assert!(n.log.state.clone().apply(&takes).is_err());
 
     n.log.time = until + 1;
-    let takes = n.log.next(&bob.key, take_over(&owner));
+    let takes = n.log.next(bob.signer(), take_over(&owner));
     let takes = with_step(&bob, &takes, step);
     n.log.state.check_new(&takes).unwrap();
     n.log.state.apply(&takes).unwrap();
@@ -663,7 +654,7 @@ fn measure_10_000_names_keys() {
         );
         time += 10;
         let entry = sign_entry_with(
-            &owner.key,
+            owner.signer(),
             n.log.state.head_sequence + 1,
             Some(n.log.state.head_hash),
             time,

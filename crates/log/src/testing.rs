@@ -1,10 +1,12 @@
 //! Test fixtures shared by the log and end-to-end encryption tests: a person
-//! with an identity and recovery key, a log under construction, and the
+//! with an identity, a device and a recovery key, a log under construction, and the
 //! changes those tests write into it.
 
-use moose_crypto::keys::{PublicKey, SigningKey};
+use moose_crypto::keys::{PublicKey, Signer, SigningKey};
 use moose_identity::address::Address;
-use moose_identity::identity::{DocumentContent, RecoveryKey, sign_document};
+use moose_identity::identity::{
+    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change as PbChange};
 
@@ -14,6 +16,8 @@ use crate::community::{
 
 pub struct Person {
     pub key: SigningKey,
+    /// The device that signs for them, which each of their documents lists.
+    pub device: SigningKey,
     pub recovery: RecoveryKey,
 }
 
@@ -21,6 +25,7 @@ impl Clone for Person {
     fn clone(&self) -> Self {
         Self {
             key: SigningKey::from_seed(&self.key.to_seed()),
+            device: SigningKey::from_seed(&self.device.to_seed()),
             recovery: RecoveryKey::parse(&self.recovery.to_display()).unwrap(),
         }
     }
@@ -31,6 +36,7 @@ impl Person {
     pub fn new() -> Self {
         Self {
             key: SigningKey::generate(),
+            device: SigningKey::generate(),
             recovery: RecoveryKey::generate(),
         }
     }
@@ -39,15 +45,40 @@ impl Person {
         self.key.public()
     }
 
+    /// This person's device, signing for them.
+    pub fn signer(&self) -> Signer<'_> {
+        self.signer_as(&self.key)
+    }
+
+    /// This person's device, signing for the account whose key is `key`, such
+    /// as the one they moved to.
+    pub fn signer_as(&self, key: &SigningKey) -> Signer<'_> {
+        Signer {
+            account: key.public(),
+            device: &self.device,
+        }
+    }
+
     pub fn document_by(&self, key: &SigningKey, version: u64) -> Signed {
+        self.document_listing(key, version, &[self.device.public()], &[])
+    }
+
+    pub fn document_listing(
+        &self,
+        key: &SigningKey,
+        version: u64,
+        devices: &[PublicKey],
+        revoked: &[PublicKey],
+    ) -> Signed {
+        let certificate = |d: &PublicKey| issue_device_certificate(key, *d, "", 1);
         sign_document(
             key,
             &DocumentContent {
                 recovery: self.recovery.public(),
                 address: Address::parse("someone@home.example").unwrap(),
                 display_name: "Someone".into(),
-                devices: vec![],
-                revoked: vec![],
+                devices: devices.iter().map(certificate).collect(),
+                revoked: revoked.to_vec(),
                 version,
             },
         )
@@ -80,7 +111,7 @@ impl Log {
             owner_document: Some(owner.document()),
             kind: kind as i32,
         });
-        let first = sign_entry(&owner.key, 0, None, 1000, change);
+        let first = sign_entry(owner.signer(), 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
         Log {
             entries: vec![first],
@@ -89,7 +120,7 @@ impl Log {
         }
     }
 
-    pub fn next(&mut self, author: &SigningKey, change: PbChange) -> Signed {
+    pub fn next(&mut self, author: Signer<'_>, change: PbChange) -> Signed {
         self.time += 10;
         sign_entry(
             author,
@@ -100,11 +131,7 @@ impl Log {
         )
     }
 
-    pub fn try_key(
-        &mut self,
-        author: &SigningKey,
-        change: PbChange,
-    ) -> Result<Applied, EntryError> {
+    pub fn try_key(&mut self, author: Signer<'_>, change: PbChange) -> Result<Applied, EntryError> {
         let signed = self.next(author, change);
         let applied = self.state.apply(&signed)?;
         self.entries.push(signed);
@@ -112,7 +139,7 @@ impl Log {
     }
 
     pub fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
-        self.try_key(&author.key, change)
+        self.try_key(author.signer(), change)
     }
 
     pub fn by(&mut self, author: &Person, change: PbChange) -> Applied {
@@ -213,12 +240,12 @@ pub fn with_step(author: &Person, entry: &Signed, step: pb::NamesKeyStep) -> Sig
     entry.names_key = Some(step);
     let body = entry.encode_to_vec();
     author
-        .key
+        .device
         .sign(moose_crypto::keys::Purpose::CommunityEntry, body)
 }
 
 pub fn sign_entry_with_step(
-    author: &SigningKey,
+    author: Signer<'_>,
     sequence: u64,
     head_hash: Option<[u8; 32]>,
     at: u64,
