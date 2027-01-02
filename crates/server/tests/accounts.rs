@@ -3116,7 +3116,7 @@ async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
         identity_document: Some(listing.clone()),
         ..Default::default()
     });
-    let entry = client.entry(alice.signer(), joined).await;
+    let entry = client.entry(other.signer(), joined).await;
     client.submit(entry).await.unwrap();
     let away = moose_core::identity::next_document(&alice.identity, &listing, |c| {
         c.address = Address::parse("alice@elsewhere.example").unwrap();
@@ -3126,7 +3126,7 @@ async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
     let update = Change::UpdateIdentity(pb::UpdateIdentity {
         document: Some(away.clone()),
     });
-    let entry = client.entry(alice.signer(), update).await;
+    let entry = client.entry(other.signer(), update).await;
     client.submit(entry).await.unwrap();
 
     let (_, refused) = Client::login_with(&server, &alice, listing).await;

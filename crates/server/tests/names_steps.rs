@@ -1035,7 +1035,7 @@ async fn a_log_with_a_names_key_that_does_not_decode_still_loads_and_goes_on() {
     let mut body = entry.body.clone();
     // Field 90 as a number.
     body.extend([0xd0, 0x05, 1]);
-    let entry = owner.identity.sign(Purpose::CommunityEntry, body);
+    let entry = owner.device.sign(Purpose::CommunityEntry, body);
     let refused = admin.submit(entry.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
 

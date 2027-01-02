@@ -7617,7 +7617,7 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
 test("what a device sends that its account took off is dropped, whoever it is from", async ({ context }) => {
   // Somebody else there was asked, so this device deals with that server.
   const asked = { [key(4)]: { address: "dan@far.example", name: "Dan", at: Date.now() } };
-  const app = await amongFriends(context, { friends: [], asked, doors: { [HOME]: { door: FIRST, hidden: false }, "far.example": { door: "", hidden: false } } });
+  const app = await amongFriends(context, { friends: [], asked, doors: { [HOME]: { door: FIRST, hidden: false }, "far.example": { door: FIRST, hidden: false } } });
   const shown = await app.worker.evaluate(
     async ([one, identity]) => {
       const g = globalThis as any;

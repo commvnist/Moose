@@ -457,21 +457,11 @@ async fn a_device_signs_nothing_more_once_its_account_took_it_off() {
         assert_eq!(submitted(&late, by, Some(relay)).await, refused);
     }
     // Its vouch lets in no change of another's.
-    let (stranger, device) = (Person::new(), &owner);
-    let other = sign_entry(
-        device.signer(),
-        next + 1,
-        Some(client.head().await.hash.try_into().unwrap()),
-        now() - 3600,
-        invite(b"other"),
-    );
+    let stranger = Person::new();
+    let other = client.entry(owner.signer(), invite(b"other")).await;
     let relay = vouch(&phone, &root, next + 1, &entry_hash(&other));
     let by_stranger = submitted(&other, &stranger, Some(relay)).await;
-    assert_eq!(
-        by_stranger,
-        Err(ErrorCode::EntryRefused),
-        "nobody vouches for its age"
-    );
+    assert_eq!(by_stranger, refused);
     let relay = vouch(&owner, &root, next + 1, &entry_hash(&other));
     submitted(&other, &stranger, Some(relay)).await.unwrap();
 
@@ -942,7 +932,7 @@ async fn a_log_kept_from_before_the_update_is_read_as_it_was_then() {
     let mut body = alice_client.entry(alice.signer(), update).await.body;
     // Field 90, a message, as a number.
     body.extend([0xd0, 0x05, 7]);
-    let stored = alice.identity.sign(Purpose::CommunityEntry, body);
+    let stored = alice.device.sign(Purpose::CommunityEntry, body);
     let pool = server.pool.clone();
     drop((owner_client, alice_client, server));
     sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (3, $1, $2)")
