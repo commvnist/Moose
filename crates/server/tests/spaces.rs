@@ -765,9 +765,7 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
         channel,
         size: 4,
         read_hash: vec![1; 32],
-        payment: None,
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")
@@ -822,9 +820,7 @@ async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
         channel,
         size: 4,
         read_hash: vec![1; 32],
-        payment: None,
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
         panic!("no upload")
@@ -925,7 +921,10 @@ async fn a_conversation_gives_no_tokens_but_its_pass() {
         vec![batch(7, 1, 1)],
         vec![batch(7, 0, 1), batch(7, 0, 1)],
     ] {
-        let ask = Request::GetSendTokens(pb::GetSendTokens { batches });
+        let ask = Request::GetSendTokens(pb::GetSendTokens {
+            batches,
+            places: vec![],
+        });
         let refused = a.request(ask).await.unwrap_err();
         assert_eq!(code(&refused), ErrorCode::Malformed);
     }

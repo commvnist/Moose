@@ -452,17 +452,22 @@ fn cases() -> Vec<Case> {
             false,
         ),
         (
-            || Pending::OpenSet { handle: 1 },
+            || Pending::OpenSet {
+                opening: Box::new(crate::outbox::publishing::tests::opening()),
+            },
             Some(Reply::SetOpened(Default::default())),
             false,
         ),
         (
-            || Pending::Sets { channel: 1 },
+            || Pending::Sets {
+                channel: 1,
+                own: vec![],
+            },
             Some(Reply::Sets(Default::default())),
             false,
         ),
         (
-            || Pending::DropSet,
+            || Pending::DropSet { set: vec![] },
             Some(Reply::Ok(Default::default())),
             false,
         ),

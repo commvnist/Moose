@@ -223,7 +223,9 @@ impl Outbox {
         if held >= count {
             return Some(true);
         }
-        let mut missing = (count - held).max(TOP_UP);
+        // Of those few hours see more than one.
+        let least = if class == Class::Publish { 1 } else { TOP_UP };
+        let mut missing = (count - held).max(least);
         if class == Class::Upload {
             // The number asked for says less of the size that follows.
             missing = missing.next_power_of_two();
@@ -323,7 +325,14 @@ impl Outbox {
                 (channel, class, blinded)
             })
             .collect();
+        // Places go unasked with passes alone, which any reader asks for.
+        let places = if blinded.iter().any(|(_, class, _)| !class.is_pass()) {
+            self.ask_places(around)
+        } else {
+            Vec::new()
+        };
         let request = pb::GetSendTokens {
+            places,
             batches: blinded
                 .iter()
                 .map(|(channel, class, b)| pb::TokenBatch {
@@ -343,14 +352,15 @@ impl Outbox {
 
     /// The fixed batches: for texts, of each channel this device may send
     /// sealed in; for deletions, of each it reads; for files and mentions,
-    /// wherever it may use them; and a pass of each kind for each group it
-    /// reads. All whether or not it ever does, so that
-    /// fetching says nothing.
+    /// wherever it may use them; for release sets, of each library it may
+    /// publish in; and a pass of each kind for each group it reads. All
+    /// whether or not it ever does, so that fetching says nothing.
     pub(super) fn fixed_batches(&self, around: &Around<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = self.pass_batches();
         batches.push((0, Class::Mention, FIXED_MENTION_BATCH));
         batches.extend(self.text_batches(around));
         batches.extend(self.rare_batches(around));
+        batches.extend(self.publish_batches(around));
         batches
     }
 
@@ -560,6 +570,7 @@ impl Outbox {
             .chain([next_hour])
             .chain(servers_hour)
             .chain(self.tokens_overdue_at())
+            .chain(self.large_wakeup(around.clock.now_ms))
             .min()
     }
 
@@ -569,6 +580,7 @@ impl Outbox {
             // The server gave this device a new token key: its readers will
             // see the change. Tokens under the old one are void.
             self.sealing.clear_wallet();
+            self.publishing.forget_places();
         }
         self.sealing.key = Some(key);
     }
@@ -581,7 +593,7 @@ impl Outbox {
         &mut self,
         around: &Around<'_>,
         out: &mut Out,
-        answer: pb::SendTokens,
+        mut answer: pb::SendTokens,
     ) -> Came {
         let Some(asked) = self.sealing.fetching.take() else {
             return Came {
@@ -600,6 +612,11 @@ impl Outbox {
             carry: Some(key),
             waiting,
         };
+        self.places_came(
+            around.session.space(),
+            &key,
+            std::mem::take(&mut answer.places),
+        );
         if asked.iter().all(|(_, class, _)| class.is_pass()) {
             self.passes_came(around, out, &key, asked, answer);
             return came(Waiting::GoOn);

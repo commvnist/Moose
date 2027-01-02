@@ -740,10 +740,12 @@ message SendMessage {
   // (GetHistory.headlines_of). Only for a message in a thread, which an
   // edit of the root is too; else MALFORMED.
   bool headline = 53;
-  // The release set this message publishes, 16 bytes (SetOpened.set): all
+  // The release set this message publishes, 16 bytes (OpenSet.set): all
   // its files hang on the message, or none do. The server checks that the
-  // set is its sender's, for this channel and thread, and complete.
+  // set is its sender's, by `set_secret`, for this channel and thread, and
+  // complete. Sealed, SEND_FILES tokens pay for it.
   bytes set = 54;
+  bytes set_secret = 55; // OpenSet.secret
 }
 
 // One message to delete, shown to be the sender's by the secret its
@@ -1066,8 +1068,8 @@ message Response {
 //
 // A member fetches anonymous tokens while signed in and spends them on
 // requests that carry no session: POST https://{server}/v1/sealed with an
-// encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload or
-// GetHistory) as the body, answered with an encoded ServerFrame holding its
+// encoded ClientFrame (space 0: SendMessage, CreateUpload, RemoveUpload,
+// GetHistory, OpenSet, GetSets or DropSet) as the body, answered with an encoded ServerFrame holding its
 // Response. Its request_id is 0, as a count would tell which requests come
 // from one device, and MALFORMED with any other. Apps send neither a cookie
 // nor an Authorization header, and the server looks at neither.
@@ -1082,7 +1084,8 @@ message Response {
 // UPLOAD, channel 0: may attach files in some channel; MENTION, channel 0:
 // a member not timed out; MENTION_ALL: may send in `channel` and mention
 // everyone there; READ: this device reads `channel`; READ_OLDER: and may
-// read its history). A bot gets READ and READ_OLDER alone. At most 256 batches
+// read its history). A bot gets READ, READ_OLDER, PUBLISH and UPLOAD_LARGE
+// alone. At most 256 batches
 // of at most 64 inputs, 2048 inputs in all. The first 4 tokens a member gets
 // for each channel and class in an hour are free, and the first 24 of READ and
 // of READ_OLDER; the rest are charged to the hourly
@@ -1097,6 +1100,9 @@ message Response {
 // devices may read the history of.
 // A server from before 0.14 answers MALFORMED to a request that asks for
 // either of those two, whatever else it asks for.
+// PUBLISH and UPLOAD_LARGE are for a library channel, for who may send and
+// attach files there: 4 of PUBLISH are free and then 20 an hour, and
+// UPLOAD_LARGE is charged 64 MiB each to the hourly allowance of library files.
 //
 // Those of classes from 13 on are the account's, for no space and no channel:
 // what they pay for is done on a line or with no connection, by who the server
@@ -1112,12 +1118,29 @@ message Response {
 //   18 READ_TALK: a pass for files of conversations
 message GetSendTokens {
   repeated TokenBatch batches = 1;
+  repeated PlacesAsked places = 2;
+}
+
+// Asks for one's places of a week (Unix weeks of 604,800 s, this one or the
+// last): 3 tokens for who may publish in a library here, each held by one open
+// release set at a time (OpenSet). The first request of a person for a week
+// says which are theirs, and only the same one is answered again. An app draws
+// them from the account secret, so that its person's devices all ask for the
+// same, and offers one ask for each of the newest few secrets, at most 4,
+// newest first: the one the server knows is answered.
+message PlacesAsked {
+  uint64 week = 1;
+  repeated BlindedPlaces asks = 2;
+}
+
+message BlindedPlaces {
+  repeated bytes blinded = 1; // 3, as TokenBatch.blinded
 }
 
 message TokenBatch {
   // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD, 5 MENTION, 6 MENTION_ALL,
-  // 7 READ, 8 READ_OLDER, 13 LINE, 14 TALK, 15 BEGIN, 16 INBOX, 17 WAKE,
-  // 18 READ_TALK
+  // 7 READ, 8 READ_OLDER, 10 PUBLISH, 11 UPLOAD_LARGE, 13 LINE, 14 TALK,
+  // 15 BEGIN, 16 INBOX, 17 WAKE, 18 READ_TALK
   uint32 class = 1;
   uint64 channel = 2;          // 0 for UPLOAD and MENTION, and for READ in a conversation
   repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
@@ -1135,6 +1158,13 @@ message SendTokens {
   // What else the tokens are for: a number the server raises where somebody
   // lost the right to send and the log doesn't say so (TokensEnded).
   uint64 ended = 5;
+  repeated IssuedPlaces places = 6; // in the order asked
+}
+
+// Empty where nothing is given for the week.
+message IssuedPlaces {
+  uint32 ask = 1; // which of PlacesAsked.asks these are
+  IssuedTokens tokens = 2;
 }
 
 // Empty where the member isn't entitled to the batch.
@@ -1186,12 +1216,18 @@ message CreateUpload {
   bytes read_hash = 3; // SHA-256 of the 32-byte read secret
   // Sealed only: UPLOAD tokens, one per MiB of `size` begun.
   TokenPayment payment = 30;
-  // A file of this release set (SetOpened.set), 16 bytes; signed in only.
-  // The server counts the set's files and refuses one over its limit.
+  // A file of this release set (OpenSet.set), 16 bytes, which goes sealed
+  // only. `payment` is then UPLOAD_LARGE tokens, as many as `size` needs beyond
+  // what the set holds of earlier ones (`credit`), and missing where that is
+  // enough. The server counts the set's files and refuses one over its limit.
+  // Asked again with the same `read_hash` before the file is whole, it is
+  // answered for the same file and costs nothing.
   bytes set = 40;
   // With `set`: the sealed file that lists the set's files
   // (LibraryFiles.list), which isn't counted as one of them.
   bool list = 41;
+  bytes set_secret = 42;  // with `set`: OpenSet.secret
+  TokenPayment pass = 43; // with `set`: a READ pass of the channel
 }
 
 message UploadReady {
@@ -1204,7 +1240,7 @@ message UploadReady {
 
 // Gives up an upload of one's own not yet attached. NOT_FOUND when the
 // blob isn't one's own, is attached, or doesn't exist; removing one
-// already removed succeeds again.
+// already removed succeeds again. A file of a release set goes by DropSet.
 message RemoveUpload {
   bytes blob = 1;
   bytes attach_secret = 30; // sealed only
@@ -1213,26 +1249,47 @@ message RemoveUpload {
 // -- Release sets ----------------------------------------------------------
 //
 // The files of one library version, held together until its message
-// publishes them (SendMessage.set). All signed in, by a member who may send
-// and attach files in the channel.
+// publishes them (SendMessage.set). All by POST /v1/sealed alone: the server
+// learns that somebody who may publish there did, not who. Whose a set is
+// its secret shows, which each of the person's devices can make (moose-log
+// `sets`); the server keeps a hash of it.
 
-// Opens a set for the item `thread` of the library `channel`. At most 3
-// unfinished ones for each person in a community; one left alone for 24
-// hours, or 7 days old, is cleared.
+// Opens a set for the item `thread` of the library `channel`. It takes two of
+// the person's places, one of this week and one of last, and holds them until
+// it is published or given up, so nobody has more than 3 open. ALREADY_DONE
+// when another set holds one of them; STALE_TOKEN also when the week passed.
+// One left alone for 24 hours, or 7 days old, is cleared. Asked again with the
+// same `set` and `secret` it is answered as before and costs nothing.
 message OpenSet {
   uint64 channel = 1;
   uint64 thread = 2;   // the item's root id
   uint64 adds_to = 3;  // a version's message id, 0 for a new version
+  bytes set = 4;       // 16 random bytes
+  bytes secret = 5;    // 32 bytes
+  TokenPayment payment = 6; // one PUBLISH token
+  uint64 week = 7;
+  repeated SendToken places = 8; // one of `week`, one of the week before
+  // With `adds_to`: what would delete that version (Deletion.secret), which
+  // shows that it is one's own.
+  bytes adds_secret = 9;
 }
 
 message SetOpened {
-  bytes set = 1;   // 16 random bytes
+  bytes set = 1;
   uint32 room = 2; // how many files it may still take
 }
 
-// One's own unfinished sets in the channel.
+// The open sets of the channel, to whoever reads it: for each its id and
+// `holder`, and the rest only of those in `own`.
 message GetSets {
   uint64 channel = 1;
+  TokenPayment pass = 2; // a READ pass
+  repeated OwnSet own = 3; // at most 16
+}
+
+message OwnSet {
+  bytes set = 1;
+  bytes secret = 2;
 }
 
 message Sets {
@@ -1245,6 +1302,8 @@ message UnfinishedSet {
   uint64 adds_to = 3;
   uint64 opened_at = 4; // Unix seconds, by the server's clock
   repeated SetFile files = 5;
+  bytes holder = 6;  // the hash of its secret
+  uint64 credit = 7; // bytes its tokens paid for and no file took
 }
 
 message SetFile {
@@ -1253,9 +1312,13 @@ message SetFile {
   bool complete = 3; // all of it is held
 }
 
-// Gives up one's own unfinished set and its files.
+// Gives up an unfinished set and its files, or only those in `blobs`.
 message DropSet {
   bytes set = 1;
+  uint64 channel = 2;
+  bytes secret = 3;
+  TokenPayment pass = 4; // a READ pass of the channel
+  repeated bytes blobs = 5;
 }
 
 message Empty {}

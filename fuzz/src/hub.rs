@@ -134,6 +134,7 @@ impl Hub {
             ended: 0,
             period,
             batches: issued.collect(),
+            places: vec![],
         })
     }
 

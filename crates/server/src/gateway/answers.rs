@@ -54,23 +54,8 @@ pub(super) async fn handle(
         Request::OpenLine(_) | Request::OpenSpaces(_) => {
             to.error(id, &ApiError::malformed(), "for a line alone")
         }
-        Request::OpenSet(o) => {
-            match crate::media::sets::open(app, community, session, &o, now_seconds()).await {
-                Ok(opened) => to.reply(id, Reply::SetOpened(opened)),
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::GetSets(g) => {
-            match crate::media::sets::unfinished(app, community, session, g.channel).await {
-                Ok(sets) => to.reply(id, Reply::Sets(sets)),
-                Err(f) => to.failure(id, f),
-            }
-        }
-        Request::DropSet(d) => {
-            match crate::media::sets::drop_set(app, community, session, &d.set).await {
-                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => to.failure(id, f),
-            }
+        Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => {
+            to.error(id, &ApiError::malformed(), "a release set signed in")
         }
         Request::SetStatus(s) => {
             let shown = s.hidden == Some(false);

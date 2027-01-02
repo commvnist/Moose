@@ -18,12 +18,14 @@ use crate::App;
 use crate::community::Mentioner;
 use crate::error::ApiError;
 use crate::gateway::{To, client_ip, now_seconds};
+use crate::media::sets;
 
 /// The largest sealed request body: a message at its limit with its
 /// tokens and secrets.
 pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 1024;
 /// `POST /v1/sealed`: one encoded `ClientFrame` in the community (`SendMessage`,
-/// `CreateUpload`, `RemoveUpload` or `GetHistory`) paid with tokens or a pass,
+/// `CreateUpload`, `RemoveUpload`, `GetHistory`, `OpenSet`, `GetSets` or
+/// `DropSet`) paid with tokens or a pass,
 /// answered with an encoded `ServerFrame` holding its `Response`, from the app
 /// at any origin. Of its headers only the network it came from is looked at,
 /// for the limits: no cookie and no session, should an app send one.
@@ -37,9 +39,12 @@ pub async fn post(
     let mut to = To(0);
     let frame = pb::ClientFrame::decode(body);
     use pb::client_frame::Request;
-    let reads = frame
-        .as_ref()
-        .is_ok_and(|f| matches!(f.request, Some(Request::GetHistory(_))));
+    // What shows a pass, which has a limit of its own.
+    let reads = frame.as_ref().is_ok_and(|f| match &f.request {
+        Some(Request::GetHistory(_) | Request::GetSets(_) | Request::DropSet(_)) => true,
+        Some(Request::CreateUpload(c)) => !c.set.is_empty(),
+        _ => false,
+    });
     let limits = if reads {
         &app.tokens.reading
     } else {
@@ -87,6 +92,24 @@ pub async fn post(
                     crate::push::after_message(&app, community, sender, &m, now).await;
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Some(Request::OpenSet(o)) => match sets::open(&app, community, &o, now).await {
+            Ok(opened) => to.reply(id, Reply::SetOpened(opened)),
+            Err(f) => to.failure(id, f),
+        },
+        Some(Request::GetSets(g)) => match sets::unfinished(&app, community, &g, now).await {
+            Ok(found) => to.reply(id, Reply::Sets(found)),
+            Err(f) => to.failure(id, f),
+        },
+        Some(Request::DropSet(d)) => match sets::drop_set(&app, community, &d, now).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
+        Some(Request::CreateUpload(c)) if !c.set.is_empty() => {
+            match sets::upload(&app, community, &c, now).await {
+                Ok(ready) => to.reply(id, Reply::UploadReady(ready)),
                 Err(f) => to.failure(id, f),
             }
         }

@@ -669,6 +669,8 @@ pub enum Event {
         channel: Id,
         sets: Vec<pb::UnfinishedSet>,
     },
+    /// The server answered what [`Engine::drop_set`] asked of this set.
+    SetDropped { set: Vec<u8> },
     /// The server refused this device's `SetWake`, saying why: it gives
     /// this device no wakes until it connects again.
     WakeRefused { message: String },
@@ -1161,13 +1163,17 @@ enum Pending {
     RemoveUpload,
     /// Opening a release set.
     OpenSet {
-        handle: u64,
+        opening: Box<outbox::publishing::Opening>,
     },
-    /// This member's unfinished sets in `channel`.
+    /// The unfinished sets in `channel`, and all there is to know of this
+    /// member's `own`.
     Sets {
         channel: Id,
+        own: Vec<pb::OwnSet>,
     },
-    DropSet,
+    DropSet {
+        set: Vec<u8>,
+    },
     SetWake,
     /// This device's report key.
     ReportKey,

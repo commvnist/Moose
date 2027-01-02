@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::sets::{item, library, new_set, open_set, per_channel, publishing, send};
+use common::sets::{self, item, library, new_set, open_set, per_channel, publishing, send};
 use common::tokens::*;
 use common::unanswered::{founded_on, told, ways};
 use common::*;
@@ -1753,12 +1753,10 @@ impl File {
 
     fn create(&self, channel: u64) -> pb::CreateUpload {
         pb::CreateUpload {
-            payment: None,
             channel,
             size: self.sealed.len() as u64,
             read_hash: Sha256::digest(self.secret).to_vec(),
-            set: Vec::new(),
-            list: false,
+            ..Default::default()
         }
     }
 
@@ -2050,12 +2048,10 @@ async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let read_hash = vec![0; 32];
     let at = |size| pb::CreateUpload {
-        payment: None,
         channel,
         size,
         read_hash: read_hash.clone(),
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     client
         .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
@@ -2328,12 +2324,10 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
     .await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let big = |n: u8| pb::CreateUpload {
-        payment: None,
         channel,
         size: 350_000_000,
         read_hash: vec![n; 32],
-        set: Vec::new(),
-        list: false,
+        ..Default::default()
     };
     let first = client.create_upload(big(1)).await.unwrap();
     let second = client.create_upload(big(2)).await.unwrap();
@@ -2860,7 +2854,7 @@ async fn published(
         set: set.clone(),
         ..file.create(channel)
     };
-    let ready = client.create_upload(create).await.unwrap();
+    let ready = sets::upload(client, create).await.unwrap();
     assert_eq!(put(server, &ready, file.sealed.clone()).await, 204);
     let version = send(client, publishing(channel, epoch, root, &set))
         .await
@@ -2894,8 +2888,7 @@ async fn a_library_takes_a_file_chat_refuses() {
     published(&server, &mut client, (downloads, epoch), &file).await;
     let set = new_set(&mut client, downloads, epoch).await;
     let over = attachment::sealed_len(attachment::padme(5_000_000)) + 1;
-    let err = client
-        .create_upload(declared(downloads, &set, over))
+    let err = sets::upload(&mut client, declared(downloads, &set, over))
         .await
         .unwrap_err();
     assert_eq!(
@@ -2918,13 +2911,11 @@ async fn a_small_cap_lowers_the_library_limit_and_the_server_starts() {
     assert!((1_000_000_000..=1_500_000_000).contains(&most), "{most}");
     assert_eq!(ready.max_release_files, 100);
     let sealed = attachment::sealed_len(attachment::padme(most));
-    let err = client
-        .create_upload(declared(downloads, &set, sealed + 1))
+    let err = sets::upload(&mut client, declared(downloads, &set, sealed + 1))
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
-    client
-        .create_upload(declared(downloads, &set, sealed))
+    sets::upload(&mut client, declared(downloads, &set, sealed))
         .await
         .unwrap();
 }
@@ -2939,14 +2930,12 @@ async fn libraries_take_half_the_room_and_leave_chat_its_own() {
     let (chat, ..) = channel_with_group(&owner, &mut client).await;
     let (downloads, epoch) = library(&owner, &mut client).await;
     let set = new_set(&mut client, downloads, epoch).await;
-    client
-        .create_upload(declared(downloads, &set, 300_000_000))
+    sets::upload(&mut client, declared(downloads, &set, 300_000_000))
         .await
         .unwrap();
     // Past half of the cap.
     libraries_full(
-        &client
-            .create_upload(declared(downloads, &set, 300_000_000))
+        &sets::upload(&mut client, declared(downloads, &set, 300_000_000))
             .await
             .unwrap_err(),
     );
@@ -2959,8 +2948,7 @@ async fn libraries_take_half_the_room_and_leave_chat_its_own() {
             .unwrap();
     }
     libraries_full(
-        &client
-            .create_upload(declared(downloads, &set, 60_000_000))
+        &sets::upload(&mut client, declared(downloads, &set, 60_000_000))
             .await
             .unwrap_err(),
     );
@@ -2993,8 +2981,7 @@ async fn deleting_a_version_makes_room_for_the_next() {
         .await
         .unwrap();
     libraries_full(
-        &client
-            .create_upload(declared(downloads, &set, 200_000_000))
+        &sets::upload(&mut client, declared(downloads, &set, 200_000_000))
             .await
             .unwrap_err(),
     );
@@ -3019,14 +3006,13 @@ async fn deleting_a_version_makes_room_for_the_next() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    client
-        .create_upload(declared(downloads, &set, 200_000_000))
+    sets::upload(&mut client, declared(downloads, &set, 200_000_000))
         .await
         .unwrap();
 }
 
 #[tokio::test]
-async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
+async fn a_library_takes_texts_from_nobody_in_particular_and_no_chat_upload() {
     let (server, owner, mut client) = founded_with(per_channel).await;
     let (downloads, epoch) = library(&owner, &mut client).await;
     let (answer, mut tokens) = fetch_tokens(
@@ -3041,7 +3027,7 @@ async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
         ..file.create(downloads)
     });
     let err = sealed(&server, create).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    assert_eq!(code(&err), ErrorCode::Malformed);
     let text = Request::SendMessage(pb::SendMessage {
         channel: downloads,
         epoch,
@@ -3050,8 +3036,8 @@ async fn a_sealed_upload_to_a_library_is_asked_to_sign_in() {
         payment: Some(payment(&answer, &text)),
         ..Default::default()
     });
-    let err = sealed(&server, text).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    let sent = sealed(&server, text).await.unwrap();
+    assert!(matches!(sent, Reply::MessageAccepted(_)));
     published(&server, &mut client, (downloads, epoch), &file).await;
 }
 
@@ -5817,6 +5803,7 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
                         blinded: Blinded::new(n).blinded,
                     })
                     .collect(),
+                places: vec![],
             }))
             .await
             .unwrap_err();
@@ -7371,6 +7358,7 @@ async fn who_is_suspended_is_given_no_tokens_on_a_connection_still_open() {
             channel: room.channel,
             blinded: Blinded::new(1).blinded,
         }],
+        places: vec![],
     });
     let refused = room.others[0].1.request(ask).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted);

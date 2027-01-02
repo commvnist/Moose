@@ -110,7 +110,8 @@ pub const fn of(request: &Request) -> Rule {
         Request::CreateUpload(_) => MEMBERS.on_line(),
         // By who uploaded it, who may have left since.
         Request::RemoveUpload(_) => ANYBODY.on_line(),
-        // By who publishes in the library.
+        // Taken from nobody here: who publishes doesn't say who they are
+        // (`media::sets`, by `POST /v1/sealed`).
         Request::OpenSet(_) | Request::GetSets(_) | Request::DropSet(_) => MEMBERS,
 
         // By who may enter the call.

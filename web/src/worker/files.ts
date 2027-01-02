@@ -185,7 +185,7 @@ export class FilesService {
     return k ? placeOf(where, k) : null;
   }
 
-  private sealedSize(size: number): number {
+  sealedSize(size: number): number {
     return attachment_sealed_len(paddedSize(size));
   }
 
@@ -549,7 +549,8 @@ export class FilesService {
   removeBlob(u: Upload) {
     const target = sessionOf(u.where);
     if (!target || !u.blob) return;
-    target.session.remove_upload(u.blob, u.attachSecret, Date.now());
+    if (u.set) target.session.drop_set(u.channel, u.set, [u.blob], Date.now());
+    else target.session.remove_upload(u.blob, u.attachSecret, Date.now());
     target.flush();
   }
 
