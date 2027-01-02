@@ -415,7 +415,7 @@ async fn is_the_hub_again(took: usize, a_week_later: bool) {
                 .await
                 .unwrap();
         }
-        service.sync_to(Some(last), Some(true)).await.unwrap();
+        service.sync().await.unwrap();
     }
     if undid {
         let entry = kick(&carol);

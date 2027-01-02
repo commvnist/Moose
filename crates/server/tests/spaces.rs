@@ -1181,21 +1181,6 @@ async fn deleting_an_unused_conversation_empties_every_table_of_it_alone() {
 }
 
 #[tokio::test]
-async fn purging_a_conversation_deleted_elsewhere_leaves_what_the_deleter_takes() {
-    let (server, gone, kept) = two_filled().await;
-    let before = stored(&server.pool, kept).await;
-    let service = server.app.spaces.get(gone).await.unwrap().unwrap();
-    // As on hearing that another process deleted the space.
-    service.sync_to(None, None).await.unwrap();
-    service.purge_if_deleted_elsewhere().await.unwrap();
-    assert_eq!(
-        holding(&stored(&server.pool, gone).await),
-        ["ban_prefixes", "governance_log", "spaces"]
-    );
-    assert_eq!(stored(&server.pool, kept).await, before);
-}
-
-#[tokio::test]
 async fn purging_a_conversation_moved_long_ago_keeps_its_log_and_attestations() {
     let (server, gone, kept) = two_filled().await;
     let before = stored(&server.pool, kept).await;

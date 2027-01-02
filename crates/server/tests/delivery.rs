@@ -2545,7 +2545,6 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
                 2000,
                 20,
                 [0; 32],
-                None,
             )
         };
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
