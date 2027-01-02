@@ -247,7 +247,6 @@ const SHARED = {
     others: {
       bus: "writes its own cross-process setting",
       community: "writes its own community setting",
-      federation: "writes its own sweep setting",
     },
   },
   spaces: {
