@@ -79,29 +79,13 @@ fn overlong(of: &Person) -> Change {
     })
 }
 
-/// Goes on with `person`'s account by a step that their password approves: a
-/// device more, or one fewer.
-fn a_step(person: &mut Person) {
-    let way = Some(&person.password);
-    let devices = person.state.devices();
-    let own = person.device.public();
-    let other = devices.keys().find(|key| **key != own);
-    let step = person.draft(&person.device, way, |draft| match other {
-        Some(other) if devices.len() > DEVICES => draft.remove(other),
-        _ => adding(draft, &SigningKey::generate(), "another", &person.secrets),
-    });
-    person.take(step);
-}
-
-const DEVICES: usize = 12;
-
 /// Makes `person`'s account long: 7,500 bytes, with a dozen devices.
 fn lengthen(person: &mut Person) {
-    while person.state.devices().len() < DEVICES {
+    while person.state.devices().len() < 12 {
         person.add_device();
     }
     while person.account().encoded_len() < 7_500 {
-        a_step(person);
+        person.approved_step();
     }
 }
 
@@ -291,7 +275,10 @@ async fn one_person_grows_the_log_only_so_far_by_long_steps_and_renewals() {
     lengthen(&mut bob);
     let before = size(&server).await;
     for _ in 0..60 {
-        let _ = goes_on(&writer, &mut bob, true, a_step).await;
+        let _ = goes_on(&writer, &mut bob, true, |person| {
+            person.approved_step();
+        })
+        .await;
     }
     let wrote = size(&server).await.1 - before.1;
     assert!(
@@ -483,7 +470,10 @@ async fn spend_all(writer: &Writer<'_>, people: &mut [Person]) {
     for person in people.iter_mut() {
         lengthen(person);
         for _ in 0..60 {
-            let taken = goes_on(writer, person, true, a_step).await;
+            let taken = goes_on(writer, person, true, |person| {
+                person.approved_step();
+            })
+            .await;
             if taken.is_err() {
                 break;
             }
@@ -834,9 +824,11 @@ async fn what_a_thief_put_before_a_renewal_holds_it_up_no_more() {
     let mut member = people.remove(0);
     spend_all(&writer, &mut prepared).await;
     let renewed = goes_on(&writer, &mut member, false, |member| {
+        member.step();
         while member.state.devices().len() < moose_core::chain::MAX_DEVICES {
             member.add_device();
         }
+        // One of them signs out.
         member.step();
         member.come_back();
     });

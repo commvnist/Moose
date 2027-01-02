@@ -215,7 +215,7 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             autoFocus={!founding}
             autoComplete="nickname"
           />
-          <small id="called-hint" className="muted">Members and your friends see this name. The server can't read it. You can change it later.</small>
+          <small id="called-hint" className="muted">Members and friends see it. The server can't read it.</small>
         </label>
         <label>
           <span id="sign-in-name-label">Choose a sign-in name</span>
@@ -233,12 +233,11 @@ export function Onboarding({ route, onDone }: { route: Making; onDone: () => voi
             spellCheck={false}
           />
           <small id="sign-in-name-hint" className="muted">
-            You type it with your password to sign in. Only you and whoever runs the server see it, so it needn't be
-            the name people call you. It can't be changed later.
+            Only you and whoever runs the server see it. It can't be changed later.
           </small>
         </label>
         <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, signsInAs]} disabled={busy}>
-          <small className="muted">It unlocks your account on other devices; nobody else can see it, not even the server.</small>
+          <small className="muted">Nobody else can see it, not even the server.</small>
         </NewPassword>
         {error && (
           <Notice kind="error">{error}</Notice>

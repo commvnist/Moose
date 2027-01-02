@@ -1899,10 +1899,13 @@ fn a_conversation_takes_a_name_and_no_other_setting() {
         assert_eq!(replayed.head_hash, log.state.head_hash);
         assert_eq!(replayed.retention_days, 1);
     }
-    // A community's settings are taken as before.
+    // A community's settings are taken, but rules that the server could read.
     let owner = Person::new();
     let mut log = Log::found(&owner);
     for setting in settings {
+        if setting.automod.is_some() {
+            continue;
+        }
         let signed = log.next(owner.signer(), PbChange::SetCommunity(setting));
         assert_eq!(log.state.check_new(&signed), Ok(()));
     }

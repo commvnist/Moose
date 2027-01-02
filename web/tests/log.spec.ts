@@ -1859,7 +1859,7 @@ test("a member who can't be shown takes only their own row, which says who they 
       const { fake } = window as unknown as { fake: Fake };
       const { view } = fake.screen;
       const { community } = view!;
-      const members = community!.members.map((m) => (m.name === "Member 13" ? { ...m, status: bad ? ({ get ownText() { throw new Error("bad"); } } as never) : undefined } : m));
+      const members = community!.members.map((m) => (m.name === "Member 13" ? { ...m, status: bad ? ({ state: "online", ownText: true, emoji: "", text: { toString: null, valueOf: null }, textUntil: 0 } as never) : undefined } : m));
       fake.set({ view: { ...view!, community: { ...community!, members } } });
     }, bad);
   await change(true);
@@ -1875,7 +1875,7 @@ test("a press on a member counts though their name changed just now, and their r
   await open(page, "n=30&members=30");
   await allListed(page, 30);
   const pass = await holdClock(page);
-  const row = page.locator('aside.members [title="member13@example.com"]');
+  const row = page.locator(`aside.members [data-member="${"d".padStart(64, "0")}"]`);
   const card = page.getByRole("dialog", { name: /^Member 13/ });
   // As their log tells it, with a name or without.
   const becomes = (name: string) =>

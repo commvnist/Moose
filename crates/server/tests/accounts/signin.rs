@@ -296,7 +296,6 @@ async fn an_account_s_steps_are_public_for_home_accounts_only() {
     for missing in [
         // Nobody is found by what they sign in as.
         "/.well-known/moose/account/owner".into(),
-        "/.well-known/moose/id/owner".into(),
         format!("/.well-known/moose/account/{other}"),
         "/.well-known/moose/account/AAAA".into(),
     ] {
@@ -305,6 +304,8 @@ async fn an_account_s_steps_are_public_for_home_accounts_only() {
         // In words: with none it would look like a private server's wall.
         assert!(!missing.bytes().await.unwrap().is_empty());
     }
+    let by_name = get("/.well-known/moose/id/owner".into()).await.unwrap();
+    assert_eq!(by_name.status(), 404);
 }
 
 /// The hourly upkeep, which runs at start too.

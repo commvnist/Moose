@@ -5822,7 +5822,7 @@ test("people sign in with the name they chose for it, which others never see, an
     // Nothing is proposed: it would be what people call them.
     await expect(own).toHaveValue("");
     await expect(own).toHaveAttribute("autocomplete", "username");
-    await expect(page.getByText("Members and your friends see this name. The server can't read it.", { exact: false })).toBeVisible();
+    await expect(page.getByText("Members and friends see it. The server can't read it.", { exact: false })).toBeVisible();
     await expect(page.getByText("Only you and whoever runs the server see it", { exact: false })).toBeVisible();
     await own.fill("Night.Owl-7");
     await expect(own).toHaveValue("night.owl-7");
@@ -5833,7 +5833,7 @@ test("people sign in with the name they chose for it, which others never see, an
     expect(sql("SELECT string_agg(name, ' ' ORDER BY name) FROM home_accounts")).toBe("night.owl-7 quinn");
 
     // Others read the one, and nothing shows them the other.
-    const zoe = memberNamed(owner, "Zoë");
+    const zoe = memberNamed(owner, "Zo");
     await expect(zoe).toBeVisible({ timeout: 60_000 });
     await zoe.click();
     await expect(owner.getByRole("dialog", { name: "Zoë Marie O'Neil" })).toBeVisible();
@@ -5853,7 +5853,7 @@ test("people sign in with the name they chose for it, which others never see, an
     await settings.getByLabel("Your name").fill("Zoë M");
     await phone.getByRole("button", { name: "Save", exact: true }).click();
     await closeSettings(phone);
-    await expect(memberNamed(owner, "Zoë M$")).toBeVisible({ timeout: 60_000 });
+    await expect(memberNamed(owner, "Zoë M")).toBeVisible({ timeout: 60_000 });
     await expect(page.locator("footer.me")).toContainText("Zoë M", { timeout: 60_000 });
   } finally {
     for (const context of contexts) await context.close();

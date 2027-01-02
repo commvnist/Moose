@@ -70,7 +70,7 @@ async fn too_many_steps_a_day_without_a_way_are_refused_and_a_renewal_is_not() {
     // Their phone was the first.
     for n in 2..=20 {
         ada.laptop.step();
-        let sent = send_newest(http, &token, &ada.laptop, &[]).await;
+        let sent = send_newest(http, &token, &ada.laptop, &ada.laptop.passing()).await;
         assert_eq!(sent.status, 204, "{n}: {sent:?}");
     }
     let bob = here.member().await;

@@ -2904,6 +2904,8 @@ async fn a_members_app_giving_back_steps_the_server_refuses_goes_on_sending() {
     alongside(&mut owner_peer, mallory_peer.ready(general)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
     let c = mallory_peer.engine.community().unwrap().clone();
+    // Their devices are the same again after it.
+    mallory.step();
     mallory.step();
     let entry = sign_entry(
         mallory.signer(),
@@ -12735,7 +12737,12 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     }
     let head = log.head().await.unwrap().sequence;
     bob_peer.at_head(head).await;
-    assert!(bob_peer.engine.change(nickname(999), now_ms()));
+    let called = Change::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "n999".into(),
+        ..Default::default()
+    });
+    assert!(bob_peer.engine.change(called, now_ms()));
     bob_peer.send(general, "still here").await;
     alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
     assert_eq!(

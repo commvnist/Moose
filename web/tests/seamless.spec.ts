@@ -384,7 +384,7 @@ test("an invited friend is at their first message after 3 fields and 5 taps, wit
     await reads();
     await shot(ben, "1-in");
     await types(box(ben), "hi, it's Ben");
-    expect(await did()).toEqual({ taps: 4, fields: 2 });
+    expect(await did()).toEqual({ taps: 5, fields: 3 });
     expect(world.told.filter((t) => t.who === "Ben")).toEqual([]);
     await ben.getByRole("button", { name: "Send", exact: true }).tap();
     await expect(said(ada, "hi, it's Ben")).toBeVisible({ timeout: 30_000 });

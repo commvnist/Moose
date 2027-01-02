@@ -216,22 +216,40 @@ impl Person {
     /// Any step, for where it only matters that there is one more: a device
     /// comes, and goes again with the next.
     pub fn step(&mut self) -> Signed {
+        self.comes_or_goes(None)
+    }
+
+    /// The same, approved by the password.
+    pub fn approved_step(&mut self) -> Signed {
+        let way = again(&self.password);
+        self.comes_or_goes(Some(&way))
+    }
+
+    /// The device that the last [`Person::step`] let in, if it let one in.
+    pub fn passing(&self) -> Vec<PublicKey> {
+        self.passing.iter().map(SigningKey::public).collect()
+    }
+
+    fn comes_or_goes(&mut self, way: Option<&SigningKey>) -> Signed {
         match self.passing.take() {
             Some(gone) => {
                 let key = gone.public();
-                let step = self.draft(&gone, None, |draft| draft.remove(&key));
+                let step = self.draft(&gone, way, |draft| draft.remove(&key));
                 self.take(step)
             }
             None => {
                 let new = SigningKey::generate();
                 let step = if self.state.is_bot() {
-                    let step = self.draft(&self.device, None, |draft| {
+                    let step = self.draft(&self.device, way, |draft| {
                         let agrees = consent(draft.account(), &new);
                         draft.add(&new.public(), agrees, vec![], DeviceKind::Bot)
                     });
                     self.take(step)
                 } else {
-                    self.let_in(&new)
+                    let step = self.draft(&self.device, way, |draft| {
+                        adding(draft, &new, "passing", &self.secrets)
+                    });
+                    self.take(step)
                 };
                 self.passing = Some(new);
                 step

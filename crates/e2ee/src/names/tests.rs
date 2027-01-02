@@ -654,7 +654,8 @@ fn tag_names_are_sealed_and_open_again() {
         assert_eq!(open_text(&KEY, Field::ChannelName, &tag.sealed_name), None);
     }
     log.by(&owner, change);
-    assert_eq!(names_under(&log.state).len(), 2);
+    // Those of both tags, and the owner's own.
+    assert_eq!(names_under(&log.state).len(), 3);
     let names = |keys: &NamesKeys| {
         let channel = &shown(&log.state, keys).channels[&forum];
         channel

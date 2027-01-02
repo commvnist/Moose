@@ -182,7 +182,7 @@ async fn renew_conflict() {
     let late = begin(token, &owner, "late").await;
     let mut owner = owner;
     owner.step();
-    let named = send_newest(http, token, &owner, &[]).await;
+    let named = send_newest(http, token, &owner, &owner.passing()).await;
     assert_eq!(named.status, 204, "{named:?}");
     conflict(late, &owner.state).await;
     assert_eq!(password_login(http, "owner", password).await.status, 200);
@@ -309,7 +309,7 @@ async fn a_step_comes_with_what_it_says() {
     // From the step before, as another device that didn't know of it.
     let mut late = two.at_phone.clone();
     late.step();
-    let conflict = send_newest(http, &two.phone, &late, &[]).await;
+    let conflict = send_newest(http, &two.phone, &late, &late.passing()).await;
     assert_eq!(refusal(&conflict), (409, "STALE_HEAD"));
     let shown = B64
         .decode(conflict.body["steps"].as_str().unwrap())
